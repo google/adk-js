@@ -26,6 +26,7 @@ import {App, isApp} from '@google/adk';
 import {
   AgentFile,
   AgentLoader,
+  externalizeOptionalDependenciesPlugin,
   replaceDirnamePlugin,
 } from '../../src/utils/agent_loader.js';
 import * as fileUtils from '../../src/utils/file_utils.js';
@@ -1391,6 +1392,285 @@ describe('AgentLoader', () => {
       expect(result).toMatchObject({
         loader: 'js',
       });
+    });
+  });
+
+  describe('externalizeOptionalDependenciesPlugin', () => {
+    it('externalizes optional peers (including subpaths) and optionalDependencies while skipping marker-only package.json files', async () => {
+      const pkgRoot = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-opt-deps-plugin-'),
+      );
+      try {
+        await fs.writeFile(
+          path.join(pkgRoot, 'package.json'),
+          JSON.stringify({
+            name: '@example/lib',
+            dependencies: {'required-dep': '^1.0.0'},
+            optionalDependencies: {'optional-native': '^1.0.0'},
+            peerDependencies: {
+              '@example/optional-peer': '^1.0.0',
+              'required-peer': '^1.0.0',
+            },
+            peerDependenciesMeta: {
+              '@example/optional-peer': {optional: true},
+              'required-peer': {optional: false},
+            },
+          }),
+        );
+        const distCjsDir = path.join(pkgRoot, 'dist', 'cjs', 'sub');
+        await fs.mkdir(distCjsDir, {recursive: true});
+        // Marker-only package.json without "name", matching core/dist/cjs/package.json.
+        await fs.writeFile(
+          path.join(pkgRoot, 'dist', 'cjs', 'package.json'),
+          JSON.stringify({type: 'commonjs'}),
+        );
+        const importer = path.join(distCjsDir, 'feature.js');
+
+        const plugin = externalizeOptionalDependenciesPlugin();
+        expect(plugin.name).toBe('externalize-optional-dependencies');
+
+        const mockBuild = {
+          onResolve: vi.fn(),
+          resolve: vi.fn().mockResolvedValue({
+            errors: [],
+            external: false,
+            path: '',
+          }),
+        };
+        plugin.setup(mockBuild as unknown as esbuild.PluginBuild);
+
+        const onResolveCallback = mockBuild.onResolve.mock.calls[0][1];
+
+        // Scoped optional peer subpath should be externalized.
+        await expect(
+          onResolveCallback({
+            path: '@example/optional-peer/client/index.js',
+            importer,
+            resolveDir: distCjsDir,
+            kind: 'dynamic-import',
+          }),
+        ).resolves.toEqual({
+          path: '@example/optional-peer/client/index.js',
+          external: true,
+        });
+
+        // optionalDependencies entry should be externalized.
+        await expect(
+          onResolveCallback({
+            path: 'optional-native',
+            importer,
+            resolveDir: distCjsDir,
+            kind: 'dynamic-import',
+          }),
+        ).resolves.toEqual({
+          path: 'optional-native',
+          external: true,
+        });
+
+        // Required dependency and non-optional peer should NOT be externalized.
+        await expect(
+          onResolveCallback({
+            path: 'required-dep',
+            importer,
+            resolveDir: distCjsDir,
+            kind: 'import-statement',
+          }),
+        ).resolves.toBeUndefined();
+        await expect(
+          onResolveCallback({
+            path: 'required-peer',
+            importer,
+            resolveDir: distCjsDir,
+            kind: 'import-statement',
+          }),
+        ).resolves.toBeUndefined();
+
+        // Node builtins and relative paths should NOT be externalized by this plugin.
+        await expect(
+          onResolveCallback({
+            path: 'node:fs/promises',
+            importer,
+            resolveDir: distCjsDir,
+            kind: 'import-statement',
+          }),
+        ).resolves.toBeUndefined();
+        await expect(
+          onResolveCallback({
+            path: './local.js',
+            importer,
+            resolveDir: distCjsDir,
+            kind: 'import-statement',
+          }),
+        ).resolves.toBeUndefined();
+      } finally {
+        await fs.rm(pkgRoot, {recursive: true, force: true});
+      }
+    });
+
+    it('bundles a consumer agent without uninstalled optional peers and does not eagerly bundle installed optionalDependencies', async () => {
+      const actualEsbuild = (
+        await vi.importActual<{default: typeof esbuild}>('esbuild')
+      ).default;
+      const projectDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-opt-deps-bundle-'),
+      );
+      try {
+        const nmDir = path.join(projectDir, 'node_modules');
+        const fakeCoreDir = path.join(nmDir, '@fake', 'core');
+        const fakeSdkDir = path.join(nmDir, '@fake', 'sdk');
+        const fakeDockerodeDir = path.join(nmDir, 'fake-dockerode');
+        await fs.mkdir(path.join(fakeCoreDir, 'dist'), {recursive: true});
+        await fs.mkdir(path.join(fakeSdkDir, 'dist'), {recursive: true});
+        await fs.mkdir(fakeDockerodeDir, {recursive: true});
+
+        // Fake core with missing optional peer and installed optionalDependency.
+        await fs.writeFile(
+          path.join(fakeCoreDir, 'package.json'),
+          JSON.stringify({
+            name: '@fake/core',
+            type: 'module',
+            main: './dist/index.js',
+            optionalDependencies: {'fake-dockerode': '^1.0.0'},
+            peerDependencies: {'missing-peer': '^1.0.0'},
+            peerDependenciesMeta: {'missing-peer': {optional: true}},
+          }),
+        );
+        await fs.writeFile(
+          path.join(fakeCoreDir, 'dist', 'index.js'),
+          [
+            `export function makeAgent() { return {name: 'ok'}; }`,
+            `export async function useOptionalPeer() { return import('missing-peer'); }`,
+            `export async function useSdkExpress() {`,
+            `  await import('missing-peer');`,
+            `  return import('@fake/sdk/express');`,
+            `}`,
+            `// Top-level call simulates an @experimental decorator blocking tree-shaking.`,
+            `export const SideEffectClass = (() => class {`,
+            `  loadDocker() { return import('fake-dockerode'); }`,
+            `})();`,
+          ].join('\n'),
+        );
+
+        // Fake SDK whose subpath statically imports the uninstalled optional peer.
+        await fs.writeFile(
+          path.join(fakeSdkDir, 'package.json'),
+          JSON.stringify({
+            name: '@fake/sdk',
+            type: 'module',
+            exports: {'./express': './dist/express.js'},
+            peerDependencies: {'missing-peer': '^1.0.0'},
+            peerDependenciesMeta: {'missing-peer': {optional: true}},
+          }),
+        );
+        await fs.writeFile(
+          path.join(fakeSdkDir, 'dist', 'express.js'),
+          `import peer from 'missing-peer';\nexport const server = peer;\n`,
+        );
+
+        // Installed optionalDependency that must NOT be eagerly bundled.
+        await fs.writeFile(
+          path.join(fakeDockerodeDir, 'package.json'),
+          JSON.stringify({
+            name: 'fake-dockerode',
+            type: 'module',
+            main: './index.js',
+          }),
+        );
+        await fs.writeFile(
+          path.join(fakeDockerodeDir, 'index.js'),
+          `export const DOCKERODE_SENTINEL = 'SHOULD_NOT_BE_BUNDLED';\n`,
+        );
+
+        await fs.writeFile(
+          path.join(projectDir, 'package.json'),
+          JSON.stringify({name: 'consumer-app', type: 'module'}),
+        );
+        const entryFile = path.join(projectDir, 'agent.js');
+        await fs.writeFile(
+          entryFile,
+          [
+            `import {makeAgent, useSdkExpress} from '@fake/core';`,
+            `export const rootAgent = makeAgent();`,
+            `export const loadSdk = () => useSdkExpress();`,
+          ].join('\n'),
+        );
+
+        const outfile = path.join(projectDir, 'bundle.mjs');
+        const result = await actualEsbuild.build({
+          entryPoints: [entryFile],
+          outfile,
+          target: 'node16',
+          platform: 'node',
+          format: 'esm',
+          bundle: true,
+          packages: 'bundle',
+          metafile: true,
+          plugins: [externalizeOptionalDependenciesPlugin()],
+        });
+
+        const bundledInputs = Object.keys(result.metafile.inputs);
+        expect(
+          bundledInputs.some((input) => input.includes('fake-dockerode')),
+        ).toBe(false);
+
+        const bundleCode = await fs.readFile(outfile, 'utf8');
+        expect(bundleCode).not.toContain('SHOULD_NOT_BE_BUNDLED');
+
+        // Loading the ESM bundle must succeed without hoisting missing-peer.
+        const loaded = (await import(pathToFileURL(outfile).href)) as {
+          rootAgent: {name: string};
+          loadSdk: () => Promise<unknown>;
+        };
+        expect(loaded.rootAgent.name).toBe('ok');
+        await expect(loaded.loadSdk()).rejects.toThrow(/missing-peer/);
+      } finally {
+        await fs.rm(projectDir, {recursive: true, force: true});
+      }
+    });
+
+    it('registers the plugin in AgentFile when bundling and withholds it when only transpiling', async () => {
+      const bundledAgentPath = path.join(
+        tempAgentsDir,
+        'opt_deps_bundled_agent.ts',
+      );
+      await fs.writeFile(bundledAgentPath, agent2TsContent);
+      mockCompiledOutput(agent2CjsContentMocked);
+
+      const bundledFile = new AgentFile(bundledAgentPath, {
+        compile: true,
+        bundle: true,
+      });
+      await bundledFile.load();
+      const bundledPlugins = (esbuild.build as Mock).mock.calls[0][0]
+        .plugins as esbuild.Plugin[];
+      expect(
+        bundledPlugins.some(
+          (p) => p.name === 'externalize-optional-dependencies',
+        ),
+      ).toBe(true);
+      await bundledFile.dispose();
+
+      (esbuild.build as Mock).mockClear();
+      const transpiledAgentPath = path.join(
+        tempAgentsDir,
+        'opt_deps_transpiled_agent.ts',
+      );
+      await fs.writeFile(transpiledAgentPath, agent2TsContent);
+      mockCompiledOutput(agent2CjsContentMocked);
+
+      const transpiledFile = new AgentFile(transpiledAgentPath, {
+        compile: true,
+        bundle: false,
+      });
+      await transpiledFile.load();
+      const transpiledPlugins = (esbuild.build as Mock).mock.calls[0][0]
+        .plugins as esbuild.Plugin[];
+      expect(
+        transpiledPlugins.some(
+          (p) => p.name === 'externalize-optional-dependencies',
+        ),
+      ).toBe(false);
+      await transpiledFile.dispose();
     });
   });
 
