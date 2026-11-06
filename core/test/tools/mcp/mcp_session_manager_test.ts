@@ -525,6 +525,42 @@ describe('MCPSessionManager', () => {
       );
     });
 
+    it('adds extra headers to merged SSE headers and transportOptions headers', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {
+          'x-from-headers': 'headers-val',
+          'X-Priority': 'from-headers',
+          'Authorization': 'Bearer from-headers',
+        },
+        transportOptions: {
+          requestInit: {
+            headers: {
+              'x-priority': 'from-transport',
+              'Authorization': 'Bearer from-transport',
+            },
+          },
+        },
+      });
+
+      await manager.createSession({authorization: 'Bearer per-call'});
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'x-from-headers': 'headers-val',
+              'x-priority': 'from-transport',
+              'authorization': 'Bearer per-call',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
     it('collapses extra headers that differ only in casing to the later one', async () => {
       const manager = new MCPSessionManager({
         type: 'SseConnectionParams',
@@ -747,22 +783,53 @@ describe('MCPSessionManager', () => {
       );
     });
 
-    it('prioritizes transportOptions.requestInit.headers over header and headers', async () => {
-      const manager = new MCPSessionManager({
+    it('creates an SSE client with transportOptions headers merged into requestInit', async () => {
+      const params: SseConnectionParams = {
         type: 'SseConnectionParams',
         url: 'http://test-sse-url/sse',
         transportOptions: {
           requestInit: {
             headers: {
-              'x-priority': 'transport-options',
+              'x-sse-header': 'sse-value',
             },
           },
         },
+      };
+      const manager = new MCPSessionManager(params);
+
+      await manager.createSession();
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {'x-sse-header': 'sse-value', ...trackingHeaders()},
+          },
+        },
+      );
+    });
+
+    it('merges header, headers, and transportOptions.requestInit.headers with requestInit taking precedence', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
         header: {
-          'x-priority': 'header',
+          'x-only-header': 'from-header',
+          'X-Override': 'from-header',
+          'X-Priority': 'from-header',
         },
         headers: {
-          'x-priority': 'headers',
+          'x-only-headers': 'from-headers',
+          'x-override': 'from-headers',
+          'X-Priority': 'from-headers',
+        },
+        transportOptions: {
+          requestInit: {
+            headers: {
+              'x-only-transport': 'from-transport',
+              'x-priority': 'from-transport',
+            },
+          },
         },
       });
 
@@ -772,10 +839,169 @@ describe('MCPSessionManager', () => {
         new URL('http://test-sse-url/sse'),
         {
           requestInit: {
-            headers: {'x-priority': 'transport-options', ...trackingHeaders()},
+            headers: {
+              'x-only-header': 'from-header',
+              'x-only-headers': 'from-headers',
+              'x-override': 'from-headers',
+              'x-only-transport': 'from-transport',
+              'x-priority': 'from-transport',
+              ...trackingHeaders(),
+            },
           },
         },
       );
+    });
+
+    it('keeps headers when transportOptions.requestInit is defined without headers', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {
+          Authorization: 'Bearer sse-token',
+        },
+        transportOptions: {
+          requestInit: {
+            credentials: 'include',
+          },
+        },
+      });
+
+      await manager.createSession();
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            credentials: 'include',
+            headers: {
+              Authorization: 'Bearer sse-token',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('merges headers with a Headers instance in transportOptions.requestInit.headers', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {
+          'Authorization': 'Bearer from-headers',
+          'X-From-Headers': 'keep-me',
+        },
+        transportOptions: {
+          requestInit: {
+            headers: new Headers({
+              authorization: 'Bearer from-headers-instance',
+              'X-From-Transport': 'keep-transport',
+            }),
+          },
+        },
+      });
+
+      await manager.createSession();
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'X-From-Headers': 'keep-me',
+              authorization: 'Bearer from-headers-instance',
+              'x-from-transport': 'keep-transport',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('merges headers with tuple array headers in transportOptions.requestInit.headers', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {
+          'Authorization': 'Bearer from-headers',
+          'X-From-Headers': 'keep-me',
+        },
+        transportOptions: {
+          requestInit: {
+            headers: [
+              ['authorization', 'Bearer from-tuples'],
+              ['X-From-Tuples', 'tuple-val'],
+            ],
+          },
+        },
+      });
+
+      await manager.createSession();
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'X-From-Headers': 'keep-me',
+              authorization: 'Bearer from-tuples',
+              'X-From-Tuples': 'tuple-val',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('sends tracking headers when transportOptions is omitted', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+      });
+
+      await manager.createSession();
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: trackingHeaders(),
+          },
+        },
+      );
+    });
+
+    it('preserves other transportOptions and requestInit fields without mutating caller options', async () => {
+      const transportOptions = {
+        requestInit: {
+          credentials: 'include' as const,
+          headers: {'User-Agent': 'my-sse-app/1.0', 'x-sse-header': 'value'},
+        },
+      };
+      const transportOptionsClone = structuredClone(transportOptions);
+
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        transportOptions,
+      });
+
+      await manager.createSession();
+
+      const adk = getClientLabels().join(' ');
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            credentials: 'include',
+            headers: {
+              'x-sse-header': 'value',
+              'x-goog-api-client': adk,
+              'user-agent': `${adk} my-sse-app/1.0`,
+            },
+          },
+        },
+      );
+      expect(transportOptions).toEqual(transportOptionsClone);
     });
 
     it('logs a formatted message for a background SSE transport error', async () => {

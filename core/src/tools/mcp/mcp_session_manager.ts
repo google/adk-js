@@ -93,14 +93,13 @@ export interface SseConnectionParams {
   type: 'SseConnectionParams';
   url: string;
   /**
-   * @deprecated
-   * Use transportOptions.requestInit.headers instead.
-   * This field will be ignored if transportOptions is provided even if no headers are specified in transportOptions.
+   * @deprecated Use `headers` or `transportOptions.requestInit.headers` instead.
    */
   header?: Record<string, unknown>;
   /**
-   * HTTP headers to send with the SSE and POST requests when
-   * `transportOptions.requestInit` is not provided.
+   * HTTP headers to send with the SSE and POST requests. Merged with
+   * `transportOptions.requestInit.headers`, with `requestInit.headers` taking
+   * precedence.
    */
   headers?: Record<string, unknown>;
   timeout?: number;
@@ -109,6 +108,8 @@ export interface SseConnectionParams {
 }
 
 /**
+ * @deprecated Use {@link SseConnectionParams} instead.
+ *
  * Alias for {@link SseConnectionParams}.
  */
 export type SseServerParams = SseConnectionParams;
@@ -177,18 +178,68 @@ function buildTransportOptions(
 }
 
 /**
- * Builds the options for an SSE transport, with `extraHeaders` and the ADK
- * tracking headers merged into `requestInit.headers`.
+ * Normalizes a legacy `Record<string, unknown>` header map into string pairs,
+ * skipping nullish values.
+ */
+function normalizeHeaderRecord(
+  record?: Record<string, unknown>,
+): Record<string, string> | undefined {
+  if (!record) {
+    return undefined;
+  }
+  const entries: Array<[string, string]> = [];
+  for (const [name, value] of Object.entries(record)) {
+    if (value !== undefined && value !== null) {
+      entries.push([name, String(value)]);
+    }
+  }
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/**
+ * Overlays `override` headers onto `base`, comparing header names
+ * case-insensitively so `override` replaces matching headers in `base`.
+ */
+function mergeHeaderInputs(
+  base: HeadersInput | undefined,
+  override: HeadersInput | undefined,
+): HeadersInput | undefined {
+  if (!base) {
+    return override;
+  }
+  const overrideEntries = headerEntries(override);
+  if (overrideEntries.length === 0) {
+    return base;
+  }
+  const replaced = new Set(overrideEntries.map(([name]) => name.toLowerCase()));
+  return [
+    ...headerEntries(base).filter(
+      ([name]) => !replaced.has(name.toLowerCase()),
+    ),
+    ...overrideEntries,
+  ];
+}
+
+/**
+ * Builds the options for an SSE transport, with `header` (deprecated),
+ * `headers`, `transportOptions.requestInit.headers`, `extraHeaders`, and the
+ * ADK tracking headers merged into `requestInit.headers` (in increasing order
+ * of precedence). The result is a new object, so the caller's
+ * `transportOptions` is never modified.
  */
 function buildSseTransportOptions(
   params: SseConnectionParams,
   extraHeaders?: Record<string, string>,
 ): SSEClientTransportOptions {
   const {transportOptions, header, headers} = params;
-  const callerHeaders =
-    transportOptions?.requestInit === undefined
-      ? ((header ?? headers) as Record<string, string> | undefined)
-      : transportOptions.requestInit.headers;
+  const paramHeaders = mergeHeaders(
+    normalizeHeaderRecord(header),
+    normalizeHeaderRecord(headers),
+  );
+  const callerHeaders = mergeHeaderInputs(
+    Object.keys(paramHeaders).length > 0 ? paramHeaders : undefined,
+    transportOptions?.requestInit?.headers as HeadersInput | undefined,
+  );
   return {
     ...transportOptions,
     requestInit: {

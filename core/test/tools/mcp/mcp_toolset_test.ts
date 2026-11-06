@@ -5,6 +5,7 @@
  */
 
 import type {SseConnectionParams, SseServerParams} from '@google/adk';
+import type {SseServerParams as SubpathSseServerParams} from '@google/adk/tools/mcp';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {SSEClientTransport} from '@modelcontextprotocol/sdk/client/sse.js';
 import {describe, expect, it, vi} from 'vitest';
@@ -423,7 +424,11 @@ describe('MCPToolset', () => {
       const sseParams: SseConnectionParams = {
         type: 'SseConnectionParams',
         url: 'http://localhost:8090/sse',
-        headers: {'Authorization': 'Bearer sse-token'},
+        transportOptions: {
+          requestInit: {
+            headers: {'Authorization': 'Bearer sse-token'},
+          },
+        },
       };
       const toolset = new MCPToolset(sseParams);
 
@@ -451,7 +456,8 @@ describe('MCPToolset', () => {
         timeout: 5,
         sseReadTimeout: 300,
       };
-      const toolset = new MCPToolset(sseParams, ['sse_test-tool'], 'sse');
+      const subpathParams: SubpathSseServerParams = sseParams;
+      const toolset = new MCPToolset(subpathParams, ['sse_test-tool'], 'sse');
 
       const tools = await toolset.getTools();
 
