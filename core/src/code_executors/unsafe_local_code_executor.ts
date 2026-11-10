@@ -285,8 +285,11 @@ export class UnsafeLocalCodeExecutor extends BaseCodeExecutor {
       const outputFiles: File[] = [];
       try {
         const allFiles = await fs.readdir(tempDir, {recursive: true});
-        for (const relativeFilePath of allFiles) {
-          const fullPath = path.join(tempDir, relativeFilePath);
+        for (const nativeRelativePath of allFiles) {
+          const fullPath = path.join(tempDir, nativeRelativePath);
+          // `readdir` yields native separators (`a\b` on Windows), while
+          // input file names, and the names callers get back, use `/`.
+          const relativeFilePath = nativeRelativePath.split(path.sep).join('/');
           const stat = await fs.lstat(fullPath);
 
           if (!stat.isFile()) {

@@ -69,7 +69,7 @@ export async function materializeFiles(
         // Update file.name to reflect the actual relative path
         const originalDir = path.dirname(file.name);
         file.name =
-          originalDir === '.' ? newName : path.join(originalDir, newName);
+          originalDir === '.' ? newName : path.posix.join(originalDir, newName);
         counter++;
       } catch {
         // File does not exist, safe to write
@@ -101,7 +101,7 @@ export async function materializeFiles(
 
     createdFiles.push({
       ...file,
-      name: path.relative(dir, finalPath),
+      name: path.relative(resolvedBaseDir, finalPath).split(path.sep).join('/'),
     });
   }
 

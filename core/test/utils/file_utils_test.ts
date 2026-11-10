@@ -171,6 +171,21 @@ describe('file_utils', () => {
       expect(content2).toBe('world');
     });
 
+    it('returns nested names with / on every platform, including renamed ones', async () => {
+      const file = () => ({
+        name: 'out/report.csv',
+        content: 'a,b',
+        contentEncoding: FileContentEncoding.UTF8,
+        mimeType: 'text/csv',
+      });
+
+      const [first] = await materializeFiles([file()], tempDir);
+      const [second] = await materializeFiles([file()], tempDir);
+
+      expect(first.name).toBe('out/report.csv');
+      expect(second.name).toBe('out/report_2.csv');
+    });
+
     it('should append a numeric suffix to the filename if it already exists', async () => {
       const files = [
         {
