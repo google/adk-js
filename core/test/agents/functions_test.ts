@@ -2884,7 +2884,7 @@ describe('async tool callbacks on LlmAgent', () => {
     });
   }
 
-  it('executes an async beforeToolCallback and returns its response', async () => {
+  it('returns short-circuited response from async beforeToolCallback', async () => {
     const mockResp = {test: 'before_tool_callback'};
     const resultEvent = await invokeToolWithCallbacks({
       beforeToolCallback: async () => mockResp,
@@ -2896,7 +2896,7 @@ describe('async tool callbacks on LlmAgent', () => {
     ).toEqual(mockResp);
   });
 
-  it('executes an async afterToolCallback and returns its response', async () => {
+  it('returns overridden response from async afterToolCallback', async () => {
     const mockResp = {test: 'after_tool_callback'};
     const resultEvent = await invokeToolWithCallbacks({
       afterToolCallback: async () => mockResp,
