@@ -100,7 +100,7 @@ function assertValidCloudRunAuthTokenSecret(secretSpec: string): void {
     /^projects\/\.{1,2}\//.test(secretSpec)
   ) {
     throw new Error(
-      'Invalid --auth_token_secret: must be "<secret>:<version>" or "projects/<project>/secrets/<secret>:<version>".',
+      'Invalid --auth-token-secret: must be "<secret>:<version>" or "projects/<project>/secrets/<secret>:<version>".',
     );
   }
 }
@@ -336,14 +336,14 @@ function validateCloudRunAuthOptions(
     options.authTokenSecret !== undefined
   ) {
     throw new Error(
-      'Cannot specify both --auth_token and --auth_token_secret. Choose one authentication configuration.',
+      'Cannot specify both --auth-token and --auth-token-secret. Choose one authentication configuration.',
     );
   }
   if (options.authToken !== undefined) {
-    assertValidCloudRunAuthToken(options.authToken, '--auth_token');
+    assertValidCloudRunAuthToken(options.authToken, '--auth-token');
   }
   if (options.a2aAuthToken !== undefined) {
-    assertValidCloudRunAuthToken(options.a2aAuthToken, '--a2a_auth_token');
+    assertValidCloudRunAuthToken(options.a2aAuthToken, '--a2a-auth-token');
   }
   if (options.authTokenSecret !== undefined) {
     assertValidCloudRunAuthTokenSecret(options.authTokenSecret);
@@ -406,13 +406,13 @@ function validateCloudRunAuthOptions(
 
   if (hasApiAuth && options.allowUnauthenticated === true) {
     throw new Error(
-      `Cannot combine --allow_unauthenticated_api with API authentication (${AUTH_TOKEN_ENV_VAR}). To allow public Cloud Run IAM ingress alongside ADK bearer auth, pass --allow-unauthenticated instead.`,
+      `Cannot combine --allow-unauthenticated-api with API authentication (${AUTH_TOKEN_ENV_VAR}). To allow public Cloud Run IAM ingress alongside ADK bearer auth, pass --allow-unauthenticated instead.`,
     );
   }
 
   if (!hasApiAuth && options.allowUnauthenticated !== true) {
     throw new Error(
-      `Refusing to deploy to Cloud Run without API authentication configured. Pass --auth_token, --auth_token_secret, set ${AUTH_TOKEN_ENV_VAR} via --set-env-vars/--update-env-vars/--set-secrets/--update-secrets, or pass --allow_unauthenticated_api (also required if ${AUTH_TOKEN_ENV_VAR} is provided via --env-vars-file or already set on the service).`,
+      `Refusing to deploy to Cloud Run without API authentication configured. Pass --auth-token, --auth-token-secret, set ${AUTH_TOKEN_ENV_VAR} via --set-env-vars/--update-env-vars/--set-secrets/--update-secrets, or pass --allow-unauthenticated-api (also required if ${AUTH_TOKEN_ENV_VAR} is provided via --env-vars-file or already set on the service).`,
     );
   }
 
@@ -618,7 +618,7 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     console.warn(
       'SECURITY WARNING: deploying the A2A surface WITHOUT authentication, ' +
         'so any caller that can reach the service can invoke the agent and ' +
-        'its tools. Pass --a2a_auth_token=<secret> to require a bearer ' +
+        'its tools. Pass --a2a-auth-token=<secret> to require a bearer ' +
         'credential.',
     );
   }

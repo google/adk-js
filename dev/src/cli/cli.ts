@@ -113,6 +113,8 @@ function getLogLevelFromOptions(
   },
   command?: Command,
 ): LogLevel {
+  // `Object.hasOwn` guards against `Object.prototype` keys while `??` /
+  // explicit lookup preserves `LogLevel.DEBUG` (0) for `--log-level debug`.
   const normalizedLevel = resolveLogLevelName(options, command).toLowerCase();
   return Object.hasOwn(LOG_LEVEL_MAP, normalizedLevel)
     ? LOG_LEVEL_MAP[normalizedLevel]
@@ -303,7 +305,7 @@ export function getMemoryServiceFromOptions(
 }
 
 /**
- * Builds the GCS eval managers that `--eval_storage_uri` names, or returns
+ * Builds the GCS eval managers that `--eval-storage-uri` names, or returns
  * `undefined` when the option is not set.
  */
 async function getEvalManagersFromOptions(options: {
@@ -446,7 +448,7 @@ function getBoolean(option?: string | boolean): boolean {
 }
 
 /**
- * Splits the comma-separated --allowed_hosts value into a list, dropping
+ * Splits the comma-separated --allowed-hosts value into a list, dropping
  * empty/whitespace-only entries. An unset or empty option yields undefined
  * rather than [], so it composes with ServerOptions.allowedHosts?: string[]
  * without callers needing to special-case "no value provided".
@@ -636,13 +638,13 @@ const ORIGINS_OPTION = new Option(
 const ALLOWED_HOSTS_OPTION = new Option(
   '--allowed-hosts, --allowed_hosts <string>',
   'Optional. Comma-separated list of additional Host header values the ' +
-    'DNS-rebinding guard accepts, independent of --allow_origins. Use ' +
+    'DNS-rebinding guard accepts, independent of --allow-origins. Use ' +
     'this to widen the guard for a reverse proxy in front of a ' +
-    'loopback-bound server without opening --allow_origins to "*".',
+    'loopback-bound server without opening --allow-origins to "*".',
 ).default('');
 const VERBOSE_OPTION = new Option(
   '-v, --verbose',
-  'Optional. Log at debug level. Shorthand for --log_level debug',
+  'Optional. Log at debug level. Shorthand for --log-level debug',
 ).default(false);
 const LOG_LEVEL_OPTION = new Option(
   '--log-level, --log_level <string>',
@@ -650,7 +652,7 @@ const LOG_LEVEL_OPTION = new Option(
 ).default('info');
 const SESSION_SERVICE_URI_OPTION = new Option(
   '--session-service-uri, --session_service_uri <string>',
-  'Optional. The URI of the session service. Supported URIs: agentengine://<agent_engine> for Agent Engine session service, memory:// for in-memory session service.',
+  'Optional. The URI of the session service. Supported URIs: agentengine://<agent-engine-id> for Agent Engine session service, memory:// for in-memory session service.',
 );
 const ARTIFACT_SERVICE_URI_OPTION = new Option(
   '--artifact-service-uri, --artifact_service_uri <string>',
@@ -658,11 +660,11 @@ const ARTIFACT_SERVICE_URI_OPTION = new Option(
 );
 const MEMORY_SERVICE_URI_OPTION = new Option(
   '--memory-service-uri, --memory_service_uri <string>',
-  'Optional. The URI of the memory service. Supported URIs: rag://<rag_corpus_id> for Vertex AI RAG memory service, agentengine://<agent_engine> for Agent Engine memory service, memory:// for in-memory.',
+  'Optional. The URI of the memory service. Supported URIs: rag://<rag-corpus-id> for Vertex AI RAG memory service, agentengine://<agent-engine-id> for Agent Engine memory service, memory:// for in-memory.',
 );
 
 /**
- * Adds ADK services options (--session_service_uri, --artifact_service_uri, --memory_service_uri) to a command.
+ * Adds ADK services options (--session-service-uri, --artifact-service-uri, --memory-service-uri) to a command.
  * @param cmd The command to configure.
  * @returns The configured command.
  */
@@ -696,11 +698,11 @@ const A2A_OPTION = new Option(
 ).default(false);
 const A2A_AUTH_TOKEN_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the A2A surface. Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_A2A_AUTH_TOKEN environment variable. If unset, falls back to --auth_token / ADK_AUTH_TOKEN when configured.',
+  'Optional. Shared bearer token used to authenticate the A2A surface. Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_A2A_AUTH_TOKEN environment variable. If unset, falls back to --auth-token / ADK_AUTH_TOKEN when configured.',
 );
 const AUTH_TOKEN_OPTION = new Option(
   '--auth-token, --auth_token <string>',
-  'Optional. Shared bearer token used to authenticate incoming HTTP API requests (and A2A requests when --a2a_auth_token is unset). Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_AUTH_TOKEN environment variable. Note: the bundled dev UI does not send bearer tokens, so adk web --auth_token is meant for API clients only.',
+  'Optional. Shared bearer token used to authenticate incoming HTTP API requests (and A2A requests when --a2a-auth-token is unset). Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_AUTH_TOKEN environment variable. Note: the bundled dev UI does not send bearer tokens, so adk web --auth-token is meant for API clients only.',
 );
 const ALLOW_UNAUTHENTICATED_API_OPTION = new Option(
   '--allow-unauthenticated-api, --allow_unauthenticated_api',
@@ -712,15 +714,15 @@ const ENABLE_DEV_ROUTES_OPTION = new Option(
 ).default(false);
 const A2A_AUTH_TOKEN_DEPLOY_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". Sent as ADK_A2A_AUTH_TOKEN (via Cloud Run environment variables or a Kubernetes Secret on GKE) and never written into the image. If unset, falls back to --auth_token / ADK_AUTH_TOKEN when configured.',
+  'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". Sent as ADK_A2A_AUTH_TOKEN (via Cloud Run environment variables or a Kubernetes Secret on GKE) and never written into the image. If unset, falls back to --auth-token / ADK_AUTH_TOKEN when configured.',
 );
 const AUTH_TOKEN_DEPLOY_OPTION = new Option(
   '--auth-token, --auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the deployed HTTP API (and A2A when --a2a_auth_token is unset). Sent as ADK_AUTH_TOKEN via runtime configuration and never written into the image.',
+  'Optional. Shared bearer token used to authenticate the deployed HTTP API (and A2A when --a2a-auth-token is unset). Sent as ADK_AUTH_TOKEN via runtime configuration and never written into the image.',
 );
 const AUTH_TOKEN_SECRET_DEPLOY_OPTION = new Option(
   '--auth-token-secret, --auth_token_secret <secret:version>',
-  'Optional. Secret Manager reference (<secret>:<version> or projects/<project>/secrets/<secret>:<version>) mounted as ADK_AUTH_TOKEN on Cloud Run via --update-secrets. If the service previously set ADK_AUTH_TOKEN via --auth_token, remove that environment variable first (gcloud run services update <service> --remove-env-vars=ADK_AUTH_TOKEN) before switching.',
+  'Optional. Secret Manager reference (<secret>:<version> or projects/<project>/secrets/<secret>:<version>) mounted as ADK_AUTH_TOKEN on Cloud Run via --update-secrets. If the service previously set ADK_AUTH_TOKEN via --auth-token, remove that environment variable first (gcloud run services update <service> --remove-env-vars=ADK_AUTH_TOKEN) before switching.',
 );
 const AUTH_TOKEN_SECRET_NAME_DEPLOY_OPTION = new Option(
   '--auth-token-secret-name, --auth_token_secret_name <string>',
@@ -755,7 +757,7 @@ export const REGION_AGENT_ENGINE_DEPLOY_OPTION = new Option(
 );
 export const ADK_VERSION_OPTION = new Option(
   '--adk-version, --adk_version [string]',
-  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image. Must support the server flags emitted by this CLI (such as --allow_unauthenticated_api, injected by default on agent_engine without ADK_AUTH_TOKEN).',
+  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image. Must support the server flags emitted by this CLI (such as --allow-unauthenticated-api, injected by default on agent_engine without ADK_AUTH_TOKEN).',
 ).default(version, `${version}, this CLI's version`);
 export const WITH_UI_OPTION = new Option(
   '--with-ui, --with_ui [boolean]',
@@ -775,7 +777,7 @@ export const REPOSITORY_DEPLOY_OPTION = new Option(
 );
 export const STAGING_BUCKET_DEPLOY_OPTION = new Option(
   '--staging-bucket, --staging_bucket [string]',
-  'Optional. Google Cloud Storage bucket name (no gs:// prefix) used for deployment staging. Cloud Build logs are written to gs://<staging_bucket>/logs. If not set, gs://<project>_cloudbuild/logs is used.',
+  'Optional. Google Cloud Storage bucket name (no gs:// prefix) used for deployment staging. Cloud Build logs are written to gs://<staging-bucket>/logs. If not set, gs://<project>_cloudbuild/logs is used.',
 );
 export const AGENT_ENGINE_ID_OPTION = new Option(
   '--agent-engine-id, --agent_engine_id [id]',
@@ -1011,7 +1013,7 @@ export function createProgram(): Command {
     )
     .option(
       '--session-id, --session_id <string>',
-      'Optional. The session ID to save the session to on exit when --save_session is set to true. User will be prompted to enter a session ID if not set.',
+      'Optional. The session ID to save the session to on exit when --save-session is set to true. User will be prompted to enter a session ID if not set.',
     )
     .option(
       '--replay <string>',
@@ -1019,7 +1021,7 @@ export function createProgram(): Command {
     )
     .option(
       '--resume <string>',
-      'The json file that contains a previously saved session (by --save_session option). The previous session will be re-displayed. And user can continue to interact with the agent.',
+      'The json file that contains a previously saved session (by --save-session option). The previous session will be re-displayed. And user can continue to interact with the agent.',
     )
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
@@ -1080,7 +1082,7 @@ export function createProgram(): Command {
         'and IDs is not allowed), each optionally followed by ' +
         ':eval_1,eval_2. Existing files take precedence over eval set IDs ' +
         'with the same name; otherwise values are read from local storage ' +
-        'or the --eval_storage_uri bucket.',
+        'or the --eval-storage-uri bucket.',
     )
     .option(
       '--config-file-path, --config_file_path <string>',
