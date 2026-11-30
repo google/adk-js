@@ -35,7 +35,7 @@ vi.mock('../../src/runner/runner.js', async (importOriginal) => {
     await importOriginal<typeof import('../../src/runner/runner.js')>();
   return {
     ...actual,
-    Runner: vi.fn().mockImplementation(function (config) {
+    Runner: vi.fn(function (config) {
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -43,6 +43,10 @@ vi.mock('../../src/runner/runner.js', async (importOriginal) => {
       };
     }),
   };
+});
+
+afterEach(() => {
+  vi.mocked(Runner).mockReset();
 });
 
 describe('AgentTool', () => {
