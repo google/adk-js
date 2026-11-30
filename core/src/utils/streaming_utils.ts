@@ -71,13 +71,10 @@ class ProgressiveStrategy implements StreamingStrategy {
   }
 
   private getArgumentPath(jsonPath: string): Array<string | number> {
-    const path = jsonPath.startsWith('$.')
-      ? jsonPath.slice(2)
-      : jsonPath.startsWith('$')
-        ? jsonPath.slice(1)
-        : jsonPath;
+    // Keep dots for validation; only the optional root marker is removed.
+    const path = jsonPath.startsWith('$') ? jsonPath.slice(1) : jsonPath;
     const tokens =
-      /\[\s*(\d+)\s*\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|\.?((?:[^.[\]\\]|\\.)+)/g;
+      /\[\s*(\d+)\s*\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|(?:^|\.)((?:[^.[\]\\]|\\.)+)/g;
     const unescape = (value: string) =>
       value.replace(
         /\\u([0-9a-fA-F]{4})|\\(.)/g,
@@ -96,15 +93,22 @@ class ProgressiveStrategy implements StreamingStrategy {
         },
       );
     const parts: Array<string | number> = [];
+    let expectedOffset = 0;
     for (const match of path.matchAll(tokens)) {
-      if (parts.length === MAX_ARGUMENT_PATH_DEPTH) return [];
+      if (
+        match.index !== expectedOffset ||
+        parts.length === MAX_ARGUMENT_PATH_DEPTH
+      ) {
+        return [];
+      }
+      expectedOffset += match[0].length;
       parts.push(
         match[1] !== undefined
           ? Number(match[1])
           : unescape(match[2] ?? match[3] ?? match[4]),
       );
     }
-    return parts;
+    return expectedOffset === path.length ? parts : [];
   }
 
   private getValueFromPartialArg(

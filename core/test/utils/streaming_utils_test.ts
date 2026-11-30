@@ -558,6 +558,27 @@ describe('GeminiStreamingResponseAggregator', () => {
         },
       },
       {
+        name: 'relative paths with and without a leading dot',
+        partialArgs: [
+          {jsonPath: 'items[0]', stringValue: 'first'},
+          {jsonPath: '.items[1]', stringValue: 'second'},
+        ],
+        expected: {items: ['first', 'second']},
+      },
+      {
+        name: 'quoted fields containing empty names and path punctuation',
+        partialArgs: [
+          {jsonPath: "$[''][0]", stringValue: 'empty'},
+          {jsonPath: "$['bracket[0].name'][0]", stringValue: 'punctuation'},
+          {jsonPath: String.raw`$["quote\"name"][0]`, stringValue: 'quote'},
+        ],
+        expected: {
+          '': ['empty'],
+          'bracket[0].name': ['punctuation'],
+          'quote"name': ['quote'],
+        },
+      },
+      {
         name: 'falsy primitive array values',
         partialArgs: [
           {jsonPath: '$.items[0]', numberValue: 0},
@@ -610,6 +631,52 @@ describe('GeminiStreamingResponseAggregator', () => {
       'should aggregate $name',
       async ({partialArgs, expected}) => {
         expect(await aggregateArguments([partialArgs])).toEqual(expected);
+      },
+    );
+
+    it.each([
+      '$.items[-1]',
+      '$.items[1.5]',
+      '$.items[one]',
+      '$.items[',
+      '$.items[]',
+      '$.items[0',
+      '$.items[0]]',
+      "$.items['name]",
+      '$.items["name]',
+      '$.items[0].',
+      '$.items..name',
+      '$..items[0]',
+      '$.items.[0]',
+      '$.items[0]name',
+      "$['items']name",
+      '$.items[0]\\',
+      '$.items[0].[1]',
+      '$.items[0][1.5]',
+    ])('should ignore malformed argument path %s', async (jsonPath) => {
+      expect(
+        await aggregateArguments([[{jsonPath, stringValue: 'ignored'}]]),
+      ).toEqual({});
+    });
+
+    it.each(['$.items[-1]', '$.items[1.5]'])(
+      'should preserve valid array updates around malformed path %s',
+      async (jsonPath) => {
+        const invalid = {jsonPath, stringValue: 'ignored'};
+        const valid = {jsonPath: '$.items[0]', stringValue: 'first'};
+        expect(await aggregateArguments([[invalid, valid]])).toEqual({
+          items: ['first'],
+        });
+        expect(await aggregateArguments([[invalid], [valid]])).toEqual({
+          items: ['first'],
+        });
+        expect(
+          await aggregateArguments([
+            [valid],
+            [invalid],
+            [{...valid, stringValue: ' second'}],
+          ]),
+        ).toEqual({items: ['first second']});
       },
     );
 
