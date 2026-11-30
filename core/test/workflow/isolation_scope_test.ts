@@ -117,6 +117,34 @@ describe('isolation scope — content filtering', () => {
     expect(textsOf(turn)).toEqual(['child prompt']);
   });
 
+  it('still falls back to predecessor node events when currentNodePath has no own turn start', () => {
+    const predecessorEvents = [
+      userEvent('who are you'),
+      createEvent({
+        author: 'classify_input',
+        invocationId: 'inv-1',
+        nodeInfo: {path: 'root_agent.classify_input'},
+        content: {
+          role: 'model',
+          parts: [{text: '{"category": "question"}'}],
+        },
+      }),
+    ];
+
+    const turn = getCurrentTurnContents(
+      predecessorEvents,
+      'answer_question',
+      undefined,
+      undefined,
+      false,
+      'root_agent.answer_question',
+    );
+    expect(textsOf(turn)).toEqual([
+      'For context:',
+      '[classify_input] said: {"category": "question"}',
+    ]);
+  });
+
   it('keeps injected nodeInput user events private to their owning node path', () => {
     const nodeEvents = [
       userEvent('root prompt'),

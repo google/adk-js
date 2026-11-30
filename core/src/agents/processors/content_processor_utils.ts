@@ -215,9 +215,10 @@ function isTurnStartEvent(event: Event, agentName: string): boolean {
 /**
  * Narrows session events to those eligible for the current turn when
  * `includeContents` is `'none'`:
- * - When `currentNodePath` is set, excludes events tagged with a node path
- *   outside `currentNodePath` (such as a parent orchestrator or sibling node
- *   yielding concurrently).
+ * - When `currentNodePath` is set and a visible turn-starting event exists
+ *   inside `currentNodePath` (such as a workflow node's injected `nodeInput`
+ *   user turn), excludes events from outside `currentNodePath` appended after
+ *   it (such as a parent orchestrator or sibling node yielding concurrently).
  * - When `currentIsolationScope` is set and a visible turn-starting event
  *   exists inside that scope, excludes unscoped foreign-agent events appended
  *   after it so concurrent ambient events cannot hijack the turn anchor or leak
@@ -230,11 +231,35 @@ function filterCurrentTurnEvents(
   currentIsolationScope?: string,
   currentNodePath?: string,
 ): Event[] {
-  let filtered = currentNodePath
-    ? events.filter((event) =>
-        isNodePathIncluded(currentNodePath, event.nodeInfo?.path),
-      )
-    : events;
+  let filtered = events;
+
+  if (currentNodePath) {
+    let latestNodeTurnStart = -1;
+    for (let i = filtered.length - 1; i >= 0; i--) {
+      const event = filtered[i];
+      if (
+        event.nodeInfo?.path &&
+        isNodePathIncluded(currentNodePath, event.nodeInfo.path) &&
+        shouldIncludeEventInContext(
+          event,
+          currentBranch,
+          currentIsolationScope,
+          currentNodePath,
+        ) &&
+        isTurnStartEvent(event, agentName)
+      ) {
+        latestNodeTurnStart = i;
+        break;
+      }
+    }
+    if (latestNodeTurnStart !== -1) {
+      filtered = filtered.filter(
+        (event, index) =>
+          index <= latestNodeTurnStart ||
+          isNodePathIncluded(currentNodePath, event.nodeInfo?.path),
+      );
+    }
+  }
 
   if (currentIsolationScope !== undefined) {
     let latestScopedTurnStart = -1;
