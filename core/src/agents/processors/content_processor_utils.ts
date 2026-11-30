@@ -56,6 +56,7 @@ export function removeClientFunctionCallId(content: Content): void {
  * @param currentIsolationScope The isolation scope of the current node, if any.
  * @param preserveFunctionCallIds Whether to preserve client-generated
  *     `adk-*` function call and response IDs instead of stripping them.
+ * @param currentNodePath The dotted path of the current workflow node, if any.
  *
  * @returns A list of processed contents.
  */
@@ -65,6 +66,7 @@ export function getContents(
   currentBranch?: string,
   currentIsolationScope?: string,
   preserveFunctionCallIds = false,
+  currentNodePath?: string,
 ): Content[] {
   const filteredEvents: Event[] = [];
 
@@ -78,7 +80,12 @@ export function getContents(
     }
 
     if (
-      !shouldIncludeEventInContext(event, currentBranch, currentIsolationScope)
+      !shouldIncludeEventInContext(
+        event,
+        currentBranch,
+        currentIsolationScope,
+        currentNodePath,
+      )
     ) {
       continue;
     }
@@ -108,8 +115,26 @@ export function getContents(
 }
 
 /**
+ * Whether an event's node path is empty, matches `currentNodePath`, or lies
+ * strictly inside `currentNodePath`'s subtree.
+ */
+function isNodePathIncluded(
+  currentNodePath: string,
+  eventNodePath?: string,
+): boolean {
+  if (!eventNodePath) {
+    return true;
+  }
+  return (
+    eventNodePath === currentNodePath ||
+    eventNodePath.startsWith(`${currentNodePath}.`)
+  );
+}
+
+/**
  * Whether an event may appear in an LLM request at all: it carries content,
- * belongs to the current branch and isolation scope, and is not an internal
+ * belongs to the current branch and isolation scope, is not another workflow
+ * node's injected `nodeInput` user turn, and is not an internal
  * auth/confirmation event.
  *
  * Shared by {@link getContents} and {@link getCurrentTurnContents} so the scan
@@ -121,6 +146,7 @@ function shouldIncludeEventInContext(
   event: Event,
   currentBranch?: string,
   currentIsolationScope?: string,
+  currentNodePath?: string,
 ): boolean {
   if (!event.content?.role || event.content.parts?.[0]?.text === '') {
     return false;
@@ -133,6 +159,17 @@ function shouldIncludeEventInContext(
     return false;
   }
   if (!isEventVisibleInIsolationScope(event, currentIsolationScope)) {
+    return false;
+  }
+  // Keep a workflow node's injected `nodeInput` user turn private to that exact
+  // node so concurrent siblings, ancestors, or non-workflow agents never see
+  // another node's temporary prompt.
+  if (
+    event.author === 'user' &&
+    getFunctionResponses(event).length === 0 &&
+    event.nodeInfo?.path &&
+    event.nodeInfo.path !== currentNodePath
+  ) {
     return false;
   }
   return (
@@ -166,6 +203,70 @@ function isRequestInputEvent(event: Event): boolean {
   return false;
 }
 
+/** Whether `event` can anchor the start of a current-turn slice. */
+function isTurnStartEvent(event: Event, agentName: string): boolean {
+  return (
+    event.author === 'user' ||
+    (isEventFromAnotherAgent(agentName, event) &&
+      Boolean(event.content?.parts?.some(isVisibleForeignPart)))
+  );
+}
+
+/**
+ * Narrows session events to those eligible for the current turn when
+ * `includeContents` is `'none'`:
+ * - When `currentNodePath` is set, excludes events tagged with a node path
+ *   outside `currentNodePath` (such as a parent orchestrator or sibling node
+ *   yielding concurrently).
+ * - When `currentIsolationScope` is set and a visible turn-starting event
+ *   exists inside that scope, excludes unscoped foreign-agent events appended
+ *   after it so concurrent ambient events cannot hijack the turn anchor or leak
+ *   into the isolated agent's request.
+ */
+function filterCurrentTurnEvents(
+  events: Event[],
+  agentName: string,
+  currentBranch?: string,
+  currentIsolationScope?: string,
+  currentNodePath?: string,
+): Event[] {
+  let filtered = currentNodePath
+    ? events.filter((event) =>
+        isNodePathIncluded(currentNodePath, event.nodeInfo?.path),
+      )
+    : events;
+
+  if (currentIsolationScope !== undefined) {
+    let latestScopedTurnStart = -1;
+    for (let i = filtered.length - 1; i >= 0; i--) {
+      const event = filtered[i];
+      if (
+        event.isolationScope === currentIsolationScope &&
+        shouldIncludeEventInContext(
+          event,
+          currentBranch,
+          currentIsolationScope,
+          currentNodePath,
+        ) &&
+        isTurnStartEvent(event, agentName)
+      ) {
+        latestScopedTurnStart = i;
+        break;
+      }
+    }
+    if (latestScopedTurnStart !== -1) {
+      filtered = filtered.filter(
+        (event, index) =>
+          index <= latestScopedTurnStart ||
+          event.isolationScope === currentIsolationScope ||
+          !isEventFromAnotherAgent(agentName, event),
+      );
+    }
+  }
+
+  return filtered;
+}
+
 /**
  * Get contents for the current turn only (no conversation history).
  *
@@ -180,6 +281,10 @@ function isRequestInputEvent(event: Event): boolean {
  * @param events A list of all session events.
  * @param agentName The name of the agent.
  * @param currentBranch The current branch of the agent.
+ * @param currentIsolationScope The isolation scope of the current node, if any.
+ * @param preserveFunctionCallIds Whether to preserve client-generated
+ *     `adk-*` function call and response IDs instead of stripping them.
+ * @param currentNodePath The dotted path of the current workflow node, if any.
  *
  * @returns A list of contents for the current turn only, preserving context
  *     needed for proper tool execution while excluding conversation history.
@@ -190,26 +295,37 @@ export function getCurrentTurnContents(
   currentBranch?: string,
   currentIsolationScope?: string,
   preserveFunctionCallIds = false,
+  currentNodePath?: string,
 ): Content[] {
+  const scopedEvents = filterCurrentTurnEvents(
+    events,
+    agentName,
+    currentBranch,
+    currentIsolationScope,
+    currentNodePath,
+  );
+
   // Find the latest event that starts the current turn and process from there.
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
+  for (let i = scopedEvents.length - 1; i >= 0; i--) {
+    const event = scopedEvents[i];
     if (
-      !shouldIncludeEventInContext(event, currentBranch, currentIsolationScope)
+      !shouldIncludeEventInContext(
+        event,
+        currentBranch,
+        currentIsolationScope,
+        currentNodePath,
+      )
     ) {
       continue;
     }
-    if (
-      event.author === 'user' ||
-      (isEventFromAnotherAgent(agentName, event) &&
-        event.content!.parts?.some(isVisibleForeignPart))
-    ) {
+    if (isTurnStartEvent(event, agentName)) {
       return getContents(
-        events.slice(turnStart(events, i)),
+        scopedEvents.slice(turnStart(scopedEvents, i)),
         agentName,
         currentBranch,
         currentIsolationScope,
         preserveFunctionCallIds,
+        currentNodePath,
       );
     }
   }

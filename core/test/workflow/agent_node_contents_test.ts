@@ -13,6 +13,7 @@
  */
 
 import {describe, expect, it} from 'vitest';
+import {z} from 'zod/v4';
 import {LlmAgent} from '../../src/agents/llm_agent.js';
 import {createEvent, Event} from '../../src/events/event.js';
 import {BaseLlm} from '../../src/models/base_llm.js';
@@ -22,9 +23,11 @@ import type {LlmResponse} from '../../src/models/llm_response.js';
 import {LLMRegistry} from '../../src/models/registry.js';
 import {Runner} from '../../src/runner/runner.js';
 import {InMemorySessionService} from '../../src/sessions/in_memory_session_service.js';
+import {FunctionTool} from '../../src/tools/function_tool.js';
 import {AsyncQueue} from '../../src/utils/async_queue.js';
 import {node} from '../../src/workflow/node.js';
 import {NodeContext} from '../../src/workflow/node_context.js';
+import {FunctionNode} from '../../src/workflow/nodes/function_node.js';
 import {Workflow} from '../../src/workflow/workflow.js';
 import {createIc} from './test_helpers.js';
 
@@ -161,5 +164,271 @@ describe('LlmAgent as a workflow node — request contents', () => {
 
     expect(agent.includeContents).toBe('default');
     expect(texts(requests[0])).toContain('hello');
+  });
+
+  it('keeps nodeInput when a parent FunctionNode yields concurrently', async () => {
+    requests.length = 0;
+    const child = new LlmAgent({
+      name: 'child_worker',
+      model: 'capture-1',
+      mode: 'single_turn',
+      includeContents: 'none',
+      isolationScope: true,
+      instruction: 'answer',
+      beforeAgentCallback: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return undefined;
+      },
+    });
+    const orchestrator = new FunctionNode('orchestrator', async function* (
+      ctx: NodeContext,
+    ) {
+      const childPromise = ctx.runNode(child, 'Analyze quarterly revenue', {
+        useSubBranch: true,
+      });
+      yield createEvent({
+        author: 'orchestrator',
+        content: {role: 'model', parts: [{text: 'Checking status...'}]},
+      });
+      const result = await childPromise;
+      yield result.output;
+    });
+    const wf = new Workflow({name: 'wf', edges: [['START', orchestrator]]});
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'app',
+      userId: 'u1',
+    });
+    const runner = new Runner({appName: 'app', agent: wf, sessionService});
+
+    for await (const _event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
+    })) {
+      // drain
+    }
+
+    expect(requests).toHaveLength(1);
+    expect(texts(requests[0])).toEqual(['Analyze quarterly revenue']);
+  });
+
+  it('keeps nodeInput when a parent emits via ctx.emit concurrently', async () => {
+    requests.length = 0;
+    const child = new LlmAgent({
+      name: 'child_worker',
+      model: 'capture-1',
+      mode: 'single_turn',
+      includeContents: 'none',
+      isolationScope: true,
+      instruction: 'answer',
+      beforeAgentCallback: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return undefined;
+      },
+    });
+    const orchestrator = new FunctionNode(
+      'orchestrator',
+      async (ctx: NodeContext) => {
+        const childPromise = ctx.runNode(child, 'Direct emit prompt', {
+          useSubBranch: true,
+        });
+        ctx.emit(
+          createEvent({
+            author: 'orchestrator',
+            content: {role: 'model', parts: [{text: 'Emitted status...'}]},
+          }),
+        );
+        const result = await childPromise;
+        return result.output;
+      },
+    );
+    const wf = new Workflow({name: 'wf', edges: [['START', orchestrator]]});
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'app',
+      userId: 'u1',
+    });
+    const runner = new Runner({appName: 'app', agent: wf, sessionService});
+
+    for await (const _event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
+    })) {
+      // drain
+    }
+
+    expect(requests).toHaveLength(1);
+    expect(texts(requests[0])).toEqual(['Direct emit prompt']);
+  });
+
+  it('isolates prompts across concurrent fan-out children and parent yields', async () => {
+    requests.length = 0;
+    const child = new LlmAgent({
+      name: 'fan_worker',
+      model: 'capture-1',
+      mode: 'single_turn',
+      includeContents: 'none',
+      isolationScope: true,
+      instruction: 'answer',
+      beforeAgentCallback: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        return undefined;
+      },
+    });
+    const orchestrator = new FunctionNode('orchestrator', async function* (
+      ctx: NodeContext,
+    ) {
+      const p1 = ctx.runNode(child, 'Prompt Alpha', {useSubBranch: true});
+      const p2 = ctx.runNode(child, 'Prompt Beta', {useSubBranch: true});
+      yield createEvent({
+        author: 'orchestrator',
+        content: {role: 'model', parts: [{text: 'Fanned out work'}]},
+      });
+      const [r1, r2] = await Promise.all([p1, p2]);
+      yield `${r1.output}:${r2.output}`;
+    });
+    const wf = new Workflow({name: 'wf', edges: [['START', orchestrator]]});
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'app',
+      userId: 'u1',
+    });
+    const runner = new Runner({appName: 'app', agent: wf, sessionService});
+
+    for await (const _event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
+    })) {
+      // drain
+    }
+
+    expect(requests).toHaveLength(2);
+    expect(requests.map((r) => texts(r)).sort()).toEqual([
+      ['Prompt Alpha'],
+      ['Prompt Beta'],
+    ]);
+  });
+
+  it('preserves nodeInput and tool exchange when parent yields during tool execution', async () => {
+    let signalToolStarted!: () => void;
+    const toolStarted = new Promise<void>((resolve) => {
+      signalToolStarted = resolve;
+    });
+    let releaseTool!: () => void;
+    const allowToolFinish = new Promise<void>((resolve) => {
+      releaseTool = resolve;
+    });
+
+    const toolRequests: LlmRequest[] = [];
+    let callCount = 0;
+    class ToolStepLlm extends BaseLlm {
+      constructor() {
+        super({model: 'tool-step-llm'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        toolRequests.push(
+          structuredClone({contents: llmRequest.contents}) as LlmRequest,
+        );
+        callCount++;
+        if (callCount === 1) {
+          yield {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-1',
+                    name: 'lookup_metric',
+                    args: {name: 'mrr'},
+                  },
+                },
+              ],
+            },
+          } as LlmResponse;
+          return;
+        }
+        yield {
+          content: {role: 'model', parts: [{text: 'MRR is 42'}]},
+        } as LlmResponse;
+      }
+
+      override connect(): Promise<BaseLlmConnection> {
+        throw new Error('not supported');
+      }
+    }
+
+    const lookupTool = new FunctionTool({
+      name: 'lookup_metric',
+      description: 'Look up a metric',
+      parameters: z.object({name: z.string()}),
+      execute: async ({name}) => {
+        signalToolStarted();
+        await allowToolFinish;
+        return {value: `${name}:42`};
+      },
+    });
+
+    const child = new LlmAgent({
+      name: 'metric_worker',
+      model: new ToolStepLlm(),
+      mode: 'single_turn',
+      includeContents: 'none',
+      isolationScope: true,
+      tools: [lookupTool],
+    });
+
+    const orchestrator = new FunctionNode('orchestrator', async function* (
+      ctx: NodeContext,
+    ) {
+      const childPromise = ctx.runNode(child, 'Fetch MRR metric', {
+        useSubBranch: true,
+      });
+      await toolStarted;
+      yield createEvent({
+        author: 'orchestrator',
+        content: {
+          role: 'model',
+          parts: [{text: 'Still fetching metrics...'}],
+        },
+      });
+      releaseTool();
+      const result = await childPromise;
+      yield result.output;
+    });
+
+    const wf = new Workflow({name: 'wf', edges: [['START', orchestrator]]});
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'app',
+      userId: 'u1',
+    });
+    const runner = new Runner({appName: 'app', agent: wf, sessionService});
+
+    for await (const _event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
+    })) {
+      // drain
+    }
+
+    expect(toolRequests).toHaveLength(2);
+    expect(texts(toolRequests[0])).toEqual(['Fetch MRR metric']);
+    expect(toolRequests[1].contents).toHaveLength(3);
+    expect(toolRequests[1].contents[0].parts?.[0].text).toBe(
+      'Fetch MRR metric',
+    );
+    expect(toolRequests[1].contents[1].parts?.[0].functionCall?.name).toBe(
+      'lookup_metric',
+    );
+    expect(toolRequests[1].contents[2].parts?.[0].functionResponse?.name).toBe(
+      'lookup_metric',
+    );
   });
 });

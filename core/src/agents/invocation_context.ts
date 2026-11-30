@@ -56,6 +56,8 @@ export interface InvocationContextParams {
   abortSignal?: AbortSignal;
   workflowInstructionScope?: WorkflowInstructionScope;
   isolationScope?: string;
+  /** Workflow: dotted node path of the running workflow node, if any. */
+  nodePath?: string;
   /** Nesting depth of node-as-tool executions; used to bound recursion. */
   nodeToolDepth?: number;
   liveRequestQueue?: LiveRequestQueue;
@@ -280,6 +282,12 @@ export class InvocationContext {
   isolationScope?: string;
 
   /**
+   * Workflow: dotted path of the workflow node running this context (for
+   * example, `wf.orchestrator.child@1`), if executing as a workflow node.
+   */
+  nodePath?: string;
+
+  /**
    * Nesting depth of node-as-tool ({@link NodeTool}) executions in this
    * invocation. Incremented each time a node runs as a tool (via a depth+1
    * clone), so `NodeTool` can bound `node -> tool -> node` recursion.
@@ -325,6 +333,7 @@ export class InvocationContext {
     this.abortSignal = params.abortSignal;
     this.workflowInstructionScope = params.workflowInstructionScope;
     this.isolationScope = params.isolationScope;
+    this.nodePath = params.nodePath;
     this.nodeToolDepth = params.nodeToolDepth ?? 0;
     this.a2aMetadata = params.a2aMetadata;
     // Inherit the parent invocation's cost manager when one is available.

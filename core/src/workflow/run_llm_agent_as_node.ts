@@ -58,10 +58,14 @@ export async function* runLlmAgentAsNode(
     ? undefined
     : pushNodeInputAsUserTurn(ctx, nodeInput);
 
-  const agentIc = withWorkflowInstructionScope(ctx.getInvocationContext(), {
-    input: nodeInput,
-    outputsByNode: collectPredecessorOutputs(ctx),
-  });
+  const agentIc = withWorkflowInstructionScope(
+    ctx.getInvocationContext(),
+    {
+      input: nodeInput,
+      outputsByNode: collectPredecessorOutputs(ctx),
+    },
+    ctx.nodePath || undefined,
+  );
 
   if (isTaskMode) {
     yield* runTaskMode(ctx, agentIc, agent);
@@ -90,6 +94,7 @@ function pushNodeInputAsUserTurn(
     invocationId: ctx.invocationId,
     branch: ctx.branch,
     content: toUserContent(nodeInput),
+    ...(ctx.nodePath ? {nodeInfo: {path: ctx.nodePath}} : {}),
   });
   if (ctx.isolationScope !== undefined) {
     userEvent.isolationScope = ctx.isolationScope;
@@ -202,8 +207,12 @@ function maybeSetOutput(agent: LlmAgent, event: Event): void {
 function withWorkflowInstructionScope(
   ic: InvocationContext,
   scope: WorkflowInstructionScope,
+  nodePath?: string,
 ): InvocationContext {
-  return ic.clone({workflowInstructionScope: scope});
+  return ic.clone({
+    workflowInstructionScope: scope,
+    ...(nodePath !== undefined ? {nodePath} : {}),
+  });
 }
 
 /**
