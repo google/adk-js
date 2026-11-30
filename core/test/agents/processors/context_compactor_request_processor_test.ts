@@ -91,8 +91,13 @@ describe('ContextCompactorRequestProcessor', () => {
       runBeforeContextCompaction: vi.fn().mockResolvedValue(undefined),
       runAfterContextCompaction: vi.fn().mockResolvedValue(undefined),
     };
+    const events = [
+      {author: 'user', content: {role: 'user', parts: [{text: 'question'}]}},
+      {author: 'agent', content: {role: 'model', parts: [{text: 'answer'}]}},
+    ];
+    const eventsBefore = structuredClone(events);
     const mockCtx = {
-      session: {events: []},
+      session: {events},
       pluginManager: mockPluginManager,
     } as unknown as InvocationContext;
     const error = new Error('429 RESOURCE_EXHAUSTED');
@@ -109,6 +114,7 @@ describe('ContextCompactorRequestProcessor', () => {
     }
 
     expect(yielded).toEqual([]);
+    expect(mockCtx.session.events).toEqual(eventsBefore);
     expect(mockPluginManager.runAfterContextCompaction).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(
       'Context compaction failed; continuing with the uncompacted history.',
@@ -149,13 +155,21 @@ describe('ContextCompactorRequestProcessor', () => {
   it('answers the turn when the summarizer model call fails', async () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     class StubLlm extends BaseLlm {
+      readonly requests: string[][] = [];
       constructor(private readonly fail: boolean) {
         super({model: fail ? 'summarizer' : 'agent'});
       }
-      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+      async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
         if (this.fail) {
           throw new Error('429 RESOURCE_EXHAUSTED');
         }
+        this.requests.push(
+          llmRequest.contents.map((c) =>
+            (c.parts ?? []).map((p) => p.text ?? '').join(''),
+          ),
+        );
         yield {
           content: {role: 'model', parts: [{text: 'an answer'}]},
           usageMetadata: {promptTokenCount: 5000},
@@ -165,10 +179,11 @@ describe('ContextCompactorRequestProcessor', () => {
         throw new Error('not used');
       }
     }
+    const agentLlm = new StubLlm(false);
     const runner = new InMemoryRunner({
       agent: new LlmAgent({
         name: 'assistant',
-        model: new StubLlm(false),
+        model: agentLlm,
         contextCompactors: [
           new TokenBasedContextCompactor({
             tokenThreshold: 1000,
@@ -197,6 +212,12 @@ describe('ContextCompactorRequestProcessor', () => {
     }
 
     expect(replies).toEqual(['an answer', 'an answer']);
+    // The second call still sees the whole first turn.
+    expect(agentLlm.requests.at(-1)).toEqual([
+      'first question',
+      'an answer',
+      'second question',
+    ]);
     expect(warn).toHaveBeenCalledWith(
       'Context compaction failed; continuing with the uncompacted history.',
       expect.objectContaining({message: '429 RESOURCE_EXHAUSTED'}),
