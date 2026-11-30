@@ -2944,7 +2944,7 @@ describe('LlmAgent model callbacks', () => {
     };
     const text = (t: string) => ({role: 'model', parts: [{text: t}]});
     const upperCase = (response: LlmResponse): LlmResponse => ({
-      content: text(response.content!.parts![0].text!.toUpperCase()),
+      content: text(response.content?.parts?.[0]?.text?.toUpperCase() ?? ''),
     });
 
     class UpperCasePlugin extends BasePlugin {
@@ -2968,6 +2968,7 @@ describe('LlmAgent model callbacks', () => {
           {content: text('world'), partial: true},
           {
             content: text('Hello world'),
+            partial: false,
             usageMetadata: usage,
             turnComplete: true,
           },
@@ -2998,7 +2999,8 @@ describe('LlmAgent model callbacks', () => {
         userId: 'user',
         sessionId: session.id,
       });
-      const saved = stored!.events.filter((e) => e.author === 'test_agent');
+      const saved =
+        stored?.events.filter((e) => e.author === 'test_agent') ?? [];
       return {yielded, saved};
     }
 
@@ -3041,6 +3043,21 @@ describe('LlmAgent model callbacks', () => {
         'HELLO WORLD',
       ]);
       expect(saved[0].usageMetadata).toEqual(own);
+    });
+
+    it('keeps partial and turnComplete values the replacement sets', async () => {
+      const {yielded, saved} = await runStreamed(({response}) => ({
+        ...upperCase(response),
+        partial: false,
+        turnComplete: false,
+      }));
+
+      expect(yielded).toEqual([
+        [false, 'HELLO '],
+        [false, 'WORLD'],
+        [false, 'HELLO WORLD'],
+      ]);
+      expect(saved.map((e) => e.turnComplete)).toEqual([false, false, false]);
     });
   });
 
