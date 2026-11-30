@@ -904,6 +904,7 @@ export async function* generateContentViaInteractions(
 
     const aggregatedParts: Part[] = [];
     let finalYielded = false;
+    let failed = false;
     for await (const event of responses) {
       const interactionId = extractStreamInteractionId(event);
       if (interactionId) {
@@ -917,11 +918,13 @@ export async function* generateContentViaInteractions(
       if (!llmResponse) {
         continue;
       }
-      // A completed or requires_action status update and the
-      // interaction.completed event all carry the aggregated parts. Yield
-      // only one final response.
-      if (llmResponse.turnComplete && !llmResponse.errorCode) {
-        if (finalYielded) {
+      if (llmResponse.errorCode) {
+        failed = true;
+      } else if (llmResponse.turnComplete) {
+        // A completed or requires_action status update and the
+        // interaction.completed event all carry the aggregated parts. Yield
+        // only one final response, and none after an error.
+        if (finalYielded || failed) {
           continue;
         }
         finalYielded = true;
@@ -929,7 +932,7 @@ export async function* generateContentViaInteractions(
       yield llmResponse;
     }
 
-    if (!finalYielded && aggregatedParts.length > 0) {
+    if (!finalYielded && !failed && aggregatedParts.length > 0) {
       yield {
         content: {role: 'model', parts: aggregatedParts},
         partial: false,

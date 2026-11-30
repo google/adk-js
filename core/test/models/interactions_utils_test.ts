@@ -2149,7 +2149,12 @@ describe('interactions_utils', () => {
       const responses = [];
       for await (const res of generateContentViaInteractions(
         mockApiClient as any,
-        {model: 'gemini-2.5-flash', contents: []} as any,
+        {
+          model: 'gemini-2.5-flash',
+          contents: [],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
         true,
       )) {
         responses.push(res);
@@ -2258,6 +2263,43 @@ describe('interactions_utils', () => {
         },
       ]);
     });
+
+    it.each([
+      {event_type: 'error', error: {code: 'INTERNAL', message: 'boom'}},
+      {
+        event_type: 'interaction.status_update',
+        status: 'failed',
+        error: {code: 'INTERNAL', message: 'boom'},
+      },
+    ])(
+      'should end with the error when the stream fails after partial parts ($event_type)',
+      async (failure) => {
+        const responses = await streamResponses([
+          {
+            event_type: 'step.delta',
+            index: 0,
+            delta: {type: 'text', text: 'Hi'},
+          },
+          {
+            event_type: 'step.start',
+            index: 1,
+            step: {type: 'function_call', id: 'call-1', name: 'my_tool'},
+          },
+          failure,
+          {event_type: 'interaction.completed'},
+        ]);
+
+        expect(responses.filter((r) => r.turnComplete)).toEqual([
+          {
+            errorCode: 'INTERNAL',
+            errorMessage: 'boom',
+            turnComplete: true,
+            interactionId: undefined,
+          },
+        ]);
+        expect(responses.at(-1)?.errorCode).toBe('INTERNAL');
+      },
+    );
 
     it('should extract interaction ID from interactionId (camelCase) in streaming event', async () => {
       const mockEvents = [
