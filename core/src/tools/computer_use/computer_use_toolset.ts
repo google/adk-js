@@ -73,7 +73,7 @@ const LEGACY_EXCLUSION_NAMES = new Set([
   'wait_5_seconds',
 ]);
 
-const MODERN_EXCLUSION_NAMES = new Set<string>([
+const MODERN_ACTION_NAMES = new Set<string>([
   'click',
   'move',
   'type',
@@ -88,7 +88,7 @@ const MODERN_EXCLUSION_NAMES = new Set<string>([
 
 const PREDEFINED_ACTION_NAMES = new Set<string>([
   ...LEGACY_ACTION_NAMES,
-  ...MODERN_EXCLUSION_NAMES,
+  ...MODERN_ACTION_NAMES,
 ]);
 
 const TYPING_ACTIONS = ['type', 'type_text_at', 'type_text'];
@@ -159,7 +159,7 @@ function resolveExcludedPredefinedFunctions({
         }
       } else if (name === 'type_text') {
         resolved.push('type_text_at');
-      } else if (MODERN_EXCLUSION_NAMES.has(name)) {
+      } else if (MODERN_ACTION_NAMES.has(name)) {
         resolved.push(...(DIRECT_EXCLUSION_MAP[name] ?? []));
       } else {
         resolved.push(name);
