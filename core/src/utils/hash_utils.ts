@@ -63,7 +63,12 @@ function sortKeysDeep(value: unknown): unknown {
   const source = value as Record<string, unknown>;
   const sorted: Record<string, unknown> = {};
   for (const key of Object.keys(source).sort()) {
-    sorted[key] = sortKeysDeep(source[key]);
+    Object.defineProperty(sorted, key, {
+      value: sortKeysDeep(source[key]),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return sorted;
 }
