@@ -155,6 +155,29 @@ describe('appendTools', () => {
     expect(request.config).toBeUndefined();
     expect(request.toolsDict).toEqual({});
   });
+
+  it.each(['__proto__', 'constructor', 'toString'])(
+    'registers a tool named %s as an own property without mutating the prototype',
+    (name) => {
+      const request = newRequest();
+      const tool = new FunctionTool({
+        name,
+        description: `Tool named ${name}.`,
+        parameters: {
+          type: Type.OBJECT,
+          properties: {value: {type: Type.STRING}},
+        },
+        execute: async () => ({ok: true}),
+      });
+
+      appendTools(request, [tool]);
+
+      expect(Object.getPrototypeOf(request.toolsDict)).toBe(Object.prototype);
+      expect(Object.hasOwn(request.toolsDict, name)).toBe(true);
+      expect(Object.keys(request.toolsDict)).toContain(name);
+      expect(request.toolsDict[name]).toBe(tool);
+    },
+  );
 });
 
 describe('setOutputSchema', () => {

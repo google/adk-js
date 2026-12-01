@@ -17,6 +17,7 @@ import {
   getFunctionCalls,
   getFunctionResponses,
 } from '../events/event.js';
+import {registerTool} from '../models/llm_request.js';
 import {State} from '../sessions/state.js';
 import {BaseTool} from '../tools/base_tool.js';
 import {camelCaseKeys} from '../utils/case_utils.js';
@@ -74,7 +75,7 @@ function requestedAuthConfigs(
 async function storeAuthAndCollectResumeTargets(
   events: Event[],
   authFcIds: Set<string>,
-  authResponses: Record<string, unknown>,
+  authResponses: ReadonlyMap<string, unknown>,
   state: State,
   agentName: string,
 ): Promise<Set<string>> {
@@ -97,7 +98,7 @@ async function storeAuthAndCollectResumeTargets(
     // only the credential material comes from the response.
     const authConfig = bindCredentialResponse(
       request.config,
-      authResponses[fcId],
+      authResponses.get(fcId),
     );
     if (!authConfig) {
       logger.warn(
@@ -152,7 +153,7 @@ export class AuthPreprocessor extends BaseLlmRequestProcessor {
     }
 
     const authFcIds: Set<string> = new Set();
-    const authResponses: Record<string, unknown> = {};
+    const authResponses = new Map<string, unknown>();
 
     for (const functionCallResponse of responses) {
       if (functionCallResponse.name !== REQUEST_CREDENTIAL_FUNCTION_CALL_NAME) {
@@ -160,7 +161,10 @@ export class AuthPreprocessor extends BaseLlmRequestProcessor {
       }
       if (functionCallResponse.id) {
         authFcIds.add(functionCallResponse.id);
-        authResponses[functionCallResponse.id] = functionCallResponse.response;
+        authResponses.set(
+          functionCallResponse.id,
+          functionCallResponse.response,
+        );
       }
     }
 
@@ -196,9 +200,9 @@ export class AuthPreprocessor extends BaseLlmRequestProcessor {
         const canonicalTools = await agent.canonicalTools(
           new ReadonlyContext(invocationContext),
         );
-        const toolsDict: Record<string, BaseTool> = {};
+        const toolsDict: Record<string, BaseTool> = Object.create(null);
         for (const tool of canonicalTools) {
-          toolsDict[tool.name] = tool;
+          registerTool(toolsDict, tool);
         }
 
         const functionResponseEvent = await handleFunctionCallsAsync({

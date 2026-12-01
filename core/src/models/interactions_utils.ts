@@ -488,7 +488,12 @@ export function convertToolsConfigToInteractionsFormat(
             for (const [k, v] of Object.entries(
               funcDecl.parameters.properties,
             )) {
-              props[k] = JSON.parse(JSON.stringify(v));
+              Object.defineProperty(props, k, {
+                value: JSON.parse(JSON.stringify(v)),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
             }
             funcTool.parameters = {
               type: 'object',
@@ -521,7 +526,13 @@ export function convertToolsConfigToInteractionsFormat(
       const computerUseTool: Interactions.Tool.ComputerUse = {
         type: 'computer_use',
       };
-      if (t.computerUse.environment !== undefined) {
+      if (
+        t.computerUse.environment !== undefined &&
+        Object.hasOwn(
+          INTERACTIONS_COMPUTER_USE_ENVIRONMENT_MAP,
+          t.computerUse.environment,
+        )
+      ) {
         const mappedEnv =
           INTERACTIONS_COMPUTER_USE_ENVIRONMENT_MAP[t.computerUse.environment];
         if (mappedEnv !== undefined) {
@@ -540,7 +551,11 @@ export function convertToolsConfigToInteractionsFormat(
       if (t.computerUse.disabledSafetyPolicies !== undefined) {
         computerUseTool.disabled_safety_policies =
           t.computerUse.disabledSafetyPolicies
-            .map((policy) => INTERACTIONS_SAFETY_POLICY_MAP[policy])
+            .map((policy) =>
+              Object.hasOwn(INTERACTIONS_SAFETY_POLICY_MAP, policy)
+                ? INTERACTIONS_SAFETY_POLICY_MAP[policy]
+                : undefined,
+            )
             .filter(
               (policy): policy is InteractionsDisabledSafetyPolicy =>
                 policy !== undefined,
