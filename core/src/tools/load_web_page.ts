@@ -68,18 +68,13 @@ function decodeHtmlEntities(text: string): string {
 }
 
 /**
- * Extracts readable text from an HTML document. Removes `<script>`/`<style>`
- * blocks and comments, strips remaining tags, decodes common entities, and
- * keeps only lines with more than three words.
- */
-/**
  * A letter of a script written without spaces between words: Thai and Lao,
  * Myanmar, Khmer, Hiragana and Katakana (including half-width), and the CJK
  * ideographs (including the supplementary planes). Captured so `split` keeps
  * the letters at the odd indexes.
  */
 const UNSPACED_LETTER =
-  /((?=\p{L})[฀-໿က-႟ក-៿぀-ヿ㐀-䶿一-鿿豈-﫿ｦ-ﾟ\u{20000}-\u{3FFFF}])/u;
+  /((?=\p{L})[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF66-\uFF9F\u{20000}-\u{3FFFF}])/u;
 const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
 
 /**
@@ -106,6 +101,11 @@ function countWords(line: string): number {
   return count;
 }
 
+/**
+ * Extracts readable text from an HTML document. Removes `<script>`/`<style>`
+ * blocks and comments, strips remaining tags, decodes common entities, and
+ * keeps only lines with more than three words.
+ */
 function htmlToText(html: string): string {
   const withoutCode = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')

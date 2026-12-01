@@ -332,6 +332,10 @@ describe('loadWebPage', () => {
       ['ホーム', false],
       ['ﾎｰﾑ', false],
       ['𠮷𠮟', false],
+      // A full stop or a combining mark after those letters is not a word.
+      ['ホーム。', false],
+      ['你好吗。', false],
+      ['สวัส', false],
       // Runs between those letters count once if they hold a letter or digit.
       ['2024款Model', false],
       ['2024款Model Y价', true],
