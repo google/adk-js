@@ -507,6 +507,9 @@ export class VertexAiSessionService extends BaseSessionService {
       customMetadata._compaction = {
         startTime: event.startTime,
         endTime: event.endTime,
+        ...(event.endEventId !== undefined
+          ? {endEventId: event.endEventId}
+          : {}),
         compactedContent: event.compactedContent,
       };
     }
@@ -693,12 +696,15 @@ function isInvalidArgumentError(error: unknown): boolean {
   return (error as {status?: number} | null)?.status === HTTP_BAD_REQUEST;
 }
 
+interface CompactionMetadata {
+  startTime: number;
+  endTime: number;
+  endEventId?: string;
+  compactedContent: string;
+}
+
 interface ExtendedEventActions extends EventActions {
-  compaction?: {
-    startTime: number;
-    endTime: number;
-    compactedContent: string;
-  };
+  compaction?: CompactionMetadata;
 }
 
 interface ExtendedEvent extends Event {
@@ -706,6 +712,7 @@ interface ExtendedEvent extends Event {
   isCompacted?: boolean;
   startTime?: number;
   endTime?: number;
+  endEventId?: string;
   compactedContent?: string;
 }
 
@@ -727,22 +734,14 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
 
   let customMetadata = eventMetadata.customMetadata as
     Record<string, unknown> | undefined;
-  let compactionData: {
-    startTime: number;
-    endTime: number;
-    compactedContent: string;
-  } | null = null;
+  let compactionData: CompactionMetadata | null = null;
   let usageMetadataData = null;
   let workflowData: WorkflowEventMetadata | undefined;
 
   if (customMetadata) {
     customMetadata = {...customMetadata};
     if (customMetadata._compaction) {
-      compactionData = customMetadata._compaction as {
-        startTime: number;
-        endTime: number;
-        compactedContent: string;
-      };
+      compactionData = customMetadata._compaction as CompactionMetadata;
       delete customMetadata._compaction;
     }
     if (customMetadata._usage_metadata) {
@@ -809,6 +808,9 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     event.isCompacted = true;
     event.startTime = compactionData.startTime;
     event.endTime = compactionData.endTime;
+    if (compactionData.endEventId !== undefined) {
+      event.endEventId = compactionData.endEventId;
+    }
     event.compactedContent = compactionData.compactedContent;
   }
 

@@ -503,6 +503,7 @@ describe('VertexAiSessionService', () => {
             _compaction: {
               startTime: 1600000000000,
               endTime: 1610000000000,
+              endEventId: 'evt-boundary',
               compactedContent: {role: 'user', parts: [{text: 'summary'}]},
             },
             _usage_metadata: {promptTokens: 10},
@@ -528,6 +529,9 @@ describe('VertexAiSessionService', () => {
       expect(parsedEvent !== undefined && isCompactedEvent(parsedEvent)).toBe(
         true,
       );
+      if (parsedEvent !== undefined && isCompactedEvent(parsedEvent)) {
+        expect(parsedEvent.endEventId).toBe('evt-boundary');
+      }
       expect(parsedEvent?.usageMetadata).toEqual({promptTokens: 10});
     });
 
@@ -1344,11 +1348,13 @@ describe('VertexAiSessionService', () => {
         isCompacted: boolean;
         startTime: number;
         endTime: number;
+        endEventId: string;
         compactedContent: object;
       };
       eventWithCompaction.isCompacted = true;
       eventWithCompaction.startTime = 1000;
       eventWithCompaction.endTime = 2000;
+      eventWithCompaction.endEventId = 'evt-boundary';
       eventWithCompaction.compactedContent = {role: 'user', parts: []};
 
       await service.appendEvent({session, event});
@@ -1358,7 +1364,11 @@ describe('VertexAiSessionService', () => {
           config: expect.objectContaining({
             eventMetadata: expect.objectContaining({
               customMetadata: expect.objectContaining({
-                _compaction: expect.any(Object),
+                _compaction: expect.objectContaining({
+                  startTime: 1000,
+                  endTime: 2000,
+                  endEventId: 'evt-boundary',
+                }),
               }),
             }),
           }),

@@ -5,6 +5,7 @@
  */
 
 import {InvocationContext} from '../agents/invocation_context.js';
+import {isCompactedEvent} from '../events/compacted_event.js';
 import {createEvent} from '../events/event.js';
 import {ContextCompactionTrigger} from '../plugins/base_plugin.js';
 import {BaseContextCompactor} from './base_context_compactor.js';
@@ -54,6 +55,10 @@ export class AgentControlledContextCompactor implements BaseContextCompactor {
 
     // We compact everything BEFORE the consolidate_context tool call.
     const eventsToCompact = activeEvents.slice(0, consolidateToolCallIndex);
+    const lastCompactedEvent = eventsToCompact[eventsToCompact.length - 1];
+    const endEventId = isCompactedEvent(lastCompactedEvent)
+      ? lastCompactedEvent.endEventId
+      : lastCompactedEvent.id || undefined;
 
     const detail = invocationContext.session.state[
       'temp:consolidate_context_detail'
@@ -63,7 +68,7 @@ export class AgentControlledContextCompactor implements BaseContextCompactor {
       eventsToCompact.push(
         createEvent({
           author: 'system',
-          timestamp: eventsToCompact[eventsToCompact.length - 1].timestamp,
+          timestamp: lastCompactedEvent.timestamp,
           content: {
             role: 'user',
             parts: [
@@ -78,6 +83,11 @@ export class AgentControlledContextCompactor implements BaseContextCompactor {
 
     try {
       const compactedEvent = await this.summarizer.summarize(eventsToCompact);
+      if (endEventId) {
+        compactedEvent.endEventId = endEventId;
+      } else {
+        delete compactedEvent.endEventId;
+      }
       compactedEvent.isolationScope ??= invocationContext.isolationScope;
       invocationContext.session.events.push(compactedEvent);
     } catch (error) {

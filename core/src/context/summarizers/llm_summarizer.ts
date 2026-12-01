@@ -7,6 +7,7 @@
 import {
   CompactedEvent,
   createCompactedEvent,
+  isCompactedEvent,
 } from '../../events/compacted_event.js';
 import {Event, stringifyContent} from '../../events/event.js';
 import {BaseLlm} from '../../models/base_llm.js';
@@ -60,7 +61,11 @@ export class LlmSummarizer implements BaseSummarizer {
     }
 
     const startTime = events[0].timestamp;
-    const endTime = events[events.length - 1].timestamp;
+    const lastEvent = events[events.length - 1];
+    const endTime = lastEvent.timestamp;
+    const endEventId = isCompactedEvent(lastEvent)
+      ? lastEvent.endEventId
+      : lastEvent.id || undefined;
 
     // Format the events to be digestible by an LLM
     let formattedEvents = '';
@@ -102,6 +107,7 @@ export class LlmSummarizer implements BaseSummarizer {
       },
       startTime,
       endTime,
+      endEventId,
       compactedContent,
     });
   }

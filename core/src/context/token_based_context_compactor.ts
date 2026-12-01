@@ -115,6 +115,12 @@ export class TokenBasedContextCompactor implements BaseContextCompactor {
 
     const compactedEvent = await this.summarizer.summarize(eventsToCompact);
 
+    const lastCompactedEvent =
+      rawEventsToCompact[rawEventsToCompact.length - 1];
+    if (lastCompactedEvent.id) {
+      compactedEvent.endEventId = lastCompactedEvent.id;
+    }
+
     // Provide default actions and metadata if the summarizer omits it
     if (!compactedEvent.actions) {
       compactedEvent.actions = {

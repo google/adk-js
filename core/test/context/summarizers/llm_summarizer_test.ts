@@ -14,6 +14,7 @@ import {
   createEvent,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {createCompactedEvent} from '../../../src/events/compacted_event.js';
 
 class MockLlm extends BaseLlm {
   constructor(private responses: LlmResponse[]) {
@@ -58,11 +59,13 @@ describe('LlmSummarizer', () => {
 
     const events: Event[] = [
       createEvent({
+        id: 'evt-1',
         author: 'user',
         timestamp: 1000,
         content: {role: 'user', parts: [{text: 'Hello'}]},
       }),
       createEvent({
+        id: 'evt-2',
         author: 'agent',
         timestamp: 2000,
         content: {role: 'model', parts: [{text: 'Hi there'}]},
@@ -74,6 +77,7 @@ describe('LlmSummarizer', () => {
     expect(compactedEvent.isCompacted).toBe(true);
     expect(compactedEvent.startTime).toBe(1000);
     expect(compactedEvent.endTime).toBe(2000);
+    expect(compactedEvent.endEventId).toBe('evt-2');
     expect(compactedEvent.author).toBe('system');
     expect(compactedEvent.content?.role).toBe('model');
     expect(compactedEvent.compactedContent).toBe(
@@ -83,6 +87,29 @@ describe('LlmSummarizer', () => {
       'This is the summarized content from the LLM.',
     );
     expect(compactedEvent.id).toBeDefined();
+  });
+
+  it('propagates endEventId when the last summarized event is already compacted', async () => {
+    const mockLlm = new MockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Re-summarized content.'}],
+        },
+      },
+    ]);
+    const summarizer = new LlmSummarizer({llm: mockLlm});
+    const prior = createCompactedEvent({
+      id: 'summary-1',
+      startTime: 1000,
+      endTime: 2000,
+      endEventId: 'evt-2',
+      compactedContent: 'First summary',
+    });
+
+    const compactedEvent = await summarizer.summarize([prior]);
+
+    expect(compactedEvent.endEventId).toBe('evt-2');
   });
 
   it('joins the text parts of a response and skips thoughts', async () => {

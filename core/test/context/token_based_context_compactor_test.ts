@@ -6,15 +6,25 @@
 
 import {
   BaseAgent,
+  BaseLlm,
+  BaseLlmConnection,
   BaseSummarizer,
   CompactedEvent,
   Event,
+  FunctionTool,
+  InMemoryRunner,
   InvocationContext,
+  LlmAgent,
+  LlmRequest,
+  LlmResponse,
+  LlmSummarizer,
   PluginManager,
   Session,
   TokenBasedContextCompactor,
+  isCompactedEvent,
 } from '@google/adk';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
+import {z} from 'zod';
 
 class MockSummarizer implements BaseSummarizer {
   async summarize(events: Event[]): Promise<CompactedEvent> {
@@ -321,5 +331,122 @@ describe('TokenBasedContextCompactor', () => {
     ]);
 
     expect(await compactor.shouldCompact(context)).toBe(false);
+  });
+
+  it('records endEventId from the last compacted raw event', async () => {
+    const compactor = new TokenBasedContextCompactor({
+      tokenThreshold: 10,
+      eventRetentionSize: 2,
+      summarizer: new MockSummarizer(),
+    });
+    const context = createMockInvocationContext([
+      createMockEvent('1', 5),
+      createMockEvent('2', 8),
+      createMockEvent('3', 12),
+      createMockEvent('4', 15),
+    ]);
+
+    await compactor.compact(context);
+
+    const compacted = context.session.events[4] as CompactedEvent;
+    expect(compacted.endEventId).toBe('2');
+  });
+
+  it('retains a function call sharing a millisecond with the last summarized event', async () => {
+    class ScriptedLlm extends BaseLlm {
+      private calls = 0;
+
+      constructor(private readonly script: LlmResponse[]) {
+        super({model: 'scripted'});
+      }
+
+      async *generateContentAsync(
+        _llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        yield structuredClone(this.script[this.calls++]);
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Method not implemented.');
+      }
+    }
+
+    const textResponse = (value: string): LlmResponse => ({
+      content: {role: 'model', parts: [{text: value}]},
+    });
+    const toolCallResponse = (): LlmResponse => ({
+      content: {
+        role: 'model',
+        parts: [{functionCall: {name: 'read', args: {}}}],
+      },
+      usageMetadata: {promptTokenCount: 1000},
+    });
+
+    // Freeze Date.now so consecutive events share the same millisecond, then
+    // advance by 1 ms on tool execution so the function response lands later
+    // than its call (the exact condition from issue #1437).
+    let now = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+    try {
+      const read = new FunctionTool({
+        name: 'read',
+        description: 'Reads.',
+        parameters: z.object({}),
+        execute: async () => {
+          now += 1;
+          return {ok: true};
+        },
+      });
+      const compactor = new TokenBasedContextCompactor({
+        tokenThreshold: 10,
+        eventRetentionSize: 2,
+        summarizer: new LlmSummarizer({
+          llm: new ScriptedLlm(
+            Array.from({length: 10}, (_, i) => textResponse(`summary ${i}`)),
+          ),
+        }),
+      });
+      const agent = new LlmAgent({
+        name: 'agent',
+        model: new ScriptedLlm([
+          ...Array.from({length: 6}, toolCallResponse),
+          textResponse('done'),
+        ]),
+        tools: [read],
+        contextCompactors: [compactor],
+      });
+      const runner = new InMemoryRunner({agent, appName: 'repro'});
+      const session = await runner.sessionService.createSession({
+        appName: 'repro',
+        userId: 'u',
+      });
+
+      const finalTexts: string[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'u',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'go'}]},
+      })) {
+        expect(event.errorMessage).toBeUndefined();
+        for (const part of event.content?.parts ?? []) {
+          if (part.text) {
+            finalTexts.push(part.text);
+          }
+        }
+      }
+
+      expect(finalTexts).toContain('done');
+      const stored = await runner.sessionService.getSession({
+        appName: 'repro',
+        userId: 'u',
+        sessionId: session.id,
+      });
+      const compactedEvents = stored!.events.filter(isCompactedEvent);
+      expect(compactedEvents.length).toBeGreaterThan(0);
+      expect(compactedEvents.every((e) => Boolean(e.endEventId))).toBe(true);
+    } finally {
+      dateNowSpy.mockRestore();
+    }
   });
 });
