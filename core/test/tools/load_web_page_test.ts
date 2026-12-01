@@ -291,6 +291,96 @@ describe('loadWebPage', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    it('decodes decimal and hexadecimal numeric HTML character references', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>It&#8217;s &#x2019; &#8212; &#39; &#x27; &#0039; &#x0027; ' +
+            '&#X27; &#169; &#128512; &#x1F600; &#65 &#x41</p>' +
+            '<p>one&#32;two&#32;three&#32;four</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        "It\u2019s \u2019 \u2014 ' ' ' ' ' \u00a9 \u{1f600} \u{1f600} A A\n" +
+          'one two three four',
+      );
+    });
+
+    it('remaps HTML C1 numeric character references (0x80..0x9f) per Windows-1252', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>Price &#128;5 &#x80;6 it&#146;s &#x92; &#151; raw &#129;</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('Price €5 €6 it’s ’ — raw \u0081');
+    });
+
+    it('replaces invalid, surrogate, and out-of-range numeric references with U+FFFD', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          `<p>bad &#0; &#xD800; &#xDFFF; &#1114112; &#x110000; &#${'9'.repeat(400)}; ` +
+            'ok &#xD7FF; &#xE000; &#x10FFFF; literal &#; &#x; &#X;</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        'bad \ufffd \ufffd \ufffd \ufffd \ufffd \ufffd ' +
+          'ok \ud7ff \ue000 \u{10ffff} literal &#; &#x; &#X;',
+      );
+    });
+
+    it('decodes entities in a single pass without double-decoding', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>&amp;#39; &amp;#8217; &amp;lt; &#38;lt; &#x26;#39; ' +
+            '&quot;ok&quot;&nbsp;x &mdash; &unknown;</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe(
+        '&#39; &#8217; &lt; &lt; &#39; "ok" x &mdash; &unknown;',
+      );
+    });
+
+    it('recovers unterminated numeric references while preserving escaped ampersands', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse('<p>foo&#32bar and foo&amp;#32bar stay visible</p>'),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('foo bar and foo&#32bar stay visible');
+    });
+
+    it('applies line filtering after decoding numeric NBSP and LF references', async () => {
+      resolveTo('93.184.216.34');
+      fetchMock.mockResolvedValue(
+        htmlResponse(
+          '<p>one&#32;two&#160;three&#32;four&#10;' +
+            'short line&#10;' +
+            'alpha beta gamma delta</p>',
+        ),
+      );
+
+      const result = await loadWebPage('https://example.com/');
+
+      expect(result).toBe('one two\u00a0three four\nalpha beta gamma delta');
+    });
+
     it('returns an empty string when no line has enough words', async () => {
       resolveTo('93.184.216.34');
       fetchMock.mockResolvedValue(htmlResponse('<p>too short</p>'));
