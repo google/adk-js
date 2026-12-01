@@ -303,12 +303,21 @@ describe('GeminiDecisionsClassifier', () => {
     const server = new FakeFetchServer(badRequest('invalid_argument'));
     const classifier = createClassifierWithServer(server);
 
-    await expect(
-      classifier.classify({
+    let caught: unknown;
+    try {
+      await classifier.classify({
         input: 'x',
         questions: {urgent: URGENT},
-      }),
-    ).rejects.toThrow(/HTTP 400/);
+      });
+    } catch (error: unknown) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toMatch(/HTTP 400/);
+    expect((caught as Error).message).not.toContain('invalid_argument');
+    expect('body' in (caught as object)).toBe(false);
+    expect(Object.keys(caught as object)).not.toContain('body');
   });
 
   it('supports a client exposing decisions.create directly and rejects clients without it', async () => {

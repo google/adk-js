@@ -277,6 +277,17 @@ export interface ClassifierResponse {
 export type CreateClassifierResponseParams = ClassifierResponse;
 
 /**
+ * Throws if `abortSignal` is already aborted, without relying on
+ * `AbortSignal.prototype.throwIfAborted()` (unavailable on older browser
+ * targets).
+ */
+export function throwIfAborted(abortSignal?: AbortSignal): void {
+  if (abortSignal?.aborted) {
+    throw abortSignal.reason ?? new Error('Aborted');
+  }
+}
+
+/**
  * Defines an own enumerable property on `target` without invoking
  * `Object.prototype.__proto__` when `key === '__proto__'`.
  */
@@ -307,12 +318,33 @@ export function isPlainJsonObject(
   return proto === Object.prototype || proto === null;
 }
 
+function isValidPartFieldValue(key: string, val: unknown): boolean {
+  if (val === undefined) {
+    return true;
+  }
+  switch (key) {
+    case 'text':
+    case 'thoughtSignature':
+      return typeof val === 'string';
+    case 'thought':
+      return typeof val === 'boolean';
+    default:
+      return isPlainJsonObject(val);
+  }
+}
+
 function isPartObject(value: unknown): value is Record<string, unknown> {
   if (!isPlainJsonObject(value)) {
     return false;
   }
   const keys = Object.keys(value);
-  return keys.length > 0 && keys.every((key) => PART_KEYS.has(key));
+  return (
+    keys.length > 0 &&
+    keys.every(
+      (key) => PART_KEYS.has(key) && isValidPartFieldValue(key, value[key]),
+    ) &&
+    keys.some((key) => value[key] !== undefined)
+  );
 }
 
 function isUnambiguousPartObject(value: unknown): boolean {

@@ -148,6 +148,9 @@ function convertNodeValueToJson(
     }
     const copy: Record<string, JsonValue> = {};
     for (const [key, entry] of Object.entries(value)) {
+      if (entry === undefined) {
+        continue;
+      }
       setOwnProperty(copy, key, convertNodeValueToJson(entry, depth + 1, seen));
     }
     return copy;

@@ -24,6 +24,7 @@ import {
   Question,
   renderJSONContent,
   setOwnProperty,
+  throwIfAborted,
   validateClassifierInput,
   validateQuestion,
 } from './types.js';
@@ -593,20 +594,29 @@ function parseErrorObjectCandidate(
   }
 }
 
+const BLOCKED_ERRORS = new WeakSet<object>();
+
 function isBlockedError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) {
     return false;
   }
-  const record = error as Record<string, unknown>;
-  const status = record['status'] ?? record['statusCode'];
+  if (BLOCKED_ERRORS.has(error)) {
+    return true;
+  }
+  const status =
+    'status' in error
+      ? error.status
+      : 'statusCode' in error
+        ? error.statusCode
+        : undefined;
   if (status !== undefined && status !== 400) {
     return false;
   }
 
   const candidates: unknown[] = [
-    record['body'],
-    record['error'],
-    record['message'],
+    'body' in error ? error.body : undefined,
+    'error' in error ? error.error : undefined,
+    'message' in error ? error.message : undefined,
   ];
   for (const candidate of candidates) {
     const parsed = parseErrorObjectCandidate(candidate);
@@ -742,7 +752,7 @@ export class GeminiDecisionsClassifier extends BaseClassifier {
     wireRequest: GeminiDecisionCreateParams,
     abortSignal?: AbortSignal,
   ): Promise<GeminiDecisionCreateResponse> {
-    abortSignal?.throwIfAborted();
+    throwIfAborted(abortSignal);
     const headers = mergeTrackingHeaders(this.httpOptions?.headers);
 
     if (
@@ -796,10 +806,15 @@ export class GeminiDecisionsClassifier extends BaseClassifier {
       const error = new Error(
         `Gemini Decisions request failed with HTTP ${response.status}.`,
       );
-      Object.assign(error, {
-        status: response.status,
-        body: parsedError ?? responseText,
-      });
+      Object.assign(error, {status: response.status});
+      if (
+        isBlockedError({
+          status: response.status,
+          body: parsedError ?? responseText,
+        })
+      ) {
+        BLOCKED_ERRORS.add(error);
+      }
       throw error;
     }
 

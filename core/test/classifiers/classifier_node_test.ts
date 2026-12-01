@@ -314,6 +314,42 @@ describe('ClassifierNode', () => {
     expect(received[0]).toBe(ticket);
   });
 
+  it('skips undefined optional object fields while rejecting undefined array items', async () => {
+    const {node, classifier} = makeTriageNode(makeChoiceAnswer('billing'));
+    const source = new FnNode('source', () => ({
+      subject: 'outage',
+      tag: undefined as string | undefined,
+      nested: {note: undefined as string | undefined, ok: true},
+    }));
+    const sink = new FnNode('sink', (_c, input) => input);
+    const wf = new Workflow({
+      name: 'wf',
+      edges: [
+        [START, source],
+        [source, node],
+        [node, sink],
+      ],
+    });
+
+    await driveWorkflow(wf, 'start');
+
+    expect(classifier.calls[0].input).toEqual({
+      subject: 'outage',
+      nested: {ok: true},
+    });
+
+    const badSource = new FnNode('bad_source', () => ['a', undefined]);
+    const badWf = new Workflow({
+      name: 'bad_wf',
+      edges: [
+        [START, badSource],
+        [badSource, node],
+        [node, sink],
+      ],
+    });
+    await expect(driveWorkflow(badWf)).rejects.toThrow(WorkflowDataError);
+  });
+
   it.each<{
     name: string;
     value: unknown;

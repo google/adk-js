@@ -32,6 +32,7 @@ import {
   Question,
   renderJSONContent,
   setOwnProperty,
+  throwIfAborted,
   validateClassifierInput,
   validateQuestion,
 } from './types.js';
@@ -380,6 +381,38 @@ function validateGenerateContentConfig(
   return cloneGenerateContentConfig(config);
 }
 
+function combineAbortSignals(
+  first?: AbortSignal,
+  second?: AbortSignal,
+): {signal?: AbortSignal; dispose: () => void} {
+  if (!first) {
+    return {signal: second, dispose: () => {}};
+  }
+  if (!second || first === second) {
+    return {signal: first, dispose: () => {}};
+  }
+  const controller = new AbortController();
+  const abortFromFirst = () => controller.abort(first.reason);
+  const abortFromSecond = () => controller.abort(second.reason);
+  if (first.aborted) {
+    controller.abort(first.reason);
+    return {signal: controller.signal, dispose: () => {}};
+  }
+  if (second.aborted) {
+    controller.abort(second.reason);
+    return {signal: controller.signal, dispose: () => {}};
+  }
+  first.addEventListener('abort', abortFromFirst, {once: true});
+  second.addEventListener('abort', abortFromSecond, {once: true});
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      first.removeEventListener('abort', abortFromFirst);
+      second.removeEventListener('abort', abortFromSecond);
+    },
+  };
+}
+
 /**
  * Answers typed questions with any {@link BaseLlm} through structured output.
  *
@@ -458,17 +491,28 @@ export class LlmClassifier extends BaseClassifier {
 
     const llm = this.getLlm();
     const llmRequest = this.buildRequest(llm, input, validatedQuestions);
-    abortSignal?.throwIfAborted();
+    const {signal: effectiveAbortSignal, dispose} = combineAbortSignals(
+      abortSignal,
+      this.generateContentConfig?.abortSignal,
+    );
+    if (llmRequest.config) {
+      llmRequest.config.abortSignal = effectiveAbortSignal;
+    }
 
     let finalResponse: LlmResponse | undefined;
-    for await (const response of llm.generateContentAsync(
-      llmRequest,
-      false,
-      abortSignal,
-    )) {
-      if (!response.partial) {
-        finalResponse = response;
+    try {
+      throwIfAborted(effectiveAbortSignal);
+      for await (const response of llm.generateContentAsync(
+        llmRequest,
+        false,
+        effectiveAbortSignal,
+      )) {
+        if (!response.partial) {
+          finalResponse = response;
+        }
       }
+    } finally {
+      dispose();
     }
     if (finalResponse === undefined) {
       throw new Error(`Model ${llm.model} returned no response.`);

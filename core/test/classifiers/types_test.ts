@@ -206,6 +206,19 @@ describe('classifier types and validation', () => {
     expect(validateClassifierInput(roleWithNonPartObjects)).toEqual(
       roleWithNonPartObjects,
     );
+
+    const wrongPartFieldTypes = [
+      {parts: [{text: 123}]},
+      {parts: [{inlineData: 'not-an-object'}]},
+      {parts: [{thought: 'yes'}]},
+      {parts: [{text: undefined}]},
+    ];
+    for (const candidate of wrongPartFieldTypes) {
+      expect(isClassifierContentInput(candidate)).toBe(false);
+    }
+    expect(validateClassifierInput({parts: [{text: 123}]})).toEqual({
+      parts: [{text: 123}],
+    });
   });
 
   it('rejects GenAI Content or Part objects nested inside JSON input', () => {

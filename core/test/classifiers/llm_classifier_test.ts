@@ -433,4 +433,67 @@ describe('LlmClassifier', () => {
       }),
     ).rejects.toThrow(/RESOURCE_EXHAUSTED/);
   });
+
+  it('respects and combines generateContentConfig.abortSignal with request.abortSignal', async () => {
+    const preAbortedConfig = new AbortController();
+    preAbortedConfig.abort(new Error('config aborted'));
+    const preAbortedLlm = new FakeLlm({reply: {risky: {probability: 0.2}}});
+    const preAbortedClassifier = new LlmClassifier({
+      model: preAbortedLlm,
+      generateContentConfig: {abortSignal: preAbortedConfig.signal},
+    });
+    await expect(
+      preAbortedClassifier.classify({
+        input: 'x',
+        questions: {risky: createBinary()},
+      }),
+    ).rejects.toThrow('config aborted');
+    expect(preAbortedLlm.requests).toHaveLength(0);
+
+    const configController = new AbortController();
+    const requestController = new AbortController();
+    const llm = new FakeLlm({reply: {risky: {probability: 0.2}}});
+    const classifier = new LlmClassifier({
+      model: llm,
+      generateContentConfig: {abortSignal: configController.signal},
+    });
+
+    await classifier.classify({
+      input: 'x',
+      questions: {risky: createBinary()},
+      abortSignal: requestController.signal,
+    });
+
+    const forwardedSignal = llm.abortSignals[0];
+    expect(forwardedSignal).toBeDefined();
+    expect(forwardedSignal?.aborted).toBe(false);
+    expect(llm.requests[0].config?.abortSignal).toBe(forwardedSignal);
+
+    let observedAbortSignal: AbortSignal | undefined;
+    class ObservingLlm extends FakeLlm {
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+        stream = false,
+        signal?: AbortSignal,
+      ): AsyncGenerator<LlmResponse, void> {
+        observedAbortSignal = signal;
+        configController.abort(new Error('cancelled via config'));
+        yield* super.generateContentAsync(llmRequest, stream, signal);
+      }
+    }
+    const observingClassifier = new LlmClassifier({
+      model: new ObservingLlm({reply: {risky: {probability: 0.2}}}),
+      generateContentConfig: {abortSignal: configController.signal},
+    });
+    const activeRequestController = new AbortController();
+    await observingClassifier.classify({
+      input: 'x',
+      questions: {risky: createBinary()},
+      abortSignal: activeRequestController.signal,
+    });
+    expect(observedAbortSignal?.aborted).toBe(true);
+    expect(observedAbortSignal?.reason).toEqual(
+      new Error('cancelled via config'),
+    );
+  });
 });
