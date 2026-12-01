@@ -134,7 +134,7 @@ describe('RestApiTool', () => {
     (
       tool as unknown as {operationParser: {getParameters: () => unknown[]}}
     ).operationParser.getParameters = () => [
-      {name: 'body', originalName: '', paramLocation: 'body'},
+      {name: 'body', originalName: 'body', paramLocation: 'body'},
     ];
 
     await tool.runAsync({
@@ -481,6 +481,52 @@ describe('RestApiTool', () => {
     expect(calledBody.get('file')).toBe('content');
   });
 
+  it('should send every JSON body property when one is named body', async () => {
+    const endpoint = {
+      baseUrl: 'http://api.example.com',
+      path: '/issues',
+      method: 'POST',
+    };
+    const operation: OpenAPIV3.OperationObject = {
+      operationId: 'createIssue',
+      requestBody: {
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: {title: {type: 'string'}, body: {type: 'string'}},
+            },
+          },
+        },
+      },
+      responses: {},
+    };
+    const tool = new RestApiTool(
+      'test_tool',
+      'description',
+      endpoint,
+      operation,
+    );
+
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: {get: () => 'text/plain'},
+      text: async () => 'ok',
+    });
+
+    await tool.runAsync({
+      args: {title: 'Bug', body: 'Steps'},
+      toolContext: {} as unknown as Context,
+    });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        body: JSON.stringify({title: 'Bug', body: 'Steps'}),
+      }),
+    );
+  });
+
   it('should handle fetch error', async () => {
     const endpoint = {
       baseUrl: 'http://api.example.com',
@@ -665,7 +711,7 @@ describe('RestApiTool', () => {
     (
       tool as unknown as {operationParser: {getParameters: () => unknown[]}}
     ).operationParser.getParameters = () => [
-      {name: 'body', originalName: '', paramLocation: 'body'},
+      {name: 'body', originalName: 'body', paramLocation: 'body'},
     ];
 
     await tool.runAsync({
