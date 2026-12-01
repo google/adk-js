@@ -1846,6 +1846,32 @@ describe('executeSql query tool', () => {
       expect(capturedClientOptions?.['authClient']).toBeDefined();
     },
   );
+
+  it('preserves a __proto__ column as an own property without mutating the row prototype', async () => {
+    const rawRow: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"id":1}',
+    );
+    vi.spyOn(BigQueryClient.prototype, 'query').mockResolvedValue([rawRow]);
+
+    const result = await executeSql({
+      project_id: 'my_project',
+      query: 'SELECT 1 AS `__proto__`, 1 AS id',
+      credentials: mockCredentials,
+    });
+
+    expect(result.status).toBe('SUCCESS');
+    if (result.status !== 'SUCCESS') {
+      throw new Error(`Expected SUCCESS, got ${result.status}`);
+    }
+    expect(result.rows).toHaveLength(1);
+    const row = result.rows[0];
+    expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+    expect(Object.hasOwn(row, '__proto__')).toBe(true);
+    expect(row['__proto__']).toEqual({polluted: true});
+    expect(row['id']).toBe(1);
+    expect('polluted' in row).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
 });
 
 describe('getExecuteSql and getExecuteSqlDescription', () => {

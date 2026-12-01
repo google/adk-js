@@ -613,9 +613,11 @@ export class AgentLoader extends BaseAgentLoader {
   private agentsAlreadyPreloaded = false;
   private preloadInFlight?: Promise<void>;
   private invalidationGeneration = 0;
-  private readonly preloadedAgents: Record<string, AgentFile> = {};
+  private readonly preloadedAgents: Record<string, AgentFile> =
+    Object.create(null);
   private readonly retiredAgents = new Set<AgentFile>();
-  private readonly loadFailures: Record<string, AgentLoadFailure> = {};
+  private readonly loadFailures: Record<string, AgentLoadFailure> =
+    Object.create(null);
   /**
    * Agents dropped one at a time since the last completed preload pass. One
    * save reaches the watcher as several events, and only the first finds the
@@ -913,14 +915,8 @@ export class AgentLoader extends BaseAgentLoader {
         if (
           fileOrDir.name === 'node_modules' ||
           fileOrDir.name.startsWith('.') ||
-          Object.prototype.hasOwnProperty.call(
-            this.preloadedAgents,
-            fileOrDir.name,
-          ) ||
-          Object.prototype.hasOwnProperty.call(
-            this.loadFailures,
-            fileOrDir.name,
-          )
+          Object.hasOwn(this.preloadedAgents, fileOrDir.name) ||
+          Object.hasOwn(this.loadFailures, fileOrDir.name)
         ) {
           continue;
         }
