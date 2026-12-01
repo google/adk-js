@@ -120,8 +120,8 @@ export class State {
    */
   set(key: string, value: unknown) {
     this.validate(key, value);
-    this.value[key] = value;
-    this.delta[key] = value;
+    defineStateProperty(this.value, key, value);
+    defineStateProperty(this.delta, key, value);
     // Stamp the write so that committing this delta later cannot roll the key
     // back over a newer write. See `state_write_order.ts`.
     recordStateWrite(this.value, this.delta, key);
@@ -150,9 +150,9 @@ export class State {
   update(delta: Record<string, unknown>) {
     this.validateDelta(delta);
     // This should be revised while working on the parallel tool execution.
-    Object.assign(this.delta, delta);
-    Object.assign(this.value, delta);
-    for (const key of Object.keys(delta)) {
+    for (const [key, value] of Object.entries(delta)) {
+      defineStateProperty(this.delta, key, value);
+      defineStateProperty(this.value, key, value);
       recordStateWrite(this.value, this.delta, key);
     }
   }
@@ -163,4 +163,17 @@ export class State {
   toRecord(): Record<string, unknown> {
     return {...this.value, ...this.delta};
   }
+}
+
+function defineStateProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }

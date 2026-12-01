@@ -77,7 +77,9 @@ describe('JoinNode in a loop', () => {
     await driveNode(wf, 'start');
 
     expect(joinInputs).toHaveLength(2);
-    expect(joinInputs[1]).toStrictEqual({a: undefined, b: 'B2'});
+    expect(joinInputs[1]).toStrictEqual(
+      Object.assign(Object.create(null), {a: undefined, b: 'B2'}),
+    );
   });
 
   it('fires in every iteration when a predecessor runs once before the loop', async () => {

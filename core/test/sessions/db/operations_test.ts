@@ -669,6 +669,73 @@ describe('operations', () => {
         getConnectionOptionsFromUri('invalid://user:pass@localhost/db'),
       ).rejects.toThrow('Unsupported database URI');
     });
+
+    it.each([
+      {
+        label: 'postgres via URL parser',
+        uri: 'postgresql://u:p@localhost:5432/db?host=/cloudsql/proj:region:inst&__proto__=polluted&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'postgres via parseSocketUri fallback',
+        uri: 'postgresql://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&sslmode=require',
+        expectedExtraKey: 'sslmode',
+        expectedExtraValue: 'require',
+      },
+      {
+        label: 'mysql via URL parser',
+        uri: 'mysql://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mysql via parseSocketUri fallback',
+        uri: 'mysql://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mariadb via URL parser',
+        uri: 'mariadb://u:p@localhost:3306/db?host=/cloudsql/proj:region:inst&__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+      {
+        label: 'mariadb via parseSocketUri fallback',
+        uri: 'mariadb://u:p@%2Fcloudsql%2Fproj:region:inst/db?__proto__=polluted&charset=utf8mb4',
+        expectedExtraKey: 'charset',
+        expectedExtraValue: 'utf8mb4',
+        expectedSocketPath: '/cloudsql/proj:region:inst',
+      },
+    ])(
+      'should return null-prototype driverOptions when __proto__ query param is present ($label)',
+      async ({
+        uri,
+        expectedExtraKey,
+        expectedExtraValue,
+        expectedSocketPath,
+      }) => {
+        const options = await getConnectionOptionsFromUri(uri);
+        const driverOptions = options.driverOptions;
+
+        expect(driverOptions).toBeDefined();
+        if (!driverOptions) {
+          return;
+        }
+        expect(Object.getPrototypeOf(driverOptions)).toBeNull();
+        expect(Object.hasOwn(driverOptions, '__proto__')).toBe(true);
+        expect(driverOptions['__proto__']).toBe('polluted');
+        expect(driverOptions[expectedExtraKey]).toBe(expectedExtraValue);
+        if (expectedSocketPath) {
+          expect(driverOptions['socketPath']).toBe(expectedSocketPath);
+        }
+        expect('polluted' in Object.prototype).toBe(false);
+      },
+    );
   });
 
   describe('ensureDatabaseCreated', () => {

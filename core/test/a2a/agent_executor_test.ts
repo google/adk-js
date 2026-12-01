@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Task, TaskStatusUpdateEvent, TextPart} from '@a2a-js/sdk';
+import {
+  Task,
+  TaskArtifactUpdateEvent,
+  TaskStatusUpdateEvent,
+  TextPart,
+} from '@a2a-js/sdk';
 import {
   ExecutionEventBus,
   RequestContext,
@@ -847,5 +852,157 @@ describe('A2AAgentExecutor', () => {
         }),
       );
     });
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'assigns a string artifactId when event author is %s',
+    async (author) => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const adkEvents: AdkEvent[] = [
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 1'}]},
+          partial: true,
+          actions: createEventActions(),
+        }),
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 2'}]},
+          partial: false,
+          actions: createEventActions(),
+        }),
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 3'}]},
+          partial: false,
+          actions: createEventActions(),
+        }),
+      ];
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            for (const event of adkEvents) {
+              yield event;
+            }
+          },
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+      });
+
+      await executor.execute(createRequestContext(), mockEventBus);
+
+      const artifactEvents = mockEventBus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        );
+
+      expect(artifactEvents).toHaveLength(3);
+      for (const artifactEvent of artifactEvents) {
+        expect(typeof artifactEvent.artifact.artifactId).toBe('string');
+        expect(artifactEvent.artifact.artifactId.length).toBeGreaterThan(0);
+      }
+      expect(artifactEvents[0].artifact.artifactId).toBe(
+        artifactEvents[1].artifact.artifactId,
+      );
+      expect(artifactEvents[2].artifact.artifactId).not.toBe(
+        artifactEvents[1].artifact.artifactId,
+      );
+    },
+  );
+
+  it('isolates partial artifact IDs across concurrent executions on the same executor', async () => {
+    mockSessionService.getSession.mockResolvedValue(
+      createSession({
+        id: 'session-id',
+        userId: 'test-user',
+        appName: 'test-app',
+      }),
+    );
+
+    let signalFirstPartialYielded: () => void = () => {};
+    const firstPartialYielded = new Promise<void>((resolve) => {
+      signalFirstPartialYielded = resolve;
+    });
+    let releaseFirstExecution: () => void = () => {};
+    const firstExecutionGate = new Promise<void>((resolve) => {
+      releaseFirstExecution = resolve;
+    });
+
+    let callIndex = 0;
+    vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: async function* () {
+          const currentCall = ++callIndex;
+          yield createEvent({
+            author: 'model',
+            content: {role: 'model', parts: [{text: `call-${currentCall}-p1`}]},
+            partial: true,
+            actions: createEventActions(),
+          });
+          if (currentCall === 1) {
+            signalFirstPartialYielded();
+            await firstExecutionGate;
+          }
+          yield createEvent({
+            author: 'model',
+            content: {role: 'model', parts: [{text: `call-${currentCall}-p2`}]},
+            partial: false,
+            actions: createEventActions(),
+          });
+        },
+      } as unknown as Runner;
+    });
+
+    const executor = new A2AAgentExecutor({
+      runner: {appName: 'test-app', sessionService: mockSessionService},
+    });
+    const bus1 = {publish: vi.fn()} as unknown as Mocked<ExecutionEventBus>;
+    const bus2 = {publish: vi.fn()} as unknown as Mocked<ExecutionEventBus>;
+
+    const exec1 = executor.execute(
+      createRequestContext({taskId: 'task-1', contextId: 'ctx-1'}),
+      bus1,
+    );
+    await firstPartialYielded;
+    await executor.execute(
+      createRequestContext({taskId: 'task-2', contextId: 'ctx-2'}),
+      bus2,
+    );
+    releaseFirstExecution();
+    await exec1;
+
+    const extractIds = (bus: Mocked<ExecutionEventBus>) =>
+      bus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        )
+        .map((event) => event.artifact.artifactId);
+
+    const ids1 = extractIds(bus1);
+    const ids2 = extractIds(bus2);
+    expect(ids1).toHaveLength(2);
+    expect(ids2).toHaveLength(2);
+    expect(ids1[0]).toBe(ids1[1]);
+    expect(ids2[0]).toBe(ids2[1]);
+    expect(ids1[0]).not.toBe(ids2[0]);
   });
 });

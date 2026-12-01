@@ -99,4 +99,47 @@ describe('State', () => {
       expect(state.has('toString')).toBe(false);
     });
   });
+
+  describe('__proto__ write hardening', () => {
+    it('defines __proto__ as an own property in set() without mutating prototypes', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+
+      state.set('__proto__', {polluted: true});
+
+      expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+      expect('polluted' in value).toBe(false);
+      expect('polluted' in delta).toBe(false);
+      expect(Object.hasOwn(value, '__proto__')).toBe(true);
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect(state.get('__proto__')).toEqual({polluted: true});
+    });
+
+    it('defines __proto__ as an own property in update() without mutating prototypes', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+      const parsedDelta: Record<string, unknown> = JSON.parse(
+        '{"__proto__":{"polluted":true},"safe":"ok"}',
+      );
+
+      state.update(parsedDelta);
+
+      expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+      expect('polluted' in value).toBe(false);
+      expect('polluted' in delta).toBe(false);
+      expect(Object.hasOwn(value, '__proto__')).toBe(true);
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect(state.get('__proto__')).toEqual({polluted: true});
+      expect(state.get('safe')).toBe('ok');
+
+      const record = state.toRecord();
+      expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
+      expect('polluted' in record).toBe(false);
+      expect(Object.hasOwn(record, '__proto__')).toBe(true);
+    });
+  });
 });

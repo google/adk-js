@@ -4,10 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {AuthCredentialTypes} from '../../src/auth/auth_credential.js';
 import {AuthConfig} from '../../src/auth/auth_tool.js';
 import {createEvent, Event} from '../../src/events/event.js';
+import {getDeltaWriteStamp} from '../../src/sessions/state_write_order.js';
 import {AsyncQueue} from '../../src/utils/async_queue.js';
 import {NodeContext} from '../../src/workflow/node_context.js';
 import {FunctionNode} from '../../src/workflow/nodes/function_node.js';
@@ -69,12 +70,67 @@ describe('FunctionNode state delta attachment', () => {
     const {events} = await driveNode(node);
     expect(events.at(-1)?.actions.stateDelta.k).toBe('handler');
   });
+
+  it('drains __proto__ state deltas into a null-prototype object without mutating prototype', async () => {
+    const node = new FunctionNode('protoDrain', function* (ctx) {
+      Object.defineProperty(ctx.actions.stateDelta, '__proto__', {
+        value: {polluted: true},
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      ctx.actions.stateDelta['safe'] = 'ok';
+      yield 'done';
+    });
+
+    const {events} = await driveNode(node);
+
+    const emittedDelta = events[0]?.actions.stateDelta;
+    expect(emittedDelta).toBeDefined();
+    expect(Object.getPrototypeOf(emittedDelta)).toBeNull();
+    expect('polluted' in emittedDelta).toBe(false);
+    expect(Object.hasOwn(emittedDelta, '__proto__')).toBe(true);
+    expect(emittedDelta['__proto__']).toEqual({polluted: true});
+    expect(emittedDelta['safe']).toBe('ok');
+  });
+
+  it('merges context stateDelta and yielded event stateDelta into a null-prototype object', async () => {
+    const eventDelta: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"fromEvent":"yes"}',
+    );
+    const node = new FunctionNode('protoMerge', function* (ctx) {
+      ctx.state.set('fromCtx', 'ok');
+      yield createEvent({output: 'x', actions: {stateDelta: eventDelta}});
+    });
+
+    const {events, ctx} = await driveNode(node);
+    const mergedDelta = events.at(-1)?.actions.stateDelta;
+    expect(mergedDelta).toBeDefined();
+    if (!mergedDelta) {
+      return;
+    }
+    expect(Object.getPrototypeOf(mergedDelta)).toBeNull();
+    expect('polluted' in mergedDelta).toBe(false);
+    expect(Object.hasOwn(mergedDelta, '__proto__')).toBe(true);
+    expect(mergedDelta['fromCtx']).toBe('ok');
+    expect(mergedDelta['fromEvent']).toBe('yes');
+    expect(typeof getDeltaWriteStamp(mergedDelta, 'fromCtx')).toBe('number');
+    expect(getDeltaWriteStamp(mergedDelta, 'fromEvent')).toBeUndefined();
+    expect(Object.getPrototypeOf(ctx.session.state)).toBe(Object.prototype);
+    expect('polluted' in ctx.session.state).toBe(false);
+    expect(Object.hasOwn(ctx.session.state, '__proto__')).toBe(true);
+    expect(ctx.session.state['__proto__']).toEqual({polluted: true});
+    expect(Object.getPrototypeOf(ctx.actions.stateDelta)).toBe(
+      Object.prototype,
+    );
+    expect('polluted' in ctx.actions.stateDelta).toBe(false);
+  });
 });
 
 describe('FunctionNode auth gate', () => {
-  const apiKeyConfig = (): AuthConfig => ({
-    credentialKey: 'k',
-    authScheme: {type: 'apiKey', name: 'k', in: 'header'},
+  const apiKeyConfig = (credentialKey = 'k'): AuthConfig => ({
+    credentialKey,
+    authScheme: {type: 'apiKey', name: credentialKey, in: 'header'},
     rawAuthCredential: {authType: AuthCredentialTypes.API_KEY},
   });
 
@@ -90,6 +146,24 @@ describe('FunctionNode auth gate', () => {
     expect(fc?.name).toBe(REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
     expect(events.at(-1)?.longRunningToolIds).toContain('k');
   });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'does not bypass auth gate using Object.prototype when credentialKey is %s',
+    async (credentialKey) => {
+      const handler = vi.fn(() => 'ran');
+      const node = new FunctionNode('needsAuth', handler, {
+        authConfig: apiKeyConfig(credentialKey),
+      });
+
+      const {events, output} = await driveNode(node, 'x');
+
+      expect(handler).not.toHaveBeenCalled();
+      expect(output).toBeUndefined();
+      const fc = events.at(-1)?.content?.parts?.[0]?.functionCall;
+      expect(fc?.name).toBe(REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
+      expect(events.at(-1)?.longRunningToolIds).toContain(credentialKey);
+    },
+  );
 
   it('proceeds when the credential is supplied via resumeInputs', async () => {
     const node = new FunctionNode('needsAuth', () => 'ran', {

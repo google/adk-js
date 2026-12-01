@@ -27,6 +27,7 @@ import {
   reconstructNodeStates,
 } from '../../src/workflow/utils/rehydration_utils.js';
 import {Workflow} from '../../src/workflow/workflow.js';
+import {driveWorkflow} from './test_helpers.js';
 
 describe('Phase 5b — rehydration utility', () => {
   it('reconstructs completed outputs and unresolved interrupts', () => {
@@ -565,5 +566,217 @@ describe('Phase 5b — HITL resume via the Runner', () => {
     expect(
       turn2.some((e) => e.output === 'alpha:auto|beta:yes|gamma:auto'),
     ).toBe(true);
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'does not resolve an unanswered rerunOnResume=false interrupt named %s from Object.prototype',
+    async (interruptId) => {
+      let afterTargetRuns = 0;
+
+      const askTarget = node(
+        () => new RequestInput({interruptId, message: 'confirm?'}),
+        {name: 'askTarget', rerunOnResume: false},
+      );
+      const afterTarget = node(
+        (_c: NodeContext, input: unknown) => {
+          afterTargetRuns++;
+          return `resolved:${String(input)}`;
+        },
+        {name: 'afterTarget'},
+      );
+      const askOther = node(
+        () => new RequestInput({interruptId: 'other-gate', message: 'other?'}),
+        {name: 'askOther', rerunOnResume: false},
+      );
+      const afterOther = node(
+        (_c: NodeContext, input: unknown) => `other:${String(input)}`,
+        {name: 'afterOther'},
+      );
+      const wf = new Workflow({
+        name: 'protoInterruptWf',
+        edges: [
+          ['START', [askTarget, askOther]],
+          [askTarget, afterTarget],
+          [askOther, afterOther],
+        ],
+      });
+
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'test-app',
+        userId: 'u1',
+      });
+      const runner = new Runner({
+        appName: 'test-app',
+        agent: wf,
+        sessionService,
+      });
+
+      for await (const _event of runner.runAsync({
+        userId: 'u1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'start'}]},
+      })) {
+        // drain turn 1
+      }
+
+      const turn2: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'u1',
+        sessionId: session.id,
+        newMessage: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'other-gate',
+                name: 'adk_request_input',
+                response: {result: 'ok'},
+              },
+            },
+          ],
+        },
+      })) {
+        turn2.push(event);
+      }
+
+      expect(afterTargetRuns).toBe(0);
+      expect(turn2.some((e) => e.author === 'afterTarget')).toBe(false);
+    },
+  );
+
+  it('resolves an answered __proto__ interrupt without mutating ctx.resumeInputs prototype', async () => {
+    let observedProto: unknown;
+    let observedPollutedIn = false;
+    let observedOwnProto = false;
+    let observedInput: unknown;
+
+    const ask = node(
+      () => new RequestInput({interruptId: '__proto__', message: 'confirm?'}),
+      {name: 'ask', rerunOnResume: false},
+    );
+    const after = node(
+      (ctx: NodeContext, input: unknown) => {
+        observedProto = Object.getPrototypeOf(ctx.resumeInputs);
+        observedPollutedIn = 'polluted' in ctx.resumeInputs;
+        observedOwnProto = Object.hasOwn(ctx.resumeInputs, '__proto__');
+        observedInput = input;
+        return 'done';
+      },
+      {name: 'after'},
+    );
+    const wf = new Workflow({
+      name: 'protoAnswerWf',
+      edges: [['START', ask, after]],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'test-app',
+      userId: 'u1',
+    });
+    const runner = new Runner({
+      appName: 'test-app',
+      agent: wf,
+      sessionService,
+    });
+
+    for await (const _event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start'}]},
+    })) {
+      // drain turn 1
+    }
+
+    const turn2: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: '__proto__',
+              name: 'adk_request_input',
+              response: {result: {polluted: true}},
+            },
+          },
+        ],
+      },
+    })) {
+      turn2.push(event);
+    }
+
+    expect([Object.prototype, null]).toContain(observedProto);
+    expect(observedPollutedIn).toBe(false);
+    expect(observedOwnProto).toBe(true);
+    expect(observedInput).toEqual({polluted: true});
+    expect(turn2.some((e) => e.output === 'done')).toBe(true);
+  });
+
+  it('keeps ctx.resumeInputs prototype consistent across repeat node activations', async () => {
+    let runs = 0;
+    const observedProtos: unknown[] = [];
+
+    const loopNode = node(
+      (ctx: NodeContext) => {
+        runs++;
+        observedProtos.push(Object.getPrototypeOf(ctx.resumeInputs));
+        if (runs === 1) {
+          return createEvent({route: 'again', output: 'first'});
+        }
+        return createEvent({route: 'done', output: 'second'});
+      },
+      {name: 'loopNode'},
+    );
+    const finish = node((_c: NodeContext, input: unknown) => input, {
+      name: 'finish',
+    });
+    const wf = new Workflow({
+      name: 'repeatActivationWf',
+      edges: [
+        ['START', loopNode],
+        [loopNode, {again: loopNode, done: finish}],
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'test-app',
+      userId: 'u1',
+    });
+    const runner = new Runner({
+      appName: 'test-app',
+      agent: wf,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'u1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'go'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(runs).toBe(2);
+    expect(observedProtos).toEqual([Object.prototype, Object.prototype]);
+    expect(events.some((e) => e.output === 'second')).toBe(true);
+
+    runs = 0;
+    observedProtos.length = 0;
+    const nullResumeInputs: Record<string, unknown> = Object.create(null);
+    const nullProtoResult = await driveWorkflow(wf, 'go', {
+      resumeInputs: nullResumeInputs,
+    });
+
+    expect(runs).toBe(2);
+    expect(observedProtos).toEqual([null, null]);
+    expect(nullProtoResult.events.some((e) => e.output === 'second')).toBe(
+      true,
+    );
   });
 });
