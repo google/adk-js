@@ -73,7 +73,7 @@ const LEGACY_EXCLUSION_NAMES = new Set([
   'wait_5_seconds',
 ]);
 
-const MODERN_EXCLUSION_NAMES = new Set<string>([
+const MODERN_ACTION_NAMES = new Set<string>([
   'click',
   'move',
   'type',
@@ -84,6 +84,11 @@ const MODERN_EXCLUSION_NAMES = new Set<string>([
   'wait',
   ...OPTIONAL_MOUSE_ACTIONS,
   ...OPTIONAL_KEY_ACTIONS,
+]);
+
+const PREDEFINED_ACTION_NAMES = new Set<string>([
+  ...LEGACY_ACTION_NAMES,
+  ...MODERN_ACTION_NAMES,
 ]);
 
 const TYPING_ACTIONS = ['type', 'type_text_at', 'type_text'];
@@ -154,7 +159,7 @@ function resolveExcludedPredefinedFunctions({
         }
       } else if (name === 'type_text') {
         resolved.push('type_text_at');
-      } else if (MODERN_EXCLUSION_NAMES.has(name)) {
+      } else if (MODERN_ACTION_NAMES.has(name)) {
         resolved.push(...(DIRECT_EXCLUSION_MAP[name] ?? []));
       } else {
         resolved.push(name);
@@ -266,15 +271,17 @@ export async function adaptComputerUseTool({
   adapter,
   llmRequest,
 }: AdaptComputerUseToolParams): Promise<void> {
-  if (!LEGACY_ACTION_NAMES.includes(methodName)) {
-    logger.warn(`Method ${methodName} is not a valid BaseComputer method`);
+  if (!PREDEFINED_ACTION_NAMES.has(methodName)) {
+    logger.warn(
+      `Action ${methodName} is not a valid predefined computer use action`,
+    );
     return;
   }
   const original = Object.hasOwn(llmRequest.toolsDict, methodName)
     ? llmRequest.toolsDict[methodName]
     : undefined;
   if (!isComputerUseTool(original)) {
-    logger.warn(`Method ${methodName} not found in toolsDict`);
+    logger.warn(`Action ${methodName} not found in toolsDict`);
     return;
   }
 

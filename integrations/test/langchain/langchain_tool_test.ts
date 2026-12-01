@@ -7,8 +7,10 @@
 import {Context, FunctionTool, GoogleLLMVariant} from '@google/adk';
 import {
   isLangchainTool,
+  type LangchainPublicToolLike,
   LangchainTool,
   type LangchainToolLike,
+  type LegacyLangchainToolLike,
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -34,6 +36,22 @@ describe('LangchainTool', () => {
     expect(isLangchainTool({})).toBe(false);
     expect(isLangchainTool(null)).toBe(false);
     expect(isLangchainTool(undefined)).toBe(false);
+  });
+
+  it('re-exports LangchainPublicToolLike and LegacyLangchainToolLike', () => {
+    const publicTool: LangchainPublicToolLike = {
+      name: 'public_tool',
+      description: 'Uses invoke',
+      invoke: () => 'ok',
+    };
+    const legacyTool: LegacyLangchainToolLike = {
+      name: 'legacy_tool',
+      description: 'Uses _run',
+      _run: () => 'ok',
+    };
+
+    expect(new LangchainTool(publicTool).name).toBe('public_tool');
+    expect(new LangchainTool(legacyTool).name).toBe('legacy_tool');
   });
 
   it('builds FunctionDeclaration for structured BaseTool-like tools with argsSchema, schema, or args', () => {
@@ -203,12 +221,28 @@ describe('LangchainTool', () => {
       }
     }
 
+    class FakeDynamicStructuredTool extends FakeStructuredTool {
+      func = (input: SearchInput, runManager?: FakeRunManager): string => {
+        runManager?.getChild();
+        return `dynamic:${input.query}`;
+      };
+
+      protected override _call(
+        input: SearchInput,
+        runManager?: FakeRunManager,
+      ): string {
+        return this.func(input, runManager);
+      }
+    }
+
     it('accepts the class instance without a cast and calls invoke', async () => {
       const directTool = new LangchainTool(new FakeStructuredTool());
       const configTool = new LangchainTool({tool: new FakeStructuredTool()});
+      const dynamicTool = new LangchainTool(new FakeDynamicStructuredTool());
 
       expect(directTool.name).toBe('fake_search');
       expect(configTool.name).toBe('fake_search');
+      expect(dynamicTool.name).toBe('fake_search');
       expect(
         await directTool.runAsync({
           args: {query: 'adk'},
@@ -221,6 +255,12 @@ describe('LangchainTool', () => {
           toolContext: emptyContext,
         }),
       ).toBe('found:adk:0');
+      expect(
+        await dynamicTool.runAsync({
+          args: {query: 'adk'},
+          toolContext: emptyContext,
+        }),
+      ).toBe('dynamic:adk:0');
     });
   });
 
@@ -307,23 +347,18 @@ describe('LangchainTool', () => {
     expect(runSpy).toHaveBeenCalledWith({n: 3}, emptyContext);
   });
 
-  it('calls func with the arguments only', async () => {
-    const funcSpy = vi.fn(
-      (args: Record<string, unknown>) => `func:${args['input']}`,
-    );
-    const tool = new LangchainTool({
-      name: 'func_tool',
-      description: 'Wraps a function',
-      func: funcSpy,
-    });
+  it('rejects objects that expose only func or coroutine without a runner method', () => {
+    const funcOnlyTool = {
+      name: 'func_only',
+      func: () => 'ok',
+    };
+    const coroutineOnlyTool = {
+      name: 'coroutine_only',
+      coroutine: async () => 'ok',
+    };
 
-    const result = await tool.runAsync({
-      args: {input: 'hello'},
-      toolContext: emptyContext,
-    });
-
-    expect(result).toBe('func:hello');
-    expect(funcSpy).toHaveBeenCalledWith({input: 'hello'});
+    expect(() => new LangchainTool(funcOnlyTool)).toThrow(TypeError);
+    expect(() => new LangchainTool(coroutineOnlyTool)).toThrow(TypeError);
   });
 
   it('does not mark fields as required when every schema field is optional', () => {
@@ -439,5 +474,166 @@ describe('LangchainTool', () => {
         required: ['q'],
       },
     });
+  });
+
+  it('prefers schema/argsSchema over args when both exist so optional fields stay optional', () => {
+    const wrapped = new LangchainTool({
+      name: 'dual_schema_tool',
+      description: 'Has both schema and args getter',
+      schema: z.object({
+        req: z.string(),
+        opt: z.string().optional(),
+      }),
+      get args() {
+        return {
+          req: {type: 'string'},
+          opt: {type: 'string'},
+        };
+      },
+      invoke: async () => 'ok',
+    });
+
+    expect(wrapped._getDeclaration()).toEqual({
+      name: 'dual_schema_tool',
+      description: 'Has both schema and args getter',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          req: {type: Type.STRING},
+          opt: {type: Type.STRING},
+        },
+        required: ['req'],
+      },
+    });
+  });
+
+  it('normalizes array types in tool.args fallback and ignores non-clonable schema metadata', () => {
+    const withRawArgs = new LangchainTool({
+      name: 'raw_args_array_type',
+      description: 'Has array type in args',
+      args: {
+        requiredField: {type: 'string'},
+        nullableField: {type: ['string', 'null']},
+      },
+      _run: () => 'ok',
+    });
+
+    expect(withRawArgs._getDeclaration()).toEqual({
+      name: 'raw_args_array_type',
+      description: 'Has array type in args',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          requiredField: {type: Type.STRING},
+          nullableField: {type: Type.STRING},
+        },
+        required: ['requiredField'],
+      },
+    });
+
+    const withNonClonableMetadata = new LangchainTool({
+      name: 'standard_schema_metadata',
+      description: 'Has non-clonable validate function on schema',
+      schema: {
+        type: 'object',
+        properties: {query: {type: 'string'}},
+        required: ['query'],
+        '~standard': {
+          version: 1,
+          vendor: 'custom',
+          validate: (value: unknown) => ({value}),
+        },
+      },
+      invoke: async () => 'ok',
+    });
+
+    expect(withNonClonableMetadata._getDeclaration()).toEqual({
+      name: 'standard_schema_metadata',
+      description: 'Has non-clonable validate function on schema',
+      parameters: {
+        type: Type.OBJECT,
+        properties: {query: {type: Type.STRING}},
+        required: ['query'],
+      },
+    });
+  });
+
+  it('ignores generic runner property names (including bound runners) when deriving fallback names and preserves explicit function names', () => {
+    expect(
+      new LangchainTool({
+        description: 'Unnamed invoke',
+        invoke() {
+          return 'ok';
+        },
+      }).name,
+    ).toBe('langchain_tool');
+    expect(
+      new LangchainTool({
+        description: 'Unnamed call',
+        call() {
+          return 'ok';
+        },
+      }).name,
+    ).toBe('langchain_tool');
+    expect(
+      new LangchainTool({
+        description: 'Unnamed run',
+        run() {
+          return 'ok';
+        },
+      }).name,
+    ).toBe('langchain_tool');
+    expect(
+      new LangchainTool({
+        description: 'Unnamed func',
+        func() {
+          return 'ok';
+        },
+      }).name,
+    ).toBe('langchain_tool');
+    expect(
+      new LangchainTool({
+        description: 'Unnamed _run',
+        _run() {
+          return 'ok';
+        },
+      }).name,
+    ).toBe('langchain_tool');
+    expect(
+      new LangchainTool({
+        description: 'Unnamed _call',
+        _call() {
+          return 'ok';
+        },
+      }).name,
+    ).toBe('langchain_tool');
+
+    const boundTarget = {
+      invoke() {
+        return 'ok';
+      },
+    };
+    expect(
+      new LangchainTool({
+        description: 'Bound generic invoke',
+        invoke: boundTarget.invoke.bind(boundTarget),
+      }).name,
+    ).toBe('langchain_tool');
+
+    function searchWeb() {
+      return 'ok';
+    }
+    expect(
+      new LangchainTool({
+        description: 'Named runner function',
+        invoke: searchWeb,
+      }).name,
+    ).toBe('searchWeb');
+    expect(
+      new LangchainTool({
+        description: 'Bound named runner function',
+        invoke: searchWeb.bind(null),
+      }).name,
+    ).toBe('searchWeb');
   });
 });
