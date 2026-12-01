@@ -191,6 +191,9 @@ function isGoogleAuthLibraryCredentials(
   if (typeof credentials !== 'object' || credentials === null) {
     return false;
   }
+  if (isBigQueryAuthClient(credentials)) {
+    return false;
+  }
   if (
     'token' in credentials ||
     'refreshToken' in credentials ||
@@ -870,12 +873,10 @@ export class GoogleCredentialsManager {
       } catch (err: unknown) {
         logger.warn('Failed to refresh expired BigQuery credentials:', err);
       }
-    }
-
-    // Credentials that do not report validity (for example, service account
-    // credentials that mint tokens on demand) are refreshed once and used
-    // without the interactive flow.
-    if (
+    } else if (
+      // Credentials that do not report validity (for example, service account
+      // credentials that mint tokens on demand) are refreshed once and used
+      // without the interactive flow.
       oauthCreds &&
       !fromCache &&
       oauthCreds.valid === undefined &&

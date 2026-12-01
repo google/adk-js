@@ -1016,4 +1016,45 @@ describe('GoogleCredentialsManager', () => {
     expect(invalidClientAsGal).toBe(authClient);
     expect(invalidClientAsOAuth).toBe(authClient);
   });
+
+  it('does not treat a BigQueryAuthClient with scope or access_token as GoogleAuthLibraryCredentials', () => {
+    const customAuthClient = {
+      getRequestHeaders: async () => ({Authorization: 'Bearer x'}),
+      scope: 'https://www.googleapis.com/auth/bigquery',
+      access_token: 'tok',
+    };
+
+    const config = new BigQueryCredentialsConfig({
+      credentials: customAuthClient,
+    });
+    expect(config.credentials).toBe(customAuthClient);
+
+    expect(
+      () =>
+        new BigQueryCredentialsConfig({
+          credentials: customAuthClient,
+          clientId: 'cid',
+        }),
+    ).toThrow(
+      /If credentials are provided, externalAccessTokenKey, clientId, clientSecret, and scopes must not be provided/,
+    );
+  });
+
+  it('calls refresh only once for plain GoogleOAuthCredentials without valid or token', async () => {
+    const manager = createManager();
+    const {context, requestCredential} = createMockToolContext();
+
+    const refreshSpy = vi.fn(async () => {});
+    const mockCreds: GoogleOAuthCredentials = {
+      refreshToken: 'refresh_token',
+      refresh: refreshSpy,
+    };
+    manager.credentialsConfig.credentials = mockCreds;
+
+    const result = await manager.getValidCredentials(context);
+
+    expect(refreshSpy).toHaveBeenCalledOnce();
+    expect(result).toBeUndefined();
+    expect(requestCredential).toHaveBeenCalledOnce();
+  });
 });
