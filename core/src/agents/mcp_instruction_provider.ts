@@ -7,7 +7,7 @@
 import type {GetPromptResult} from '@modelcontextprotocol/sdk/types.js';
 
 import {
-  MCPConnectionParams,
+  type MCPConnectionParams,
   MCPSessionManager,
 } from '../tools/mcp/mcp_session_manager.js';
 
@@ -63,9 +63,7 @@ export function isMcpInstructionProvider(
     typeof obj === 'object' &&
     obj !== null &&
     MCP_INSTRUCTION_PROVIDER_SIGNATURE_SYMBOL in obj &&
-    (obj as Record<symbol, unknown>)[
-      MCP_INSTRUCTION_PROVIDER_SIGNATURE_SYMBOL
-    ] === true
+    obj[MCP_INSTRUCTION_PROVIDER_SIGNATURE_SYMBOL] === true
   );
 }
 
@@ -107,7 +105,10 @@ export class McpInstructionProvider {
     if (!options?.connectionParams) {
       throw new Error('McpInstructionProvider requires connectionParams.');
     }
-    if (!options.promptName || options.promptName.trim() === '') {
+    if (
+      typeof options.promptName !== 'string' ||
+      options.promptName.trim() === ''
+    ) {
       throw new Error(
         'McpInstructionProvider requires a non-empty promptName.',
       );
@@ -141,6 +142,7 @@ export class McpInstructionProvider {
     const resolvedArguments =
       rawArguments !== undefined ? {...rawArguments} : undefined;
 
+    context?.invocationContext?.abortSignal?.throwIfAborted();
     const session = await this.mcpSessionManager.createSession();
     let promptResult: GetPromptResult;
     try {
@@ -188,7 +190,7 @@ export class McpInstructionProvider {
    * Closes any active MCP client sessions opened by this provider.
    */
   async close(): Promise<void> {
-    await Promise.all(
+    await Promise.allSettled(
       this.mcpSessionManager
         .getActiveSessions()
         .map((session) => this.mcpSessionManager.closeSession(session)),

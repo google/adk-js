@@ -463,12 +463,13 @@ throws an error naming the missing package. Schema helpers such as
 MCP SDK package installed at runtime.
 
 **Per-operation sessions.** `MCPToolset.getTools()`, `listResources()`,
-`getResourceInfo()`, `readResource()`, and `MCPTool.runAsync()` each open a
-client session and close it in a `finally` block. In `readResource(name)`,
-resolving the resource name to a URI via `getResourceInfo(name)` and reading the
-resource contents open two sequential sessions. A stdio MCP server therefore
-starts a fresh subprocess for each discovery or tool call unless the server is
-hosted externally over Streamable HTTP or SSE.
+`getResourceInfo()`, `readResource()`, `MCPTool.runAsync()`, and
+`McpInstructionProvider.getInstruction()` each open a client session and close
+it in a `finally` block. In `readResource(name)`, resolving the resource name to
+a URI via `getResourceInfo(name)` and reading the resource contents open two
+sequential sessions. A stdio MCP server therefore starts a fresh subprocess for
+each discovery, prompt, or tool call unless the server is hosted externally over
+Streamable HTTP or SSE.
 
 **Authentication is experimental and covers tool calls only.**
 `MCPToolset.getTools()`, `listResources()`, `getResourceInfo()`, and
@@ -483,9 +484,9 @@ a context argument, the predicate receives `undefined` for its second parameter.
 **Timeout fields on connection parameters.**
 `StdioConnectionParams.timeout` is in seconds. When it is set,
 `MCPSessionManager.getRequestOptions()` applies it to the stdio `connect`,
-`listTools`, `listResources`, `readResource`, and `callTool` requests. When it
-is unset, the MCP SDK default request timeout applies. The `timeout`,
-`sseReadTimeout`, and `terminateOnClose` fields on
+`listTools`, `listResources`, `readResource`, `callTool`, and `getPrompt`
+requests. When it is unset, the MCP SDK default request timeout applies. The
+`timeout`, `sseReadTimeout`, and `terminateOnClose` fields on
 `StreamableHTTPConnectionParams` and `SseConnectionParams` are accepted on the
 parameter interfaces for configuration compatibility. They are not forwarded to
 the HTTP and SSE transports. Configure

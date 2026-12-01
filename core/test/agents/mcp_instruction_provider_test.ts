@@ -121,6 +121,14 @@ describe('McpInstructionProvider', () => {
           promptName: '   ',
         }),
     ).toThrow('McpInstructionProvider requires a non-empty promptName.');
+
+    expect(
+      () =>
+        new McpInstructionProvider({
+          connectionParams: stdioParams,
+          promptName: 123 as unknown as string,
+        }),
+    ).toThrow('McpInstructionProvider requires a non-empty promptName.');
   });
 
   it('identifies instances with isMcpInstructionProvider', () => {
@@ -470,5 +478,76 @@ describe('McpInstructionProvider', () => {
       messages: [{role: 'user', content: {type: 'text', text: 'done'}}],
     });
     expect(await inFlight).toBe('done');
+  });
+
+  it('rejects before opening a session when abortSignal is already aborted', async () => {
+    const controller = new AbortController();
+    const abortReason = new Error('invocation cancelled');
+    controller.abort(abortReason);
+
+    const provider = new McpInstructionProvider({
+      connectionParams: stdioParams,
+      promptName: 'aborted_prompt',
+    });
+
+    const priorCalls = vi.mocked(Client).mock.calls.length;
+    await expect(
+      provider.getInstruction(createReadonlyContext({}, controller.signal)),
+    ).rejects.toBe(abortReason);
+    expect(vi.mocked(Client).mock.calls.length).toBe(priorCalls);
+  });
+
+  it('awaits closing all remaining active sessions even if one closeSession rejects', async () => {
+    let resolvePrompt1!: (value: unknown) => void;
+    let resolvePrompt2!: (value: unknown) => void;
+    let secondCloseFinished = false;
+
+    const first = mockClient({
+      getPrompt: vi.fn().mockReturnValue(
+        new Promise((resolve) => {
+          resolvePrompt1 = resolve;
+        }),
+      ),
+      close: vi.fn().mockRejectedValue(new Error('first close failed')),
+    });
+    const second = mockClient({
+      getPrompt: vi.fn().mockReturnValue(
+        new Promise((resolve) => {
+          resolvePrompt2 = resolve;
+        }),
+      ),
+      close: vi.fn().mockImplementation(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        secondCloseFinished = true;
+      }),
+    });
+
+    const provider = new McpInstructionProvider({
+      connectionParams: stdioParams,
+      promptName: 'concurrent_prompt',
+    });
+
+    const inFlight1 = provider.getInstruction(createReadonlyContext());
+    await vi.waitFor(() => {
+      expect(first.getPrompt).toHaveBeenCalledTimes(1);
+    });
+    const inFlight2 = provider.getInstruction(createReadonlyContext());
+    await vi.waitFor(() => {
+      expect(second.getPrompt).toHaveBeenCalledTimes(1);
+    });
+
+    await provider.close();
+    expect(first.close).toHaveBeenCalledTimes(1);
+    expect(second.close).toHaveBeenCalledTimes(1);
+    expect(secondCloseFinished).toBe(true);
+
+    resolvePrompt1({
+      messages: [{role: 'user', content: {type: 'text', text: 'one'}}],
+    });
+    resolvePrompt2({
+      messages: [{role: 'user', content: {type: 'text', text: 'two'}}],
+    });
+    expect(await inFlight1).toBe('one');
+    expect(await inFlight2).toBe('two');
   });
 });
