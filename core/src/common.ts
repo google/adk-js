@@ -433,6 +433,16 @@ export type {
   ListSessionsResponse,
 } from './sessions/base_session_service.js';
 export {InMemorySessionService} from './sessions/in_memory_session_service.js';
+export {
+  INTERNAL_STATE_PREFIX,
+  assertCallerAllowedStateKeys,
+  internalStateKey,
+  isCallerAllowedStateKey,
+  isInternalStateKey,
+  publicState,
+  tempInternalStateKey,
+  withoutInternalState,
+} from './sessions/internal_state.js';
 export {createSession} from './sessions/session.js';
 export type {CompositeSessionKey, Session} from './sessions/session.js';
 export {
