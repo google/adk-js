@@ -1126,8 +1126,10 @@ describe('getContents', () => {
           {
             role: 'user',
             parts: [
-              {text: 'For context:'},
-              {text: '[other_agent] said: answer from other agent'},
+              {text: OTHER_AGENT_CONTEXT_PREAMBLE},
+              {
+                text: `[other_agent] said:\n${QUOTED_CONTENT_BEGIN}\nanswer from other agent\n${QUOTED_CONTENT_END}`,
+              },
             ],
           },
         ]);
@@ -1414,7 +1416,12 @@ describe('getContents', () => {
     expect(contents).toEqual([
       {
         role: 'user',
-        parts: [{text: 'For context:'}, {text: '[other_agent] said: hello'}],
+        parts: [
+          {text: OTHER_AGENT_CONTEXT_PREAMBLE},
+          {
+            text: `[other_agent] said:\n${QUOTED_CONTENT_BEGIN}\nhello\n${QUOTED_CONTENT_END}`,
+          },
+        ],
       },
     ]);
   });
@@ -1439,9 +1446,9 @@ describe('getContents', () => {
       {
         role: 'user',
         parts: [
-          {text: 'For context:'},
+          {text: OTHER_AGENT_CONTEXT_PREAMBLE},
           {
-            text: '[other_agent] called tool `calc` with parameters: {"value":42}',
+            text: `[other_agent] called tool \`calc\` with parameters:\n${QUOTED_CONTENT_BEGIN}\n{"value":42}\n${QUOTED_CONTENT_END}`,
           },
         ],
       },
@@ -1468,9 +1475,9 @@ describe('getContents', () => {
       {
         role: 'user',
         parts: [
-          {text: 'For context:'},
+          {text: OTHER_AGENT_CONTEXT_PREAMBLE},
           {
-            text: '[other_agent] tool `calc` returned result: {"output":42}',
+            text: `[other_agent] tool \`calc\` returned result:\n${QUOTED_CONTENT_BEGIN}\n{"output":42}\n${QUOTED_CONTENT_END}`,
           },
         ],
       },
@@ -1496,10 +1503,12 @@ describe('getContents', () => {
       {
         role: 'user',
         parts: [
-          {text: 'For context:'},
-          {text: '[other_agent] said: Calling calculator'},
+          {text: OTHER_AGENT_CONTEXT_PREAMBLE},
           {
-            text: '[other_agent] called tool `calc` with parameters: {"x":1}',
+            text: `[other_agent] said:\n${QUOTED_CONTENT_BEGIN}\nCalling calculator\n${QUOTED_CONTENT_END}`,
+          },
+          {
+            text: `[other_agent] called tool \`calc\` with parameters:\n${QUOTED_CONTENT_BEGIN}\n{"x":1}\n${QUOTED_CONTENT_END}`,
           },
         ],
       },
@@ -1525,10 +1534,12 @@ describe('getContents', () => {
       {
         role: 'user',
         parts: [
-          {text: 'For context:'},
-          {text: '[other_agent] said: Calculation complete'},
+          {text: OTHER_AGENT_CONTEXT_PREAMBLE},
           {
-            text: '[other_agent] tool `calc` returned result: {"result":10}',
+            text: `[other_agent] said:\n${QUOTED_CONTENT_BEGIN}\nCalculation complete\n${QUOTED_CONTENT_END}`,
+          },
+          {
+            text: `[other_agent] tool \`calc\` returned result:\n${QUOTED_CONTENT_BEGIN}\n{"result":10}\n${QUOTED_CONTENT_END}`,
           },
         ],
       },
