@@ -19,6 +19,7 @@ import {
   ListSessionsResponse,
   mergeStates,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 import {State} from './state.js';
 
@@ -70,8 +71,9 @@ export class InMemorySessionService extends BaseSessionService {
     state,
     sessionId,
   }: CreateSessionRequest): Promise<Session> {
+    const cleanedState = withoutInternalState(state);
     const sessionState: Record<string, unknown> = Object.create(null);
-    for (const [key, value] of Object.entries(state ?? {})) {
+    for (const [key, value] of Object.entries(cleanedState ?? {})) {
       if (key.startsWith(State.APP_PREFIX)) {
         this.appState[appName] ??= Object.create(null);
         this.appState[appName][key.slice(State.APP_PREFIX.length)] = value;

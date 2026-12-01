@@ -5,6 +5,7 @@
  */
 
 import {objectSchemaFields, SchemaLike} from '../utils/schema.js';
+import {isInternalStateKey} from './internal_state.js';
 import {recordStateWrite} from './state_write_order.js';
 
 /** Raised when a state mutation violates the declared state schema. */
@@ -19,6 +20,24 @@ export class StateSchemaError extends TypeError {
 /** Type guard for {@link StateSchemaError}. */
 export function isStateSchemaError(e: unknown): e is StateSchemaError {
   return e instanceof Error && e.name === 'StateSchemaError';
+}
+
+/**
+ * Defines `key` as an own data property on `target` so setting `'__proto__'`
+ * on a plain object does not invoke the inherited `Object.prototype.__proto__`
+ * setter and re-parent `target`.
+ */
+function defineStateProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 /**
@@ -37,7 +56,8 @@ export class State {
     private delta: Record<string, unknown> = {},
     /**
      * Declares the keys this state may hold and their types. When set, every
-     * mutation is checked against it; prefixed keys are exempt.
+     * mutation is checked against it; prefixed and ADK-internal keys are
+     * exempt.
      */
     readonly schema?: SchemaLike,
   ) {}
@@ -59,11 +79,16 @@ export class State {
    * match the declared type.
    *
    * Prefixed keys (`app:`, `user:`, `temp:`, or any other namespace) belong to
-   * a scope wider than this state and are never validated — the same carve-out
-   * adk-python makes.
+   * a scope wider than this state and are never validated. ADK-internal keys
+   * (`__adk_internal_*`) are also exempt so internal control-plane writes do
+   * not fail user-defined state schemas.
    */
   private validate(key: string, value: unknown): void {
-    if (this.schema === undefined || key.includes(':')) {
+    if (
+      this.schema === undefined ||
+      key.includes(':') ||
+      isInternalStateKey(key)
+    ) {
       return;
     }
     const fields = objectSchemaFields(this.schema);
@@ -120,8 +145,8 @@ export class State {
    */
   set(key: string, value: unknown) {
     this.validate(key, value);
-    this.value[key] = value;
-    this.delta[key] = value;
+    defineStateProperty(this.value, key, value);
+    defineStateProperty(this.delta, key, value);
     // Stamp the write so that committing this delta later cannot roll the key
     // back over a newer write. See `state_write_order.ts`.
     recordStateWrite(this.value, this.delta, key);
@@ -150,9 +175,9 @@ export class State {
   update(delta: Record<string, unknown>) {
     this.validateDelta(delta);
     // This should be revised while working on the parallel tool execution.
-    Object.assign(this.delta, delta);
-    Object.assign(this.value, delta);
-    for (const key of Object.keys(delta)) {
+    for (const [key, value] of Object.entries(delta)) {
+      defineStateProperty(this.delta, key, value);
+      defineStateProperty(this.value, key, value);
       recordStateWrite(this.value, this.delta, key);
     }
   }

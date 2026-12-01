@@ -10,6 +10,7 @@ import {
   State,
   createEvent,
   createEventActions,
+  mergeStates,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {isInMemoryConnectionString} from '../../src/sessions/in_memory_session_service.js';
@@ -100,6 +101,98 @@ describe('InMemorySessionService', () => {
 
       expect(session.state).toHaveProperty('normalKey', 'value');
       expect(session.state).not.toHaveProperty(`${State.TEMP_PREFIX}tempKey`);
+    });
+
+    it('strips bare and scoped ADK-internal state keys while appendEvent preserves them', async () => {
+      const appName = 'test-app';
+      const userId = 'test-user';
+      const session = await service.createSession({
+        appName,
+        userId,
+        state: {
+          normalKey: 'kept',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(session.state).toEqual({normalKey: 'kept'});
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              __adk_internal_bare: 'from-adk',
+              'app:__adk_internal_app': 'app-from-adk',
+              'user:__adk_internal_user': 'user-from-adk',
+            },
+          }),
+        }),
+      });
+
+      const reloaded = await service.getSession({
+        appName,
+        userId,
+        sessionId: session.id,
+      });
+      expect(reloaded?.state).toEqual({
+        normalKey: 'kept',
+        __adk_internal_bare: 'from-adk',
+        'app:__adk_internal_app': 'app-from-adk',
+        'user:__adk_internal_user': 'user-from-adk',
+      });
+    });
+
+    it('shares initial app: and user: state while stripping internal scoped keys across sessions', async () => {
+      const appName = 'shared-internal-app';
+      const userId = 'shared-internal-user';
+      const first = await service.createSession({
+        appName,
+        userId,
+        state: {
+          'app:theme': 'dark',
+          'user:lang': 'en',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:ephemeral': 'dropped',
+        },
+      });
+
+      expect(first.state).toEqual({
+        'app:theme': 'dark',
+        'user:lang': 'en',
+      });
+
+      const next = await service.createSession({appName, userId});
+      expect(next.state).toEqual({
+        'app:theme': 'dark',
+        'user:lang': 'en',
+      });
+    });
+
+    it('returns a null-prototype session.state via mergeStates even when __proto__ is present', async () => {
+      const initial = JSON.parse(
+        '{"__proto__":{"isAdmin":true},"safe":"ok"}',
+      ) as Record<string, unknown>;
+      const session = await service.createSession({
+        appName: 'null-proto-app',
+        userId: 'u1',
+        state: initial,
+      });
+
+      expect(Object.getPrototypeOf(session.state)).toBeNull();
+      expect(session.state['isAdmin']).toBeUndefined();
+      expect(session.state['safe']).toBe('ok');
+
+      const merged = mergeStates({flag: true}, {pref: 'dark'}, initial);
+      expect(Object.getPrototypeOf(merged)).toBeNull();
+      expect(merged['isAdmin']).toBeUndefined();
+      expect(merged['app:flag']).toBe(true);
+      expect(merged['user:pref']).toBe('dark');
     });
   });
 
