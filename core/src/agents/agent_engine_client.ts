@@ -189,7 +189,12 @@ function parseOutput(output: protos.google.protobuf.IValue): unknown {
     for (const [key, value] of Object.entries(
       output.structValue.fields ?? {},
     )) {
-      struct[key] = parseOutput(value);
+      Object.defineProperty(struct, key, {
+        value: parseOutput(value),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return struct;
   }

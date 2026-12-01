@@ -589,6 +589,35 @@ describe('AgentEngineClient', () => {
       },
     );
 
+    it('preserves __proto__ as an own property without mutating prototypes', async () => {
+      mockGrpcClient.queryReasoningEngine.mockResolvedValue([
+        {
+          output: {
+            structValue: {
+              fields: {
+                ['__proto__']: {
+                  structValue: {fields: {polluted: {boolValue: true}}},
+                },
+                ok: {stringValue: 'yes'},
+              },
+            },
+          },
+        },
+      ]);
+
+      const res = (await client.query({message: 'hello'})) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(res)).toBe(Object.prototype);
+      expect(Object.prototype.hasOwnProperty.call(res, '__proto__')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(res, '__proto__')?.value as unknown,
+      ).toEqual({polluted: true});
+      expect(({} as {polluted?: boolean}).polluted).toBeUndefined();
+      expect(res.ok).toBe('yes');
+    });
+
     it('throws AgentExecutionError on failure', async () => {
       mockGrpcClient.queryReasoningEngine.mockRejectedValue(
         new Error('API crash'),
