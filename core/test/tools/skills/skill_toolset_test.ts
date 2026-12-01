@@ -191,7 +191,10 @@ describe('skill_toolset', () => {
       };
 
       const toolset = new SkillToolset([skillWithTools], {
-        additionalTools: [new DummyTool('constructor')],
+        additionalTools: [
+          new DummyTool('constructor'),
+          new DummyTool('__proto__'),
+        ],
       });
 
       const context = {
@@ -200,7 +203,10 @@ describe('skill_toolset', () => {
       } as unknown as ReadonlyContext;
 
       const tools = await toolset.getTools(context);
-      expect(tools.slice(-1).map((t) => t.name)).toEqual(['constructor']);
+      expect(tools.slice(-2).map((t) => t.name)).toEqual([
+        'constructor',
+        '__proto__',
+      ]);
       expect(tools.every((t) => t instanceof BaseTool)).toBe(true);
     });
 

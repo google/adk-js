@@ -100,23 +100,16 @@ export class LoadSkillResourceTool extends BaseTool {
     skillActivity.recordSkill(skill);
 
     let content: string | Buffer | undefined;
-    const {references = {}, assets = {}, scripts = {}} = skill.resources || {};
 
     if (resourcePath.startsWith('references/')) {
       const refName = resourcePath.substring('references/'.length);
-      if (Object.hasOwn(references, refName)) {
-        content = references[refName];
-      }
+      content = ownEntry(skill.resources?.references, refName);
     } else if (resourcePath.startsWith('assets/')) {
       const assetName = resourcePath.substring('assets/'.length);
-      if (Object.hasOwn(assets, assetName)) {
-        content = assets[assetName];
-      }
+      content = ownEntry(skill.resources?.assets, assetName);
     } else if (resourcePath.startsWith('scripts/')) {
       const scriptName = resourcePath.substring('scripts/'.length);
-      if (Object.hasOwn(scripts, scriptName)) {
-        content = scripts[scriptName].src;
-      }
+      content = ownEntry(skill.resources?.scripts, scriptName)?.src;
     } else {
       return {
         error: "Path must start with 'references/', 'assets/', or 'scripts/'.",
@@ -179,17 +172,18 @@ export class LoadSkillResourceTool extends BaseTool {
             continue;
           }
           if (!skill) continue;
-          const skillResources = skill.resources || {};
 
           let content: string | Buffer | undefined;
           if (resourcePath.startsWith('references/')) {
-            content =
-              skillResources.references?.[
-                resourcePath.substring('references/'.length)
-              ];
+            content = ownEntry(
+              skill.resources?.references,
+              resourcePath.substring('references/'.length),
+            );
           } else if (resourcePath.startsWith('assets/')) {
-            content =
-              skillResources.assets?.[resourcePath.substring('assets/'.length)];
+            content = ownEntry(
+              skill.resources?.assets,
+              resourcePath.substring('assets/'.length),
+            );
           }
 
           if (Buffer.isBuffer(content)) {
@@ -211,4 +205,11 @@ export class LoadSkillResourceTool extends BaseTool {
       }
     }
   }
+}
+
+function ownEntry<T>(
+  record: Record<string, T> | undefined,
+  key: string,
+): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
 }

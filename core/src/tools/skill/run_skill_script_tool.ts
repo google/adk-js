@@ -106,15 +106,19 @@ export class RunSkillScriptTool extends BaseTool {
     }
     skillActivity.recordSkill(skill);
 
-    const scripts = skill.resources?.scripts || {};
+    const scripts = skill.resources?.scripts ?? {};
+    const findScript = (name: string) =>
+      Object.hasOwn(scripts, name) ? scripts[name] : undefined;
     let relScriptPath = scriptPath.startsWith('scripts/')
       ? scriptPath.substring('scripts/'.length)
       : scriptPath;
-    if (!Object.hasOwn(scripts, relScriptPath)) {
+    let script = findScript(relScriptPath);
+    if (!script) {
       relScriptPath = scriptPath;
+      script = findScript(scriptPath);
     }
 
-    if (!Object.hasOwn(scripts, relScriptPath)) {
+    if (!script) {
       return {
         error: `Script '${scriptPath}' not found in skill '${skillName}'.`,
         errorCode: 'SCRIPT_NOT_FOUND',
