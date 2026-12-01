@@ -82,11 +82,16 @@ describe('setIdProvider(urandomIdProvider)', () => {
 
       // `fs.readSync` is overloaded; the provider uses the
       // (fd, buffer, offset, length, position) form.
-      const calls = read.mock.calls as unknown as Array<
-        [number, Uint8Array, number, number, null]
-      >;
+      const calls: ReadonlyArray<readonly unknown[]> = read.mock.calls;
       expect(calls.map((call) => call[3])).toEqual([16, 16]);
-      expect(ids).toEqual(calls.map((call) => toUuid(call[1])));
+      const buffers = calls.map((call) => {
+        const buffer = call[1];
+        if (!(buffer instanceof Uint8Array)) {
+          throw new Error('readSync was not called with a Uint8Array');
+        }
+        return buffer;
+      });
+      expect(ids).toEqual(buffers.map(toUuid));
       expect(ids).not.toContain(SNAPSHOT_UUID);
       expect(ids[0]).not.toBe(ids[1]);
     },
@@ -230,6 +235,23 @@ describe('createUrandomIdProvider', () => {
     expect(reads).toBe(1);
   });
 
+  for (const thrown of ['ENOENT', null, undefined]) {
+    it(`treats a thrown non-object (${String(thrown)}) as a temporary error`, () => {
+      silenceWarnings();
+      let reads = 0;
+      const provider = createUrandomIdProvider(
+        () => {
+          reads++;
+          throw thrown;
+        },
+        () => 'fallback-id',
+      );
+
+      expect([provider(), provider()]).toEqual(['fallback-id', 'fallback-id']);
+      expect(reads).toBe(2);
+    });
+  }
+
   it('uses the fallback for one id only after a temporary error such as EMFILE', () => {
     silenceWarnings();
     let reads = 0;
@@ -329,7 +351,8 @@ describe('readUrandom', () => {
       ) => {
         expect(fd).toBe(7);
         lengths.push(length);
-        const chunk = chunks.shift()!;
+        const chunk = chunks.shift();
+        if (!chunk) throw new Error('unexpected read');
         buffer.set(chunk, offset);
         return chunk.length;
       },
@@ -370,8 +393,19 @@ describe('readUrandom', () => {
     );
   });
 
+  it('treats a partial fs module, such as a polyfill, as no fs module', () => {
+    vi.stubGlobal('process', {
+      ...process,
+      getBuiltinModule: () => ({openSync: () => 7}),
+    });
+
+    expect(() => readUrandom(new Uint8Array(16))).toThrow(
+      expect.objectContaining({code: 'ERR_ADK_NO_FS'}),
+    );
+  });
+
   it('finds no fs module on a Node without process.getBuiltinModule', () => {
-    vi.spyOn(process, 'getBuiltinModule').mockReturnValue(undefined as never);
+    vi.stubGlobal('process', {...process, getBuiltinModule: undefined});
 
     expect(() => readUrandom(new Uint8Array(16))).toThrow(
       expect.objectContaining({code: 'ERR_ADK_NO_FS'}),

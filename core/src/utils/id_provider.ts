@@ -76,14 +76,27 @@ interface UrandomFs {
 
 const URANDOM_PATH = '/dev/urandom';
 
+// A runtime check, not a cast: a partial `node:fs` (a polyfill or a stub)
+// must give ERR_ADK_NO_FS, not a TypeError on every id.
+function isUrandomFs(mod: unknown): mod is UrandomFs {
+  return (
+    typeof mod === 'object' &&
+    mod !== null &&
+    'openSync' in mod &&
+    typeof mod.openSync === 'function' &&
+    'readSync' in mod &&
+    typeof mod.readSync === 'function' &&
+    'closeSync' in mod &&
+    typeof mod.closeSync === 'function'
+  );
+}
+
 // `process.getBuiltinModule` (Node 20.16+ and 22.3+, Bun, Deno) loads
 // `node:fs` without a static import, so the web bundle needs no alias in
 // `build.js`. Everywhere else this returns null.
 function nodeFs(): UrandomFs | null {
-  const proc = (
-    globalThis as {process?: {getBuiltinModule?(id: string): unknown}}
-  ).process;
-  return (proc?.getBuiltinModule?.('node:fs') as UrandomFs | undefined) ?? null;
+  const mod: unknown = globalThis.process?.getBuiltinModule?.('node:fs');
+  return isUrandomFs(mod) ? mod : null;
 }
 
 /**
@@ -138,7 +151,9 @@ const PERMANENT_ERROR_CODES = new Set([
 ]);
 
 function isPermanent(error: unknown): boolean {
-  const {code, name} = (error ?? {}) as {code?: unknown; name?: unknown};
+  if (typeof error !== 'object' || error === null) return false;
+  const code = 'code' in error ? error.code : undefined;
+  const name = 'name' in error ? error.name : undefined;
   return (
     PERMANENT_ERROR_CODES.has(String(code)) ||
     name === 'NotCapable' || // Deno without read permission
@@ -149,9 +164,7 @@ function isPermanent(error: unknown): boolean {
 // Node, Bun and Deno all set `process.versions.node`. Browsers and workers
 // have no `process`; no VM snapshot clones them, so a warning is only noise.
 function isServerRuntime(): boolean {
-  const proc = (globalThis as {process?: {versions?: {node?: unknown}}})
-    .process;
-  return typeof proc?.versions?.node === 'string';
+  return typeof globalThis.process?.versions?.node === 'string';
 }
 
 function toUuidV4(bytes: Uint8Array): string {
