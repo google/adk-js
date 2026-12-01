@@ -1482,6 +1482,20 @@ describe('openApiSchemaToGeminiSchema', () => {
     );
   });
 
+  it('drops non-finite numbers for stringified constraint fields', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'array',
+      items: {type: 'string'},
+      minItems: Number.NaN,
+      maxItems: Number.POSITIVE_INFINITY,
+    });
+
+    expect(schema).toEqual({
+      type: Type.ARRAY,
+      items: {type: Type.STRING},
+    });
+  });
+
   it('throws a TypeError when the schema is not a plain object', () => {
     expect(() => openApiSchemaToGeminiSchema(['not', 'an', 'object'])).toThrow(
       new TypeError('openApiSchema must be a plain object'),

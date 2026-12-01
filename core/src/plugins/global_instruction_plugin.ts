@@ -81,10 +81,7 @@ export class GlobalInstructionPlugin extends BasePlugin {
         finalGlobalInstruction,
         ...existingInstruction,
       ];
-    } else if (
-      typeof existingInstruction === 'object' &&
-      isContentObject(existingInstruction)
-    ) {
+    } else if (isContentObject(existingInstruction)) {
       params.llmRequest.config.systemInstruction = {
         ...existingInstruction,
         parts: [

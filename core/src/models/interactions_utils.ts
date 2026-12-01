@@ -737,8 +737,12 @@ export function convertInteractionEventToLlmResponse(
           !!(p.functionCall && p.partMetadata && !p.partMetadata.isComplete),
       );
       if (activePart && activePart.partMetadata && delta.arguments) {
+        const chunk =
+          typeof delta.arguments === 'string'
+            ? delta.arguments
+            : JSON.stringify(delta.arguments);
         activePart.partMetadata.accumulatedArgs =
-          (activePart.partMetadata.accumulatedArgs as string) + delta.arguments;
+          (activePart.partMetadata.accumulatedArgs as string) + chunk;
       }
       return null;
     } else if (delta.type === 'thought_signature') {
