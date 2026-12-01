@@ -344,6 +344,7 @@ function appendParamValue(
   }
 }
 
+// Mirrors the split condition in OperationParser.processRequestBody.
 function hasBodyProperties(
   requestBody:
     OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject | undefined,
@@ -406,7 +407,12 @@ export function prepareRequestParams(
         cookies[originalName] = toParamString(argValue);
       }
     } else if (location === 'body') {
-      if (!splitBody && (originalName === 'array' || originalName === '')) {
+      if (
+        !splitBody &&
+        (originalName === 'body' ||
+          originalName === 'array' ||
+          originalName === '')
+      ) {
         body = argValue;
       } else {
         bodyData[originalName] = argValue;
