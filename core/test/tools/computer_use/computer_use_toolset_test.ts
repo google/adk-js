@@ -424,6 +424,16 @@ describe('ComputerUseToolset', () => {
       expect(names).not.toContain('double_click');
       expect(names).toContain('key_down');
     });
+
+    it('ignores Object.prototype keys in excludedPredefinedFunctions', async () => {
+      const {toolset} = makeToolset({
+        excludedPredefinedFunctions: ['__proto__', 'constructor', 'toString'],
+      });
+
+      const names = await toolNames(toolset);
+
+      expect(names).toEqual([...LEGACY_TOOLS, ...MODERN_TOOLS]);
+    });
   });
 
   describe('processLlmRequest', () => {
@@ -1088,4 +1098,29 @@ describe('adaptComputerUseTool', () => {
       warnSpy.mockRestore();
     }
   });
+
+  it.each(['__proto__', 'constructor', 'toString'])(
+    'registers an adapted tool named %s as an own property without mutating the prototype',
+    async (adaptedName) => {
+      const llmRequest = await requestWithTools();
+
+      await adaptComputerUseTool({
+        methodName: 'wait',
+        adapter: (func) => ({
+          name: adaptedName,
+          description: `Adapted tool named ${adaptedName}.`,
+          execute: (args, toolContext) => func(args, toolContext),
+        }),
+        llmRequest,
+      });
+
+      expect(Object.getPrototypeOf(llmRequest.toolsDict)).toBe(
+        Object.prototype,
+      );
+      expect(Object.hasOwn(llmRequest.toolsDict, adaptedName)).toBe(true);
+      expect(Object.keys(llmRequest.toolsDict)).toContain(adaptedName);
+      expect(llmRequest.toolsDict[adaptedName]).toBeInstanceOf(ComputerUseTool);
+      expect(llmRequest.toolsDict['wait']).toBeUndefined();
+    },
+  );
 });

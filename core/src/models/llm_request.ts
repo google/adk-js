@@ -13,7 +13,7 @@ import {
   SchemaUnion,
 } from '@google/genai';
 
-import {BaseTool} from '../tools/base_tool.js';
+import type {BaseTool} from '../tools/base_tool.js';
 
 /**
  * LLM request class that allows passing in tools, output schema and system
@@ -99,6 +99,22 @@ export function appendInstructions(
 }
 
 /**
+ * Registers a tool in `toolsDict` as an own enumerable property so tool names
+ * like `__proto__` do not mutate the dictionary's prototype.
+ */
+export function registerTool(
+  toolsDict: Record<string, BaseTool>,
+  tool: BaseTool,
+): void {
+  Object.defineProperty(toolsDict, tool.name, {
+    value: tool,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
  * Appends tools to the request.
  * @param tools The tools to append.
  */
@@ -112,7 +128,7 @@ export function appendTools(llmRequest: LlmRequest, tools: BaseTool[]): void {
     const declaration = tool._getDeclaration();
     if (declaration) {
       functionDeclarations.push(declaration);
-      llmRequest.toolsDict[tool.name] = tool;
+      registerTool(llmRequest.toolsDict, tool);
     }
   }
 
