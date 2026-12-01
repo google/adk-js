@@ -903,7 +903,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         // failure is visible without dropping the response, exactly as this
         // path already behaved.
         logger.error(`Error parsing output for agent ${this.name}`, e);
-        event.actions.stateDelta[this.outputKey] = resultStr;
+        Object.defineProperty(event.actions.stateDelta, this.outputKey, {
+          value: resultStr,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
         return;
       }
       try {
@@ -921,7 +926,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         result = parsed;
       }
     }
-    event.actions.stateDelta[this.outputKey] = result;
+    Object.defineProperty(event.actions.stateDelta, this.outputKey, {
+      value: result,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   /**

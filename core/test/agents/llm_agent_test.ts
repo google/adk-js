@@ -715,6 +715,81 @@ describe('LlmAgent Output Processing', () => {
     expect(events[0].actions.stateDelta['result']).toBe('Test response');
   });
 
+  it('defines __proto__ outputKey as an own property in stateDelta without mutating prototype', async () => {
+    const protoAgent = new LlmAgent({
+      name: 'protoAgent',
+      outputKey: '__proto__',
+      outputSchema: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      model: new MockLlm({
+        content: {
+          role: 'model',
+          parts: [{text: JSON.stringify({polluted: true})}],
+        },
+      }),
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-proto-json',
+      session: createSession({id: 'sess-proto-json', appName: 'test-app'}),
+      agent: protoAgent,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of protoAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    const stateDelta = events[0].actions.stateDelta;
+    expect(Object.getPrototypeOf(stateDelta)).toBe(Object.prototype);
+    expect('polluted' in stateDelta).toBe(false);
+    expect(Object.hasOwn(stateDelta, '__proto__')).toBe(true);
+    expect(stateDelta['__proto__']).toEqual({polluted: true});
+    expect('polluted' in Object.prototype).toBe(false);
+  });
+
+  it('defines __proto__ outputKey as an own property in stateDelta when output JSON is malformed', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    onTestFinished(() => errorSpy.mockRestore());
+
+    const malformedJson = '{polluted: true';
+    const protoAgent = new LlmAgent({
+      name: 'protoMalformedAgent',
+      outputKey: '__proto__',
+      outputSchema: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      model: new MockLlm({
+        content: {role: 'model', parts: [{text: malformedJson}]},
+      }),
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-proto-malformed',
+      session: createSession({
+        id: 'sess-proto-malformed',
+        appName: 'test-app',
+      }),
+      agent: protoAgent,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of protoAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(errorSpy).toHaveBeenCalledOnce();
+    expect(events).toHaveLength(1);
+    const stateDelta = events[0].actions.stateDelta;
+    expect(Object.getPrototypeOf(stateDelta)).toBe(Object.prototype);
+    expect(Object.hasOwn(stateDelta, '__proto__')).toBe(true);
+    expect(stateDelta['__proto__']).toBe(malformedJson);
+  });
+
   it('does not save output when outputKey is not set', async () => {
     const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
     onTestFinished(() => debugSpy.mockRestore());

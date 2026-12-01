@@ -140,7 +140,12 @@ async function* runTaskMode(
       event.nodeInfo = {...(event.nodeInfo ?? {}), messageAsOutput: true};
       if (agent.outputKey && output !== undefined) {
         ctx.state.set(agent.outputKey, output);
-        event.actions.stateDelta[agent.outputKey] = output;
+        Object.defineProperty(event.actions.stateDelta, agent.outputKey, {
+          value: output,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
       }
       yield event;
       return;
@@ -213,7 +218,7 @@ function withWorkflowInstructionScope(
  * `@runId` suffix stripped).
  */
 function collectPredecessorOutputs(ctx: NodeContext): Record<string, unknown> {
-  const outputs: Record<string, unknown> = {};
+  const outputs: Record<string, unknown> = Object.create(null);
   for (const event of ctx.session.events) {
     if (event.invocationId !== ctx.invocationId || event.output === undefined) {
       continue;

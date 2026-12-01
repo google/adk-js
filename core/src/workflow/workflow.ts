@@ -306,7 +306,12 @@ export class Workflow extends BaseNode {
     for (const [interruptId, response] of resolvedInterruptResponses(
       runEvents,
     )) {
-      ctx.resumeInputs[interruptId] = response;
+      Object.defineProperty(ctx.resumeInputs, interruptId, {
+        value: response,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
 
@@ -477,7 +482,9 @@ export class Workflow extends BaseNode {
       prior.output === undefined &&
       prior.interruptIds.size > 0
     ) {
-      const values = [...prior.interruptIds].map((id) => ctx.resumeInputs[id]);
+      const values = [...prior.interruptIds].map((id) =>
+        Object.hasOwn(ctx.resumeInputs, id) ? ctx.resumeInputs[id] : undefined,
+      );
       if (values.every((v) => v !== undefined)) {
         const output = values.length === 1 ? values[0] : values;
         const resumeResult: NodeResult = {
@@ -512,13 +519,18 @@ export class Workflow extends BaseNode {
     // Static graph nodes are managed by this loop directly, bypassing the
     // dynamic scheduler (which serves user-initiated ctx.runNode() calls). The
     // workflow-scoped abort signal lets a sibling's failure cancel this node.
+    const resumeInputs: Record<string, unknown> | undefined = repeatActivation
+      ? Object.getPrototypeOf(ctx.resumeInputs) === null
+        ? Object.create(null)
+        : {}
+      : undefined;
     const task: Promise<CompletedTask> = executeChildNode({
       parent: ctx,
       node,
       input: nodeInput,
       abortSignal: loop.abortSignal,
       nodeState,
-      resumeInputs: repeatActivation ? {} : undefined,
+      resumeInputs,
       options: {
         runId,
         useSubBranch: trigger.useSubBranch,
@@ -648,7 +660,7 @@ export class Workflow extends BaseNode {
       loop.joinArrivals.delete(targetName);
     }
 
-    const outputs: Record<string, unknown> = {};
+    const outputs: Record<string, unknown> = Object.create(null);
     for (const p of predecessors) {
       outputs[p] = loop.nodeOutputs.get(p);
     }
