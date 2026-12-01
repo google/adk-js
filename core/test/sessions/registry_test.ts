@@ -80,23 +80,21 @@ describe('Registry', () => {
     });
 
     describe('for "vertexai://" uri', () => {
-      const originalEnv = {...process.env};
-
       beforeEach(() => {
-        delete process.env.GOOGLE_CLOUD_PROJECT;
-        delete process.env.GOOGLE_CLOUD_LOCATION;
-        delete process.env.GOOGLE_CLOUD_AGENT_ENGINE_LOCATION;
-        delete process.env.GOOGLE_CLOUD_AGENT_ENGINE_ID;
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+        vi.stubEnv('GOOGLE_CLOUD_LOCATION', undefined);
+        vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_LOCATION', undefined);
+        vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', undefined);
       });
 
       afterEach(() => {
-        process.env = {...originalEnv};
+        vi.unstubAllEnvs();
       });
 
       it('should configure project, location, and agent engine ID from the environment', () => {
-        process.env.GOOGLE_CLOUD_PROJECT = 'test-project';
-        process.env.GOOGLE_CLOUD_LOCATION = 'test-location';
-        process.env.GOOGLE_CLOUD_AGENT_ENGINE_ID = '1234567890';
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-project');
+        vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'test-location');
+        vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', '1234567890');
 
         const service = getSessionServiceFromUri('vertexai://');
 
@@ -113,10 +111,10 @@ describe('Registry', () => {
       });
 
       it('should prefer GOOGLE_CLOUD_AGENT_ENGINE_LOCATION over GOOGLE_CLOUD_LOCATION', () => {
-        process.env.GOOGLE_CLOUD_PROJECT = 'test-project';
-        process.env.GOOGLE_CLOUD_LOCATION = 'global';
-        process.env.GOOGLE_CLOUD_AGENT_ENGINE_LOCATION = 'europe-west1';
-        process.env.GOOGLE_CLOUD_AGENT_ENGINE_ID = '1234567890';
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-project');
+        vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'global');
+        vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_LOCATION', 'europe-west1');
+        vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', '1234567890');
 
         const service = getSessionServiceFromUri('vertexai://');
 

@@ -197,4 +197,62 @@ describe('validateAndNormalizeSessionEvents', () => {
       validateAndNormalizeSessionEvents([{}, {invocation_id: 7}]),
     ).toThrow('Invalid session initialization event 1: invocationId');
   });
+
+  it('rejects state_delta by default', () => {
+    expect(() =>
+      validateAndNormalizeSessionEvents([
+        {actions: {state_delta: {session_key: 'val'}}},
+      ]),
+    ).toThrow('Session initialization event 0 cannot include event actions.');
+  });
+
+  it('allows session-scoped state_delta when allowSessionScopedStateDelta is true', () => {
+    const [event] = validateAndNormalizeSessionEvents(
+      [
+        {
+          author: 'user',
+          actions: {
+            state_delta: {prior_key: 'prior_val', overlap: 'snake'},
+            stateDelta: {overlap: 'camel'},
+          },
+        },
+      ],
+      {allowSessionScopedStateDelta: true},
+    );
+
+    expect(event.actions.stateDelta).toEqual({
+      prior_key: 'prior_val',
+      overlap: 'camel',
+    });
+  });
+
+  it.each(['app:global', 'user:profile', 'temp:secret'])(
+    'rejects %s state_delta key even when allowSessionScopedStateDelta is true',
+    (forbiddenKey) => {
+      expect(() =>
+        validateAndNormalizeSessionEvents(
+          [
+            {
+              actions: {
+                stateDelta: {},
+                state_delta: {[forbiddenKey]: 'injected'},
+              },
+            },
+          ],
+          {allowSessionScopedStateDelta: true},
+        ),
+      ).toThrow(
+        'Session initialization event 0 cannot include app:, user:, or temp: state_delta keys.',
+      );
+    },
+  );
+
+  it('still rejects non-stateDelta actions when allowSessionScopedStateDelta is true', () => {
+    expect(() =>
+      validateAndNormalizeSessionEvents(
+        [{actions: {transfer_to_agent: 'other'}}],
+        {allowSessionScopedStateDelta: true},
+      ),
+    ).toThrow('Session initialization event 0 cannot include event actions.');
+  });
 });

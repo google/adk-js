@@ -4007,7 +4007,9 @@ describe('getMemoryServiceFromOptions', () => {
       getMemoryServiceFromOptions({
         memoryServiceUri: 'agentengine://123',
       }),
-    ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
+    ).toThrow(
+      'GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_AGENT_ENGINE_LOCATION / GOOGLE_CLOUD_LOCATION not set.',
+    );
   });
 
   it('loads GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION from .env when baseDir is provided', () => {
@@ -4205,7 +4207,9 @@ describe('getSessionServiceFromOptions', () => {
       getSessionServiceFromOptions({
         sessionServiceUri: 'agentengine://123',
       }),
-    ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
+    ).toThrow(
+      'GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_AGENT_ENGINE_LOCATION / GOOGLE_CLOUD_LOCATION not set.',
+    );
   });
 
   it('forwards sessionDbOptions when constructing a DatabaseSessionService', async () => {

@@ -105,8 +105,9 @@ export interface VertexAiSessionServiceOptions {
    */
   projectId?: string;
   /**
-   * Google Cloud location. Defaults to `process.env.GOOGLE_CLOUD_LOCATION`
-   * unless `expressModeApiKey` is passed.
+   * Google Cloud location. Defaults to
+   * `process.env.GOOGLE_CLOUD_AGENT_ENGINE_LOCATION` or
+   * `process.env.GOOGLE_CLOUD_LOCATION` unless `expressModeApiKey` is passed.
    */
   location?: string;
   agentEngineId?: string;

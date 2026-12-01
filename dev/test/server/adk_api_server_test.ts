@@ -3075,10 +3075,10 @@ describe('AdkWebServer', () => {
         }
       });
 
-      it('forwards ttl and expire_time on async_create_session', async () => {
+      it('forwards ttl and expire_time separately on async_create_session', async () => {
         const spy = vi.spyOn(sessionService, 'createSession');
         try {
-          const response = await client.post<{output: Session}>(
+          const ttlResponse = await client.post<{output: Session}>(
             '/api/reasoning_engine',
             {
               class_method: 'async_create_session',
@@ -3086,22 +3086,61 @@ describe('AdkWebServer', () => {
                 user_id: 'u1',
                 session_id: 's-ttl',
                 ttl: '3600s',
-                expire_time: '2030-01-01T00:00:00Z',
               },
             },
           );
 
-          expect(response.status).toBe(200);
+          expect(ttlResponse.status).toBe(200);
           expect(spy).toHaveBeenCalledWith({
             appName: 'testApp',
             userId: 'u1',
             sessionId: 's-ttl',
             state: {},
             ttl: '3600s',
+          });
+
+          const expireResponse = await client.post<{output: Session}>(
+            '/api/reasoning_engine',
+            {
+              class_method: 'async_create_session',
+              input: {
+                user_id: 'u1',
+                session_id: 's-expire',
+                expire_time: '2030-01-01T00:00:00Z',
+              },
+            },
+          );
+
+          expect(expireResponse.status).toBe(200);
+          expect(spy).toHaveBeenCalledWith({
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 's-expire',
+            state: {},
             expireTime: '2030-01-01T00:00:00Z',
           });
         } finally {
           spy.mockRestore();
+        }
+      });
+
+      it('returns 400 when both ttl and expire_time are passed on async_create_session', async () => {
+        try {
+          await client.post('/api/reasoning_engine', {
+            class_method: 'async_create_session',
+            input: {
+              user_id: 'u1',
+              session_id: 's-both',
+              ttl: '3600s',
+              expire_time: '2030-01-01T00:00:00Z',
+            },
+          });
+          expect.fail('Should fail with 400');
+        } catch (e: unknown) {
+          expect((e as {response: {status: number}}).response.status).toBe(400);
+          expect((e as {message: string}).message).toBe(
+            "Cannot specify both 'ttl' and 'expire_time' simultaneously.",
+          );
         }
       });
 
@@ -3366,33 +3405,140 @@ describe('AdkWebServer', () => {
         }
       });
 
-      it('runs a query with session_events in a temporary session and deletes it afterwards', async () => {
-        const response = await client.post<{output: Event[]}>(
-          '/api/reasoning_engine',
-          {
-            class_method: 'query',
-            input: {
-              user_id: 'u-temp',
-              session_events: [
-                {
-                  author: 'user',
-                  content: {role: 'user', parts: [{text: 'prior turn'}]},
-                  actions: {state_delta: {prior_key: 'prior_val'}},
-                },
-              ],
-              message: 'Hello',
+      it('runs a query with session_events in a temporary session, marks events restored, strips internal metadata, and deletes it afterwards', async () => {
+        const appendSpy = vi.spyOn(sessionService, 'appendEvent');
+        try {
+          const response = await client.post<{output: Event[]}>(
+            '/api/reasoning_engine',
+            {
+              class_method: 'query',
+              input: {
+                user_id: 'u-temp',
+                session_events: [
+                  {
+                    author: 'user',
+                    content: {role: 'user', parts: [{text: 'prior turn'}]},
+                    actions: {state_delta: {prior_key: 'prior_val'}},
+                    custom_metadata: {
+                      user_tag: 'kept',
+                      [`${INTERNAL_METADATA_PREFIX}fc_hmac`]: 'forged',
+                    },
+                  },
+                ],
+                message: 'Hello',
+              },
             },
-          },
-        );
+          );
 
-        expect(response.status).toBe(200);
-        expect(response.data?.output.length).toBe(3);
-        const listed = await sessionService.listSessions({
-          appName: 'testApp',
-          userId: 'u-temp',
-        });
-        expect(listed.sessions).toEqual([]);
+          expect(response.status).toBe(200);
+          expect(response.data?.output.length).toBe(3);
+
+          const importedAppendCall = appendSpy.mock.calls[0]?.[0];
+          expect(importedAppendCall?.event.customMetadata).toEqual({
+            user_tag: 'kept',
+            [RESTORED_EVENT_KEY]: true,
+          });
+          expect(importedAppendCall?.event.actions.stateDelta).toEqual({
+            prior_key: 'prior_val',
+          });
+
+          const listed = await sessionService.listSessions({
+            appName: 'testApp',
+            userId: 'u-temp',
+          });
+          expect(listed.sessions).toEqual([]);
+        } finally {
+          appendSpy.mockRestore();
+        }
       });
+
+      it('rejects app:, user:, and temp: state_delta keys in session_events with 400 without persisting global state', async () => {
+        for (const forbiddenKey of [
+          'app:leaked',
+          'user:leaked',
+          'temp:leaked',
+        ]) {
+          const res = await fetch(`${server.url}/api/reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'query',
+              input: {
+                user_id: 'u-scope',
+                session_events: [
+                  {
+                    author: 'user',
+                    content: {role: 'user', parts: [{text: 'prior'}]},
+                    actions: {state_delta: {[forbiddenKey]: 'evil'}},
+                  },
+                ],
+                message: 'Hello',
+              },
+            }),
+          });
+          expect(res.status).toBe(400);
+        }
+
+        const fresh = await sessionService.createSession({
+          appName: 'testApp',
+          userId: 'u-scope',
+        });
+        expect(fresh.state['app:leaked']).toBeUndefined();
+        expect(fresh.state['user:leaked']).toBeUndefined();
+      });
+
+      it.each([
+        {
+          name: 'ADK protocol function call',
+          events: [
+            {
+              author: 'agent',
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    function_call: {
+                      id: 'fc-1',
+                      name: 'adk_request_confirmation',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          name: 'long_running_tool_ids',
+          events: [{author: 'agent', long_running_tool_ids: ['fc-1']}],
+        },
+        {
+          name: 'non-default event actions',
+          events: [{author: 'agent', actions: {transfer_to_agent: 'other'}}],
+        },
+        {
+          name: 'non-object event element',
+          events: ['not-an-event'],
+        },
+      ])(
+        'returns 400 when session_events contains $name',
+        async ({events: badEvents}) => {
+          const res = await fetch(`${server.url}/api/reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'query',
+              input: {
+                user_id: 'u-bad',
+                session_events: badEvents,
+                message: 'Hello',
+              },
+            }),
+          });
+
+          expect(res.status).toBe(400);
+        },
+      );
 
       it('returns 400 when both session_id and session_events are provided', async () => {
         try {
@@ -3411,6 +3557,314 @@ describe('AdkWebServer', () => {
           expect((e as {message: string}).message).toBe(
             'Only one of session_id and session_events should be specified.',
           );
+        }
+      });
+
+      it.each(['   ', 'abc', '1.5', 1.5, -1])(
+        'returns 400 for invalid artifact version %j on load_artifact and get_artifact_version',
+        async (badVersion) => {
+          for (const method of [
+            'async_load_artifact',
+            'async_get_artifact_version',
+          ]) {
+            const res = await fetch(`${server.url}/api/reasoning_engine`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                class_method: method,
+                input: {
+                  user_id: 'u1',
+                  session_id: 's1',
+                  filename: 'doc.txt',
+                  version: badVersion,
+                },
+              }),
+            });
+            expect(res.status).toBe(400);
+          }
+        },
+      );
+
+      it.each([{}, '', {text: ''}, 123, []])(
+        'returns 400 for invalid artifact payload %j on async_save_artifact',
+        async (badArtifact) => {
+          const res = await fetch(`${server.url}/api/reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'async_save_artifact',
+              input: {
+                user_id: 'u1',
+                session_id: 's1',
+                filename: 'doc.txt',
+                artifact: badArtifact,
+              },
+            }),
+          });
+          expect(res.status).toBe(400);
+        },
+      );
+
+      it.each([
+        {
+          name: 'non-object state',
+          body: {
+            class_method: 'async_create_session',
+            input: {user_id: 'u1', state: 'bad'},
+          },
+        },
+        {
+          name: 'non-object state_delta',
+          body: {
+            class_method: 'query',
+            input: {user_id: 'u1', message: 'hi', state_delta: ['bad']},
+          },
+        },
+        {
+          name: 'non-object custom_metadata',
+          body: {
+            class_method: 'query',
+            input: {user_id: 'u1', message: 'hi', custom_metadata: 42},
+          },
+        },
+        {
+          name: 'non-object run_config',
+          body: {
+            class_method: 'query',
+            input: {user_id: 'u1', message: 'hi', run_config: 'bad'},
+          },
+        },
+        {
+          name: 'non-object authorizations',
+          body: {
+            class_method: 'query',
+            input: {user_id: 'u1', message: 'hi', authorizations: 'bad'},
+          },
+        },
+        {
+          name: 'non-object session even when session_id is present',
+          body: {
+            class_method: 'async_add_session_to_memory',
+            input: {user_id: 'u1', session_id: 's1', session: 'bad'},
+          },
+        },
+        {
+          name: 'non-array session.events in async_add_session_to_memory',
+          body: {
+            class_method: 'async_add_session_to_memory',
+            input: {user_id: 'u1', session: {id: 's1', events: 'bad'}},
+          },
+        },
+        {
+          name: 'non-object event in session.events in async_add_session_to_memory',
+          body: {
+            class_method: 'async_add_session_to_memory',
+            input: {user_id: 'u1', session: {id: 's1', events: ['bad']}},
+          },
+        },
+      ])('returns 400 for $name', async ({body}) => {
+        const res = await fetch(`${server.url}/api/reasoning_engine`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(400);
+      });
+
+      it('does not fail when scratch session cleanup throws after /api/reasoning_engine sends response', async () => {
+        const deleteSpy = vi
+          .spyOn(sessionService, 'deleteSession')
+          .mockRejectedValueOnce(new Error('delete failed'));
+        try {
+          const response = await client.post<{output: Event[]}>(
+            '/api/reasoning_engine',
+            {
+              class_method: 'query',
+              input: {
+                user_id: 'u-cleanup-ok',
+                session_events: [
+                  {
+                    author: 'user',
+                    content: {role: 'user', parts: [{text: 'hi'}]},
+                  },
+                ],
+                message: 'Hello',
+              },
+            },
+          );
+          expect(response.status).toBe(200);
+          expect(response.data?.output.length).toBe(3);
+          expect(deleteSpy).toHaveBeenCalledTimes(1);
+        } finally {
+          deleteSpy.mockRestore();
+        }
+      });
+
+      it('preserves the original run error when scratch session cleanup also throws', async () => {
+        const runSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          // eslint-disable-next-line require-yield
+          .mockImplementation(async function* () {
+            throw new Error('original run boom');
+          });
+        const deleteSpy = vi
+          .spyOn(sessionService, 'deleteSession')
+          .mockRejectedValueOnce(new Error('cleanup boom'));
+        try {
+          const res = await fetch(`${server.url}/api/reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'query',
+              input: {
+                user_id: 'u-cleanup-err',
+                session_events: [
+                  {
+                    author: 'user',
+                    content: {role: 'user', parts: [{text: 'hi'}]},
+                  },
+                ],
+                message: 'Hello',
+              },
+            }),
+          });
+          expect(res.status).toBe(500);
+          const payload = (await res.json()) as {error: string};
+          expect(payload.error).toContain('original run boom');
+          expect(payload.error).not.toContain('cleanup boom');
+        } finally {
+          runSpy.mockRestore();
+          deleteSpy.mockRestore();
+        }
+      });
+
+      it('cleans up the scratch session if appendEvent fails during query setup', async () => {
+        const appendSpy = vi
+          .spyOn(sessionService, 'appendEvent')
+          .mockRejectedValueOnce(new Error('seed failed'));
+        try {
+          const res = await fetch(`${server.url}/api/reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'query',
+              input: {
+                user_id: 'u-seed-fail',
+                session_events: [
+                  {
+                    author: 'user',
+                    content: {role: 'user', parts: [{text: 'hi'}]},
+                  },
+                ],
+                message: 'Hello',
+              },
+            }),
+          });
+          expect(res.status).toBe(500);
+          const listed = await sessionService.listSessions({
+            appName: 'testApp',
+            userId: 'u-seed-fail',
+          });
+          expect(listed.sessions).toEqual([]);
+        } finally {
+          appendSpy.mockRestore();
+        }
+      });
+
+      it('does not abort /api/reasoning_engine runs after req finishes reading the body', async () => {
+        let observedAborted: boolean | undefined;
+        const origRunAsync = Runner.prototype.runAsync;
+        const runSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementation(async function* (this: Runner, params) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            observedAborted = params.abortSignal?.aborted;
+            yield* origRunAsync.call(this, params);
+          });
+        try {
+          const res = await client.post<{output: Event[]}>(
+            '/api/reasoning_engine',
+            {
+              class_method: 'query',
+              input: {user_id: 'u-abort', message: 'Hello'},
+            },
+          );
+          expect(res.status).toBe(200);
+          expect(observedAborted).toBe(false);
+        } finally {
+          runSpy.mockRestore();
+        }
+      });
+
+      it('supports streaming_agent_run_with_events on /api/reasoning_engine with output artifacts', async () => {
+        const runSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementation(async function* (params) {
+            await artifactService.saveArtifact({
+              appName: 'testApp',
+              userId: params.userId,
+              sessionId: params.sessionId,
+              filename: 'out1.txt',
+              artifact: {text: 'artifact one'},
+            });
+            await artifactService.saveArtifact({
+              appName: 'testApp',
+              userId: params.userId,
+              sessionId: params.sessionId,
+              filename: 'out2.txt',
+              artifact: {text: 'artifact two'},
+            });
+            yield createEvent({
+              author: 'agent',
+              content: {role: 'model', parts: [{text: 'done'}]},
+              actions: adk.createEventActions({
+                artifactDelta: {'out1.txt': 0, 'out2.txt': 0},
+              }),
+            });
+          });
+        try {
+          const response = await client.post<{
+            output: Array<{
+              events: Event[];
+              artifacts?: Array<{
+                file_name: string;
+                versions: Array<{version: number; data: {text?: string}}>;
+              }>;
+              session_id: string;
+            }>;
+          }>('/api/reasoning_engine', {
+            class_method: 'streaming_agent_run_with_events',
+            input: {
+              request_json: JSON.stringify({
+                user_id: 'u-nonstream',
+                message: 'Generate files',
+              }),
+            },
+          });
+
+          expect(response.status).toBe(200);
+          expect(response.data?.output.length).toBe(1);
+          const chunk = response.data?.output[0];
+          expect(chunk?.events[0].content?.parts?.[0].text).toBe('done');
+          expect(chunk?.artifacts).toEqual([
+            {
+              file_name: 'out1.txt',
+              versions: [{version: 0, data: {text: 'artifact one'}}],
+            },
+            {
+              file_name: 'out2.txt',
+              versions: [{version: 0, data: {text: 'artifact two'}}],
+            },
+          ]);
+          expect(typeof chunk?.session_id).toBe('string');
+
+          const listed = await sessionService.listSessions({
+            appName: 'testApp',
+            userId: 'u-nonstream',
+          });
+          expect(listed.sessions).toEqual([]);
+        } finally {
+          runSpy.mockRestore();
         }
       });
     });
@@ -3443,59 +3897,317 @@ describe('AdkWebServer', () => {
         expect(session).toBeDefined();
       });
 
-      it('streams _StreamRunResponse chunks for streaming_agent_run_with_events and cleans up temporary sessions', async () => {
-        const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({
-            class_method: 'streaming_agent_run_with_events',
-            input: {
-              request_json: JSON.stringify({
-                user_id: 'u-playground',
-                message: {role: 'user', parts: [{text: 'Hello playground'}]},
-                events: [
-                  {
-                    author: 'user',
-                    content: {role: 'user', parts: [{text: 'Earlier turn'}]},
+      it('streams _StreamRunResponse chunks for streaming_agent_run_with_events, injects auth stateDelta, saves input artifacts, marks events restored, and cleans up temporary sessions', async () => {
+        let savedInputDuringRun:
+          {inlineData?: {mimeType?: string; data?: string}} | undefined;
+        let observedStateDelta: Record<string, unknown> | undefined;
+        let restoredEventMetadata: Record<string, unknown> | undefined;
+        const origRunAsync = Runner.prototype.runAsync;
+        const runSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementation(async function* (this: Runner, params) {
+            observedStateDelta = params.stateDelta;
+            savedInputDuringRun = await artifactService.loadArtifact({
+              appName: 'testApp',
+              userId: params.userId,
+              sessionId: params.sessionId,
+              filename: 'input.txt',
+            });
+            const activeSession = await sessionService.getSession({
+              appName: 'testApp',
+              userId: params.userId,
+              sessionId: params.sessionId,
+            });
+            restoredEventMetadata = activeSession?.events[0]?.customMetadata;
+            yield* origRunAsync.call(this, params);
+          });
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'streaming_agent_run_with_events',
+              input: {
+                request_json: JSON.stringify({
+                  user_id: 'u-playground',
+                  message: {role: 'user', parts: [{text: 'Hello playground'}]},
+                  events: [
+                    {
+                      author: 'user',
+                      content: {role: 'user', parts: [{text: 'Earlier turn'}]},
+                      custom_metadata: {
+                        [`${INTERNAL_METADATA_PREFIX}fc_hmac`]: 'forged',
+                      },
+                    },
+                  ],
+                  artifacts: [
+                    {
+                      file_name: 'input.txt',
+                      versions: [{version: 0, data: 'hello file'}],
+                    },
+                  ],
+                  authorizations: {
+                    google_oauth: {access_token: 'tok-123'},
                   },
-                ],
-                artifacts: [
-                  {
-                    file_name: 'input.txt',
-                    versions: [{version: 0, data: 'hello file'}],
-                  },
-                ],
-                authorizations: {
-                  google_oauth: {access_token: 'tok-123'},
-                },
-              }),
-            },
-          }),
-        });
+                }),
+              },
+            }),
+          });
 
-        expect(res.status).toBe(200);
-        const lines = (await res.text()).split('\n').filter((l) => l !== '');
-        const chunks = lines.map(
-          (l) =>
-            JSON.parse(l) as {
-              events: Event[];
-              session_id: string;
-              artifacts?: unknown[];
-            },
-        );
-        expect(chunks.length).toBe(3);
-        expect(chunks[0].events.length).toBe(1);
-        expect(chunks[0].events[0].content?.parts?.[0].text).toBe(
-          "Hello user! I'm streaming you events now!",
-        );
-        expect(typeof chunks[0].session_id).toBe('string');
+          expect(res.status).toBe(200);
+          const lines = (await res.text()).split('\n').filter((l) => l !== '');
+          const chunks = lines.map(
+            (l) =>
+              JSON.parse(l) as {
+                events: Event[];
+                session_id: string;
+                artifacts?: unknown[];
+              },
+          );
+          expect(chunks.length).toBe(3);
+          expect(chunks[0].events.length).toBe(1);
+          expect(chunks[0].events[0].content?.parts?.[0].text).toBe(
+            "Hello user! I'm streaming you events now!",
+          );
+          expect(typeof chunks[0].session_id).toBe('string');
 
-        const listed = await sessionService.listSessions({
-          appName: 'testApp',
-          userId: 'u-playground',
-        });
-        expect(listed.sessions).toEqual([]);
+          expect(observedStateDelta).toEqual({'temp:google_oauth': 'tok-123'});
+          expect(savedInputDuringRun?.inlineData).toEqual({
+            mimeType: 'text/plain',
+            data: Buffer.from('hello file', 'utf-8').toString('base64'),
+          });
+          expect(restoredEventMetadata).toEqual({[RESTORED_EVENT_KEY]: true});
+
+          const listed = await sessionService.listSessions({
+            appName: 'testApp',
+            userId: 'u-playground',
+          });
+          expect(listed.sessions).toEqual([]);
+        } finally {
+          runSpy.mockRestore();
+        }
       });
+
+      it('includes output artifacts from event.actions.artifactDelta in streamed chunks', async () => {
+        const runSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementation(async function* (params) {
+            await artifactService.saveArtifact({
+              appName: 'testApp',
+              userId: params.userId,
+              sessionId: params.sessionId,
+              filename: 'summary.txt',
+              artifact: {text: 'streamed artifact'},
+            });
+            yield createEvent({
+              author: 'agent',
+              content: {role: 'model', parts: [{text: 'saved summary'}]},
+              actions: adk.createEventActions({
+                artifactDelta: {'summary.txt': 0},
+              }),
+            });
+          });
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'streaming_agent_run_with_events',
+              input: {
+                request_json: JSON.stringify({
+                  user_id: 'u-art-out',
+                  message: 'Save artifact',
+                }),
+              },
+            }),
+          });
+
+          expect(res.status).toBe(200);
+          const lines = (await res.text()).split('\n').filter((l) => l !== '');
+          const chunks = lines.map(
+            (l) =>
+              JSON.parse(l) as {
+                events: Event[];
+                artifacts?: Array<{
+                  file_name: string;
+                  versions: Array<{version: number; data: {text?: string}}>;
+                }>;
+                session_id: string;
+              },
+          );
+          expect(chunks.length).toBe(1);
+          expect(chunks[0].artifacts).toEqual([
+            {
+              file_name: 'summary.txt',
+              versions: [{version: 0, data: {text: 'streamed artifact'}}],
+            },
+          ]);
+        } finally {
+          runSpy.mockRestore();
+        }
+      });
+
+      it('reuses an existing session in streaming_agent_run_with_events without creating or deleting it', async () => {
+        await sessionService.createSession({
+          appName: 'testApp',
+          userId: 'u-existing',
+          sessionId: 'existing-sess-1',
+          state: {preserved: 'yes'},
+        });
+        const createSpy = vi.spyOn(sessionService, 'createSession');
+        const deleteSpy = vi.spyOn(sessionService, 'deleteSession');
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'streaming_agent_run_with_events',
+              input: {
+                request_json: JSON.stringify({
+                  user_id: 'u-existing',
+                  session_id: 'existing-sess-1',
+                  message: 'Continue session',
+                  artifacts: [
+                    {
+                      file_name: 'attached.txt',
+                      versions: [{version: 0, data: 'attached content'}],
+                    },
+                  ],
+                }),
+              },
+            }),
+          });
+
+          expect(res.status).toBe(200);
+          const lines = (await res.text()).split('\n').filter((l) => l !== '');
+          const chunks = lines.map(
+            (l) => JSON.parse(l) as {events: Event[]; session_id: string},
+          );
+          expect(chunks.length).toBe(3);
+          expect(chunks[0].session_id).toBe('existing-sess-1');
+          expect(createSpy).not.toHaveBeenCalled();
+          expect(deleteSpy).not.toHaveBeenCalled();
+
+          const stillThere = await sessionService.getSession({
+            appName: 'testApp',
+            userId: 'u-existing',
+            sessionId: 'existing-sess-1',
+          });
+          expect(stillThere?.state['preserved']).toBe('yes');
+          const savedArtifact = await artifactService.loadArtifact({
+            appName: 'testApp',
+            userId: 'u-existing',
+            sessionId: 'existing-sess-1',
+            filename: 'attached.txt',
+          });
+          expect(savedArtifact?.inlineData?.mimeType).toBe('text/plain');
+        } finally {
+          createSpy.mockRestore();
+          deleteSpy.mockRestore();
+        }
+      });
+
+      it('propagates sessionService.getSession errors in streaming_agent_run_with_events instead of creating a new session', async () => {
+        const getSpy = vi
+          .spyOn(sessionService, 'getSession')
+          .mockRejectedValueOnce(new Error('Session does not belong to user'));
+        const createSpy = vi.spyOn(sessionService, 'createSession');
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'streaming_agent_run_with_events',
+              input: {
+                request_json: JSON.stringify({
+                  user_id: 'u-wrong',
+                  session_id: 'owned-by-other',
+                  message: 'Steal session',
+                }),
+              },
+            }),
+          });
+
+          expect(res.status).toBe(500);
+          const payload = (await res.json()) as {error: string};
+          expect(payload.error).toContain('Session does not belong to user');
+          expect(createSpy).not.toHaveBeenCalled();
+        } finally {
+          getSpy.mockRestore();
+          createSpy.mockRestore();
+        }
+      });
+
+      it('cleans up scratch session when saveArtifact fails during streaming_agent_run_with_events setup', async () => {
+        const saveSpy = vi
+          .spyOn(artifactService, 'saveArtifact')
+          .mockRejectedValueOnce(new Error('artifact storage unavailable'));
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'streaming_agent_run_with_events',
+              input: {
+                request_json: JSON.stringify({
+                  user_id: 'u-art-fail',
+                  message: 'Hello',
+                  artifacts: [
+                    {
+                      file_name: 'a.txt',
+                      versions: [{version: 0, data: 'hello'}],
+                    },
+                  ],
+                }),
+              },
+            }),
+          });
+          expect(res.status).toBe(500);
+          const listed = await sessionService.listSessions({
+            appName: 'testApp',
+            userId: 'u-art-fail',
+          });
+          expect(listed.sessions).toEqual([]);
+        } finally {
+          saveSpy.mockRestore();
+        }
+      });
+
+      it.each([
+        {name: 'non-array events', payload: {user_id: 'u1', events: 'bad'}},
+        {
+          name: 'non-object event item',
+          payload: {user_id: 'u1', events: ['bad']},
+        },
+        {
+          name: 'app: state_delta in events',
+          payload: {
+            user_id: 'u1',
+            events: [{actions: {state_delta: {'app:k': 'v'}}}],
+          },
+        },
+        {
+          name: 'non-array artifacts',
+          payload: {user_id: 'u1', artifacts: 'bad'},
+        },
+        {
+          name: 'non-object artifact item',
+          payload: {user_id: 'u1', artifacts: ['bad']},
+        },
+      ])(
+        'returns 400 in streaming_agent_run_with_events for $name',
+        async ({payload}) => {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'streaming_agent_run_with_events',
+              input: {request_json: JSON.stringify(payload)},
+            }),
+          });
+          expect(res.status).toBe(400);
+        },
+      );
 
       it('creates a session with agent_engine:upstream_session_id when streaming_agent_run_with_events receives an unknown session_id', async () => {
         const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
@@ -3543,6 +4255,9 @@ describe('AdkWebServer', () => {
         expect(created?.state['agent_engine:upstream_session_id']).toBe(
           'upstream-sess-42',
         );
+        expect(created?.events[0]?.customMetadata).toEqual({
+          [RESTORED_EVENT_KEY]: true,
+        });
 
         const savedArtifact = await artifactService.loadArtifact({
           appName: 'testApp',
