@@ -7,6 +7,7 @@
 import {type BigQuery} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
 import {
+  BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
   BasePlugin,
@@ -398,6 +399,106 @@ describe('BigQueryAgentAnalyticsPlugin', () => {
     const agentError = rowsOf('AGENT_ERROR')[0];
     expect(agentError['error_message']).toBe('agent failed');
     expect(rowsOf('INVOCATION_ERROR')[0]['error_message']).toBe('run failed');
+  });
+
+  it('logs AGENT_ERROR and INVOCATION_ERROR when Runner throws and seals aborted runs cleanly', async () => {
+    const {plugin} = makePlugin();
+    const throwingAgent = new (class extends BaseAgent {
+      constructor() {
+        super({name: 'throwing_agent', description: 'Throws during run.'});
+      }
+      protected override async *runAsyncImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+        throw new Error('agent boom');
+      }
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    })();
+    const throwingRunner = new InMemoryRunner({
+      agent: throwingAgent,
+      appName: 'throwing_app',
+      plugins: [plugin],
+    });
+    const throwingSession = await throwingRunner.sessionService.createSession({
+      appName: 'throwing_app',
+      userId: 'user-1',
+    });
+    await expect(
+      (async () => {
+        for await (const _event of throwingRunner.runAsync({
+          userId: 'user-1',
+          sessionId: throwingSession.id,
+          newMessage: {role: 'user', parts: [{text: 'Fail'}]},
+        })) {
+          // Drain until thrown.
+        }
+      })(),
+    ).rejects.toThrow('agent boom');
+    await plugin.flush();
+
+    expect(eventTypes()).toEqual([
+      'USER_MESSAGE_RECEIVED',
+      'INVOCATION_STARTING',
+      'AGENT_STARTING',
+      'AGENT_ERROR',
+      'INVOCATION_ERROR',
+    ]);
+    expect(rowsOf('AGENT_ERROR')[0]?.['error_message']).toBe('agent boom');
+    expect(rowsOf('INVOCATION_ERROR')[0]?.['error_message']).toBe('agent boom');
+
+    appended.length = 0;
+    const abortController = new AbortController();
+    const abortingModel = new (class extends BaseLlm {
+      constructor() {
+        super({model: 'aborting-model'});
+      }
+      override async *generateContentAsync(
+        _request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        abortController.abort();
+        yield* [];
+      }
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connections are not used in this test.');
+      }
+    })();
+    const abortAgent = new LlmAgent({
+      name: 'abort_agent',
+      description: 'Aborts mid-run.',
+      model: abortingModel,
+    });
+    const abortRunner = new InMemoryRunner({
+      agent: abortAgent,
+      appName: 'abort_app',
+      plugins: [plugin],
+    });
+    const session = await abortRunner.sessionService.createSession({
+      appName: 'abort_app',
+      userId: 'user-1',
+    });
+    for await (const _event of abortRunner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Stop'}]},
+      abortSignal: abortController.signal,
+    })) {
+      // Drain until abort completes.
+    }
+    await plugin.flush();
+    await plugin.shutdown();
+
+    expect(eventTypes()).not.toContain('INVOCATION_ERROR');
+    expect(eventTypes()).not.toContain('AGENT_ERROR');
+    expect(eventTypes().at(-1)).toBe('INVOCATION_COMPLETED');
   });
 
   it('keeps only allowlisted event types', async () => {

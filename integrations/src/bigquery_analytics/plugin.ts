@@ -1253,8 +1253,8 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     agent: BaseAgent;
     callbackContext: Context;
     error: unknown;
-  }): Promise<undefined> {
-    return this.safely('onAgentErrorCallback', async () => {
+  }): Promise<void> {
+    await this.safely('onAgentErrorCallback', async () => {
       await this.logEvent({
         eventType: 'AGENT_ERROR',
         context: callbackContext,
@@ -1274,8 +1274,8 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
   }: {
     invocationContext: InvocationContext;
     error: unknown;
-  }): Promise<undefined> {
-    return this.safely('onRunErrorCallback', async () => {
+  }): Promise<void> {
+    await this.safely('onRunErrorCallback', async () => {
       const context = contextOf(invocationContext);
       try {
         await this.drainWorkflowObservations(context, 'on_run_error');
