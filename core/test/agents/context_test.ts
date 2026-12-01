@@ -174,6 +174,27 @@ describe('Context', () => {
   });
 
   describe('saveArtifact and loadArtifact', () => {
+    it('forwards custom metadata and records the saved version', async () => {
+      const artifactService = createMockArtifactService({
+        saveArtifact: vi.fn().mockResolvedValue(2),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+      const artifact: Part = {text: 'report content'};
+      const customMetadata = {producer: 'report-agent', nested: {page: 3}};
+
+      expect(
+        await context.saveArtifact('report.txt', artifact, customMetadata),
+      ).toBe(2);
+      expect(artifactService.saveArtifact).toHaveBeenCalledWith({
+        filename: 'report.txt',
+        artifact,
+        customMetadata,
+      });
+      expect(context.eventActions.artifactDelta).toEqual({'report.txt': 2});
+    });
+
     it('delegates saveArtifact to artifactService and updates artifactDelta', async () => {
       const artifactService = createMockArtifactService({
         saveArtifact: vi.fn().mockResolvedValue(1),
