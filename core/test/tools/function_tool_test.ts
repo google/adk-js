@@ -11,12 +11,15 @@ import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
 import {
+  ActiveStreamingTool,
   buildFunctionDeclarationForLangchain,
   buildFunctionDeclarationForParamsForCrewai,
   buildFunctionDeclarationUtil,
+  createSession,
   functionsExportedForTestingOnly,
   GoogleLLMVariant,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   PluginManager,
   Session,
@@ -864,6 +867,46 @@ describe('FunctionTool', () => {
       expect(callerArgs).toEqual({prefix: 'chunk'});
     });
 
+    it('ignores inherited activeStreamingTools properties in _callLive', async () => {
+      const receivedStreams: unknown[] = [];
+      const liveTool = new FunctionTool({
+        name: 'constructor',
+        description: 'Checks own activeStreamingTools entries only.',
+        parameters: {type: Type.OBJECT, properties: {}},
+        execute: async function* (args) {
+          receivedStreams.push(
+            typeof args === 'object' && args !== null && 'inputStream' in args
+              ? args.inputStream
+              : undefined,
+          );
+          yield 'ok';
+        },
+      });
+
+      const inheritedTools = Object.create({
+        constructor: new ActiveStreamingTool({stream: new LiveRequestQueue()}),
+      }) as Record<string, ActiveStreamingTool>;
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-live-proto',
+        agent: new LlmAgent({name: 'testAgent', model: 'gemini-flash-latest'}),
+        session: createSession({id: 'session-1', appName: 'testApp'}),
+        pluginManager: new PluginManager(),
+        activeStreamingTools: inheritedTools,
+      });
+
+      const chunks: unknown[] = [];
+      for await (const item of liveTool._callLive({
+        args: {},
+        toolContext: new Context({invocationContext}),
+        invocationContext,
+      })) {
+        chunks.push(item);
+      }
+
+      expect(chunks).toEqual(['ok']);
+      expect(receivedStreams).toEqual([undefined]);
+    });
+
     it('yields single resolved value and validates args in _callLive', async () => {
       const singleValueTool = new FunctionTool({
         name: 'single_live_tool',
@@ -1037,6 +1080,59 @@ describe('FunctionTool', () => {
         },
         required: ['input_str'],
       });
+    });
+
+    it('maps inherited prototype keys in property types, anyOf branches, and returnType to Type.TYPE_UNSPECIFIED', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'prototypeTypeTool',
+        'Maps inherited prototype keys to unspecified.',
+        Object.assign(function prototypeTypeTool() {}, {
+          returnType: 'constructor',
+        }),
+        {
+          properties: {
+            directProto: {type: 'constructor'},
+            unionProto: {anyOf: [{type: 'toString'}]},
+          },
+        },
+      );
+
+      expect(decl.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          directProto: {type: Type.TYPE_UNSPECIFIED},
+          unionProto: {
+            type: Type.TYPE_UNSPECIFIED,
+            anyOf: [{type: Type.TYPE_UNSPECIFIED}],
+          },
+        },
+      });
+      expect(decl.response).toEqual({type: Type.TYPE_UNSPECIFIED});
+    });
+
+    it('preserves own "__proto__" keys on anyOf branches without mutating property schema prototypes', () => {
+      const schemaWithProtoBranch = JSON.parse(
+        '{"properties":{"field":{"anyOf":[{"type":"string","__proto__":{"polluted":true}},{"type":"null"}]}}}',
+      ) as Record<string, unknown>;
+
+      const decl = buildFunctionDeclarationForParamsForCrewai(
+        false,
+        'protoAnyOfTool',
+        'Strips anyOf without mutating prototypes.',
+        function protoAnyOfTool() {},
+        schemaWithProtoBranch,
+      );
+
+      const fieldSchema = decl.parameters?.properties?.['field'] as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(fieldSchema)).toBe(Object.prototype);
+      expect(Object.hasOwn(fieldSchema, '__proto__')).toBe(true);
+      expect(fieldSchema['__proto__']).toEqual({polluted: true});
+      expect('polluted' in fieldSchema).toBe(false);
+      expect(fieldSchema['type']).toBe(Type.STRING);
     });
 
     it('maps a nested object schema input to Type.OBJECT', () => {
