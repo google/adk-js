@@ -330,20 +330,17 @@ describe('LangchainTool', () => {
   });
 
   it('rejects objects that expose only func or coroutine without a runner method', () => {
-    expect(
-      () =>
-        new LangchainTool({
-          name: 'func_only',
-          func: () => 'ok',
-        } as unknown as LangchainToolLike),
-    ).toThrow(TypeError);
-    expect(
-      () =>
-        new LangchainTool({
-          name: 'coroutine_only',
-          coroutine: async () => 'ok',
-        } as unknown as LangchainToolLike),
-    ).toThrow(TypeError);
+    const funcOnlyTool = {
+      name: 'func_only',
+      func: () => 'ok',
+    };
+    const coroutineOnlyTool = {
+      name: 'coroutine_only',
+      coroutine: async () => 'ok',
+    };
+
+    expect(() => new LangchainTool(funcOnlyTool)).toThrow(TypeError);
+    expect(() => new LangchainTool(coroutineOnlyTool)).toThrow(TypeError);
   });
 
   it('does not mark fields as required when every schema field is optional', () => {
