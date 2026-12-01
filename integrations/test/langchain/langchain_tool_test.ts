@@ -7,8 +7,10 @@
 import {Context, FunctionTool, GoogleLLMVariant} from '@google/adk';
 import {
   isLangchainTool,
+  type LangchainPublicToolLike,
   LangchainTool,
   type LangchainToolLike,
+  type LegacyLangchainToolLike,
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -34,6 +36,22 @@ describe('LangchainTool', () => {
     expect(isLangchainTool({})).toBe(false);
     expect(isLangchainTool(null)).toBe(false);
     expect(isLangchainTool(undefined)).toBe(false);
+  });
+
+  it('re-exports LangchainPublicToolLike and LegacyLangchainToolLike', () => {
+    const publicTool: LangchainPublicToolLike = {
+      name: 'public_tool',
+      description: 'Uses invoke',
+      invoke: () => 'ok',
+    };
+    const legacyTool: LegacyLangchainToolLike = {
+      name: 'legacy_tool',
+      description: 'Uses _run',
+      _run: () => 'ok',
+    };
+
+    expect(new LangchainTool(publicTool).name).toBe('public_tool');
+    expect(new LangchainTool(legacyTool).name).toBe('legacy_tool');
   });
 
   it('builds FunctionDeclaration for structured BaseTool-like tools with argsSchema, schema, or args', () => {

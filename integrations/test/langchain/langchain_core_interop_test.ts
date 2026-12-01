@@ -13,11 +13,7 @@ import {
   type LlmRequest,
   type LlmResponse,
 } from '@google/adk';
-import {
-  type LangchainPublicToolLike,
-  LangchainTool,
-  type LegacyLangchainToolLike,
-} from '@google/adk-integrations';
+import {LangchainTool} from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {
   DynamicStructuredTool,
@@ -93,22 +89,6 @@ describe('LangchainTool interop with @langchain/core/tools', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
-  });
-
-  it('re-exports LangchainPublicToolLike and LegacyLangchainToolLike', () => {
-    const publicTool: LangchainPublicToolLike = {
-      name: 'public_tool',
-      description: 'Uses invoke',
-      invoke: () => 'ok',
-    };
-    const legacyTool: LegacyLangchainToolLike = {
-      name: 'legacy_tool',
-      description: 'Uses _run',
-      _run: () => 'ok',
-    };
-
-    expect(new LangchainTool(publicTool).name).toBe('public_tool');
-    expect(new LangchainTool(legacyTool).name).toBe('legacy_tool');
   });
 
   it('wraps @langchain/core tool() with Zod v4 schema and preserves optionality', async () => {

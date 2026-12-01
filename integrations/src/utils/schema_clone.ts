@@ -4,6 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+function clonePlainRecord(
+  record: object,
+  seen: WeakMap<object, unknown> = new WeakMap(),
+): Record<string, unknown> {
+  const clonedRecord: Record<string, unknown> = {};
+  seen.set(record, clonedRecord);
+  for (const [key, entryValue] of Object.entries(record)) {
+    if (typeof entryValue === 'function' || typeof entryValue === 'symbol') {
+      continue;
+    }
+    clonedRecord[key] = clonePlainValue(entryValue, seen);
+  }
+  return clonedRecord;
+}
+
 // Non-JSON object instances (e.g., Date, Map, RegExp) become {} here, which is expected for JSON Schema objects carrying non-clonable validator functions/symbols.
 function clonePlainValue(
   value: unknown,
@@ -27,15 +42,7 @@ function clonePlainValue(
     }
     return clonedArray;
   }
-  const clonedRecord: Record<string, unknown> = {};
-  seen.set(value, clonedRecord);
-  for (const [key, entryValue] of Object.entries(value)) {
-    if (typeof entryValue === 'function' || typeof entryValue === 'symbol') {
-      continue;
-    }
-    clonedRecord[key] = clonePlainValue(entryValue, seen);
-  }
-  return clonedRecord;
+  return clonePlainRecord(value, seen);
 }
 
 /**
@@ -47,6 +54,6 @@ export function cloneSchemaRecord(
   try {
     return structuredClone(record);
   } catch {
-    return clonePlainValue(record) as Record<string, unknown>;
+    return clonePlainRecord(record);
   }
 }
