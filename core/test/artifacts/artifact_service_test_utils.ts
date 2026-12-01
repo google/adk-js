@@ -336,6 +336,13 @@ export function runArtifactServiceTests(
         filename: 'doc/nested',
       });
       expect(nested?.text).toBe('doc/nested');
+      const deep = await service.loadArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'doc/nested/deep',
+      });
+      expect(deep?.text).toBe('doc/nested/deep');
     });
 
     it('lets a deleted artifact be saved again from version 0', async () => {

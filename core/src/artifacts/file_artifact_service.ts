@@ -297,8 +297,15 @@ export class FileArtifactService implements BaseArtifactService {
       await fs.rm(getVersionsDir(artifactDir), {recursive: true, force: true});
       try {
         await fs.rmdir(artifactDir);
-      } catch {
-        // Still holds nested artifacts, or was never created.
+      } catch (e: unknown) {
+        // Ignore when the directory still holds nested artifacts or was never created.
+        const code =
+          typeof e === 'object' && e !== null && 'code' in e
+            ? e.code
+            : undefined;
+        if (code !== 'ENOENT' && code !== 'ENOTEMPTY' && code !== 'EEXIST') {
+          throw e;
+        }
       }
     } catch (e) {
       logger.warn(
