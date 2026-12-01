@@ -250,6 +250,10 @@ describe('ExampleTool (end-to-end with real framework objects)', () => {
       parts: [
         {inlineData: {mimeType: 'image/png', data: 'aW1hZ2U='}},
         {text: 'What is 2+2?'},
+        {
+          text: 'Internal reasoning that must not become a query.',
+          thought: true,
+        },
         {text: 'Answer with a number.'},
       ],
     });
@@ -270,6 +274,22 @@ describe('ExampleTool (end-to-end with real framework objects)', () => {
 
     await tool.processLlmRequest({toolContext, llmRequest});
 
+    expect(llmRequest.config?.systemInstruction).toBeUndefined();
+  });
+
+  it('is a no-op when every text part is a thought', async () => {
+    const provider = new FixedExampleProvider([SIMPLE_EXAMPLE]);
+    const getExamples = vi.spyOn(provider, 'getExamples');
+    const tool = new ExampleTool(provider);
+    const toolContext = makeRealContext({
+      role: 'user',
+      parts: [{text: 'Internal reasoning only.', thought: true}],
+    });
+    const llmRequest = makeLlmRequest('gemini-2.0-flash');
+
+    await tool.processLlmRequest({toolContext, llmRequest});
+
+    expect(getExamples).not.toHaveBeenCalled();
     expect(llmRequest.config?.systemInstruction).toBeUndefined();
   });
 });
