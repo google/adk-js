@@ -29,7 +29,9 @@ import {
   getFunctionCalls,
   getFunctionResponses,
   InMemorySessionService,
+  InputValidationError,
   INTERACTIONS_REQUEST_PROCESSOR,
+  internalStateKey,
   InvocationContext,
   LiveRequestQueue,
   LlmAgent,
@@ -48,6 +50,7 @@ import {
   SingleBeforeToolCallback,
   SkillToolset,
   StreamingMode,
+  tempInternalStateKey,
   ToolProcessLlmRequest,
 } from '@google/adk';
 import {Content, FinishReason, Modality, Schema, Type} from '@google/genai';
@@ -4742,5 +4745,111 @@ describe('LlmAgent.runAsync partial-event loop termination', () => {
     expect(events[0].partial).toBe(true);
     expect(events[0].content?.parts?.[0]?.text).toBe('Partial response');
     expect(model.callCount).toBe(1);
+  });
+});
+
+describe('LlmAgent outputKey internal state guard and null-prototype toolsDict', () => {
+  it.each([
+    internalStateKey('secret'),
+    `app:${internalStateKey('appSecret')}`,
+    `user:${internalStateKey('userSecret')}`,
+    tempInternalStateKey('tempSecret'),
+  ])('throws InputValidationError when outputKey targets %s', (key) => {
+    expect(() => new LlmAgent({name: 'guardedAgent', outputKey: key})).toThrow(
+      InputValidationError,
+    );
+  });
+
+  it('refuses to write to stateDelta if outputKey is mutated to an internal key after construction', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warnSpy.mockRestore());
+
+    const agent = new LlmAgent({
+      name: 'mutatedAgent',
+      outputKey: 'safeKey',
+      model: new MockLlm({
+        content: {role: 'model', parts: [{text: 'sensitive answer'}]},
+      }),
+    });
+    agent.outputKey = internalStateKey('mutated');
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-mutated',
+      session: createSession({id: 'sess-mutated', appName: 'test-app'}),
+      agent,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(events[0].actions.stateDelta).toEqual({});
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('ADK-internal state key'),
+    );
+  });
+
+  it('initializes llmRequest.toolsDict with a null prototype in runAsync and runLive', async () => {
+    let asyncToolsDictProto: unknown = Object.prototype;
+    const asyncAgent = new LlmAgent({
+      name: 'asyncToolsDictAgent',
+      model: new MockLlm({
+        content: {role: 'model', parts: [{text: 'ok'}]},
+      }),
+      beforeModelCallback: ({request}) => {
+        asyncToolsDictProto = Object.getPrototypeOf(request.toolsDict);
+        return undefined;
+      },
+    });
+    const asyncCtx = new InvocationContext({
+      invocationId: 'inv-async-dict',
+      session: createSession({id: 'sess-async-dict', appName: 'test-app'}),
+      agent: asyncAgent,
+      pluginManager: new PluginManager(),
+    });
+    for await (const _event of asyncAgent.runAsync(asyncCtx)) {
+      // drain
+    }
+    expect(asyncToolsDictProto).toBeNull();
+
+    let liveToolsDictProto: unknown = Object.prototype;
+    class LiveInspectLlm extends BaseLlm {
+      constructor() {
+        super({model: 'live-inspect-llm'});
+      }
+      override async *generateContentAsync(): AsyncGenerator<
+        LlmResponse,
+        void,
+        void
+      > {
+        yield* [];
+      }
+      override async connect(
+        llmRequest: LlmRequest,
+      ): Promise<BaseLlmConnection> {
+        liveToolsDictProto = Object.getPrototypeOf(llmRequest.toolsDict);
+        return new MockLlmConnection();
+      }
+    }
+    const queue = new LiveRequestQueue();
+    queue.close();
+    const liveAgent = new LlmAgent({
+      name: 'liveToolsDictAgent',
+      model: new LiveInspectLlm(),
+    });
+    const liveCtx = new InvocationContext({
+      invocationId: 'inv-live-dict',
+      session: createSession({id: 'sess-live-dict', appName: 'test-app'}),
+      agent: liveAgent,
+      pluginManager: new PluginManager(),
+      liveRequestQueue: queue,
+    });
+    for await (const _event of liveAgent.runLive(liveCtx)) {
+      // drain
+    }
+    expect(liveToolsDictProto).toBeNull();
   });
 });

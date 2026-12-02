@@ -17,6 +17,10 @@ import {
   getFunctionResponses,
 } from '../events/event.js';
 import {
+  defineStateProperty,
+  isInternalStateKey,
+} from '../sessions/internal_state.js';
+import {
   FINISH_TASK_SUCCESS_RESULT,
   FINISH_TASK_TOOL_NAME,
 } from '../tools/finish_task_tool.js';
@@ -139,13 +143,19 @@ async function* runTaskMode(
       event.output = output;
       event.nodeInfo = {...(event.nodeInfo ?? {}), messageAsOutput: true};
       if (agent.outputKey && output !== undefined) {
-        ctx.state.set(agent.outputKey, output);
-        Object.defineProperty(event.actions.stateDelta, agent.outputKey, {
-          value: output,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
+        if (isInternalStateKey(agent.outputKey)) {
+          logger.warn(
+            `Skipping output save for agent ${agent.name}: outputKey ` +
+              `${JSON.stringify(agent.outputKey)} is an ADK-internal state key.`,
+          );
+        } else {
+          ctx.state.set(agent.outputKey, output);
+          defineStateProperty(
+            event.actions.stateDelta,
+            agent.outputKey,
+            output,
+          );
+        }
       }
       yield event;
       return;

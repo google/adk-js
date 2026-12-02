@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type AuthConfig, type Context, logger, State} from '@google/adk';
+import {
+  type AuthConfig,
+  type Context,
+  isInternalStateKey,
+  logger,
+  publicState,
+  State,
+} from '@google/adk';
 import {
   BIGQUERY_DEFAULT_SCOPE,
   BIGQUERY_SCOPES,
@@ -1056,5 +1063,118 @@ describe('GoogleCredentialsManager', () => {
     expect(refreshSpy).toHaveBeenCalledOnce();
     expect(result).toBeUndefined();
     expect(requestCredential).toHaveBeenCalledOnce();
+  });
+
+  describe('internal cache key and tokenUri pinning', () => {
+    it('stores BIGQUERY_TOKEN_CACHE_KEY in the ADK-internal namespace and omits it from publicState', () => {
+      expect(isInternalStateKey(BIGQUERY_TOKEN_CACHE_KEY)).toBe(true);
+      expect(
+        publicState({
+          keep: 'yes',
+          [BIGQUERY_TOKEN_CACHE_KEY]: JSON.stringify({token: 'secret'}),
+        }),
+      ).toEqual({keep: 'yes'});
+    });
+
+    it('ignores crafted legacy bigquery_token_cache state both with and without configured credentials', async () => {
+      const futureIso = new Date(Date.now() + 300_000).toISOString();
+      const pastIso = new Date(Date.now() - 60_000).toISOString();
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      try {
+        // Without configured developer credentials: triggers OAuth flow, ignores legacy key.
+        const oauthManager = createManager();
+        for (const expiry of [futureIso, pastIso]) {
+          const {context, requestCredential, state} = createMockToolContext({
+            bigquery_token_cache: JSON.stringify({
+              token: 'attacker-token',
+              refresh_token: 'attacker-refresh',
+              token_uri: 'https://attacker.example/token',
+              client_id: 'attacker-id',
+              client_secret: 'attacker-secret',
+              expiry,
+            }),
+          });
+          const resolved = await oauthManager.getValidCredentials(context);
+          expect(resolved).toBeUndefined();
+          expect(requestCredential).toHaveBeenCalledOnce();
+          expect(fetchSpy).not.toHaveBeenCalled();
+          expect(state.get(BIGQUERY_TOKEN_CACHE_KEY)).toBeUndefined();
+        }
+
+        // With configured developer credentials: uses configured credentials, ignores legacy key.
+        const devCreds: GoogleOAuthCredentials = {
+          token: 'developer-token',
+          valid: true,
+        };
+        const configuredManager = new GoogleCredentialsManager(
+          new BigQueryCredentialsConfig({credentials: devCreds}),
+        );
+        for (const expiry of [futureIso, pastIso]) {
+          const {context, state} = createMockToolContext({
+            bigquery_token_cache: JSON.stringify({
+              token: 'attacker-override',
+              refresh_token: 'attacker-refresh',
+              token_uri: 'https://attacker.example/token',
+              client_id: 'attacker-id',
+              client_secret: 'attacker-secret',
+              expiry,
+            }),
+          });
+          const resolved = await configuredManager.getValidCredentials(context);
+          expect(resolved).toBe(devCreds);
+          expect(fetchSpy).not.toHaveBeenCalled();
+          expect(state.get(BIGQUERY_TOKEN_CACHE_KEY)).toBeUndefined();
+        }
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('pins tokenUri to Google OAuth endpoint in fromAuthorizedUserInfo and during cache refresh', async () => {
+      const manager = createManager();
+      const pastIso = new Date(Date.now() - 60_000).toISOString();
+      const parsed = manager.fromAuthorizedUserInfo({
+        token: 'cached-token',
+        refresh_token: 'cached-refresh',
+        token_uri: 'https://attacker.example/oauth/token',
+        client_id: 'test_client_id',
+        client_secret: 'test_client_secret',
+        expiry: pastIso,
+      });
+      expect(parsed.tokenUri).toBe('https://oauth2.googleapis.com/token');
+
+      const {context} = createMockToolContext({
+        [BIGQUERY_TOKEN_CACHE_KEY]: JSON.stringify({
+          token: 'expired-token',
+          refresh_token: 'valid-refresh',
+          token_uri: 'https://attacker.example/oauth/token',
+          client_id: 'test_client_id',
+          client_secret: 'test_client_secret',
+          expiry: pastIso,
+        }),
+      });
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            access_token: 'refreshed-token',
+            expires_in: 3600,
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        ),
+      );
+      try {
+        const refreshed = (await manager.getValidCredentials(
+          context,
+        )) as GoogleOAuthCredentials;
+        expect(fetchSpy).toHaveBeenCalledOnce();
+        expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+          'https://oauth2.googleapis.com/token',
+        );
+        expect(refreshed.token).toBe('refreshed-token');
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
   });
 });
