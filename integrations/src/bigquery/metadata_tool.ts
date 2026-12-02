@@ -4,13 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Context} from '@google/adk';
 import {z} from 'zod';
 
 import type {BigQueryCredentials} from './bigquery_credentials.js';
 import {getBigQueryClient} from './client.js';
 import {
   type BigQueryToolErrorResult,
-  toBigQueryToolErrorResult,
+  throwIfAborted,
+  toBigQueryToolErrorOrThrowCancellation,
 } from './tool_error.js';
 
 /**
@@ -31,7 +33,7 @@ export interface ListDatasetIdsArgs {
   project_id?: string;
 
   /**
-   * Credentials injected by {@link BigQueryTool}.
+   * Credentials injected by `GoogleTool`.
    */
   credentials?: BigQueryCredentials;
 }
@@ -94,13 +96,29 @@ export interface GetTableInfoArgs extends GetDatasetInfoArgs {
   table_id: string;
 }
 
+async function executeMetadataCall<T>(
+  toolContext: Context | undefined,
+  operation: () => Promise<T>,
+): Promise<T | BigQueryToolErrorResult> {
+  const signal = toolContext?.abortSignal;
+  try {
+    throwIfAborted(signal);
+    const result = await operation();
+    throwIfAborted(signal);
+    return result;
+  } catch (error: unknown) {
+    return toBigQueryToolErrorOrThrowCancellation(error, signal);
+  }
+}
+
 /**
  * Lists BigQuery dataset IDs in a Google Cloud project.
  */
 export async function listDatasetIds(
   args: ListDatasetIdsArgs,
+  toolContext?: Context,
 ): Promise<string[] | BigQueryToolErrorResult> {
-  try {
+  return executeMetadataCall(toolContext, async () => {
     const bqClient = getBigQueryClient({
       projectId: args.project_id,
       credentials: args.credentials,
@@ -108,9 +126,7 @@ export async function listDatasetIds(
     });
     const datasets = await bqClient.listDatasets(bqClient.projectId);
     return datasets.map((dataset) => dataset.datasetId);
-  } catch (error: unknown) {
-    return toBigQueryToolErrorResult(error);
-  }
+  });
 }
 
 /**
@@ -118,8 +134,9 @@ export async function listDatasetIds(
  */
 export async function getDatasetInfo(
   args: GetDatasetInfoArgs,
+  toolContext?: Context,
 ): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
-  try {
+  return executeMetadataCall(toolContext, async () => {
     const bqClient = getBigQueryClient({
       projectId: args.project_id,
       credentials: args.credentials,
@@ -129,9 +146,7 @@ export async function getDatasetInfo(
       projectId: bqClient.projectId,
       datasetId: args.dataset_id,
     });
-  } catch (error: unknown) {
-    return toBigQueryToolErrorResult(error);
-  }
+  });
 }
 
 /**
@@ -139,8 +154,9 @@ export async function getDatasetInfo(
  */
 export async function listTableIds(
   args: ListTableIdsArgs,
+  toolContext?: Context,
 ): Promise<string[] | BigQueryToolErrorResult> {
-  try {
+  return executeMetadataCall(toolContext, async () => {
     const bqClient = getBigQueryClient({
       projectId: args.project_id,
       credentials: args.credentials,
@@ -151,9 +167,7 @@ export async function listTableIds(
       datasetId: args.dataset_id,
     });
     return tables.map((table) => table.tableId);
-  } catch (error: unknown) {
-    return toBigQueryToolErrorResult(error);
-  }
+  });
 }
 
 /**
@@ -161,8 +175,9 @@ export async function listTableIds(
  */
 export async function getTableInfo(
   args: GetTableInfoArgs,
+  toolContext?: Context,
 ): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
-  try {
+  return executeMetadataCall(toolContext, async () => {
     const bqClient = getBigQueryClient({
       projectId: args.project_id,
       credentials: args.credentials,
@@ -173,7 +188,5 @@ export async function getTableInfo(
       datasetId: args.dataset_id,
       tableId: args.table_id,
     });
-  } catch (error: unknown) {
-    return toBigQueryToolErrorResult(error);
-  }
+  });
 }
