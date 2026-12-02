@@ -12,6 +12,7 @@ import * as path from 'path';
 import {describe, expect, it} from 'vitest';
 import {
   assertInsideRoot,
+  assertSafeSegment,
   getSessionArtifactsDir,
   getUserRoot,
 } from '../../src/artifacts/file_artifact_service.js';
@@ -285,6 +286,32 @@ describe('FileArtifactService', () => {
       it('blocks empty string as sessionId', () => {
         expect(() => getSessionArtifactsDir(base, '')).toThrow(
           'Invalid sessionId',
+        );
+      });
+    });
+
+    describe('assertSafeSegment - InputValidationError, non-strings, and length boundary', () => {
+      it('throws InputValidationError on disallowed segments', () => {
+        expect(() => assertSafeSegment('../evil', 'userId')).toThrow(
+          InputValidationError,
+        );
+      });
+
+      it.each([undefined, null, 123, {}])(
+        'rejects non-string value %j',
+        (value) => {
+          expect(() =>
+            assertSafeSegment(value as unknown as string, 'userId'),
+          ).toThrow(InputValidationError);
+        },
+      );
+
+      it('allows 256-character segments and rejects 257-character segments', () => {
+        expect(() =>
+          assertSafeSegment('a'.repeat(256), 'userId'),
+        ).not.toThrow();
+        expect(() => assertSafeSegment('a'.repeat(257), 'userId')).toThrow(
+          InputValidationError,
         );
       });
     });

@@ -6,6 +6,17 @@
 
 import {z} from 'zod';
 import {logger} from '../../utils/logger.js';
+import {
+  MAX_HOSTNAME_LENGTH,
+  isCloudMetadataHostname,
+  stripTrailingDots,
+} from '../../utils/resource_name_validation.js';
+import {
+  isIpAddress,
+  isLocalhostHostname,
+  isNonGlobalAddress,
+  normalizeHost,
+} from '../../utils/ssrf_guard.js';
 
 /**
  * Represents the OAuth2 authorization server metadata per RFC8414.
@@ -55,8 +66,8 @@ export class OAuth2DiscoveryManager {
       const url = new URL(issuerUrl);
       baseUrl = `${url.protocol}//${url.host}`;
       path = url.pathname;
-    } catch (e) {
-      logger.warn(`Failed to parse issuerUrl ${issuerUrl}: ${e}`);
+    } catch {
+      logger.warn('Failed to parse issuerUrl.');
       return undefined;
     }
 
@@ -130,8 +141,8 @@ export class OAuth2DiscoveryManager {
       const url = new URL(resourceUrl);
       baseUrl = `${url.protocol}//${url.host}`;
       path = url.pathname;
-    } catch (e) {
-      logger.warn(`Failed to parse resourceUrl ${resourceUrl}: ${e}`);
+    } catch {
+      logger.warn('Failed to parse resourceUrl.');
       return undefined;
     }
 
@@ -179,16 +190,18 @@ export class OAuth2DiscoveryManager {
 }
 
 /**
- * Normalises the hostname returned by the WHATWG URL parser so that
- * IPv4-mapped IPv6 addresses (e.g. [::ffff:7f00:1]) are converted to
- * their canonical dotted-decimal IPv4 form (127.0.0.1) before any
- * blocklist checks are applied.
+ * Normalises the hostname returned by the WHATWG URL parser by stripping
+ * trailing dots (e.g. `localhost.` -> `localhost`) and converting IPv4-mapped
+ * IPv6 addresses (e.g. `[::ffff:7f00:1]`) to their canonical dotted-decimal
+ * IPv4 form (`127.0.0.1`) before any blocklist checks are applied.
  *
- * Without this step an attacker can bypass every IPv4 block by encoding
- * the address as its IPv4-mapped IPv6 equivalent (CWE-918).
+ * Without these steps an attacker can bypass hostname or IPv4 blocklists using
+ * fully qualified trailing-dot DNS names or IPv4-mapped IPv6 equivalents
+ * (CWE-918).
  */
 export function normaliseHostname(raw: string): string {
-  const stripped = raw.replace(/^\[|\]$/g, '');
+  const withoutTrailingDots = stripTrailingDots(raw);
+  const stripped = withoutTrailingDots.replace(/^\[|\]$/g, '');
   const m = stripped.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
   if (m) {
     const hi = parseInt(m[1], 16);
@@ -196,9 +209,16 @@ export function normaliseHostname(raw: string): string {
     return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff].join('.');
   }
   const mDot = stripped.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mDot) return mDot[1];
-  return raw;
+  if (mDot) {
+    return mDot[1];
+  }
+  return withoutTrailingDots;
 }
+
+/**
+ * Validates that an OAuth2 discovery URL uses HTTPS and does not target
+ * localhost, cloud metadata endpoints, or non-global IP literals.
+ */
 export function validateDiscoveryUrl(urlStr: string): boolean {
   try {
     const url = new URL(urlStr);
@@ -208,51 +228,30 @@ export function validateDiscoveryUrl(urlStr: string): boolean {
     }
 
     const host = normaliseHostname(url.hostname.toLowerCase());
+    if (!host) {
+      logger.warn('Unsafe host for discovery URL: empty hostname');
+      return false;
+    }
+    if (url.hostname.length > MAX_HOSTNAME_LENGTH) {
+      logger.warn(
+        'Unsafe host for discovery URL: hostname exceeds maximum length',
+      );
+      return false;
+    }
 
-    // Block localhost, cloud metadata, and common private IP ranges
+    const addr = normalizeHost(host);
     if (
-      host === 'localhost' ||
-      host === 'metadata.google.internal' ||
-      host === 'metadata.goog' ||
-      host.startsWith('127.') ||
-      host === '[::1]' ||
-      host === '[::]' ||
-      host === '0.0.0.0' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.')
+      isLocalhostHostname(host) ||
+      isCloudMetadataHostname(host) ||
+      (isIpAddress(addr) && isNonGlobalAddress(addr))
     ) {
       logger.warn(`Unsafe host for discovery URL: ${host}`);
       return false;
     }
 
-    // Check for 172.16.x.x - 172.31.x.x
-    const match = host.match(/^172\.(\d+)\./);
-    if (match) {
-      const secondOctet = parseInt(match[1], 10);
-      if (secondOctet >= 16 && secondOctet <= 31) {
-        logger.warn(`Unsafe host for discovery URL: ${host}`);
-        return false;
-      }
-    }
-
-    // RFC 6598: CGNAT shared space 100.64.0.0/10
-    const cgnatMatch = host.match(/^100\.(\d+)\./);
-    if (cgnatMatch) {
-      const secondOctet = parseInt(cgnatMatch[1], 10);
-      if (secondOctet >= 64 && secondOctet <= 127) {
-        logger.warn(`Unsafe host for discovery URL: ${host}`);
-        return false;
-      }
-    }
-    // Block IPv6 ULA (fc00::/7) and link-local (fe80::/10).
-    if (/^\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/i.test(url.hostname)) {
-      logger.warn(`Unsafe host for discovery URL: ${url.hostname}`);
-      return false;
-    }
     return true;
-  } catch (e) {
-    logger.warn(`Failed to parse URL for validation ${urlStr}: ${e}`);
+  } catch {
+    logger.warn('Failed to parse discovery URL.');
     return false;
   }
 }

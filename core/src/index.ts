@@ -253,8 +253,7 @@ export {
   setupAdkLogger,
 } from './cli/utils/logs.js';
 export type {LogToTmpFolderOptions} from './cli/utils/logs.js';
-export {
-  isStrictlyInside,
-  validatePathSegment,
-} from './cli/utils/path_validation.js';
+export {isStrictlyInside} from './cli/utils/path_validation.js';
 export * from './tools/mcp/index.js';
+export {assertSafeOutboundUrl} from './utils/resource_name_validation.js';
+export type {AssertSafeOutboundUrlOptions} from './utils/resource_name_validation.js';
