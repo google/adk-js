@@ -71,7 +71,7 @@
     },
     "actions": {
       "stateDelta": {
-        "_adk_activated_skill_skill_user_agent": ["weather-skill"]
+        "__adk_internal_activated_skill_skill_user_agent": ["weather-skill"]
       },
       "artifactDelta": {},
       "requestedAuthConfigs": {},

@@ -26,6 +26,7 @@ import {
 import {Environment, Tool} from '@google/genai';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {adaptComputerUseTool} from '../../../src/tools/computer_use/computer_use_toolset.js';
+import {logger} from '../../../src/utils/logger.js';
 
 const {lookupMock} = vi.hoisted(() => ({lookupMock: vi.fn()}));
 vi.mock('node:dns/promises', () => ({lookup: lookupMock}));
@@ -336,13 +337,17 @@ describe('ComputerUseToolset', () => {
       const initialize = vi
         .spyOn(computer, 'initialize')
         .mockRejectedValueOnce(new Error('Initialization failed'));
-
-      await expect(toolset.getTools()).rejects.toThrow('Initialization failed');
-      await expect(toolset.getTools()).resolves.toHaveLength(
-        LEGACY_TOOLS.length + MODERN_TOOLS.length,
-      );
-      expect(initialize).toHaveBeenCalledTimes(2);
-      initialize.mockRestore();
+      try {
+        await expect(toolset.getTools()).rejects.toThrow(
+          'Initialization failed',
+        );
+        await expect(toolset.getTools()).resolves.toHaveLength(
+          LEGACY_TOOLS.length + MODERN_TOOLS.length,
+        );
+        expect(initialize).toHaveBeenCalledTimes(2);
+      } finally {
+        initialize.mockRestore();
+      }
     });
 
     it('scales coordinates to the computer screen size', async () => {
@@ -418,6 +423,16 @@ describe('ComputerUseToolset', () => {
 
       expect(names).not.toContain('double_click');
       expect(names).toContain('key_down');
+    });
+
+    it('ignores Object.prototype keys in excludedPredefinedFunctions', async () => {
+      const {toolset} = makeToolset({
+        excludedPredefinedFunctions: ['__proto__', 'constructor', 'toString'],
+      });
+
+      const names = await toolNames(toolset);
+
+      expect(names).toEqual([...LEGACY_TOOLS, ...MODERN_TOOLS]);
     });
   });
 
@@ -561,6 +576,23 @@ describe('ComputerUseToolset', () => {
         'mouse_up',
         'key_up',
       ]);
+    });
+
+    it('propagates an error when computer.environment rejects', async () => {
+      const {toolset, computer} = makeToolset();
+      const environmentSpy = vi
+        .spyOn(computer, 'environment')
+        .mockRejectedValueOnce(new Error('Environment failed'));
+      try {
+        await expect(
+          toolset.processLlmRequest(
+            makeContext(),
+            makeRequest('gemini-2.5-flash'),
+          ),
+        ).rejects.toThrow('Environment failed');
+      } finally {
+        environmentSpy.mockRestore();
+      }
     });
   });
 
@@ -1005,26 +1037,90 @@ describe('adaptComputerUseTool', () => {
   });
 
   it.each(['screen_size', 'type_text', 'not_a_method'])(
-    'leaves the request alone for %s',
+    'leaves the request alone and logs a warning for %s',
     async (methodName) => {
       const llmRequest = await requestWithTools();
       const before = {...llmRequest.toolsDict};
       const adapter = vi.fn();
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
 
-      await adaptComputerUseTool({methodName, adapter, llmRequest});
+      try {
+        await adaptComputerUseTool({methodName, adapter, llmRequest});
 
-      expect(adapter).not.toHaveBeenCalled();
-      expect(llmRequest.toolsDict).toEqual(before);
+        expect(adapter).not.toHaveBeenCalled();
+        expect(llmRequest.toolsDict).toEqual(before);
+        expect(warnSpy).toHaveBeenCalledWith(
+          `Action ${methodName} is not a valid predefined computer use action`,
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
     },
   );
 
-  it('leaves the request alone when the tool is not registered', async () => {
+  it.each(['click', 'take_screenshot', 'double_click'])(
+    'supports Gemini 3.x predefined action %s',
+    async (methodName) => {
+      const {toolset} = makeToolset({computer: new PartialComputer()});
+      const llmRequest = makeRequest('gemini-3-pro-preview');
+      await toolset.processLlmRequest(makeContext(), llmRequest);
+      const original = llmRequest.toolsDict[methodName];
+
+      await adaptComputerUseTool({
+        methodName,
+        adapter: (func) => ({
+          name: methodName,
+          description: `Adapted ${methodName}`,
+          execute: (args, toolContext) => func(args, toolContext),
+        }),
+        llmRequest,
+      });
+
+      expect(llmRequest.toolsDict[methodName]).toBeInstanceOf(ComputerUseTool);
+      expect(llmRequest.toolsDict[methodName]).not.toBe(original);
+    },
+  );
+
+  it('leaves the request alone and logs a warning when the tool is not registered', async () => {
     const llmRequest = makeRequest('gemini-2.5-flash');
     const adapter = vi.fn();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
 
-    await adaptComputerUseTool({methodName: 'wait', adapter, llmRequest});
+    try {
+      await adaptComputerUseTool({methodName: 'wait', adapter, llmRequest});
 
-    expect(adapter).not.toHaveBeenCalled();
-    expect(llmRequest.toolsDict).toEqual({});
+      expect(adapter).not.toHaveBeenCalled();
+      expect(llmRequest.toolsDict).toEqual({});
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Action wait not found in toolsDict',
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
+
+  it.each(['__proto__', 'constructor', 'toString'])(
+    'registers an adapted tool named %s as an own property without mutating the prototype',
+    async (adaptedName) => {
+      const llmRequest = await requestWithTools();
+
+      await adaptComputerUseTool({
+        methodName: 'wait',
+        adapter: (func) => ({
+          name: adaptedName,
+          description: `Adapted tool named ${adaptedName}.`,
+          execute: (args, toolContext) => func(args, toolContext),
+        }),
+        llmRequest,
+      });
+
+      expect(Object.getPrototypeOf(llmRequest.toolsDict)).toBe(
+        Object.prototype,
+      );
+      expect(Object.hasOwn(llmRequest.toolsDict, adaptedName)).toBe(true);
+      expect(Object.keys(llmRequest.toolsDict)).toContain(adaptedName);
+      expect(llmRequest.toolsDict[adaptedName]).toBeInstanceOf(ComputerUseTool);
+      expect(llmRequest.toolsDict['wait']).toBeUndefined();
+    },
+  );
 });

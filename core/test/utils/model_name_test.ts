@@ -18,61 +18,8 @@ import {
   isGeminiModel,
 } from '../../src/utils/model_name.js';
 
-describe('extractModelName', () => {
-  it.each([
-    ['gemini-2.5-pro', 'gemini-2.5-pro'],
-    [
-      'projects/my-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-001',
-      'gemini-2.0-flash-001',
-    ],
-    ['models/gemini-2.5-pro', 'gemini-2.5-pro'],
-    ['models/gemini-1.5-flash', 'gemini-1.5-flash'],
-    ['apigee/gemini-2.5-flash', 'gemini-2.5-flash'],
-    ['apigee/v1/gemini-2.5-flash', 'gemini-2.5-flash'],
-    ['apigee/gemini/gemini-2.5-flash', 'gemini-2.5-flash'],
-    ['apigee/vertex_ai/gemini-2.5-flash', 'gemini-2.5-flash'],
-    ['apigee/gemini/v1/gemini-2.5-flash', 'gemini-2.5-flash'],
-    ['apigee/vertex_ai/v1beta/gemini-2.5-flash', 'gemini-2.5-flash'],
-    ['projects/invalid/path/format', 'projects/invalid/path/format'],
-  ])('extracts %s as %s', (input, expected) => {
-    expect(extractModelName(input)).toBe(expected);
-  });
-
-  it('supports models/ and apigee/ prefixes across Gemini version helpers', () => {
-    for (const model of [
-      'models/gemini-2.5-flash',
-      'apigee/gemini-2.5-flash',
-      'apigee/v1/gemini-2.5-flash',
-      'apigee/gemini/gemini-2.5-flash',
-      'apigee/vertex_ai/gemini-2.5-flash',
-      'apigee/gemini/v1/gemini-2.5-flash',
-      'apigee/vertex_ai/v1beta/gemini-2.5-flash',
-    ]) {
-      expect(isGeminiModel(model)).toBe(true);
-      expect(isGemini2OrAbove(model)).toBe(true);
-      expect(getGeminiMajorVersion(model)).toBe(2);
-    }
-
-    for (const model of [
-      'models/gemini-1.5-flash',
-      'apigee/gemini-1.5-flash',
-    ]) {
-      expect(isGeminiModel(model)).toBe(true);
-      expect(isGemini1Model(model)).toBe(true);
-      expect(isGemini2OrAbove(model)).toBe(false);
-      expect(getGeminiMajorVersion(model)).toBe(1);
-    }
-
-    for (const model of [
-      'models/gemini-3.1-flash-live-preview',
-      'apigee/gemini-3.1-flash-live-preview',
-      'apigee/vertex_ai/v1beta/gemini-3.1-flash-live-preview',
-    ]) {
-      expect(isGemini3xLive(model)).toBe(true);
-      expect(getGeminiMajorVersion(model)).toBe(3);
-    }
-  });
-});
+const MODEL_PATH_PREFIX =
+  'projects/my-project/locations/us-central1/publishers/google/models/';
 
 describe('isGemini2OrAbove', () => {
   describe('valid models', () => {
@@ -137,6 +84,11 @@ describe('isGemini3xLive', () => {
       isGemini3xLive(
         'projects/my-project/locations/us-central1/publishers/google/models/gemini-3.5-flash-live-001',
       ),
+    ).toBe(true);
+    expect(isGemini3xLive('models/gemini-3.1-flash-live-preview')).toBe(true);
+    expect(isGemini3xLive('apigee/gemini-3.1-flash-live-preview')).toBe(true);
+    expect(
+      isGemini3xLive('apigee/vertex_ai/v1beta/gemini-3.1-flash-live-preview'),
     ).toBe(true);
   });
 
@@ -219,6 +171,17 @@ describe('getGeminiMajorVersion', () => {
     ['gemini-3.1-flash-live-preview', 3],
     ['gemini-1.5-pro', 1],
     ['projects/p/locations/l/publishers/google/models/gemini-2.0-flash-001', 2],
+    ['models/gemini-2.5-flash', 2],
+    ['models/gemini-1.5-flash', 1],
+    ['models/gemini-3.1-flash-live-preview', 3],
+    ['apigee/gemini-2.5-flash', 2],
+    ['apigee/v1/gemini-2.5-flash', 2],
+    ['apigee/gemini/gemini-2.5-flash', 2],
+    ['apigee/vertex_ai/gemini-2.5-flash', 2],
+    ['apigee/gemini/v1/gemini-2.5-flash', 2],
+    ['apigee/vertex_ai/v1beta/gemini-2.5-flash', 2],
+    ['apigee/gemini-1.5-flash', 1],
+    ['apigee/vertex_ai/v1beta/gemini-3.1-flash-live-preview', 3],
   ])('returns the major version of %s', (model, major) => {
     expect(getGeminiMajorVersion(model)).toBe(major);
   });
@@ -228,9 +191,280 @@ describe('getGeminiMajorVersion', () => {
     'gemini-live-2.5-flash-native-audio',
     'projects/123/locations/us-central1/endpoints/456',
     'claude-sonnet',
+    'models/text-embedding-004',
+    'apigee/claude-3-sonnet',
+    'models/',
+    'apigee/',
     '',
     undefined,
   ])('returns undefined for %s', (model) => {
     expect(getGeminiMajorVersion(model)).toBeUndefined();
+  });
+});
+
+describe('extractModelName', () => {
+  it.each([
+    'gemini-2.5-pro',
+    'gemini-1.5-flash',
+    'gemini-1.0-pro',
+    'claude-3-sonnet',
+    'gpt-4',
+  ])('returns the simple name %s unchanged', (model) => {
+    expect(extractModelName(model)).toBe(model);
+  });
+
+  it.each([
+    [
+      'projects/12345/locations/us-central1/publishers/google/models/gemini-2.0-flash-001',
+      'gemini-2.0-flash-001',
+    ],
+    [
+      'projects/12345/locations/us-east1/publishers/google/models/gemini-1.5-pro-preview',
+      'gemini-1.5-pro-preview',
+    ],
+    [
+      'projects/test-project/locations/europe-west1/publishers/google/models/claude-3-sonnet',
+      'claude-3-sonnet',
+    ],
+  ])('returns the last segment of the full model path %s', (path, name) => {
+    expect(extractModelName(path)).toBe(name);
+  });
+
+  it.each([
+    ['models/gemini-2.5-pro', 'gemini-2.5-pro'],
+    ['models/gemini-1.5-flash', 'gemini-1.5-flash'],
+    ['models/text-embedding-004', 'text-embedding-004'],
+    ['apigee/gemini-2.5-flash', 'gemini-2.5-flash'],
+    ['apigee/v1/gemini-2.5-flash', 'gemini-2.5-flash'],
+    ['apigee/gemini/gemini-2.5-flash', 'gemini-2.5-flash'],
+    ['apigee/vertex_ai/gemini-2.5-flash', 'gemini-2.5-flash'],
+    ['apigee/gemini/v1/gemini-2.5-flash', 'gemini-2.5-flash'],
+    ['apigee/vertex_ai/v1beta/gemini-2.5-flash', 'gemini-2.5-flash'],
+    ['apigee/claude-3-sonnet', 'claude-3-sonnet'],
+  ])('strips models/ and apigee/ prefixes from %s', (path, name) => {
+    expect(extractModelName(path)).toBe(name);
+  });
+
+  it.each([
+    'projects/invalid/path/format',
+    'invalid/path/format',
+    'projects/123/locations/us-central1/models/gemini-2.0-flash',
+    'projects/123/publishers/google/models/gemini-2.0-flash',
+    'projects/123/locations/us-central1/publishers/google/gemini-2.0-flash',
+    'not-models/gemini-2.5-flash',
+    'apigee/',
+    'apigee/gemini/v1beta1/',
+    'apigee/gemini/v1beta1/model-id/extra',
+    'apigee//gemini-2.5-flash',
+  ])('returns the malformed path %s unchanged', (path) => {
+    expect(extractModelName(path)).toBe(path);
+  });
+
+  it('strips only a single leading models/ prefix on boundary inputs', () => {
+    expect(extractModelName('models/')).toBe('');
+    expect(extractModelName('models/models/gemini-2.5-flash')).toBe(
+      'models/gemini-2.5-flash',
+    );
+  });
+
+  it('returns an empty string for an empty string', () => {
+    expect(extractModelName('')).toBe('');
+  });
+
+  it('accepts digits and hyphens in the project and location segments', () => {
+    expect(
+      extractModelName(
+        'projects/123456789/locations/us-central1/publishers/google/models/gemini-2.0-flash-001',
+      ),
+    ).toBe('gemini-2.0-flash-001');
+    expect(
+      extractModelName(
+        'projects/my-test-project/locations/us-central1/publishers/google/models/gemini-1.5-pro',
+      ),
+    ).toBe('gemini-1.5-pro');
+  });
+});
+
+describe('isGeminiModel', () => {
+  it.each([
+    ['gemini-2.5-pro', true],
+    ['gemini-1.5-flash', true],
+    ['gemini-1.0-pro', true],
+    ['gemini-2.0-flash-001', true],
+    ['claude-3-sonnet', false],
+    ['gpt-4', false],
+    ['llama-2', false],
+  ])('classifies the simple name %s as %s', (model, expected) => {
+    expect(isGeminiModel(model)).toBe(expected);
+  });
+
+  it.each([
+    [`${MODEL_PATH_PREFIX}gemini-2.0-flash-001`, true],
+    [`${MODEL_PATH_PREFIX}gemini-1.5-pro-preview`, true],
+    [`${MODEL_PATH_PREFIX}claude-3-sonnet`, false],
+    ['models/gemini-2.5-flash', true],
+    ['models/gemini-1.5-flash', true],
+    ['models/text-embedding-004', false],
+    ['apigee/gemini-2.5-flash', true],
+    ['apigee/v1/gemini-2.5-flash', true],
+    ['apigee/gemini/gemini-2.5-flash', true],
+    ['apigee/vertex_ai/gemini-2.5-flash', true],
+    ['apigee/gemini/v1/gemini-2.5-flash', true],
+    ['apigee/vertex_ai/v1beta/gemini-2.5-flash', true],
+    ['apigee/claude-3-sonnet', false],
+  ])('classifies the full model path %s as %s', (model, expected) => {
+    expect(isGeminiModel(model)).toBe(expected);
+  });
+
+  it.each([
+    undefined,
+    '',
+    'my-gemini-model',
+    'claude-gemini-hybrid',
+    'projects/my-project/locations/us-central1/publishers/gemini/models/claude-3-sonnet',
+    'gemini',
+    'gemini_1_5_flash',
+    'models/',
+    'models/models/gemini-2.5-flash',
+    'not-models/gemini-2.5-flash',
+    'apigee/',
+    'apigee/gemini/v1beta1/',
+    'apigee/gemini/v1beta1/model-id/extra',
+    'apigee//gemini-2.5-flash',
+  ])('returns false for %s', (model) => {
+    expect(isGeminiModel(model)).toBe(false);
+  });
+
+  it('matches the gemini- prefix case-sensitively', () => {
+    expect(isGeminiModel('Gemini-2.5-pro')).toBe(false);
+    expect(isGeminiModel('GEMINI-2.5-pro')).toBe(false);
+    expect(isGeminiModel('gemini-2.5-PRO')).toBe(true);
+  });
+});
+
+describe('isGemini1Model', () => {
+  it.each([
+    ['gemini-1.5-flash', true],
+    ['gemini-1.0-pro', true],
+    ['gemini-1.5-pro-preview', true],
+    ['gemini-1.9-experimental', true],
+    ['gemini-2.0-flash', false],
+    ['gemini-2.5-pro', false],
+    ['gemini-10.0-pro', false],
+    ['claude-3-sonnet', false],
+  ])('classifies the simple name %s as %s', (model, expected) => {
+    expect(isGemini1Model(model)).toBe(expected);
+  });
+
+  it.each([
+    [`${MODEL_PATH_PREFIX}gemini-1.5-flash-001`, true],
+    [`${MODEL_PATH_PREFIX}gemini-1.0-pro-preview`, true],
+    [`${MODEL_PATH_PREFIX}gemini-2.0-flash-001`, false],
+    [`${MODEL_PATH_PREFIX}gemini-10.0-pro`, false],
+    ['models/gemini-1.5-flash', true],
+    ['apigee/gemini-1.5-flash', true],
+    ['models/gemini-2.5-flash', false],
+    ['apigee/gemini-2.5-flash', false],
+  ])('classifies the full model path %s as %s', (model, expected) => {
+    expect(isGemini1Model(model)).toBe(expected);
+  });
+
+  it.each([
+    undefined,
+    '',
+    'my-gemini-1.5-model',
+    'custom-gemini-1.5-flash',
+    'gemini-1',
+    'gemini-1-pro',
+    'gemini-1.',
+  ])('returns false for %s', (model) => {
+    expect(isGemini1Model(model)).toBe(false);
+  });
+});
+
+describe('isGemini2OrAbove with path-based and malformed names', () => {
+  it.each([
+    [`${MODEL_PATH_PREFIX}gemini-2.0-flash-001`, true],
+    [`${MODEL_PATH_PREFIX}gemini-2.5-pro-preview`, true],
+    [`${MODEL_PATH_PREFIX}gemini-3.0-pro`, true],
+    [`${MODEL_PATH_PREFIX}gemini-1.5-flash-001`, false],
+    ['models/gemini-2.5-flash', true],
+    ['apigee/gemini-2.5-flash', true],
+    ['apigee/v1/gemini-2.5-flash', true],
+    ['apigee/gemini/gemini-2.5-flash', true],
+    ['apigee/vertex_ai/gemini-2.5-flash', true],
+    ['apigee/gemini/v1/gemini-2.5-flash', true],
+    ['apigee/vertex_ai/v1beta/gemini-2.5-flash', true],
+    ['models/gemini-1.5-flash', false],
+    ['apigee/gemini-1.5-flash', false],
+  ])('classifies the full model path %s as %s', (model, expected) => {
+    expect(isGemini2OrAbove(model)).toBe(expected);
+  });
+
+  it.each(['gemini-2', 'gemini-2-pro', 'gemini-3.0-pro'])(
+    'returns true for %s',
+    (model) => {
+      expect(isGemini2OrAbove(model)).toBe(true);
+    },
+  );
+
+  it.each([
+    undefined,
+    '',
+    'my-gemini-2.5-model',
+    'custom-gemini-2.5-flash',
+    'gemini-2.',
+    'gemini-0.9-test',
+    'gemini-one',
+    'models/',
+    'models/models/gemini-2.5-flash',
+    'not-models/gemini-2.5-flash',
+    'apigee/',
+    'apigee/gemini/v1beta1/',
+    'apigee/gemini/v1beta1/model-id/extra',
+  ])('returns false for %s', (model) => {
+    expect(isGemini2OrAbove(model)).toBe(false);
+  });
+});
+
+describe('model name predicates together', () => {
+  it.each([
+    'gemini-1.5-flash',
+    'gemini-2.0-flash',
+    'gemini-2.5-pro',
+    `${MODEL_PATH_PREFIX}gemini-1.5-pro`,
+    `${MODEL_PATH_PREFIX}gemini-2.0-flash`,
+    'models/gemini-1.5-flash',
+    'models/gemini-2.5-pro',
+    'apigee/gemini-1.5-flash',
+    'apigee/vertex_ai/v1beta/gemini-2.5-pro',
+  ])('puts %s in exactly one Gemini generation', (model) => {
+    expect(isGeminiModel(model)).toBe(true);
+    expect(isGemini1Model(model)).not.toBe(isGemini2OrAbove(model));
+  });
+
+  it.each([
+    'claude-3-sonnet',
+    'gpt-4',
+    `${MODEL_PATH_PREFIX}claude-3-sonnet`,
+    'models/text-embedding-004',
+    'apigee/claude-3-sonnet',
+  ])('puts %s in no Gemini generation', (model) => {
+    expect(isGeminiModel(model)).toBe(false);
+    expect(isGemini1Model(model)).toBe(false);
+    expect(isGemini2OrAbove(model)).toBe(false);
+  });
+
+  it.each([
+    'gemini-1.5-flash',
+    'gemini-2.0-flash',
+    'gemini-2.5-pro',
+    'claude-3-sonnet',
+  ])('classifies %s and its full model path the same way', (model) => {
+    const path = `${MODEL_PATH_PREFIX}${model}`;
+
+    expect(isGeminiModel(path)).toBe(isGeminiModel(model));
+    expect(isGemini1Model(path)).toBe(isGemini1Model(model));
+    expect(isGemini2OrAbove(path)).toBe(isGemini2OrAbove(model));
   });
 });

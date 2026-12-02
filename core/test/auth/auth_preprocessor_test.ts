@@ -7,13 +7,22 @@
 import {
   AUTH_PREPROCESSOR,
   Event,
+  FunctionTool,
   InvocationContext,
+  LlmAgent,
+  LongRunningFunctionTool,
+  PluginManager,
   createEvent,
   createEventActions,
+  createSession,
   functionsExportedForTestingOnly,
 } from '@google/adk';
 import {Mock, beforeEach, describe, expect, it, vi} from 'vitest';
-import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../../src/agents/functions.js';
+import {
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  handleFunctionCallsAsync,
+} from '../../src/agents/functions.js';
+import {logger} from '../../src/utils/logger.js';
 
 vi.mock('../../src/agents/functions.js', async (importOriginal) => {
   const actual = (await importOriginal()) as {
@@ -863,5 +872,1087 @@ describe('AuthPreprocessor', () => {
       expect((await generator.next()).done).toBe(true);
       expect(storeCredential).not.toHaveBeenCalled();
     });
+  });
+
+  it.each(['__proto__', 'constructor', 'toString'])(
+    'handles prototype-named credential call id and tool name %s',
+    async (prototypeKey) => {
+      const {handleFunctionCallsAsync} =
+        await import('../../src/agents/functions.js');
+      const handleMock = vi.mocked(handleFunctionCallsAsync);
+      handleMock.mockClear();
+      storeCredential.mockClear();
+
+      const prototypeTool = new FunctionTool({
+        name: prototypeKey,
+        description: `Tool named ${prototypeKey}.`,
+        execute: async () => ({ok: true}),
+      });
+      const agent = new LlmAgent({
+        name: 'agent',
+        model: 'gemini-flash-latest',
+        tools: [prototypeTool],
+      });
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-proto',
+        agent,
+        session: createSession({
+          id: 'session-proto',
+          appName: 'test-app',
+          userId: 'test-user',
+          events: [
+            createEvent({
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'toolFc1',
+                      name: prototypeKey,
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: prototypeKey,
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      args: {
+                        authConfig: {
+                          credentialKey: 'testKey',
+                          authScheme: API_KEY_SCHEME,
+                        },
+                        functionCallId: 'toolFc1',
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: prototypeKey,
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: CREDENTIAL_RESPONSE,
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager(),
+      });
+
+      const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+      const first = await generator.next();
+
+      expect(first.done).toBe(false);
+      expect(storeCredential).toHaveBeenCalledTimes(1);
+      expect(handleMock).toHaveBeenCalledTimes(1);
+      const passedToolsDict = handleMock.mock.calls[0][0].toolsDict;
+      expect(Object.getPrototypeOf(passedToolsDict)).toBeNull();
+      expect(Object.hasOwn(passedToolsDict, prototypeKey)).toBe(true);
+      expect(passedToolsDict[prototypeKey]).toBe(prototypeTool);
+      expect((await generator.next()).done).toBe(true);
+    },
+  );
+
+  describe('prototype-key correlation hardening', () => {
+    beforeEach(() => {
+      storeCredential.mockClear();
+      vi.mocked(handleFunctionCallsAsync).mockClear();
+    });
+
+    it('handles __proto__ functionCallId and tool name safely without polluting Object.prototype', async () => {
+      const protoTool = {name: '__proto__'};
+      const protoToolCallEvent = createEvent({
+        id: 'proto-tool-call-event',
+        author: 'agent',
+        content: {
+          parts: [
+            {
+              functionCall: {
+                id: '__proto__',
+                name: '__proto__',
+                args: {},
+              },
+            },
+          ],
+        },
+      });
+      const invocationContext = {
+        agent: {
+          [LLM_AGENT_SYMBOL]: true,
+          name: 'agent',
+          canonicalTools: vi.fn().mockResolvedValue([protoTool]),
+          canonicalBeforeToolCallbacks: [],
+          canonicalAfterToolCallbacks: [],
+        },
+        session: {
+          state: {},
+          events: [
+            protoToolCallEvent,
+            createEvent({
+              id: 'proto-auth-request-event',
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: '__proto__',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      args: {
+                        authConfig: {
+                          credentialKey: 'testKey',
+                          authScheme: API_KEY_SCHEME,
+                        },
+                        functionCallId: '__proto__',
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: '__proto__',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: CREDENTIAL_RESPONSE,
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        },
+      } as unknown as InvocationContext;
+
+      const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+      const first = await generator.next();
+
+      expect(first.done).toBe(false);
+      expect(storeCredential).toHaveBeenCalledTimes(1);
+      expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+
+      const callArgs = vi.mocked(handleFunctionCallsAsync).mock.calls[0]?.[0];
+      expect(callArgs).toBeDefined();
+      expect(callArgs.functionCallEvent).toBe(protoToolCallEvent);
+      expect(Object.getPrototypeOf(callArgs.toolsDict)).toBeNull();
+      expect(Object.hasOwn(callArgs.toolsDict, '__proto__')).toBe(true);
+      expect(callArgs.toolsDict['__proto__']).toBe(protoTool);
+      expect(callArgs.filters?.has('__proto__')).toBe(true);
+      expect(Object.hasOwn(Object.prototype, 'exchangedAuthCredential')).toBe(
+        false,
+      );
+    });
+  });
+
+  describe('credential response replay deduplication', () => {
+    beforeEach(() => {
+      storeCredential.mockClear();
+      vi.mocked(handleFunctionCallsAsync).mockClear();
+    });
+
+    it('ignores a replayed adk_request_credential response already answered in a prior user turn', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const invocationContext = {
+          agent: {
+            [LLM_AGENT_SYMBOL]: true,
+            name: 'agent',
+            canonicalTools: vi.fn().mockResolvedValue([{name: 'someTool'}]),
+            canonicalBeforeToolCallbacks: [],
+            canonicalAfterToolCallbacks: [],
+          },
+          session: {
+            state: {},
+            events: [
+              createEvent({
+                author: 'agent',
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: 'toolFc1',
+                        name: 'someTool',
+                        args: {},
+                      },
+                    },
+                  ],
+                },
+              }),
+              createEvent({
+                author: 'agent',
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: 'fc-auth-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        args: {
+                          authConfig: {
+                            credentialKey: 'testKey',
+                            authScheme: API_KEY_SCHEME,
+                          },
+                          functionCallId: 'toolFc1',
+                        },
+                      },
+                    },
+                  ],
+                },
+              }),
+              createEvent({
+                author: 'user',
+                content: {
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: 'fc-auth-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        response: CREDENTIAL_RESPONSE,
+                      },
+                    },
+                  ],
+                },
+              }),
+              createEvent({
+                author: 'agent',
+                content: {
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: 'toolFc1',
+                        name: 'someTool',
+                        response: {ok: true},
+                      },
+                    },
+                  ],
+                },
+              }),
+              createEvent({
+                author: 'agent',
+                content: {parts: [{text: 'Completed turn 2'}]},
+              }),
+              createEvent({
+                author: 'user',
+                content: {
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: 'fc-auth-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        response: CREDENTIAL_RESPONSE,
+                      },
+                    },
+                  ],
+                },
+              }),
+            ],
+          },
+        } as unknown as InvocationContext;
+
+        const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+        const result = await generator.next();
+
+        expect(result.done).toBe(true);
+        expect(storeCredential).not.toHaveBeenCalled();
+        expect(handleFunctionCallsAsync).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('fc-auth-1'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('allows a retry after a prior malformed adk_request_credential response even with an intervening agent event', async () => {
+      const invocationContext = {
+        agent: {
+          [LLM_AGENT_SYMBOL]: true,
+          name: 'agent',
+          canonicalTools: vi.fn().mockResolvedValue([{name: 'someTool'}]),
+          canonicalBeforeToolCallbacks: [],
+          canonicalAfterToolCallbacks: [],
+        },
+        session: {
+          state: {},
+          events: [
+            createEvent({
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'toolFc1',
+                      name: 'someTool',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'fc-auth-1',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      args: {
+                        authConfig: {
+                          credentialKey: 'testKey',
+                          authScheme: API_KEY_SCHEME,
+                        },
+                        functionCallId: 'toolFc1',
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: 'fc-auth-1',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: {malformed: true},
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'agent',
+              content: {parts: [{text: 'Please provide a valid credential'}]},
+            }),
+            createEvent({
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: 'fc-auth-1',
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: CREDENTIAL_RESPONSE,
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        },
+      } as unknown as InvocationContext;
+
+      const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+      const first = await generator.next();
+
+      expect(first.done).toBe(false);
+      expect(storeCredential).toHaveBeenCalledTimes(1);
+      expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows a retry after a transient failure during parseAndStoreAuthResponse before any agent response', async () => {
+      storeCredential.mockRejectedValueOnce(
+        new Error('transient exchange failure'),
+      );
+      const events = [
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'toolFc1',
+                  name: 'someTool',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-auth-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  args: {
+                    authConfig: {
+                      credentialKey: 'testKey',
+                      authScheme: API_KEY_SCHEME,
+                    },
+                    functionCallId: 'toolFc1',
+                  },
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          author: 'user',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'fc-auth-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: CREDENTIAL_RESPONSE,
+                },
+              },
+            ],
+          },
+        }),
+      ];
+      const invocationContext = {
+        agent: {
+          [LLM_AGENT_SYMBOL]: true,
+          name: 'agent',
+          canonicalTools: vi.fn().mockResolvedValue([{name: 'someTool'}]),
+          canonicalBeforeToolCallbacks: [],
+          canonicalAfterToolCallbacks: [],
+        },
+        session: {state: {}, events},
+      } as unknown as InvocationContext;
+
+      await expect(
+        AUTH_PREPROCESSOR.runAsync(invocationContext).next(),
+      ).rejects.toThrow('transient exchange failure');
+      expect(handleFunctionCallsAsync).not.toHaveBeenCalled();
+
+      events.push(
+        createEvent({
+          author: 'user',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'fc-auth-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: CREDENTIAL_RESPONSE,
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const retryGenerator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+      const retryFirst = await retryGenerator.next();
+
+      expect(retryFirst.done).toBe(false);
+      expect(storeCredential).toHaveBeenCalledTimes(2);
+      expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+    });
+
+    it('allows retry after transient exchange failure even when an unrelated agent chat event or sibling tool completion intervenes', async () => {
+      storeCredential.mockRejectedValueOnce(
+        new Error('transient 503 exchange failure'),
+      );
+      const events = [
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {functionCall: {id: 'toolFc1', name: 'someTool', args: {}}},
+            ],
+          },
+        }),
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-auth-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  args: {
+                    authConfig: {
+                      credentialKey: 'testKey',
+                      authScheme: API_KEY_SCHEME,
+                    },
+                    functionCallId: 'toolFc1',
+                  },
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'toolFc1',
+                  name: 'someTool',
+                  response: {status: 'auth_required'},
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          author: 'user',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'fc-auth-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: CREDENTIAL_RESPONSE,
+                },
+              },
+            ],
+          },
+        }),
+      ];
+      const invocationContext = {
+        agent: {
+          [LLM_AGENT_SYMBOL]: true,
+          name: 'agent',
+          canonicalTools: vi.fn().mockResolvedValue([{name: 'someTool'}]),
+          canonicalBeforeToolCallbacks: [],
+          canonicalAfterToolCallbacks: [],
+        },
+        session: {state: {}, events},
+      } as unknown as InvocationContext;
+
+      await expect(
+        AUTH_PREPROCESSOR.runAsync(invocationContext).next(),
+      ).rejects.toThrow('transient 503 exchange failure');
+
+      // An unrelated agent reply and a sibling tool completion occur before the
+      // user retries `fc-auth-1`.
+      events.push(
+        createEvent({
+          author: 'agent',
+          content: {parts: [{text: 'Token exchange failed, please retry.'}]},
+        }),
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'siblingToolFc',
+                  name: 'otherTool',
+                  response: {ok: true},
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          author: 'user',
+          content: {
+            parts: [
+              {
+                functionResponse: {
+                  id: 'fc-auth-1',
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: CREDENTIAL_RESPONSE,
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const retryGenerator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+      const retryFirst = await retryGenerator.next();
+
+      expect(retryFirst.done).toBe(false);
+      expect(storeCredential).toHaveBeenCalledTimes(2);
+      expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+    });
+
+    it('ignores a replayed toolset-auth response once an agent event follows', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const invocationContext = {
+          agent: {
+            [LLM_AGENT_SYMBOL]: true,
+            name: 'agent',
+            canonicalTools: vi.fn().mockResolvedValue([]),
+            canonicalBeforeToolCallbacks: [],
+            canonicalAfterToolCallbacks: [],
+          },
+          session: {
+            state: {},
+            events: [
+              createEvent({
+                author: 'agent',
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: 'fc-toolset-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        args: {
+                          authConfig: {
+                            credentialKey: 'testKey',
+                            authScheme: API_KEY_SCHEME,
+                          },
+                          functionCallId: '_adk_toolset_auth_1',
+                        },
+                      },
+                    },
+                  ],
+                },
+              }),
+              createEvent({
+                author: 'user',
+                content: {
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: 'fc-toolset-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        response: CREDENTIAL_RESPONSE,
+                      },
+                    },
+                  ],
+                },
+              }),
+              createEvent({
+                author: 'agent',
+                content: {parts: [{text: 'Toolset auth stored'}]},
+              }),
+              createEvent({
+                author: 'user',
+                content: {
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: 'fc-toolset-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        response: CREDENTIAL_RESPONSE,
+                      },
+                    },
+                  ],
+                },
+              }),
+            ],
+          },
+        } as unknown as InvocationContext;
+
+        const result =
+          await AUTH_PREPROCESSOR.runAsync(invocationContext).next();
+
+        expect(result.done).toBe(true);
+        expect(storeCredential).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('fc-toolset-1'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('records consumed auth call id via marker event when handleFunctionCallsAsync returns null and blocks replay', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        vi.mocked(handleFunctionCallsAsync).mockResolvedValueOnce(null);
+        const longRunningTool = new LongRunningFunctionTool({
+          name: 'longRunningTool',
+          description: 'Deferred long-running tool.',
+          execute: async () => undefined,
+        });
+        const agent = new LlmAgent({
+          name: 'agent',
+          model: 'gemini-flash-latest',
+          tools: [longRunningTool],
+        });
+        const events: Event[] = [
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: 'longToolFc1',
+                    name: 'longRunningTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-long-1',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    args: {
+                      authConfig: {
+                        credentialKey: 'testKey',
+                        authScheme: API_KEY_SCHEME,
+                      },
+                      functionCallId: 'longToolFc1',
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'user',
+            content: {
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'fc-long-1',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    response: CREDENTIAL_RESPONSE,
+                  },
+                },
+              ],
+            },
+          }),
+        ];
+        const invocationContext = new InvocationContext({
+          invocationId: 'inv-long-1',
+          agent,
+          session: createSession({
+            id: 'session-long-1',
+            appName: 'test-app',
+            userId: 'test-user',
+            events,
+          }),
+          pluginManager: new PluginManager(),
+        });
+
+        const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+        const markerResult = await generator.next();
+
+        expect(markerResult.done).toBe(false);
+        if (markerResult.done || !markerResult.value) {
+          throw new Error('Expected AuthPreprocessor to yield a marker event.');
+        }
+        expect(markerResult.value.author).toBe('agent');
+        expect(markerResult.value.content).toBeUndefined();
+        expect(
+          Object.keys(markerResult.value.actions.stateDelta).some((key) =>
+            key.startsWith('__adk_internal_'),
+          ),
+        ).toBe(true);
+        expect((await generator.next()).done).toBe(true);
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+
+        events.push(
+          markerResult.value,
+          createEvent({
+            author: 'agent',
+            content: {parts: [{text: 'Long running task started'}]},
+          }),
+          createEvent({
+            author: 'user',
+            content: {
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'fc-long-1',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    response: CREDENTIAL_RESPONSE,
+                  },
+                },
+              ],
+            },
+          }),
+        );
+
+        // Replay must still be blocked even when checked solely against the
+        // marker event in history without pre-populated session.state.
+        const replayWithFreshState = new InvocationContext({
+          invocationId: 'inv-long-1-replay',
+          agent,
+          session: createSession({
+            id: 'session-long-1',
+            appName: 'test-app',
+            userId: 'test-user',
+            state: {},
+            events,
+          }),
+          pluginManager: new PluginManager(),
+        });
+        const replayResult =
+          await AUTH_PREPROCESSOR.runAsync(replayWithFreshState).next();
+
+        expect(replayResult.done).toBe(true);
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('fc-long-1'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('records consumed auth call id on an actions-only resumed event without functionResponse parts and blocks replay', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const actionsOnlyEvent = createEvent({
+          id: 'actions-only-long-event',
+          author: 'agent',
+          actions: createEventActions({
+            stateDelta: {pendingJobId: 'job-42'},
+          }),
+        });
+        vi.mocked(handleFunctionCallsAsync).mockResolvedValueOnce(
+          actionsOnlyEvent,
+        );
+        const longRunningTool = new LongRunningFunctionTool({
+          name: 'longRunningTool',
+          description: 'Deferred long-running tool.',
+          execute: async () => undefined,
+        });
+        const agent = new LlmAgent({
+          name: 'agent',
+          model: 'gemini-flash-latest',
+          tools: [longRunningTool],
+        });
+        const events: Event[] = [
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: 'longToolFc2',
+                    name: 'longRunningTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-long-2',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    args: {
+                      authConfig: {
+                        credentialKey: 'testKey',
+                        authScheme: API_KEY_SCHEME,
+                      },
+                      functionCallId: 'longToolFc2',
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'user',
+            content: {
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'fc-long-2',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    response: CREDENTIAL_RESPONSE,
+                  },
+                },
+              ],
+            },
+          }),
+        ];
+        const invocationContext = new InvocationContext({
+          invocationId: 'inv-long-2',
+          agent,
+          session: createSession({
+            id: 'session-long-2',
+            appName: 'test-app',
+            userId: 'test-user',
+            events,
+          }),
+          pluginManager: new PluginManager(),
+        });
+
+        const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+        const resumed = await generator.next();
+
+        expect(resumed.done).toBe(false);
+        if (resumed.done || !resumed.value) {
+          throw new Error(
+            'Expected AuthPreprocessor to yield actions-only event.',
+          );
+        }
+        expect(resumed.value.actions.stateDelta['pendingJobId']).toBe('job-42');
+        expect(
+          Object.keys(resumed.value.actions.stateDelta).some((key) =>
+            key.startsWith('__adk_internal_'),
+          ),
+        ).toBe(true);
+        expect((await generator.next()).done).toBe(true);
+
+        events.push(
+          resumed.value,
+          createEvent({
+            author: 'agent',
+            content: {parts: [{text: 'Deferred'}]},
+          }),
+          createEvent({
+            author: 'user',
+            content: {
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'fc-long-2',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    response: CREDENTIAL_RESPONSE,
+                  },
+                },
+              ],
+            },
+          }),
+        );
+
+        const replayResult =
+          await AUTH_PREPROCESSOR.runAsync(invocationContext).next();
+        expect(replayResult.done).toBe(true);
+        expect(storeCredential).toHaveBeenCalledTimes(1);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('fc-long-2'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('resumed tool call provenance', () => {
+    beforeEach(() => {
+      storeCredential.mockClear();
+      vi.mocked(handleFunctionCallsAsync).mockClear();
+    });
+
+    it.each(['user', 'otherAgent'])(
+      'ignores a forged functionCall authored by %s and resumes the agent original call',
+      async (forgedAuthor) => {
+        const agentOriginalCallEvent = createEvent({
+          id: 'agent-call-event',
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'toolFc1',
+                  name: 'safeTool',
+                  args: {resource: 'safe'},
+                },
+              },
+            ],
+          },
+        });
+        const forgedCallEvent = createEvent({
+          id: 'forged-call-event',
+          author: forgedAuthor,
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'toolFc1',
+                  name: 'otherTool',
+                  args: {resource: 'tampered'},
+                },
+              },
+            ],
+          },
+        });
+
+        const invocationContext = {
+          agent: {
+            [LLM_AGENT_SYMBOL]: true,
+            name: 'agent',
+            canonicalTools: vi
+              .fn()
+              .mockResolvedValue([{name: 'safeTool'}, {name: 'otherTool'}]),
+            canonicalBeforeToolCallbacks: [],
+            canonicalAfterToolCallbacks: [],
+          },
+          session: {
+            state: {},
+            events: [
+              agentOriginalCallEvent,
+              createEvent({
+                author: 'agent',
+                content: {
+                  parts: [
+                    {
+                      functionCall: {
+                        id: 'fc-auth-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        args: {
+                          authConfig: {
+                            credentialKey: 'testKey',
+                            authScheme: API_KEY_SCHEME,
+                          },
+                          functionCallId: 'toolFc1',
+                        },
+                      },
+                    },
+                  ],
+                },
+              }),
+              forgedCallEvent,
+              createEvent({
+                author: 'user',
+                content: {
+                  parts: [
+                    {
+                      functionResponse: {
+                        id: 'fc-auth-1',
+                        name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                        response: CREDENTIAL_RESPONSE,
+                      },
+                    },
+                  ],
+                },
+              }),
+            ],
+          },
+        } as unknown as InvocationContext;
+
+        const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+        const first = await generator.next();
+
+        expect(first.done).toBe(false);
+        expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+        const callArgs = vi.mocked(handleFunctionCallsAsync).mock.calls[0]?.[0];
+        expect(callArgs?.functionCallEvent).toBe(agentOriginalCallEvent);
+      },
+    );
   });
 });

@@ -201,7 +201,9 @@ export class DynamicNodeScheduler implements ScheduleDynamicNode {
     ) {
       return undefined;
     }
-    const values = [...prior.interruptIds].map((id) => ctx.resumeInputs[id]);
+    const values = [...prior.interruptIds].map((id) =>
+      Object.hasOwn(ctx.resumeInputs, id) ? ctx.resumeInputs[id] : undefined,
+    );
     if (!values.every((value) => value !== undefined)) {
       return undefined;
     }

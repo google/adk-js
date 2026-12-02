@@ -459,6 +459,58 @@ Instructions`,
 
       await fs.rm(tempDir, {recursive: true, force: true});
     });
+
+    it('uses null-prototype resource maps and loads __proto__ files safely', async () => {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-skill-test-'));
+      try {
+        const skillDir = path.join(tempDir, 'test-skill');
+        await fs.mkdir(path.join(skillDir, 'references'), {recursive: true});
+        await fs.mkdir(path.join(skillDir, 'assets'), {recursive: true});
+        await fs.mkdir(path.join(skillDir, 'scripts'), {recursive: true});
+
+        await fs.writeFile(
+          path.join(skillDir, 'SKILL.md'),
+          `---
+name: test-skill
+description: A test skill
+---
+Instructions`,
+        );
+        await fs.writeFile(
+          path.join(skillDir, 'references', '__proto__'),
+          'ref-proto',
+        );
+        await fs.writeFile(
+          path.join(skillDir, 'assets', '__proto__'),
+          'asset-proto',
+        );
+        await fs.writeFile(
+          path.join(skillDir, 'scripts', '__proto__'),
+          'echo proto',
+        );
+
+        const skill = await loadSkillFromDir(skillDir);
+        const references = skill.resources?.references;
+        const assets = skill.resources?.assets;
+        const scripts = skill.resources?.scripts;
+
+        if (!references || !assets || !scripts) {
+          expect.fail('expected loaded skill resources to be defined');
+        }
+        expect(Object.getPrototypeOf(references)).toBeNull();
+        expect(Object.getPrototypeOf(assets)).toBeNull();
+        expect(Object.getPrototypeOf(scripts)).toBeNull();
+        expect(Object.hasOwn(references, '__proto__')).toBe(true);
+        expect(Object.hasOwn(assets, '__proto__')).toBe(true);
+        expect(Object.hasOwn(scripts, '__proto__')).toBe(true);
+        expect(references['__proto__']).toBe('ref-proto');
+        expect(assets['__proto__']).toBe('asset-proto');
+        expect(scripts['__proto__']).toEqual({src: 'echo proto'});
+        expect(scripts['src']).toBeUndefined();
+      } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
+    });
   });
 
   describe('validateSkillDir', () => {
@@ -819,6 +871,30 @@ Instructions`,
 
       await fs.rm(tempDir, {recursive: true, force: true});
     });
+
+    it('returns a null-prototype skills map', async () => {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-skill-test-'));
+      try {
+        const skillDir = path.join(tempDir, 'skill-1');
+        await fs.mkdir(skillDir);
+        await fs.writeFile(
+          path.join(skillDir, 'SKILL.md'),
+          `---
+name: skill-1
+description: Skill 1
+---
+Instructions`,
+        );
+
+        const skills = await loadAllSkillsInDir(tempDir);
+        expect(Object.getPrototypeOf(skills)).toBeNull();
+        expect(skills['constructor']).toBeUndefined();
+        expect(skills['toString']).toBeUndefined();
+        expect(skills['skill-1']?.frontmatter.name).toBe('skill-1');
+      } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
+    });
   });
 
   describe('loadSkillFromZipBuffer', () => {
@@ -913,7 +989,7 @@ Instruction body`;
       );
     });
 
-    it.each(['../evil', 'a/b', '..'])(
+    it.each(['../evil', 'a/b', '..', 'foo\\bar', '..\\evil'])(
       'rejects the non-bare skill name %s',
       (name) => {
         expect(() =>
@@ -997,6 +1073,34 @@ Instruction body`;
       }
       expect(error).toBeInstanceOf(InputValidationError);
       expect((error as Error).cause).toBeInstanceOf(Error);
+    });
+
+    it('uses null-prototype resource maps and safely stores __proto__ zip entries', () => {
+      const zip = new AdmZip();
+      zip.addFile('SKILL.md', Buffer.from(validSkillMd, 'utf-8'));
+      zip.addFile('references/__proto__', Buffer.from('ref-proto', 'utf-8'));
+      zip.addFile('assets/__proto__', Buffer.from('asset-proto', 'utf-8'));
+      zip.addFile('scripts/__proto__', Buffer.from('echo proto', 'utf-8'));
+
+      const skill = loadSkillFromZipBuffer(zip.toBuffer());
+      const references = skill.resources?.references;
+      const assets = skill.resources?.assets;
+      const scripts = skill.resources?.scripts;
+
+      if (!references || !assets || !scripts) {
+        expect.fail('expected loaded zip skill resources to be defined');
+      }
+      expect(Object.getPrototypeOf(references)).toBeNull();
+      expect(Object.getPrototypeOf(assets)).toBeNull();
+      expect(Object.getPrototypeOf(scripts)).toBeNull();
+      expect(Object.hasOwn(references, '__proto__')).toBe(true);
+      expect(Object.hasOwn(assets, '__proto__')).toBe(true);
+      expect(Object.hasOwn(scripts, '__proto__')).toBe(true);
+      expect(references['__proto__']).toBe('ref-proto');
+      expect(assets['__proto__']).toBe('asset-proto');
+      expect(scripts['__proto__']).toEqual({src: 'echo proto'});
+      expect(scripts['src']).toBeUndefined();
+      expect(Object.hasOwn(Object.prototype, 'src')).toBe(false);
     });
   });
 });
