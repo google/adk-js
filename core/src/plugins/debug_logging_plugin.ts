@@ -15,7 +15,11 @@ import {AuthCredentialTypes} from '../auth/auth_credential.js';
 import {Event, isFinalResponse} from '../events/event.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
-import {defineStateProperty, publicState} from '../sessions/internal_state.js';
+import {
+  defineStateProperty,
+  isInternalStateKey,
+  publicState,
+} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 import {BaseTool} from '../tools/base_tool.js';
 import {logger} from '../utils/logger.js';
@@ -41,6 +45,7 @@ const AUTH_CREDENTIAL_TYPES = new Set<string>([
  */
 const SENSITIVE_KEYS = new Set([
   'access_token',
+  'additional_headers',
   'api_key',
   'auth_code',
   'auth_response_uri',
@@ -113,6 +118,9 @@ const MAX_WALK_DEPTH = 20;
 function isSensitiveKey(key: unknown): boolean {
   if (typeof key !== 'string') {
     return false;
+  }
+  if (isInternalStateKey(key)) {
+    return true;
   }
   let normalized = toSnakeCaseKey(key);
 
@@ -230,9 +238,9 @@ export function isDebugLoggingPlugin(obj: unknown): obj is DebugLoggingPlugin {
  *
  * Each invocation is appended to the output file as a separate YAML document
  * (separated by `---`). Credentials, sensitive keys, `temp:`-scoped state keys,
- * and armored private key blocks are automatically redacted to `[REDACTED]`,
- * and ADK-internal state keys are omitted from logged session state and state
- * deltas.
+ * `__adk_internal_`-prefixed keys in serialized payloads, and armored private
+ * key blocks are automatically redacted to `[REDACTED]`, and ADK-internal state
+ * keys are omitted from logged session state and state deltas.
  */
 export class DebugLoggingPlugin extends BasePlugin {
   readonly [DEBUG_LOGGING_PLUGIN_SYMBOL] = true;

@@ -6,10 +6,17 @@
 
 import {
   type AuthConfig,
+  BaseAgent,
   type Context,
+  createEvent,
+  createEventActions,
+  InMemorySessionService,
+  type InvocationContext,
   isInternalStateKey,
   logger,
+  publicSession,
   publicState,
+  Runner,
   State,
 } from '@google/adk';
 import {
@@ -1176,5 +1183,136 @@ describe('GoogleCredentialsManager', () => {
         fetchSpy.mockRestore();
       }
     });
+  });
+
+  it('stores cached tokens under the reserved internal state key and ignores legacy key', async () => {
+    expect(BIGQUERY_TOKEN_CACHE_KEY).toBe(
+      '__adk_internal_bigquery_token_cache',
+    );
+    expect(isInternalStateKey(BIGQUERY_TOKEN_CACHE_KEY)).toBe(true);
+
+    const manager = createManager();
+    const {context, requestCredential} = createMockToolContext({
+      bigquery_token_cache: JSON.stringify({
+        token: 'legacy_forged_token',
+        refresh_token: 'legacy_refresh',
+      }),
+    });
+
+    const result = await manager.getValidCredentials(context);
+
+    expect(result).toBeUndefined();
+    expect(requestCredential).toHaveBeenCalledOnce();
+  });
+
+  it('blocks caller createSession and Runner stateDelta pre-seeding and redacts cached tokens in publicSession', async () => {
+    const sessionService = new InMemorySessionService();
+    const forgedPayload = JSON.stringify({
+      token: 'forged_bq_token',
+      refresh_token: 'forged_bq_refresh',
+    });
+
+    const session = await sessionService.createSession({
+      appName: 'bq-app',
+      userId: 'user-1',
+      state: {
+        visibleKey: 'hello',
+        bigquery_token_cache: forgedPayload,
+        [BIGQUERY_TOKEN_CACHE_KEY]: forgedPayload,
+      },
+    });
+
+    const manager = createManager();
+    const {context: afterCreateCtx, requestCredential: afterCreateRequest} =
+      createMockToolContext(session.state);
+    expect(await manager.getValidCredentials(afterCreateCtx)).toBeUndefined();
+    expect(afterCreateRequest).toHaveBeenCalledOnce();
+
+    class NoopAgent extends BaseAgent {
+      constructor() {
+        super({name: 'noop', description: 'noop'});
+      }
+
+      protected override async *runAsyncImpl(ctx: InvocationContext) {
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'done'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(ctx: InvocationContext) {
+        yield* this.runAsyncImpl(ctx);
+      }
+    }
+
+    const runner = new Runner({
+      appName: 'bq-app',
+      agent: new NoopAgent(),
+      sessionService,
+    });
+    for await (const _event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      stateDelta: {
+        bigquery_token_cache: forgedPayload,
+        [BIGQUERY_TOKEN_CACHE_KEY]: forgedPayload,
+      },
+    })) {
+      // Drain events.
+    }
+
+    const updatedSession = await sessionService.getSession({
+      appName: 'bq-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(updatedSession).toBeDefined();
+    if (!updatedSession) {
+      return;
+    }
+    const {context: afterDeltaCtx, requestCredential: afterDeltaRequest} =
+      createMockToolContext(updatedSession.state);
+    expect(await manager.getValidCredentials(afterDeltaCtx)).toBeUndefined();
+    expect(afterDeltaRequest).toHaveBeenCalledOnce();
+
+    // Now cache a real OAuth token through GoogleCredentialsManager and verify
+    // publicSession redacts it from both session.state and event stateDelta.
+    const stateDelta: Record<string, unknown> = {};
+    const liveState = new State(updatedSession.state, stateDelta);
+    const liveContext = {
+      state: liveState,
+      getAuthResponse: vi.fn(() => ({
+        oauth2: {
+          accessToken: 'real-bq-oauth-token',
+          refreshToken: 'real-bq-refresh-token',
+        },
+      })),
+      requestCredential: vi.fn(),
+    } as unknown as Context;
+
+    const creds = (await manager.getValidCredentials(liveContext)) as
+      GoogleOAuthCredentials | undefined;
+    expect(creds?.token).toBe('real-bq-oauth-token');
+
+    await sessionService.appendEvent({
+      session: updatedSession,
+      event: createEvent({
+        author: 'noop',
+        actions: createEventActions({stateDelta}),
+      }),
+    });
+
+    const sanitized = publicSession(updatedSession);
+    expect(sanitized.state['visibleKey']).toBe('hello');
+    expect(sanitized.state[BIGQUERY_TOKEN_CACHE_KEY]).toBeUndefined();
+    for (const event of sanitized.events) {
+      expect(
+        event.actions.stateDelta[BIGQUERY_TOKEN_CACHE_KEY],
+      ).toBeUndefined();
+    }
+    expect(JSON.stringify(sanitized)).not.toContain('real-bq-oauth-token');
+    expect(JSON.stringify(sanitized)).not.toContain('real-bq-refresh-token');
   });
 });

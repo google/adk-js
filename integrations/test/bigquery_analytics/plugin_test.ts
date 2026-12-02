@@ -12,6 +12,7 @@ import {
   BasePlugin,
   Context,
   createEvent,
+  createEventActions,
   type Event,
   FunctionTool,
   InMemoryRunner,
@@ -1052,5 +1053,70 @@ describe('workflow node observations', () => {
     };
     expect(attrs.state_delta).toEqual({city: 'Bergen'});
     expect(attrs.session_metadata.state).toEqual({publicKey: 'ok'});
+  });
+
+  it('strips __adk_internal_* credential keys from STATE_DELTA, session_metadata, and serialized rows', async () => {
+    const {plugin, invocationContext} = await primedPlugin();
+    invocationContext.session.state = {
+      publicKey: 'visible',
+      __adk_internal_cred_oauth: {
+        authType: 'oauth2',
+        oauth2: {
+          accessToken: 'session-secret-access-token',
+          refreshToken: 'session-secret-refresh-token',
+        },
+      },
+    };
+
+    await plugin.beforeRunCallback({invocationContext});
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({
+          stateDelta: {
+            __adk_internal_bigquery_token_cache: JSON.stringify({
+              token: 'delta-bq-secret-token',
+            }),
+            __adk_internal_cred_oauth: {
+              authType: 'oauth2',
+              oauth2: {accessToken: 'delta-secret-access-token'},
+            },
+            publicDelta: 'kept',
+          },
+        }),
+      }),
+    });
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({
+          stateDelta: {
+            __adk_internal_only: {accessToken: 'only-internal-secret'},
+          },
+        }),
+      }),
+    });
+    await plugin.afterRunCallback({invocationContext});
+    await plugin.shutdown();
+
+    const stateDeltaRows = rowsOf('STATE_DELTA');
+    expect(stateDeltaRows).toHaveLength(1);
+    const attrs = json(stateDeltaRows[0], 'attributes') as Record<
+      string,
+      unknown
+    >;
+    expect(attrs['state_delta']).toEqual({publicDelta: 'kept'});
+    expect(
+      (attrs['session_metadata'] as {state?: Record<string, unknown>})?.state,
+    ).toEqual({publicKey: 'visible'});
+
+    const allSerialized = JSON.stringify(appended);
+    expect(allSerialized).not.toContain('session-secret-access-token');
+    expect(allSerialized).not.toContain('session-secret-refresh-token');
+    expect(allSerialized).not.toContain('delta-bq-secret-token');
+    expect(allSerialized).not.toContain('delta-secret-access-token');
+    expect(allSerialized).not.toContain('only-internal-secret');
   });
 });

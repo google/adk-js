@@ -1718,6 +1718,57 @@ describe('getContents', () => {
         });
       },
     );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'replaces resumed functionResponse parts when id is %s without polluting Object.prototype',
+      (functionCallId) => {
+        const preAuthResponse = createEvent({
+          author: 'myAgent',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: functionCallId,
+                  name: 'authTool',
+                  response: {status: 'auth_required'},
+                },
+              },
+            ],
+          },
+        });
+        const resumedResponse = createEvent({
+          author: 'myAgent',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: functionCallId,
+                  name: 'authTool',
+                  response: {status: 'ok', result: 'resumed-value'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([
+          preAuthResponse,
+          resumedResponse,
+        ]);
+
+        expect(merged.content?.parts).toHaveLength(1);
+        expect(merged.content?.parts?.[0]?.functionResponse).toEqual({
+          id: functionCallId,
+          name: 'authTool',
+          response: {status: 'ok', result: 'resumed-value'},
+        });
+        expect(
+          Object.getOwnPropertyDescriptor(Object.prototype, '0'),
+        ).toBeUndefined();
+      },
+    );
   });
 
   it('should skip tool confirmation events in getContents', () => {

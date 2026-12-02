@@ -8,7 +8,9 @@ import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
   createEvent,
   createSession,
+  InMemorySessionService,
   isCompactedEvent,
+  isVertexAiSessionService,
   State,
   VertexAiSessionService,
 } from '@google/adk';
@@ -52,6 +54,34 @@ import {
   quoteFilterLiteral,
 } from '@google/adk/sessions/vertex_ai_session_service.js';
 import {logger} from '@google/adk/utils/logger.js';
+
+describe('isVertexAiSessionService', () => {
+  it('returns true for VertexAiSessionService instances and symbol-branded copies', () => {
+    const vertexService = new VertexAiSessionService({
+      projectId: 'test-project',
+      location: 'us-central1',
+    });
+    const crossCopy = {
+      [Symbol.for('google.adk.vertexAiSessionService')]: true,
+    };
+
+    expect(isVertexAiSessionService(vertexService)).toBe(true);
+    expect(isVertexAiSessionService(crossCopy)).toBe(true);
+  });
+
+  it('returns false for other session services, non-matching symbols, and non-objects', () => {
+    expect(isVertexAiSessionService(new InMemorySessionService())).toBe(false);
+    expect(
+      isVertexAiSessionService({
+        [Symbol.for('google.adk.vertexAiSessionService')]: false,
+      }),
+    ).toBe(false);
+    expect(isVertexAiSessionService({})).toBe(false);
+    expect(isVertexAiSessionService(null)).toBe(false);
+    expect(isVertexAiSessionService(undefined)).toBe(false);
+    expect(isVertexAiSessionService('vertexai')).toBe(false);
+  });
+});
 
 describe('isVertexAiConnectionString', () => {
   it('returns true for vertexai://', () => {

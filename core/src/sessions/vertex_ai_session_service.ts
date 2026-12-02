@@ -134,11 +134,30 @@ type EventsPage = {
   nextPageToken?: string;
 };
 
+const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.vertexAiSessionService',
+);
+
+/**
+ * Type guard to check if an object is an instance of {@link VertexAiSessionService}.
+ */
+export function isVertexAiSessionService(
+  obj: unknown,
+): obj is VertexAiSessionService {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
+    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
+  );
+}
+
 /**
  * A session service implementation that integrates with Vertex AI Agent Engine Sessions.
  */
 @experimental
 export class VertexAiSessionService extends BaseSessionService {
+  readonly [VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] = true;
   private sessions: Sessions;
   private agentEngineId?: string;
   private expressModeApiKey?: string;

@@ -19,8 +19,10 @@ import {
   State,
   ToolConfirmation,
   ToolContext,
+  createEvent,
   createEventActions,
   createSession,
+  functionsExportedForTestingOnly,
 } from '@google/adk';
 import {Part} from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
@@ -435,6 +437,112 @@ describe('Context', () => {
         Object.getPrototypeOf(context.eventActions.requestedToolConfirmations),
       ).toBe(Object.prototype);
       expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+  });
+
+  describe('prototype-key correlation hardening', () => {
+    it('stores __proto__ functionCallId as an own property in requestedAuthConfigs and emits auth event', () => {
+      const invocationContext = createTestInvocationContext();
+      const eventActions = createEventActions({requestedAuthConfigs: {}});
+      const context = new Context({
+        invocationContext,
+        eventActions,
+        functionCallId: '__proto__',
+      });
+
+      context.requestCredential(createTestAuthConfig());
+
+      expect(
+        Object.hasOwn(context.eventActions.requestedAuthConfigs, '__proto__'),
+      ).toBe(true);
+      expect(
+        Object.getPrototypeOf(context.eventActions.requestedAuthConfigs),
+      ).toBe(Object.prototype);
+      expect(Object.hasOwn(Object.prototype, 'credentialKey')).toBe(false);
+
+      const authEvent = functionsExportedForTestingOnly.generateAuthEvent(
+        invocationContext,
+        createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'agent',
+          actions: context.eventActions,
+        }),
+      );
+      expect(authEvent).toBeDefined();
+      const fc = authEvent?.content?.parts?.[0]?.functionCall;
+      expect(fc?.args).toMatchObject({
+        function_call_id: '__proto__',
+        auth_config: {credentialKey: 'test-credential-key'},
+      });
+    });
+
+    it('stores __proto__ functionCallId as an own property in requestedToolConfirmations and emits confirmation event', () => {
+      const invocationContext = createTestInvocationContext();
+      const eventActions = createEventActions({requestedToolConfirmations: {}});
+      const context = new Context({
+        invocationContext,
+        eventActions,
+        functionCallId: '__proto__',
+      });
+
+      context.requestConfirmation({hint: 'Approve?', payload: {ok: true}});
+
+      expect(
+        Object.hasOwn(
+          context.eventActions.requestedToolConfirmations,
+          '__proto__',
+        ),
+      ).toBe(true);
+      expect(
+        Object.getPrototypeOf(context.eventActions.requestedToolConfirmations),
+      ).toBe(Object.prototype);
+      expect(Object.hasOwn(Object.prototype, 'confirmed')).toBe(false);
+
+      const functionCallEvent = createEvent({
+        invocationId: invocationContext.invocationId,
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: '__proto__', name: 'myTool', args: {}}}],
+        },
+      });
+      const confirmationEvent =
+        functionsExportedForTestingOnly.generateRequestConfirmationEvent({
+          invocationContext,
+          functionCallEvent,
+          functionResponseEvent: createEvent({
+            invocationId: invocationContext.invocationId,
+            author: 'agent',
+            actions: context.eventActions,
+          }),
+        });
+      expect(confirmationEvent).toBeDefined();
+      const fc = confirmationEvent?.content?.parts?.[0]?.functionCall;
+      expect(fc?.args).toMatchObject({
+        originalFunctionCall: {id: '__proto__', name: 'myTool'},
+        toolConfirmation: {hint: 'Approve?', confirmed: false},
+      });
+    });
+
+    it('normalizes resumeInputs to a null-prototype object by default and for plain records', () => {
+      const invocationContext = createTestInvocationContext();
+      const defaultContext = new Context({invocationContext});
+      expect(Object.getPrototypeOf(defaultContext.resumeInputs)).toBeNull();
+      expect(defaultContext.resumeInputs['toString']).toBeUndefined();
+
+      const plainContext = new Context({
+        invocationContext,
+        resumeInputs: {k: 'v'},
+      });
+      expect(Object.getPrototypeOf(plainContext.resumeInputs)).toBeNull();
+      expect(plainContext.resumeInputs['k']).toBe('v');
+      expect(plainContext.resumeInputs['toString']).toBeUndefined();
+
+      const sharedContext = new Context({
+        invocationContext,
+        resumeInputs: defaultContext.resumeInputs,
+      });
+      expect(sharedContext.resumeInputs).toBe(defaultContext.resumeInputs);
     });
   });
 });
