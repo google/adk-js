@@ -1050,6 +1050,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         lastEvent.author === this.name &&
         !lastEvent.partial &&
         !lastEvent.errorCode &&
+        !lastEvent.errorMessage &&
+        !lastEvent.interrupted &&
         (!lastEvent.content?.parts || lastEvent.content.parts.length === 0) &&
         isDefaultEventActions(lastEvent.actions);
 

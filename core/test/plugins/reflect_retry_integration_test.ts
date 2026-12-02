@@ -5,7 +5,7 @@
  */
 
 import {describe, expect, it} from 'vitest';
-import {z as z3} from 'zod/v3';
+import {z as z4} from 'zod/v4';
 import {Context} from '../../src/agents/context.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {LlmAgent} from '../../src/agents/llm_agent.js';
@@ -297,7 +297,7 @@ describe('ReflectAndRetryToolPlugin Integration Flow', () => {
     const failTool = new FunctionTool({
       name: 'fail_tool',
       description: 'always fails',
-      parameters: z3.object({}),
+      parameters: z4.object({}),
       execute: async () => {
         toolRuns++;
         throw new Error('boom');

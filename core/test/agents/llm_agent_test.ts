@@ -2234,7 +2234,9 @@ describe('LlmAgent unresolvable tool calls', () => {
 
     expect(parts.some((p) => p.text === 'Recovered.')).toBe(true);
   });
+});
 
+describe('LlmAgent error propagation and step loop termination', () => {
   it('propagates unhandled tool exceptions out of runAsync without invoking onModelErrorCallback', async () => {
     class ToolCallingLlm extends BaseLlm {
       calls = 0;
@@ -2284,7 +2286,7 @@ describe('LlmAgent unresolvable tool calls', () => {
         new FunctionTool({
           name: 'boom_tool',
           description: 'Throws an unhandled error.',
-          parameters: z3.object({}),
+          parameters: z4.object({}),
           execute: async () => {
             throw new Error('fatal tool failure');
           },
@@ -2354,7 +2356,7 @@ describe('LlmAgent unresolvable tool calls', () => {
         new FunctionTool({
           name: 'noop_tool',
           description: 'No-op tool.',
-          parameters: z3.object({}),
+          parameters: z4.object({}),
           execute: async () => ({ok: true}),
         }),
       ],
@@ -2381,6 +2383,175 @@ describe('LlmAgent unresolvable tool calls', () => {
     expect(events[events.length - 1]?.errorCode).toBe('UNKNOWN_ERROR');
     expect(events[events.length - 1]?.errorMessage).toContain(
       'stream interrupted by upstream error',
+    );
+  });
+
+  it.each<{
+    name: string;
+    trailingResponse: LlmResponse;
+    assertLastEvent: (event: Event | undefined) => void;
+  }>([
+    {
+      name: 'interrupted content-less event',
+      trailingResponse: {interrupted: true},
+      assertLastEvent: (event) => {
+        expect(event?.interrupted).toBe(true);
+      },
+    },
+    {
+      name: 'errorMessage-only content-less event',
+      trailingResponse: {
+        errorMessage: 'upstream stalled without code',
+        usageMetadata: {totalTokenCount: 1},
+      },
+      assertLastEvent: (event) => {
+        expect(event?.errorCode).toBeUndefined();
+        expect(event?.errorMessage).toBe('upstream stalled without code');
+      },
+    },
+  ])(
+    'stops the step loop when a step with tool calls ends on an $name',
+    async ({trailingResponse, assertLastEvent}) => {
+      class PartialCallThenTrailingLlm extends BaseLlm {
+        calls = 0;
+
+        constructor() {
+          super({model: 'mock-llm'});
+        }
+
+        async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+          this.calls++;
+          yield {
+            partial: true,
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'call-1', name: 'noop_tool', args: {}}},
+              ],
+            },
+          };
+          yield trailingResponse;
+        }
+
+        async connect(): Promise<BaseLlmConnection> {
+          return new MockLlmConnection();
+        }
+      }
+
+      const mockLlm = new PartialCallThenTrailingLlm();
+      const agent = new LlmAgent({
+        name: 'trailing_stop_agent',
+        model: mockLlm,
+        tools: [
+          new FunctionTool({
+            name: 'noop_tool',
+            description: 'No-op tool.',
+            parameters: z4.object({}),
+            execute: async () => ({ok: true}),
+          }),
+        ],
+      });
+
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({appName: 'test_app', agent, sessionService});
+      const session = await sessionService.createSession({
+        appName: 'test_app',
+        userId: 'test_user',
+      });
+
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: session.userId,
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'go'}]},
+        runConfig: {maxLlmCalls: 5},
+      })) {
+        events.push(event);
+      }
+
+      expect(mockLlm.calls).toBe(1);
+      assertLastEvent(events[events.length - 1]);
+    },
+  );
+
+  it('routes onModelErrorCallback recovery LlmResponse through postprocess into a full Event', async () => {
+    class FailingModelLlm extends BaseLlm {
+      calls = 0;
+
+      constructor() {
+        super({model: 'mock-llm'});
+      }
+
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+        this.calls++;
+        yield* [];
+        throw new Error('transient model error');
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        return new MockLlmConnection();
+      }
+    }
+
+    let postprocessRan = false;
+    class MarkerResponseProcessor extends BaseLlmResponseProcessor {
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        postprocessRan = true;
+        yield* [];
+      }
+    }
+
+    class ModelRecoveryPlugin extends BasePlugin {
+      override async onModelErrorCallback(): Promise<LlmResponse | undefined> {
+        return {
+          content: {
+            role: 'model',
+            parts: [{text: 'Recovered via onModelErrorCallback.'}],
+          },
+        };
+      }
+    }
+
+    const mockLlm = new FailingModelLlm();
+    const agent = new LlmAgent({
+      name: 'recovery_agent',
+      model: mockLlm,
+      outputKey: 'recovered_answer',
+      responseProcessors: [new MarkerResponseProcessor()],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'test_app',
+      agent,
+      sessionService,
+      plugins: [new ModelRecoveryPlugin('model_recovery_plugin')],
+    });
+    const session = await sessionService.createSession({
+      appName: 'test_app',
+      userId: 'test_user',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'go'}]},
+      runConfig: {maxLlmCalls: 5},
+    })) {
+      events.push(event);
+    }
+
+    expect(mockLlm.calls).toBe(1);
+    expect(postprocessRan).toBe(true);
+    expect(events).toHaveLength(1);
+    expect(events[0].author).toBe('recovery_agent');
+    expect(events[0].errorCode).toBeUndefined();
+    expect(events[0].content?.parts?.[0]?.text).toBe(
+      'Recovered via onModelErrorCallback.',
+    );
+    expect(events[0].actions.stateDelta['recovered_answer']).toBe(
+      'Recovered via onModelErrorCallback.',
     );
   });
 });
