@@ -14,6 +14,7 @@ import {
   createEventActions,
   DebugLoggingPlugin,
   getLogger,
+  internalStateKey,
   InvocationContext,
   isDebugLoggingPlugin,
   LlmRequest,
@@ -21,6 +22,7 @@ import {
   PluginManager,
   Session,
   State,
+  tempInternalStateKey,
 } from '@google/adk';
 import {Content} from '@google/genai';
 import * as yaml from 'js-yaml';
@@ -806,6 +808,121 @@ describe('DebugLoggingPlugin', () => {
         );
       },
     );
+
+    it('omits ADK-internal keys from session_state_snapshot and event state_delta while preserving redaction', async () => {
+      mockInvocationContext.session.state = {
+        keep: 'visible',
+        'temp:ephemeral': 'secret-temp',
+        [internalStateKey('bare')]: 'hidden-bare',
+        [`app:${internalStateKey('app')}`]: 'hidden-app',
+        [`user:${internalStateKey('user')}`]: 'hidden-user',
+        [tempInternalStateKey('temp')]: 'hidden-temp',
+      };
+
+      const plugin = new DebugLoggingPlugin({outputPath: debugOutputFile});
+      await plugin.beforeRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+
+      const internalOnlyEvent = createEvent({
+        author: 'test-agent',
+        actions: createEventActions({
+          stateDelta: {
+            [internalStateKey('only')]: 'hidden',
+            [`app:${internalStateKey('onlyApp')}`]: 'hidden',
+          },
+        }),
+      });
+      await plugin.onEventCallback({
+        invocationContext: mockInvocationContext,
+        event: internalOnlyEvent,
+      });
+
+      const mixedEvent = createEvent({
+        author: 'test-agent',
+        actions: createEventActions({
+          stateDelta: {
+            [internalStateKey('mixed')]: 'hidden',
+            [`user:${internalStateKey('mixedUser')}`]: 'hidden',
+            'temp:oauth': 'redact-me',
+            publicDelta: 42,
+          },
+        }),
+      });
+      await plugin.onEventCallback({
+        invocationContext: mockInvocationContext,
+        event: mixedEvent,
+      });
+
+      await plugin.afterRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+
+      const raw = fs.readFileSync(debugOutputFile, 'utf-8');
+      expect(raw).not.toContain('hidden-bare');
+      expect(raw).not.toContain('hidden-app');
+      expect(raw).not.toContain('hidden-user');
+      expect(raw).not.toContain('hidden-temp');
+      expect(raw).not.toContain('__adk_internal_');
+
+      const documents = yaml.loadAll(raw) as Array<{
+        entries: Array<{entry_type: string; data: Record<string, unknown>}>;
+      }>;
+      const eventEntries = documents[0].entries.filter(
+        (e) => e.entry_type === 'event',
+      );
+      expect(eventEntries[0].data['actions']).toBeUndefined();
+      expect(eventEntries[1].data['actions']).toEqual({
+        state_delta: {
+          'temp:oauth': '[REDACTED]',
+          publicDelta: 42,
+        },
+      });
+
+      const snapshot = documents[0].entries.find(
+        (e) => e.entry_type === 'session_state_snapshot',
+      )!;
+      expect(snapshot.data['state']).toEqual({
+        keep: 'visible',
+        'temp:ephemeral': '[REDACTED]',
+      });
+    });
+
+    it('safeSerialize defines __proto__ as an own property without prototype mutation and redacts token_cache keys', () => {
+      const plugin = new DebugLoggingPlugin();
+      const jsonObject = JSON.parse(
+        '{"__proto__":{"polluted":true},"bigquery_token_cache":"secret-1","customTokenCache":"secret-2","user:bigquery_token_cache":"secret-3","prompt_token_count":15}',
+      ) as Record<string, unknown>;
+
+      const serializedObj = plugin.safeSerialize(jsonObject) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(serializedObj)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedObj, '__proto__')).toBe(true);
+      expect(serializedObj['__proto__']).toEqual({polluted: true});
+      expect(serializedObj['bigquery_token_cache']).toBe('[REDACTED]');
+      expect(serializedObj['customTokenCache']).toBe('[REDACTED]');
+      expect(serializedObj['user:bigquery_token_cache']).toBe('[REDACTED]');
+      expect(serializedObj['prompt_token_count']).toBe(15);
+      expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
+
+      const mapInput = new Map<string, unknown>([
+        ['__proto__', {polluted: true}],
+        ['bigquery_token_cache', 'secret-map'],
+        ['prompt_token_count', 9],
+      ]);
+      const serializedMap = plugin.safeSerialize(mapInput) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(serializedMap)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedMap, '__proto__')).toBe(true);
+      expect(serializedMap['__proto__']).toEqual({polluted: true});
+      expect(serializedMap['bigquery_token_cache']).toBe('[REDACTED]');
+      expect(serializedMap['prompt_token_count']).toBe(9);
+      expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
+    });
   });
 
   describe('PluginManager Integration', () => {

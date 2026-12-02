@@ -41,6 +41,17 @@ describe('stableStringify', () => {
     expect(stableStringify(undefined)).toBe('undefined');
     expect(stableStringify(() => 1)).toBe('undefined');
   });
+
+  it('preserves __proto__, constructor, and toString keys in sorted output without polluting prototypes', () => {
+    const input: unknown = JSON.parse(
+      '{"toString": 2, "a": 3, "__proto__": {"polluted": true}, "constructor": 1}',
+    );
+
+    expect(stableStringify(input)).toBe(
+      '{"__proto__":{"polluted":true},"a":3,"constructor":1,"toString":2}',
+    );
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
 });
 
 describe('stableHash', () => {
@@ -64,5 +75,21 @@ describe('stableHash', () => {
 
   it('does not throw on a value JSON cannot represent', () => {
     expect(stableHash(undefined)).toMatch(/^[0-9a-f]+$/);
+  });
+
+  it('hashes __proto__, constructor, and toString keys consistently without colliding with objects lacking __proto__', () => {
+    const first: unknown = JSON.parse(
+      '{"__proto__": {"polluted": true}, "constructor": 1, "toString": 2, "a": 3}',
+    );
+    const second: unknown = JSON.parse(
+      '{"a": 3, "toString": 2, "constructor": 1, "__proto__": {"polluted": true}}',
+    );
+    const withoutProto: unknown = JSON.parse(
+      '{"constructor": 1, "toString": 2, "a": 3}',
+    );
+
+    expect(stableHash(first)).toBe(stableHash(second));
+    expect(stableHash(first)).not.toBe(stableHash(withoutProto));
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
   });
 });

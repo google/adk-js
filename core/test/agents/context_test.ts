@@ -5,18 +5,19 @@
  */
 
 import {
-  AuthConfig,
-  AuthCredential,
+  type AuthConfig,
+  type AuthCredential,
   AuthCredentialTypes,
-  AuthScheme,
-  BaseCredentialService,
+  type AuthScheme,
+  type BaseCredentialService,
   CallbackContext,
   Context,
   InMemoryCredentialService,
   InvocationContext,
   PluginManager,
-  SessionArtifactService,
+  type SessionArtifactService,
   State,
+  ToolConfirmation,
   ToolContext,
   createEventActions,
   createSession,
@@ -346,6 +347,94 @@ describe('Context', () => {
       await expect(
         unconfiguredToolContext.loadCredential(authConfig),
       ).rejects.toThrow('Credential service is not initialized.');
+    });
+  });
+
+  describe('__proto__ property key hardening', () => {
+    it('defines an own artifactDelta entry when filename is __proto__', async () => {
+      const artifactService = createMockArtifactService({
+        saveArtifact: vi.fn().mockResolvedValue(3),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+
+      const version = await context.saveArtifact('__proto__', {
+        text: 'payload',
+      });
+
+      expect(version).toBe(3);
+      expect(
+        Object.hasOwn(context.eventActions.artifactDelta, '__proto__'),
+      ).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(
+          context.eventActions.artifactDelta,
+          '__proto__',
+        )?.value,
+      ).toBe(3);
+      expect(Object.getPrototypeOf(context.eventActions.artifactDelta)).toBe(
+        Object.prototype,
+      );
+      expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+
+    it('defines an own requestedAuthConfigs entry when functionCallId is __proto__', () => {
+      const context = new Context({
+        invocationContext: createTestInvocationContext(),
+        functionCallId: '__proto__',
+      });
+
+      context.requestCredential(createTestAuthConfig());
+
+      expect(
+        Object.hasOwn(context.eventActions.requestedAuthConfigs, '__proto__'),
+      ).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(
+          context.eventActions.requestedAuthConfigs,
+          '__proto__',
+        )?.value,
+      ).toEqual(expect.objectContaining({authScheme: TEST_AUTH_SCHEME}));
+      expect(
+        Object.getPrototypeOf(context.eventActions.requestedAuthConfigs),
+      ).toBe(Object.prototype);
+      expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+
+    it('defines an own requestedToolConfirmations entry when functionCallId is __proto__', () => {
+      const context = new Context({
+        invocationContext: createTestInvocationContext(),
+        functionCallId: '__proto__',
+      });
+
+      context.requestConfirmation({
+        hint: 'Approve action?',
+        payload: {action: 'run'},
+      });
+
+      expect(
+        Object.hasOwn(
+          context.eventActions.requestedToolConfirmations,
+          '__proto__',
+        ),
+      ).toBe(true);
+      const descriptor = Object.getOwnPropertyDescriptor(
+        context.eventActions.requestedToolConfirmations,
+        '__proto__',
+      );
+      expect(descriptor?.value).toBeInstanceOf(ToolConfirmation);
+      expect(descriptor?.value).toEqual(
+        expect.objectContaining({
+          hint: 'Approve action?',
+          confirmed: false,
+          payload: {action: 'run'},
+        }),
+      );
+      expect(
+        Object.getPrototypeOf(context.eventActions.requestedToolConfirmations),
+      ).toBe(Object.prototype);
+      expect(Object.getPrototypeOf({})).toBe(Object.prototype);
     });
   });
 });

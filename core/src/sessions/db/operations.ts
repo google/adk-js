@@ -57,7 +57,7 @@ function remainingParams(
   params: URLSearchParams,
   exclude: string[],
 ): Record<string, string> {
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null);
   for (const [key, value] of params.entries()) {
     if (!exclude.includes(key)) {
       result[key] = value;
@@ -296,11 +296,11 @@ function buildMySqlFamilyOptions(
           ? decodeOrRaw(parsedUrl.password)
           : undefined,
         dbName: decodeOrRaw(parsedUrl.pathname.slice(1)),
-        driverOptions: {
-          socketPath,
-          ...(schema ? {schema} : {}),
-          ...extraParams,
-        },
+        driverOptions: Object.assign(
+          Object.create(null),
+          {socketPath, ...(schema ? {schema} : {})},
+          extraParams,
+        ),
       } as MikroORMOptions;
     }
 
@@ -316,11 +316,14 @@ function buildMySqlFamilyOptions(
       user: socket.user,
       password: socket.password,
       dbName: socket.dbName,
-      driverOptions: {
-        socketPath: socket.socketPath,
-        ...(socket.schema ? {schema: socket.schema} : {}),
-        ...socket.extraParams,
-      },
+      driverOptions: Object.assign(
+        Object.create(null),
+        {
+          socketPath: socket.socketPath,
+          ...(socket.schema ? {schema: socket.schema} : {}),
+        },
+        socket.extraParams,
+      ),
     } as MikroORMOptions;
   }
 

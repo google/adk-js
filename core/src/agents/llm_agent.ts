@@ -17,6 +17,7 @@ import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
 import {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 
 import {
   createEvent,
@@ -47,6 +48,10 @@ import {isBuiltInPlanner} from '../planners/built_in_planner.js';
 import {BaseTool, isBaseTool} from '../tools/base_tool.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
 
+import {
+  defineStateProperty,
+  isInternalStateKey,
+} from '../sessions/internal_state.js';
 import {logger} from '../utils/logger.js';
 import {canUseOutputSchemaWithTools} from '../utils/output_schema_utils.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
@@ -154,6 +159,40 @@ function hasSettledResponses(functionResponseEvent: Event): boolean {
   return getFunctionResponses(functionResponseEvent).some(
     (response) => !response.id || !Object.hasOwn(awaiting, response.id),
   );
+}
+
+/**
+ * Fills the model fields an after-model callback's replacement leaves unset
+ * from the response it replaces. Without `partial`, every streamed chunk would
+ * look final and be saved to the session; without `usageMetadata`, the call
+ * would drop out of token accounting. Values the replacement sets are kept.
+ */
+function inheritUnsetModelFields(
+  original: LlmResponse,
+  replacement: LlmResponse,
+): LlmResponse {
+  if (replacement === original) {
+    return replacement;
+  }
+  const updates: Partial<LlmResponse> = {};
+  if (replacement.partial === undefined && original.partial !== undefined) {
+    updates.partial = original.partial;
+  }
+  if (
+    replacement.turnComplete === undefined &&
+    original.turnComplete !== undefined
+  ) {
+    updates.turnComplete = original.turnComplete;
+  }
+  if (
+    replacement.usageMetadata === undefined &&
+    original.usageMetadata !== undefined
+  ) {
+    updates.usageMetadata = original.usageMetadata;
+  }
+  return Object.keys(updates).length > 0
+    ? {...replacement, ...updates}
+    : replacement;
 }
 
 /**
@@ -573,6 +612,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       : config.outputSchema;
     this.mode = config.mode;
     this.outputKey = config.outputKey;
+    if (this.outputKey && isInternalStateKey(this.outputKey)) {
+      throw new InputValidationError(
+        `LlmAgent '${this.name}' cannot use ADK-internal state key ` +
+          `${JSON.stringify(this.outputKey)} as outputKey.`,
+      );
+    }
     this.beforeModelCallback = config.beforeModelCallback;
     this.afterModelCallback = config.afterModelCallback;
     this.beforeToolCallback = config.beforeToolCallback;
@@ -854,6 +899,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       );
       return;
     }
+    if (isInternalStateKey(this.outputKey)) {
+      logger.warn(
+        `Skipping output save for agent ${this.name}: outputKey ` +
+          `${JSON.stringify(this.outputKey)} is an ADK-internal state key.`,
+      );
+      return;
+    }
     if (!isFinalResponse(event)) {
       logger.debug(
         `Skipping output save for agent ${
@@ -903,7 +955,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         // failure is visible without dropping the response, exactly as this
         // path already behaved.
         logger.error(`Error parsing output for agent ${this.name}`, e);
-        event.actions.stateDelta[this.outputKey] = resultStr;
+        defineStateProperty(
+          event.actions.stateDelta,
+          this.outputKey,
+          resultStr,
+        );
         return;
       }
       try {
@@ -921,7 +977,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         result = parsed;
       }
     }
-    event.actions.stateDelta[this.outputKey] = result;
+    defineStateProperty(event.actions.stateDelta, this.outputKey, result);
   }
 
   /**
@@ -1052,7 +1108,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     const llmRequest: LlmRequest = {
       contents: [],
-      toolsDict: {},
+      toolsDict: Object.create(null),
       liveConnectConfig: {},
     };
 
@@ -1596,7 +1652,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   ): AsyncGenerator<Event, void, void> {
     const llmRequest: LlmRequest = {
       contents: [],
-      toolsDict: {},
+      toolsDict: Object.create(null),
       liveConnectConfig: {},
     };
 
@@ -2135,7 +2191,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     if (afterModelCallbackResponse) {
-      return afterModelCallbackResponse;
+      return inheritUnsetModelFields(llmResponse, afterModelCallbackResponse);
     }
 
     // If no override was returned from the plugins, run the canonical callbacks
@@ -2150,7 +2206,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       }
 
       if (callbackResponse) {
-        return callbackResponse;
+        return inheritUnsetModelFields(llmResponse, callbackResponse);
       }
     }
     return undefined;
