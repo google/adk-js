@@ -18,8 +18,8 @@ import {
   ListSessionsRequest,
   ListSessionsResponse,
   mergeStates,
-  trimTempState,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 import {State} from './state.js';
 
@@ -32,6 +32,9 @@ export function isInMemoryConnectionString(uri?: string): boolean {
 
 /**
  * An in-memory implementation of the session service.
+ *
+ * It is not suitable for multi-process or persistent production environments.
+ * Use it for testing and development only.
  *
  * Every map below is keyed by untrusted input — `appName`, `userId`,
  * `sessionId` and state keys all arrive straight off the request path or body
@@ -68,14 +71,28 @@ export class InMemorySessionService extends BaseSessionService {
     state,
     sessionId,
   }: CreateSessionRequest): Promise<Session> {
-    const filteredState = state ? trimTempState(state) : undefined;
+    const cleanedState = withoutInternalState(state);
+    const sessionState: Record<string, unknown> = Object.create(null);
+    for (const [key, value] of Object.entries(cleanedState ?? {})) {
+      if (key.startsWith(State.APP_PREFIX)) {
+        this.appState[appName] ??= Object.create(null);
+        this.appState[appName][key.slice(State.APP_PREFIX.length)] = value;
+      } else if (key.startsWith(State.USER_PREFIX)) {
+        this.userState[appName] ??= Object.create(null);
+        this.userState[appName][userId] ??= Object.create(null);
+        this.userState[appName][userId][key.slice(State.USER_PREFIX.length)] =
+          value;
+      } else if (!key.startsWith(State.TEMP_PREFIX)) {
+        sessionState[key] = value;
+      }
+    }
     const session = createSession({
       // Surrounding whitespace is dropped so that a later lookup by the bare
       // id finds the session, and a blank id gets a generated one.
       id: sessionId?.trim() || newId(),
       appName,
       userId,
-      state: filteredState,
+      state: sessionState,
       events: [],
       lastUpdateTime: Date.now(),
     });
@@ -199,7 +216,11 @@ export class InMemorySessionService extends BaseSessionService {
           id: session.id,
           appName: session.appName,
           userId: session.userId,
-          state: {},
+          state: mergeStates(
+            this.appState[appName],
+            this.userState[appName]?.[session.userId],
+            cloneDeep(session.state),
+          ),
           events: [],
           lastUpdateTime: session.lastUpdateTime,
         }),

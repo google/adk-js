@@ -5,15 +5,18 @@
  */
 
 import {FileArtifactService} from '@google/adk';
+import {Part} from '@google/genai';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
   assertInsideRoot,
   getSessionArtifactsDir,
   getUserRoot,
 } from '../../src/artifacts/file_artifact_service.js';
+import {InputValidationError} from '../../src/errors/input_validation_error.js';
+import {logger} from '../../src/utils/logger.js';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
 describe('FileArtifactService', () => {
@@ -31,6 +34,90 @@ describe('FileArtifactService', () => {
       }
     },
   );
+
+  describe('reserved metadata filenames', () => {
+    const key = {appName: 'app', userId: 'user', sessionId: 'session'};
+
+    it.each([
+      'metadata.json',
+      'Metadata.JSON',
+      'nested/metadata.json',
+      'user:metadata.json',
+      'METADATA.JSON. ',
+      'nested/metadata.json...',
+      'private-sentinel/metadata.json',
+    ])('rejects saving %s before creating any files', async (filename) => {
+      const service = new FileArtifactService(rootDir);
+      const artifacts: Part[] = [
+        {text: 'hello'},
+        {inlineData: {data: 'aGVsbG8=', mimeType: 'text/plain'}},
+        {fileData: {fileUri: 'gs://bucket/report'}},
+      ];
+      for (const artifact of artifacts) {
+        const failure = service.saveArtifact({...key, filename, artifact});
+        await expect(failure).rejects.toBeInstanceOf(InputValidationError);
+        await expect(failure).rejects.toThrow('reserved for version metadata');
+        await expect(failure).rejects.not.toThrow('private-sentinel');
+      }
+      expect(await fs.readdir(rootDir)).toEqual([]);
+    });
+
+    it.each([
+      'note.json',
+      'metadata.json.txt',
+      'nested/metadata.json/report.txt',
+    ])('keeps the standard payload layout for %s', async (filename) => {
+      const service = new FileArtifactService(rootDir);
+      const artifactKey = {...key, filename};
+      await service.saveArtifact({...artifactKey, artifact: {text: 'hello'}});
+      expect(await service.loadArtifact(artifactKey)).toEqual({text: 'hello'});
+      const metadata = await service.getArtifactVersion(artifactKey);
+      expect(metadata).not.toHaveProperty('contentFileName');
+      expect(
+        metadata?.canonicalUri?.endsWith('/' + path.basename(filename)),
+      ).toBe(true);
+    });
+
+    it.each(['metadata.json', 'nested/Metadata.JSON', 'user:metadata.json'])(
+      'allows reading, listing and deleting legacy %s records',
+      async (filename) => {
+        const userRoot = getUserRoot(rootDir, key.userId);
+        const scopeRoot = filename.startsWith('user:')
+          ? path.join(userRoot, 'artifacts')
+          : getSessionArtifactsDir(userRoot, key.sessionId);
+        const versionDir = path.join(
+          scopeRoot,
+          filename.replace(/^user:/, ''),
+          'versions',
+          '0',
+        );
+        await fs.mkdir(versionDir, {recursive: true});
+        const metadata = {
+          fileName: filename,
+          version: 0,
+          fileUri: 'gs://bucket/legacy',
+          mimeType: 'text/plain',
+        };
+        await fs.writeFile(
+          path.join(versionDir, 'metadata.json'),
+          JSON.stringify(metadata),
+        );
+        const service = new FileArtifactService(rootDir);
+        const artifactKey = {...key, filename};
+        expect(await service.loadArtifact(artifactKey)).toEqual({
+          fileData: {fileUri: metadata.fileUri, mimeType: metadata.mimeType},
+        });
+        expect(await service.listArtifactKeys(key)).toEqual([filename]);
+        expect(await service.listVersions(artifactKey)).toEqual([0]);
+        expect(await service.getArtifactVersion(artifactKey)).toEqual(metadata);
+        expect(await service.listArtifactVersions(artifactKey)).toEqual([
+          metadata,
+        ]);
+        await service.deleteArtifact(artifactKey);
+        expect(await service.listArtifactKeys(key)).toEqual([]);
+      },
+    );
+  });
 
   describe('fileData storage', () => {
     it('stores fileData as a metadata-only pointer with no content file', async () => {
@@ -105,10 +192,10 @@ describe('FileArtifactService', () => {
     it.runIf(process.platform === 'win32')(
       'stores names with characters Windows rejects without percent-encoding collisions',
       async () => {
-        rootDir = await fs.mkdtemp(
+        const tempDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'adk-artifacts-test-'),
         );
-        const service = new FileArtifactService(rootDir);
+        const service = new FileArtifactService(tempDir);
         const request = {appName: 'app', userId: 'user', sessionId: 'session'};
         const names = [
           'report_2026-10-30T11:22:32.txt',
@@ -134,7 +221,7 @@ describe('FileArtifactService', () => {
             [...names].sort(),
           );
         } finally {
-          await fs.rm(rootDir, {recursive: true, force: true});
+          await fs.rm(tempDir, {recursive: true, force: true});
         }
       },
     );
@@ -142,10 +229,10 @@ describe('FileArtifactService', () => {
     it.runIf(process.platform === 'win32')(
       'rejects Windows absolute and drive-qualified filenames',
       async () => {
-        rootDir = await fs.mkdtemp(
+        const tempDir = await fs.mkdtemp(
           path.join(os.tmpdir(), 'adk-artifacts-test-'),
         );
-        const service = new FileArtifactService(rootDir);
+        const service = new FileArtifactService(tempDir);
         const request = {appName: 'app', userId: 'user', sessionId: 'session'};
 
         try {
@@ -159,16 +246,21 @@ describe('FileArtifactService', () => {
             ).rejects.toThrow(/Absolute artifact filename .* is not permitted/);
           }
         } finally {
-          await fs.rm(rootDir, {recursive: true, force: true});
+          await fs.rm(tempDir, {recursive: true, force: true});
         }
       },
     );
 
     it('rejects drive-qualified paths and escapes % under win32 mode', async () => {
-      rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-artifacts-test-'));
-      const service = new FileArtifactService(rootDir);
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-artifacts-test-'),
+      );
+      const service = new FileArtifactService(tempDir);
       const request = {appName: 'app', userId: 'user', sessionId: 'session'};
       const originalPlatform = process.platform;
+      // On POSIX, path.isAbsolute stays bound to path.posix; the explicit
+      // /^[a-zA-Z]:/ guard still handles C:\x and C:x here while real win32 CI
+      // covers path.win32 above.
       Object.defineProperty(process, 'platform', {value: 'win32'});
 
       try {
@@ -209,13 +301,15 @@ describe('FileArtifactService', () => {
         expect(loadedPercent?.text).toBe('percent');
       } finally {
         Object.defineProperty(process, 'platform', {value: originalPlatform});
-        await fs.rm(rootDir, {recursive: true, force: true});
+        await fs.rm(tempDir, {recursive: true, force: true});
       }
     });
 
     it('does not collide across save, load, list, or delete for names differing only in case', async () => {
-      rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-artifacts-test-'));
-      const service = new FileArtifactService(rootDir);
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-artifacts-test-'),
+      );
+      const service = new FileArtifactService(tempDir);
       const request = {appName: 'app', userId: 'user', sessionId: 'session'};
 
       try {
@@ -225,7 +319,7 @@ describe('FileArtifactService', () => {
           artifact: {text: 'upper'},
         });
         const caseInsensitive = await fs
-          .access(path.join(rootDir, 'USERS'))
+          .access(path.join(tempDir, 'USERS'))
           .then(() => true)
           .catch(() => false);
 
@@ -274,7 +368,28 @@ describe('FileArtifactService', () => {
           }),
         ).toHaveLength(1);
       } finally {
-        await fs.rm(rootDir, {recursive: true, force: true});
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('deletes a non-existent artifact quietly without logging a warning', async () => {
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-artifacts-test-'),
+      );
+      const service = new FileArtifactService(tempDir);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      try {
+        await service.deleteArtifact({
+          appName: 'app',
+          userId: 'user',
+          sessionId: 'session',
+          filename: 'does-not-exist.txt',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+        await fs.rm(tempDir, {recursive: true, force: true});
       }
     });
 

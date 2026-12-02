@@ -405,4 +405,143 @@ describe('Phase 5b-cont — dynamic (ctx.runNode) resume via the Runner', () => 
     expect(outputs).toEqual(['step(x)', 'step(x)', 'step(x)', 'step(x)']);
     expect(turn2.some((e) => e.output === 'confirmed:yes')).toBe(true);
   });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'does not hand back Object.prototype for an unanswered dynamic rerunOnResume=false interrupt named %s',
+    async (interruptId) => {
+      let askRuns = 0;
+      let resolvedOutput: unknown = 'not-resolved';
+
+      const ask = new FunctionNode(
+        'ask',
+        () => {
+          askRuns++;
+          return new RequestInput({interruptId, message: 'confirm?'});
+        },
+        {rerunOnResume: false},
+      );
+
+      const wf = new Workflow({
+        name: 'dynProtoUnansweredWf',
+        dynamicEntry: async (ctx, input) => {
+          const result = await ctx.runNode(ask, input);
+          resolvedOutput = result.output;
+          return `done:${String(result.output)}`;
+        },
+      });
+
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'test-app',
+        userId: 'u1',
+      });
+      const runner = new Runner({
+        appName: 'test-app',
+        agent: wf,
+        sessionService,
+      });
+
+      const turn1 = await collect(
+        runner.runAsync({
+          userId: 'u1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'start'}]},
+        }),
+      );
+      expect(askRuns).toBe(1);
+      expect(turn1.some(hasRequestInputFunctionCall)).toBe(true);
+
+      // Turn 2 carries an unrelated tool response so `interruptId` remains unanswered.
+      const turn2 = await collect(
+        runner.runAsync({
+          userId: 'u1',
+          sessionId: session.id,
+          newMessage: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'unrelated-call',
+                  name: 'unrelated_tool',
+                  response: {result: 'ignored'},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      expect(resolvedOutput).toBe('not-resolved');
+      expect(turn2.some(hasRequestInputFunctionCall)).toBe(true);
+    },
+  );
+
+  it('resolves an answered dynamic __proto__ interrupt without mutating ctx.resumeInputs prototype', async () => {
+    let observedProto: unknown;
+    let observedPollutedIn = false;
+    let observedOwnProto = false;
+
+    const ask = new FunctionNode(
+      'ask',
+      () => new RequestInput({interruptId: '__proto__', message: 'confirm?'}),
+      {rerunOnResume: false},
+    );
+
+    const wf = new Workflow({
+      name: 'dynProtoAnswerWf',
+      dynamicEntry: async (ctx, input) => {
+        const result = await ctx.runNode(ask, input);
+        observedProto = Object.getPrototypeOf(ctx.resumeInputs);
+        observedPollutedIn = 'polluted' in ctx.resumeInputs;
+        observedOwnProto = Object.hasOwn(ctx.resumeInputs, '__proto__');
+        return result.output;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'test-app',
+      userId: 'u1',
+    });
+    const runner = new Runner({
+      appName: 'test-app',
+      agent: wf,
+      sessionService,
+    });
+
+    await collect(
+      runner.runAsync({
+        userId: 'u1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'start'}]},
+      }),
+    );
+
+    const turn2 = await collect(
+      runner.runAsync({
+        userId: 'u1',
+        sessionId: session.id,
+        newMessage: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: '__proto__',
+                name: 'adk_request_input',
+                response: {result: {polluted: true}},
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    expect([Object.prototype, null]).toContain(observedProto);
+    expect(observedPollutedIn).toBe(false);
+    expect(observedOwnProto).toBe(true);
+    expect(turn2.some((e) => e.output !== undefined)).toBe(true);
+    expect(turn2.find((e) => e.output !== undefined)?.output).toEqual({
+      polluted: true,
+    });
+  });
 });

@@ -78,7 +78,7 @@ function decodeSkillFileContent(data: Buffer): string | Buffer {
 async function loadDir(
   directoryPath: string,
 ): Promise<Record<string, string | Buffer>> {
-  const files: Record<string, string | Buffer> = {};
+  const files: Record<string, string | Buffer> = Object.create(null);
 
   async function walk(dir: string) {
     const entries = await fs.readdir(dir, {withFileTypes: true});
@@ -146,7 +146,7 @@ function parseFrontmatterYaml(content: string): {
   const text = content.startsWith(FRONTMATTER_BOM)
     ? content.slice(FRONTMATTER_BOM.length)
     : content;
-  if (!text.startsWith('---')) {
+  if (!/^---[ \t]*(?:\r?\n|$)/.test(text)) {
     throw new InputValidationError(
       'SKILL.md must start with YAML frontmatter (---)',
     );
@@ -164,24 +164,29 @@ function parseFrontmatterYaml(content: string): {
   const frontmatterStr = match[1] ?? '';
   const body = text.slice(match[0].length).trim();
 
-  try {
-    const parsed = yaml.load(frontmatterStr);
-    if (
-      typeof parsed !== 'object' ||
-      parsed === null ||
-      Array.isArray(parsed)
-    ) {
+  const hasYamlContent = frontmatterStr.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    return trimmed.length > 0 && !trimmed.startsWith('#');
+  });
+
+  let parsed: unknown = null;
+  if (hasYamlContent) {
+    try {
+      parsed = yaml.load(frontmatterStr);
+    } catch (e: unknown) {
       throw new InputValidationError(
-        'SKILL.md frontmatter must be a YAML mapping',
+        `Invalid YAML in frontmatter: ${(e as Error).message}`,
+        {cause: e},
       );
     }
-    return {raw: parsed as Record<string, unknown>, body};
-  } catch (e: unknown) {
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new InputValidationError(
-      `Invalid YAML in frontmatter: ${(e as Error).message}`,
-      {cause: e},
+      'Invalid YAML in frontmatter: SKILL.md frontmatter must be a YAML mapping',
     );
   }
+  return {raw: parsed as Record<string, unknown>, body};
 }
 
 /**
@@ -235,7 +240,14 @@ function isDangerousZipEntryName(entryName: string): boolean {
  * bare-segment test alone would accept them.
  */
 function isBareSkillName(name: string): boolean {
-  return name !== '.' && name !== '..' && path.basename(name) === name;
+  return (
+    name.length > 0 &&
+    name !== '.' &&
+    name !== '..' &&
+    !name.includes('/') &&
+    !name.includes('\\') &&
+    path.basename(name) === name
+  );
 }
 
 /**
@@ -258,7 +270,7 @@ export async function loadSkillFromDir(skillDir: string): Promise<Skill> {
     loadDir(scriptsDir),
   ]);
 
-  const scripts: Record<string, Script> = {};
+  const scripts: Record<string, Script> = Object.create(null);
   for (const [name, src] of Object.entries(rawScripts)) {
     if (typeof src === 'string') {
       scripts[name] = {src};
@@ -304,23 +316,17 @@ export async function validateSkillDir(skillDir: string): Promise<string[]> {
     return [(e as Error).message];
   }
 
-  try {
-    const keys = Object.keys(skill.frontmatter);
-    const unknown = keys.filter((k) => !ALLOWED_FRONTMATTER_KEYS.has(k));
-    if (unknown.length > 0) {
-      problems.push(
-        `Unknown frontmatter fields: [${unknown.sort().join(', ')}]`,
-      );
-    }
+  const keys = Object.keys(skill.frontmatter);
+  const unknown = keys.filter((k) => !ALLOWED_FRONTMATTER_KEYS.has(k));
+  if (unknown.length > 0) {
+    problems.push(`Unknown frontmatter fields: [${unknown.sort().join(', ')}]`);
+  }
 
-    const dirName = path.basename(resolvedDir);
-    if (dirName !== skill.frontmatter.name) {
-      problems.push(
-        `Skill name '${skill.frontmatter.name}' does not match directory name '${dirName}'.`,
-      );
-    }
-  } catch (e: unknown) {
-    problems.push((e as Error).message);
+  const dirName = path.basename(resolvedDir);
+  if (dirName !== skill.frontmatter.name) {
+    problems.push(
+      `Skill name '${skill.frontmatter.name}' does not match directory name '${dirName}'.`,
+    );
   }
 
   return problems;
@@ -391,7 +397,7 @@ export async function loadAllSkillsInDir(
   skillsBasePath: string,
 ): Promise<Record<string, Skill>> {
   const resolvedPath = path.resolve(skillsBasePath);
-  const skills: Record<string, Skill> = {};
+  const skills: Record<string, Skill> = Object.create(null);
 
   async function scanDir(currentDir: string) {
     let entries;
@@ -464,7 +470,7 @@ export function loadSkillFromZipBuffer(zipBuffer: Buffer): Skill {
     }
   }
 
-  let skillMdContent = '';
+  let skillMdContent: string | undefined;
   for (const entry of entries) {
     if (entry.isDirectory) continue;
     if (entry.entryName.toLowerCase() === 'skill.md') {
@@ -473,7 +479,7 @@ export function loadSkillFromZipBuffer(zipBuffer: Buffer): Skill {
     }
   }
 
-  if (!skillMdContent) {
+  if (skillMdContent === undefined) {
     throw new NotFoundError('SKILL.md not found in zipped filesystem.');
   }
 
@@ -489,12 +495,12 @@ export function loadSkillFromZipBuffer(zipBuffer: Buffer): Skill {
   }
   const frontmatter = validateFrontmatter(raw);
 
-  const references: Record<string, string | Buffer> = {};
-  const assets: Record<string, string | Buffer> = {};
-  const scripts: Record<string, Script> = {};
+  const references: Record<string, string | Buffer> = Object.create(null);
+  const assets: Record<string, string | Buffer> = Object.create(null);
+  const scripts: Record<string, Script> = Object.create(null);
 
   function loadZipDir(prefix: string): Record<string, string | Buffer> {
-    const res: Record<string, string | Buffer> = {};
+    const res: Record<string, string | Buffer> = Object.create(null);
     const normPrefix = prefix.endsWith('/') ? prefix : `${prefix}/`;
     for (const entry of entries) {
       if (entry.isDirectory) continue;

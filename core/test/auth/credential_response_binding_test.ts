@@ -30,6 +30,7 @@ import {
   Event,
   InvocationContext,
   createEvent,
+  tempInternalStateKey,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../../src/agents/functions.js';
@@ -175,7 +176,8 @@ async function resume(invocationContext: InvocationContext): Promise<unknown> {
 
 /** The credential the waiting tool will read. */
 function storedCredential(state: Record<string, unknown>) {
-  return state[`temp:${CREDENTIAL_KEY}`] as AuthCredential | undefined;
+  return state[tempInternalStateKey(`auth_${CREDENTIAL_KEY}`)] as
+    AuthCredential | undefined;
 }
 
 describe('credential response binding', () => {
@@ -288,6 +290,9 @@ describe('credential response binding', () => {
     await resume(invocationContext);
 
     expect(state['temp:attacker-chosen-key']).toBeUndefined();
+    expect(
+      state[tempInternalStateKey('auth_attacker-chosen-key')],
+    ).toBeUndefined();
   });
 
   // The legitimate flow has to keep working: the client answers with the
