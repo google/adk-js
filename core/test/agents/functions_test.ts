@@ -5177,19 +5177,17 @@ describe('concurrent parallel function-call execution and state ordering', () =>
     const session = await sessionService.createSession({appName, userId});
     const runner = new Runner({appName, agent, sessionService});
 
-    const emittedEvents: Event[] = [];
-    for await (const event of runner.runAsync({
-      userId,
-      sessionId: session.id,
-      newMessage: {role: 'user', parts: [{text: 'run parallel tools'}]},
-    })) {
-      emittedEvents.push(event);
-    }
+    await expect(async () => {
+      for await (const _event of runner.runAsync({
+        userId,
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run parallel tools'}]},
+      })) {
+        // Consume events until the tool callback error propagates.
+      }
+    }).rejects.toThrow('Runner before-tool callback failed.');
     const stateAfterRun = {...runnerInvocationState};
 
-    expect(emittedEvents.at(-1)?.errorMessage).toBe(
-      'Runner before-tool callback failed.',
-    );
     expect(runnerSiblingFinished).toBe(true);
     expect(toolsetClosedDuringSibling).toBe(false);
     expect(trackingToolset.closed).toBe(true);
