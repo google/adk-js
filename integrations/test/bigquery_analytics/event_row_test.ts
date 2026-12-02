@@ -8,7 +8,10 @@ import {
   type BaseAgent,
   Context,
   createEvent,
+  INTERNAL_METADATA_PREFIX,
+  internalStateKey,
   type InvocationContext,
+  tempInternalStateKey,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {
@@ -141,6 +144,105 @@ describe('buildEventRow', () => {
     expect(scopeOf(contextWith({branch: 'root.b'}), event).branch).toBe(
       'root.b',
     );
+  });
+
+  it('omits ADK-internal keys from session_metadata.state and omits state when only internal keys exist', () => {
+    const mixedContext = contextWith({
+      session: {
+        id: 's-mixed',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          keep: 'visible',
+          [internalStateKey('token')]: 'secret-1',
+          [`app:${internalStateKey('app')}`]: 'secret-2',
+          [tempInternalStateKey('temp')]: 'secret-3',
+        },
+        events: [],
+        lastUpdateTime: 0,
+      },
+    });
+    const baseSettings = settings();
+    const rowWithMixed = buildEventRow({
+      eventType: 'LLM_REQUEST',
+      context: mixedContext,
+      eventData: {},
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: {
+        ...baseSettings,
+        config: {...baseSettings.config, logSessionMetadata: true},
+      },
+    });
+    const mixedSessionMeta = (
+      rowWithMixed.attributes as {session_metadata: Record<string, unknown>}
+    ).session_metadata;
+    expect(mixedSessionMeta['state']).toEqual({keep: 'visible'});
+
+    const internalOnlyContext = contextWith({
+      session: {
+        id: 's-internal-only',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          [internalStateKey('only')]: 'secret',
+        },
+        events: [],
+        lastUpdateTime: 0,
+      },
+    });
+    const rowWithInternalOnly = buildEventRow({
+      eventType: 'LLM_REQUEST',
+      context: internalOnlyContext,
+      eventData: {},
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: {
+        ...baseSettings,
+        config: {...baseSettings.config, logSessionMetadata: true},
+      },
+    });
+    const internalOnlyMeta = (
+      rowWithInternalOnly.attributes as {
+        session_metadata: Record<string, unknown>;
+      }
+    ).session_metadata;
+    expect(internalOnlyMeta).not.toHaveProperty('state');
+  });
+
+  it('strips ADK-internal customMetadata keys even under * and _* wildcard allowlists', () => {
+    const baseSettings = settings();
+    const row = buildEventRow({
+      eventType: 'LLM_RESPONSE',
+      context: contextWith(),
+      eventData: {
+        customMetadata: {
+          tenant: 'acme',
+          _appTag: 'keep-me',
+          [`${INTERNAL_METADATA_PREFIX}restored_event`]: true,
+          [`${INTERNAL_METADATA_PREFIX}token`]: 'secret',
+        },
+      },
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: {
+        ...baseSettings,
+        customMetadata: {
+          exact: new Set(),
+          prefixes: ['', '_'],
+        },
+      },
+    });
+    const attributes = row.attributes as {
+      custom_metadata?: Record<string, unknown>;
+    };
+    expect(attributes.custom_metadata).toEqual({
+      tenant: 'acme',
+      _appTag: 'keep-me',
+    });
   });
 });
 

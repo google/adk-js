@@ -470,7 +470,7 @@ export class LlmClassifier extends BaseClassifier {
       contents: [toUserContent(input)],
       config,
       liveConnectConfig: {},
-      toolsDict: {},
+      toolsDict: Object.create(null),
     };
     setOutputSchema(llmRequest, buildResponseSchema(questions));
     return llmRequest;

@@ -79,7 +79,7 @@
     },
     "actions": {
       "stateDelta": {
-        "_adk_activated_skill_test_skills_agent": ["gws-calendar"]
+        "__adk_internal_activated_skill_test_skills_agent": ["gws-calendar"]
       },
       "artifactDelta": {},
       "requestedAuthConfigs": {},

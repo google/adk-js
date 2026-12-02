@@ -266,13 +266,11 @@ export async function executeSql(
     }
 
     const rawRows = await bqClient.query(queryOptions);
-    const rows: Array<Record<string, unknown>> = rawRows.map((row) => {
-      const sanitized: Record<string, unknown> = {};
-      for (const key of Object.keys(row)) {
-        sanitized[key] = toJsonSerializableValue(row[key]);
-      }
-      return sanitized;
-    });
+    const rows: Array<Record<string, unknown>> = rawRows.map((row) =>
+      Object.fromEntries(
+        Object.keys(row).map((key) => [key, toJsonSerializableValue(row[key])]),
+      ),
+    );
     const result: ExecuteSqlSuccessResult = {status: 'SUCCESS', rows};
     if (rows.length === maxQueryResultRows) {
       result.result_is_likely_truncated = true;

@@ -4173,7 +4173,7 @@ describe('AdkWebServer', () => {
         }
       });
 
-      it.each([
+      it.each<{name: string; payload: Record<string, unknown>}>([
         {name: 'non-array events', payload: {user_id: 'u1', events: 'bad'}},
         {
           name: 'non-object event item',
@@ -4184,6 +4184,34 @@ describe('AdkWebServer', () => {
           payload: {
             user_id: 'u1',
             events: [{actions: {state_delta: {'app:k': 'v'}}}],
+          },
+        },
+        {
+          name: 'ADK-internal state_delta in events',
+          payload: {
+            user_id: 'u1',
+            events: [{actions: {state_delta: {__adk_internal_flag: true}}}],
+          },
+        },
+        {
+          name: 'ADK-internal state in request_json',
+          payload: {
+            user_id: 'u1',
+            state: {__adk_internal_flag: true},
+          },
+        },
+        {
+          name: 'ADK-internal authorization key',
+          payload: {
+            user_id: 'u1',
+            authorizations: {__adk_internal_tok: {access_token: 'secret'}},
+          },
+        },
+        {
+          name: 'prototype authorization key',
+          payload: {
+            user_id: 'u1',
+            authorizations: {constructor: {access_token: 'secret'}},
           },
         },
         {

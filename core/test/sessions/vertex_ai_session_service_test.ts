@@ -290,6 +290,63 @@ describe('VertexAiSessionService', () => {
       });
     });
 
+    it('strips bare and scoped ADK-internal keys in createSession while appendEvent preserves them', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        state: {
+          foo: 'bar',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {sessionState: {foo: 'bar'}},
+      });
+
+      const session = createSession({
+        id: 'session-internal',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-internal',
+          author: 'model',
+          actions: {
+            stateDelta: {
+              __adk_internal_checkpoint: 'saved',
+              'app:__adk_internal_flag': true,
+            },
+            artifactDelta: {},
+            requestedAuthConfigs: {},
+            requestedToolConfirmations: {},
+          },
+        }),
+      });
+
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            actions: expect.objectContaining({
+              stateDelta: {
+                __adk_internal_checkpoint: 'saved',
+                'app:__adk_internal_flag': true,
+              },
+            }),
+          }),
+        }),
+      );
+      expect(session.state['__adk_internal_checkpoint']).toBe('saved');
+    });
+
     it('passes sessionId in config if provided', async () => {
       await service.createSession({
         appName: '12345',

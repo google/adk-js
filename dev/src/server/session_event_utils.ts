@@ -5,6 +5,7 @@
  */
 
 import {
+  assertCallerAllowedStateKeys,
   createEvent,
   createEventActions,
   CreateEventParams,
@@ -16,9 +17,10 @@ import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
-  State,
 } from '@google/adk';
 import {Content, Part} from '@google/genai';
+
+export {assertCallerAllowedStateKeys};
 
 /**
  * Function names that only ADK emits. A client may not import events that use
@@ -170,10 +172,13 @@ export function parseCreateSessionBody(body: unknown): CreateSessionBody {
   }
 
   const rawState = body['state'];
-  if (!isAbsent(rawState) && !isPlainRecord(rawState)) {
-    throw new InputValidationError(
-      'Invalid create session request: state must be an object.',
-    );
+  if (!isAbsent(rawState)) {
+    if (!isPlainRecord(rawState)) {
+      throw new InputValidationError(
+        'Invalid create session request: state must be an object.',
+      );
+    }
+    assertCallerAllowedStateKeys(rawState, 'state');
   }
 
   const sessionId =
@@ -199,19 +204,13 @@ function parseSessionId(rawSessionId: unknown): string | undefined {
   return sessionId.length > 0 ? sessionId : undefined;
 }
 
-/** State key prefixes that client-supplied event state deltas cannot set. */
-const DISALLOWED_STATE_DELTA_PREFIXES: readonly string[] = [
-  State.APP_PREFIX,
-  State.USER_PREFIX,
-  State.TEMP_PREFIX,
-];
-
 /** Options for {@link validateAndNormalizeSessionEvents}. */
 export interface ValidateSessionEventsOptions {
   /**
-   * When true, allows session-scoped keys in `actions.stateDelta` /
-   * `actions.state_delta` while still rejecting `app:`, `user:`, and `temp:`
-   * prefixed keys and all other non-default event actions.
+   * When true, allows caller-safe session-scoped keys in `actions.stateDelta`
+   * / `actions.state_delta` while rejecting scoped (`app:`, `user:`, `temp:`),
+   * ADK-internal, and prototype-polluting keys as well as all other
+   * non-default event actions.
    */
   allowSessionScopedStateDelta?: boolean;
 }
@@ -381,22 +380,11 @@ function normalizeSessionActions(
       );
     }
     if (allowSessionScopedStateDelta && camelKey === 'stateDelta') {
-      const sanitized: Record<string, unknown> = {};
-      for (const [stateKey, stateValue] of Object.entries(value)) {
-        if (stateKey === '__proto__') {
-          continue;
-        }
-        if (
-          DISALLOWED_STATE_DELTA_PREFIXES.some((prefix) =>
-            stateKey.startsWith(prefix),
-          )
-        ) {
-          throw new InputValidationError(
-            `Session initialization event ${eventIndex} cannot include app:, user:, or temp: state_delta keys.`,
-          );
-        }
-        sanitized[stateKey] = stateValue;
-      }
+      assertCallerAllowedStateKeys(
+        value,
+        `Session initialization event ${eventIndex} actions.${key}`,
+      );
+      const sanitized: Record<string, unknown> = {...value};
       if (key === 'stateDelta') {
         camelStateDelta = sanitized;
       } else {

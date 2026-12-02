@@ -16,6 +16,8 @@ import {
   Transcription,
 } from '@google/genai';
 
+// BEGIN_GENERATED_CODE: LlmResponse
+// Do not edit, code generation overwrites it.
 /**
  * LLM response class that provides the first candidate response from the
  * model if available. Otherwise, returns error code and message.
@@ -101,6 +103,7 @@ export interface LlmResponse {
    * Audio transcription of model output.
    */
   outputTranscription?: Transcription;
+  // END_GENERATED_CODE: LlmResponse
 
   /**
    * The interaction ID returned by the model, if any.

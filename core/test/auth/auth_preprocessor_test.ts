@@ -7,9 +7,13 @@
 import {
   AUTH_PREPROCESSOR,
   Event,
+  FunctionTool,
   InvocationContext,
+  LlmAgent,
+  PluginManager,
   createEvent,
   createEventActions,
+  createSession,
   functionsExportedForTestingOnly,
 } from '@google/adk';
 import {Mock, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -864,4 +868,98 @@ describe('AuthPreprocessor', () => {
       expect(storeCredential).not.toHaveBeenCalled();
     });
   });
+
+  it.each(['__proto__', 'constructor', 'toString'])(
+    'handles prototype-named credential call id and tool name %s',
+    async (prototypeKey) => {
+      const {handleFunctionCallsAsync} =
+        await import('../../src/agents/functions.js');
+      const handleMock = vi.mocked(handleFunctionCallsAsync);
+      handleMock.mockClear();
+      storeCredential.mockClear();
+
+      const prototypeTool = new FunctionTool({
+        name: prototypeKey,
+        description: `Tool named ${prototypeKey}.`,
+        execute: async () => ({ok: true}),
+      });
+      const agent = new LlmAgent({
+        name: 'agent',
+        model: 'gemini-flash-latest',
+        tools: [prototypeTool],
+      });
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-proto',
+        agent,
+        session: createSession({
+          id: 'session-proto',
+          appName: 'test-app',
+          userId: 'test-user',
+          events: [
+            createEvent({
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'toolFc1',
+                      name: prototypeKey,
+                      args: {},
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'agent',
+              content: {
+                parts: [
+                  {
+                    functionCall: {
+                      id: prototypeKey,
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      args: {
+                        authConfig: {
+                          credentialKey: 'testKey',
+                          authScheme: API_KEY_SCHEME,
+                        },
+                        functionCallId: 'toolFc1',
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+            createEvent({
+              author: 'user',
+              content: {
+                parts: [
+                  {
+                    functionResponse: {
+                      id: prototypeKey,
+                      name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                      response: CREDENTIAL_RESPONSE,
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager(),
+      });
+
+      const generator = AUTH_PREPROCESSOR.runAsync(invocationContext);
+      const first = await generator.next();
+
+      expect(first.done).toBe(false);
+      expect(storeCredential).toHaveBeenCalledTimes(1);
+      expect(handleMock).toHaveBeenCalledTimes(1);
+      const passedToolsDict = handleMock.mock.calls[0][0].toolsDict;
+      expect(Object.getPrototypeOf(passedToolsDict)).toBeNull();
+      expect(Object.hasOwn(passedToolsDict, prototypeKey)).toBe(true);
+      expect(passedToolsDict[prototypeKey]).toBe(prototypeTool);
+      expect((await generator.next()).done).toBe(true);
+    },
+  );
 });

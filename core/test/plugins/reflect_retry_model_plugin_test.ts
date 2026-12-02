@@ -98,6 +98,23 @@ describe('ReflectAndRetryModelPlugin', () => {
         ADK_HANDLE_MODEL_ERROR_TOOL_NAME,
       );
     });
+
+    it('initializes toolsDict with a null prototype when absent', async () => {
+      const plugin = new ReflectAndRetryModelPlugin();
+      const llmRequest = createMockRequest();
+      Reflect.deleteProperty(llmRequest, 'toolsDict');
+      const callbackContext = createMockContext();
+
+      await plugin.beforeModelCallback({
+        callbackContext,
+        llmRequest,
+      });
+
+      expect(Object.getPrototypeOf(llmRequest.toolsDict)).toBeNull();
+      expect(
+        Object.hasOwn(llmRequest.toolsDict, ADK_HANDLE_MODEL_ERROR_TOOL_NAME),
+      ).toBe(true);
+    });
   });
 
   describe('afterModelCallback and retry flow', () => {

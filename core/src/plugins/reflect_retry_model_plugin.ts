@@ -175,7 +175,7 @@ Formulate a new plan based on your analysis and try a corrected or different app
    */
   protected provideReflectionTool(llmRequest: LlmRequest): void {
     if (!llmRequest.toolsDict) {
-      llmRequest.toolsDict = {};
+      llmRequest.toolsDict = Object.create(null);
     }
     llmRequest.toolsDict[ADK_HANDLE_MODEL_ERROR_TOOL_NAME] = new FunctionTool({
       name: ADK_HANDLE_MODEL_ERROR_TOOL_NAME,

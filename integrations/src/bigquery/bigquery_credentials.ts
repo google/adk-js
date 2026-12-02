@@ -8,13 +8,16 @@ import {
   type AuthConfig,
   AuthCredentialTypes,
   type Context,
+  internalStateKey,
   logger,
 } from '@google/adk';
 
 /**
  * State key used to cache serialized BigQuery OAuth credentials in session state.
  */
-export const BIGQUERY_TOKEN_CACHE_KEY = 'bigquery_token_cache';
+export const BIGQUERY_TOKEN_CACHE_KEY = internalStateKey(
+  'bigquery_token_cache',
+);
 
 /**
  * Default OAuth2 scope for BigQuery API requests.
@@ -742,7 +745,8 @@ export class GoogleCredentialsManager {
 
   /**
    * Builds a {@link GoogleOAuthCredentials} object from parsed cache JSON in
-   * Google's authorized user format.
+   * Google's authorized user format, pinning `tokenUri` to Google's OAuth2
+   * token endpoint rather than reading `token_uri` from serialized state.
    */
   fromAuthorizedUserInfo(
     data: Record<string, unknown>,
@@ -764,7 +768,7 @@ export class GoogleCredentialsManager {
     return this.createOAuthCredentials({
       token: optionalString(data['token']),
       refreshToken: optionalString(data['refresh_token']),
-      tokenUri: optionalString(data['token_uri']) ?? GOOGLE_OAUTH_TOKEN_URL,
+      tokenUri: GOOGLE_OAUTH_TOKEN_URL,
       clientId: optionalString(data['client_id']),
       clientSecret: optionalString(data['client_secret']),
       scopes: resolvedScopes,
