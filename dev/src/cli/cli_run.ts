@@ -7,12 +7,15 @@
 import {
   App,
   BaseArtifactService,
+  BaseCredentialService,
   BaseMemoryService,
   BaseSessionService,
+  createEventActions,
   Event,
   getPendingUserInputRequests,
   getUserInputRequests,
   InMemoryArtifactService,
+  InMemoryCredentialService,
   InMemoryMemoryService,
   InMemorySessionService,
   isApp,
@@ -23,6 +26,7 @@ import {
   RunnableRoot,
   Runner,
   Session,
+  type ToolConfirmation,
   UserInputKind,
   UserInputRequest,
 } from '@google/adk';
@@ -36,6 +40,7 @@ import {
   loadFileData,
   saveToFile,
 } from '../utils/file_utils.js';
+import {setupTelemetry} from '../utils/telemetry_utils.js';
 
 const HOW_TO_ANSWER: Record<UserInputKind, string> = {
   input: 'Type your reply at the next prompt to continue.',
@@ -216,6 +221,35 @@ async function getUserInput(prompt: string): Promise<string> {
   return answer;
 }
 
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Strips state-mutating and other non-confirmation actions from a restored
+ * saved-session event while safely retaining non-prototype
+ * `requestedToolConfirmations` entries so paused dynamic confirmations still
+ * resume.
+ */
+function sanitizeRestoredEvent(event: Event): Event {
+  const rawConfirmations = event.actions?.requestedToolConfirmations;
+  const requestedToolConfirmations: Record<string, ToolConfirmation> = {};
+  if (isRecord(rawConfirmations)) {
+    for (const [key, value] of Object.entries(rawConfirmations)) {
+      if (!PROTOTYPE_KEYS.has(key)) {
+        Object.defineProperty(requestedToolConfirmations, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+  return {
+    ...event,
+    actions: createEventActions({requestedToolConfirmations}),
+  };
+}
+
 interface RunFromInputFileOptions {
   appName: string;
   userId: string;
@@ -223,8 +257,13 @@ interface RunFromInputFileOptions {
   artifactService: BaseArtifactService;
   sessionService: BaseSessionService;
   memoryService?: BaseMemoryService;
+  credentialService?: BaseCredentialService;
   fileContent: InputFile | undefined;
 }
+/**
+ * Executes scripted queries from a trusted developer `--replay` JSON fixture,
+ * seeding `fileContent.state` directly into `createSession`.
+ */
 async function runFromInputFile(
   options: RunFromInputFileOptions,
 ): Promise<Session | undefined> {
@@ -282,6 +321,7 @@ interface RunInteractivelyOptions {
   artifactService: BaseArtifactService;
   sessionService: BaseSessionService;
   memoryService?: BaseMemoryService;
+  credentialService?: BaseCredentialService;
   onAgentFileReloaded?: (subscribe: (newAgent: RunnableRoot) => void) => void;
 }
 async function runInteractively(
@@ -299,9 +339,21 @@ async function runInteractively(
     artifactService: options.artifactService,
     sessionService: options.sessionService,
     memoryService: options.memoryService,
+    credentialService: options.credentialService,
   });
+  let turnInFlight = false;
+  const retiredRunners: Runner[] = [];
+
+  const closeRunnerSafely = async (target: Runner): Promise<void> => {
+    try {
+      await target.close();
+    } catch (e: unknown) {
+      console.warn('Failed to close previous runner:', e);
+    }
+  };
 
   options.onAgentFileReloaded?.((newAgent: RunnableRoot) => {
+    const previousRunner = runner;
     currentAgent = newAgent;
     runner = new Runner({
       appName: newAgent.name,
@@ -309,40 +361,56 @@ async function runInteractively(
       artifactService: options.artifactService,
       sessionService: options.sessionService,
       memoryService: options.memoryService,
+      credentialService: options.credentialService,
     });
+    if (turnInFlight) {
+      retiredRunners.push(previousRunner);
+    } else {
+      void closeRunnerSafely(previousRunner);
+    }
     console.log(`Agent reloaded. New runner created with existing session.`);
   });
 
-  while (true) {
-    const query = await getUserInput('[user]: ');
-    const trimmed = query.trim();
+  try {
+    while (true) {
+      const query = await getUserInput('[user]: ');
+      const trimmed = query.trim();
 
-    if (!trimmed) {
-      continue;
-    }
-
-    if (trimmed === 'exit') {
-      break;
-    }
-
-    try {
-      for await (const event of runner.runAsync({
-        userId: options.session.userId,
-        sessionId: options.session.id,
-        newMessage: {role: 'user', parts: [{text: query}]},
-        // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
-        // confirmation (opt-in; off by default on non-interactive surfaces).
-        runConfig: {plainTextToolConfirmation: true},
-      })) {
-        printEvent(event);
+      if (!trimmed) {
+        continue;
       }
-    } catch (error) {
-      console.error(
-        `[ADK CLI] Turn failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+
+      if (trimmed === 'exit') {
+        break;
+      }
+
+      turnInFlight = true;
+      try {
+        for await (const event of runner.runAsync({
+          userId: options.session.userId,
+          sessionId: options.session.id,
+          newMessage: {role: 'user', parts: [{text: query}]},
+          // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
+          // confirmation (opt-in; off by default on non-interactive surfaces).
+          runConfig: {plainTextToolConfirmation: true},
+        })) {
+          printEvent(event);
+        }
+      } catch (error) {
+        console.error(
+          `[ADK CLI] Turn failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      } finally {
+        turnInFlight = false;
+        const toClose = retiredRunners.splice(0, retiredRunners.length);
+        await Promise.all(toClose.map(closeRunnerSafely));
+      }
     }
+  } finally {
+    const toClose = retiredRunners.splice(0, retiredRunners.length);
+    await Promise.all([...toClose.map(closeRunnerSafely), runner.close()]);
   }
 }
 
@@ -351,6 +419,10 @@ async function runInteractively(
  */
 export interface RunAgentOptions {
   agentPath: string;
+  /**
+   * Path to a trusted developer `--replay` JSON file whose `state` seeds
+   * `createSession` directly and whose `queries` run sequentially.
+   */
   inputFile?: string;
   savedSessionFile?: string;
   saveSession?: boolean;
@@ -358,6 +430,7 @@ export interface RunAgentOptions {
   artifactService?: BaseArtifactService;
   sessionService?: BaseSessionService;
   memoryService?: BaseMemoryService;
+  credentialService?: BaseCredentialService;
   otelToCloud?: boolean;
   agentFileLoadOptions?: AgentFileOptions;
   reloadAgents?: boolean;
@@ -368,6 +441,8 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
     options.artifactService || new InMemoryArtifactService();
   const sessionService = options.sessionService || new InMemorySessionService();
   const memoryService = options.memoryService || new InMemoryMemoryService();
+  const credentialService =
+    options.credentialService ?? new InMemoryCredentialService();
 
   // The whole run is wrapped so a failure loading, building or running the
   // agent is reported (with a readable stack) on stderr and marks the process
@@ -376,6 +451,11 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
   try {
     const absAgentPath = getAbsolutePath(options.agentPath);
     loadDotenvForAgent(path.basename(absAgentPath), path.dirname(absAgentPath));
+
+    // Telemetry reads credentials and project settings from the agent's .env.
+    if (options.otelToCloud) {
+      await setupTelemetry(true);
+    }
 
     const inputFileContent = options.inputFile
       ? await loadInputFile(options.inputFile)
@@ -428,6 +508,7 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
           artifactService,
           sessionService,
           memoryService,
+          credentialService,
           fileContent: inputFileContent,
         })) || session;
     } else if (options.savedSessionFile) {
@@ -435,19 +516,20 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
         options.savedSessionFile,
       );
       if (loadedSession) {
+        const sanitizedEvents: Event[] = [];
         for (const event of loadedSession.events) {
+          const sanitized = sanitizeRestoredEvent(event);
+          sanitizedEvents.push(sanitized);
           await sessionService.appendEvent({
             session,
-            event: markRestored(event),
+            event: markRestored(sanitized),
           });
-          printEvent(event, {announcePauses: false});
+          printEvent(sanitized, {announcePauses: false});
         }
 
         // Only the pauses the transcript never answered are still live, and
         // they are what the prompt below is waiting on.
-        for (const request of getPendingUserInputRequests(
-          loadedSession.events,
-        )) {
+        for (const request of getPendingUserInputRequests(sanitizedEvents)) {
           console.log(renderUserInputRequest(request));
         }
       }
@@ -458,6 +540,7 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
         artifactService,
         sessionService,
         memoryService,
+        credentialService,
         session,
         onAgentFileReloaded: options.reloadAgents
           ? onAgentFileReloaded
@@ -473,6 +556,7 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
         artifactService,
         sessionService,
         memoryService,
+        credentialService,
         session,
         onAgentFileReloaded: options.reloadAgents
           ? onAgentFileReloaded

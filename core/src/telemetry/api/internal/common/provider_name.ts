@@ -64,5 +64,7 @@ function systemNameFromModel(model: string | undefined): string | undefined {
  */
 export function resolveProviderName(model: string | undefined): string {
   const systemName = systemNameFromModel(model) ?? guessGeminiSystemName();
-  return PROVIDER_NAME_BY_SYSTEM_NAME[systemName] ?? systemName;
+  return Object.hasOwn(PROVIDER_NAME_BY_SYSTEM_NAME, systemName)
+    ? PROVIDER_NAME_BY_SYSTEM_NAME[systemName]
+    : systemName;
 }

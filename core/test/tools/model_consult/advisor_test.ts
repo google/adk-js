@@ -287,18 +287,45 @@ describe('advisor', () => {
 
     await expect(
       callAdvisor(llm, contents, {timeoutSeconds: 0}),
-    ).rejects.toThrow(/timeoutSeconds must be > 0 or null/);
-
-    // Fallback retry that itself raises a runtime error.
-    const retryErrLlm = new FakeAdvisorLlm({
-      errors: [
-        new Error('thinking_config is unsupported'),
-        new Error('second attempt boom'),
-      ],
-    });
+    ).rejects.toThrow(/timeoutSeconds must be a finite number > 0 or null/);
     await expect(
-      callAdvisor(retryErrLlm, contents, {thinkingLevel: 'high'}),
-    ).rejects.toThrow(/second attempt boom/);
+      callAdvisor(llm, contents, {timeoutSeconds: Number.NaN}),
+    ).rejects.toThrow(/timeoutSeconds must be a finite number > 0 or null/);
+    await expect(
+      callAdvisor(llm, contents, {timeoutSeconds: Number.POSITIVE_INFINITY}),
+    ).rejects.toThrow(/timeoutSeconds must be a finite number > 0 or null/);
+    await expect(
+      callAdvisor(llm, contents, {maxOutputTokens: Number.NaN}),
+    ).rejects.toThrow(/maxOutputTokens must be an integer >= 1 or null/);
+    await expect(
+      callAdvisor(llm, contents, {maxOutputTokens: 1.5}),
+    ).rejects.toThrow(/maxOutputTokens must be an integer >= 1 or null/);
+
+    // Fallback retry that itself raises a runtime error preserves cause.
+    const retryCause = new Error('second attempt boom');
+    const retryErrLlm = new FakeAdvisorLlm({
+      errors: [new Error('thinking_config is unsupported'), retryCause],
+    });
+    try {
+      await callAdvisor(retryErrLlm, contents, {thinkingLevel: 'high'});
+      expect.unreachable('expected AdvisorError');
+    } catch (e) {
+      expect(e).toBeInstanceOf(AdvisorError);
+      expect((e as AdvisorError).message).toMatch(/second attempt boom/);
+      expect((e as AdvisorError).cause).toBe(retryCause);
+    }
+
+    // Direct LLM error preserves underlying cause.
+    const directCause = new Error('upstream 503');
+    const directErrLlm = new FakeAdvisorLlm({errors: [directCause]});
+    try {
+      await callAdvisor(directErrLlm, contents);
+      expect.unreachable('expected AdvisorError');
+    } catch (e) {
+      expect(e).toBeInstanceOf(AdvisorError);
+      expect((e as AdvisorError).message).toMatch(/upstream 503/);
+      expect((e as AdvisorError).cause).toBe(directCause);
+    }
 
     // Fallback retry that itself times out.
     const retryTimeoutLlm = new FakeAdvisorLlm({
@@ -334,5 +361,53 @@ describe('advisor', () => {
     const elapsedMs = performance.now() - t0;
     expect(elapsedMs).toBeLessThan(500);
     expect(hungLlm.signals[0]).toBeInstanceOf(AbortSignal);
+  });
+
+  it('callAdvisor reports timeout consistently when an abort-aware LLM rejects on AbortSignal.timeout', async () => {
+    const contents: Content[] = [{role: 'user', parts: [{text: 'q'}]}];
+    class AbortAwareLlm extends BaseLlm {
+      constructor() {
+        super({model: 'abort-aware-advisor'});
+      }
+
+      override async *generateContentAsync(
+        _llmRequest: LlmRequest,
+        _stream?: boolean,
+        abortSignal?: AbortSignal,
+      ): AsyncGenerator<LlmResponse, void> {
+        await new Promise<void>((_resolve, reject) => {
+          if (abortSignal?.aborted) {
+            reject(abortSignal.reason);
+            return;
+          }
+          abortSignal?.addEventListener(
+            'abort',
+            () => {
+              reject(
+                abortSignal.reason ??
+                  new DOMException('Timed out', 'TimeoutError'),
+              );
+            },
+            {once: true},
+          );
+        });
+        yield textResponse('unreachable');
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Not supported');
+      }
+    }
+
+    try {
+      await callAdvisor(new AbortAwareLlm(), contents, {
+        timeoutSeconds: 0.02,
+      });
+      expect.unreachable('expected AdvisorError');
+    } catch (e) {
+      expect(e).toBeInstanceOf(AdvisorError);
+      expect((e as AdvisorError).message).toMatch(/timed out after 0\.02s/);
+      expect((e as AdvisorError).cause).toBeDefined();
+    }
   });
 });

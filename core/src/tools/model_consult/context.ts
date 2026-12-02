@@ -459,7 +459,10 @@ function applyCharBudget(contents: Content[], maxChars: number): Content[] {
       headIndices.length > 0 &&
       headUsed + Math.min(tailUsed, maxChars) + markerReserve > maxChars
     ) {
-      const removed = headIndices.pop()!;
+      const removed = headIndices.pop();
+      if (removed === undefined) {
+        break;
+      }
       headUsed -= sizes[removed];
       dropped += 1;
     }

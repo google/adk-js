@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {App, isApp, isRunnableRoot, RunnableRoot} from '@google/adk';
+import {
+  App,
+  isApp,
+  isRunnableRoot,
+  loadDotenvForAgent,
+  RunnableRoot,
+} from '@google/adk';
 import esbuild from 'esbuild';
 import {shimPlugin} from 'esbuild-shim-plugin';
 import * as fs from 'node:fs';
@@ -13,6 +19,7 @@ import {createRequire} from 'node:module';
 import * as path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
+import {type AgentFileHandle, BaseAgentLoader} from './base_agent_loader.js';
 import {
   createTempDir,
   isFile,
@@ -107,8 +114,8 @@ export interface AgentFileOptions {
    * A debug build is ~3.5x larger than a minified one (23.6 MB -> 83.1 MB
    * across the four agents in the app_loader fixture) and costs roughly a
    * second of extra load time per agent, so it is opt-in per call site. The
-   * interactive commands — `adk run`, `adk web`, `adk api_server` — ask for
-   * it because a human reads their output. Deployment bundles and
+   * local commands — `adk run`, `adk eval`, `adk web`, `adk api_server` — ask
+   * for it because a human reads their output. Deployment bundles and
    * programmatic callers leave it unset and keep the small artifact.
    *
    * When unset, a bundled file is minified, which is the historical
@@ -188,7 +195,7 @@ export function replaceDirnamePlugin(
  * .ts) and has a dispose function to cleanup the compiled artifact after file
  * usage.
  */
-export class AgentFile {
+export class AgentFile implements AgentFileHandle {
   private cleanupFilePath: string | undefined;
   private cleanupDirPath: string | undefined;
   private disposed = false;
@@ -202,6 +209,7 @@ export class AgentFile {
   };
   private agent?: RunnableRoot;
   private app?: App;
+  private resetFunc?: () => void | Promise<void>;
 
   constructor(
     private readonly filePath: string,
@@ -326,6 +334,24 @@ export class AgentFile {
     const jsModule = await import(importUrl);
 
     if (jsModule) {
+      const nestedAgents = [
+        jsModule.agent,
+        jsModule.default?.agent,
+        jsModule.default?.default?.agent,
+      ].filter(isObjectRecord);
+      this.resetFunc = [
+        jsModule.resetData,
+        jsModule.reset_data,
+        jsModule.default?.resetData,
+        jsModule.default?.default?.resetData,
+        jsModule.default?.reset_data,
+        jsModule.default?.default?.reset_data,
+        ...nestedAgents.flatMap((nested) => [
+          nested['resetData'],
+          nested['reset_data'],
+        ]),
+      ].find(isResetFunc);
+
       if (isApp(jsModule.app)) {
         this.app = jsModule.app;
         this.agent = jsModule.app.rootAgent;
@@ -364,15 +390,22 @@ export class AgentFile {
       // A bare `Workflow` counts as a root: the runner drives it as a node, so
       // a sample can export a graph directly rather than dressing it as an
       // agent.
-      if (isRunnableRoot(jsModule.rootAgent)) {
-        return (this.agent = jsModule.rootAgent);
-      }
-
-      const defaultAgent = [jsModule.default, jsModule.default?.default].find(
-        isRunnableRoot,
-      );
-      if (defaultAgent) {
-        return (this.agent = defaultAgent);
+      const explicitAgent = [
+        jsModule.rootAgent,
+        jsModule.root_agent,
+        jsModule.default,
+        jsModule.default?.default,
+        jsModule.default?.rootAgent,
+        jsModule.default?.default?.rootAgent,
+        jsModule.default?.root_agent,
+        jsModule.default?.default?.root_agent,
+        ...nestedAgents.flatMap((nested) => [
+          nested['rootAgent'],
+          nested['root_agent'],
+        ]),
+      ].find(isRunnableRoot);
+      if (explicitAgent) {
+        return (this.agent = explicitAgent);
       }
 
       const rootAgents = Object.values(jsModule).filter(isRunnableRoot);
@@ -388,6 +421,7 @@ export class AgentFile {
       }
     }
 
+    this.resetFunc = undefined;
     await this.dispose();
     throw new AgentFileLoadingError(
       `Failed to load agent ${
@@ -413,6 +447,14 @@ export class AgentFile {
       });
     }
     return this.app!;
+  }
+
+  /**
+   * Returns the optional reset hook exported by the loaded agent module, or
+   * `undefined` when none was exported.
+   */
+  getResetFunc(): (() => void | Promise<void>) | undefined {
+    return this.resetFunc;
   }
 
   getFilePath(): string {
@@ -567,13 +609,21 @@ export class AgentFile {
  * Agent/App file should have export of the rootAgent as instance of BaseAgent
  * (or a Workflow, which is adapted into one) or app/rootApp as instance of App.
  */
-export class AgentLoader {
+export class AgentLoader extends BaseAgentLoader {
   private agentsAlreadyPreloaded = false;
   private preloadInFlight?: Promise<void>;
   private invalidationGeneration = 0;
-  private readonly preloadedAgents: Record<string, AgentFile> = {};
+  private readonly preloadedAgents: Record<string, AgentFile> =
+    Object.create(null);
   private readonly retiredAgents = new Set<AgentFile>();
-  private readonly loadFailures: Record<string, AgentLoadFailure> = {};
+  private readonly loadFailures: Record<string, AgentLoadFailure> =
+    Object.create(null);
+  /**
+   * Agents dropped one at a time since the last completed preload pass. One
+   * save reaches the watcher as several events, and only the first finds the
+   * agent in the cache; this record lets the rest map to the same agent.
+   */
+  private readonly agentsPendingReload = new Set<string>();
   private watcher?: fs.FSWatcher;
 
   constructor(
@@ -581,6 +631,7 @@ export class AgentLoader {
     private readonly options = DEFAULT_AGENT_FILE_OPTIONS,
     private readonly watchForChanges = false,
   ) {
+    super();
     // Do cleanups on exit
     const exitHandler = async ({
       exit,
@@ -606,9 +657,10 @@ export class AgentLoader {
   }
 
   /**
-   * Starts watching the agents directory for file changes. When a change is
-   * detected all cached agents are invalidated so they are reloaded on the
-   * next request.
+   * Starts watching the agents directory for file changes. A change that
+   * belongs to one known agent (cached, failed to load, or dropped and not yet
+   * reloaded) drops only that agent; any other change drops every agent.
+   * Dropped agents are reloaded on the next request.
    */
   private startWatching(): void {
     if (this.watcher) {
@@ -621,8 +673,7 @@ export class AgentLoader {
         {recursive: true},
         (_event, filename) => {
           if (filename && isJsFile(path.extname(filename))) {
-            logger.info(`Detected change in ${filename}, reloading agents...`);
-            this.invalidateAll();
+            this.invalidateForChangedFile(filename);
           }
         },
       );
@@ -636,6 +687,62 @@ export class AgentLoader {
   }
 
   /**
+   * Drops the agent that owns `filename`, a path relative to the agents
+   * directory. A file that no known agent owns (a new agent, a shared helper)
+   * can affect any of them, so it drops every agent.
+   */
+  private invalidateForChangedFile(filename: string): void {
+    const agentName = getOwningAgentName(filename);
+    if (
+      Object.hasOwn(this.preloadedAgents, agentName) ||
+      Object.hasOwn(this.loadFailures, agentName) ||
+      this.agentsPendingReload.has(agentName)
+    ) {
+      logger.info(
+        `Detected change in ${filename}, reloading agent '${agentName}'...`,
+      );
+      this.removeAgentFromCache(agentName);
+      return;
+    }
+
+    logger.info(`Detected change in ${filename}, reloading agents...`);
+    this.invalidateAll();
+  }
+
+  /**
+   * Drops one agent from the cache so the next request loads it again from
+   * disk, and forgets a load failure recorded for it. The other cached agents
+   * stay loaded. A bundle still in use by an active request remains on disk
+   * until its last lease is released. A name that is not cached is ignored.
+   */
+  removeAgentFromCache(agentName: string): void {
+    // `Object.hasOwn` so a name such as 'constructor' does not resolve to an
+    // inherited `Object.prototype` member.
+    const removedPreloaded = Object.hasOwn(this.preloadedAgents, agentName);
+    if (removedPreloaded) {
+      this.retireAgentFile(this.preloadedAgents[agentName]);
+      delete this.preloadedAgents[agentName];
+      this.agentsPendingReload.add(agentName);
+    }
+
+    const removedFailure = Object.hasOwn(this.loadFailures, agentName);
+    if (removedFailure) {
+      delete this.loadFailures[agentName];
+      this.agentsPendingReload.add(agentName);
+    }
+
+    if (!removedPreloaded && !removedFailure && !this.preloadInFlight) {
+      return;
+    }
+
+    // Increment even when only a preload pass is in flight: it may be about to
+    // cache a bundle built before the source changed.
+    this.invalidationGeneration++;
+    this.agentsAlreadyPreloaded = false;
+    this.preloadInFlight = undefined;
+  }
+
+  /**
    * Retires all cached agents and marks them for reload on the next request.
    * Bundles still in use by active requests remain on disk until their last
    * lease is released.
@@ -643,13 +750,7 @@ export class AgentLoader {
   private invalidateAll(): void {
     this.invalidationGeneration++;
     for (const agentFile of Object.values(this.preloadedAgents)) {
-      this.retiredAgents.add(agentFile);
-      agentFile
-        .retire()
-        .catch(() => {})
-        .finally(() => {
-          this.retiredAgents.delete(agentFile);
-        });
+      this.retireAgentFile(agentFile);
     }
 
     for (const key of Object.keys(this.preloadedAgents)) {
@@ -660,10 +761,25 @@ export class AgentLoader {
       delete this.loadFailures[key];
     }
 
+    this.agentsPendingReload.clear();
     this.agentsAlreadyPreloaded = false;
     // Drop any pass still in flight so the next caller starts a fresh one
     // rather than awaiting a result gathered before the file changed.
     this.preloadInFlight = undefined;
+  }
+
+  /**
+   * Retires a file that left the cache, and keeps track of it until its bundle
+   * is removed so {@link disposeAll} can still clean it up.
+   */
+  private retireAgentFile(agentFile: AgentFile): void {
+    this.retiredAgents.add(agentFile);
+    agentFile
+      .retire()
+      .catch(() => {})
+      .finally(() => {
+        this.retiredAgents.delete(agentFile);
+      });
   }
 
   /**
@@ -678,7 +794,7 @@ export class AgentLoader {
     );
   }
 
-  async listAgents(): Promise<string[]> {
+  override async listAgents(): Promise<string[]> {
     await this.preloadAgents();
 
     return Object.keys(this.preloadedAgents).sort();
@@ -707,18 +823,20 @@ export class AgentLoader {
    * directly; use {@link AgentFile.retain} while a request is using the bundle
    * so invalidation defers cleanup until active users finish.
    */
-  async getAgentFile(agentName: string): Promise<AgentFile> {
+  override async getAgentFile(agentName: string): Promise<AgentFile> {
     await this.preloadAgents();
 
-    const agentFile = this.preloadedAgents[agentName];
-    if (agentFile) {
-      return agentFile;
+    // `Object.hasOwn` rather than a plain lookup, so a request-supplied name
+    // such as 'constructor' or 'toString' does not resolve to an inherited
+    // `Object.prototype` member.
+    if (Object.hasOwn(this.preloadedAgents, agentName)) {
+      return this.preloadedAgents[agentName];
     }
 
     // Report the real reason rather than returning undefined and letting the
     // caller fail later with "cannot read properties of undefined".
-    const failure = this.loadFailures[agentName];
-    if (failure) {
+    if (Object.hasOwn(this.loadFailures, agentName)) {
+      const failure = this.loadFailures[agentName];
       throw new Error(
         `Agent '${agentName}' failed to load from ${failure.filePath}: ${failure.error.message}`,
         {cause: failure.error},
@@ -735,7 +853,7 @@ export class AgentLoader {
     return this.getAgentFile(appName);
   }
 
-  async disposeAll(): Promise<void> {
+  override async disposeAll(): Promise<void> {
     this.watcher?.close();
     this.watcher = undefined;
     const filesToDispose = [
@@ -771,29 +889,47 @@ export class AgentLoader {
       ? [await getFileMetadata(this.agentsDirPath)]
       : await getDirFiles(this.agentsDirPath);
 
-    await Promise.all(
-      files.map(async (fileOrDir: FileMetadata) => {
-        if (fileOrDir.isFile && isJsFile(fileOrDir.ext)) {
-          return this.loadAgentFromFile(fileOrDir, generation);
+    for (const fileOrDir of files) {
+      if (this.invalidationGeneration !== generation) {
+        return;
+      }
+      if (fileOrDir.isFile && isJsFile(fileOrDir.ext)) {
+        // A pass that follows the removal of one agent loads only what is
+        // missing. Loading a cached file again would replace its entry and
+        // leave the previous bundle on disk.
+        if (
+          Object.hasOwn(this.preloadedAgents, fileOrDir.name) ||
+          Object.hasOwn(this.loadFailures, fileOrDir.name)
+        ) {
+          continue;
         }
+        await this.loadAgentFromFile(fileOrDir, generation);
+      }
+    }
 
-        if (fileOrDir.isDirectory) {
-          if (
-            fileOrDir.name === 'node_modules' ||
-            fileOrDir.name.startsWith('.')
-          ) {
-            return;
-          }
-          return this.loadAgentFromDirectory(fileOrDir, generation);
+    for (const fileOrDir of files) {
+      if (this.invalidationGeneration !== generation) {
+        return;
+      }
+      if (fileOrDir.isDirectory) {
+        if (
+          fileOrDir.name === 'node_modules' ||
+          fileOrDir.name.startsWith('.') ||
+          Object.hasOwn(this.preloadedAgents, fileOrDir.name) ||
+          Object.hasOwn(this.loadFailures, fileOrDir.name)
+        ) {
+          continue;
         }
-      }),
-    );
+        await this.loadAgentFromDirectory(fileOrDir, generation);
+      }
+    }
 
     if (this.invalidationGeneration !== generation) {
       return;
     }
 
     this.agentsAlreadyPreloaded = true;
+    this.agentsPendingReload.clear();
 
     if (this.watchForChanges && !this.watcher) {
       this.startWatching();
@@ -807,6 +943,7 @@ export class AgentLoader {
     generation: number,
   ): Promise<void> {
     try {
+      loadDotenvForAgent(file.name, path.dirname(file.path));
       const agentFile = new AgentFile(file.path, this.options);
       await agentFile.load();
       if (this.invalidationGeneration !== generation) {
@@ -828,13 +965,15 @@ export class AgentLoader {
     const subFiles = await getDirFiles(dir.path);
     const possibleEntryFile =
       subFiles.find((f) => f.isFile && f.name === 'app' && isJsFile(f.ext)) ??
-      subFiles.find((f) => f.isFile && f.name === 'agent' && isJsFile(f.ext));
+      subFiles.find((f) => f.isFile && f.name === 'agent' && isJsFile(f.ext)) ??
+      subFiles.find((f) => f.isFile && f.name === 'index' && isJsFile(f.ext));
 
     if (!possibleEntryFile) {
       return;
     }
 
     try {
+      loadDotenvForAgent(dir.name, path.dirname(dir.path));
       const agentFile = new AgentFile(possibleEntryFile.path, this.options);
       await agentFile.load();
       if (this.invalidationGeneration !== generation) {
@@ -858,13 +997,49 @@ export class AgentLoader {
       return;
     }
 
-    const error = e instanceof Error ? e : new Error(String(e));
+    const error = toLoadError(e);
     this.loadFailures[name] = {name, filePath, error};
     logger.error(
       `Failed to load agent '${name}' from ${filePath}: ${error.message}. ` +
         `Skipping it; the other agents are unaffected.`,
     );
   }
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isResetFunc(value: unknown): value is () => void | Promise<void> {
+  return typeof value === 'function';
+}
+
+function toLoadError(e: unknown): Error {
+  if (e instanceof Error) {
+    return e;
+  }
+  if (typeof e === 'object' && e !== null) {
+    const record = e as Record<string, unknown>;
+    if (typeof record['message'] === 'string') {
+      return new Error(record['message']);
+    }
+    try {
+      return new Error(JSON.stringify(e));
+    } catch {
+      // Fall through to String(e) below
+    }
+  }
+  return new Error(typeof e === 'string' ? e : String(e));
+}
+
+/**
+ * Returns the name of the agent that owns a path relative to the agents
+ * directory: the first directory of the path, or the file name without its
+ * extension for a file at the top level.
+ */
+function getOwningAgentName(relativePath: string): string {
+  const segments = relativePath.split(path.sep);
+  return segments.length > 1 ? segments[0] : path.parse(segments[0]).name;
 }
 
 function isJsFile(fileExt?: string): boolean {

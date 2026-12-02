@@ -11,6 +11,7 @@ import {
   getFunctionCalls,
   getFunctionResponses,
 } from '../../events/event.js';
+import type {BaseTool} from '../../tools/base_tool.js';
 import {ResumeInputs} from '../../tools/resume_inputs.js';
 import {AsyncQueue} from '../../utils/async_queue.js';
 import {isNodeTool} from '../../workflow/nodes/node_tool.js';
@@ -60,7 +61,10 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
     const toolsList = await agent.canonicalTools(
       new ReadonlyContext(invocationContext),
     );
-    const toolsDict = Object.fromEntries(toolsList.map((t) => [t.name, t]));
+    const toolsDict: Record<string, BaseTool> = Object.create(null);
+    for (const tool of toolsList) {
+      toolsDict[tool.name] = tool;
+    }
     const nodeToolNames = new Set(
       toolsList.filter((t) => isNodeTool(t)).map((t) => t.name),
     );
@@ -77,7 +81,7 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
         }
       }
     }
-    const pending: Record<string, FunctionCall> = {};
+    const pending = new Map<string, FunctionCall>();
     for (const event of events) {
       // A pending call is one THIS agent made and has not finished. A client
       // that writes a node-tool call into the session as an ordinary message is
@@ -94,11 +98,11 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
           nodeToolNames.has(fc.name) &&
           !answeredIds.has(fc.id)
         ) {
-          pending[fc.id] = fc;
+          pending.set(fc.id, fc);
         }
       }
     }
-    if (Object.keys(pending).length === 0) {
+    if (pending.size === 0) {
       return;
     }
 
@@ -109,8 +113,8 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
     //    not approving an action, and the two must not be interchangeable. A
     //    node tool that gates on confirmation therefore still gates here, and
     //    the only thing that can open that gate is an approval a human gave.
-    const resumeInputsDict: Record<string, ResumeInputs> = {};
-    for (const id of Object.keys(pending)) {
+    const resumeInputsDict: Record<string, ResumeInputs> = Object.create(null);
+    for (const id of pending.keys()) {
       resumeInputsDict[id] = resumeInputs;
     }
 
@@ -120,11 +124,11 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
       try {
         return await handleFunctionCallList({
           invocationContext,
-          functionCalls: Object.values(pending),
+          functionCalls: [...pending.values()],
           toolsDict,
           beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
           afterToolCallbacks: agent.canonicalAfterToolCallbacks,
-          filters: new Set(Object.keys(pending)),
+          filters: new Set(pending.keys()),
           resumeInputsDict,
         });
       } finally {
@@ -159,7 +163,7 @@ function collectResumeInputs(events: Event[]): Record<string, unknown> {
     if (event.author !== 'user') {
       continue;
     }
-    const structured: Record<string, unknown> = {};
+    const structured: Record<string, unknown> = Object.create(null);
     let found = false;
     for (const fr of getFunctionResponses(event)) {
       if (fr.name === REQUEST_INPUT_FUNCTION_CALL_NAME && fr.id) {
@@ -186,17 +190,17 @@ function collectResumeInputs(events: Event[]): Record<string, unknown> {
   // interrupts (mirrors a workflow root's interactive resume).
   const pending = pendingInterruptIds(events, responseSchemas);
   if (pending.size === 0) {
-    return {};
+    return Object.create(null);
   }
   const lastUser = [...events].reverse().find((e) => e.author === 'user');
   const parts = lastUser?.content?.parts ?? [];
   const isPlainText =
     parts.length > 0 && parts.every((p) => typeof p.text === 'string');
   if (!isPlainText) {
-    return {};
+    return Object.create(null);
   }
   const text = parts.map((p) => p.text).join('');
-  const inputs: Record<string, unknown> = {};
+  const inputs: Record<string, unknown> = Object.create(null);
   for (const id of pending) {
     inputs[id] = text;
   }

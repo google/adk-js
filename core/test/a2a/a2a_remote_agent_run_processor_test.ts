@@ -7,6 +7,8 @@
 import {describe, expect, it} from 'vitest';
 import {A2AEvent} from '../../src/a2a/a2a_event.js';
 import {A2ARemoteAgentRunProcessor} from '../../src/a2a/a2a_remote_agent_run_processor.js';
+import {toAdkEvent} from '../../src/a2a/event_converter_utils.js';
+import {A2AMetadataKeys} from '../../src/a2a/metadata_converter_utils.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {createEvent} from '../../src/events/event.js';
 
@@ -169,6 +171,66 @@ describe('A2ARemoteAgentRunProcessor', () => {
     expect(aggregated.customMetadata).toEqual({foo: 'bar', baz: 'qux'});
   });
 
+  it('should not mutate customMetadata prototype when aggregating peer adk_custom_metadata containing __proto__', () => {
+    const processor = new A2ARemoteAgentRunProcessor();
+    const context = createMockContext();
+    const peerCustomMeta: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"safe":"ok"}',
+    );
+
+    const a2aEvent1: A2AEvent = {
+      kind: 'artifact-update',
+      append: true,
+      lastChunk: false,
+      artifact: {
+        artifactId: 'art-1',
+        parts: [{kind: 'text', text: 'part-1'}],
+      },
+      metadata: {
+        [A2AMetadataKeys.CUSTOM_METADATA]: peerCustomMeta,
+      },
+      taskId: 't1',
+      contextId: 'c1',
+    };
+    const adkEvent1 = toAdkEvent(a2aEvent1, 'test-invocation', 'test-agent');
+    if (!adkEvent1) {
+      throw new Error('Expected adkEvent1 to be defined');
+    }
+
+    const a2aEvent2: A2AEvent = {
+      kind: 'artifact-update',
+      append: true,
+      lastChunk: true,
+      artifact: {
+        artifactId: 'art-1',
+        parts: [{kind: 'text', text: 'part-2'}],
+      },
+      metadata: {
+        [A2AMetadataKeys.CUSTOM_METADATA]: {extra: 'val'},
+      },
+      taskId: 't1',
+      contextId: 'c1',
+    };
+    const adkEvent2 = toAdkEvent(a2aEvent2, 'test-invocation', 'test-agent');
+    if (!adkEvent2) {
+      throw new Error('Expected adkEvent2 to be defined');
+    }
+
+    processor.aggregatePartial(context, a2aEvent1, adkEvent1);
+    const result2 = processor.aggregatePartial(context, a2aEvent2, adkEvent2);
+
+    const customMetadata = result2[1].customMetadata;
+    expect(customMetadata).toBeDefined();
+    if (!customMetadata) {
+      return;
+    }
+    expect(Object.getPrototypeOf(customMetadata)).toBeNull();
+    expect('polluted' in customMetadata).toBe(false);
+    expect(customMetadata['safe']).toBe('ok');
+    expect(customMetadata['extra']).toBe('val');
+    expect('polluted' in Object.prototype).toBe(false);
+  });
+
   it('should emit aggregated events on final status update', () => {
     const processor = new A2ARemoteAgentRunProcessor();
     const context = createMockContext();
@@ -215,5 +277,47 @@ describe('A2ARemoteAgentRunProcessor', () => {
     expect(result[0].content?.parts?.[0].text).toBe('art 1');
     expect(result[1].content?.parts?.[0].text).toBe('art 2');
     expect(result[2]).toBe(finalAdkEvent);
+  });
+
+  describe('updateCustomMetadata', () => {
+    it('records a2a:context_id on a Message without taskId', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const event = createEvent({turnComplete: true});
+      const response: A2AEvent = {
+        kind: 'message',
+        messageId: 'msg-1',
+        role: 'agent',
+        contextId: 'ctx-message-only',
+        parts: [{kind: 'text', text: 'hello'}],
+      };
+
+      processor.updateCustomMetadata(event, response);
+
+      expect(event.customMetadata).toEqual({
+        'a2a:response': response,
+        'a2a:context_id': 'ctx-message-only',
+      });
+    });
+
+    it('records both task_id and context_id on a Message with taskId', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const event = createEvent({turnComplete: true});
+      const response: A2AEvent = {
+        kind: 'message',
+        messageId: 'msg-2',
+        role: 'agent',
+        taskId: 'task-1',
+        contextId: 'ctx-1',
+        parts: [{kind: 'text', text: 'hello'}],
+      };
+
+      processor.updateCustomMetadata(event, response);
+
+      expect(event.customMetadata).toEqual({
+        'a2a:response': response,
+        'a2a:task_id': 'task-1',
+        'a2a:context_id': 'ctx-1',
+      });
+    });
   });
 });

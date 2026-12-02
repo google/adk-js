@@ -20,10 +20,7 @@ import {describe, expect, it} from 'vitest';
 import {z} from 'zod';
 
 import {Context} from '../../../src/agents/context.js';
-import {
-  InvocationContext,
-  InvocationContextParams,
-} from '../../../src/agents/invocation_context.js';
+import {InvocationContext} from '../../../src/agents/invocation_context.js';
 import {
   InstructionProvider,
   LlmAgent,
@@ -700,14 +697,37 @@ describe('ModelConsultTool', () => {
 
   it.each([
     [{thinkingLevel: 'turbo'}, /thinkingLevel/],
-    [{maxUses: 0}, /maxUses must be >= 1 or null/],
-    [{maxUses: -1}, /maxUses must be >= 1 or null/],
-    [{sessionMaxUses: 0}, /sessionMaxUses must be >= 1 or null/],
-    [{sessionMaxUses: -2}, /sessionMaxUses must be >= 1 or null/],
-    [{maxOutputTokens: 0}, /maxOutputTokens must be >= 1 or null/],
+    [{maxUses: 0}, /maxUses must be an integer >= 1 or null/],
+    [{maxUses: -1}, /maxUses must be an integer >= 1 or null/],
+    [{maxUses: Number.NaN}, /maxUses must be an integer >= 1 or null/],
+    [{maxUses: 1.5}, /maxUses must be an integer >= 1 or null/],
+    [{sessionMaxUses: 0}, /sessionMaxUses must be an integer >= 1 or null/],
+    [{sessionMaxUses: -2}, /sessionMaxUses must be an integer >= 1 or null/],
+    [
+      {sessionMaxUses: Number.NaN},
+      /sessionMaxUses must be an integer >= 1 or null/,
+    ],
+    [{sessionMaxUses: 2.5}, /sessionMaxUses must be an integer >= 1 or null/],
+    [{maxOutputTokens: 0}, /maxOutputTokens must be an integer >= 1 or null/],
+    [
+      {maxOutputTokens: Number.NaN},
+      /maxOutputTokens must be an integer >= 1 or null/,
+    ],
+    [
+      {maxOutputTokens: 10.5},
+      /maxOutputTokens must be an integer >= 1 or null/,
+    ],
     [
       {generateContentConfig: {maxOutputTokens: 0}},
-      /generateContentConfig\.maxOutputTokens must be >= 1/,
+      /generateContentConfig\.maxOutputTokens must be an integer >= 1/,
+    ],
+    [
+      {generateContentConfig: {maxOutputTokens: Number.NaN}},
+      /generateContentConfig\.maxOutputTokens must be an integer >= 1/,
+    ],
+    [
+      {generateContentConfig: {maxOutputTokens: 1.2}},
+      /generateContentConfig\.maxOutputTokens must be an integer >= 1/,
     ],
     [
       {
@@ -716,7 +736,15 @@ describe('ModelConsultTool', () => {
       },
       /Conflicting maxOutputTokens/,
     ],
-    [{timeoutSeconds: 0}, /timeoutSeconds must be > 0 or null/],
+    [{timeoutSeconds: 0}, /timeoutSeconds must be a finite number > 0 or null/],
+    [
+      {timeoutSeconds: Number.NaN},
+      /timeoutSeconds must be a finite number > 0 or null/,
+    ],
+    [
+      {timeoutSeconds: Number.POSITIVE_INFINITY},
+      /timeoutSeconds must be a finite number > 0 or null/,
+    ],
     [{model: '   '}, /non-empty model string/],
   ] as Array<[ModelConsultToolOptions, RegExp]>)(
     'rejects invalid init arguments at construction (%o)',
@@ -1036,7 +1064,7 @@ describe('ModelConsultTool', () => {
       agent: new LlmAgent({name: 'executor', model: 'gemini-2.5-flash'}),
       session: sessionCap5,
       pluginManager: new PluginManager(),
-    } as InvocationContextParams);
+    });
     const ctx5_1 = new Context({
       invocationContext: invCtx,
       functionCallId: 'fc-1',

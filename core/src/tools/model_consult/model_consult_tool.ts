@@ -194,18 +194,28 @@ export class ModelConsultTool extends BaseTool {
     super({name, description});
 
     const rawMaxUses = options.maxUses !== undefined ? options.maxUses : 3;
-    if (rawMaxUses !== undefined && rawMaxUses !== null && rawMaxUses < 1) {
-      throw new Error(`maxUses must be >= 1 or null, got ${rawMaxUses}.`);
+    if (
+      rawMaxUses !== undefined &&
+      rawMaxUses !== null &&
+      (typeof rawMaxUses !== 'number' ||
+        !Number.isInteger(rawMaxUses) ||
+        rawMaxUses < 1)
+    ) {
+      throw new Error(
+        `maxUses must be an integer >= 1 or null, got ${rawMaxUses}.`,
+      );
     }
 
     const rawSessionMaxUses = options.sessionMaxUses;
     if (
       rawSessionMaxUses !== undefined &&
       rawSessionMaxUses !== null &&
-      rawSessionMaxUses < 1
+      (typeof rawSessionMaxUses !== 'number' ||
+        !Number.isInteger(rawSessionMaxUses) ||
+        rawSessionMaxUses < 1)
     ) {
       throw new Error(
-        `sessionMaxUses must be >= 1 or null, got ${rawSessionMaxUses}.`,
+        `sessionMaxUses must be an integer >= 1 or null, got ${rawSessionMaxUses}.`,
       );
     }
 
@@ -213,10 +223,12 @@ export class ModelConsultTool extends BaseTool {
     if (
       rawMaxOutputTokens !== undefined &&
       rawMaxOutputTokens !== null &&
-      rawMaxOutputTokens < 1
+      (typeof rawMaxOutputTokens !== 'number' ||
+        !Number.isInteger(rawMaxOutputTokens) ||
+        rawMaxOutputTokens < 1)
     ) {
       throw new Error(
-        `maxOutputTokens must be >= 1 or null, got ${rawMaxOutputTokens}.`,
+        `maxOutputTokens must be an integer >= 1 or null, got ${rawMaxOutputTokens}.`,
       );
     }
 
@@ -224,9 +236,13 @@ export class ModelConsultTool extends BaseTool {
     const cfgMaxOutputTokens = generateContentConfig?.maxOutputTokens;
 
     if (cfgMaxOutputTokens !== undefined && cfgMaxOutputTokens !== null) {
-      if (cfgMaxOutputTokens < 1) {
+      if (
+        typeof cfgMaxOutputTokens !== 'number' ||
+        !Number.isInteger(cfgMaxOutputTokens) ||
+        cfgMaxOutputTokens < 1
+      ) {
         throw new Error(
-          `generateContentConfig.maxOutputTokens must be >= 1, got ${cfgMaxOutputTokens}.`,
+          `generateContentConfig.maxOutputTokens must be an integer >= 1, got ${cfgMaxOutputTokens}.`,
         );
       }
       if (
@@ -246,10 +262,12 @@ export class ModelConsultTool extends BaseTool {
     if (
       rawTimeoutSeconds !== undefined &&
       rawTimeoutSeconds !== null &&
-      rawTimeoutSeconds <= 0
+      (typeof rawTimeoutSeconds !== 'number' ||
+        !Number.isFinite(rawTimeoutSeconds) ||
+        rawTimeoutSeconds <= 0)
     ) {
       throw new Error(
-        `timeoutSeconds must be > 0 or null, got ${rawTimeoutSeconds}.`,
+        `timeoutSeconds must be a finite number > 0 or null, got ${rawTimeoutSeconds}.`,
       );
     }
 

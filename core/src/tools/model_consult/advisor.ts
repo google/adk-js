@@ -195,8 +195,8 @@ export class AdvisorResult {
 export class AdvisorError extends Error {
   override name = 'AdvisorError';
 
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     Object.setPrototypeOf(this, AdvisorError.prototype);
   }
 }
@@ -372,12 +372,25 @@ export async function callAdvisor(
   const timeoutSeconds = options.timeoutSeconds;
 
   if (
-    timeoutSeconds !== undefined &&
-    timeoutSeconds !== null &&
-    timeoutSeconds <= 0
+    maxOutputTokens !== undefined &&
+    (typeof maxOutputTokens !== 'number' ||
+      !Number.isInteger(maxOutputTokens) ||
+      maxOutputTokens < 1)
   ) {
     throw new Error(
-      `timeoutSeconds must be > 0 or null, got ${timeoutSeconds}.`,
+      `maxOutputTokens must be an integer >= 1 or null, got ${maxOutputTokens}.`,
+    );
+  }
+
+  if (
+    timeoutSeconds !== undefined &&
+    timeoutSeconds !== null &&
+    (typeof timeoutSeconds !== 'number' ||
+      !Number.isFinite(timeoutSeconds) ||
+      timeoutSeconds <= 0)
+  ) {
+    throw new Error(
+      `timeoutSeconds must be a finite number > 0 or null, got ${timeoutSeconds}.`,
     );
   }
 
@@ -414,74 +427,84 @@ export async function callAdvisor(
     let modelVersion = llm.model;
     let hitMaxTokens = false;
 
+    let timeoutSignal: AbortSignal | undefined;
     let signal: AbortSignal | undefined = options.abortSignal;
     if (attemptDeadlineMs !== undefined) {
       const remainingMs = attemptDeadlineMs - performance.now();
       if (remainingMs <= 0) {
         throw new AdvisorTimeoutError('Timed out');
       }
-      const timeoutSignal = AbortSignal.timeout(
-        Math.max(Math.ceil(remainingMs), 1),
-      );
+      timeoutSignal = AbortSignal.timeout(Math.max(Math.ceil(remainingMs), 1));
       signal = options.abortSignal
         ? AbortSignal.any([timeoutSignal, options.abortSignal])
         : timeoutSignal;
     }
 
-    await collectWithOptionalTimeout<LlmResponse>(
-      llm.generateContentAsync(req, false, signal),
-      attemptDeadlineMs,
-      (resp) => {
-        if (resp.partial) {
-          return;
-        }
-        const errorCode = resp.errorCode;
-        const errorMessage = resp.errorMessage;
+    try {
+      await collectWithOptionalTimeout<LlmResponse>(
+        llm.generateContentAsync(req, false, signal),
+        attemptDeadlineMs,
+        (resp) => {
+          if (resp.partial) {
+            return;
+          }
+          const errorCode = resp.errorCode;
+          const errorMessage = resp.errorMessage;
 
-        // ADK's Gemini backend sets `errorCode = finishReason` whenever
-        // `finishReason !== STOP`. For `MAX_TOKENS`, the response may still
-        // carry usable partial guidance (or may have exhausted its budget on
-        // thinking tokens), so handle `MAX_TOKENS` via the dedicated branch
-        // below rather than failing immediately here.
-        if (errorCode) {
-          if (String(errorCode).toUpperCase().endsWith('MAX_TOKENS')) {
+          // ADK's Gemini backend sets `errorCode = finishReason` whenever
+          // `finishReason !== STOP`. For `MAX_TOKENS`, the response may still
+          // carry usable partial guidance (or may have exhausted its budget on
+          // thinking tokens), so handle `MAX_TOKENS` via the dedicated branch
+          // below rather than failing immediately here.
+          if (errorCode) {
+            if (String(errorCode).toUpperCase().endsWith('MAX_TOKENS')) {
+              hitMaxTokens = true;
+            } else {
+              throw new AdvisorError(
+                `Advisor model '${llm.model}' returned error (${errorCode}): ${errorMessage || 'unknown error'}`,
+              );
+            }
+          }
+
+          if (resp.usageMetadata) {
+            usage = usage.add(AdvisorUsage.fromMetadata(resp.usageMetadata));
+          }
+
+          if (resp.modelVersion) {
+            modelVersion = resp.modelVersion;
+          }
+
+          const finishReason = resp.finishReason;
+          if (
+            finishReason === FinishReason.MAX_TOKENS ||
+            (finishReason !== undefined &&
+              String(finishReason).toUpperCase().endsWith('MAX_TOKENS'))
+          ) {
             hitMaxTokens = true;
-          } else {
-            throw new AdvisorError(
-              `Advisor model '${llm.model}' returned error (${errorCode}): ${errorMessage || 'unknown error'}`,
-            );
           }
-        }
 
-        if (resp.usageMetadata) {
-          usage = usage.add(AdvisorUsage.fromMetadata(resp.usageMetadata));
-        }
-
-        if (resp.modelVersion) {
-          modelVersion = resp.modelVersion;
-        }
-
-        const finishReason = resp.finishReason;
-        if (
-          finishReason === FinishReason.MAX_TOKENS ||
-          (finishReason !== undefined &&
-            String(finishReason).toUpperCase().endsWith('MAX_TOKENS'))
-        ) {
-          hitMaxTokens = true;
-        }
-
-        if (resp.content && resp.content.parts) {
-          for (const part of resp.content.parts) {
-            if (part.thought) {
-              continue;
-            }
-            if (part.text) {
-              chunks.push(part.text);
+          if (resp.content && resp.content.parts) {
+            for (const part of resp.content.parts) {
+              if (part.thought) {
+                continue;
+              }
+              if (part.text) {
+                chunks.push(part.text);
+              }
             }
           }
-        }
-      },
-    );
+        },
+      );
+    } catch (err) {
+      if (
+        !(err instanceof AdvisorTimeoutError) &&
+        timeoutSignal?.aborted &&
+        !options.abortSignal?.aborted
+      ) {
+        throw new AdvisorTimeoutError('Timed out', {cause: err});
+      }
+      throw err;
+    }
 
     return {chunks, usage, modelVersion, hitMaxTokens};
   };
@@ -502,6 +525,7 @@ export async function callAdvisor(
     if (exc instanceof AdvisorTimeoutError) {
       throw new AdvisorError(
         `Advisor model '${llm.model}' timed out after ${timeoutSeconds}s.`,
+        {cause: exc.cause ?? exc},
       );
     }
     if (
@@ -531,6 +555,7 @@ export async function callAdvisor(
         if (retryExc instanceof AdvisorTimeoutError) {
           throw new AdvisorError(
             `Advisor model '${llm.model}' timed out after ${timeoutSeconds}s.`,
+            {cause: retryExc.cause ?? retryExc},
           );
         }
         if (retryExc instanceof AdvisorError) {
@@ -538,6 +563,7 @@ export async function callAdvisor(
         }
         throw new AdvisorError(
           `Advisor model '${llm.model}' call failed: ${retryExc instanceof Error ? retryExc.message : String(retryExc)}`,
+          {cause: retryExc},
         );
       }
     } else if (exc instanceof AdvisorError) {
@@ -545,6 +571,7 @@ export async function callAdvisor(
     } else {
       throw new AdvisorError(
         `Advisor model '${llm.model}' call failed: ${exc instanceof Error ? exc.message : String(exc)}`,
+        {cause: exc},
       );
     }
   }
