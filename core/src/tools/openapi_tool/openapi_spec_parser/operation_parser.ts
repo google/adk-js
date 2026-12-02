@@ -25,6 +25,26 @@ export interface ApiParameter {
   required: boolean;
 }
 
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isParameterObject(
+  param: OpenAPIV3.ReferenceObject | OpenAPIV3.ParameterObject,
+): param is OpenAPIV3.ParameterObject {
+  return isObject(param) && Object.hasOwn(param, 'name');
+}
+
+function isReferenceObject(value: object): value is OpenAPIV3.ReferenceObject {
+  return Object.hasOwn(value, '$ref');
+}
+
+function isSchemaObject(
+  value: OpenAPIV3.ReferenceObject | OpenAPIV3.SchemaObject | undefined,
+): value is OpenAPIV3.SchemaObject {
+  return isObject(value) && !isReferenceObject(value);
+}
+
 /**
  * Returns the scheme name a security list requires, or `''` if it requires none.
  *
@@ -142,7 +162,7 @@ export class OperationParser {
     const parameters = this.operation.parameters || [];
     for (const param of parameters) {
       // Assume resolved references for now
-      if ('name' in param) {
+      if (isParameterObject(param)) {
         const originalName = param.name;
         const description = param.description || '';
         const location = param.in || '';
@@ -156,7 +176,7 @@ export class OperationParser {
             description: schema.description || description || undefined,
           },
           description,
-          required: param.required ?? false,
+          required: location === 'path' || (param.required ?? false),
           name: this.getParamName(originalName),
         });
       }
@@ -165,11 +185,16 @@ export class OperationParser {
 
   private processRequestBody() {
     const requestBody = this.operation.requestBody;
-    if (!requestBody || '$ref' in requestBody) {
+    if (
+      !isObject(requestBody) ||
+      isReferenceObject(requestBody) ||
+      !Object.hasOwn(requestBody, 'content') ||
+      !isObject(requestBody.content)
+    ) {
       return;
     }
 
-    const content = requestBody.content || {};
+    const content = requestBody.content;
     // Process the first mime type only.
     const firstMimeType = Object.keys(content)[0];
     if (!firstMimeType) {
@@ -177,6 +202,9 @@ export class OperationParser {
     }
 
     const mediaTypeObject = content[firstMimeType];
+    if (!isObject(mediaTypeObject)) {
+      return;
+    }
     // A media type may omit `schema`, which describes an unconstrained payload
     // rather than the absence of one. adk-python reads it as an empty schema
     // and still advertises a `body` argument for it.
@@ -184,12 +212,12 @@ export class OperationParser {
       mediaTypeObject.schema ?? {};
     const description = requestBody.description || '';
 
-    if (!('$ref' in schema)) {
+    if (isSchemaObject(schema)) {
       if (schema.type === 'object') {
-        const properties = schema.properties || {};
+        const properties = isObject(schema.properties) ? schema.properties : {};
         if (Object.keys(properties).length > 0) {
           for (const [propName, propDetails] of Object.entries(properties)) {
-            if (!('$ref' in propDetails)) {
+            if (isSchemaObject(propDetails)) {
               this.params.push({
                 originalName: propName,
                 paramLocation: 'body',
@@ -242,11 +270,16 @@ export class OperationParser {
 
     if (min20x) {
       const response = responses[min20x];
-      if (!('$ref' in response) && response.content) {
+      if (
+        isObject(response) &&
+        !isReferenceObject(response) &&
+        Object.hasOwn(response, 'content') &&
+        isObject(response.content)
+      ) {
         // Some media types omit a schema; keep scanning until one declares it.
         for (const mediaType of Object.values(response.content)) {
-          const schema = mediaType.schema;
-          if (schema && !('$ref' in schema)) {
+          const schema = isObject(mediaType) ? mediaType.schema : undefined;
+          if (isSchemaObject(schema)) {
             returnSchema = schema;
             break;
           }
@@ -296,7 +329,12 @@ export class OperationParser {
     const required: string[] = [];
 
     for (const param of this.params) {
-      properties[param.name] = param.paramSchema;
+      Object.defineProperty(properties, param.name, {
+        value: param.paramSchema,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
       if (param.required) {
         required.push(param.name);
       }

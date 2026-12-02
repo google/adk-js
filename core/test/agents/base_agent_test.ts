@@ -15,8 +15,11 @@ import {
   InMemoryArtifactService,
   InvocationContext,
   LlmAgent,
+  LoopAgent,
+  ParallelAgent,
   PluginManager,
   ScopedArtifactService,
+  SequentialAgent,
   Session,
   SingleAgentCallback,
   createEvent,
@@ -311,6 +314,177 @@ describe('BaseAgent', () => {
       expect(clone).toBeInstanceOf(MockAgent);
       expect(clone.name).toBe('mock');
       expect(clone.description).toBe('a mock');
+    });
+
+    it('recursively clones a three-level nested agent tree across agent types', () => {
+      const leaf1 = new LlmAgent({
+        name: 'leaf1',
+        description: 'First leaf agent',
+      });
+      const leaf2 = new LlmAgent({
+        name: 'leaf2',
+        description: 'Second leaf agent',
+      });
+      const middle1 = new SequentialAgent({
+        name: 'middle1',
+        description: 'First middle agent',
+        subAgents: [leaf1],
+      });
+      const middle2 = new ParallelAgent({
+        name: 'middle2',
+        description: 'Second middle agent',
+        subAgents: [leaf2],
+      });
+      const root = new LoopAgent({
+        name: 'root_agent',
+        description: 'Root agent with three levels',
+        maxIterations: 5,
+        subAgents: [middle1, middle2],
+      });
+
+      const clonedRoot = root.clone({name: 'cloned_root'});
+
+      expect(clonedRoot).toBeInstanceOf(LoopAgent);
+      expect(clonedRoot.name).toBe('cloned_root');
+      expect(clonedRoot.description).toBe('Root agent with three levels');
+      expect(clonedRoot.maxIterations).toBe(5);
+      expect(clonedRoot.parentAgent).toBeUndefined();
+      expect(clonedRoot.subAgents).toHaveLength(2);
+
+      const [clonedMiddle1, clonedMiddle2] = clonedRoot.subAgents;
+      expect(clonedMiddle1).toBeInstanceOf(SequentialAgent);
+      expect(clonedMiddle1.name).toBe('middle1');
+      expect(clonedMiddle1.description).toBe('First middle agent');
+      expect(clonedMiddle1.parentAgent).toBe(clonedRoot);
+      expect(clonedMiddle1.subAgents).toHaveLength(1);
+
+      expect(clonedMiddle2).toBeInstanceOf(ParallelAgent);
+      expect(clonedMiddle2.name).toBe('middle2');
+      expect(clonedMiddle2.description).toBe('Second middle agent');
+      expect(clonedMiddle2.parentAgent).toBe(clonedRoot);
+      expect(clonedMiddle2.subAgents).toHaveLength(1);
+
+      const clonedLeaf1 = clonedMiddle1.subAgents[0];
+      const clonedLeaf2 = clonedMiddle2.subAgents[0];
+      expect(clonedLeaf1).toBeInstanceOf(LlmAgent);
+      expect(clonedLeaf1.name).toBe('leaf1');
+      expect(clonedLeaf1.description).toBe('First leaf agent');
+      expect(clonedLeaf1.parentAgent).toBe(clonedMiddle1);
+      expect(clonedLeaf1.subAgents).toHaveLength(0);
+
+      expect(clonedLeaf2).toBeInstanceOf(LlmAgent);
+      expect(clonedLeaf2.name).toBe('leaf2');
+      expect(clonedLeaf2.description).toBe('Second leaf agent');
+      expect(clonedLeaf2.parentAgent).toBe(clonedMiddle2);
+      expect(clonedLeaf2.subAgents).toHaveLength(0);
+
+      expect(clonedRoot).not.toBe(root);
+      expect(clonedMiddle1).not.toBe(middle1);
+      expect(clonedMiddle2).not.toBe(middle2);
+      expect(clonedLeaf1).not.toBe(leaf1);
+      expect(clonedLeaf2).not.toBe(leaf2);
+
+      expect(root.name).toBe('root_agent');
+      expect(root.subAgents[0].name).toBe('middle1');
+      expect(root.subAgents[1].name).toBe('middle2');
+      expect(root.subAgents[0].subAgents[0].name).toBe('leaf1');
+      expect(root.subAgents[1].subAgents[0].name).toBe('leaf2');
+    });
+
+    it('creates multiple independent clones from the same original agent', () => {
+      const original = new LlmAgent({
+        name: 'original_agent',
+        description: 'Agent for multiple cloning',
+      });
+
+      const clone1 = original.clone({name: 'clone1'});
+      const clone2 = original.clone({name: 'clone2'});
+
+      expect(clone1.name).toBe('clone1');
+      expect(clone2.name).toBe('clone2');
+      expect(clone1).not.toBe(clone2);
+      expect(original.name).toBe('original_agent');
+    });
+
+    it('preserves complex LlmAgent configuration across clone', () => {
+      const original = new LlmAgent({
+        name: 'complex_agent',
+        description: 'A complex agent with many settings',
+        instruction: 'You are a specialized assistant.',
+        globalInstruction: 'Always be helpful and accurate.',
+        disallowTransferToParent: true,
+        disallowTransferToPeers: true,
+        includeContents: 'none',
+      });
+
+      const cloned = original.clone({name: 'complex_clone'});
+
+      expect(cloned.name).toBe('complex_clone');
+      expect(cloned.description).toBe('A complex agent with many settings');
+      expect(cloned.instruction).toBe('You are a specialized assistant.');
+      expect(cloned.globalInstruction).toBe('Always be helpful and accurate.');
+      expect(cloned.disallowTransferToParent).toBe(true);
+      expect(cloned.disallowTransferToPeers).toBe(true);
+      expect(cloned.includeContents).toBe('none');
+      expect(cloned.parentAgent).toBeUndefined();
+      expect(cloned.subAgents).toHaveLength(0);
+    });
+
+    it('applies multiple field overrides in a single clone call', () => {
+      const original = new LlmAgent({
+        name: 'original_agent',
+        description: 'Original description',
+        instruction: 'Original instruction',
+      });
+
+      const cloned = original.clone({
+        name: 'updated_agent',
+        description: 'Updated description',
+        instruction: 'Updated instruction',
+      });
+
+      expect(cloned.name).toBe('updated_agent');
+      expect(cloned.description).toBe('Updated description');
+      expect(cloned.instruction).toBe('Updated instruction');
+      expect(original.name).toBe('original_agent');
+      expect(original.description).toBe('Original description');
+      expect(original.instruction).toBe('Original instruction');
+    });
+
+    it('preserves specific agent types when cloning LlmAgent, SequentialAgent, ParallelAgent, and LoopAgent', () => {
+      const llmCloned = new LlmAgent({name: 'llm_test'}).clone();
+      expect(llmCloned).toBeInstanceOf(LlmAgent);
+
+      const seqCloned = new SequentialAgent({name: 'seq_test'}).clone();
+      expect(seqCloned).toBeInstanceOf(SequentialAgent);
+
+      const parCloned = new ParallelAgent({name: 'par_test'}).clone();
+      expect(parCloned).toBeInstanceOf(ParallelAgent);
+
+      const loopCloned = new LoopAgent({name: 'loop_test'}).clone();
+      expect(loopCloned).toBeInstanceOf(LoopAgent);
+    });
+
+    it('overrides agent-specific fields such as LoopAgent maxIterations', () => {
+      const loopOriginal = new LoopAgent({name: 'loop_test'});
+      const loopCloned = loopOriginal.clone({maxIterations: 10});
+
+      expect(loopCloned).toBeInstanceOf(LoopAgent);
+      expect(loopCloned.maxIterations).toBe(10);
+      expect(loopOriginal.maxIterations).toBe(Number.MAX_SAFE_INTEGER);
+    });
+
+    it('returns a distinct equivalent clone when given an empty overrides object', () => {
+      const original = new LlmAgent({
+        name: 'test_agent',
+        description: 'Test agent',
+      });
+
+      const cloned = original.clone({});
+
+      expect(cloned).not.toBe(original);
+      expect(cloned.name).toBe('test_agent');
+      expect(cloned.description).toBe('Test agent');
     });
   });
 
@@ -1332,6 +1506,112 @@ describe('BaseAgent', () => {
         );
         expect(events[1].branch).toBe('parent_branch');
       });
+    });
+  });
+
+  describe('name validation', () => {
+    it('throws when the agent name is not a valid identifier', () => {
+      expect(() => new MockAgent({name: 'not an identifier'})).toThrow(
+        'Found invalid agent name: "not an identifier"',
+      );
+    });
+
+    it('throws when the agent name is the reserved name user', () => {
+      expect(() => new MockAgent({name: 'user'})).toThrow(
+        "Agent name cannot be 'user'",
+      );
+      expect(new MockAgent({name: 'User'}).name).toBe('User');
+      expect(new MockAgent({name: 'USER'}).name).toBe('USER');
+    });
+  });
+
+  describe('parentAgent and tree lookup', () => {
+    it('sets parentAgent for all subAgents', () => {
+      const subAgent1 = new MockAgent({name: 'subAgent1'});
+      const subAgent2 = new MockAgent({name: 'subAgent2'});
+      const parent = new MockAgent({
+        name: 'parentAgent',
+        subAgents: [subAgent1, subAgent2],
+      });
+
+      expect(parent.parentAgent).toBeUndefined();
+      expect(subAgent1.parentAgent).toBe(parent);
+      expect(subAgent2.parentAgent).toBe(parent);
+    });
+
+    it('throws when adding a sub-agent to a second parent agent', () => {
+      const subAgent = new MockAgent({name: 'subAgent'});
+      const firstParent = new MockAgent({
+        name: 'firstParent',
+        subAgents: [subAgent],
+      });
+
+      expect(
+        () =>
+          new MockAgent({
+            name: 'secondParent',
+            subAgents: [subAgent],
+          }),
+      ).toThrow(
+        'Agent "subAgent" already has a parent agent, current parent: "firstParent", trying to add: "secondParent"',
+      );
+      expect(subAgent.parentAgent).toBe(firstParent);
+    });
+
+    it('finds the agent itself and its descendants with findAgent and returns undefined when absent', () => {
+      const grandSubAgent1 = new MockAgent({name: 'grandSubAgent1'});
+      const grandSubAgent2 = new MockAgent({name: 'grandSubAgent2'});
+      const subAgent1 = new MockAgent({
+        name: 'subAgent1',
+        subAgents: [grandSubAgent1],
+      });
+      const subAgent2 = new MockAgent({
+        name: 'subAgent2',
+        subAgents: [grandSubAgent2],
+      });
+      const parent = new MockAgent({
+        name: 'parentAgent',
+        subAgents: [subAgent1, subAgent2],
+      });
+
+      expect(parent.findAgent(parent.name)).toBe(parent);
+      expect(parent.findAgent(subAgent1.name)).toBe(subAgent1);
+      expect(parent.findAgent(subAgent2.name)).toBe(subAgent2);
+      expect(parent.findAgent(grandSubAgent1.name)).toBe(grandSubAgent1);
+      expect(parent.findAgent(grandSubAgent2.name)).toBe(grandSubAgent2);
+      expect(subAgent1.findAgent(grandSubAgent1.name)).toBe(grandSubAgent1);
+      expect(subAgent1.findAgent(grandSubAgent2.name)).toBeUndefined();
+      expect(subAgent2.findAgent(grandSubAgent1.name)).toBeUndefined();
+      expect(subAgent2.findAgent(subAgent2.name)).toBe(subAgent2);
+      expect(parent.findAgent('nonExistentAgent')).toBeUndefined();
+    });
+
+    it('finds only descendants with findSubAgent and excludes the agent itself', () => {
+      const grandSubAgent1 = new MockAgent({name: 'grandSubAgent1'});
+      const grandSubAgent2 = new MockAgent({name: 'grandSubAgent2'});
+      const subAgent1 = new MockAgent({
+        name: 'subAgent1',
+        subAgents: [grandSubAgent1],
+      });
+      const subAgent2 = new MockAgent({
+        name: 'subAgent2',
+        subAgents: [grandSubAgent2],
+      });
+      const parent = new MockAgent({
+        name: 'parentAgent',
+        subAgents: [subAgent1, subAgent2],
+      });
+
+      expect(parent.findSubAgent(subAgent1.name)).toBe(subAgent1);
+      expect(parent.findSubAgent(subAgent2.name)).toBe(subAgent2);
+      expect(parent.findSubAgent(grandSubAgent1.name)).toBe(grandSubAgent1);
+      expect(parent.findSubAgent(grandSubAgent2.name)).toBe(grandSubAgent2);
+      expect(subAgent1.findSubAgent(grandSubAgent1.name)).toBe(grandSubAgent1);
+      expect(subAgent1.findSubAgent(grandSubAgent2.name)).toBeUndefined();
+      expect(subAgent2.findSubAgent(grandSubAgent1.name)).toBeUndefined();
+      expect(subAgent2.findSubAgent(grandSubAgent2.name)).toBe(grandSubAgent2);
+      expect(parent.findSubAgent(parent.name)).toBeUndefined();
+      expect(parent.findSubAgent('nonExistentAgent')).toBeUndefined();
     });
   });
 });

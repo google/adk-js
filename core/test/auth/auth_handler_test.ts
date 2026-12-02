@@ -11,6 +11,7 @@ import {
   AuthHandler,
   OAuth2Auth,
   State,
+  tempInternalStateKey,
 } from '@google/adk';
 import {createHash} from 'node:crypto';
 import {describe, expect, it, vi} from 'vitest';
@@ -67,14 +68,17 @@ function authUriParams(
 
 describe('AuthHandler', () => {
   describe('getAuthResponse', () => {
-    it('returns credential from state when temp:key is present', () => {
+    it('returns credential from state when internal temp auth key is present', () => {
       const authConfig: AuthConfig = {
         credentialKey: 'testKey',
         authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
       };
       const handler = new AuthHandler(authConfig);
       const state = new State({
-        'temp:testKey': {authType: 'apiKey', apiKey: 'testToken'},
+        [tempInternalStateKey('auth_testKey')]: {
+          authType: 'apiKey',
+          apiKey: 'testToken',
+        },
       });
 
       const response = handler.getAuthResponse(state);
@@ -85,13 +89,28 @@ describe('AuthHandler', () => {
       });
     });
 
-    it('returns undefined when temp:key is not present', () => {
+    it('returns undefined when internal temp auth key is not present', () => {
       const authConfig: AuthConfig = {
         credentialKey: 'testKey',
         authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
       };
       const handler = new AuthHandler(authConfig);
       const state = new State();
+
+      const response = handler.getAuthResponse(state);
+
+      expect(response).toBeUndefined();
+    });
+
+    it('ignores legacy unprefixed temp:key entries in state', () => {
+      const authConfig: AuthConfig = {
+        credentialKey: 'testKey',
+        authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
+      };
+      const handler = new AuthHandler(authConfig);
+      const state = new State({
+        'temp:testKey': {authType: 'apiKey', apiKey: 'forgedToken'},
+      });
 
       const response = handler.getAuthResponse(state);
 
@@ -114,10 +133,11 @@ describe('AuthHandler', () => {
 
       await handler.parseAndStoreAuthResponse(state);
 
-      expect(state.get('temp:testKey')).toEqual({
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
         authType: 'apiKey',
         apiKey: 'testToken',
       });
+      expect(state.get('temp:testKey')).toBeUndefined();
     });
 
     it('returns early if scheme type is not oauth2 or openIdConnect', async () => {
@@ -130,7 +150,7 @@ describe('AuthHandler', () => {
 
       await handler.parseAndStoreAuthResponse(state);
 
-      expect(state.get('temp:testKey')).toBeUndefined();
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toBeUndefined();
     });
 
     it('stores exchangedCredential.credential for oauth2 when exchange happens', async () => {
@@ -156,10 +176,11 @@ describe('AuthHandler', () => {
 
       await handler.parseAndStoreAuthResponse(state);
 
-      expect(state.get('temp:testKey')).toEqual({
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
         authType: 'oauth2',
         oauth2: {accessToken: 'mockAccessToken'},
       });
+      expect(state.get('temp:testKey')).toBeUndefined();
     });
 
     it('throws when credentialKey is an empty string', async () => {
@@ -177,7 +198,7 @@ describe('AuthHandler', () => {
       await expect(handler.parseAndStoreAuthResponse(state)).rejects.toThrow(
         'credentialKey is empty.',
       );
-      expect(state.get('temp:')).toBeUndefined();
+      expect(state.get(tempInternalStateKey('auth_'))).toBeUndefined();
       expect(state.hasDelta()).toBe(false);
     });
 
@@ -197,7 +218,7 @@ describe('AuthHandler', () => {
       await expect(handler.parseAndStoreAuthResponse(state)).rejects.toThrow(
         'credentialKey is empty.',
       );
-      expect(state.get('temp:undefined')).toBeUndefined();
+      expect(state.get(tempInternalStateKey('auth_undefined'))).toBeUndefined();
       expect(state.hasDelta()).toBe(false);
     });
 

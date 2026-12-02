@@ -8,13 +8,18 @@ import {
   type AuthConfig,
   AuthCredentialTypes,
   type Context,
+  internalStateKey,
   logger,
 } from '@google/adk';
 
 /**
- * State key used to cache serialized BigQuery OAuth credentials in session state.
+ * ADK-internal state key used to cache serialized BigQuery OAuth credentials in
+ * session state. Prefixed with `__adk_internal_` so caller session ingress
+ * cannot pre-seed it and `publicSession`/`publicEvent` redact it on egress.
  */
-export const BIGQUERY_TOKEN_CACHE_KEY = 'bigquery_token_cache';
+export const BIGQUERY_TOKEN_CACHE_KEY = internalStateKey(
+  'bigquery_token_cache',
+);
 
 /**
  * Default OAuth2 scope for BigQuery API requests.
@@ -135,14 +140,133 @@ export interface GoogleOAuthCredentials {
    * Serializes the credentials to a JSON string for the session cache.
    */
   toJson?: () => string;
+
+  /** Disallows `google-auth-library` `Credentials` keys on OAuth credentials. */
+  access_token?: never;
+  refresh_token?: never;
+  expiry_date?: never;
+  token_type?: never;
+  id_token?: never;
+  scope?: never;
+  /** Disallows {@link BigQueryAuthClient} keys on OAuth credentials. */
+  getRequestHeaders?: never;
+  getAccessToken?: never;
 }
 
 /**
- * Credentials accepted by BigQuery tools and client helpers: either an OAuth2
- * credential object ({@link GoogleOAuthCredentials}) or an auth client that
+ * Structural interface matching `google-auth-library`'s `Credentials` token
+ * payload. Disallows {@link GoogleOAuthCredentials} and
+ * {@link BigQueryAuthClient} keys so {@link BigQueryCredentials} union branches
+ * remain mutually disjoint while accepting `google-auth-library`'s `Credentials`.
+ */
+export interface GoogleAuthLibraryCredentials {
+  access_token?: string | null;
+  refresh_token?: string | null;
+  expiry_date?: number | null;
+  token_type?: string | null;
+  id_token?: string | null;
+  scope?: string;
+  token?: never;
+  refreshToken?: never;
+  tokenUri?: never;
+  clientId?: never;
+  clientSecret?: never;
+  scopes?: never;
+  expiry?: never;
+  valid?: never;
+  expired?: never;
+  refresh?: never;
+  toJson?: never;
+  getRequestHeaders?: never;
+  getAccessToken?: never;
+}
+
+/**
+ * Credentials accepted by BigQuery tools and client helpers: an OAuth2
+ * credential object ({@link GoogleOAuthCredentials}), a `google-auth-library`
+ * token payload ({@link GoogleAuthLibraryCredentials}), or an auth client that
  * produces request headers ({@link BigQueryAuthClient}).
  */
-export type BigQueryCredentials = GoogleOAuthCredentials | BigQueryAuthClient;
+export type BigQueryCredentials =
+  GoogleOAuthCredentials | GoogleAuthLibraryCredentials | BigQueryAuthClient;
+
+function isGoogleAuthLibraryCredentials(
+  credentials: unknown,
+): credentials is GoogleAuthLibraryCredentials {
+  if (typeof credentials !== 'object' || credentials === null) {
+    return false;
+  }
+  if (isBigQueryAuthClient(credentials)) {
+    return false;
+  }
+  if (
+    'token' in credentials ||
+    'refreshToken' in credentials ||
+    'valid' in credentials ||
+    'expired' in credentials ||
+    'refresh' in credentials ||
+    'toJson' in credentials
+  ) {
+    return false;
+  }
+  return (
+    'access_token' in credentials ||
+    'refresh_token' in credentials ||
+    'expiry_date' in credentials ||
+    'token_type' in credentials ||
+    'id_token' in credentials ||
+    'scope' in credentials
+  );
+}
+
+/**
+ * Normalizes a {@link BigQueryCredentials} value into either a
+ * {@link BigQueryAuthClient} or a {@link GoogleOAuthCredentials} object.
+ * Existing {@link GoogleOAuthCredentials} and {@link BigQueryAuthClient}
+ * instances are returned as-is; `google-auth-library` `Credentials` objects are
+ * converted into {@link BigQueryOAuthCredentials}.
+ */
+export function normalizeBigQueryCredentials(
+  credentials: BigQueryCredentials,
+  options?: {clientId?: string; clientSecret?: string},
+): GoogleOAuthCredentials | BigQueryAuthClient {
+  if (isBigQueryAuthClient(credentials)) {
+    return credentials;
+  }
+  if (isGoogleAuthLibraryCredentials(credentials)) {
+    const token =
+      typeof credentials.access_token === 'string' &&
+      credentials.access_token.length > 0
+        ? credentials.access_token
+        : undefined;
+    const refreshToken =
+      typeof credentials.refresh_token === 'string' &&
+      credentials.refresh_token.length > 0
+        ? credentials.refresh_token
+        : undefined;
+    const expiresAt =
+      typeof credentials.expiry_date === 'number' &&
+      Number.isFinite(credentials.expiry_date)
+        ? credentials.expiry_date
+        : undefined;
+    const scopes =
+      typeof credentials.scope === 'string' &&
+      credentials.scope.trim().length > 0
+        ? credentials.scope.trim().split(/\s+/)
+        : undefined;
+    return new BigQueryOAuthCredentials({
+      ...(token !== undefined ? {token} : {}),
+      ...(refreshToken !== undefined ? {refreshToken} : {}),
+      ...(expiresAt !== undefined ? {expiresAt} : {}),
+      ...(scopes !== undefined ? {scopes} : {}),
+      ...(options?.clientId !== undefined ? {clientId: options.clientId} : {}),
+      ...(options?.clientSecret !== undefined
+        ? {clientSecret: options.clientSecret}
+        : {}),
+    });
+  }
+  return credentials;
+}
 
 /**
  * Serialized form of OAuth2 credentials stored in the session cache. It uses
@@ -443,14 +567,20 @@ export class BigQueryOAuthCredentials implements GoogleOAuthCredentials {
 export interface BigQueryCredentialsConfigOptions {
   /**
    * Pre-existing Google OAuth2 credentials or `google-auth-library` client.
-   * Mutually exclusive with `externalAccessTokenKey`, `clientId`,
-   * `clientSecret`, and `scopes`.
+   * Mutually exclusive with `externalAccessTokenKey` and `scopes`. Also
+   * mutually exclusive with `clientId` and `clientSecret`, except when
+   * providing a `google-auth-library` {@link GoogleAuthLibraryCredentials}
+   * payload that needs `clientId` and `clientSecret` to refresh expired
+   * tokens.
    */
   credentials?: BigQueryCredentials;
 
   /**
    * Session state key holding an external OAuth2 access token. Mutually
    * exclusive with `credentials`, `clientId`, `clientSecret`, and `scopes`.
+   *
+   * Security: Applications accepting untrusted `stateDelta` or initial session
+   * state must populate this key server-side rather than from caller input.
    */
   externalAccessTokenKey?: string;
 
@@ -505,6 +635,9 @@ export class BigQueryCredentialsConfig {
 
   /**
    * Session state key from which to read an external access token.
+   *
+   * Security: Applications accepting untrusted `stateDelta` or initial session
+   * state must populate this key server-side rather than from caller input.
    */
   externalAccessTokenKey?: string;
 
@@ -532,7 +665,21 @@ export class BigQueryCredentialsConfig {
     const hasScopes = Boolean(options.scopes?.length);
 
     if (options.credentials !== undefined) {
-      if (
+      if (isGoogleAuthLibraryCredentials(options.credentials)) {
+        if (options.externalAccessTokenKey !== undefined || hasScopes) {
+          throw new Error(
+            'If credentials are provided, externalAccessTokenKey and scopes must not be provided.',
+          );
+        }
+        if (
+          (options.clientId !== undefined) !==
+          (options.clientSecret !== undefined)
+        ) {
+          throw new Error(
+            'When providing clientId or clientSecret alongside google-auth-library Credentials, both clientId and clientSecret must be provided.',
+          );
+        }
+      } else if (
         options.externalAccessTokenKey !== undefined ||
         options.clientId !== undefined ||
         options.clientSecret !== undefined ||
@@ -561,21 +708,28 @@ export class BigQueryCredentialsConfig {
       );
     }
 
-    this.credentials = options.credentials;
+    const normalizedCredentials =
+      options.credentials !== undefined
+        ? normalizeBigQueryCredentials(options.credentials, {
+            clientId: options.clientId,
+            clientSecret: options.clientSecret,
+          })
+        : undefined;
+    this.credentials = normalizedCredentials;
     this.externalAccessTokenKey = options.externalAccessTokenKey;
     this.clientId = options.clientId;
     this.clientSecret = options.clientSecret;
 
-    if (this.credentials) {
-      if (!isBigQueryAuthClient(this.credentials)) {
-        if (this.credentials.clientId !== undefined) {
-          this.clientId = this.credentials.clientId;
+    if (normalizedCredentials) {
+      if (!isBigQueryAuthClient(normalizedCredentials)) {
+        if (normalizedCredentials.clientId !== undefined) {
+          this.clientId = normalizedCredentials.clientId;
         }
-        if (this.credentials.clientSecret !== undefined) {
-          this.clientSecret = this.credentials.clientSecret;
+        if (normalizedCredentials.clientSecret !== undefined) {
+          this.clientSecret = normalizedCredentials.clientSecret;
         }
-        this.scopes = this.credentials.scopes?.length
-          ? [...this.credentials.scopes]
+        this.scopes = normalizedCredentials.scopes?.length
+          ? [...normalizedCredentials.scopes]
           : [...BIGQUERY_SCOPES];
       } else {
         this.scopes = [...BIGQUERY_SCOPES];
@@ -599,7 +753,8 @@ export class GoogleCredentialsManager {
 
   /**
    * Builds a {@link GoogleOAuthCredentials} object from parsed cache JSON in
-   * Google's authorized user format.
+   * Google's authorized user format, pinning `tokenUri` to Google's OAuth2
+   * token endpoint rather than reading `token_uri` from serialized state.
    */
   fromAuthorizedUserInfo(
     data: Record<string, unknown>,
@@ -621,7 +776,7 @@ export class GoogleCredentialsManager {
     return this.createOAuthCredentials({
       token: optionalString(data['token']),
       refreshToken: optionalString(data['refresh_token']),
-      tokenUri: optionalString(data['token_uri']) ?? GOOGLE_OAUTH_TOKEN_URL,
+      tokenUri: GOOGLE_OAUTH_TOKEN_URL,
       clientId: optionalString(data['client_id']),
       clientSecret: optionalString(data['client_secret']),
       scopes: resolvedScopes,
@@ -688,17 +843,34 @@ export class GoogleCredentialsManager {
       creds = this.credentialsConfig.credentials;
     }
 
-    if (creds && !fromCache && isBigQueryAuthClient(creds)) {
-      return creds;
+    const normalizedCreds =
+      creds && !fromCache
+        ? normalizeBigQueryCredentials(creds, {
+            clientId: this.credentialsConfig.clientId,
+            clientSecret: this.credentialsConfig.clientSecret,
+          })
+        : creds;
+
+    if (
+      normalizedCreds &&
+      !fromCache &&
+      isBigQueryAuthClient(normalizedCreds)
+    ) {
+      return normalizedCreds;
     }
 
-    const oauthCreds = creds as GoogleOAuthCredentials | undefined;
+    const oauthCreds = normalizedCreds as GoogleOAuthCredentials | undefined;
 
     if (oauthCreds?.valid) {
       return oauthCreds;
     }
 
-    if (oauthCreds?.expired && oauthCreds.refreshToken && oauthCreds.refresh) {
+    if (
+      oauthCreds &&
+      (oauthCreds.expired || !oauthCreds.token) &&
+      oauthCreds.refreshToken &&
+      oauthCreds.refresh
+    ) {
       try {
         await oauthCreds.refresh();
         if (oauthCreds.valid) {
@@ -711,14 +883,12 @@ export class GoogleCredentialsManager {
           return oauthCreds;
         }
       } catch (err: unknown) {
-        logger.debug('Failed to refresh expired BigQuery credentials:', err);
+        logger.warn('Failed to refresh expired BigQuery credentials:', err);
       }
-    }
-
-    // Credentials that do not report validity (for example, service account
-    // credentials that mint tokens on demand) are refreshed once and used
-    // without the interactive flow.
-    if (
+    } else if (
+      // Credentials that do not report validity (for example, service account
+      // credentials that mint tokens on demand) are refreshed once and used
+      // without the interactive flow.
       oauthCreds &&
       !fromCache &&
       oauthCreds.valid === undefined &&

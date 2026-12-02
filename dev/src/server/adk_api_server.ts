@@ -20,15 +20,19 @@ import {
   EvalCase,
   EvalCaseResult,
   EvalMetric,
+  EvalSetResultsManager,
+  EvalSetsManager,
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  getRegisteredEvalMetrics,
   InMemoryArtifactService,
   InMemoryCredentialService,
   InMemoryMemoryService,
   InMemorySessionService,
   InputValidationError,
   isApp,
+  isCallerAllowedStateKey,
   LiveRequest,
   LiveRequestQueue,
   loadDotenvForAgent,
@@ -41,6 +45,7 @@ import {
   NotFoundError,
   publicEvent,
   publicSession,
+  publicState,
   RunConfig,
   RunEvalRequest,
   RunEvalResult,
@@ -50,7 +55,6 @@ import {
   runWithAgentEngineContext,
   StreamingMode,
   toA2a,
-  tryGetResetFunc,
   validatePathSegment,
 } from '@google/adk';
 import {Content} from '@google/genai';
@@ -67,9 +71,12 @@ import {version} from '../version.js';
 
 export type {AddSessionToEvalSetRequest, RunEvalRequest, RunEvalResult};
 
+import {AgentChangeEventHandler} from '../utils/agent_change_handler.js';
 import {AgentFileOptions, AgentLoader} from '../utils/agent_loader.js';
+import type {BaseAgentLoader} from '../utils/base_agent_loader.js';
 import {formatHeaderForLog} from '../utils/log_utils.js';
 import {AdkLogger} from '../utils/logger.js';
+import {SharedValue} from '../utils/shared_value.js';
 import {
   ApiServerSpanExporter,
   hrTimeToNanoseconds,
@@ -93,7 +100,10 @@ import {
   createOriginCheckMiddleware,
   parseAllowedOrigins,
 } from './origin_check.js';
-import {parseCreateSessionBody} from './session_event_utils.js';
+import {
+  assertCallerAllowedStateKeys,
+  parseCreateSessionBody,
+} from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
 
 /**
@@ -103,7 +113,10 @@ import {renderStructureGraphAsDot} from './structure_graph.js';
  */
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
 
-interface ServerOptions {
+/**
+ * Configuration options for {@link AdkApiServer}.
+ */
+export interface ServerOptions {
   agentsDir?: string;
   host?: string;
   port?: number;
@@ -111,7 +124,17 @@ interface ServerOptions {
   memoryService?: BaseMemoryService;
   artifactService?: BaseArtifactService;
   credentialService?: BaseCredentialService;
-  agentLoader?: AgentLoader;
+  /**
+   * Store for eval sets. Defaults to a {@link LocalEvalSetsManager} on the
+   * agents directory.
+   */
+  evalSetsManager?: EvalSetsManager;
+  /**
+   * Store for eval set results. Defaults to a
+   * {@link LocalEvalSetResultsManager} on the agents directory.
+   */
+  evalSetResultsManager?: EvalSetResultsManager;
+  agentLoader?: BaseAgentLoader;
   agentFileLoadOptions?: AgentFileOptions;
   serveDebugUI?: boolean;
   /**
@@ -206,8 +229,15 @@ export class AdkApiServer {
   }
 
   readonly app: express.Application;
+  /** App names whose cached {@link Runner} instances must be recreated on the next run. */
+  readonly runnersToClean = new Set<string>();
+  /** Shared reference tracking the most recently executed app name. */
+  readonly currentAppNameRef = new SharedValue<string>({value: ''});
   private readonly agentsDir?: string;
-  private readonly agentLoader: AgentLoader;
+  private readonly agentLoader: BaseAgentLoader;
+  private readonly ownsAgentLoader: boolean;
+  private readonly reloadAgents: boolean;
+  private agentChangeWatcher?: fs.FSWatcher;
   /**
    * Caches below are keyed by request path parameters (`appName`, `eventId`,
    * `sessionId`), so each is created with `Object.create(null)`. On an
@@ -217,12 +247,15 @@ export class AdkApiServer {
    * aliases `Object.prototype` on write.
    */
   private readonly runnerCache: Record<string, Runner> = Object.create(null);
+  private readonly retiredRunners = new Set<Runner>();
+  private readonly activeRunCounts = new Map<Runner, number>();
+  private readonly closingRetiredRunners = new Set<Promise<void>>();
   private readonly sessionService: BaseSessionService;
   private readonly memoryService: BaseMemoryService;
   private readonly artifactService: BaseArtifactService;
   private readonly credentialService: BaseCredentialService;
-  private readonly evalSetsManager: LocalEvalSetsManager;
-  private readonly evalSetResultsManager: LocalEvalSetResultsManager;
+  private readonly evalSetsManager: EvalSetsManager;
+  private readonly evalSetResultsManager: EvalSetResultsManager;
   private readonly serveDebugUI: boolean;
   private readonly allowedOrigins: string[];
   private readonly allowedHosts?: string[];
@@ -258,14 +291,19 @@ export class AdkApiServer {
       fs.statSync(configuredAgentsDir).isFile()
         ? path.dirname(path.resolve(configuredAgentsDir))
         : path.resolve(configuredAgentsDir);
-    this.evalSetsManager = new LocalEvalSetsManager(evalBaseDir);
-    this.evalSetResultsManager = new LocalEvalSetResultsManager(evalBaseDir);
+    this.evalSetsManager =
+      options.evalSetsManager ?? new LocalEvalSetsManager(evalBaseDir);
+    this.evalSetResultsManager =
+      options.evalSetResultsManager ??
+      new LocalEvalSetResultsManager(evalBaseDir);
+    this.ownsAgentLoader = options.agentLoader === undefined;
+    this.reloadAgents = options.reloadAgents ?? false;
     this.agentLoader =
       options.agentLoader ??
       new AgentLoader(
         options.agentsDir,
         options.agentFileLoadOptions,
-        options.reloadAgents ?? false,
+        this.reloadAgents,
       );
     this.serveDebugUI = options.serveDebugUI ?? false;
     // A browser sends one Origin per request, so a comma-separated
@@ -360,7 +398,43 @@ export class AdkApiServer {
     }
   }
 
+  private startAgentChangeWatcher(): void {
+    if (
+      this.agentChangeWatcher ||
+      this.ownsAgentLoader ||
+      !this.reloadAgents ||
+      !this.agentsDir
+    ) {
+      return;
+    }
+
+    try {
+      const resolvedAgentsDir = path.resolve(this.agentsDir);
+      const changeHandler = new AgentChangeEventHandler({
+        agentLoader: this.agentLoader,
+        runnersToClean: this.runnersToClean,
+        agentsDir: resolvedAgentsDir,
+      });
+      const isSingleFile =
+        fs.existsSync(resolvedAgentsDir) &&
+        fs.statSync(resolvedAgentsDir).isFile();
+      this.agentChangeWatcher = fs.watch(
+        isSingleFile ? path.dirname(resolvedAgentsDir) : resolvedAgentsDir,
+        isSingleFile ? {} : {recursive: true},
+        changeHandler.createWatchListener(),
+      );
+      this.agentChangeWatcher.on('error', (err) => {
+        this.logger.warn(`Agent file watcher error: ${getErrorMessage(err)}`);
+      });
+    } catch (err: unknown) {
+      this.logger.warn(
+        `Could not start agent file watcher: ${getErrorMessage(err)}`,
+      );
+    }
+  }
+
   private async init() {
+    this.startAgentChangeWatcher();
     const app = this.app;
     const requestHooks = await this.setupTelemetry();
     this.requestHooks = requestHooks;
@@ -648,7 +722,11 @@ export class AdkApiServer {
 
           const agentFile = await this.agentLoader.getAgentFile(appName);
           return res.json(
-            serializeAppInfo(appName, rootAgent, await agentFile.readReadme()),
+            serializeAppInfo(
+              appName,
+              rootAgent,
+              await agentFile.readReadme?.(),
+            ),
           );
         } catch (e) {
           const error = `Failed to get app info: ${e}`;
@@ -1070,39 +1148,16 @@ export class AdkApiServer {
     );
 
     // --------------------- Eval Sets related endpoints -----------------------
-    const getEvalBaseDir = (): string => {
-      const configured = this.agentsDir ?? process.cwd();
-      return fs.existsSync(configured) && fs.statSync(configured).isFile()
-        ? path.dirname(path.resolve(configured))
-        : path.resolve(configured);
-    };
-    // These checks are lexical. They keep request-supplied names from leaving
-    // the eval base directory, but they do not follow symlinks.
-    const resolveAppEvalDir = (appName: string): string => {
-      validatePathSegment(appName, 'appName');
-      const baseDir = getEvalBaseDir();
-      const appDir = path.resolve(baseDir, appName);
-      const rel = path.relative(baseDir, appDir);
-      if (
-        !rel ||
-        rel.startsWith('..') ||
-        path.isAbsolute(rel) ||
-        path.dirname(appDir) !== baseDir
-      ) {
-        throw new InputValidationError(`Invalid appName '${appName}'.`);
-      }
-      return appDir;
-    };
     app.post(
       [
         '/apps/:appName/eval_sets/:evalSetId',
         '/dev/apps/:appName/eval_sets/:evalSetId',
       ],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
-          this.evalSetsManager.createEvalSet(appName, evalSetId);
+          await this.evalSetsManager.createEvalSet(appName, evalSetId);
           return res.status(200).json({});
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
@@ -1117,13 +1172,18 @@ export class AdkApiServer {
 
     app.get(
       ['/apps/:appName/eval_sets', '/dev/apps/:appName/eval_sets'],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
-          return res.json(this.evalSetsManager.listEvalSets(appName));
+          return res.json(await this.evalSetsManager.listEvalSets(appName));
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
             return res.status(400).json({error: e.message});
+          }
+          if (e instanceof NotFoundError) {
+            // A missing storage location means the app has no eval sets yet.
+            this.logger.warn(`Listing eval sets: ${e.message}`);
+            return res.json([]);
           }
           const error = `Failed to list eval sets: ${getErrorMessage(e)}`;
           this.logger.error(error);
@@ -1149,7 +1209,7 @@ export class AdkApiServer {
           const userId = String(body['userId'] ?? body['user_id'] ?? '');
 
           // `addEvalCase` validates the eval ID format below.
-          const existingEvalSet = this.evalSetsManager.getEvalSet(
+          const existingEvalSet = await this.evalSetsManager.getEvalSet(
             appName,
             evalSetId,
           );
@@ -1181,11 +1241,10 @@ export class AdkApiServer {
           await using _bundleLease = agentFile.retain();
           const loaded = await agentFile.load();
           const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
-          const initialSessionState = isApp(rootAgent)
-            ? {...session.state}
-            : 'subAgents' in rootAgent
-              ? createEmptyState(rootAgent, session.state)
-              : {...session.state};
+          const initialSessionState = createEmptyState(
+            rootAgent,
+            filterCallerAllowedState(session.state),
+          );
 
           const newEvalCase: EvalCase = {
             evalId,
@@ -1198,7 +1257,11 @@ export class AdkApiServer {
             creationTimestamp: Date.now() / 1000,
           };
 
-          this.evalSetsManager.addEvalCase(appName, evalSetId, newEvalCase);
+          await this.evalSetsManager.addEvalCase(
+            appName,
+            evalSetId,
+            newEvalCase,
+          );
           return res.status(200).json({});
         } catch (e: unknown) {
           if (e instanceof InputValidationError || e instanceof NotFoundError) {
@@ -1216,11 +1279,11 @@ export class AdkApiServer {
         '/apps/:appName/eval_sets/:evalSetId/evals',
         '/dev/apps/:appName/eval_sets/:evalSetId/evals',
       ],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
-          const evalSetData = this.evalSetsManager.getEvalSet(
+          const evalSetData = await this.evalSetsManager.getEvalSet(
             appName,
             evalSetId,
           );
@@ -1247,12 +1310,12 @@ export class AdkApiServer {
         '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
         '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
       ],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
           const evalCaseId = req.params['evalCaseId'];
-          const evalCaseToFind = this.evalSetsManager.getEvalCase(
+          const evalCaseToFind = await this.evalSetsManager.getEvalCase(
             appName,
             evalSetId,
             evalCaseId,
@@ -1279,7 +1342,7 @@ export class AdkApiServer {
         '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
         '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
       ],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
@@ -1319,7 +1382,13 @@ export class AdkApiServer {
             ...body,
             evalId: evalCaseId,
           });
-          this.evalSetsManager.updateEvalCase(
+          if (updatedEvalCase.sessionInput?.state !== undefined) {
+            assertCallerAllowedStateKeys(
+              updatedEvalCase.sessionInput.state,
+              'sessionInput.state',
+            );
+          }
+          await this.evalSetsManager.updateEvalCase(
             appName,
             evalSetId,
             updatedEvalCase,
@@ -1344,12 +1413,16 @@ export class AdkApiServer {
         '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
         '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
       ],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
           const evalCaseId = req.params['evalCaseId'];
-          this.evalSetsManager.deleteEvalCase(appName, evalSetId, evalCaseId);
+          await this.evalSetsManager.deleteEvalCase(
+            appName,
+            evalSetId,
+            evalCaseId,
+          );
           return res.status(200).json({});
         } catch (e: unknown) {
           if (e instanceof NotFoundError || e instanceof InputValidationError) {
@@ -1371,7 +1444,10 @@ export class AdkApiServer {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
-          const evalSet = this.evalSetsManager.getEvalSet(appName, evalSetId);
+          const evalSet = await this.evalSetsManager.getEvalSet(
+            appName,
+            evalSetId,
+          );
           if (!evalSet) {
             return res.status(400).json({
               error: `Eval set ${evalSetId} not found.`,
@@ -1404,14 +1480,7 @@ export class AdkApiServer {
             });
           }
 
-          const resetFunc = this.agentsDir
-            ? await tryGetResetFunc(
-                fs.existsSync(this.agentsDir) &&
-                  fs.statSync(this.agentsDir).isFile()
-                  ? this.agentsDir
-                  : resolveAppEvalDir(appName),
-              )
-            : undefined;
+          const resetFunc = agentFile.getResetFunc?.();
 
           const runEvalResults: RunEvalResult[] = [];
           const evalCaseResults: EvalCaseResult[] = [];
@@ -1421,8 +1490,8 @@ export class AdkApiServer {
             resetFunc,
             evalMetrics.length > 0 ? evalMetrics : undefined,
             /* printDetailedResults= */ false,
-            this.sessionService,
-            this.artifactService,
+            new InMemorySessionService(),
+            new InMemoryArtifactService(),
           )) {
             const sessionDetails =
               evalResult.session_details &&
@@ -1449,7 +1518,7 @@ export class AdkApiServer {
             evalCaseResults.push(evalResult);
           }
 
-          this.evalSetResultsManager.saveEvalSetResult({
+          await this.evalSetResultsManager.saveEvalSetResult({
             appName,
             evalSetId,
             evalCaseResults,
@@ -1473,14 +1542,15 @@ export class AdkApiServer {
         '/apps/:appName/eval_results/:evalResultId',
         '/dev/apps/:appName/eval_results/:evalResultId',
       ],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           const evalResultId = req.params['evalResultId'];
-          const evalSetResult = this.evalSetResultsManager.getEvalSetResult(
-            appName,
-            evalResultId,
-          );
+          const evalSetResult =
+            await this.evalSetResultsManager.getEvalSetResult(
+              appName,
+              evalResultId,
+            );
           return res.json(evalSetResult);
         } catch (e: unknown) {
           if (e instanceof NotFoundError || e instanceof InputValidationError) {
@@ -1495,11 +1565,11 @@ export class AdkApiServer {
 
     app.get(
       ['/apps/:appName/eval_results', '/dev/apps/:appName/eval_results'],
-      (req: Request, res: Response) => {
+      async (req: Request, res: Response) => {
         try {
           const appName = req.params['appName'];
           return res.json(
-            this.evalSetResultsManager.listEvalSetResults(appName),
+            await this.evalSetResultsManager.listEvalSetResults(appName),
           );
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
@@ -1513,8 +1583,35 @@ export class AdkApiServer {
     );
 
     app.get('/apps/:appName/eval_metrics', (req: Request, res: Response) => {
-      return res.status(501).json({error: 'Not implemented'});
+      try {
+        validatePathSegment(req.params['appName'], 'appName');
+        return res.json(getRegisteredEvalMetrics());
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          return res.status(400).json({error: e.message});
+        }
+        const error = `Failed to list eval metrics: ${getErrorMessage(e)}`;
+        this.logger.error(error);
+        return res.status(500).json({error});
+      }
     });
+
+    app.get(
+      '/dev/apps/:appName/metrics-info',
+      (req: Request, res: Response) => {
+        try {
+          validatePathSegment(req.params['appName'], 'appName');
+          return res.json({metricsInfo: getRegisteredEvalMetrics()});
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            return res.status(400).json({error: e.message});
+          }
+          const error = `Failed to list metrics info: ${getErrorMessage(e)}`;
+          this.logger.error(error);
+          return res.status(500).json({error});
+        }
+      },
+    );
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
@@ -1529,6 +1626,11 @@ export class AdkApiServer {
       const appNameError = getAppNameError(appName);
       if (appNameError) {
         res.status(400).json({error: appNameError});
+        return;
+      }
+      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      if (stateDeltaError) {
+        res.status(400).json({error: stateDeltaError});
         return;
       }
       const session = await this.sessionService.getSession({
@@ -1807,12 +1909,20 @@ export class AdkApiServer {
       }
 
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
+      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      if (stateDeltaError) {
+        return {status: 400, error: stateDeltaError};
+      }
       const customMetadata = pickField(sources, [
         'custom_metadata',
         'customMetadata',
       ]);
       const rawRunConfig = pickField(sources, ['run_config', 'runConfig']);
       const state = pickField([input], ['state']);
+      const stateError = getCallerStateError(state, 'state');
+      if (stateError) {
+        return {status: 400, error: stateError};
+      }
 
       return {
         classMethod,
@@ -2039,6 +2149,11 @@ export class AdkApiServer {
       const appNameError = getAppNameError(appName);
       if (appNameError) {
         res.status(400).json({error: appNameError});
+        return;
+      }
+      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      if (stateDeltaError) {
+        res.status(400).json({error: stateDeltaError});
         return;
       }
 
@@ -2378,6 +2493,7 @@ export class AdkApiServer {
       // Resolve the app through the loader first, so an unknown app name
       // never reaches the `.env` lookup.
       const agentFile = await this.agentLoader.getAgentFile(appName);
+      this.currentAppNameRef.value = appName;
       this.loadAgentDotenv(appName);
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
@@ -2391,13 +2507,18 @@ export class AdkApiServer {
             }
           : {};
 
-      for await (const event of runner.runLive({
-        userId: session.userId,
-        sessionId: session.id,
-        liveRequestQueue,
-        runConfig,
-      })) {
-        sendWsText(JSON.stringify(publicEvent(event)));
+      this.beginRunnerRun(runner);
+      try {
+        for await (const event of runner.runLive({
+          userId: session.userId,
+          sessionId: session.id,
+          liveRequestQueue,
+          runConfig,
+        })) {
+          sendWsText(JSON.stringify(publicEvent(event)));
+        }
+      } finally {
+        await this.endRunnerRun(runner);
       }
     } catch (e: unknown) {
       this.logger.error(`Error in run_live WebSocket: ${e}`);
@@ -2416,11 +2537,20 @@ export class AdkApiServer {
   }
 
   async stop(): Promise<void> {
-    const runners = Object.values(this.runnerCache);
+    this.agentChangeWatcher?.close();
+    this.agentChangeWatcher = undefined;
+    const runners = [
+      ...Object.values(this.runnerCache),
+      ...this.retiredRunners,
+    ];
     for (const key of Object.keys(this.runnerCache)) {
       delete this.runnerCache[key];
     }
-    await closeRunners(runners);
+    this.retiredRunners.clear();
+    await Promise.all([closeRunners(runners), ...this.closingRetiredRunners]);
+    if (this.ownsAgentLoader) {
+      await this.agentLoader.disposeAll();
+    }
 
     const server = this.server;
     // A failed `start()` (EADDRINUSE) and an already-closed server both leave
@@ -2488,16 +2618,51 @@ export class AdkApiServer {
     loadDotenvForAgent(appName, this.agentsDir);
   }
 
+  private beginRunnerRun(runner: Runner): void {
+    this.activeRunCounts.set(
+      runner,
+      (this.activeRunCounts.get(runner) ?? 0) + 1,
+    );
+  }
+
+  private async endRunnerRun(runner: Runner): Promise<void> {
+    const remaining = (this.activeRunCounts.get(runner) ?? 0) - 1;
+    if (remaining > 0) {
+      this.activeRunCounts.set(runner, remaining);
+      return;
+    }
+
+    this.activeRunCounts.delete(runner);
+    if (!this.a2a && this.retiredRunners.delete(runner)) {
+      await this.closeRetiredRunner(runner);
+    }
+  }
+
+  private async retireRunner(runner: Runner): Promise<void> {
+    if (!this.a2a && (this.activeRunCounts.get(runner) ?? 0) === 0) {
+      await this.closeRetiredRunner(runner);
+      return;
+    }
+    this.retiredRunners.add(runner);
+  }
+
+  private async closeRetiredRunner(runner: Runner): Promise<void> {
+    const closePromise = closeRunners([runner]).finally(() => {
+      this.closingRetiredRunners.delete(closePromise);
+    });
+    this.closingRetiredRunners.add(closePromise);
+    await closePromise;
+  }
+
   private async getRunner(
     agentOrApp: RunnableRoot | App,
     appName: string,
   ): Promise<Runner> {
     const isAppInstance = isApp(agentOrApp);
     const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
-    if (
-      !(appName in this.runnerCache) ||
-      this.runnerCache[appName].agent !== agent
-    ) {
+    const shouldClean = this.runnersToClean.delete(appName);
+    const previousRunner = this.runnerCache[appName];
+    if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
       this.runnerCache[appName] = new Runner({
         app: isAppInstance ? agentOrApp : undefined,
         appName,
@@ -2507,6 +2672,9 @@ export class AdkApiServer {
         artifactService: this.artifactService,
         credentialService: this.credentialService,
       });
+      if (previousRunner) {
+        await this.retireRunner(previousRunner);
+      }
     }
 
     return this.runnerCache[appName];
@@ -2525,23 +2693,29 @@ export class AdkApiServer {
     validatePathSegment(options.appName, 'appName');
     // Resolve the agent first, so an unknown appName never loads a .env file.
     const agentFile = await this.agentLoader.getAgentFile(options.appName);
+    this.currentAppNameRef.value = options.appName;
     this.loadAgentDotenv(options.appName);
     await using _bundleLease = agentFile.retain();
     const loaded = await agentFile.load();
     const runner = await this.getRunner(loaded, options.appName);
 
-    // Every run endpoint streams through here, so events leave without
-    // ADK-internal customMetadata.
-    for await (const event of runner.runAsync({
-      userId: options.userId,
-      sessionId: options.sessionId,
-      newMessage: options.newMessage,
-      runConfig: options.runConfig,
-      stateDelta: options.stateDelta,
-      customMetadata: options.customMetadata,
-      abortSignal: options.abortSignal,
-    })) {
-      yield publicEvent(event);
+    this.beginRunnerRun(runner);
+    try {
+      // Every run endpoint streams through here, so events leave without
+      // ADK-internal customMetadata.
+      for await (const event of runner.runAsync({
+        userId: options.userId,
+        sessionId: options.sessionId,
+        newMessage: options.newMessage,
+        runConfig: options.runConfig,
+        stateDelta: options.stateDelta,
+        customMetadata: options.customMetadata,
+        abortSignal: options.abortSignal,
+      })) {
+        yield publicEvent(event);
+      }
+    } finally {
+      await this.endRunnerRun(runner);
     }
   }
 }
@@ -2560,4 +2734,47 @@ function getAppNameError(appName: string): string | undefined {
     }
     throw e;
   }
+}
+
+/**
+ * Returns the validation message when a caller-supplied state record is not a
+ * plain object or carries disallowed or nested `__proto__` keys, or `undefined`
+ * when absent or valid.
+ */
+function getCallerStateError(
+  state: unknown,
+  fieldName: string,
+): string | undefined {
+  if (state === undefined || state === null) {
+    return undefined;
+  }
+  try {
+    assertCallerAllowedStateKeys(state, fieldName);
+    return undefined;
+  } catch (e: unknown) {
+    if (e instanceof InputValidationError) {
+      return e.message;
+    }
+    throw e;
+  }
+}
+
+/**
+ * Returns a plain-object copy of `state` containing only caller-allowed keys.
+ */
+function filterCallerAllowedState(
+  state: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(publicState(state))) {
+    if (isCallerAllowedStateKey(key)) {
+      Object.defineProperty(filtered, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return filtered;
 }

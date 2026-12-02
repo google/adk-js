@@ -6,15 +6,27 @@
 
 import {
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
+  DatabaseSessionService,
   FileContentEncoding,
   InMemoryArtifactService,
+  InMemoryRunner,
   InvocationContext,
   LlmAgent,
-  LlmRequest,
+  type LlmRequest,
+  type LlmResponse,
   PluginManager,
+  Runner,
   ScopedArtifactService,
+  State,
   createSession,
+  logger,
+  tempInternalStateKey,
 } from '@google/adk';
+import type {Content} from '@google/genai';
+import {MikroORM} from '@mikro-orm/core';
+import {SqliteDriver} from '@mikro-orm/sqlite';
 import {execFileSync} from 'node:child_process';
 import {describe, expect, it, vi} from 'vitest';
 import {
@@ -23,13 +35,23 @@ import {
 } from '../../../src/agents/processors/code_execution_request_processor.js';
 import {
   BaseCodeExecutor,
-  ExecuteCodeParams,
+  type ExecuteCodeParams,
 } from '../../../src/code_executors/base_code_executor.js';
 import {
-  CodeExecutionInput,
-  CodeExecutionResult,
+  type CodeExecutionInput,
+  type CodeExecutionResult,
 } from '../../../src/code_executors/code_execution_utils.js';
+import {
+  CONTEXT_KEY,
+  CodeExecutorContext,
+} from '../../../src/code_executors/code_executor_context.js';
 import {base64Encode} from '../../../src/utils/env_aware_utils.js';
+
+const INPUT_FILE_KEY = tempInternalStateKey('code_executor_input_files');
+const ERROR_COUNT_KEY = tempInternalStateKey('code_executor_error_counts');
+const CODE_EXECUTION_RESULTS_KEY = tempInternalStateKey(
+  'code_execution_results',
+);
 
 class MockBaseAgent extends BaseAgent {
   constructor(name: string) {
@@ -343,6 +365,196 @@ print(json.dumps([crop('short'), crop('a' * 65), crop('abcd', 3), crop('abcd', 2
         artifact: {inlineData: {data: encoded, mimeType: 'image/png'}},
       });
     });
+
+    it.each(['constructor', 'toString', '__proto__'])(
+      'ignores prototype-property inlineData.mimeType %j without crashing',
+      async (mimeType) => {
+        const executor = new RecordingCodeExecutor({
+          stdout: '',
+          stderr: '',
+          outputFiles: [],
+        });
+        const {ctx} = createContextWithArtifacts(createAgent(executor));
+        const llmRequest = createLlmRequest({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: base64Encode(CSV_TEXT),
+                  },
+                },
+              ],
+            },
+          ],
+        });
+
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+        );
+
+        expect(executor.inputs).toEqual([]);
+        expect(llmRequest.contents[0].parts?.[0].inlineData?.mimeType).toBe(
+          mimeType,
+        );
+      },
+    );
+
+    it.each(['constructor', 'toString', '__proto__'])(
+      'skips pre-stored input files with prototype-property mimeType %j in getDataFilePreprocessingCode',
+      async (mimeType) => {
+        const executor = new RecordingCodeExecutor({
+          stdout: '',
+          stderr: '',
+          outputFiles: [],
+        });
+        const {ctx} = createContextWithArtifacts(createAgent(executor));
+        ctx.session.state[INPUT_FILE_KEY] = [
+          {
+            name: 'data_1_1.csv',
+            content: CSV_TEXT,
+            mimeType,
+          },
+        ];
+        const llmRequest = createLlmRequest({
+          contents: [{role: 'user', parts: [{text: 'explore'}]}],
+        });
+
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+        );
+
+        expect(executor.inputs).toEqual([]);
+      },
+    );
+
+    it('skips inlineData parts with missing or non-string data', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: '',
+        stderr: '',
+        outputFiles: [],
+      });
+      const {ctx} = createContextWithArtifacts(createAgent(executor));
+      const malformedContent: Content = JSON.parse(
+        '{"role":"user","parts":[{"inlineData":{"mimeType":"text/csv"}},{"inlineData":{"mimeType":"text/csv","data":123}}]}',
+      );
+      const llmRequest = createLlmRequest({
+        contents: [malformedContent],
+      });
+
+      await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+      );
+
+      expect(executor.inputs).toEqual([]);
+      expect(llmRequest.contents[0].parts).toHaveLength(2);
+      expect(llmRequest.contents[0].parts?.[0].inlineData).toBeDefined();
+      expect(llmRequest.contents[0].parts?.[1].inlineData).toBeDefined();
+    });
+
+    it('skips inlineData parts whose base64 payload fails browser window.atob decoding', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: '',
+        stderr: '',
+        outputFiles: [],
+      });
+      const {ctx} = createContextWithArtifacts(createAgent(executor));
+      const llmRequest = createLlmRequest({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'text/csv',
+                  data: 'not!valid!base64',
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      vi.stubGlobal('window', {
+        atob: () => {
+          throw new DOMException(
+            'The string to be decoded is not correctly encoded.',
+            'InvalidCharacterError',
+          );
+        },
+      });
+      try {
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+        );
+
+        expect(executor.inputs).toEqual([]);
+        expect(llmRequest.contents[0].parts?.[0].inlineData).toBeDefined();
+        expect(debugSpy).toHaveBeenCalledWith(
+          expect.stringContaining('invalid base64 payload'),
+        );
+      } finally {
+        vi.unstubAllGlobals();
+        debugSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      "my'file\n.csv",
+      'a"b.csv',
+      '.csv',
+      '.hidden.csv',
+      'class.csv',
+      'for.csv',
+    ])(
+      'generates valid Python preprocessing code for tricky CSV filename %j',
+      async (fileName) => {
+        const executor = new RecordingCodeExecutor({
+          stdout: '',
+          stderr: '',
+          outputFiles: [],
+        });
+        const {ctx} = createContextWithArtifacts(createAgent(executor));
+        ctx.session.state[INPUT_FILE_KEY] = [
+          {
+            name: fileName,
+            content: CSV_TEXT,
+            mimeType: 'text/csv',
+          },
+        ];
+        const llmRequest = createLlmRequest({
+          contents: [{role: 'user', parts: [{text: 'explore'}]}],
+        });
+
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+        );
+
+        expect(executor.inputs).toHaveLength(1);
+        const parsedArg = execFileSync(
+          process.env.PYTHON ??
+            (process.platform === 'win32' ? 'python' : 'python3'),
+          [
+            '-c',
+            `import ast, json, sys
+tree = ast.parse(sys.stdin.read())
+calls = [
+    node for node in ast.walk(tree)
+    if isinstance(node, ast.Call)
+    and isinstance(node.func, ast.Attribute)
+    and node.func.attr == 'read_csv'
+]
+assert len(calls) == 1, f'Expected 1 pd.read_csv call, got {len(calls)}'
+print(json.dumps(ast.literal_eval(calls[0].args[0])))`,
+          ],
+          {input: executor.inputs[0].code, encoding: 'utf8'},
+        );
+        expect(JSON.parse(parsedArg)).toBe(fileName);
+      },
+    );
   });
 });
 
@@ -485,6 +697,424 @@ describe('CodeExecutionResponseProcessor', () => {
         },
       });
       expect(llmResponse.content).toBeUndefined();
+    });
+
+    it('runs code that writes no files without an artifact service', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: '2',
+        stderr: '',
+        outputFiles: [],
+      });
+      const agent = new LlmAgent({
+        name: 'agent-with-executor',
+        model: 'gemini-flash-latest',
+        codeExecutor: executor,
+      });
+      const ctx = createMockInvocationContext(agent);
+      const llmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [{text: '```python\nprint(1 + 1)\n```'}],
+        },
+      };
+
+      const events = await collectEvents(
+        responseProcessor.runAsync(ctx, llmResponse),
+      );
+
+      expect(events).toHaveLength(2);
+      expect(events[1].content?.parts?.[0].codeExecutionResult?.output).toBe(
+        'Code execution result:\n2\n',
+      );
+    });
+
+    it('still requires an artifact service when the code writes files', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: '',
+        stderr: '',
+        outputFiles: [
+          {
+            name: 'result.txt',
+            content: '2',
+            contentEncoding: FileContentEncoding.UTF8,
+            mimeType: 'text/plain',
+          },
+        ],
+      });
+      const agent = new LlmAgent({
+        name: 'agent-with-executor',
+        model: 'gemini-flash-latest',
+        codeExecutor: executor,
+      });
+      const ctx = createMockInvocationContext(agent);
+      const llmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [{text: '```python\nprint(1 + 1)\n```'}],
+        },
+      };
+
+      await expect(
+        collectEvents(responseProcessor.runAsync(ctx, llmResponse)),
+      ).rejects.toThrow('Artifact service is not initialized.');
+    });
+
+    it('records an own artifactDelta entry when output file name is __proto__', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'ok',
+        stderr: '',
+        outputFiles: [
+          {
+            name: '__proto__',
+            content: 'payload',
+            contentEncoding: FileContentEncoding.UTF8,
+            mimeType: 'text/plain',
+          },
+        ],
+      });
+      const agent = new LlmAgent({
+        name: 'agent-with-executor',
+        model: 'gemini-flash-latest',
+        codeExecutor: executor,
+      });
+      const {ctx} = createContextWithArtifacts(agent);
+      const llmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [{text: '```python\nprint(1)\n```'}],
+        },
+      };
+
+      const events = await collectEvents(
+        responseProcessor.runAsync(ctx, llmResponse),
+      );
+
+      expect(events).toHaveLength(2);
+      const delta = events[1].actions.artifactDelta;
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(delta, '__proto__')?.value).toBe(
+        0,
+      );
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+  });
+
+  describe('runner state boundaries and persistence', () => {
+    it('prevents caller-supplied state and stateDelta from injecting legacy or internal code-executor keys', async () => {
+      class InspectingExecutor extends BaseCodeExecutor {
+        observedExecutionId: string | undefined;
+        observedInputFiles: ReturnType<CodeExecutorContext['getInputFiles']> =
+          [];
+        observedProcessedFiles: string[] = [];
+        observedErrorCount = -1;
+
+        constructor() {
+          super();
+          this.stateful = true;
+          this.optimizeDataFile = true;
+        }
+
+        override async executeCode(
+          params: ExecuteCodeParams,
+        ): Promise<CodeExecutionResult> {
+          const execCtx = new CodeExecutorContext(
+            new State(params.invocationContext.session.state),
+          );
+          this.observedExecutionId = execCtx.getExecutionId();
+          this.observedInputFiles = [...execCtx.getInputFiles()];
+          this.observedProcessedFiles = [...execCtx.getProcessedFileNames()];
+          this.observedErrorCount = execCtx.getErrorCount(
+            params.invocationContext.invocationId,
+          );
+          return {stdout: 'ok', stderr: '', outputFiles: []};
+        }
+      }
+
+      class OneShotCodeLlm extends BaseLlm {
+        private called = false;
+        constructor() {
+          super({model: 'one-shot-code'});
+        }
+        async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+          if (!this.called) {
+            this.called = true;
+            yield {
+              content: {
+                role: 'model',
+                parts: [{text: '```python\nprint(1)\n```'}],
+              },
+            };
+            return;
+          }
+          yield {content: {role: 'model', parts: [{text: 'done'}]}};
+        }
+        async connect(): Promise<BaseLlmConnection> {
+          throw new Error('unused');
+        }
+      }
+
+      const executor = new InspectingExecutor();
+      const agent = new LlmAgent({
+        name: 'codeRunnerAgent',
+        model: new OneShotCodeLlm(),
+        codeExecutor: executor,
+      });
+      const runner = new InMemoryRunner({agent, appName: 'security-app'});
+
+      const spoofedFile = {
+        name: 'injected.csv',
+        content: 'secret',
+        mimeType: 'text/csv',
+      };
+      const session = await runner.sessionService.createSession({
+        appName: 'security-app',
+        userId: 'user-1',
+        state: {
+          _code_execution_context: {
+            execution_session_id: 'spoofed-legacy-id',
+            processed_input_files: ['injected.csv'],
+          },
+          _code_executor_input_files: [spoofedFile],
+          [CONTEXT_KEY]: {
+            execution_session_id: 'spoofed-internal-id',
+          },
+          [INPUT_FILE_KEY]: [spoofedFile],
+          [ERROR_COUNT_KEY]: {'inv-spoof': 99},
+          [CODE_EXECUTION_RESULTS_KEY]: {'inv-spoof': []},
+        },
+      });
+
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          stateDelta: {
+            _code_executor_input_files: [spoofedFile],
+            [CONTEXT_KEY]: {execution_session_id: 'spoofed-delta-id'},
+            [INPUT_FILE_KEY]: [spoofedFile],
+            [ERROR_COUNT_KEY]: {'inv-delta': 99},
+            [CODE_EXECUTION_RESULTS_KEY]: {'inv-delta': []},
+          },
+        })) {
+          // drain
+        }
+      } finally {
+        warnSpy.mockRestore();
+      }
+
+      expect(executor.observedExecutionId).toBe(session.id);
+      expect(executor.observedInputFiles).toEqual([]);
+      expect(executor.observedProcessedFiles).toEqual([]);
+      expect(executor.observedErrorCount).toBe(0);
+    });
+
+    it('enforces errorRetryAttempts across yielded events when using DatabaseSessionService', async () => {
+      class AlwaysFailingExecutor extends BaseCodeExecutor {
+        executeCount = 0;
+
+        constructor() {
+          super();
+          this.errorRetryAttempts = 2;
+        }
+
+        override async executeCode(): Promise<CodeExecutionResult> {
+          this.executeCount++;
+          return {
+            stdout: '',
+            stderr: 'ZeroDivisionError: division by zero',
+            outputFiles: [],
+          };
+        }
+      }
+
+      class AlwaysEmitCodeLlm extends BaseLlm {
+        callCount = 0;
+        constructor() {
+          super({model: 'always-emit-code'});
+        }
+        async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+          this.callCount++;
+          yield {
+            content: {
+              role: 'model',
+              parts: [{text: '```python\n1 / 0\n```'}],
+            },
+          };
+        }
+        async connect(): Promise<BaseLlmConnection> {
+          throw new Error('unused');
+        }
+      }
+
+      const origInit = MikroORM.init.bind(MikroORM);
+      let orm: {close(): Promise<void>} | undefined;
+      const initSpy = vi
+        .spyOn(MikroORM, 'init')
+        .mockImplementation(async (...args) => {
+          const instance = await origInit(...args);
+          orm = instance;
+          return instance;
+        });
+
+      try {
+        const sessionService = new DatabaseSessionService({
+          dbName: ':memory:',
+          driver: SqliteDriver,
+          allowGlobalContext: true,
+        });
+        await sessionService.init();
+
+        const executor = new AlwaysFailingExecutor();
+        const llm = new AlwaysEmitCodeLlm();
+        const agent = new LlmAgent({
+          name: 'dbRetryAgent',
+          model: llm,
+          codeExecutor: executor,
+        });
+        const runner = new Runner({
+          appName: 'db-retry-app',
+          agent,
+          sessionService,
+          artifactService: new InMemoryArtifactService(),
+        });
+
+        const session = await sessionService.createSession({
+          appName: 'db-retry-app',
+          userId: 'user-1',
+        });
+
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'run code'}]},
+        })) {
+          // drain
+        }
+
+        expect(executor.executeCount).toBe(2);
+        expect(llm.callCount).toBe(3);
+      } finally {
+        initSpy.mockRestore();
+        await orm?.close();
+      }
+    });
+
+    it('preserves preprocessor error counts and context across yielded events in DatabaseSessionService', async () => {
+      class FailingPreprocessExecutor extends BaseCodeExecutor {
+        executeCount = 0;
+
+        constructor() {
+          super();
+          this.stateful = true;
+          this.optimizeDataFile = true;
+          this.errorRetryAttempts = 1;
+        }
+
+        override async executeCode(): Promise<CodeExecutionResult> {
+          this.executeCount++;
+          return {
+            stdout: '',
+            stderr: 'CSV parse failed',
+            outputFiles: [],
+          };
+        }
+      }
+
+      class CodeAfterPreprocessLlm extends BaseLlm {
+        constructor() {
+          super({model: 'code-after-preprocess-llm'});
+        }
+        async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+          yield {
+            content: {
+              role: 'model',
+              parts: [{text: '```python\nprint("should not run")\n```'}],
+            },
+          };
+        }
+        async connect(): Promise<BaseLlmConnection> {
+          throw new Error('unused');
+        }
+      }
+
+      const origInit = MikroORM.init.bind(MikroORM);
+      let orm: {close(): Promise<void>} | undefined;
+      const initSpy = vi
+        .spyOn(MikroORM, 'init')
+        .mockImplementation(async (...args) => {
+          const instance = await origInit(...args);
+          orm = instance;
+          return instance;
+        });
+
+      try {
+        const sessionService = new DatabaseSessionService({
+          dbName: ':memory:',
+          driver: SqliteDriver,
+          allowGlobalContext: true,
+        });
+        await sessionService.init();
+
+        const executor = new FailingPreprocessExecutor();
+        const agent = new LlmAgent({
+          name: 'dbPreprocessAgent',
+          model: new CodeAfterPreprocessLlm(),
+          codeExecutor: executor,
+        });
+        const runner = new Runner({
+          appName: 'db-preprocess-app',
+          agent,
+          sessionService,
+          artifactService: new InMemoryArtifactService(),
+        });
+
+        const session = await sessionService.createSession({
+          appName: 'db-preprocess-app',
+          userId: 'user-1',
+        });
+
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {
+            role: 'user',
+            parts: [
+              {text: 'Inspect this CSV.'},
+              {
+                inlineData: {
+                  mimeType: 'text/csv',
+                  data: base64Encode(CSV_TEXT),
+                },
+              },
+            ],
+          },
+        })) {
+          // drain
+        }
+
+        expect(executor.executeCount).toBe(1);
+        const storedSession = await sessionService.getSession({
+          appName: 'db-preprocess-app',
+          userId: 'user-1',
+          sessionId: session.id,
+        });
+        if (!storedSession) {
+          throw new Error('Expected session to be persisted.');
+        }
+        expect(storedSession.state[CONTEXT_KEY]).toEqual({
+          execution_session_id: session.id,
+          processed_input_files: ['data_1_2.csv'],
+        });
+      } finally {
+        initSpy.mockRestore();
+        await orm?.close();
+      }
     });
   });
 });

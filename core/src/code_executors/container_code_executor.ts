@@ -90,14 +90,15 @@ export interface ContainerCodeExecutorOptions {
  * through `tsx`, which type-strips and executes in one step but cannot be
  * fetched on demand, so the image must preinstall it.
  */
-const LANGUAGE_RUNTIME_COMMAND_MAP: Partial<
-  Record<CodeExecutionLanguage, string[]>
-> = {
-  [CodeExecutionLanguage.PYTHON]: ['python3', '-c'],
-  [CodeExecutionLanguage.JAVASCRIPT]: ['node', '-e'],
-  [CodeExecutionLanguage.TYPESCRIPT]: ['tsx', '--eval'],
-  [CodeExecutionLanguage.SHELL]: ['sh', '-c'],
-};
+const LANGUAGE_RUNTIME_COMMAND_MAP: ReadonlyMap<
+  CodeExecutionLanguage,
+  readonly string[]
+> = new Map([
+  [CodeExecutionLanguage.PYTHON, ['python3', '-c']],
+  [CodeExecutionLanguage.JAVASCRIPT, ['node', '-e']],
+  [CodeExecutionLanguage.TYPESCRIPT, ['tsx', '--eval']],
+  [CodeExecutionLanguage.SHELL, ['sh', '-c']],
+]);
 
 /**
  * A code executor that runs model-generated code inside a hardened Docker
@@ -194,11 +195,11 @@ export class ContainerCodeExecutor extends BaseCodeExecutor {
     // Unlike adk-python (which always shells out to python3), dispatch on the
     // declared language so JS/TS and shell snippets run under the right
     // interpreter instead of being fed to Python and failing at parse time.
-    const command = LANGUAGE_RUNTIME_COMMAND_MAP[language];
+    const command = LANGUAGE_RUNTIME_COMMAND_MAP.get(language);
     if (!command) {
       throw new Error(
         `Unsupported language for ContainerCodeExecutor: ${language}. ` +
-          `Supported: ${Object.keys(LANGUAGE_RUNTIME_COMMAND_MAP).join(', ')}.`,
+          `Supported: ${Array.from(LANGUAGE_RUNTIME_COMMAND_MAP.keys()).join(', ')}.`,
       );
     }
     const key = sessionKey(params.invocationContext);

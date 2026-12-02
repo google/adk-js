@@ -13,7 +13,8 @@
  * auth request and its authorization URI, `AuthSchemeType` and
  * `getOAuthGrantTypeFromFlow` classify the scheme, and
  * `AutoAuthCredentialExchanger` and `generateAuthToken` turn an access token
- * into an HTTP bearer credential.
+ * into an HTTP bearer credential. `SessionStateCredentialService` keeps a
+ * credential in session state under `__adk_internal_cred_<credentialKey>`.
  *
  * Easy to get wrong: the credential has no `redirectUri`, so the URI carries
  * no `redirect_uri` at all and the provider uses the redirect registered for
@@ -46,6 +47,7 @@ import {
   getOAuthGrantTypeFromFlow,
   InMemoryCredentialService,
   InvocationContext,
+  SessionStateCredentialService,
 } from '@google/adk';
 
 const PLACEHOLDER_ACCESS_TOKEN = 'placeholder-access-token';
@@ -138,10 +140,13 @@ async function describeCredentialManager(
   const manager = new CredentialManager(authConfig);
   const beforeResponse = await manager.getAuthCredential(toolContext);
 
-  toolContext.state.set(`temp:${authConfig.credentialKey}`, {
-    authType: AuthCredentialTypes.OAUTH2,
-    oauth2: {accessToken: PLACEHOLDER_ACCESS_TOKEN},
-  });
+  await new AuthHandler({
+    ...authConfig,
+    exchangedAuthCredential: {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {accessToken: PLACEHOLDER_ACCESS_TOKEN},
+    },
+  }).parseAndStoreAuthResponse(toolContext.state);
   const afterResponse = await manager.getAuthCredential(toolContext);
   const stored = await credentialService.loadCredential(
     authConfig,
@@ -155,6 +160,38 @@ async function describeCredentialManager(
     )}`,
     `Saved in InMemoryCredentialService: ${Boolean(
       stored?.oauth2?.accessToken,
+    )}`,
+  ];
+}
+
+/** Describes how `SessionStateCredentialService` keeps a credential in session state. */
+async function describeSessionStateCredentialService(
+  ctx: InvocationContext,
+): Promise<string[]> {
+  const credentialService = new SessionStateCredentialService();
+  const toolContext = new Context({
+    invocationContext: ctx,
+    functionCallId: 'sample-session-state-call',
+  });
+  const sessionAuthConfig: AuthConfig = {
+    ...authConfig,
+    credentialKey: 'example_session_state',
+    exchangedAuthCredential: {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {accessToken: PLACEHOLDER_ACCESS_TOKEN},
+    },
+  };
+
+  await credentialService.saveCredential(sessionAuthConfig, toolContext);
+  const loaded = await credentialService.loadCredential(
+    sessionAuthConfig,
+    toolContext,
+  );
+
+  return [
+    `SessionStateCredentialService credential key: ${sessionAuthConfig.credentialKey}`,
+    `SessionStateCredentialService loaded: ${loaded?.authType} ${redact(
+      loaded?.oauth2?.accessToken,
     )}`,
   ];
 }
@@ -177,6 +214,7 @@ class AuthShowcaseAgent extends BaseAgent {
       ...describeAuthRequest(),
       ...(await describeExchange()),
       ...(await describeCredentialManager(ctx)),
+      ...(await describeSessionStateCredentialService(ctx)),
     ];
 
     yield createEvent({

@@ -134,7 +134,12 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
     if (hasAuthCredential(authConfig, ctx.state)) {
       return undefined;
     }
-    const resumeResponse = ctx.resumeInputs[authConfig.credentialKey];
+    const resumeResponse = Object.hasOwn(
+      ctx.resumeInputs,
+      authConfig.credentialKey,
+    )
+      ? ctx.resumeInputs[authConfig.credentialKey]
+      : undefined;
     if (resumeResponse !== undefined) {
       await processAuthResume({
         responseData: resumeResponse,
@@ -167,7 +172,7 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
       shadow = new Map<string, unknown>();
       this.attachedStateByCtx.set(ctx, shadow);
     }
-    const delta: Record<string, unknown> = {};
+    const delta: Record<string, unknown> = Object.create(null);
     for (const [key, value] of Object.entries(ctx.actions.stateDelta)) {
       if (!shadow.has(key) || shadow.get(key) !== value) {
         delta[key] = value;
@@ -223,7 +228,19 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
       if (stateDelta) {
         // The handler's own writes on the event it yielded win over the
         // node's accumulated context state.
-        event.actions.stateDelta = {...stateDelta, ...event.actions.stateDelta};
+        const eventDelta = event.actions.stateDelta;
+        const merged: Record<string, unknown> = Object.create(null);
+        Object.assign(merged, stateDelta, eventDelta);
+        for (const key of Object.keys(merged)) {
+          carryDeltaStamp(
+            eventDelta && Object.hasOwn(eventDelta, key)
+              ? eventDelta
+              : stateDelta,
+            merged,
+            key,
+          );
+        }
+        event.actions.stateDelta = merged;
       }
       this.applyEmittedState(ctx, event.actions.stateDelta);
       return event;

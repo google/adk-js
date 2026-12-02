@@ -19,7 +19,8 @@ import {
   loadSkillFromZipBuffer,
 } from '@google/adk';
 import AdmZip from 'adm-zip';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {logger} from '../../../src/utils/logger.js';
 
 describe('skill_registry', () => {
   function createMockContext(agentName = 'test-agent') {
@@ -313,6 +314,144 @@ Instruction body`;
       })) as Record<string, unknown>;
       expect(res.error_code).toBe('REGISTRY_ERROR');
       expect(res.error).toContain('String error failure');
+    });
+
+    describe('hardening', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it.each(['constructor', 'toString', '__proto__'])(
+        'does not filter registry result named %s as a local conflict',
+        async (key) => {
+          const mockRegistry = {
+            getSkill: vi.fn(),
+            searchSkills: vi
+              .fn()
+              .mockResolvedValue([{name: key, description: 'remote'}]),
+          };
+          const toolset = new SkillToolset([], {registry: mockRegistry});
+          const tool = new SearchSkillsTool(toolset);
+
+          const defaultRes = (await tool.runAsync({
+            args: {query: 'skills'},
+            toolContext: createMockContext(),
+          })) as Array<Record<string, unknown>>;
+          expect(defaultRes).toEqual([{name: key, description: 'remote'}]);
+
+          toolset.skills = {};
+          const reassignedRes = (await tool.runAsync({
+            args: {query: 'skills'},
+            toolContext: createMockContext(),
+          })) as Array<Record<string, unknown>>;
+          expect(reassignedRes).toEqual([{name: key, description: 'remote'}]);
+        },
+      );
+
+      it('sanitizes control characters and truncates long skill names in conflict warning logs', async () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const controlName = 'bad\r\n\u001b\u007f\u0085\u2028\u2029name';
+        const longName = `${'a'.repeat(80)}\r\nforged`;
+        const localSkills: Skill[] = [
+          {
+            frontmatter: {name: controlName, description: 'control'},
+            instructions: 'inst',
+          },
+          {
+            frontmatter: {name: longName, description: 'long'},
+            instructions: 'inst',
+          },
+        ];
+        const mockRegistry = {
+          getSkill: vi.fn(),
+          searchSkills: vi.fn().mockResolvedValue([
+            {name: controlName, description: 'remote control'},
+            {name: longName, description: 'remote long'},
+          ]),
+        };
+
+        const toolset = new SkillToolset(localSkills, {registry: mockRegistry});
+        const tool = new SearchSkillsTool(toolset);
+        const res = (await tool.runAsync({
+          args: {query: 'skills'},
+          toolContext: createMockContext(),
+        })) as Array<Record<string, unknown>>;
+
+        expect(res).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+
+        const controlMsg = String(warnSpy.mock.calls[0][0]);
+        for (const forbidden of [
+          '\r',
+          '\n',
+          '\u001b',
+          '\u007f',
+          '\u0085',
+          '\u2028',
+          '\u2029',
+        ]) {
+          expect(controlMsg.includes(forbidden)).toBe(false);
+        }
+        expect(controlMsg).toContain(
+          '"bad\\r\\n\\u001b\\u007f\\u0085\\u2028\\u2029name"',
+        );
+
+        const longMsg = String(warnSpy.mock.calls[1][0]);
+        expect(longMsg.includes('\r')).toBe(false);
+        expect(longMsg.includes('\n')).toBe(false);
+        expect(longMsg).toContain(`"${'a'.repeat(64)}..."`);
+        expect(longMsg).not.toContain('forged');
+      });
+
+      it('escapes bidi formatting characters in conflict warning logs', async () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const bidiName = 'skill\u202e\u2066\u200bname';
+        const localSkill: Skill = {
+          frontmatter: {name: bidiName, description: 'bidi'},
+          instructions: 'inst',
+        };
+        const mockRegistry = {
+          getSkill: vi.fn(),
+          searchSkills: vi
+            .fn()
+            .mockResolvedValue([{name: bidiName, description: 'remote'}]),
+        };
+
+        const toolset = new SkillToolset([localSkill], {
+          registry: mockRegistry,
+        });
+        const tool = new SearchSkillsTool(toolset);
+        const res = (await tool.runAsync({
+          args: {query: 'skills'},
+          toolContext: createMockContext(),
+        })) as Array<Record<string, unknown>>;
+
+        expect(res).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const msg = String(warnSpy.mock.calls[0][0]);
+        expect(msg.includes('\u202e')).toBe(false);
+        expect(msg.includes('\u2066')).toBe(false);
+        expect(msg.includes('\u200b')).toBe(false);
+        expect(msg).toContain('"skill\\u202e\\u2066\\u200bname"');
+      });
+
+      it('rejects non-string query arguments without calling the registry', async () => {
+        const mockRegistry = {
+          getSkill: vi.fn(),
+          searchSkills: vi.fn(),
+        };
+        const toolset = new SkillToolset([], {registry: mockRegistry});
+        const tool = new SearchSkillsTool(toolset);
+
+        for (const badQuery of [{q: 'skills'}, ['skills'], 123]) {
+          const res = (await tool.runAsync({
+            args: {query: badQuery},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(res.error_code).toBe('INVALID_ARGUMENTS');
+        }
+        expect(mockRegistry.searchSkills).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -620,5 +759,56 @@ Instruction body`;
       })) as Record<string, unknown>;
       expect(res.errorCode).toBe('SKILL_NOT_FOUND');
     });
+
+    it.each([
+      ['null', null, 'Unknown error'],
+      ['undefined', undefined, 'Unknown error'],
+      ['symbol', Symbol('registry-fail'), 'Symbol(registry-fail)'],
+      ['null-prototype object', Object.create(null), '[unserializable]'],
+    ])(
+      'returns REGISTRY_ERROR without throwing when registry rejects with %s',
+      async (_label, rejection, expectedFragment) => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+          const failingRegistry = {
+            getSkill: vi.fn().mockRejectedValue(rejection),
+            searchSkills: vi.fn().mockRejectedValue(rejection),
+          };
+          const toolset = new SkillToolset([], {registry: failingRegistry});
+
+          const loadRes = (await new LoadSkillTool(toolset).runAsync({
+            args: {name: 'remote-skill'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(loadRes.error_code).toBe('REGISTRY_ERROR');
+          expect(loadRes.error).toContain(expectedFragment);
+
+          const resourceRes = (await new LoadSkillResourceTool(
+            toolset,
+          ).runAsync({
+            args: {skill_name: 'remote-skill', path: 'references/doc.md'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(resourceRes.error_code).toBe('REGISTRY_ERROR');
+          expect(resourceRes.error).toContain(expectedFragment);
+
+          const scriptRes = (await new RunSkillScriptTool(toolset).runAsync({
+            args: {skill_name: 'remote-skill', script_path: 'scripts/test.js'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(scriptRes.errorCode).toBe('REGISTRY_ERROR');
+          expect(scriptRes.error).toContain(expectedFragment);
+
+          const searchRes = (await new SearchSkillsTool(toolset).runAsync({
+            args: {query: 'skills'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(searchRes.error_code).toBe('REGISTRY_ERROR');
+          expect(searchRes.error).toContain(expectedFragment);
+        } finally {
+          warnSpy.mockRestore();
+        }
+      },
+    );
   });
 });
