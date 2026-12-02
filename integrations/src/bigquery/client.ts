@@ -6,8 +6,11 @@
 
 import {version} from '../version.js';
 import {
+  type BigQueryAuthClient,
   type BigQueryCredentials,
+  type GoogleOAuthCredentials,
   isBigQueryAuthClient,
+  normalizeBigQueryCredentials,
 } from './bigquery_credentials.js';
 
 /**
@@ -55,6 +58,50 @@ export interface BigQueryTableReference {
 }
 
 /**
+ * Connection property passed to a BigQuery query job (for example, to bind a
+ * query to an existing BigQuery session).
+ */
+export interface BigQueryConnectionProperty {
+  /**
+   * Connection property name (such as `'session_id'`).
+   */
+  key: string;
+
+  /**
+   * Connection property value.
+   */
+  value: string;
+}
+
+/**
+ * Dry-run metadata returned by {@link BigQueryClient.dryRun}.
+ */
+export interface BigQueryDryRunResult {
+  /**
+   * SQL statement type reported by BigQuery (such as `'SELECT'`,
+   * `'CREATE_AS_SELECT'`, or `'DROP_TABLE'`).
+   */
+  statementType?: string;
+
+  /**
+   * Session metadata when a BigQuery session was created or used by the
+   * dry-run job.
+   */
+  sessionInfo?: {
+    sessionId?: string;
+  };
+
+  /**
+   * Destination table or DDL target table reported by the dry-run job.
+   */
+  destinationTable?: {
+    projectId?: string;
+    datasetId?: string;
+    tableId?: string;
+  };
+}
+
+/**
  * Structural interface for a table handle in `@google-cloud/bigquery`.
  */
 export interface BigQuerySdkTable {
@@ -69,9 +116,26 @@ export interface BigQuerySdkTable {
 export interface BigQuerySdkJob {
   id?: string;
   metadata?: {
+    configuration?: {
+      query?: {
+        destinationTable?: {
+          projectId?: string;
+          datasetId?: string;
+          tableId?: string;
+        };
+      };
+    };
     statistics?: {
+      sessionInfo?: {
+        sessionId?: string;
+      };
       query?: {
         statementType?: string;
+        ddlTargetTable?: {
+          projectId?: string;
+          datasetId?: string;
+          tableId?: string;
+        };
       };
     };
   };
@@ -146,6 +210,16 @@ export interface BigQueryQueryOptions {
    * Maximum number of result rows to return.
    */
   maxResults?: number;
+
+  /**
+   * Whether to create a new BigQuery session on this query job.
+   */
+  createSession?: boolean;
+
+  /**
+   * Session or connection properties applied to the query job.
+   */
+  connectionProperties?: BigQueryConnectionProperty[];
 }
 
 /**
@@ -234,7 +308,7 @@ function buildUserAgent(
  */
 export class BigQueryClient {
   readonly projectId?: string;
-  readonly credentials?: BigQueryCredentials;
+  readonly credentials?: GoogleOAuthCredentials | BigQueryAuthClient;
   readonly location?: string;
   readonly userAgent: string;
   private readonly sdkLoader: () => Promise<BigQuerySdkModule>;
@@ -246,7 +320,10 @@ export class BigQueryClient {
   constructor(options: GetBigQueryClientOptions = {}) {
     this.projectId =
       options.projectId || process.env['GOOGLE_CLOUD_PROJECT'] || undefined;
-    this.credentials = options.credentials;
+    this.credentials =
+      options.credentials !== undefined
+        ? normalizeBigQueryCredentials(options.credentials)
+        : undefined;
     this.location = options.location;
     this.userAgent = buildUserAgent(options.userAgent);
     this.sdkLoader =
@@ -332,33 +409,38 @@ export class BigQueryClient {
   async query(
     options: BigQueryQueryOptions,
   ): Promise<Array<Record<string, unknown>>> {
-    const sdk = await this.getSdkClient();
+    const effectiveProjectId = options.projectId || this.projectId;
+    const sdk = await this.getSdkClient(effectiveProjectId);
     const queryOptions: BigQueryQueryOptions = {
       ...options,
-      projectId: options.projectId || this.projectId,
+      projectId: effectiveProjectId,
       location: options.location ?? this.location,
     };
     const resultsOptions: BigQueryQueryResultsOptions | undefined =
       options.maxResults !== undefined
-        ? {maxResults: options.maxResults}
+        ? options.maxResults <= 0
+          ? {maxResults: 0, autoPaginate: false}
+          : {maxResults: options.maxResults}
         : undefined;
     const response =
       resultsOptions !== undefined
         ? await sdk.query(queryOptions, resultsOptions)
         : await sdk.query(queryOptions);
     const rows = response[0];
-    if (options.maxResults !== undefined && rows.length > options.maxResults) {
-      return rows.slice(0, options.maxResults);
+    if (options.maxResults !== undefined) {
+      const limit = Math.max(0, options.maxResults);
+      if (rows.length > limit) {
+        return rows.slice(0, limit);
+      }
     }
     return rows;
   }
 
   /**
-   * Performs a dry run of a query to determine its statement type and validate syntax.
+   * Performs a dry run of a query to determine its statement type, session info,
+   * and destination table.
    */
-  async dryRun(
-    options: BigQueryQueryOptions,
-  ): Promise<{statementType?: string}> {
+  async dryRun(options: BigQueryQueryOptions): Promise<BigQueryDryRunResult> {
     const effectiveProjectId = options.projectId || this.projectId;
     const sdk = await this.getSdkClient(effectiveProjectId);
     const jobOptions: Record<string, unknown> = {
@@ -369,11 +451,28 @@ export class BigQueryClient {
     if (effectiveLocation !== undefined) {
       jobOptions['location'] = effectiveLocation;
     }
+    if (options.createSession !== undefined) {
+      jobOptions['createSession'] = options.createSession;
+    }
+    if (options.connectionProperties !== undefined) {
+      jobOptions['connectionProperties'] = options.connectionProperties;
+    }
     const response = await sdk.createQueryJob(jobOptions);
     const job = response[0];
-    return {
+    const result: BigQueryDryRunResult = {
       statementType: job?.metadata?.statistics?.query?.statementType,
     };
+    const sessionInfo = job?.metadata?.statistics?.sessionInfo;
+    if (sessionInfo !== undefined) {
+      result.sessionInfo = sessionInfo;
+    }
+    const destinationTable =
+      job?.metadata?.configuration?.query?.destinationTable ??
+      job?.metadata?.statistics?.query?.ddlTargetTable;
+    if (destinationTable !== undefined) {
+      result.destinationTable = destinationTable;
+    }
+    return result;
   }
 
   private getSdkClient(projectId?: string): Promise<BigQuerySdkClient> {

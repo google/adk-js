@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {isInternalStateKey} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 import {asSafePartForLlm} from '../tools/load_artifacts_tool.js';
 import type {WorkflowInstructionScope} from './invocation_context.js';
@@ -30,8 +31,12 @@ function resolveSourceNode(
   nodeName: string,
   scope: WorkflowInstructionScope,
 ): string {
-  const out = scope.outputsByNode?.[nodeName];
-  if (out && typeof out === 'object' && field in (out as object)) {
+  const outputsByNode = scope.outputsByNode;
+  if (!outputsByNode || !Object.hasOwn(outputsByNode, nodeName)) {
+    return raw;
+  }
+  const out = outputsByNode[nodeName];
+  if (out && typeof out === 'object' && Object.hasOwn(out, field)) {
     return formatValue((out as Record<string, unknown>)[field], false);
   }
   return raw;
@@ -87,7 +92,7 @@ async function resolveKey(
   if (scope && WORKFLOW_FIELD_KEY.test(key)) {
     const field = key.slice(key.indexOf('.') + 1);
     const input = scope.input;
-    if (input && typeof input === 'object' && field in (input as object)) {
+    if (input && typeof input === 'object' && Object.hasOwn(input, field)) {
       return formatValue((input as Record<string, unknown>)[field], false);
     }
     if (isOptional) {
@@ -286,10 +291,15 @@ const VALID_PREFIXES = [State.APP_PREFIX, State.USER_PREFIX, State.TEMP_PREFIX];
  *   - <identifier>
  *   - <prefix>:<identifier>
  *
+ * ADK-internal state keys (`__adk_internal_*`, bare or scoped) are rejected.
+ *
  * @param variableName The variable name to check.
  * @returns True if the variable name is valid, false otherwise.
  */
 function isValidStateName(variableName: string): boolean {
+  if (isInternalStateKey(variableName)) {
+    return false;
+  }
   const parts = variableName.split(':');
   if (parts.length === 0 || parts.length > 2) {
     return false;

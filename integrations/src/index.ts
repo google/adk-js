@@ -18,6 +18,7 @@ export type {
   BigQueryCredentials,
   BigQueryCredentialsConfigOptions,
   BigQueryOAuthCredentialsOptions,
+  GoogleAuthLibraryCredentials,
   GoogleOAuthCredentials,
 } from './bigquery/bigquery_credentials.js';
 export {BigQueryTool, isBigQueryTool} from './bigquery/bigquery_tool.js';
@@ -36,7 +37,9 @@ export {
   getBigQueryClient,
 } from './bigquery/client.js';
 export type {
+  BigQueryConnectionProperty,
   BigQueryDatasetReference,
+  BigQueryDryRunResult,
   BigQueryQueryOptions,
   BigQueryTableReference,
   GetBigQueryClientOptions,
@@ -47,6 +50,16 @@ export {
   isBigQueryToolConfig,
 } from './bigquery/config.js';
 export type {BigQueryToolConfigOptions} from './bigquery/config.js';
+export {
+  ASK_DATA_INSIGHTS_DESCRIPTION,
+  askDataInsights,
+  askDataInsightsParameters,
+} from './bigquery/data_insights_tool.js';
+export type {
+  AskDataInsightsArgs,
+  AskDataInsightsResult,
+  AskDataInsightsSuccessResult,
+} from './bigquery/data_insights_tool.js';
 export {
   getDatasetInfo,
   getDatasetInfoParameters,
@@ -83,9 +96,11 @@ export type {
 } from './crewai/crewai_tool.js';
 export {LangchainTool, isLangchainTool} from './langchain/langchain_tool.js';
 export type {
+  LangchainPublicToolLike,
   LangchainSchemaLike,
   LangchainToolConfig,
   LangchainToolLike,
+  LegacyLangchainToolLike,
 } from './langchain/langchain_tool.js';
 export {
   AnthropicLlm,

@@ -110,6 +110,123 @@ describe('RestApiTool', () => {
     );
   });
 
+  it('should define "__proto__" keys from headerProvider as own properties without mutating headers prototype', async () => {
+    const endpoint = {
+      baseUrl: 'http://api.example.com',
+      path: '/test',
+      method: 'GET',
+    };
+    const operation: OpenAPIV3.OperationObject = {responses: {}};
+    const providedHeaders = JSON.parse(
+      '{"__proto__":"proto-value","X-Custom":"ok"}',
+    ) as Record<string, string>;
+    const tool = new RestApiTool(
+      'testTool',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => providedHeaders},
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('ok', {status: 200}));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Record<
+      string,
+      unknown
+    >;
+    expect(Object.getPrototypeOf(sentHeaders)).toBe(Object.prototype);
+    expect(Object.hasOwn(sentHeaders, '__proto__')).toBe(true);
+    expect(sentHeaders['__proto__']).toBe('proto-value');
+    expect(sentHeaders['X-Custom']).toBe('ok');
+
+    const objectProtoHeaders = JSON.parse(
+      '{"__proto__":{"polluted":true}}',
+    ) as Record<string, string>;
+    const objectProtoTool = new RestApiTool(
+      'testToolObjProto',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => objectProtoHeaders},
+    );
+    fetchSpy.mockResolvedValueOnce(new Response('ok', {status: 200}));
+
+    await objectProtoTool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    const sentObjHeaders = fetchSpy.mock.calls[1]?.[1]?.headers as Record<
+      string,
+      unknown
+    >;
+    expect(Object.getPrototypeOf(sentObjHeaders)).toBe(Object.prototype);
+    expect(Object.hasOwn(sentObjHeaders, '__proto__')).toBe(true);
+    expect('polluted' in sentObjHeaders).toBe(false);
+  });
+
+  it('should tolerate headerProvider returning undefined or null', async () => {
+    const endpoint = {
+      baseUrl: 'http://api.example.com',
+      path: '/test',
+      method: 'GET',
+    };
+    const operation: OpenAPIV3.OperationObject = {responses: {}};
+    const emptyList: Record<string, string>[] = [];
+    const undefinedTool = new RestApiTool(
+      'undefinedHeadersTool',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => emptyList[0]},
+    );
+    const nullTool = new RestApiTool(
+      'nullHeadersTool',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => JSON.parse('null')},
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('ok', {status: 200}))
+      .mockResolvedValueOnce(new Response('ok', {status: 200}));
+
+    await expect(
+      undefinedTool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      }),
+    ).resolves.toEqual({text: 'ok'});
+    await expect(
+      nullTool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      }),
+    ).resolves.toEqual({text: 'ok'});
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({});
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({});
+  });
+
   it('should stringify object body', async () => {
     const endpoint = {
       baseUrl: 'http://api.example.com',
@@ -1226,6 +1343,74 @@ describe('RestApiTool Utilities', () => {
         expect(new URL(result.url).pathname).toBe('/v1/users/%252e%252e');
       });
     });
+
+    it('should store "__proto__" parameter names as own properties without prototype mutation', () => {
+      const protoEndpoint = {
+        baseUrl: 'https://api.example.com',
+        path: '/items/{__proto__}',
+        method: 'POST',
+      };
+      const parameters: ApiParameter[] = [
+        {
+          name: 'pathProto',
+          originalName: '__proto__',
+          paramLocation: 'path',
+          paramSchema: {type: 'string'},
+          required: true,
+        },
+        {
+          name: 'headerProto',
+          originalName: '__proto__',
+          paramLocation: 'header',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          name: 'cookieProto',
+          originalName: '__proto__',
+          paramLocation: 'cookie',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          name: 'bodyProto',
+          originalName: '__proto__',
+          paramLocation: 'body',
+          paramSchema: {type: 'object'},
+          required: false,
+        },
+      ];
+
+      const prepared = prepareRequestParams(protoEndpoint, parameters, {
+        pathProto: 'item-1',
+        headerProto: 'header-value',
+        cookieProto: 'cookie-value',
+        bodyProto: {admin: true},
+      });
+
+      expect(prepared.url).toBe('https://api.example.com/items/item-1');
+
+      expect(Object.getPrototypeOf(prepared.headers)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.headers, '__proto__')).toBe(true);
+      expect(prepared.headers['__proto__']).toBe('header-value');
+
+      expect(Object.getPrototypeOf(prepared.cookies)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.cookies, '__proto__')).toBe(true);
+      expect(prepared.cookies['__proto__']).toBe('cookie-value');
+
+      expect(Object.getPrototypeOf(prepared.bodyData)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.bodyData, '__proto__')).toBe(true);
+      expect('admin' in prepared.bodyData).toBe(false);
+      expect(prepared.bodyData['__proto__']).toEqual({admin: true});
+
+      const serializedBody = prepareRequestBody(
+        {content: {'application/json': {schema: {type: 'object'}}}},
+        prepared.body,
+        prepared.bodyData,
+        prepared.headers,
+      );
+      expect(serializedBody).toBe('{"__proto__":{"admin":true}}');
+    });
   });
 
   describe('query parameter serialization', () => {
@@ -1530,6 +1715,23 @@ describe('RestApiTool Utilities', () => {
 
       expect(result).toBeUndefined();
       expect(headers).toEqual({});
+    });
+
+    it('should ignore an inherited content property on requestBody', () => {
+      const inheritedRequestBody = Object.create({
+        content: {'text/plain': {schema: {type: 'string'}}},
+      }) as OpenAPIV3.RequestBodyObject;
+      const headers: Record<string, string> = {};
+
+      const body = prepareRequestBody(
+        inheritedRequestBody,
+        undefined,
+        {name: 'alpha'},
+        headers,
+      );
+
+      expect(headers['Content-Type']).toBe('application/json');
+      expect(body).toBe(JSON.stringify({name: 'alpha'}));
     });
 
     describe('form bodies', () => {

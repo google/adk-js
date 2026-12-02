@@ -12,29 +12,44 @@ import {
   BaseCredentialService,
   BaseMemoryService,
   BaseSessionService,
+  BaseToolset,
   createEvent,
   createSession,
   EVAL_SESSION_ID_PREFIX,
+  EvalCase,
+  EvalSet,
+  EvalSetResult,
+  EvalSetResultsManager,
+  EvalSetsManager,
   EvalStatus,
   Event,
   FunctionTool,
+  getRegisteredEvalMetrics,
   InMemoryArtifactService,
   InMemoryCredentialService,
   InMemoryMemoryService,
   InMemorySessionService,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListMetricsInfoResponse,
   LlmAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
+  type MetricInfo,
   node,
+  NotFoundError,
   RESTORED_EVENT_KEY,
   Runner,
   Session,
   StreamingMode,
   Workflow,
 } from '@google/adk';
-import {context, type SpanContext, trace} from '@opentelemetry/api';
+import {
+  context,
+  type SpanContext,
+  trace,
+  type TracerProvider,
+} from '@opentelemetry/api';
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
 import {emptyResource} from '@opentelemetry/resources';
 import {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace-base';
@@ -58,9 +73,16 @@ import {z} from 'zod';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  type ServerOptions,
 } from '../../src/server/adk_api_server.js';
+import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
+import {
+  type AgentFileHandle,
+  BaseAgentLoader,
+} from '../../src/utils/base_agent_loader.js';
 import {AdkLogger} from '../../src/utils/logger.js';
+import {isSharedValue} from '../../src/utils/shared_value.js';
 import {version} from '../../src/version.js';
 
 interface JsonRpcResponse {
@@ -252,6 +274,126 @@ const TEST_AGENT = new TestAgent({
     }),
   ],
 });
+
+/** An in-memory {@link EvalSetsManager} whose methods all resolve later. */
+class AsyncFakeEvalSetsManager implements EvalSetsManager {
+  readonly evalSets = new Map<string, EvalSet>();
+
+  async getEvalSet(
+    appName: string,
+    evalSetId: string,
+  ): Promise<EvalSet | undefined> {
+    return this.evalSets.get(`${appName}/${evalSetId}`);
+  }
+
+  async createEvalSet(appName: string, evalSetId: string): Promise<EvalSet> {
+    const evalSet: EvalSet = {evalSetId, evalCases: []};
+    this.evalSets.set(`${appName}/${evalSetId}`, evalSet);
+    return evalSet;
+  }
+
+  async listEvalSets(appName: string): Promise<string[]> {
+    return [...this.evalSets.keys()]
+      .filter((key) => key.startsWith(`${appName}/`))
+      .map((key) => key.slice(appName.length + 1))
+      .sort();
+  }
+
+  async getEvalCase(
+    appName: string,
+    evalSetId: string,
+    evalCaseId: string,
+  ): Promise<EvalCase | undefined> {
+    return (await this.getEvalSet(appName, evalSetId))?.evalCases.find(
+      (c) => c.evalId === evalCaseId,
+    );
+  }
+
+  async addEvalCase(
+    appName: string,
+    evalSetId: string,
+    evalCase: EvalCase,
+  ): Promise<void> {
+    (await this.requireEvalSet(appName, evalSetId)).evalCases.push(evalCase);
+  }
+
+  async updateEvalCase(
+    appName: string,
+    evalSetId: string,
+    updatedEvalCase: EvalCase,
+  ): Promise<void> {
+    const evalSet = await this.requireEvalSet(appName, evalSetId);
+    evalSet.evalCases = evalSet.evalCases.map((c) =>
+      c.evalId === updatedEvalCase.evalId ? updatedEvalCase : c,
+    );
+  }
+
+  async deleteEvalCase(
+    appName: string,
+    evalSetId: string,
+    evalCaseId: string,
+  ): Promise<void> {
+    const evalSet = await this.requireEvalSet(appName, evalSetId);
+    if (!evalSet.evalCases.some((c) => c.evalId === evalCaseId)) {
+      throw new NotFoundError(`Fake eval case ${evalCaseId} not found.`);
+    }
+    evalSet.evalCases = evalSet.evalCases.filter(
+      (c) => c.evalId !== evalCaseId,
+    );
+  }
+
+  private async requireEvalSet(
+    appName: string,
+    evalSetId: string,
+  ): Promise<EvalSet> {
+    const evalSet = await this.getEvalSet(appName, evalSetId);
+    if (!evalSet) {
+      throw new NotFoundError(`Fake eval set ${evalSetId} not found.`);
+    }
+    return evalSet;
+  }
+}
+
+/** An in-memory {@link EvalSetResultsManager} whose methods resolve later. */
+class AsyncFakeEvalSetResultsManager implements EvalSetResultsManager {
+  readonly results = new Map<string, EvalSetResult>();
+
+  async saveEvalSetResult({
+    appName,
+    evalSetId,
+  }: {
+    appName: string;
+    evalSetId: string;
+  }): Promise<EvalSetResult> {
+    const result: EvalSetResult = {
+      evalSetResultId: `${appName}_${evalSetId}_1`,
+      evalSetResultName: `${appName}_${evalSetId}_1`,
+      evalSetId,
+      evalCaseResults: [],
+      creationTimestamp: 1,
+    };
+    this.results.set(`${appName}/${result.evalSetResultId}`, result);
+    return result;
+  }
+
+  async getEvalSetResult(
+    appName: string,
+    evalSetResultId: string,
+  ): Promise<EvalSetResult> {
+    const result = this.results.get(`${appName}/${evalSetResultId}`);
+    if (!result) {
+      throw new NotFoundError(`Fake eval result ${evalSetResultId} not found.`);
+    }
+    return result;
+  }
+
+  async listEvalSetResults(appName: string): Promise<string[]> {
+    return [...this.results.keys()]
+      .filter((key) => key.startsWith(`${appName}/`))
+      .map((key) => key.slice(appName.length + 1))
+      .sort();
+  }
+}
 
 describe('AdkWebServer', () => {
   let agentLoader: AgentLoader;
@@ -3711,6 +3853,375 @@ describe('AdkWebServer', () => {
         closeSpy.mockRestore();
       }
     });
+
+    it('disposes an owned AgentLoader on stop() and leaves an injected one open', async () => {
+      const disposeSpy = vi
+        .spyOn(AgentLoader.prototype, 'disposeAll')
+        .mockResolvedValue(undefined);
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-owned-loader-test-'),
+      );
+      try {
+        const ownedServer = new AdkApiServer({
+          agentsDir: tempAgentsDir,
+          sessionService,
+          memoryService,
+          artifactService,
+        });
+        await ownedServer.start();
+        await ownedServer.stop();
+        expect(disposeSpy).toHaveBeenCalledTimes(1);
+
+        const injectedLoader = {
+          listAgents: () => Promise.resolve([]),
+          getAgentFile: () => Promise.reject(new Error('not found')),
+          disposeAll: vi.fn().mockResolvedValue(undefined),
+        } as unknown as AgentLoader;
+        const injectedServer = new AdkApiServer({
+          agentLoader: injectedLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+        });
+        await injectedServer.start();
+        await injectedServer.stop();
+        expect(
+          (injectedLoader as unknown as {disposeAll: ReturnType<typeof vi.fn>})
+            .disposeAll,
+        ).not.toHaveBeenCalled();
+      } finally {
+        disposeSpy.mockRestore();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
+
+    describe('replaced Runner cleanup', () => {
+      class RecordingToolset extends BaseToolset {
+        constructor(private readonly onClose: () => void) {
+          super();
+        }
+
+        getTools(): Promise<[]> {
+          return Promise.resolve([]);
+        }
+
+        close(): Promise<void> {
+          this.onClose();
+          return Promise.resolve();
+        }
+      }
+
+      function createReloadingLoader(getAgent: () => LlmAgent): AgentLoader {
+        return {
+          listAgents: () => Promise.resolve(['testApp']),
+          getAgentFile: () =>
+            Promise.resolve({
+              retain: () => ({
+                async [Symbol.asyncDispose](): Promise<void> {
+                  return;
+                },
+              }),
+              load: () => Promise.resolve(getAgent()),
+              async [Symbol.asyncDispose](): Promise<void> {
+                return;
+              },
+            }),
+        } as unknown as AgentLoader;
+      }
+
+      it('closes an idle replaced Runner immediately on reload when a2a is disabled', async () => {
+        const firstClose = vi.fn();
+        const secondClose = vi.fn();
+        let activeAgent = new TestAgent({
+          name: 'testAgent',
+          tools: [new RecordingToolset(firstClose)],
+        });
+        const reloadServer = new AdkApiServer({
+          agentLoader: createReloadingLoader(() => activeAgent),
+          sessionService,
+          memoryService,
+          artifactService,
+        });
+        await reloadServer.start();
+        const reloadClient = new HttpClient(reloadServer.url);
+
+        try {
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'idleReloadSession',
+          });
+          await reloadClient.post('/run', {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'idleReloadSession',
+            newMessage: {role: 'user', parts: [{text: 'first'}]},
+          });
+          firstClose.mockClear();
+
+          activeAgent = new TestAgent({
+            name: 'testAgent',
+            tools: [new RecordingToolset(secondClose)],
+          });
+          await reloadClient.post('/run', {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'idleReloadSession',
+            newMessage: {role: 'user', parts: [{text: 'second'}]},
+          });
+          expect(firstClose).toHaveBeenCalledTimes(1);
+          secondClose.mockClear();
+
+          await reloadServer.stop();
+          expect(firstClose).toHaveBeenCalledTimes(1);
+          expect(secondClose).toHaveBeenCalledTimes(1);
+        } finally {
+          await reloadServer.stop();
+        }
+      });
+
+      it('waits until an in-flight /run finishes before closing a replaced Runner', async () => {
+        let reportRunStarted = () => {};
+        const runStarted = new Promise<void>((resolve) => {
+          reportRunStarted = resolve;
+        });
+        let releaseRun = () => {};
+        const runReleased = new Promise<void>((resolve) => {
+          releaseRun = resolve;
+        });
+
+        class BlockingRunAgent extends LlmAgent {
+          async *runAsyncImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            reportRunStarted();
+            await runReleased;
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'unblocked'}]},
+            });
+          }
+        }
+
+        const firstClose = vi.fn();
+        const secondClose = vi.fn();
+        let activeAgent: LlmAgent = new BlockingRunAgent({
+          name: 'testAgent',
+          tools: [new RecordingToolset(firstClose)],
+        });
+        const reloadServer = new AdkApiServer({
+          agentLoader: createReloadingLoader(() => activeAgent),
+          sessionService,
+          memoryService,
+          artifactService,
+        });
+        await reloadServer.start();
+        const reloadClient = new HttpClient(reloadServer.url);
+
+        try {
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'inFlightRunSession',
+          });
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'nextRunSession',
+          });
+
+          const firstRunPromise = reloadClient.post('/run', {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'inFlightRunSession',
+            newMessage: {role: 'user', parts: [{text: 'first'}]},
+          });
+          await runStarted;
+
+          activeAgent = new TestAgent({
+            name: 'testAgent',
+            tools: [new RecordingToolset(secondClose)],
+          });
+          await reloadClient.post('/run', {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'nextRunSession',
+            newMessage: {role: 'user', parts: [{text: 'second'}]},
+          });
+          expect(firstClose).not.toHaveBeenCalled();
+          secondClose.mockClear();
+
+          releaseRun();
+          await firstRunPromise;
+          // Once by Runner.runAsync's own finally block and once when
+          // AdkApiServer closes the retired runner.
+          expect(firstClose).toHaveBeenCalledTimes(2);
+          expect(secondClose).not.toHaveBeenCalled();
+
+          await reloadServer.stop();
+          expect(firstClose).toHaveBeenCalledTimes(2);
+          expect(secondClose).toHaveBeenCalledTimes(1);
+        } finally {
+          releaseRun();
+          await reloadServer.stop();
+        }
+      });
+
+      it('waits until an in-flight /run_live session finishes before closing a replaced Runner', async () => {
+        let reportLiveStarted = () => {};
+        const liveStarted = new Promise<void>((resolve) => {
+          reportLiveStarted = resolve;
+        });
+        let releaseLive = () => {};
+        const liveReleased = new Promise<void>((resolve) => {
+          releaseLive = resolve;
+        });
+
+        class BlockingLiveAgent extends LlmAgent {
+          async *runLiveImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            reportLiveStarted();
+            await liveReleased;
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'live done'}]},
+            });
+          }
+        }
+
+        const firstClose = vi.fn();
+        const secondClose = vi.fn();
+        let activeAgent: LlmAgent = new BlockingLiveAgent({
+          name: 'testAgent',
+          tools: [new RecordingToolset(firstClose)],
+        });
+        const reloadServer = new AdkApiServer({
+          agentLoader: createReloadingLoader(() => activeAgent),
+          sessionService,
+          memoryService,
+          artifactService,
+        });
+        await reloadServer.start();
+        const reloadClient = new HttpClient(reloadServer.url);
+
+        try {
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'liveSession',
+          });
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'runAfterLiveSession',
+          });
+
+          const target = new URL(
+            `${reloadServer.url}/run_live?app_name=testApp&user_id=testUser&session_id=liveSession`,
+          );
+          const liveSocketClosed = new Promise<void>((resolve, reject) => {
+            const req = http.request({
+              host: target.hostname,
+              port: target.port,
+              path: `${target.pathname}${target.search}`,
+              method: 'GET',
+              headers: {
+                Connection: 'Upgrade',
+                Upgrade: 'websocket',
+                'Sec-WebSocket-Key':
+                  Buffer.from('1234567890123456').toString('base64'),
+                'Sec-WebSocket-Version': '13',
+              },
+            });
+            req.on('upgrade', (_res, socket) => {
+              socket.resume();
+              socket.on('close', () => resolve());
+              socket.on('error', reject);
+            });
+            req.on('error', reject);
+            req.end();
+          });
+          await liveStarted;
+
+          activeAgent = new TestAgent({
+            name: 'testAgent',
+            tools: [new RecordingToolset(secondClose)],
+          });
+          await reloadClient.post('/run', {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'runAfterLiveSession',
+            newMessage: {role: 'user', parts: [{text: 'second'}]},
+          });
+          expect(firstClose).not.toHaveBeenCalled();
+          secondClose.mockClear();
+
+          releaseLive();
+          await liveSocketClosed;
+          expect(firstClose).toHaveBeenCalledTimes(1);
+          expect(secondClose).not.toHaveBeenCalled();
+
+          await reloadServer.stop();
+          expect(firstClose).toHaveBeenCalledTimes(1);
+          expect(secondClose).toHaveBeenCalledTimes(1);
+        } finally {
+          releaseLive();
+          await reloadServer.stop();
+        }
+      });
+
+      it('keeps replaced Runners open while a2a is enabled and closes them in stop()', async () => {
+        const firstClose = vi.fn();
+        const secondClose = vi.fn();
+        let activeAgent = new TestAgent({
+          name: 'testAgent',
+          tools: [new RecordingToolset(firstClose)],
+        });
+        const a2aReloadServer = new AdkApiServer({
+          agentLoader: createReloadingLoader(() => activeAgent),
+          sessionService,
+          memoryService,
+          artifactService,
+          a2a: true,
+        });
+        await a2aReloadServer.start();
+        const a2aClient = new HttpClient(a2aReloadServer.url);
+
+        try {
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'a2aReloadSession',
+          });
+
+          activeAgent = new TestAgent({
+            name: 'testAgent',
+            tools: [new RecordingToolset(secondClose)],
+          });
+          await a2aClient.post('/run', {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'a2aReloadSession',
+            newMessage: {role: 'user', parts: [{text: 'reloaded'}]},
+          });
+          expect(firstClose).not.toHaveBeenCalled();
+          secondClose.mockClear();
+
+          const a2aResponse = await sendA2aMessage(a2aReloadServer.url);
+          expect(a2aResponse.status).toBe(200);
+          firstClose.mockClear();
+
+          await a2aReloadServer.stop();
+          expect(firstClose).toHaveBeenCalledTimes(1);
+          expect(secondClose).toHaveBeenCalledTimes(1);
+        } finally {
+          await a2aReloadServer.stop();
+        }
+      });
+    });
   });
 
   describe('Internal caches keyed by request input', () => {
@@ -3834,6 +4345,135 @@ describe('AdkWebServer', () => {
       } finally {
         agentLoader.getAgentFile = originalGetAgentFile;
       }
+    });
+  });
+
+  describe('Injected eval managers', () => {
+    let tempAgentsDir: string;
+    let evalSetsManager: AsyncFakeEvalSetsManager;
+    let evalSetResultsManager: AsyncFakeEvalSetResultsManager;
+    let evalServer: AdkApiServer;
+    let evalClient: HttpClient;
+
+    beforeEach(async () => {
+      tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-injected-eval-test-'),
+      );
+      evalSetsManager = new AsyncFakeEvalSetsManager();
+      evalSetResultsManager = new AsyncFakeEvalSetResultsManager();
+      evalServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        evalSetsManager,
+        evalSetResultsManager,
+      });
+      await evalServer.start();
+      evalClient = new HttpClient(evalServer.url);
+    });
+
+    afterEach(async () => {
+      await evalServer.stop();
+      fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+    });
+
+    it('creates and lists eval sets through the injected manager', async () => {
+      await evalClient.post('/apps/testApp/eval_sets/set_b', {});
+      await evalClient.post('/apps/testApp/eval_sets/set_a', {});
+
+      const listed = await evalClient.get<string[]>('/apps/testApp/eval_sets');
+
+      expect(listed.data).toEqual(['set_a', 'set_b']);
+      expect([...evalSetsManager.evalSets.keys()]).toEqual([
+        'testApp/set_b',
+        'testApp/set_a',
+      ]);
+      expect(fs.readdirSync(tempAgentsDir)).toEqual([]);
+    });
+
+    it('reads, updates, and deletes eval cases through the injected manager', async () => {
+      evalSetsManager.evalSets.set('testApp/set_a', {
+        evalSetId: 'set_a',
+        evalCases: [
+          {evalId: 'case_2', conversation: []},
+          {evalId: 'case_1', conversation: []},
+        ],
+      });
+
+      const evalIds = await evalClient.get<string[]>(
+        '/apps/testApp/eval_sets/set_a/evals',
+      );
+      const evalCase = await evalClient.get<EvalCase>(
+        '/apps/testApp/eval_sets/set_a/evals/case_1',
+      );
+      await evalClient.put('/apps/testApp/eval_sets/set_a/evals/case_1', {
+        evalId: 'case_1',
+        conversation: [],
+        creationTimestamp: 7,
+      });
+      await evalClient.delete('/apps/testApp/eval_sets/set_a/evals/case_2');
+
+      expect(evalIds.data).toEqual(['case_1', 'case_2']);
+      expect(evalCase.data?.evalId).toBe('case_1');
+      expect(
+        (await evalSetsManager.getEvalSet('testApp', 'set_a'))?.evalCases,
+      ).toEqual([
+        expect.objectContaining({evalId: 'case_1', creationTimestamp: 7}),
+      ]);
+    });
+
+    it('returns an empty list when the injected manager cannot find eval sets', async () => {
+      vi.spyOn(evalSetsManager, 'listEvalSets').mockRejectedValue(
+        new NotFoundError('Fake eval set storage not found.'),
+      );
+
+      const listed = await evalClient.get<string[]>('/apps/testApp/eval_sets');
+
+      expect(listed.status).toBe(200);
+      expect(listed.data).toEqual([]);
+    });
+
+    it('maps a NotFoundError from an injected manager to 404', async () => {
+      evalSetsManager.evalSets.set('testApp/set_a', {
+        evalSetId: 'set_a',
+        evalCases: [],
+      });
+
+      await expect(
+        evalClient.delete('/apps/testApp/eval_sets/set_a/evals/missing'),
+      ).rejects.toMatchObject({
+        response: {
+          status: 404,
+          data: {error: 'Fake eval case missing not found.'},
+        },
+      });
+      await expect(
+        evalClient.get('/apps/testApp/eval_results/missing'),
+      ).rejects.toMatchObject({
+        response: {
+          status: 404,
+          data: {error: 'Fake eval result missing not found.'},
+        },
+      });
+    });
+
+    it('reads eval results through the injected results manager', async () => {
+      const saved = await evalSetResultsManager.saveEvalSetResult({
+        appName: 'testApp',
+        evalSetId: 'set_a',
+      });
+
+      const listed = await evalClient.get<string[]>(
+        '/apps/testApp/eval_results',
+      );
+      const fetched = await evalClient.get<EvalSetResult>(
+        `/apps/testApp/eval_results/${saved.evalSetResultId}`,
+      );
+
+      expect(listed.data).toEqual([saved.evalSetResultId]);
+      expect(fetched.data).toEqual(saved);
     });
   });
 
@@ -4334,6 +4974,22 @@ describe('AdkWebServer', () => {
       }
     });
 
+    it('lists registered evaluation metrics from /apps/:appName/eval_metrics and /dev/apps/:appName/metrics-info', async () => {
+      const expectedMetrics = getRegisteredEvalMetrics();
+
+      const evalMetricsRes = await client.get<MetricInfo[]>(
+        '/apps/testApp/eval_metrics',
+      );
+      expect(evalMetricsRes.status).toBe(200);
+      expect(evalMetricsRes.data).toEqual(expectedMetrics);
+
+      const devMetricsInfoRes = await client.get<ListMetricsInfoResponse>(
+        '/dev/apps/testApp/metrics-info',
+      );
+      expect(devMetricsInfoRes.status).toBe(200);
+      expect(devMetricsInfoRes.data).toEqual({metricsInfo: expectedMetrics});
+    });
+
     it('does not load the .env file of an app that the loader does not know', async () => {
       const tempAgentsDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'adk-unknown-app-env-test-'),
@@ -4659,6 +5315,32 @@ describe('AdkApiServer path validation', () => {
         const response = await sendRawRequest(server.url, {
           method: 'GET',
           rawPath: `/apps/${appName}/eval_sets`,
+        });
+
+        expect(response.status).toBe(400);
+        expect(JSON.parse(response.body).error).toMatch(/appName/);
+      },
+    );
+
+    it.each(invalidAppNames)(
+      'returns 400 from GET eval_metrics for appName %s',
+      async (appName) => {
+        const response = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/${appName}/eval_metrics`,
+        });
+
+        expect(response.status).toBe(400);
+        expect(JSON.parse(response.body).error).toMatch(/appName/);
+      },
+    );
+
+    it.each(invalidAppNames)(
+      'returns 400 from GET /dev/apps/:appName/metrics-info for appName %s',
+      async (appName) => {
+        const response = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/dev/apps/${appName}/metrics-info`,
         });
 
         expect(response.status).toBe(400);
@@ -4999,5 +5681,623 @@ describe('AdkApiServer path validation', () => {
         },
       );
     });
+  });
+});
+
+class MapAgentLoader extends BaseAgentLoader implements CachingAgentLoader {
+  readonly evictedNames: string[] = [];
+  private readonly cache = new Map<string, adk.RunnableRoot | App>();
+
+  constructor(private readonly entries: Map<string, adk.RunnableRoot | App>) {
+    super();
+  }
+
+  removeAgentFromCache(agentName: string): void {
+    this.evictedNames.push(agentName);
+    this.cache.delete(agentName);
+  }
+
+  override async listAgents(): Promise<string[]> {
+    return [...this.entries.keys()].sort();
+  }
+
+  override async getAgentFile(agentName: string): Promise<AgentFileHandle> {
+    let entry = this.cache.get(agentName);
+    if (!entry) {
+      entry = this.entries.get(agentName);
+      if (!entry) {
+        throw new Error(`Agent '${agentName}' not found.`);
+      }
+      this.cache.set(agentName, entry);
+    }
+    const resolvedEntry = entry;
+    return {
+      load: async () => resolvedEntry,
+      retain: () => ({
+        async [Symbol.asyncDispose](): Promise<void> {},
+      }),
+      async [Symbol.asyncDispose](): Promise<void> {},
+    };
+  }
+}
+
+class ReplyAgent extends LlmAgent {
+  constructor(
+    name: string,
+    private readonly replyText: string,
+    tools: adk.ToolUnion[] = [],
+  ) {
+    super({
+      name,
+      model: 'gemini-flash-latest',
+      instruction: 'Reply deterministically.',
+      tools,
+    });
+  }
+
+  override async *runAsyncImpl(
+    context: InvocationContext,
+  ): AsyncGenerator<Event, void, void> {
+    yield createEvent({
+      invocationId: context.invocationId,
+      author: this.name,
+      branch: context.branch,
+      content: {role: 'model', parts: [{text: this.replyText}]},
+    });
+  }
+
+  override async *runLiveImpl(
+    context: InvocationContext,
+  ): AsyncGenerator<Event, void, void> {
+    yield* this.runAsyncImpl(context);
+  }
+}
+
+class CountingToolset extends BaseToolset {
+  closeCalls = 0;
+
+  override async getTools(): Promise<adk.BaseTool[]> {
+    return [];
+  }
+
+  override async close(): Promise<void> {
+    this.closeCalls += 1;
+  }
+}
+
+describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0)) {
+      fs.rmSync(dir, {recursive: true, force: true});
+    }
+  });
+
+  it('serves a custom BaseAgentLoader without readReadme and updates currentAppNameRef', async () => {
+    const alphaAgent = new ReplyAgent('alphaAgent', 'alpha reply');
+    const betaAgent = new ReplyAgent('betaAgent', 'beta reply');
+    const customLoader = new MapAgentLoader(
+      new Map<string, adk.RunnableRoot | App>([
+        ['alphaApp', alphaAgent],
+        ['betaApp', betaAgent],
+      ]),
+    );
+    const sessionService = new InMemorySessionService();
+    const serverOptions: ServerOptions = {
+      agentLoader: customLoader,
+      sessionService,
+    };
+    const apiServer = new AdkApiServer(serverOptions);
+    await apiServer.start();
+    const client = new HttpClient(apiServer.url);
+
+    try {
+      expect(isSharedValue(apiServer.currentAppNameRef)).toBe(true);
+      expect(apiServer.currentAppNameRef.value).toBe('');
+
+      const listRes = await client.get<string[]>('/list-apps');
+      expect(listRes.data).toEqual(['alphaApp', 'betaApp']);
+
+      const graphRes = await client.get<{
+        name: string;
+        readme?: string;
+        root_agent: {name: string};
+      }>('/dev/apps/alphaApp/build_graph');
+      expect(graphRes.data).toMatchObject({
+        name: 'alphaApp',
+        root_agent: {name: 'alphaAgent'},
+      });
+      expect(graphRes.data?.readme).toBeUndefined();
+
+      await sessionService.createSession({
+        appName: 'alphaApp',
+        userId: 'user-1',
+        sessionId: 'sess-alpha',
+      });
+      const alphaRun = await client.post<Event[]>('/run', {
+        appName: 'alphaApp',
+        userId: 'user-1',
+        sessionId: 'sess-alpha',
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      });
+      expect(alphaRun.data?.[0]?.content?.parts?.[0]?.text).toBe('alpha reply');
+      expect(apiServer.currentAppNameRef.value).toBe('alphaApp');
+
+      await sessionService.createSession({
+        appName: 'betaApp',
+        userId: 'user-1',
+        sessionId: 'sess-beta',
+      });
+      await client.post<Event[]>('/run', {
+        appName: 'betaApp',
+        userId: 'user-1',
+        sessionId: 'sess-beta',
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      });
+      expect(apiServer.currentAppNameRef.value).toBe('betaApp');
+    } finally {
+      await apiServer.stop();
+    }
+  });
+
+  it('retires and recreates a cached Runner when runnersToClean or file reload fires', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-custom-loader-reload-'),
+    );
+    tempDirs.push(tempDir);
+    // Keep appDir empty until the file-reload step so macOS FSEvents cannot
+    // deliver a coalesced pre-startup write notification during turns 1-3.
+    const appDir = path.join(tempDir, 'hotApp');
+    fs.mkdirSync(appDir, {recursive: true});
+    const entryFile = path.join(appDir, 'agent.ts');
+
+    const firstToolset = new CountingToolset();
+    const firstAgent = new ReplyAgent('hotAgent', 'version one', [
+      firstToolset,
+    ]);
+    const entries = new Map<string, adk.RunnableRoot | App>([
+      ['hotApp', firstAgent],
+    ]);
+    const customLoader = new MapAgentLoader(entries);
+    const sessionService = new InMemorySessionService();
+    const apiServer = new AdkApiServer({
+      agentsDir: tempDir,
+      agentLoader: customLoader,
+      reloadAgents: true,
+      sessionService,
+    });
+    await apiServer.start();
+    const client = new HttpClient(apiServer.url);
+
+    try {
+      await sessionService.createSession({
+        appName: 'hotApp',
+        userId: 'user-1',
+        sessionId: 'sess-1',
+      });
+
+      const initialRun = await client.post<Event[]>('/run', {
+        appName: 'hotApp',
+        userId: 'user-1',
+        sessionId: 'sess-1',
+        newMessage: {role: 'user', parts: [{text: 'turn 1'}]},
+      });
+      expect(initialRun.data?.[0]?.content?.parts?.[0]?.text).toBe(
+        'version one',
+      );
+      // Runner.runAsync closes toolsets once at the end of each turn.
+      expect(firstToolset.closeCalls).toBe(1);
+
+      // A second turn with runnersToClean empty reuses the cached Runner, so
+      // close() runs only once for the turn itself (1 -> 2).
+      await client.post<Event[]>('/run', {
+        appName: 'hotApp',
+        userId: 'user-1',
+        sessionId: 'sess-1',
+        newMessage: {role: 'user', parts: [{text: 'turn 2'}]},
+      });
+      expect(firstToolset.closeCalls).toBe(2);
+
+      // Even with the same agent instance, marking runnersToClean retires and
+      // closes the previous Runner (+1) before the new Runner executes its turn
+      // (+1), advancing closeCalls by 2 (2 -> 4).
+      apiServer.runnersToClean.add('hotApp');
+      await client.post<Event[]>('/run', {
+        appName: 'hotApp',
+        userId: 'user-1',
+        sessionId: 'sess-1',
+        newMessage: {role: 'user', parts: [{text: 'turn 3'}]},
+      });
+      expect(firstToolset.closeCalls).toBe(4);
+      expect(apiServer.runnersToClean.has('hotApp')).toBe(false);
+
+      // Writing a watched agent file evicts the loader cache and marks the
+      // runner for cleanup so the previous Runner is retired (+1 -> 5) and the
+      // updated agent runs on the next request.
+      const updatedAgent = new ReplyAgent('hotAgent', 'version two');
+      entries.set('hotApp', updatedAgent);
+      let pollCount = 0;
+      fs.writeFileSync(entryFile, '// v2\n');
+
+      await vi.waitFor(
+        () => {
+          if (!apiServer.runnersToClean.has('hotApp')) {
+            pollCount += 1;
+            if (pollCount % 10 === 0) {
+              fs.writeFileSync(entryFile, `// v2-${pollCount}\n`);
+            }
+          }
+          expect(customLoader.evictedNames).toContain('hotApp');
+          expect(apiServer.runnersToClean.has('hotApp')).toBe(true);
+        },
+        {timeout: 5000, interval: 25},
+      );
+
+      const reloadedRun = await client.post<Event[]>('/run', {
+        appName: 'hotApp',
+        userId: 'user-1',
+        sessionId: 'sess-1',
+        newMessage: {role: 'user', parts: [{text: 'turn 4'}]},
+      });
+      expect(reloadedRun.data?.[0]?.content?.parts?.[0]?.text).toBe(
+        'version two',
+      );
+      expect(firstToolset.closeCalls).toBe(5);
+    } finally {
+      await apiServer.stop();
+    }
+  });
+
+  it('reloads a single-file agentsDir across consecutive atomic saves while ignoring sibling files', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-single-file-atomic-reload-'),
+    );
+    tempDirs.push(tempDir);
+    const watchedFile = path.join(tempDir, 'singleAgent.ts');
+    const siblingFile = path.join(tempDir, 'siblingAgent.ts');
+    fs.writeFileSync(watchedFile, '// v1\n');
+    fs.writeFileSync(siblingFile, '// sibling v1\n');
+
+    const entries = new Map<string, adk.RunnableRoot | App>([
+      ['singleAgent', new ReplyAgent('singleAgent', 'atomic one')],
+      ['siblingAgent', new ReplyAgent('siblingAgent', 'sibling one')],
+    ]);
+    const customLoader = new MapAgentLoader(entries);
+    const sessionService = new InMemorySessionService();
+    const apiServer = new AdkApiServer({
+      agentsDir: watchedFile,
+      agentLoader: customLoader,
+      reloadAgents: true,
+      sessionService,
+    });
+    await apiServer.start();
+    const client = new HttpClient(apiServer.url);
+
+    try {
+      // Wait for one initial watch delivery so macOS FSEvents' startup batch
+      // flushes before tracking per-save evictions.
+      let warmupPolls = 0;
+      fs.writeFileSync(watchedFile, '// v1-ready\n');
+      await vi.waitFor(
+        () => {
+          if (!apiServer.runnersToClean.has('singleAgent')) {
+            warmupPolls += 1;
+            if (warmupPolls % 10 === 0) {
+              fs.writeFileSync(watchedFile, `// v1-ready-${warmupPolls}\n`);
+            }
+          }
+          expect(apiServer.runnersToClean.has('singleAgent')).toBe(true);
+        },
+        {timeout: 5000, interval: 25},
+      );
+
+      await sessionService.createSession({
+        appName: 'singleAgent',
+        userId: 'user-1',
+        sessionId: 'sess-atomic',
+      });
+      await sessionService.createSession({
+        appName: 'siblingAgent',
+        userId: 'user-1',
+        sessionId: 'sess-sibling',
+      });
+
+      const initialRun = await client.post<Event[]>('/run', {
+        appName: 'singleAgent',
+        userId: 'user-1',
+        sessionId: 'sess-atomic',
+        newMessage: {role: 'user', parts: [{text: 'turn 1'}]},
+      });
+      expect(initialRun.data?.[0]?.content?.parts?.[0]?.text).toBe(
+        'atomic one',
+      );
+      const initialSiblingRun = await client.post<Event[]>('/run', {
+        appName: 'siblingAgent',
+        userId: 'user-1',
+        sessionId: 'sess-sibling',
+        newMessage: {role: 'user', parts: [{text: 'sibling turn 1'}]},
+      });
+      expect(initialSiblingRun.data?.[0]?.content?.parts?.[0]?.text).toBe(
+        'sibling one',
+      );
+
+      customLoader.evictedNames.length = 0;
+      apiServer.runnersToClean.clear();
+
+      entries.set(
+        'siblingAgent',
+        new ReplyAgent('siblingAgent', 'sibling two'),
+      );
+      const siblingTempOne = path.join(tempDir, 'siblingAgent.save1.tmp.ts');
+      fs.writeFileSync(siblingTempOne, '// sibling v2\n');
+      fs.renameSync(siblingTempOne, siblingFile);
+
+      entries.set('singleAgent', new ReplyAgent('singleAgent', 'atomic two'));
+      const atomicTempOne = path.join(tempDir, '.singleAgent.ts.save1.tmp');
+      fs.writeFileSync(atomicTempOne, '// v2\n');
+      fs.renameSync(atomicTempOne, watchedFile);
+
+      await vi.waitFor(
+        () => {
+          expect(customLoader.evictedNames).toContain('singleAgent');
+          expect(apiServer.runnersToClean.has('singleAgent')).toBe(true);
+        },
+        {timeout: 5000, interval: 25},
+      );
+      expect(new Set(customLoader.evictedNames)).toEqual(
+        new Set(['singleAgent']),
+      );
+      expect([...apiServer.runnersToClean]).toEqual(['singleAgent']);
+
+      const secondRun = await client.post<Event[]>('/run', {
+        appName: 'singleAgent',
+        userId: 'user-1',
+        sessionId: 'sess-atomic',
+        newMessage: {role: 'user', parts: [{text: 'turn 2'}]},
+      });
+      expect(secondRun.data?.[0]?.content?.parts?.[0]?.text).toBe('atomic two');
+      const secondSiblingRun = await client.post<Event[]>('/run', {
+        appName: 'siblingAgent',
+        userId: 'user-1',
+        sessionId: 'sess-sibling',
+        newMessage: {role: 'user', parts: [{text: 'sibling turn 2'}]},
+      });
+      expect(secondSiblingRun.data?.[0]?.content?.parts?.[0]?.text).toBe(
+        'sibling one',
+      );
+
+      customLoader.evictedNames.length = 0;
+      apiServer.runnersToClean.clear();
+      fs.writeFileSync(siblingFile, '// sibling v3\n');
+
+      entries.set('singleAgent', new ReplyAgent('singleAgent', 'atomic three'));
+      const atomicTempTwo = path.join(tempDir, '.singleAgent.ts.save2.tmp');
+      fs.writeFileSync(atomicTempTwo, '// v3\n');
+      fs.renameSync(atomicTempTwo, watchedFile);
+
+      await vi.waitFor(
+        () => {
+          expect(customLoader.evictedNames).toContain('singleAgent');
+          expect(apiServer.runnersToClean.has('singleAgent')).toBe(true);
+        },
+        {timeout: 5000, interval: 25},
+      );
+      expect(new Set(customLoader.evictedNames)).toEqual(
+        new Set(['singleAgent']),
+      );
+      expect([...apiServer.runnersToClean]).toEqual(['singleAgent']);
+
+      const thirdRun = await client.post<Event[]>('/run', {
+        appName: 'singleAgent',
+        userId: 'user-1',
+        sessionId: 'sess-atomic',
+        newMessage: {role: 'user', parts: [{text: 'turn 3'}]},
+      });
+      expect(thirdRun.data?.[0]?.content?.parts?.[0]?.text).toBe(
+        'atomic three',
+      );
+    } finally {
+      await apiServer.stop();
+    }
+  });
+
+  it('seeds Workflow instruction placeholders when adding a session to an eval set', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-workflow-eval-add-session-'),
+    );
+    tempDirs.push(tempDir);
+
+    const stepAgent = new LlmAgent({
+      name: 'workflowStep',
+      model: 'gemini-flash-latest',
+      instruction: 'Handle {workflowTopic} in {workflowTone} tone.',
+    });
+    const rootWorkflow = new Workflow({
+      name: 'supportWorkflow',
+      edges: [[adk.START, stepAgent]],
+    });
+    const customLoader = new MapAgentLoader(
+      new Map<string, adk.RunnableRoot | App>([['workflowApp', rootWorkflow]]),
+    );
+    const sessionService = new InMemorySessionService();
+    const apiServer = new AdkApiServer({
+      agentsDir: tempDir,
+      agentLoader: customLoader,
+      sessionService,
+    });
+    await apiServer.start();
+    const client = new HttpClient(apiServer.url);
+
+    try {
+      await client.post('/apps/workflowApp/eval_sets/workflowSet', {});
+      const created = await sessionService.createSession({
+        appName: 'workflowApp',
+        userId: 'user-1',
+        sessionId: 'sess-wf',
+        state: {workflowTone: 'friendly'},
+      });
+      await sessionService.appendEvent({
+        session: created,
+        event: createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Help me'}]},
+        }),
+      });
+
+      const addRes = await client.post(
+        '/apps/workflowApp/eval_sets/workflowSet/add_session',
+        {
+          evalId: 'caseOne',
+          sessionId: 'sess-wf',
+          userId: 'user-1',
+        },
+      );
+      expect(addRes.status).toBe(200);
+
+      const getCaseRes = await client.get<{
+        sessionInput?: {state: Record<string, unknown>};
+      }>('/apps/workflowApp/eval_sets/workflowSet/evals/caseOne');
+      expect(getCaseRes.data?.sessionInput?.state).toEqual({
+        workflowTopic: '',
+        workflowTone: 'friendly',
+      });
+    } finally {
+      await apiServer.stop();
+    }
+  });
+
+  it('invokes registerProcessors once with the active TracerProvider during start', async () => {
+    const customLoader = new MapAgentLoader(
+      new Map<string, adk.RunnableRoot | App>([
+        ['traceApp', new ReplyAgent('traceAgent', 'ok')],
+      ]),
+    );
+    const activeProvider = trace.getTracerProvider();
+    const getProviderSpy = vi
+      .spyOn(trace, 'getTracerProvider')
+      .mockReturnValue(activeProvider);
+    const receivedProviders: TracerProvider[] = [];
+    const apiServer = new AdkApiServer({
+      agentLoader: customLoader,
+      registerProcessors: (provider) => {
+        receivedProviders.push(provider);
+      },
+    });
+
+    try {
+      await apiServer.start();
+      expect(receivedProviders).toEqual([activeProvider]);
+    } finally {
+      getProviderSpy.mockRestore();
+      await apiServer.stop();
+    }
+  });
+
+  it('invokes the loaded agent module resetData hook between run_eval cases', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-run-eval-reset-'),
+    );
+    tempDirs.push(tempDir);
+
+    fs.writeFileSync(
+      path.join(tempDir, 'package.json'),
+      JSON.stringify({name: 'run-eval-reset-fixture', type: 'module'}),
+      'utf-8',
+    );
+    fs.symlinkSync(
+      path.resolve(process.cwd(), 'node_modules'),
+      path.join(tempDir, 'node_modules'),
+      'dir',
+    );
+
+    const appDir = path.join(tempDir, 'statefulApp');
+    fs.mkdirSync(appDir, {recursive: true});
+    fs.writeFileSync(
+      path.join(appDir, 'agent.ts'),
+      [
+        `import {BaseAgent, createEvent, type Event, type InvocationContext} from '@google/adk';`,
+        `let turnCount = 0;`,
+        `class StatefulEvalAgent extends BaseAgent {`,
+        `  constructor() { super({name: 'statefulEvalAgent'}); }`,
+        `  protected override async *runAsyncImpl(ctx: InvocationContext): AsyncGenerator<Event, void, void> {`,
+        `    turnCount += 1;`,
+        `    yield createEvent({`,
+        `      invocationId: ctx.invocationId,`,
+        `      author: this.name,`,
+        `      content: {role: 'model', parts: [{text: 'Turn ' + turnCount}]},`,
+        `    });`,
+        `  }`,
+        `  protected override async *runLiveImpl(ctx: InvocationContext): AsyncGenerator<Event, void, void> {`,
+        `    yield* this.runAsyncImpl(ctx);`,
+        `  }`,
+        `}`,
+        `export const rootAgent = new StatefulEvalAgent();`,
+        `export function resetData(): void { turnCount = 0; }`,
+      ].join('\n'),
+      'utf-8',
+    );
+    fs.writeFileSync(
+      path.join(appDir, 'resetSet.evalset.json'),
+      JSON.stringify({
+        evalSetId: 'resetSet',
+        evalCases: [
+          {
+            evalId: 'firstCase',
+            conversation: [
+              {
+                invocationId: 'inv-1',
+                userContent: {role: 'user', parts: [{text: 'ping'}]},
+                finalResponse: {role: 'model', parts: [{text: 'Turn 1'}]},
+              },
+            ],
+          },
+          {
+            evalId: 'secondCase',
+            conversation: [
+              {
+                invocationId: 'inv-2',
+                userContent: {role: 'user', parts: [{text: 'pong'}]},
+                finalResponse: {role: 'model', parts: [{text: 'Turn 1'}]},
+              },
+            ],
+          },
+        ],
+      }),
+      'utf-8',
+    );
+
+    const apiServer = new AdkApiServer({
+      agentsDir: tempDir,
+      agentFileLoadOptions: {
+        compile: true,
+        bundle: false,
+        minify: false,
+      },
+    });
+    await apiServer.start();
+    const client = new HttpClient(apiServer.url);
+
+    try {
+      const evalRes = await client.post<
+        Array<{evalId: string; finalEvalStatus: EvalStatus}>
+      >('/apps/statefulApp/eval_sets/resetSet/run_eval', {
+        evalMetrics: [{metric_name: 'response_match_score', threshold: 1.0}],
+      });
+
+      expect(evalRes.status).toBe(200);
+      expect(evalRes.data).toEqual([
+        expect.objectContaining({
+          evalId: 'firstCase',
+          finalEvalStatus: EvalStatus.PASSED,
+        }),
+        expect.objectContaining({
+          evalId: 'secondCase',
+          finalEvalStatus: EvalStatus.PASSED,
+        }),
+      ]);
+    } finally {
+      await apiServer.stop();
+    }
   });
 });

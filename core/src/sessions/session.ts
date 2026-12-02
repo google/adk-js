@@ -18,6 +18,8 @@ export interface CompositeSessionKey {
   sessionId: string;
 }
 
+// BEGIN_GENERATED_CODE: Session
+// Do not edit, code generation overwrites it.
 /**
  * Represents a session in a conversation between agents and users.
  */
@@ -52,6 +54,7 @@ export interface Session {
    * The last update time of the session.
    */
   lastUpdateTime: number;
+  // END_GENERATED_CODE: Session
 }
 
 /**

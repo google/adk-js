@@ -18,6 +18,7 @@ import {
   ExchangeResult,
 } from '../../../auth/exchanger/base_credential_exchanger.js';
 import {OAuth2CredentialRefresher} from '../../../auth/oauth2/oauth2_credential_refresher.js';
+import {internalStateKey} from '../../../sessions/internal_state.js';
 import {formatError} from '../../../utils/error_utils.js';
 import {experimental} from '../../../utils/experimental.js';
 import {stableHash} from '../../../utils/hash_utils.js';
@@ -75,12 +76,13 @@ export class ToolContextCredentialStore {
   constructor(private readonly context: Context) {}
 
   /**
-   * Returns the state key that holds the credential exchanged for this scheme
-   * and credential pair.
+   * Returns the internal session state key that holds the credential exchanged
+   * for this scheme and credential pair.
    *
-   * Both operands are hashed into the key, so two tools configured with
-   * different schemes, or with different credentials under one scheme, never
-   * share a slot.
+   * Both operands are hashed into the key under the reserved `__adk_internal_`
+   * prefix, so two tools configured with different schemes or credentials never
+   * share a slot, caller ingress cannot pre-seed it, and `publicSession`
+   * redacts it on egress.
    *
    * The key deliberately carries no `temp:` prefix. Session state is a copy and
    * only the delta is persisted, and `temp:` is cleared at the end of a run,
@@ -96,7 +98,9 @@ export class ToolContextCredentialStore {
     const credentialName = authCredential
       ? `${authCredential.authType}_${stableHash(authCredential)}`
       : '';
-    return `${schemeName}_${credentialName}_existing_exchanged_credential`;
+    return internalStateKey(
+      `tool_cred_${schemeName}_${credentialName}_existing_exchanged_credential`,
+    );
   }
 
   /**

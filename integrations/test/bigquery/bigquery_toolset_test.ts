@@ -33,6 +33,7 @@ const ALL_TOOL_NAMES = [
   'list_table_ids',
   'get_table_info',
   'execute_sql',
+  'ask_data_insights',
 ];
 
 function createCredentialsConfig(): BigQueryCredentialsConfig {
@@ -56,13 +57,13 @@ describe('BigQueryToolset', () => {
     expect(toolset.toolConfig.writeMode).toBe(WriteMode.BLOCKED);
   });
 
-  it('exposes all five BigQuery tools by default', async () => {
+  it('exposes all six BigQuery tools by default', async () => {
     const toolset = new BigQueryToolset({
       credentialsConfig: createCredentialsConfig(),
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(5);
+    expect(tools).toHaveLength(6);
     expect(tools.every((tool) => isBigQueryTool(tool))).toBe(true);
     expect(new Set(tools.map((tool) => tool.name))).toEqual(
       new Set(ALL_TOOL_NAMES),
@@ -75,6 +76,7 @@ describe('BigQueryToolset', () => {
     {selectedTools: ['list_dataset_ids', 'get_dataset_info']},
     {selectedTools: ['list_table_ids', 'get_table_info']},
     {selectedTools: ['execute_sql']},
+    {selectedTools: ['ask_data_insights']},
   ])(
     'exposes only the tools named in toolFilter $selectedTools',
     async ({selectedTools}) => {
@@ -151,6 +153,22 @@ describe('BigQueryToolset', () => {
     expect(declaration?.parameters?.properties?.['credentials']).toBe(
       undefined,
     );
+
+    const askDataInsightsTool = tools.find(
+      (tool) => tool.name === 'ask_data_insights',
+    );
+    const insightsDeclaration = askDataInsightsTool?._getDeclaration();
+    expect(insightsDeclaration?.parameters?.required).toEqual([
+      'project_id',
+      'user_query_with_context',
+      'table_references',
+    ]);
+    expect(insightsDeclaration?.parameters?.properties?.['credentials']).toBe(
+      undefined,
+    );
+    expect(insightsDeclaration?.parameters?.properties?.['config']).toBe(
+      undefined,
+    );
   });
 
   it('describes the row limit and truncation flag of execute_sql', async () => {
@@ -160,8 +178,30 @@ describe('BigQueryToolset', () => {
 
     const description = executeSql?._getDeclaration()?.description;
     expect(description).toContain("{status: 'SUCCESS', rows}");
-    expect(description).toContain('At most 50 rows');
+    expect(description).toContain('At most 50 rows are returned.');
     expect(description).toContain('result_is_likely_truncated');
+
+    const singleRowToolset = new BigQueryToolset({
+      toolConfig: new BigQueryToolConfig({maxQueryResultRows: 1}),
+    });
+    const singleRowTools = await singleRowToolset.getTools();
+    const singleRowExecuteSql = singleRowTools.find(
+      (tool) => tool.name === 'execute_sql',
+    );
+    expect(singleRowExecuteSql?._getDeclaration()?.description).toContain(
+      'At most 1 row is returned.',
+    );
+
+    const customRowToolset = new BigQueryToolset({
+      toolConfig: new BigQueryToolConfig({maxQueryResultRows: 15}),
+    });
+    const customRowTools = await customRowToolset.getTools();
+    const customRowExecuteSql = customRowTools.find(
+      (tool) => tool.name === 'execute_sql',
+    );
+    expect(customRowExecuteSql?._getDeclaration()?.description).toContain(
+      'At most 15 rows are returned.',
+    );
   });
 
   it('describes metadata tools with updated property notes and examples', async () => {
@@ -222,12 +262,44 @@ describe('BigQueryToolset', () => {
     const executeSql = tools.find((tool) => tool.name === 'execute_sql');
 
     const description = executeSql?._getDeclaration()?.description;
+    expect(description).toContain(
+      'Run a BigQuery or BigQuery ML SQL query in the project and return the result.',
+    );
     expect(description).toContain("{status: 'SUCCESS', rows}");
     expect(description).toContain('At most 50 rows');
     expect(description).toContain('result_is_likely_truncated');
     expect(description).toContain('CREATE TABLE');
+    expect(description).toContain('INSERT INTO');
     expect(description).toContain('DROP TABLE');
     expect(description).toContain('CLONE');
+    expect(description).toContain('CREATE MODEL');
+    expect(description).toContain('ML.EVALUATE');
+    expect(description).toContain('ML.PREDICT');
+    expect(description).toContain('DROP MODEL');
+  });
+
+  it('describes execute_sql with protected write examples when configured with WriteMode.PROTECTED', async () => {
+    const toolset = new BigQueryToolset({
+      toolConfig: new BigQueryToolConfig({writeMode: WriteMode.PROTECTED}),
+    });
+    const tools = await toolset.getTools();
+    const executeSql = tools.find((tool) => tool.name === 'execute_sql');
+
+    const description = executeSql?._getDeclaration()?.description;
+    expect(description).toContain(
+      'Run a BigQuery or BigQuery ML SQL query in the project and return the result.',
+    );
+    expect(description).toContain("{status: 'SUCCESS', rows}");
+    expect(description).toContain('At most 50 rows');
+    expect(description).toContain('result_is_likely_truncated');
+    expect(description).toContain('CREATE TEMP TABLE');
+    expect(description).toContain('CREATE TEMP MODEL');
+    expect(description).toContain('ML.EVALUATE(MODEL my_model)');
+    expect(description).toContain('ML.PREDICT(MODEL my_model');
+    expect(description).toContain('DROP MODEL my_model');
+    expect(description).toContain(
+      'Only temporary tables can be created, inserted into or deleted.',
+    );
   });
 
   it('executes execute_sql through BigQueryToolset in default read-only mode', async () => {
@@ -241,9 +313,11 @@ describe('BigQueryToolset', () => {
     const toolset = new BigQueryToolset();
     const tools = await toolset.getTools();
     const executeSql = tools.find((t) => t.name === 'execute_sql');
-    expect(executeSql).toBeDefined();
+    if (!executeSql) {
+      throw new Error('Expected execute_sql tool');
+    }
 
-    const result = await executeSql!.runAsync({
+    const result = await executeSql.runAsync({
       args: {
         project_id: 'my_project',
         query: 'SELECT COUNT(*) FROM my_dataset.my_table',
@@ -259,6 +333,64 @@ describe('BigQueryToolset', () => {
     expect(querySpy).toHaveBeenCalledOnce();
   });
 
+  it('executes execute_sql through BigQueryToolset in WriteMode.PROTECTED with session connection properties', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'toolset-bq-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_AS_SELECT',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([]);
+
+    const toolset = new BigQueryToolset({
+      toolConfig: {writeMode: WriteMode.PROTECTED},
+    });
+    const tools = await toolset.getTools();
+    const executeSql = tools.find((t) => t.name === 'execute_sql');
+    if (!executeSql) {
+      throw new Error('Expected execute_sql tool');
+    }
+
+    const toolContext = createMockToolContext();
+    const result = await executeSql.runAsync({
+      args: {
+        project_id: 'my_project',
+        query: 'CREATE TEMP TABLE my_table AS SELECT 1',
+      },
+      toolContext,
+    });
+
+    expect(result).toEqual({status: 'SUCCESS', rows: []});
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
+      query: 'SELECT 1',
+      projectId: 'my_project',
+      createSession: true,
+    });
+    expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
+      query: 'CREATE TEMP TABLE my_table AS SELECT 1',
+      projectId: 'my_project',
+      connectionProperties: [{key: 'session_id', value: 'toolset-bq-session'}],
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'CREATE TEMP TABLE my_table AS SELECT 1',
+      projectId: 'my_project',
+      maxResults: 50,
+      connectionProperties: [{key: 'session_id', value: 'toolset-bq-session'}],
+    });
+  });
+
   it('executes execute_sql through BigQueryToolset in WriteMode.ALLOWED without dry-run check', async () => {
     const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
     const querySpy = vi
@@ -270,9 +402,11 @@ describe('BigQueryToolset', () => {
     });
     const tools = await toolset.getTools();
     const executeSql = tools.find((t) => t.name === 'execute_sql');
-    expect(executeSql).toBeDefined();
+    if (!executeSql) {
+      throw new Error('Expected execute_sql tool');
+    }
 
-    const result = await executeSql!.runAsync({
+    const result = await executeSql.runAsync({
       args: {
         project_id: 'my_project',
         query: 'CREATE TABLE my_dataset.new_table AS SELECT 1',

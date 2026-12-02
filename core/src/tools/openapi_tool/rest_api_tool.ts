@@ -55,8 +55,12 @@ export interface ParsedOperationInput {
   returnValue?: ApiParameter;
 }
 
+function hasOwnType(value: object): value is {type: unknown} {
+  return Object.hasOwn(value, 'type');
+}
+
 function readSchemeType(value: unknown): unknown {
-  return typeof value === 'object' && value !== null && 'type' in value
+  return typeof value === 'object' && value !== null && hasOwnType(value)
     ? value.type
     : undefined;
 }
@@ -119,6 +123,15 @@ export class RestApiTool extends BaseTool {
   @experimental
   public configureAuthScheme(authScheme: OpenAPIV3.SecuritySchemeObject) {
     this.authScheme = authScheme;
+  }
+
+  /**
+   * Returns the OpenAPI security scheme currently configured on this tool, if
+   * any.
+   */
+  @experimental
+  public getAuthScheme(): OpenAPIV3.SecuritySchemeObject | undefined {
+    return this.authScheme;
   }
 
   @experimental
@@ -200,7 +213,9 @@ export class RestApiTool extends BaseTool {
     // Apply dynamic headers from provider
     if (this.headerProvider) {
       const providerHeaders = this.headerProvider(context);
-      Object.assign(headers, providerHeaders);
+      for (const [key, value] of Object.entries(providerHeaders ?? {})) {
+        setOwnProperty(headers, key, value);
+      }
     }
 
     const hasCookieHeader = Object.keys(headers).some(
@@ -361,6 +376,23 @@ function hasBodyProperties(
   );
 }
 
+/**
+ * Defines an own enumerable property on `target` without invoking inherited
+ * setters such as `Object.prototype.__proto__`.
+ */
+function setOwnProperty<T>(
+  target: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 export function prepareRequestParams(
   endpoint: OperationEndpoint,
   parameters: ApiParameter[],
@@ -386,9 +418,10 @@ export function prepareRequestParams(
 
     if (location === 'path') {
       if (argValue !== undefined && argValue !== null) {
-        pathParams[originalName] = encodePathParamValue(
+        setOwnProperty(
+          pathParams,
           originalName,
-          toParamString(argValue),
+          encodePathParamValue(originalName, toParamString(argValue)),
         );
       }
     } else if (location === 'query') {
@@ -400,11 +433,11 @@ export function prepareRequestParams(
       }
     } else if (location === 'header') {
       if (argValue !== undefined && argValue !== null) {
-        headers[originalName] = toParamString(argValue);
+        setOwnProperty(headers, originalName, toParamString(argValue));
       }
     } else if (location === 'cookie') {
       if (argValue !== undefined && argValue !== null) {
-        cookies[originalName] = toParamString(argValue);
+        setOwnProperty(cookies, originalName, toParamString(argValue));
       }
     } else if (location === 'body') {
       if (
@@ -415,7 +448,7 @@ export function prepareRequestParams(
       ) {
         body = argValue;
       } else {
-        bodyData[originalName] = argValue;
+        setOwnProperty(bodyData, originalName, argValue);
       }
     }
   }
@@ -487,6 +520,17 @@ function appendFormFields(
   }
 }
 
+function isRequestBodyObject(
+  requestBody: OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject,
+): requestBody is OpenAPIV3.RequestBodyObject {
+  return (
+    typeof requestBody === 'object' &&
+    requestBody !== null &&
+    !Array.isArray(requestBody) &&
+    Object.hasOwn(requestBody, 'content')
+  );
+}
+
 export function prepareRequestBody(
   requestBody:
     OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject | undefined,
@@ -501,7 +545,7 @@ export function prepareRequestBody(
         ? bodyData
         : undefined;
 
-  if (requestBody && 'content' in requestBody) {
+  if (requestBody && isRequestBodyObject(requestBody)) {
     const content = requestBody.content;
     // Process only the first mime type
     const mimeType = Object.keys(content)[0];

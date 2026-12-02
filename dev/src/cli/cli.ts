@@ -9,28 +9,35 @@ import {
   BaseArtifactService,
   BaseMemoryService,
   BaseSessionService,
+  createGcsEvalManagersFromUri,
+  type DatabaseSessionServiceOptions,
   EvalCase,
   EvalMetric,
   EvalResult,
+  EvalSet,
+  EvalSetResultsManager,
+  EvalSetsManager,
   EvalStatus,
-  InMemoryMemoryService,
-  LocalEvalSetResultsManager,
-  LogLevel,
-  VertexAiMemoryBankService,
-  VertexAiRagMemoryService,
-  VertexAiSessionService,
+  GcsEvalManagers,
   getArtifactServiceFromUri,
   getEvaluationCriteriaOrDefault,
-  getRootAgent,
   getSessionServiceFromUri,
+  InMemoryMemoryService,
+  isApp,
+  isBaseAgent,
   loadDotenvForAgent,
   loadEvalSetFromFile,
+  LocalEvalSetResultsManager,
+  LocalEvalSetsManager,
+  LogLevel,
   logToTmpFolder,
   parseAndGetEvalsToRun,
   runEvals,
   setLogLevel as setAdkCoreLogLevel,
   setupAdkLogger,
-  tryGetResetFunc,
+  VertexAiMemoryBankService,
+  VertexAiRagMemoryService,
+  VertexAiSessionService,
   walkToRootUntilFound,
 } from '@google/adk';
 import {Argument, Command, Option} from 'commander';
@@ -39,7 +46,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {runIntegrationTests} from '../integration/run_integration_tests.js';
 import {AdkApiServer} from '../server/adk_api_server.js';
-import {FileModuleType} from '../utils/agent_loader.js';
+import {AgentFile, FileModuleType} from '../utils/agent_loader.js';
 import {getAbsolutePath} from '../utils/file_utils.js';
 import {AdkLogger} from '../utils/logger.js';
 import {redactUriPassword} from '../utils/redact_uri.js';
@@ -48,6 +55,11 @@ import {createAgent} from './cli_create.js';
 import {runAgent} from './cli_run.js';
 import {deployToAgentEngine} from './deploy/cli_deploy_agent_engine.js';
 import {deployToCloudRun} from './deploy/cli_deploy_cloud_run.js';
+import {
+  deployToGke,
+  GKE_SERVICE_TYPES,
+  type GkeServiceType,
+} from './deploy/cli_deploy_gke.js';
 
 dotenv.config({quiet: true});
 
@@ -60,21 +72,34 @@ const LOG_LEVEL_MAP: Record<string, LogLevel> = {
   'critical': LogLevel.ERROR,
 };
 
-function getLogLevelFromOptions(options: {
-  verbose?: boolean;
-  log_level?: string;
-}) {
-  if (options.verbose) {
-    return LogLevel.DEBUG;
+function resolveLogLevelName(
+  options: {verbose?: boolean | string; log_level?: string},
+  command?: Command,
+): string {
+  const logLevelSource = command?.getOptionValueSource(
+    LOG_LEVEL_OPTION.attributeName(),
+  );
+  if (
+    getBoolean(options.verbose) &&
+    (logLevelSource === undefined || logLevelSource === 'default')
+  ) {
+    return 'debug';
   }
 
-  if (typeof options.log_level === 'string') {
-    // `??`, not `||`: LogLevel.DEBUG is 0, so `||` fell through to INFO and
-    // made `--log_level debug` a silent no-op.
-    return LOG_LEVEL_MAP[options.log_level.toLowerCase()] ?? LogLevel.INFO;
-  }
+  return options.log_level ?? 'info';
+}
 
-  return LogLevel.INFO;
+function getLogLevelFromOptions(
+  options: {
+    verbose?: boolean | string;
+    log_level?: string;
+  },
+  command?: Command,
+): LogLevel {
+  const levelName = resolveLogLevelName(options, command);
+  // `??`, not `||`: LogLevel.DEBUG is 0, so `||` fell through to INFO and
+  // made `--log_level debug` a silent no-op.
+  return LOG_LEVEL_MAP[levelName.toLowerCase()] ?? LogLevel.INFO;
 }
 
 const AGENT_ENGINE_URI_SCHEME = 'agentengine://';
@@ -137,6 +162,7 @@ function parseAgentEngineUri(uri: string): AgentEngineResource {
 /** Options that select the session service the CLI commands use. */
 export interface SessionServiceOptions {
   sessionServiceUri?: string;
+  sessionDbOptions?: DatabaseSessionServiceOptions;
   baseDir?: string;
 }
 
@@ -151,15 +177,14 @@ export function getSessionServiceFromOptions(
   baseDir?: string,
 ): BaseSessionService {
   let uri: string | undefined;
+  let sessionDbOptions: DatabaseSessionServiceOptions | undefined;
   let dir = baseDir;
 
   if (typeof optionsOrUri === 'string') {
     uri = optionsOrUri;
   } else if (optionsOrUri) {
-    uri =
-      optionsOrUri.sessionServiceUri ??
-      ((optionsOrUri as Record<string, unknown>)['session_service_uri'] as
-        string | undefined);
+    uri = optionsOrUri.sessionServiceUri;
+    sessionDbOptions = optionsOrUri.sessionDbOptions;
     dir = optionsOrUri.baseDir ?? dir;
   }
 
@@ -173,6 +198,7 @@ export function getSessionServiceFromOptions(
 
   return getSessionServiceFromUri(
     uri || process.env.DATABASE_URL || 'memory://',
+    sessionDbOptions,
   );
 }
 
@@ -216,10 +242,7 @@ export function getMemoryServiceFromOptions(
   if (typeof optionsOrUri === 'string') {
     uri = optionsOrUri;
   } else if (optionsOrUri) {
-    uri =
-      optionsOrUri.memoryServiceUri ??
-      ((optionsOrUri as Record<string, unknown>)['memory_service_uri'] as
-        string | undefined);
+    uri = optionsOrUri.memoryServiceUri;
     dir = optionsOrUri.baseDir ?? dir;
   }
 
@@ -262,13 +285,127 @@ export function getMemoryServiceFromOptions(
   throw new Error(`Unsupported memory service URI: ${redactUriPassword(uri)}`);
 }
 
+/**
+ * Builds the GCS eval managers that `--eval_storage_uri` names, or returns
+ * `undefined` when the option is not set.
+ */
+async function getEvalManagersFromOptions(options: {
+  eval_storage_uri?: string;
+}): Promise<GcsEvalManagers | undefined> {
+  const uri = options['eval_storage_uri'];
+  return uri ? createGcsEvalManagersFromUri(uri) : undefined;
+}
+
+/**
+ * Reads an eval set by ID from `evalSetsManager`.
+ *
+ * @throws Error if the eval set does not exist.
+ */
+async function getStoredEvalSet({
+  evalSetsManager,
+  appName,
+  evalSetId,
+}: {
+  evalSetsManager: EvalSetsManager;
+  appName: string;
+  evalSetId: string;
+}): Promise<EvalSet> {
+  const evalSet = await evalSetsManager.getEvalSet(appName, evalSetId);
+  if (!evalSet) {
+    throw new Error(
+      `Eval set '${evalSetId}' was not found in the eval storage for app '${appName}'.`,
+    );
+  }
+  return evalSet;
+}
+
+const EVAL_AGENT_ENTRY_STEMS = ['app', 'agent', 'index'] as const;
+const EVAL_AGENT_ENTRY_EXTENSIONS = [
+  '.js',
+  '.ts',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+] as const;
+
+function isExistingFile(filePath: string): boolean {
+  return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+}
+
+function resolveEvalAgentFilePath(absAgentPath: string): string {
+  if (fs.existsSync(absAgentPath) && fs.statSync(absAgentPath).isDirectory()) {
+    for (const stem of EVAL_AGENT_ENTRY_STEMS) {
+      for (const ext of EVAL_AGENT_ENTRY_EXTENSIONS) {
+        const candidate = path.join(absAgentPath, `${stem}${ext}`);
+        if (isExistingFile(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    throw new Error(
+      `No agent entry file (app, agent, or index) found in directory ${absAgentPath}.`,
+    );
+  }
+  return absAgentPath;
+}
+
+/**
+ * Loads the eval cases that `adk eval` runs, keyed by eval set ID.
+ *
+ * All keys of `evalSetToEvals` must be either existing regular files or eval
+ * set IDs (mixing the two throws an error). Existing files take precedence over
+ * eval set IDs with the same name; otherwise `evalSetsManager` reads each ID
+ * from storage. An empty case list runs every case of the eval set.
+ */
+async function loadEvalCasesToRun({
+  evalSetToEvals,
+  evalSetsManager,
+  appName,
+}: {
+  evalSetToEvals: Record<string, string[]>;
+  evalSetsManager?: EvalSetsManager;
+  appName: string;
+}): Promise<Record<string, EvalCase[]>> {
+  const keys = Object.keys(evalSetToEvals);
+  if (keys.length === 0) {
+    return {};
+  }
+  const existingFiles = keys.map((key) => isExistingFile(getAbsolutePath(key)));
+  const hasExistingFile = existingFiles.some(Boolean);
+  const hasNonExistingFile = existingFiles.some((isFile) => !isFile);
+  if (hasExistingFile && hasNonExistingFile) {
+    const firstNonFile = keys.find((_, i) => !existingFiles[i]);
+    throw new Error(
+      `Mixing eval set file paths and eval set IDs is not allowed: '${firstNonFile}' is not an existing file.`,
+    );
+  }
+  const readFromStore = evalSetsManager !== undefined && !hasExistingFile;
+  const evalSets = await Promise.all(
+    keys.map(async (key) =>
+      readFromStore
+        ? getStoredEvalSet({evalSetsManager, appName, evalSetId: key})
+        : loadEvalSetFromFile(getAbsolutePath(key), key),
+    ),
+  );
+  const evalCasesByEvalSetId: Record<string, EvalCase[]> = {};
+  evalSets.forEach((evalSet, i) => {
+    const evalsToRun = evalSetToEvals[keys[i]];
+    evalCasesByEvalSetId[evalSet.evalSetId] =
+      evalsToRun.length > 0
+        ? evalSet.evalCases.filter((e) => evalsToRun.includes(e.evalId))
+        : evalSet.evalCases;
+  });
+  return evalCasesByEvalSetId;
+}
+
 function getAgentFileOptions(options: {
   compile?: boolean;
   bundle?: boolean;
   file_type?: string;
   // Minification destroys stack traces, so it is opt-in and reserved for
   // deployment bundles where the artifact size matters more than a readable
-  // trace. Local commands (run/web/api_server) keep readable output.
+  // trace. Local commands (run/eval/web/api_server) keep readable output.
   minify?: boolean;
 }) {
   return {
@@ -365,6 +502,10 @@ export function adkServicesOptions(cmd: Command): Command {
     .addOption(ARTIFACT_SERVICE_URI_OPTION)
     .addOption(MEMORY_SERVICE_URI_OPTION);
 }
+const EVAL_STORAGE_URI_OPTION = new Option(
+  '--eval-storage-uri, --eval_storage_uri <string>',
+  'Optional. The evals storage URI to store agent evals, supported URIs: gs://<bucket name>.',
+);
 const OTEL_TO_CLOUD_OPTION = new Option(
   '--otel-to-cloud, --otel_to_cloud [boolean]',
   'Optional. Whether to send otel traces to cloud.',
@@ -470,6 +611,7 @@ export function createProgram(): Command {
   // Commander copies this setting into a subcommand when the subcommand is
   // created, so it has to be set before the commands below are registered.
   program.showHelpAfterError();
+  program.enablePositionalOptions();
 
   program
     .addOption(new Option('-v, --version', 'Get ADK CLI version'))
@@ -488,6 +630,7 @@ export function createProgram(): Command {
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
   adkServicesOptions(webCommand)
+    .addOption(EVAL_STORAGE_URI_OPTION)
     .addOption(OTEL_TO_CLOUD_OPTION)
     .addOption(COMPILE_AGENT_FILE)
     .addOption(BUNDLE_AGENT_FILE)
@@ -495,38 +638,51 @@ export function createProgram(): Command {
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
-    .action(async (agentsDir: string, options: Record<string, string>) => {
-      const logLevel = getLogLevelFromOptions(options);
-      setupAdkLogger(logLevel);
+    .action(
+      async (
+        agentsDir: string,
+        options: Record<string, string>,
+        command: Command,
+      ) => {
+        const logLevel = getLogLevelFromOptions(options, command);
+        setupAdkLogger(logLevel);
 
-      try {
-        const absAgentsDir = getAbsolutePath(agentsDir);
-        loadDotenvFromDirectory(absAgentsDir);
+        try {
+          const absAgentsDir = getAbsolutePath(agentsDir);
+          loadDotenvFromDirectory(absAgentsDir);
 
-        const server = new AdkApiServer({
-          logLevel,
-          agentsDir: absAgentsDir,
-          host: options['host'],
-          port: parseInt(options['port'], 10),
-          serveDebugUI: true,
-          allowOrigins: options['allow_origins'],
-          allowedHosts: getAllowedHosts(options['allowed_hosts']),
-          sessionService: getSessionServiceFromOptions(options, absAgentsDir),
-          artifactService: getArtifactServiceFromOptions(options),
-          memoryService: getMemoryServiceFromOptions(options, absAgentsDir),
-          otelToCloud: getBoolean(options['otel_to_cloud']),
-          agentFileLoadOptions: getAgentFileOptions(options),
-          a2a: getBoolean(options['a2a']),
-          a2aAuthToken: options['a2a_auth_token'],
-          reloadAgents: getBoolean(options['reload_agents']),
-        });
+          const server = new AdkApiServer({
+            logLevel,
+            agentsDir: absAgentsDir,
+            host: options['host'],
+            port: parseInt(options['port'], 10),
+            serveDebugUI: true,
+            allowOrigins: options['allow_origins'],
+            allowedHosts: getAllowedHosts(options['allowed_hosts']),
+            sessionService: getSessionServiceFromOptions(
+              {sessionServiceUri: options['session_service_uri']},
+              absAgentsDir,
+            ),
+            artifactService: getArtifactServiceFromOptions(options),
+            memoryService: getMemoryServiceFromOptions(
+              {memoryServiceUri: options['memory_service_uri']},
+              absAgentsDir,
+            ),
+            ...(await getEvalManagersFromOptions(options)),
+            otelToCloud: getBoolean(options['otel_to_cloud']),
+            agentFileLoadOptions: getAgentFileOptions(options),
+            a2a: getBoolean(options['a2a']),
+            a2aAuthToken: options['a2a_auth_token'],
+            reloadAgents: getBoolean(options['reload_agents']),
+          });
 
-        await server.start();
-      } catch (error) {
-        logger.error('Error starting web server:', (error as Error).message);
-        process.exit(1);
-      }
-    });
+          await server.start();
+        } catch (error) {
+          logger.error('Error starting web server:', (error as Error).message);
+          process.exit(1);
+        }
+      },
+    );
 
   const apiServerCommand = program
     .command('api_server')
@@ -540,6 +696,7 @@ export function createProgram(): Command {
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
   adkServicesOptions(apiServerCommand)
+    .addOption(EVAL_STORAGE_URI_OPTION)
     .addOption(OTEL_TO_CLOUD_OPTION)
     .addOption(COMPILE_AGENT_FILE)
     .addOption(BUNDLE_AGENT_FILE)
@@ -547,37 +704,50 @@ export function createProgram(): Command {
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
-    .action(async (agentsDir: string, options: Record<string, string>) => {
-      const logLevel = getLogLevelFromOptions(options);
-      setupAdkLogger(logLevel);
+    .action(
+      async (
+        agentsDir: string,
+        options: Record<string, string>,
+        command: Command,
+      ) => {
+        const logLevel = getLogLevelFromOptions(options, command);
+        setupAdkLogger(logLevel);
 
-      try {
-        const absAgentsDir = getAbsolutePath(agentsDir);
-        loadDotenvFromDirectory(absAgentsDir);
+        try {
+          const absAgentsDir = getAbsolutePath(agentsDir);
+          loadDotenvFromDirectory(absAgentsDir);
 
-        const server = new AdkApiServer({
-          logLevel,
-          agentsDir: absAgentsDir,
-          host: options['host'],
-          port: parseInt(options['port'], 10),
-          serveDebugUI: false,
-          allowOrigins: options['allow_origins'],
-          allowedHosts: getAllowedHosts(options['allowed_hosts']),
-          sessionService: getSessionServiceFromOptions(options, absAgentsDir),
-          artifactService: getArtifactServiceFromOptions(options),
-          memoryService: getMemoryServiceFromOptions(options, absAgentsDir),
-          otelToCloud: getBoolean(options['otel_to_cloud']),
-          agentFileLoadOptions: getAgentFileOptions(options),
-          a2a: getBoolean(options['a2a']),
-          a2aAuthToken: options['a2a_auth_token'],
-          reloadAgents: getBoolean(options['reload_agents']),
-        });
-        await server.start();
-      } catch (error) {
-        logger.error('Error starting API server:', (error as Error).message);
-        process.exit(1);
-      }
-    });
+          const server = new AdkApiServer({
+            logLevel,
+            agentsDir: absAgentsDir,
+            host: options['host'],
+            port: parseInt(options['port'], 10),
+            serveDebugUI: false,
+            allowOrigins: options['allow_origins'],
+            allowedHosts: getAllowedHosts(options['allowed_hosts']),
+            sessionService: getSessionServiceFromOptions(
+              {sessionServiceUri: options['session_service_uri']},
+              absAgentsDir,
+            ),
+            artifactService: getArtifactServiceFromOptions(options),
+            memoryService: getMemoryServiceFromOptions(
+              {memoryServiceUri: options['memory_service_uri']},
+              absAgentsDir,
+            ),
+            ...(await getEvalManagersFromOptions(options)),
+            otelToCloud: getBoolean(options['otel_to_cloud']),
+            agentFileLoadOptions: getAgentFileOptions(options),
+            a2a: getBoolean(options['a2a']),
+            a2aAuthToken: options['a2a_auth_token'],
+            reloadAgents: getBoolean(options['reload_agents']),
+          });
+          await server.start();
+        } catch (error) {
+          logger.error('Error starting API server:', (error as Error).message);
+          process.exit(1);
+        }
+      },
+    );
 
   program
     .command('create')
@@ -633,7 +803,7 @@ export function createProgram(): Command {
     )
     .option(
       '--replay <string>',
-      'The json file that contains the initial state of the session and user queries. A new session will be created using this state. And user queries are run against the newly created session. Users cannot continue to interact with the agent.',
+      'A trusted developer json file that contains the initial state of the session (seeded directly into createSession) and user queries. A new session will be created using this state, and user queries are run against it. Users cannot continue to interact with the agent.',
     )
     .option(
       '--resume <string>',
@@ -647,37 +817,43 @@ export function createProgram(): Command {
     .addOption(BUNDLE_AGENT_FILE)
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(RELOAD_AGENTS_OPTION)
-    .action(async (agentPath: string, options: Record<string, string>) => {
-      const logLevel = getLogLevelFromOptions(options);
+    .action(
+      async (
+        agentPath: string,
+        options: Record<string, string>,
+        command: Command,
+      ) => {
+        const logLevel = getLogLevelFromOptions(options, command);
 
-      try {
-        logToTmpFolder({level: logLevel});
-        const absAgentPath = path.resolve(getAbsolutePath(agentPath));
+        try {
+          logToTmpFolder({level: logLevel});
+          const absAgentPath = path.resolve(getAbsolutePath(agentPath));
 
-        await runAgent({
-          agentPath,
-          inputFile: options['replay'],
-          savedSessionFile: options['resume'],
-          saveSession: getBoolean(options['save_session']),
-          sessionId: options['session_id'],
-          sessionService: getSessionServiceFromOptions(
-            options,
-            path.dirname(absAgentPath),
-          ),
-          artifactService: getArtifactServiceFromOptions(options),
-          memoryService: getMemoryServiceFromOptions(
-            options,
-            path.dirname(absAgentPath),
-          ),
-          otelToCloud: getBoolean(options['otel_to_cloud']),
-          agentFileLoadOptions: getAgentFileOptions(options),
-          reloadAgents: getBoolean(options['reload_agents']),
-        });
-      } catch (error) {
-        logger.error('Error running agent:', (error as Error).message);
-        process.exitCode = 1;
-      }
-    });
+          await runAgent({
+            agentPath,
+            inputFile: options['replay'],
+            savedSessionFile: options['resume'],
+            saveSession: getBoolean(options['save_session']),
+            sessionId: options['session_id'],
+            sessionService: getSessionServiceFromOptions(
+              {sessionServiceUri: options['session_service_uri']},
+              path.dirname(absAgentPath),
+            ),
+            artifactService: getArtifactServiceFromOptions(options),
+            memoryService: getMemoryServiceFromOptions(
+              {memoryServiceUri: options['memory_service_uri']},
+              path.dirname(absAgentPath),
+            ),
+            otelToCloud: getBoolean(options['otel_to_cloud']),
+            agentFileLoadOptions: getAgentFileOptions(options),
+            reloadAgents: getBoolean(options['reload_agents']),
+          });
+        } catch (error) {
+          logger.error('Error running agent:', (error as Error).message);
+          process.exitCode = 1;
+        }
+      },
+    );
 
   program
     .command('eval')
@@ -687,8 +863,12 @@ export function createProgram(): Command {
       'The path to the agent directory or file that contains the rootAgent.',
     )
     .argument(
-      '[eval_set_file_path...]',
-      'Specify one or more eval set file paths, optionally followed by :eval_1,eval_2.',
+      '[eval_set_file_path_or_id...]',
+      'One or more eval set file paths or eval set IDs (mixing file paths ' +
+        'and IDs is not allowed), each optionally followed by ' +
+        ':eval_1,eval_2. Existing files take precedence over eval set IDs ' +
+        'with the same name; otherwise values are read from local storage ' +
+        'or the --eval_storage_uri bucket.',
     )
     .option(
       '--config-file-path, --config_file_path <string>',
@@ -699,6 +879,7 @@ export function createProgram(): Command {
       'Optional. Whether to print detailed results on console or not.',
       false,
     )
+    .addOption(EVAL_STORAGE_URI_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION)
     .addOption(COMPILE_AGENT_FILE)
@@ -707,10 +888,11 @@ export function createProgram(): Command {
     .action(
       async (
         agentModuleFilePath: string,
-        evalSetFilePaths: string[],
+        evalSetFilePathsOrIds: string[],
         options: Record<string, string>,
+        command: Command,
       ) => {
-        setAdkCoreLogLevel(getLogLevelFromOptions(options));
+        setAdkCoreLogLevel(getLogLevelFromOptions(options, command));
 
         try {
           const absAgentPath = getAbsolutePath(agentModuleFilePath);
@@ -729,24 +911,34 @@ export function createProgram(): Command {
             threshold,
           }));
 
-          const rootAgent = await getRootAgent(absAgentPath);
-          const resetFunc = await tryGetResetFunc(absAgentPath);
-
-          const evalSetToEvals = parseAndGetEvalsToRun(evalSetFilePaths);
-          const evalCasesByEvalSetId: Record<string, EvalCase[]> = {};
-
-          for (const [evalSetFile, evalsToRun] of Object.entries(
-            evalSetToEvals,
-          )) {
-            const evalSet = loadEvalSetFromFile(
-              getAbsolutePath(evalSetFile),
-              evalSetFile,
+          const resolvedAgentFilePath = resolveEvalAgentFilePath(absAgentPath);
+          await using agentFile = new AgentFile(
+            resolvedAgentFilePath,
+            getAgentFileOptions(options),
+          );
+          const loaded = await agentFile.load();
+          const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+          if (!isBaseAgent(rootAgent)) {
+            throw new Error(
+              `Evaluation requires a BaseAgent rootAgent in ${agentModuleFilePath}.`,
             );
-            evalCasesByEvalSetId[evalSet.evalSetId] =
-              evalsToRun.length > 0
-                ? evalSet.evalCases.filter((e) => evalsToRun.includes(e.evalId))
-                : evalSet.evalCases;
           }
+          const resetFunc = agentFile.getResetFunc();
+
+          const isAgentFile = isExistingFile(absAgentPath);
+          const appName = isAgentFile
+            ? path.basename(absAgentPath, path.extname(absAgentPath))
+            : path.basename(absAgentPath);
+          const agentsDir = path.dirname(absAgentPath);
+          const evalManagers = await getEvalManagersFromOptions(options);
+          const evalSetsManager: EvalSetsManager =
+            evalManagers?.evalSetsManager ??
+            new LocalEvalSetsManager(agentsDir);
+          const evalCasesByEvalSetId = await loadEvalCasesToRun({
+            evalSetToEvals: parseAndGetEvalsToRun(evalSetFilePathsOrIds),
+            evalSetsManager,
+            appName,
+          });
 
           const evalResults: EvalResult[] = [];
           for await (const result of runEvals(
@@ -759,64 +951,54 @@ export function createProgram(): Command {
             evalResults.push(result);
           }
 
-          const isAgentFile =
-            fs.existsSync(absAgentPath) && fs.statSync(absAgentPath).isFile();
-          const appName = isAgentFile
-            ? path.basename(absAgentPath, path.extname(absAgentPath))
-            : path.basename(absAgentPath);
-          const agentsDir = path.dirname(absAgentPath);
-          const localEvalSetResultsManager = new LocalEvalSetResultsManager(
-            agentsDir,
-          );
-          const evalSetIdToEvalResults: Record<string, EvalResult[]> = {};
+          const evalSetResultsManager: EvalSetResultsManager =
+            evalManagers?.evalSetResultsManager ??
+            new LocalEvalSetResultsManager(agentsDir);
+          const evalSetIdToEvalResults = new Map<string, EvalResult[]>();
           for (const evalResult of evalResults) {
             const rawSetId = evalResult.eval_set_id;
             const evalSetId = path
               .basename(rawSetId)
               .replace(/\.evalset\.json$/, '')
               .replace(/\.json$/, '');
-            if (
-              !Object.prototype.hasOwnProperty.call(
-                evalSetIdToEvalResults,
-                evalSetId,
-              )
-            ) {
-              evalSetIdToEvalResults[evalSetId] = [];
+            const existingResults = evalSetIdToEvalResults.get(evalSetId);
+            if (existingResults) {
+              existingResults.push(evalResult);
+            } else {
+              evalSetIdToEvalResults.set(evalSetId, [evalResult]);
             }
-            evalSetIdToEvalResults[evalSetId].push(evalResult);
           }
-          for (const [evalSetId, evalCaseResults] of Object.entries(
-            evalSetIdToEvalResults,
-          )) {
-            localEvalSetResultsManager.saveEvalSetResult({
-              appName,
-              evalSetId,
-              evalCaseResults,
-            });
-          }
+          await Promise.all(
+            [...evalSetIdToEvalResults.entries()].map(
+              async ([evalSetId, evalCaseResults]) =>
+                evalSetResultsManager.saveEvalSetResult({
+                  appName,
+                  evalSetId,
+                  evalCaseResults,
+                }),
+            ),
+          );
 
           process.stdout.write(
             '*********************************************************************\n',
           );
-          const evalRunSummary: Record<string, [number, number]> = {};
+          const evalRunSummary = new Map<string, [number, number]>();
           for (const evalResult of evalResults) {
             const summaryKey = evalResult.eval_set_id;
-            if (
-              !Object.prototype.hasOwnProperty.call(evalRunSummary, summaryKey)
-            ) {
-              evalRunSummary[summaryKey] = [0, 0];
+            let counts = evalRunSummary.get(summaryKey);
+            if (!counts) {
+              counts = [0, 0];
+              evalRunSummary.set(summaryKey, counts);
             }
             if (evalResult.final_eval_status === EvalStatus.PASSED) {
-              evalRunSummary[summaryKey][0] += 1;
+              counts[0] += 1;
             } else {
-              evalRunSummary[summaryKey][1] += 1;
+              counts[1] += 1;
             }
           }
 
           process.stdout.write('Eval Run Summary\n');
-          for (const [evalSetFile, passFailCount] of Object.entries(
-            evalRunSummary,
-          )) {
+          for (const [evalSetFile, passFailCount] of evalRunSummary.entries()) {
             process.stdout.write(
               `${evalSetFile}:\n  Tests passed: ${passFailCount[0]}\n  Tests failed: ${passFailCount[1]}\n`,
             );
@@ -873,51 +1055,52 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
-    .action(async (agentPath: string, options: Record<string, string>) => {
-      const extraGcloudArgs = [];
-      for (const arg of process.argv.slice(5)) {
-        let argName = arg.replace(/^-+/, '');
-        if (argName.includes('=')) {
-          argName = argName.split('=')[0];
+    .action(
+      async (
+        agentPath: string,
+        options: Record<string, string>,
+        command: Command,
+      ) => {
+        const extraGcloudArgs =
+          command.args.length > 0 && !command.args[0].startsWith('-')
+            ? command.args.slice(1)
+            : [...command.args];
+
+        const otelToCloud =
+          getBoolean(options['otel_to_cloud']) ||
+          getBoolean(options['with_cloud_trace']);
+
+        try {
+          await deployToCloudRun({
+            agentPath: getAbsolutePath(agentPath),
+            project: options['project'],
+            region: options['region'],
+            serviceName: options['service_name'],
+            ...(options['app_name'] ? {appName: options['app_name']} : {}),
+            tempFolder: options['temp_folder'],
+            port: parseInt(options['port'], 10),
+            withUi: getBoolean(options['with_ui']),
+            logLevel: resolveLogLevelName(options, command),
+            adkVersion: options['adk_version'],
+            allowOrigins: options['allow_origins'],
+            sessionServiceUri: options['session_service_uri'],
+            artifactServiceUri: options['artifact_service_uri'],
+            memoryServiceUri: options['memory_service_uri'],
+            ...(otelToCloud ? {otelToCloud: true} : {}),
+            agentFileLoadOptions: getAgentFileOptions({
+              ...options,
+              minify: true,
+            }),
+            a2a: getBoolean(options['a2a']),
+            a2aAuthToken: options['a2a_auth_token'],
+            extraGcloudArgs,
+          });
+        } catch (error) {
+          logger.error('Error deploying agent:', (error as Error).message);
+          process.exitCode = 1;
         }
-        if (argName in options || argName.replace(/-/g, '_') in options) {
-          continue;
-        }
-
-        extraGcloudArgs.push(arg);
-      }
-
-      const otelToCloud =
-        getBoolean(options['otel_to_cloud']) ||
-        getBoolean(options['with_cloud_trace']);
-
-      try {
-        await deployToCloudRun({
-          agentPath: getAbsolutePath(agentPath),
-          project: options['project'],
-          region: options['region'],
-          serviceName: options['service_name'],
-          ...(options['app_name'] ? {appName: options['app_name']} : {}),
-          tempFolder: options['temp_folder'],
-          port: parseInt(options['port'], 10),
-          withUi: getBoolean(options['with_ui']),
-          logLevel: options['log_level'],
-          adkVersion: options['adk_version'],
-          allowOrigins: options['allow_origins'],
-          sessionServiceUri: options['session_service_uri'],
-          artifactServiceUri: options['artifact_service_uri'],
-          memoryServiceUri: options['memory_service_uri'],
-          ...(otelToCloud ? {otelToCloud: true} : {}),
-          agentFileLoadOptions: getAgentFileOptions({...options, minify: true}),
-          a2a: getBoolean(options['a2a']),
-          a2aAuthToken: options['a2a_auth_token'],
-          extraGcloudArgs,
-        });
-      } catch (error) {
-        logger.error('Error deploying agent:', (error as Error).message);
-        process.exitCode = 1;
-      }
-    });
+      },
+    );
 
   const registerAgentEngineCommand = (cmd: Command) => {
     cmd
@@ -948,21 +1131,135 @@ export function createProgram(): Command {
       .addOption(AGENT_ENGINE_ID_OPTION)
       .addOption(MIN_INSTANCES_OPTION)
       .addOption(MAX_INSTANCES_OPTION)
-      .action(async (agentPath: string, options: Record<string, string>) => {
-        const otelToCloud = getBoolean(options['otel_to_cloud']);
+      .action(
+        async (
+          agentPath: string,
+          options: Record<string, string>,
+          command: Command,
+        ) => {
+          const otelToCloud = getBoolean(options['otel_to_cloud']);
+          try {
+            await deployToAgentEngine({
+              agentPath: getAbsolutePath(agentPath),
+              project: options['project'],
+              region: options['region'],
+              displayName: options['display_name'],
+              description: options['description'],
+              repository: options['repository'],
+              stagingBucket: options['staging_bucket'],
+              tempFolder: options['temp_folder'],
+              port: 8080, // Agent Engine requires fixed port of 8080
+              withUi: getBoolean(options['with_ui']),
+              logLevel: resolveLogLevelName(options, command),
+              adkVersion: options['adk_version'],
+              allowOrigins: options['allow_origins'],
+              sessionServiceUri: options['session_service_uri'],
+              artifactServiceUri: options['artifact_service_uri'],
+              memoryServiceUri: options['memory_service_uri'],
+              ...(otelToCloud ? {otelToCloud: true} : {}),
+              agentFileLoadOptions: getAgentFileOptions({
+                ...options,
+                minify: true,
+              }),
+              a2a: getBoolean(options['a2a']),
+              agentEngineId: options['agent_engine_id'],
+              minInstances:
+                options['min_instances'] !== undefined
+                  ? parseInt(options['min_instances'], 10)
+                  : undefined,
+              maxInstances:
+                options['max_instances'] !== undefined
+                  ? parseInt(options['max_instances'], 10)
+                  : undefined,
+            });
+          } catch (error) {
+            logger.error('Error deploying agent:', (error as Error).message);
+            process.exitCode = 1;
+          }
+        },
+      );
+  };
+
+  registerAgentEngineCommand(
+    DEPLOY_COMMAND.command('agent_engine').alias('agent-engine'),
+  );
+  registerAgentEngineCommand(
+    DEPLOY_COMMAND.command('reasoning_engine').alias('reasoning-engine'),
+  );
+
+  const deployGkeCommand = DEPLOY_COMMAND.command('gke')
+    .description('Deploys an agent to Google Kubernetes Engine (GKE)')
+    .addArgument(AGENT_DIR_ARGUMENT)
+    .addOption(PORT_OPTION)
+    .addOption(PROJECT_DEPLOY_OPTION)
+    .option(
+      '--region <string>',
+      'Optional. Google Cloud region of the GKE cluster.',
+    )
+    .option(
+      '--cluster-name, --cluster_name <string>',
+      'The name of the GKE cluster.',
+    )
+    .option(
+      '--service-name, --service_name <string>',
+      'Optional. The service name to use in GKE. Default: "adk-default-service-name"',
+      'adk-default-service-name',
+    )
+    .addOption(
+      new Option(
+        '--service-type, --service_type <string>',
+        'Optional. The Kubernetes Service type.',
+      )
+        .choices([...GKE_SERVICE_TYPES])
+        .default('ClusterIP'),
+    )
+    .option(
+      '--app-name, --app_name <string>',
+      'Optional. App name of the ADK API server. Default: folder or file name of the agent source.',
+      '',
+    )
+    .option(
+      '--temp-folder, --temp_folder <string>',
+      'Optional. Temp folder for the generated GKE source files (default: a private directory created in the system temp directory).',
+    )
+    .addOption(ADK_VERSION_OPTION)
+    .addOption(WITH_UI_OPTION)
+    .addOption(ORIGINS_OPTION)
+    .addOption(VERBOSE_OPTION)
+    .addOption(LOG_LEVEL_OPTION);
+  adkServicesOptions(deployGkeCommand)
+    .addOption(OTEL_TO_CLOUD_OPTION)
+    .option(
+      '--trace-to-cloud, --trace_to_cloud [boolean]',
+      'Optional. Whether to enable Cloud Trace for GKE.',
+      false,
+    )
+    .addOption(COMPILE_AGENT_FILE)
+    .addOption(BUNDLE_AGENT_FILE)
+    .addOption(AGENT_FILE_MODULE_TYPE)
+    .addOption(A2A_OPTION)
+    .action(
+      async (
+        agentPath: string,
+        options: Record<string, string>,
+        command: Command,
+      ) => {
+        const otelToCloud =
+          getBoolean(options['otel_to_cloud']) ||
+          getBoolean(options['trace_to_cloud']);
         try {
-          await deployToAgentEngine({
+          await deployToGke({
             agentPath: getAbsolutePath(agentPath),
             project: options['project'],
             region: options['region'],
-            displayName: options['display_name'],
-            description: options['description'],
-            repository: options['repository'],
-            stagingBucket: options['staging_bucket'],
+            clusterName: options['cluster_name'],
+            serviceName: options['service_name'],
+            serviceType: options['service_type'] as GkeServiceType,
+            ...(options['app_name'] ? {appName: options['app_name']} : {}),
             tempFolder: options['temp_folder'],
-            port: 8080, // Agent Engine requires fixed port of 8080
+            port: parseInt(options['port'], 10),
             withUi: getBoolean(options['with_ui']),
-            logLevel: options['log_level'],
+            logLevel: resolveLogLevelName(options, command),
             adkVersion: options['adk_version'],
             allowOrigins: options['allow_origins'],
             sessionServiceUri: options['session_service_uri'],
@@ -974,29 +1271,13 @@ export function createProgram(): Command {
               minify: true,
             }),
             a2a: getBoolean(options['a2a']),
-            agentEngineId: options['agent_engine_id'],
-            minInstances:
-              options['min_instances'] !== undefined
-                ? parseInt(options['min_instances'], 10)
-                : undefined,
-            maxInstances:
-              options['max_instances'] !== undefined
-                ? parseInt(options['max_instances'], 10)
-                : undefined,
           });
         } catch (error) {
           logger.error('Error deploying agent:', (error as Error).message);
           process.exitCode = 1;
         }
-      });
-  };
-
-  registerAgentEngineCommand(
-    DEPLOY_COMMAND.command('agent_engine').alias('agent-engine'),
-  );
-  registerAgentEngineCommand(
-    DEPLOY_COMMAND.command('reasoning_engine').alias('reasoning-engine'),
-  );
+      },
+    );
 
   const CONFORMANCE_COMMAND = program
     .command('integration')

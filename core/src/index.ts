@@ -49,7 +49,10 @@ export {
 export {DatabaseSessionService} from './sessions/database_session_service.js';
 export type {DatabaseSessionServiceOptions} from './sessions/database_session_service.js';
 export {getSessionServiceFromUri} from './sessions/registry.js';
-export {VertexAiSessionService} from './sessions/vertex_ai_session_service.js';
+export {
+  isVertexAiSessionService,
+  VertexAiSessionService,
+} from './sessions/vertex_ai_session_service.js';
 export type {
   VertexAiCreateSessionRequest,
   VertexAiSessionServiceOptions,
@@ -201,6 +204,7 @@ export {
   EVAL_SESSION_ID_PREFIX,
   EvalStatus,
   getEvaluationCriteriaOrDefault,
+  getRegisteredEvalMetrics,
   getRootAgent,
   loadEvalSetFromFile,
   LocalEvalSetResultsManager,
@@ -224,12 +228,24 @@ export type {
   EvalResult,
   EvalSetItem,
   EvalSetResult,
+  EvalSetResultsManager,
+  EvalSetsManager,
   InvocationEvalMetricResult,
+  ListMetricsInfoResponse,
+  MetricInfo,
+  MetricInterval,
+  MetricValueInfo,
   RunEvalRequest,
   RunEvalResult,
   RunEvalsOptions,
   SaveEvalSetResultParams,
 } from './cli/cli_eval.js';
+export {
+  createGcsEvalManagersFromUri,
+  GcsEvalSetResultsManager,
+  GcsEvalSetsManager,
+} from './cli/gcs_eval_managers.js';
+export type {GcsEvalManagers} from './cli/gcs_eval_managers.js';
 export {loadDotenvForAgent, walkToRootUntilFound} from './cli/utils/envs.js';
 export {
   LOGGING_FORMAT,

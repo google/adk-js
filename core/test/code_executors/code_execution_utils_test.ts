@@ -379,6 +379,10 @@ describe('getCodeBlockLanguage', () => {
     ['```py\n', CodeExecutionLanguage.PYTHON],
     ['```Python\n', CodeExecutionLanguage.PYTHON],
     ['```unknown\n', CodeExecutionLanguage.UNSPECIFIED],
+    ['```constructor\n', CodeExecutionLanguage.UNSPECIFIED],
+    ['```__proto__\n', CodeExecutionLanguage.UNSPECIFIED],
+    ['```toString\n', CodeExecutionLanguage.UNSPECIFIED],
+    ['```hasOwnProperty\n', CodeExecutionLanguage.UNSPECIFIED],
     ['<code>', CodeExecutionLanguage.UNSPECIFIED],
     ['', CodeExecutionLanguage.UNSPECIFIED],
   ])('maps %j to %s', (delimiter, language) => {
@@ -452,6 +456,19 @@ describe('extractCodeBlockAndTruncateContent', () => {
     expect(
       extractCodeBlockAndTruncateContent(content, [['```ruby\n', '\n```']]),
     ).toEqual({code: 'puts 1', language: CodeExecutionLanguage.UNSPECIFIED});
+  });
+
+  it('returns an unspecified language for a custom delimiter with a prototype-property tag', () => {
+    const content: Content = {
+      role: 'model',
+      parts: [{text: '```constructor\nprint(1)\n```'}],
+    };
+
+    expect(
+      extractCodeBlockAndTruncateContent(content, [
+        ['```constructor\n', '\n```'],
+      ]),
+    ).toEqual({code: 'print(1)', language: CodeExecutionLanguage.UNSPECIFIED});
   });
 });
 
