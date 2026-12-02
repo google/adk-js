@@ -12,6 +12,7 @@ import {
 } from '@google/adk';
 import {GoogleAuth, JWT} from 'google-auth-library';
 import {createVerify, generateKeyPairSync} from 'node:crypto';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {
   afterEach,
   beforeEach,
@@ -23,6 +24,17 @@ import {
   vi,
 } from 'vitest';
 import {ServiceAccountCredentialExchanger} from '../../../../../src/tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 vi.mock('google-auth-library', () => ({
   JWT: vi.fn().mockImplementation(function () {
@@ -200,6 +212,8 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
   let fetchSpy: MockInstance<typeof fetch>;
 
   beforeEach(() => {
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
     vi.mocked(JWT).mockClear();
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({access_token: 'custom_access_token'}), {
@@ -233,6 +247,7 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [url, init] = fetchSpy.mock.calls[0];
     expect(init?.method).toBe('POST');
+    expect(init?.redirect).toBe('error');
     return {url: String(url), form: new URLSearchParams(String(init?.body))};
   }
 
@@ -375,5 +390,90 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
     expect(result.credential.http?.credentials?.token).toBe(
       'mock_access_token',
     );
+  });
+
+  it.each([
+    'http://sts.example.com/token',
+    'https://169.254.169.254/computeMetadata/v1/',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://localhost/token',
+    'http://localhost/token',
+    'https://10.0.0.1/token',
+    'https://127.0.0.1/token',
+  ])(
+    'rejects unsafe custom tokenUri %j with AuthCredentialMissingError before signing JWT or calling fetch',
+    async (badTokenUri) => {
+      const exchanger = new ServiceAccountCredentialExchanger();
+      // A non-PEM privateKey would throw a crypto error if JWT signing ran;
+      // checking for the SSRF validation message proves validation failed first.
+      const credential: AuthCredential = {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          serviceAccountCredential: {
+            ...serviceAccountCredential(),
+            privateKey: 'not-a-valid-pem-key',
+            tokenUri: badTokenUri,
+          },
+          scopes: ['scope-a'],
+        },
+      };
+
+      const exchange = exchanger.exchange({authCredential: credential});
+      await expect(exchange).rejects.toBeInstanceOf(AuthCredentialMissingError);
+      await expect(exchange).rejects.toThrow(
+        /Disallowed outbound URL protocol|Blocked (?:non-global )?outbound/,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(JWT).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+    'rejects custom tokenUri resolving to non-global IP %j with AuthCredentialMissingError before signing JWT or calling fetch',
+    async (ip) => {
+      lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+      const exchanger = new ServiceAccountCredentialExchanger();
+      const credential: AuthCredential = {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          serviceAccountCredential: {
+            ...serviceAccountCredential(),
+            privateKey: 'not-a-valid-pem-key',
+            tokenUri: customTokenUri,
+          },
+          scopes: ['scope-a'],
+        },
+      };
+
+      const exchange = exchanger.exchange({authCredential: credential});
+      await expect(exchange).rejects.toBeInstanceOf(AuthCredentialMissingError);
+      await expect(exchange).rejects.toThrow(
+        /resolves to a non-global IP address/,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('wraps transient DNS failures on custom tokenUri in AuthCredentialMissingError before signing JWT or calling fetch', async () => {
+    lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+    const exchanger = new ServiceAccountCredentialExchanger();
+    const credential: AuthCredential = {
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      serviceAccount: {
+        serviceAccountCredential: {
+          ...serviceAccountCredential(),
+          privateKey: 'not-a-valid-pem-key',
+          tokenUri: customTokenUri,
+        },
+        scopes: ['scope-a'],
+      },
+    };
+
+    const exchange = exchanger.exchange({authCredential: credential});
+    await expect(exchange).rejects.toBeInstanceOf(AuthCredentialMissingError);
+    await expect(exchange).rejects.toThrow(
+      /Failed to resolve outbound URL host/,
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

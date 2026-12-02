@@ -34,6 +34,10 @@ import {State} from '../../../src/sessions/state.js';
 import {AutoAuthCredentialExchanger} from '../../../src/tools/openapi_tool/auth/credential_exchangers/auto_auth_credential_exchanger.js';
 import {logger} from '../../../src/utils/logger.js';
 
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
+
 const API_KEY_SCHEME: AuthScheme = {
   type: 'apiKey',
   name: 'X-API-Key',

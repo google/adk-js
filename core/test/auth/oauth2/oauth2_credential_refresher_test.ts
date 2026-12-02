@@ -4,11 +4,26 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {beforeEach, describe, expect, it, vi} from 'vitest';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
+import {InputValidationError} from '@google/adk';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {AuthCredential} from '../../../src/auth/auth_credential.js';
 import {AuthScheme} from '../../../src/auth/auth_schemes.js';
 import {OAuth2CredentialRefresher} from '../../../src/auth/oauth2/oauth2_credential_refresher.js';
 import * as oauth2Utils from '../../../src/auth/oauth2/oauth2_utils.js';
+import {logger} from '../../../src/utils/logger.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 vi.mock('../../../src/auth/oauth2/oauth2_utils.js', () => ({
   getTokenEndpoint: vi.fn(),
@@ -19,6 +34,12 @@ vi.mock('../../../src/auth/oauth2/oauth2_utils.js', () => ({
 describe('OAuth2CredentialRefresher', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   describe('isRefreshNeeded', () => {
@@ -289,6 +310,129 @@ describe('OAuth2CredentialRefresher', () => {
       const result = await refresher.refresh(authCredential, authScheme);
 
       expect(result).toBe(authCredential);
+    });
+
+    it.each([
+      'http://auth.example.com/token',
+      'https://169.254.169.254/latest/meta-data/',
+      'http://169.254.169.254/computeMetadata/v1/',
+      'https://localhost/token',
+      'http://localhost/token',
+      'https://10.0.0.1/token',
+      'https://127.0.0.1/token',
+    ])(
+      'returns the original credential without calling fetchOAuth2Tokens for unsafe tokenEndpoint %j',
+      async (endpoint) => {
+        const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+        const refresher = new OAuth2CredentialRefresher();
+        const authCredential = {
+          oauth2: {
+            clientId: 'id',
+            clientSecret: 'secret',
+            refreshToken: 'refresh-token',
+            expiresAt: 123,
+          },
+        } as AuthCredential;
+
+        vi.mocked(oauth2Utils.isTokenExpired).mockReturnValue(true);
+        vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(endpoint);
+
+        const result = await refresher.refresh(authCredential, authScheme);
+
+        expect(result).toBe(authCredential);
+        expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to refresh tokens:',
+          expect.any(InputValidationError),
+        );
+      },
+    );
+
+    it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+      'returns the original credential without calling fetchOAuth2Tokens when tokenEndpoint resolves to non-global IP %j',
+      async (ip) => {
+        const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+        const refresher = new OAuth2CredentialRefresher();
+        const authCredential = {
+          oauth2: {
+            clientId: 'id',
+            clientSecret: 'secret',
+            refreshToken: 'refresh-token',
+            expiresAt: 123,
+          },
+        } as AuthCredential;
+
+        vi.mocked(oauth2Utils.isTokenExpired).mockReturnValue(true);
+        vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+          'https://auth.example.com/token',
+        );
+
+        const result = await refresher.refresh(authCredential, authScheme);
+
+        expect(result).toBe(authCredential);
+        expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalledWith(
+          'Failed to refresh tokens:',
+          expect.any(InputValidationError),
+        );
+      },
+    );
+
+    it('returns the original credential when DNS resolution fails transiently', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+      const refresher = new OAuth2CredentialRefresher();
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          refreshToken: 'refresh-token',
+          expiresAt: 123,
+        },
+      } as AuthCredential;
+
+      vi.mocked(oauth2Utils.isTokenExpired).mockReturnValue(true);
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://auth.example.com/token',
+      );
+
+      const result = await refresher.refresh(authCredential, authScheme);
+
+      expect(result).toBe(authCredential);
+      expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Failed to refresh tokens:',
+        expect.any(InputValidationError),
+      );
+    });
+
+    it('allows hostname-based HTTPS token refresh in browser environments without Node DNS', async () => {
+      vi.stubGlobal('window', {});
+      lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+      const refresher = new OAuth2CredentialRefresher();
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          accessToken: 'old-token',
+          refreshToken: 'refresh-token',
+          expiresAt: 123,
+        },
+      } as AuthCredential;
+
+      vi.mocked(oauth2Utils.isTokenExpired).mockReturnValue(true);
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://auth.example.com/token',
+      );
+      vi.mocked(oauth2Utils.fetchOAuth2Tokens).mockResolvedValue({
+        accessToken: 'browser-refreshed-token',
+      });
+
+      const result = await refresher.refresh(authCredential, authScheme);
+
+      expect(result.oauth2?.accessToken).toBe('browser-refreshed-token');
+      expect(lookupMock).not.toHaveBeenCalled();
     });
   });
 });

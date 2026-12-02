@@ -668,6 +668,7 @@ describe('assertSafeOutboundUrl', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -975,5 +976,55 @@ describe('assertSafeOutboundUrl', () => {
         expect(inspected).not.toContain(secret);
       }
     }
+  });
+
+  it('skips Node DNS lookup for hostnames in browser environments while keeping lexical, allowlist, metadata, and IP checks', async () => {
+    vi.stubGlobal('window', {});
+    lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+
+    const allowed = await assertSafeOutboundUrl(
+      'https://auth.example.com/token',
+      {requireHttps: true},
+    );
+    expect(allowed.href).toBe('https://auth.example.com/token');
+    expect(lookupMock).not.toHaveBeenCalled();
+
+    const globalIp = await assertSafeOutboundUrl('https://8.8.8.8/token', {
+      requireHttps: true,
+    });
+    expect(globalIp.hostname).toBe('8.8.8.8');
+    expect(lookupMock).not.toHaveBeenCalled();
+
+    await expect(
+      assertSafeOutboundUrl('http://auth.example.com/token', {
+        requireHttps: true,
+      }),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      assertSafeOutboundUrl('https://other.example.com/token', {
+        requireHttps: true,
+        allowedHosts: new Set(['auth.example.com']),
+      }),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      assertSafeOutboundUrl('https://localhost/token', {requireHttps: true}),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      assertSafeOutboundUrl('https://metadata.google.internal/token', {
+        requireHttps: true,
+      }),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      assertSafeOutboundUrl('https://169.254.169.254/token', {
+        requireHttps: true,
+      }),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      assertSafeOutboundUrl('https://127.0.0.1/token', {requireHttps: true}),
+    ).rejects.toThrow(InputValidationError);
+    await expect(
+      assertSafeOutboundUrl('https://[::1]/token', {requireHttps: true}),
+    ).rejects.toThrow(InputValidationError);
+    expect(lookupMock).not.toHaveBeenCalled();
   });
 });

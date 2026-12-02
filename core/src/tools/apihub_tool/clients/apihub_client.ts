@@ -5,6 +5,14 @@
  */
 
 import {GoogleAuth} from 'google-auth-library';
+import {InputValidationError} from '../../../errors/input_validation_error.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  hasControlChar,
+  validateGcpResourcePath,
+} from '../../../utils/resource_name_validation.js';
 import {parseServiceAccountJson} from './service_account.js';
 
 /** Root of the API Hub REST API that every request is made against. */
@@ -15,6 +23,22 @@ const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 
 /** The `accept` header sent with every API Hub request. */
 const ACCEPT_HEADER = 'application/json, text/plain, */*';
+
+const APIHUB_API_COLLECTIONS = ['projects', 'locations', 'apis'] as const;
+const APIHUB_VERSION_COLLECTIONS = [
+  'projects',
+  'locations',
+  'apis',
+  'versions',
+] as const;
+const APIHUB_SPEC_COLLECTIONS = [
+  'projects',
+  'locations',
+  'apis',
+  'versions',
+  'specs',
+] as const;
+const ENCODED_TRAVERSAL_RE = /%2e|%2f|%5c/i;
 
 /**
  * Fetches the content of an API specification registered in API Hub.
@@ -125,7 +149,10 @@ export class APIHubClient implements BaseAPIHubClient {
           `No versions found in API Hub resource: ${names.apiResourceName}`,
         );
       }
-      apiVersionResourceName = versions[0];
+      apiVersionResourceName = validateApiHubResourceName(
+        versions[0],
+        APIHUB_VERSION_COLLECTIONS,
+      );
     }
 
     if (!apiSpecResourceName) {
@@ -136,7 +163,10 @@ export class APIHubClient implements BaseAPIHubClient {
           `No specs found in API Hub version: ${apiVersionResourceName}`,
         );
       }
-      apiSpecResourceName = specs[0];
+      apiSpecResourceName = validateApiHubResourceName(
+        specs[0],
+        APIHUB_SPEC_COLLECTIONS,
+      );
     }
 
     if (apiSpecResourceName) {
@@ -154,8 +184,10 @@ export class APIHubClient implements BaseAPIHubClient {
    * @return The APIs, or an empty array when there are none.
    */
   async listApis(project: string, location: string): Promise<APIHubApi[]> {
+    const safeProject = assertSafeGcpProjectId(project, 'project');
+    const safeLocation = assertSafeGcpLocation(location, 'location');
     const body = await this.get<{apis?: APIHubApi[]}>(
-      `${APIHUB_ROOT_URL}/projects/${project}/locations/${location}/apis`,
+      `${APIHUB_ROOT_URL}/projects/${safeProject}/locations/${safeLocation}/apis`,
     );
     return body.apis ?? [];
   }
@@ -166,7 +198,11 @@ export class APIHubClient implements BaseAPIHubClient {
    * @param apiResourceName `projects/{p}/locations/{l}/apis/{a}`.
    */
   async getApi(apiResourceName: string): Promise<APIHubApi> {
-    return this.get<APIHubApi>(`${APIHUB_ROOT_URL}/${apiResourceName}`);
+    const safeName = validateApiHubResourceName(
+      apiResourceName,
+      APIHUB_API_COLLECTIONS,
+    );
+    return this.get<APIHubApi>(`${APIHUB_ROOT_URL}/${safeName}`);
   }
 
   /**
@@ -175,13 +211,21 @@ export class APIHubClient implements BaseAPIHubClient {
    * @param apiVersionName `projects/{p}/locations/{l}/apis/{a}/versions/{v}`.
    */
   async getApiVersion(apiVersionName: string): Promise<APIHubApiVersion> {
-    return this.get<APIHubApiVersion>(`${APIHUB_ROOT_URL}/${apiVersionName}`);
+    const safeName = validateApiHubResourceName(
+      apiVersionName,
+      APIHUB_VERSION_COLLECTIONS,
+    );
+    return this.get<APIHubApiVersion>(`${APIHUB_ROOT_URL}/${safeName}`);
   }
 
   /** Reads the base64-encoded contents of a spec and decodes them as UTF-8. */
   private async fetchSpec(apiSpecResourceName: string): Promise<string> {
+    const safeName = validateApiHubResourceName(
+      apiSpecResourceName,
+      APIHUB_SPEC_COLLECTIONS,
+    );
     const body = await this.get<{contents?: string}>(
-      `${APIHUB_ROOT_URL}/${apiSpecResourceName}:contents`,
+      `${APIHUB_ROOT_URL}/${safeName}:contents`,
     );
     if (!body.contents) {
       return '';
@@ -196,6 +240,7 @@ export class APIHubClient implements BaseAPIHubClient {
         accept: ACCEPT_HEADER,
         Authorization: `Bearer ${await this.getAccessToken()}`,
       },
+      redirect: 'error',
     });
     if (!response.ok) {
       throw new Error(
@@ -309,6 +354,91 @@ function splitPathAndQuery(urlOrPath: string): {
 }
 
 /**
+ * Validates that an API Hub resource name matches the expected collection
+ * hierarchy and safe GCP identifier constraints.
+ */
+function validateApiHubResourceName(
+  name: unknown,
+  expectedCollections: readonly string[],
+): string {
+  const safeName = validateGcpResourcePath(name);
+  const segments = safeName.split('/');
+  if (segments.length !== expectedCollections.length * 2) {
+    throw new InputValidationError(
+      `Invalid API Hub resource name: expected collections '${expectedCollections.join('/.../')}/...'.`,
+    );
+  }
+  for (let i = 0; i < expectedCollections.length; i++) {
+    const collection = expectedCollections[i];
+    if (segments[i * 2] !== collection) {
+      throw new InputValidationError(
+        `Invalid API Hub resource name: expected collection '${collection}'.`,
+      );
+    }
+    const value = segments[i * 2 + 1];
+    if (collection === 'projects') {
+      assertSafeGcpProjectId(value, 'project');
+    } else if (collection === 'locations') {
+      assertSafeGcpLocation(value, 'location');
+    } else {
+      assertSafeGcpResourceId(value, collection, {allowDot: true});
+    }
+  }
+  return safeName;
+}
+
+/**
+ * Checks the raw path portion before `new URL` can collapse `..` segments or
+ * strip control characters.
+ */
+function assertSafeRawApiHubPath(urlOrPath: string): void {
+  if (typeof urlOrPath !== 'string') {
+    throw new InputValidationError('API Hub URL or path must be a string.');
+  }
+  if (hasControlChar(urlOrPath)) {
+    throw new InputValidationError(
+      'API Hub URL or path must not contain control characters.',
+    );
+  }
+
+  const queryIndex = urlOrPath.indexOf('?');
+  const hashIndex = urlOrPath.indexOf('#');
+  let end = urlOrPath.length;
+  if (queryIndex !== -1 && queryIndex < end) {
+    end = queryIndex;
+  }
+  if (hashIndex !== -1 && hashIndex < end) {
+    end = hashIndex;
+  }
+  const beforeQuery = urlOrPath.slice(0, end);
+  if (beforeQuery.includes('\\')) {
+    throw new InputValidationError(
+      'API Hub URL or path must not contain backslashes.',
+    );
+  }
+
+  let rawPath = beforeQuery;
+  const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(beforeQuery);
+  if (schemeMatch) {
+    const slashIndex = beforeQuery.indexOf('/', schemeMatch[0].length);
+    rawPath = slashIndex === -1 ? '' : beforeQuery.slice(slashIndex);
+  }
+
+  if (ENCODED_TRAVERSAL_RE.test(rawPath)) {
+    throw new InputValidationError(
+      'API Hub URL or path must not contain percent-encoded traversal or separator characters.',
+    );
+  }
+  if (
+    rawPath.split('/').some((segment) => segment === '.' || segment === '..')
+  ) {
+    throw new InputValidationError(
+      'API Hub URL or path must not contain traversal segments.',
+    );
+  }
+}
+
+/**
  * Extracts the API, API version and API spec resource names from an API Hub
  * resource path or console URL.
  *
@@ -317,9 +447,11 @@ function splitPathAndQuery(urlOrPath: string): {
  * The spec name is returned only when both a version and a spec are present.
  *
  * @param urlOrPath A resource name, or a console URL under `api-hub/`.
- * @throws When the project, the location or the API cannot be found.
+ * @throws When the project, the location or the API cannot be found, or when
+ *     any extracted identifier fails validation.
  */
 export function extractResourceName(urlOrPath: string): APIHubResourceNames {
+  assertSafeRawApiHubPath(urlOrPath);
   const {path: rawPath, query} = splitPathAndQuery(urlOrPath);
 
   // A console URL carries a prefix, such as `/apigee/api-hub/`, before the
@@ -364,13 +496,25 @@ export function extractResourceName(urlOrPath: string): APIHubResourceNames {
   const versionId = segmentAfter(segments, 'versions');
   const specId = segmentAfter(segments, 'specs');
 
-  const apiResourceName = `projects/${project}/locations/${location}/apis/${apiId}`;
-  const apiVersionResourceName = versionId
-    ? `${apiResourceName}/versions/${versionId}`
+  const safeProject = assertSafeGcpProjectId(project, 'project');
+  const safeLocation = assertSafeGcpLocation(location, 'location');
+  const safeApiId = assertSafeGcpResourceId(apiId, 'apis', {allowDot: true});
+  const safeVersionId =
+    versionId !== undefined
+      ? assertSafeGcpResourceId(versionId, 'versions', {allowDot: true})
+      : undefined;
+  const safeSpecId =
+    safeVersionId !== undefined && specId !== undefined
+      ? assertSafeGcpResourceId(specId, 'specs', {allowDot: true})
+      : undefined;
+
+  const apiResourceName = `projects/${safeProject}/locations/${safeLocation}/apis/${safeApiId}`;
+  const apiVersionResourceName = safeVersionId
+    ? `${apiResourceName}/versions/${safeVersionId}`
     : undefined;
   const apiSpecResourceName =
-    apiVersionResourceName && specId
-      ? `${apiVersionResourceName}/specs/${specId}`
+    apiVersionResourceName && safeSpecId
+      ? `${apiVersionResourceName}/specs/${safeSpecId}`
       : undefined;
 
   return {apiResourceName, apiVersionResourceName, apiSpecResourceName};

@@ -2189,10 +2189,10 @@ describe('GoogleLlm', () => {
     it('defines regex patterns matching supported Gemini model names and Vertex endpoints', () => {
       expect(Gemini.supportedModels).toEqual(
         expect.arrayContaining([
-          /gemini-.*/,
-          /^model-optimizer-.*/,
-          /projects\/.+\/locations\/.+\/endpoints\/.+/,
-          /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
+          /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+          /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
+          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
         ]),
       );
 
@@ -2213,6 +2213,61 @@ describe('GoogleLlm', () => {
         ),
       ).toBe(true);
       expect(isSupported('unsupported-model')).toBe(false);
+    });
+
+    it('accepts valid Gemini, model-optimizer, and Vertex model names and rejects traversal or delimiter injection across all supportedModels patterns', () => {
+      const matchesSupportedModel = (model: string) =>
+        Gemini.supportedModels.some((pattern) =>
+          typeof pattern === 'string' ? pattern === model : pattern.test(model),
+        );
+
+      const validModels = [
+        'gemini-1.5-flash',
+        'gemini-2.5-flash',
+        'model-optimizer-exp-04-09',
+        'projects/my-project_1/locations/us-central1/endpoints/123456',
+        'projects/my-project_1/locations/us-central1/publishers/google/models/gemini-1.5-pro',
+        'projects/my-project_1/locations/global/publishers/google/models/gemini-2.5-flash',
+      ];
+      for (const model of validModels) {
+        expect(matchesSupportedModel(model)).toBe(true);
+        expect(LLMRegistry.resolve(model)).toBe(Gemini);
+      }
+
+      const invalidModels = [
+        'prefix/gemini-2.5-flash',
+        'gemini-2.5-flash/../../endpoints/123?q=1#frag:predict',
+        'gemini-1..5',
+        'gemini-2.5-flash.',
+        'gemini-2.5-flash?q=1',
+        'gemini-2.5-flash#frag',
+        'gemini-2.5-flash:generateContent',
+        'model-optimizer-exp/../../evil?q=1',
+        'model-optimizer-1..2',
+        'model-optimizer-exp.',
+        'model-optimizer-exp#frag',
+        'model-optimizer-exp:predict',
+        'prefix/projects/p/locations/l/endpoints/e',
+        'projects/p/locations/l/endpoints/e/extra',
+        'projects/../locations/l/endpoints/e',
+        'projects/p/locations/../endpoints/e',
+        'projects/p/locations/l/endpoints/e?foo=1',
+        'projects/p/locations/l/endpoints/e#frag',
+        'projects/p/locations/l/endpoints/e:predict',
+        'prefix/projects/p/locations/l/publishers/google/models/gemini-2.5-flash',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash/extra',
+        'projects/p/locations/../publishers/google/models/gemini-2.5-flash',
+        'projects/p/locations/../publishers/google/models/gemini-2.5-flash?q=1',
+        'projects/p/locations/l/publishers/google/models/gemini-1..5',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash.',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash?q=1',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash#frag',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash:generateContent',
+      ];
+      for (const model of invalidModels) {
+        expect(matchesSupportedModel(model)).toBe(false);
+        expect(() => LLMRegistry.resolve(model)).toThrow();
+      }
     });
   });
 });

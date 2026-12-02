@@ -14,6 +14,7 @@
  */
 
 import {InputValidationError} from '../errors/input_validation_error.js';
+import {isBrowser} from './env_aware_utils.js';
 import {
   isHttpUrl,
   isIpAddress,
@@ -126,7 +127,7 @@ export interface AssertSafeOutboundUrlOptions {
 }
 
 /** Returns whether `value` contains any ASCII control character (`0x00-0x1f`, `0x7f`). */
-function hasControlChar(value: string): boolean {
+export function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) {
@@ -155,6 +156,31 @@ function findFirstDelimiterIndex(
     }
   }
   return earliest;
+}
+
+/**
+ * Returns whether the authority section of a trimmed URL string contains a
+ * backslash before WHATWG `new URL` can normalize it into a path separator.
+ */
+export function hasAuthorityBackslash(trimmedUrl: string): boolean {
+  const colonIdx = trimmedUrl.indexOf(':');
+  if (colonIdx === -1) {
+    return false;
+  }
+  let authorityStart = colonIdx + 1;
+  while (trimmedUrl[authorityStart] === '/') {
+    authorityStart++;
+  }
+  const authorityEnd = findFirstDelimiterIndex(
+    trimmedUrl,
+    ['/', '?', '#'],
+    authorityStart,
+  );
+  const authority =
+    authorityEnd === -1
+      ? trimmedUrl.slice(authorityStart)
+      : trimmedUrl.slice(authorityStart, authorityEnd);
+  return authority.includes('\\');
 }
 
 /**
@@ -666,12 +692,15 @@ export function buildGcsArtifactKey(params: BuildGcsArtifactKeyParams): string {
  * `allowedHosts` restriction, and resolves exclusively to globally routable
  * IP addresses.
  *
- * This check performs pre-flight DNS resolution and is not a sandbox. Because
- * `fetch()` resolves DNS again at connect time, callers remain exposed to
- * DNS-rebinding TOCTOU unless they pin the resolved IP on the transport.
- * Callers must also pass `redirect: 'error'` or `redirect: 'manual'` and
- * re-validate each redirect target so a validated host cannot redirect to a
- * private or metadata address.
+ * This check performs pre-flight DNS resolution in Node.js and is not a
+ * sandbox. Browsers cannot resolve hostnames via `node:dns/promises`, so in
+ * browser environments hostname checks are limited to lexical validation,
+ * `allowedHosts`, blocked hostnames, and IP literals. Because `fetch()`
+ * resolves DNS again at connect time, callers remain exposed to DNS-rebinding
+ * TOCTOU unless they pin the resolved IP on the transport. Callers must also
+ * pass `redirect: 'error'` or `redirect: 'manual'` and re-validate each
+ * redirect target so a validated host cannot redirect to a private or metadata
+ * address.
  *
  * @throws {InputValidationError} If the URL is malformed, carries embedded
  *     credentials, uses a disallowed scheme or host, or resolves to a
@@ -691,26 +720,10 @@ export async function assertSafeOutboundUrl(
   }
 
   const trimmed = urlStr.trim();
-  const colonIdx = trimmed.indexOf(':');
-  if (colonIdx !== -1) {
-    let authorityStart = colonIdx + 1;
-    while (trimmed[authorityStart] === '/') {
-      authorityStart++;
-    }
-    const authorityEnd = findFirstDelimiterIndex(
-      trimmed,
-      ['/', '?', '#'],
-      authorityStart,
+  if (hasAuthorityBackslash(trimmed)) {
+    throw new InputValidationError(
+      'Outbound URL authority must not contain backslashes.',
     );
-    const authority =
-      authorityEnd === -1
-        ? trimmed.slice(authorityStart)
-        : trimmed.slice(authorityStart, authorityEnd);
-    if (authority.includes('\\')) {
-      throw new InputValidationError(
-        'Outbound URL authority must not contain backslashes.',
-      );
-    }
   }
 
   let url: URL;
@@ -760,6 +773,10 @@ export async function assertSafeOutboundUrl(
     throw new InputValidationError(
       `Blocked non-global outbound IP address '${host}'.`,
     );
+  }
+
+  if (isBrowser() && !isIpAddress(rawHost)) {
+    return url;
   }
 
   let addresses: string[];
