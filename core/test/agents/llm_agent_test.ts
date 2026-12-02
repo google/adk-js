@@ -6948,4 +6948,107 @@ describe('LlmAgent live outputSchema warning and Aclosing cleanup', () => {
     expect(cfcReceiveGen.returnSpy).toHaveBeenCalledWith(undefined);
     expect(cfcConnectionCloseSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('constructs with both outputSchema and a prefixed BaseToolset without throwing and resolves prefixed tool names', async () => {
+    const baseTool = new FunctionTool({
+      name: 'lookupItem',
+      description: 'Looks up an item by id.',
+      parameters: z4.object({itemId: z4.string()}),
+      execute: async ({itemId}) => ({itemId}),
+    });
+
+    class CatalogToolset extends BaseToolset {
+      constructor(toolNamePrefix: string) {
+        super({toolNamePrefix});
+      }
+      override async getTools(): Promise<BaseTool[]> {
+        return [baseTool];
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'structuredToolAgent',
+      outputSchema: z4.object({summary: z4.string()}),
+      tools: [new CatalogToolset('catalog')],
+    });
+
+    const readonlyContext = new ReadonlyContext(
+      new InvocationContext({
+        invocationId: 'inv-structured-tool',
+        session: createSession({
+          id: 'sess-structured-tool',
+          appName: 'test-app',
+        }),
+        agent,
+        pluginManager: new PluginManager(),
+      }),
+    );
+
+    const firstResolved = await agent.canonicalTools(readonlyContext);
+    const secondResolved = await agent.canonicalTools(readonlyContext);
+
+    expect(firstResolved.map((tool) => tool.name)).toEqual([
+      'catalog_lookupItem',
+    ]);
+    expect(secondResolved.map((tool) => tool.name)).toEqual([
+      'catalog_lookupItem',
+    ]);
+    expect(baseTool.name).toBe('lookupItem');
+  });
+
+  it('stops before starting another turn when abortSignal becomes aborted at the end of a step', async () => {
+    const abortController = new AbortController();
+    const abortingTool = new FunctionTool({
+      name: 'abortStep',
+      description: 'Aborts the invocation while executing.',
+      execute: async () => {
+        abortController.abort();
+        return {aborted: true};
+      },
+    });
+    const processLlmRequestSpy = vi.spyOn(abortingTool, 'processLlmRequest');
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-abort-step',
+                  name: 'abortStep',
+                  args: {},
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+      ],
+      [{content: {role: 'model', parts: [{text: 'unexpected turn 2'}]}}],
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'abortLoopAgent',
+      model,
+      tools: [abortingTool],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-abort-loop',
+      session: createSession({id: 'sess-abort-loop', appName: 'test-app'}),
+      agent,
+      pluginManager: new PluginManager(),
+      abortSignal: abortController.signal,
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(model.callCount).toBe(1);
+    expect(processLlmRequestSpy).toHaveBeenCalledTimes(1);
+    expect(events).toHaveLength(1);
+    expect(events[0].content?.parts?.[0]?.functionCall?.name).toBe('abortStep');
+  });
 });

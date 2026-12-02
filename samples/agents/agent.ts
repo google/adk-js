@@ -21,6 +21,9 @@
  *    across a multi-iteration `LoopAgent`.
  * 5. `Context.saveCredential` and `Context.loadCredential` inside agent
  *    callbacks using `Runner` configured with `InMemoryCredentialService`.
+ * 6. `LlmAgent` combining `outputSchema` with a `BaseToolset` configured with
+ *    `toolNamePrefix` (`SetModelResponseTool` / `SET_MODEL_RESPONSE_TOOL_NAME`)
+ *    and closing the runner via `runner.close()`.
  *
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver in `main()` to inspect the agent
@@ -41,8 +44,11 @@ import {
   BaseAgentConfig,
   BaseLlm,
   BaseLlmConnection,
+  BaseTool,
+  BaseToolset,
   CompiledGraphLike,
   Event,
+  FunctionTool,
   InMemoryArtifactService,
   InMemoryCredentialService,
   InMemoryRunner,
@@ -56,8 +62,10 @@ import {
   LoopAgent,
   ParallelAgent,
   Runner,
+  SET_MODEL_RESPONSE_TOOL_NAME,
   SequentialAgent,
   createEvent,
+  getFunctionResponses,
   isFinalResponse,
   isLangGraphAgent,
   isLlmAgent,
@@ -68,6 +76,7 @@ import {
   stringifyContent,
 } from '@google/adk';
 import {fileURLToPath} from 'node:url';
+import {z} from 'zod';
 
 /**
  * Deterministic offline `BaseLlm` implementation used by `rootAgent` and `main()`
@@ -385,6 +394,138 @@ async function main(): Promise<void> {
   }
   process.stdout.write(
     `Loaded credential type from callback context: ${loadedCredentialType ?? 'none'}\n`,
+  );
+
+  process.stdout.write('\n=== 5. outputSchema with Prefixed BaseToolset ===\n');
+  class CityGuideToolset extends BaseToolset {
+    private readonly lookupTool = new FunctionTool({
+      name: 'lookupHighlight',
+      description: 'Looks up a notable landmark for a city.',
+      parameters: z.object({city: z.string()}),
+      execute: async ({city}) => ({
+        city,
+        highlight: `${city} historic temple district`,
+      }),
+    });
+
+    constructor() {
+      super({toolNamePrefix: 'cityGuide'});
+    }
+
+    override async getTools(): Promise<BaseTool[]> {
+      return [this.lookupTool];
+    }
+  }
+
+  class StructuredToolDemoLlm extends BaseLlm {
+    constructor() {
+      super({model: 'structured-tool-demo-llm'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      const toolResponses = llmRequest.contents.flatMap((content) =>
+        (content.parts ?? [])
+          .map((part) => part.functionResponse)
+          .filter((response) => response !== undefined),
+      );
+      const highlightResponse = toolResponses.find(
+        (response) => response.name === 'cityGuide_lookupHighlight',
+      );
+      if (!highlightResponse) {
+        yield {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-highlight-1',
+                  name: 'cityGuide_lookupHighlight',
+                  args: {city: 'Kyoto'},
+                },
+              },
+            ],
+          },
+        };
+        return;
+      }
+
+      const city =
+        typeof highlightResponse.response?.['city'] === 'string'
+          ? highlightResponse.response['city']
+          : 'Kyoto';
+      const highlight =
+        typeof highlightResponse.response?.['highlight'] === 'string'
+          ? highlightResponse.response['highlight']
+          : 'Kyoto historic temple district';
+      yield {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-structured-1',
+                name: SET_MODEL_RESPONSE_TOOL_NAME,
+                args: {
+                  city,
+                  highlight,
+                },
+              },
+            },
+          ],
+        },
+      };
+    }
+
+    override async connect(
+      _llmRequest: LlmRequest,
+    ): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used in this sample.');
+    }
+  }
+
+  const structuredBriefAgent = new LlmAgent({
+    name: 'structuredBriefAgent',
+    model: new StructuredToolDemoLlm(),
+    instruction:
+      'Look up a city highlight using cityGuide_lookupHighlight and return the structured brief.',
+    tools: [new CityGuideToolset()],
+    outputSchema: z.object({
+      city: z.string(),
+      highlight: z.string(),
+    }),
+    outputKey: 'cityBrief',
+  });
+  const structuredRunner = new InMemoryRunner({
+    agent: structuredBriefAgent,
+    appName: 'agents-sample-app',
+  });
+  const structuredSession = await structuredRunner.sessionService.createSession(
+    {
+      appName: 'agents-sample-app',
+      userId: 'sample-user',
+    },
+  );
+  const structuredEvents: Event[] = [];
+  for await (const event of structuredRunner.runAsync({
+    userId: structuredSession.userId,
+    sessionId: structuredSession.id,
+    newMessage: {role: 'user', parts: [{text: 'Highlight Kyoto'}]},
+  })) {
+    structuredEvents.push(event);
+  }
+  await structuredRunner.close();
+
+  const calledTools = structuredEvents.flatMap((event) =>
+    getFunctionResponses(event).map((response) => response.name),
+  );
+  const structuredFinal = structuredEvents.find((event) =>
+    isFinalResponse(event),
+  );
+  process.stdout.write(`Called tools: ${calledTools.join(', ')}\n`);
+  process.stdout.write(
+    `Structured brief output: ${structuredFinal ? stringifyContent(structuredFinal) : 'none'}\n`,
   );
 }
 

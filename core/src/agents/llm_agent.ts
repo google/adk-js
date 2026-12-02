@@ -450,7 +450,14 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /** The input schema when agent is used as a tool. */
   inputSchema?: LlmAgentSchema;
 
-  /** The output schema when agent replies. */
+  /**
+   * The output schema when the agent replies.
+   *
+   * Can be combined with {@link LlmAgentConfig.tools}. Native `responseSchema`
+   * enforcement is used on Vertex AI Gemini 2.0+ models; other models receive
+   * {@link SetModelResponseTool} during turn-by-turn runs. Configuring an output
+   * schema automatically disables parent and peer agent transfers.
+   */
   outputSchema?: LlmAgentSchema;
 
   /**
@@ -1089,6 +1096,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
     while (true) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       let lastEvent: Event | undefined = undefined;
       let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
