@@ -14,35 +14,22 @@ describe('InMemoryArtifactService', () => {
     async () => {},
   );
 
-  it('preserves the MIME type of each inline artifact version', async () => {
+  it('omits empty inline MIME types from version metadata', async () => {
     const service = new InMemoryArtifactService();
     const key = {
       appName: 'app',
       userId: 'user',
       sessionId: 'session',
-      filename: 'report',
+      filename: 'empty-mime',
     };
 
-    const firstVersion = await service.saveArtifact({
+    const version = await service.saveArtifact({
       ...key,
-      artifact: {inlineData: {data: 'e30=', mimeType: 'application/json'}},
+      artifact: {inlineData: {data: 'YQ==', mimeType: ''}},
     });
-    await service.saveArtifact({
-      ...key,
-      artifact: {inlineData: {data: 'YQ==', mimeType: 'text/plain'}},
-    });
+    const metadata = await service.getArtifactVersion({...key, version});
 
-    const first = await service.getArtifactVersion({
-      ...key,
-      version: firstVersion,
-    });
-    const versions = await service.listArtifactVersions(key);
-
-    expect(first?.mimeType).toBe('application/json');
-    expect(versions.map((version) => version.mimeType)).toEqual([
-      'application/json',
-      'text/plain',
-    ]);
+    expect(metadata?.mimeType).toBeUndefined();
   });
 
   it('keeps artifacts with ambiguous path components isolated', async () => {

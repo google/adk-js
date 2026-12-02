@@ -64,7 +64,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
       customMetadata,
     };
 
-    if (artifact.inlineData?.mimeType !== undefined) {
+    if (artifact.inlineData?.mimeType) {
       metadata.mimeType = artifact.inlineData.mimeType;
     } else if (!artifact.inlineData && artifact.text === undefined) {
       const fileData = artifact.fileData!;
