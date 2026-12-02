@@ -6,6 +6,12 @@
 
 import {Content, Part} from '@google/genai';
 
+import {InputValidationError} from '../errors/input_validation_error.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '../utils/resource_name_validation.js';
 import {BaseExampleProvider} from './base_example_provider.js';
 
 /**
@@ -78,6 +84,35 @@ export interface ExampleStoreApiClient {
 
 const SIMILARITY_SCORE_THRESHOLD = 0.5;
 const DEFAULT_TOP_K = 10;
+const MAX_EXAMPLE_STORE_NAME_LENGTH = 256;
+
+function assertSafeExampleStoreName(name: unknown): string {
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new InputValidationError(
+      'examplesStoreName must be a non-empty string.',
+    );
+  }
+  if (name.length > MAX_EXAMPLE_STORE_NAME_LENGTH) {
+    throw new InputValidationError(
+      `examplesStoreName must not exceed ${MAX_EXAMPLE_STORE_NAME_LENGTH} characters.`,
+    );
+  }
+  const parts = name.split('/');
+  if (
+    parts.length !== 6 ||
+    parts[0] !== 'projects' ||
+    parts[2] !== 'locations' ||
+    parts[4] !== 'exampleStores'
+  ) {
+    throw new InputValidationError(
+      "examplesStoreName must match 'projects/{project}/locations/{location}/exampleStores/{exampleStoreId}'.",
+    );
+  }
+  assertSafeGcpProjectId(parts[1], 'projectId');
+  assertSafeGcpLocation(parts[3], 'location');
+  assertSafeGcpResourceId(parts[5], 'exampleStoreId');
+  return name;
+}
 
 /**
  * Provides examples from a Vertex AI Example Store.
@@ -98,6 +133,7 @@ export class VertexAiExampleStore extends BaseExampleProvider {
     private readonly apiClient: ExampleStoreApiClient,
   ) {
     super();
+    assertSafeExampleStoreName(examplesStoreName);
   }
 
   /**
