@@ -11,6 +11,7 @@ import {
   Event,
   getLogger,
   MemoryEntry,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Session,
   VertexAiMemoryBankService,
   VertexAiMemoryBankServiceOptions,
@@ -325,6 +326,161 @@ describe('VertexAiMemoryBankService', () => {
 
       expect(mockMemories.generateInternal).not.toHaveBeenCalled();
     });
+
+    it('skips an event whose only part is a thought with text', async () => {
+      const session = sessionWithEvents([
+        createEvent({
+          author: 'agent',
+          content: {
+            role: 'model',
+            parts: [
+              {text: 'the user sounds anxious, keep it short', thought: true},
+            ],
+          },
+          timestamp: Date.now(),
+        }),
+      ]);
+
+      await service.addSessionToMemory(session);
+
+      expect(mockMemories.generateInternal).not.toHaveBeenCalled();
+    });
+
+    it('strips thought parts from mixed events without mutating session events', async () => {
+      const thoughtText = 'the user sounds anxious, keep the reply short';
+      const mixedEvent = createEvent({
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [
+            {text: thoughtText, thought: true},
+            {text: 'Here is the answer.'},
+          ],
+        },
+        timestamp: Date.now(),
+      });
+      const thoughtOnlyEvent = createEvent({
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [{text: thoughtText, thought: true}],
+        },
+        timestamp: Date.now(),
+      });
+      const session = sessionWithEvents([mixedEvent, thoughtOnlyEvent]);
+
+      await service.addSessionToMemory(session);
+
+      expect(mockMemories.generateInternal).toHaveBeenCalledTimes(1);
+      expect(mockMemories.generateInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          directContentsSource: {
+            events: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{text: 'Here is the answer.'}],
+                },
+              },
+            ],
+          },
+        }),
+      );
+      expect(
+        JSON.stringify(mockMemories.generateInternal.mock.calls),
+      ).not.toContain(thoughtText);
+      expect(mixedEvent.content?.parts).toEqual([
+        {text: thoughtText, thought: true},
+        {text: 'Here is the answer.'},
+      ]);
+    });
+
+    it.each<[string, Part]>([
+      [
+        'credential functionCall',
+        {
+          functionCall: {
+            name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+            args: {authConfig: {authScheme: {type: 'oauth2'}}},
+          },
+        },
+      ],
+      [
+        'credential functionResponse',
+        {
+          functionResponse: {
+            name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+            response: {accessToken: 'test-access-token'},
+          },
+        },
+      ],
+    ])('skips a standalone %s event', async (_, credentialPart) => {
+      const session = sessionWithEvents([
+        createEvent({
+          author: 'agent',
+          content: {parts: [credentialPart]},
+          timestamp: Date.now(),
+        }),
+      ]);
+
+      await service.addSessionToMemory(session);
+
+      expect(mockMemories.generateInternal).not.toHaveBeenCalled();
+    });
+
+    it('skips credential-exchange events while retaining regular events', async () => {
+      const credentialToken = 'test-access-token';
+      const session = sessionWithEvents([
+        createEvent({
+          author: 'user',
+          content: {parts: [{text: 'user question'}]},
+          timestamp: Date.now(),
+        }),
+        createEvent({
+          author: 'agent',
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  args: {authConfig: {authScheme: {type: 'oauth2'}}},
+                },
+              },
+            ],
+          },
+          timestamp: Date.now(),
+        }),
+        createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: {accessToken: credentialToken},
+                },
+              },
+            ],
+          },
+          timestamp: Date.now(),
+        }),
+      ]);
+
+      await service.addSessionToMemory(session);
+
+      expect(mockMemories.generateInternal).toHaveBeenCalledTimes(1);
+      expect(mockMemories.generateInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          directContentsSource: {
+            events: [{content: {parts: [{text: 'user question'}]}}],
+          },
+        }),
+      );
+      expect(
+        JSON.stringify(mockMemories.generateInternal.mock.calls),
+      ).not.toContain(credentialToken);
+    });
   });
 
   describe('addEventsToMemory', () => {
@@ -349,6 +505,74 @@ describe('VertexAiMemoryBankService', () => {
           }),
         }),
       );
+    });
+
+    it('skips credential events and strips thought parts without mutating input events', async () => {
+      const credentialToken = 'secret-oauth-token';
+      const thoughtText = 'private model reasoning';
+      const mixedEvent = createEvent({
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [{text: thoughtText, thought: true}, {text: 'Visible reply.'}],
+        },
+        timestamp: Date.now(),
+      });
+      const events: Event[] = [
+        mixedEvent,
+        createEvent({
+          author: 'agent',
+          content: {
+            role: 'model',
+            parts: [{text: thoughtText, thought: true}],
+          },
+          timestamp: Date.now(),
+        }),
+        createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                  response: {accessToken: credentialToken},
+                },
+              },
+            ],
+          },
+          timestamp: Date.now(),
+        }),
+      ];
+
+      await service.addEventsToMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        events,
+        customMetadata: {revisionTtl: '3600s'},
+      });
+
+      expect(mockMemories.generateInternal).toHaveBeenCalledTimes(1);
+      expect(mockMemories.generateInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          directContentsSource: {
+            events: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{text: 'Visible reply.'}],
+                },
+              },
+            ],
+          },
+        }),
+      );
+      const serializedCalls = JSON.stringify(
+        mockMemories.generateInternal.mock.calls,
+      );
+      expect(serializedCalls).not.toContain(thoughtText);
+      expect(serializedCalls).not.toContain(credentialToken);
+      expect(mixedEvent.content?.parts).toHaveLength(2);
     });
   });
 
@@ -395,6 +619,55 @@ describe('VertexAiMemoryBankService', () => {
           },
         }),
       );
+    });
+
+    it('supports camelCase enableConsolidation and prefers it over enable_consolidation', async () => {
+      const memories = [
+        {
+          content: {parts: [{text: 'fact 1'}]} as Content,
+        },
+      ];
+
+      await service.addMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        memories,
+        customMetadata: {enableConsolidation: true},
+      });
+
+      expect(mockMemories.generateInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          directMemoriesSource: {
+            directMemories: [{fact: 'fact 1'}],
+          },
+        }),
+      );
+      expect(
+        mockMemories.generateInternal.mock.calls[0][0].config.metadata,
+      ).toBeUndefined();
+
+      mockMemories.generateInternal.mockClear();
+      mockMemories.createInternal.mockClear();
+
+      await service.addMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        memories,
+        customMetadata: {
+          enableConsolidation: false,
+          enable_consolidation: true,
+        },
+      });
+
+      expect(mockMemories.generateInternal).not.toHaveBeenCalled();
+      expect(mockMemories.createInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fact: 'fact 1',
+        }),
+      );
+      expect(
+        mockMemories.createInternal.mock.calls[0][0].config.metadata,
+      ).toBeUndefined();
     });
 
     it('forwards the entry id as memoryId', async () => {
@@ -616,8 +889,8 @@ describe('VertexAiMemoryBankService', () => {
 
   describe('retrieveProfiles', () => {
     it('calls memories.retrieveProfiles and returns profiles list', async () => {
-      const infoSpy = vi
-        .spyOn(getLogger(), 'info')
+      const debugSpy = vi
+        .spyOn(getLogger(), 'debug')
         .mockImplementation(() => {});
 
       const profiles = await service.retrieveProfiles({
@@ -639,13 +912,13 @@ describe('VertexAiMemoryBankService', () => {
           profile: {theme: 'dark'},
         },
       ]);
-      expect(infoSpy).toHaveBeenCalledWith('Retrieved 2 memory profiles.');
-      infoSpy.mockRestore();
+      expect(debugSpy).toHaveBeenCalledWith('Retrieved 2 memory profiles.');
+      debugSpy.mockRestore();
     });
 
     it('returns empty list when no profiles are returned', async () => {
-      const infoSpy = vi
-        .spyOn(getLogger(), 'info')
+      const debugSpy = vi
+        .spyOn(getLogger(), 'debug')
         .mockImplementation(() => {});
       mockMemories.retrieveProfiles.mockResolvedValueOnce({profiles: {}});
 
@@ -659,8 +932,26 @@ describe('VertexAiMemoryBankService', () => {
         scope: {app_name: 'test-app', user_id: 'test-user'},
       });
       expect(profiles).toEqual([]);
-      expect(infoSpy).toHaveBeenCalledWith('Retrieved no memory profiles.');
-      infoSpy.mockRestore();
+      expect(debugSpy).toHaveBeenCalledWith('Retrieved no memory profiles.');
+      debugSpy.mockRestore();
+    });
+
+    it('returns empty list when response.profiles is undefined', async () => {
+      const debugSpy = vi
+        .spyOn(getLogger(), 'debug')
+        .mockImplementation(() => {});
+      mockMemories.retrieveProfiles.mockResolvedValueOnce({
+        profiles: undefined,
+      });
+
+      const profiles = await service.retrieveProfiles({
+        appName: 'test-app',
+        userId: 'test-user',
+      });
+
+      expect(profiles).toEqual([]);
+      expect(debugSpy).toHaveBeenCalledWith('Retrieved no memory profiles.');
+      debugSpy.mockRestore();
     });
   });
 
@@ -710,7 +1001,20 @@ describe('VertexAiMemoryBankService', () => {
           customMetadata: {enable_consolidation: 'true'}, // string instead of boolean
         }),
       ).rejects.toThrow(
-        'customMetadata["enable_consolidation"] must be a bool.',
+        'customMetadata["enable_consolidation"] must be a boolean.',
+      );
+    });
+
+    it('throws error if enableConsolidation is not boolean', async () => {
+      await expect(
+        service.addMemory({
+          appName: 'test-app',
+          userId: 'test-user',
+          memories: [{content: {parts: [{text: 'fact'}]} as Content}],
+          customMetadata: {enableConsolidation: 'true'},
+        }),
+      ).rejects.toThrow(
+        'customMetadata["enableConsolidation"] must be a boolean.',
       );
     });
 

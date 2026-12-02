@@ -69,6 +69,15 @@ describe('getMimeTypeAndEncoding', () => {
       expect(result.mimeType).toBe('application/octet-stream');
       expect(result.encoding).toBe(FileContentEncoding.BASE64);
     });
+
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+      'returns fallback for prototype-property extension %j',
+      (ext) => {
+        const result = getMimeTypeAndEncoding(ext);
+        expect(result.mimeType).toBe('application/octet-stream');
+        expect(result.encoding).toBe(FileContentEncoding.BASE64);
+      },
+    );
   });
 
   describe('case-insensitivity', () => {
@@ -119,6 +128,15 @@ describe('getScriptLanguageByExtension', () => {
         CodeExecutionLanguage.UNSPECIFIED,
       );
     });
+
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+      'returns UNSPECIFIED for prototype-property extension %j',
+      (ext) => {
+        expect(getScriptLanguageByExtension(ext)).toBe(
+          CodeExecutionLanguage.UNSPECIFIED,
+        );
+      },
+    );
   });
 
   describe('case-insensitivity', () => {

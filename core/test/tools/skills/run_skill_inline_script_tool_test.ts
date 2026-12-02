@@ -133,6 +133,37 @@ describe('RunSkillInlineScriptTool', () => {
     });
   });
 
+  it.each([
+    'constructor',
+    'toString',
+    '__proto__',
+    CodeExecutionLanguage.UNSPECIFIED,
+  ])(
+    'rejects unsupported language %j with UNSUPPORTED_LANGUAGE before requesting confirmation',
+    async (language) => {
+      const mockExecutor = new MockCodeExecutor();
+      const toolset = new SkillToolset([], {
+        codeExecutor: mockExecutor,
+        scriptOutputDir: outputDir,
+      });
+      const tool = new RunSkillInlineScriptTool(toolset);
+      const mockToolContext = createMockContext('test-agent', undefined, {
+        functionCallId: 'fc-unsupported',
+      });
+
+      const result = (await tool.runAsync({
+        args: {script_content: 'print(1)', language},
+        toolContext: mockToolContext,
+      })) as ToolErrorResponse;
+
+      expect(result.errorCode).toBe(
+        RunSkillInlineScriptErrorCode.UNSUPPORTED_LANGUAGE,
+      );
+      expect(mockExecutor.executeCodeParams).toBeUndefined();
+      expect(mockToolContext.actions.requestedToolConfirmations).toEqual({});
+    },
+  );
+
   it('returns error if no code executor configured', async () => {
     const toolset = new SkillToolset([]); // no executor
     const tool = new RunSkillInlineScriptTool(toolset);
@@ -436,6 +467,9 @@ describe('RunSkillInlineScriptTool', () => {
       );
       expect(RunSkillInlineScriptErrorCode.MISSING_LANGUAGE).toBe(
         'MISSING_LANGUAGE',
+      );
+      expect(RunSkillInlineScriptErrorCode.UNSUPPORTED_LANGUAGE).toBe(
+        'UNSUPPORTED_LANGUAGE',
       );
       expect(RunSkillInlineScriptErrorCode.NO_CODE_EXECUTOR).toBe(
         'NO_CODE_EXECUTOR',
