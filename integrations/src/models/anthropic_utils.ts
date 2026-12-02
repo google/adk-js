@@ -20,6 +20,8 @@ import {
   type Part,
 } from '@google/genai';
 
+import {cloneSchemaRecord} from '../utils/schema_clone.js';
+
 /**
  * Conversational role accepted in Anthropic message parameters.
  */
@@ -667,6 +669,100 @@ export function messageToGenerateContentResponse(
   };
 }
 
+const SCHEMA_MAP_KEYWORDS = [
+  '$defs',
+  'definitions',
+  'dependencies',
+  'dependentSchemas',
+  'patternProperties',
+  'properties',
+] as const;
+
+const SCHEMA_SINGLE_KEYWORDS = [
+  'additionalItems',
+  'additionalProperties',
+  'contains',
+  'else',
+  'if',
+  'items',
+  'not',
+  'propertyNames',
+  'then',
+  'unevaluatedItems',
+  'unevaluatedProperties',
+] as const;
+
+const SCHEMA_LIST_KEYWORDS = [
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'prefixItems',
+] as const;
+
+function lowercaseSchemaTypes(
+  value: unknown,
+  visited: WeakSet<object> = new WeakSet<object>(),
+): void {
+  if (Array.isArray(value)) {
+    if (visited.has(value)) {
+      return;
+    }
+    visited.add(value);
+    for (const item of value) {
+      lowercaseSchemaTypes(item, visited);
+    }
+    return;
+  }
+
+  if (!isPlainRecord(value) || visited.has(value)) {
+    return;
+  }
+  visited.add(value);
+
+  if (Object.hasOwn(value, 'type')) {
+    const schemaType = value['type'];
+    if (typeof schemaType === 'string') {
+      value['type'] = schemaType.toLowerCase();
+    } else if (Array.isArray(schemaType)) {
+      value['type'] = schemaType.map((item) =>
+        typeof item === 'string' ? item.toLowerCase() : item,
+      );
+    }
+  }
+
+  for (const mapKey of SCHEMA_MAP_KEYWORDS) {
+    if (!Object.hasOwn(value, mapKey)) {
+      continue;
+    }
+    const childMap = value[mapKey];
+    if (isPlainRecord(childMap)) {
+      for (const childValue of Object.values(childMap)) {
+        lowercaseSchemaTypes(childValue, visited);
+      }
+    }
+  }
+
+  for (const singleKey of SCHEMA_SINGLE_KEYWORDS) {
+    if (!Object.hasOwn(value, singleKey)) {
+      continue;
+    }
+    const childValue = value[singleKey];
+    if (isPlainRecord(childValue) || Array.isArray(childValue)) {
+      lowercaseSchemaTypes(childValue, visited);
+    }
+  }
+
+  for (const listKey of SCHEMA_LIST_KEYWORDS) {
+    if (!Object.hasOwn(value, listKey)) {
+      continue;
+    }
+    const childList = value[listKey];
+    if (Array.isArray(childList)) {
+      lowercaseSchemaTypes(childList, visited);
+    }
+  }
+}
+
 /**
  * Converts a `FunctionDeclaration` into an Anthropic `Tool` definition.
  */
@@ -679,13 +775,27 @@ export function functionDeclarationToToolParam(
 
   let inputSchema: Anthropic.Tool.InputSchema;
   if (isPlainRecord(functionDeclaration.parametersJsonSchema)) {
-    const rawSchema = structuredClone(functionDeclaration.parametersJsonSchema);
+    const rawSchema = cloneSchemaRecord(
+      functionDeclaration.parametersJsonSchema,
+    );
+    lowercaseSchemaTypes(rawSchema);
     inputSchema = {
+      properties: {},
       ...rawSchema,
       type: 'object',
     };
   } else if (functionDeclaration.parameters) {
-    const converted = genaiSchemaToJsonSchema(functionDeclaration.parameters);
+    const converted = cloneSchemaRecord(
+      genaiSchemaToJsonSchema(functionDeclaration.parameters),
+    );
+    lowercaseSchemaTypes(converted);
+    if (
+      Object.hasOwn(converted, 'required') &&
+      Array.isArray(converted['required']) &&
+      converted['required'].length === 0
+    ) {
+      delete converted['required'];
+    }
     inputSchema = {
       properties: {},
       ...converted,

@@ -4,16 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
+import type {
   Content,
   FunctionDeclaration,
   GenerateContentConfig,
   LiveConnectConfig,
   Part,
   SchemaUnion,
+  Tool,
 } from '@google/genai';
 
 import type {BaseTool} from '../tools/base_tool.js';
+import {isInModelTool} from '../tools/in_model_tool.js';
+import {logger} from '../utils/logger.js';
 
 /**
  * LLM request class that allows passing in tools, output schema and system
@@ -98,6 +101,77 @@ export function appendInstructions(
   }
 }
 
+function isToolWithFunctionDeclarations(
+  tool: unknown,
+): tool is Tool & {functionDeclarations: FunctionDeclaration[]} {
+  return (
+    typeof tool === 'object' &&
+    tool !== null &&
+    'functionDeclarations' in tool &&
+    Array.isArray(tool.functionDeclarations)
+  );
+}
+
+function findToolWithFunctionDeclarations(
+  llmRequest: LlmRequest,
+): (Tool & {functionDeclarations: FunctionDeclaration[]}) | undefined {
+  return llmRequest.config?.tools?.find(isToolWithFunctionDeclarations);
+}
+
+function upsertFunctionDeclaration(
+  target: FunctionDeclaration[],
+  declaration: FunctionDeclaration,
+): void {
+  if (declaration.name !== undefined) {
+    const existingIndex = target.findIndex(
+      (existing) => existing.name === declaration.name,
+    );
+    if (existingIndex !== -1) {
+      target[existingIndex] = declaration;
+      return;
+    }
+  }
+  target.push(declaration);
+}
+
+/**
+ * Parameters for {@link registerToolDeclaration}.
+ */
+export interface RegisterToolDeclarationParams {
+  llmRequest: LlmRequest;
+  tool: BaseTool;
+  declaration: FunctionDeclaration;
+}
+
+/**
+ * Registers a tool and its function declaration on the request, replacing any
+ * existing declaration with the same name.
+ */
+export function registerToolDeclaration({
+  llmRequest,
+  tool,
+  declaration,
+}: RegisterToolDeclarationParams): void {
+  if (
+    Object.hasOwn(llmRequest.toolsDict, tool.name) &&
+    !isInModelTool(llmRequest.toolsDict[tool.name])
+  ) {
+    logger.warn(
+      `Duplicate tool name '${tool.name}': the previously registered tool is shadowed and can no longer be called.`,
+    );
+  }
+  registerTool(llmRequest.toolsDict, tool);
+
+  llmRequest.config ??= {};
+  llmRequest.config.tools ??= [];
+  const existingTool = findToolWithFunctionDeclarations(llmRequest);
+  if (existingTool) {
+    upsertFunctionDeclaration(existingTool.functionDeclarations, declaration);
+  } else {
+    llmRequest.config.tools.push({functionDeclarations: [declaration]});
+  }
+}
+
 /**
  * Registers a tool in `toolsDict` as an own enumerable property so tool names
  * like `__proto__` do not mutate the dictionary's prototype.
@@ -123,23 +197,11 @@ export function appendTools(llmRequest: LlmRequest, tools: BaseTool[]): void {
     return;
   }
 
-  const functionDeclarations: FunctionDeclaration[] = [];
   for (const tool of tools) {
     const declaration = tool._getDeclaration();
     if (declaration) {
-      functionDeclarations.push(declaration);
-      registerTool(llmRequest.toolsDict, tool);
+      registerToolDeclaration({llmRequest, tool, declaration});
     }
-  }
-
-  if (functionDeclarations.length) {
-    if (!llmRequest.config) {
-      llmRequest.config = {};
-    }
-    if (!llmRequest.config.tools) {
-      llmRequest.config.tools = [];
-    }
-    llmRequest.config.tools.push({functionDeclarations});
   }
 }
 
