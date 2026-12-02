@@ -10,11 +10,11 @@ Google APIs publish Discovery documents rather than OpenAPI v3 specifications. T
 
 The subsystem exposes nine toolset and tool classes:
 
-| Export                                                                                                                  | Purpose                                                                                                                                                        |
-| :---------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GoogleApiToolset`                                                                                                      | Loads a Google API specification, filters operations exposed to an agent, and configures OAuth 2.0 client or service account credentials.                      |
-| `CalendarToolset`, `BigQueryToolset`, `GmailToolset`, `YoutubeToolset`, `SlidesToolset`, `SheetsToolset`, `DocsToolset` | Service-specific `GoogleApiToolset` subclasses that construct isolated toolset instances with `{clientId, clientSecret, serviceAccount, toolFilter}` options.  |
-| `GoogleApiTool`                                                                                                         | Wraps a single `RestApiTool` and accepts `{clientId, clientSecret, serviceAccount}` in its constructor or via `configureAuth(...)` and `configureSaAuth(...)`. |
+| Export                                                                                                                  | Purpose                                                                                                                                                              |
+| :---------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GoogleApiToolset`                                                                                                      | Loads a Google API specification, filters operations exposed to an agent, and configures OAuth 2.0 client or service account credentials.                             |
+| `CalendarToolset`, `BigQueryToolset`, `GmailToolset`, `YoutubeToolset`, `SlidesToolset`, `SheetsToolset`, `DocsToolset` | Service-specific `GoogleApiToolset` subclasses that construct isolated toolset instances with `{clientId, clientSecret, serviceAccount, toolFilter}` options.        |
+| `GoogleApiTool`                                                                                                         | Wraps a single `RestApiTool` and accepts `{clientId, clientSecret, serviceAccount}` in its constructor or via `configureAuth(...)` and `configureSaAuth(...)`.       |
 
 All classes in this subsystem carry the `@experimental` decorator and log a one-time warning when instantiated or called.
 

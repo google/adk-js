@@ -146,9 +146,9 @@ A callback can also change its input in place, for example add text to `llmReque
 
 `new LoggingPlugin(nameOrOptions?, options?)` accepts an optional instance name or a `LoggingPluginOptions` object:
 
-| Option                 | Type                           | Default            | Description                                                                                                                                   |
-| :--------------------- | :----------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                 | `string`                       | `'logging_plugin'` | The name of the plugin instance.                                                                                                              |
+| Option                 | Type                           | Default            | Description                                                                                                                               |
+| :--------------------- | :----------------------------- | :----------------- | :---------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                 | `string`                       | `'logging_plugin'` | The name of the plugin instance.                                                                                                          |
 | `toolResultClassifier` | `ToolResultClassifier \| null` | `null`             | Synchronous callback `({tool, toolArgs, toolContext, result}) => ToolResultClassification \| null \| undefined` that classifies tool results. |
 
 Build a verdict with `toolResultClassification({status: 'ERROR' | 'OK', errorMessage?: string | null})`. Returning `'ERROR'` logs the call as `TOOL ERROR`, returning `'OK'` logs it as `TOOL COMPLETED` (overriding the built-in MCP `isError` check), and returning `null` or `undefined` leaves the result to the built-in rules.

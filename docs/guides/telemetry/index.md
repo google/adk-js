@@ -376,12 +376,12 @@ const gcpResource = await getGcpResource();
 maybeSetOtelProviders([gcpHooks], gcpResource);
 ```
 
-| `OtelExportersConfig` field | Default     | Effect in `getGcpExporters`                                                                 |
-| :-------------------------- | :---------- | :------------------------------------------------------------------------------------------ |
-| `enableTracing`             | `false`     | Sends traces via OTLP to `telemetry.googleapis.com`.                                        |
-| `enableMetrics`             | `false`     | Sends metrics via OTLP every 5 seconds, or from the request path on Vertex AI Agent Engine. |
-| `enableLogging`             | `false`     | Sends logs via `GCPBatchLogRecordProcessor`.                                                |
-| `projectId`                 | `undefined` | Project ID override for export.                                                             |
+| `OtelExportersConfig` field | Default     | Effect in `getGcpExporters`                                                                    |
+| :-------------------------- | :---------- | :--------------------------------------------------------------------------------------------- |
+| `enableTracing`             | `false`     | Sends traces via OTLP to `telemetry.googleapis.com`.                                           |
+| `enableMetrics`             | `false`     | Sends metrics via OTLP every 5 seconds, or from the request path on Vertex AI Agent Engine.    |
+| `enableLogging`             | `false`     | Sends logs via `GCPBatchLogRecordProcessor`.                                                   |
+| `projectId`                 | `undefined` | Project ID override for export.                                                                |
 
 `getGcpExporters` authenticates requests using `google-auth-library` with the
 `https://www.googleapis.com/auth/cloud-platform` scope. When project resolution
