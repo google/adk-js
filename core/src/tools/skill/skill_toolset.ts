@@ -11,6 +11,7 @@ import {Context} from '../../agents/context.js';
 import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {BaseCodeExecutor} from '../../code_executors/base_code_executor.js';
 import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
+import {internalStateKey} from '../../sessions/internal_state.js';
 import {formatSkillsAsXml} from '../../skills/prompt.js';
 import {Skill} from '../../skills/skill.js';
 import {SkillRegistry} from '../../skills/skill_registry.js';
@@ -21,6 +22,7 @@ import {BaseToolset} from '../base_toolset.js';
 import {ListSkillsTool} from './list_skills_tool.js';
 import {LoadSkillResourceTool} from './load_skill_resource_tool.js';
 import {LoadSkillTool} from './load_skill_tool.js';
+import {safeFormatError, sanitizeForLog} from './log_utils.js';
 import {RunSkillInlineScriptTool} from './run_skill_inline_script_tool.js';
 import {RunSkillScriptTool} from './run_skill_script_tool.js';
 import {SearchSkillsTool} from './search_skills_tool.js';
@@ -40,6 +42,8 @@ This is very important:
 3. The \`load_skill_resource\` tool is for viewing files within a skill's directory (e.g., \`references/*\`, \`assets/*\`, \`scripts/*\`). Do NOT use other tools to access these files.
 4. Use \`run_skill_script\` to run scripts from a skill's \`scripts/\` directory. Use \`load_skill_resource\` to view script content first if needed.
 `;
+
+const MAX_LOG_ERROR_LENGTH = 256;
 
 @experimental
 export class SkillToolset extends BaseToolset {
@@ -85,9 +89,16 @@ export class SkillToolset extends BaseToolset {
     } = {},
   ) {
     super([], 'adk_skill_toolset');
-    this.skills = Array.isArray(skills)
-      ? Object.fromEntries(skills.map((s) => [s.frontmatter.name, s]))
-      : skills;
+    this.skills = Object.create(null);
+    if (Array.isArray(skills)) {
+      for (const skill of skills) {
+        this.skills[skill.frontmatter.name] = skill;
+      }
+    } else {
+      for (const [name, skill] of Object.entries(skills)) {
+        this.skills[name] = skill;
+      }
+    }
     this.codeExecutor = options.codeExecutor;
     this.additionalTools = options.additionalTools || [];
     this.registry = options.registry;
@@ -122,7 +133,15 @@ export class SkillToolset extends BaseToolset {
   }
 
   getSkill(name: string): Skill | undefined {
-    return this.skills[name];
+    if (
+      typeof name !== 'string' ||
+      !name ||
+      typeof this.skills !== 'object' ||
+      this.skills === null
+    ) {
+      return undefined;
+    }
+    return Object.hasOwn(this.skills, name) ? this.skills[name] : undefined;
   }
 
   /**
@@ -154,8 +173,12 @@ export class SkillToolset extends BaseToolset {
     name: string,
     invocationId?: string,
   ): Promise<Skill | undefined> {
-    if (this.skills[name]) {
-      return this.skills[name];
+    if (typeof name !== 'string' || !name) {
+      return undefined;
+    }
+    const localSkill = this.getSkill(name);
+    if (localSkill) {
+      return localSkill;
     }
     if (!this.registry) {
       return undefined;
@@ -176,7 +199,9 @@ export class SkillToolset extends BaseToolset {
       cache.set(name, skill);
       return skill;
     } catch (e: unknown) {
-      logger.warn(`Failed to fetch skill '${name}' from registry: ${e}`);
+      logger.warn(
+        `Failed to fetch skill ${sanitizeForLog(name)} from registry: ${sanitizeForLog(safeFormatError(e), MAX_LOG_ERROR_LENGTH)}`,
+      );
       throw e;
     }
   }
@@ -207,8 +232,11 @@ export class SkillToolset extends BaseToolset {
     if (!context) return [];
 
     const agentName = context.agentName;
-    const stateKey = `_adk_activated_skill_${agentName}`;
-    const activatedSkills = context.state.get<string[]>(stateKey) || [];
+    const stateKey = internalStateKey(`activated_skill_${agentName}`);
+    const rawActivated = context.state.get<unknown>(stateKey);
+    const activatedSkills = Array.isArray(rawActivated)
+      ? rawActivated.filter((s): s is string => typeof s === 'string')
+      : [];
 
     if (activatedSkills.length === 0) return [];
 
@@ -220,12 +248,19 @@ export class SkillToolset extends BaseToolset {
     const additionalToolNames = new Set<string>();
     for (const skillName of activatedSkills) {
       const skill = await this.getOrFetchSkill(skillName, context.invocationId);
-      if (skill && skill.frontmatter.metadata) {
-        const tools = skill.frontmatter.metadata[
-          'adk_additional_tools'
-        ] as string[];
-        if (tools) {
-          tools.forEach((t) => additionalToolNames.add(t));
+      const metadata = skill?.frontmatter.metadata;
+      if (
+        typeof metadata === 'object' &&
+        metadata !== null &&
+        Object.hasOwn(metadata, 'adk_additional_tools')
+      ) {
+        const tools = metadata['adk_additional_tools'];
+        if (Array.isArray(tools)) {
+          for (const toolName of tools) {
+            if (typeof toolName === 'string') {
+              additionalToolNames.add(toolName);
+            }
+          }
         }
       }
     }
@@ -235,23 +270,23 @@ export class SkillToolset extends BaseToolset {
       return [];
     }
 
-    const candidateTools: Record<string, BaseTool> = {};
+    const candidateTools = new Map<string, BaseTool>();
     for (const toolUnion of this.additionalTools) {
       if (toolUnion instanceof BaseTool) {
-        if (candidateTools[toolUnion.name]) {
+        if (candidateTools.has(toolUnion.name)) {
           throw new Error(`Duplicate tool name: ${toolUnion.name}`);
         }
 
-        candidateTools[toolUnion.name] = toolUnion;
+        candidateTools.set(toolUnion.name, toolUnion);
       } else if (toolUnion instanceof BaseToolset) {
         const tsTools = await toolUnion.getTools(context);
 
         for (const t of tsTools) {
-          if (candidateTools[t.name]) {
+          if (candidateTools.has(t.name)) {
             throw new Error(`Duplicate tool name: ${t.name}`);
           }
 
-          candidateTools[t.name] = t;
+          candidateTools.set(t.name, t);
         }
       }
     }
@@ -260,12 +295,10 @@ export class SkillToolset extends BaseToolset {
     const existingNames = new Set(this.tools.map((t) => t.name));
 
     for (const name of additionalToolNames) {
-      if (candidateTools[name]) {
-        const tool = candidateTools[name];
-        if (!existingNames.has(tool.name)) {
-          resolvedTools.push(tool);
-          existingNames.add(tool.name);
-        }
+      const tool = candidateTools.get(name);
+      if (tool && !existingNames.has(tool.name)) {
+        resolvedTools.push(tool);
+        existingNames.add(tool.name);
       }
     }
 

@@ -6,7 +6,7 @@
 
 import {FunctionDeclaration, Tool} from '@google/genai';
 
-import {LlmRequest} from '../models/llm_request.js';
+import {LlmRequest, registerTool} from '../models/llm_request.js';
 import {getGoogleLlmVariant} from '../utils/variant_utils.js';
 
 import {Context} from '../agents/context.js';
@@ -34,6 +34,7 @@ export interface BaseToolParams {
   name: string;
   description: string;
   isLongRunning?: boolean;
+  /** Optional JSON-serializable key-value metadata associated with the tool. */
   customMetadata?: Record<string, unknown>;
 }
 
@@ -86,6 +87,7 @@ export abstract class BaseTool {
   readonly name: string;
   readonly description: string;
   readonly isLongRunning: boolean;
+  /** Optional JSON-serializable key-value metadata associated with the tool. */
   customMetadata?: Record<string, unknown>;
 
   /**
@@ -177,7 +179,7 @@ export abstract class BaseTool {
       throw new Error(`Duplicate tool name: ${this.name}`);
     }
 
-    llmRequest.toolsDict[this.name] = this;
+    registerTool(llmRequest.toolsDict, this);
 
     const tool = findToolWithFunctionDeclarations(llmRequest);
     if (tool) {
