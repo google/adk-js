@@ -15,6 +15,7 @@ import {AuthCredentialTypes} from '../auth/auth_credential.js';
 import {Event, isFinalResponse} from '../events/event.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
+import {defineStateProperty, publicState} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 import {BaseTool} from '../tools/base_tool.js';
 import {logger} from '../utils/logger.js';
@@ -75,6 +76,7 @@ const SENSITIVE_SUBSTRINGS = [
   'password',
   'private_key',
   'secret',
+  'token_cache',
 ] as const;
 
 /**
@@ -228,7 +230,9 @@ export function isDebugLoggingPlugin(obj: unknown): obj is DebugLoggingPlugin {
  *
  * Each invocation is appended to the output file as a separate YAML document
  * (separated by `---`). Credentials, sensitive keys, `temp:`-scoped state keys,
- * and armored private key blocks are automatically redacted to `[REDACTED]`.
+ * and armored private key blocks are automatically redacted to `[REDACTED]`,
+ * and ADK-internal state keys are omitted from logged session state and state
+ * deltas.
  */
 export class DebugLoggingPlugin extends BasePlugin {
   readonly [DEBUG_LOGGING_PLUGIN_SYMBOL] = true;
@@ -375,9 +379,11 @@ export class DebugLoggingPlugin extends BasePlugin {
       const result: Record<string, unknown> = {};
       for (const [k, v] of obj.entries()) {
         const keyStr = String(k);
-        result[keyStr] = isSensitiveKey(keyStr)
-          ? REDACTED
-          : this.safeSerialize(v, childDepth);
+        defineStateProperty(
+          result,
+          keyStr,
+          isSensitiveKey(keyStr) ? REDACTED : this.safeSerialize(v, childDepth),
+        );
       }
       return result;
     }
@@ -387,9 +393,11 @@ export class DebugLoggingPlugin extends BasePlugin {
         if (v === undefined) {
           continue;
         }
-        result[k] = isSensitiveKey(k)
-          ? REDACTED
-          : this.safeSerialize(v, childDepth);
+        defineStateProperty(
+          result,
+          k,
+          isSensitiveKey(k) ? REDACTED : this.safeSerialize(v, childDepth),
+        );
       }
       return result;
     }
@@ -488,13 +496,9 @@ export class DebugLoggingPlugin extends BasePlugin {
 
     if (event.actions) {
       const actionsData: Record<string, unknown> = {};
-      if (
-        event.actions.stateDelta &&
-        Object.keys(event.actions.stateDelta).length > 0
-      ) {
-        actionsData['state_delta'] = this.safeSerialize(
-          event.actions.stateDelta,
-        );
+      const visibleStateDelta = publicState(event.actions.stateDelta);
+      if (Object.keys(visibleStateDelta).length > 0) {
+        actionsData['state_delta'] = this.safeSerialize(visibleStateDelta);
       }
       if (
         event.actions.artifactDelta &&
@@ -565,7 +569,7 @@ export class DebugLoggingPlugin extends BasePlugin {
     if (this.includeSessionState) {
       const session = invocationContext.session;
       this.addEntry(invocationId, 'session_state_snapshot', undefined, {
-        state: this.safeSerialize(session.state),
+        state: this.safeSerialize(publicState(session.state)),
         event_count: session.events?.length ?? 0,
       });
     }

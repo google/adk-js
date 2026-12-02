@@ -473,11 +473,11 @@ export function mergeFunctionResponseEvents(events: Event[]): Event {
     throw new Error('There should be at least one function_response part.');
   }
 
-  const partIndicesInMergedEvent: Record<string, number> = {};
+  const partIndicesInMergedEvent = new Map<string, number>();
   for (let i = 0; i < partsInMergedEvent.length; i++) {
     const part = partsInMergedEvent[i];
     if (part.functionResponse && part.functionResponse.id) {
-      partIndicesInMergedEvent[part.functionResponse.id] = i;
+      partIndicesInMergedEvent.set(part.functionResponse.id, i);
     }
   }
 
@@ -489,13 +489,15 @@ export function mergeFunctionResponseEvents(events: Event[]): Event {
       const clonedPart = cloneDeep(part);
       if (clonedPart.functionResponse && clonedPart.functionResponse.id) {
         const functionCallId = clonedPart.functionResponse.id;
-        if (functionCallId in partIndicesInMergedEvent) {
-          partsInMergedEvent[partIndicesInMergedEvent[functionCallId]] =
-            clonedPart;
+        const existingIndex = partIndicesInMergedEvent.get(functionCallId);
+        if (existingIndex !== undefined) {
+          partsInMergedEvent[existingIndex] = clonedPart;
         } else {
           partsInMergedEvent.push(clonedPart);
-          partIndicesInMergedEvent[functionCallId] =
-            partsInMergedEvent.length - 1;
+          partIndicesInMergedEvent.set(
+            functionCallId,
+            partsInMergedEvent.length - 1,
+          );
         }
       } else {
         partsInMergedEvent.push(clonedPart);
