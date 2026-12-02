@@ -146,13 +146,13 @@ export class Gemini extends BaseLlm {
    * @returns A list of supported models.
    */
   static override readonly supportedModels: Array<string | RegExp> = [
-    /gemini-.*/,
+    /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // model optimizer pattern
-    /^model-optimizer-.*/,
+    /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // fine-tuned vertex endpoint pattern
-    /projects\/.+\/locations\/.+\/endpoints\/.+/,
+    /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
     // vertex gemini long name
-    /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
+    /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
   ];
 
   private _apiClient?: GoogleGenAI;

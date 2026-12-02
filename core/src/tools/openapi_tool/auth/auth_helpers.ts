@@ -16,8 +16,10 @@ import {
   AuthScheme,
   OpenIdConnectWithConfig,
 } from '../../../auth/auth_schemes.js';
+import {InputValidationError} from '../../../errors/input_validation_error.js';
 import {camelCaseKeys} from '../../../utils/case_utils.js';
 import {formatError} from '../../../utils/error_utils.js';
+import {assertSafeOutboundUrl} from '../../../utils/resource_name_validation.js';
 import {ApiParameter} from '../openapi_spec_parser/operation_parser.js';
 
 /**
@@ -50,6 +52,11 @@ export interface OpenIdConfig {
 
 /** Locations an OpenAPI API key may travel in. */
 const API_KEY_LOCATIONS = ['header', 'query', 'cookie'] as const;
+
+/** RFC 9110 HTTP field-name token grammar. */
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Deadline for the OpenID Connect discovery request, in milliseconds. */
 const OPENID_FETCH_TIMEOUT_MS = 10_000;
@@ -137,6 +144,17 @@ const OpenIdConnectConfigSchema = z.looseObject({
 
 const JsonObjectSchema = z.record(z.string(), z.unknown());
 
+function assertSafeHeaderName(name: string): void {
+  if (
+    typeof name !== 'string' ||
+    name.length === 0 ||
+    !HTTP_HEADER_NAME_RE.test(name) ||
+    PROTOTYPE_KEYS.has(name)
+  ) {
+    throw new InputValidationError('Invalid HTTP header name.');
+  }
+}
+
 /**
  * Applies the given credential to the request headers and URL.
  *
@@ -148,6 +166,8 @@ const JsonObjectSchema = z.record(z.string(), z.unknown());
  * @param credential The auth credential.
  * @param authScheme The auth scheme from OpenAPI spec.
  * @returns The updated URL (if modified by query params).
+ * @throws {InputValidationError} If an API key header name is invalid or uses a
+ *   prototype key.
  * @throws {Error} If an HTTP credential holds basic credentials, or holds no
  *   credentials at all.
  */
@@ -170,10 +190,16 @@ export function applyCredential(
     }
 
     if (inLocation === 'header') {
-      headers[name] = credential.apiKey;
+      assertSafeHeaderName(name);
+      Object.defineProperty(headers, name, {
+        value: credential.apiKey,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     } else if (inLocation === 'query') {
       const separator = url.includes('?') ? '&' : '?';
-      url += `${separator}${name}=${encodeURIComponent(credential.apiKey)}`;
+      url += `${separator}${encodeURIComponent(name)}=${encodeURIComponent(credential.apiKey)}`;
     } else {
       // Default to header Authorization if not specified or unknown location
       headers['Authorization'] = credential.apiKey;
@@ -425,13 +451,14 @@ export function openidRecordToSchemeCredential(
  * Fetches an OpenID Connect discovery document and pairs it with a client
  * secret.
  *
- * The URL is used as given. A caller that accepts it from an untrusted source
- * has to validate it first, because this function performs the request.
+ * Validates `openidUrl` with {@link assertSafeOutboundUrl} requiring HTTPS and
+ * blocks HTTP redirects before issuing the request.
  *
  * @param openidUrl The OpenID Connect discovery URL.
  * @param scopes The scopes to request.
  * @param credentialRecord The Google OAuth client secret, keyed snake_case.
  * @returns A `[scheme, credential]` pair.
+ * @throws {InputValidationError} When `openidUrl` fails outbound URL validation.
  * @throws Error When the request fails, the body is not a JSON object, or the
  *   configuration is incomplete.
  */
@@ -440,9 +467,14 @@ export async function openidUrlToSchemeCredential(
   scopes: string[],
   credentialRecord: Record<string, unknown>,
 ): Promise<[OpenIdConnectWithConfig, AuthCredential]> {
+  const validatedUrl = await assertSafeOutboundUrl(openidUrl, {
+    requireHttps: true,
+  });
+
   let response: Response;
   try {
-    response = await fetch(openidUrl, {
+    response = await fetch(validatedUrl.href, {
+      redirect: 'error',
       signal: AbortSignal.timeout(OPENID_FETCH_TIMEOUT_MS),
     });
     if (!response.ok) {
@@ -450,7 +482,7 @@ export async function openidUrlToSchemeCredential(
     }
   } catch (e: unknown) {
     throw new Error(
-      `Failed to fetch OpenID configuration from ${openidUrl}: ${formatError(e)}`,
+      `Failed to fetch OpenID configuration from ${validatedUrl.href}: ${formatError(e)}`,
     );
   }
 
@@ -459,7 +491,7 @@ export async function openidUrlToSchemeCredential(
     configRecord = JsonObjectSchema.parse(await response.json());
   } catch (e: unknown) {
     throw new Error(
-      `Invalid JSON response from OpenID configuration endpoint ${openidUrl}: ${formatError(e)}`,
+      `Invalid JSON response from OpenID configuration endpoint ${validatedUrl.href}: ${formatError(e)}`,
     );
   }
 

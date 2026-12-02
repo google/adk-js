@@ -38,6 +38,10 @@ import {AuthCredential} from '../../src/auth/auth_credential.js';
 import {AuthConfig} from '../../src/auth/auth_tool.js';
 import {bindCredentialResponse} from '../../src/auth/credential_response_binding.js';
 
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
+
 // Resuming the waiting tool is a separate concern; stub it so each test is
 // about the credential that gets stored. `AuthHandler` is deliberately left
 // alone — it is the thing under test here.
