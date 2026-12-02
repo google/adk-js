@@ -328,21 +328,27 @@ export function toGoogleGenaiFinishReason(
   return FinishReason.FINISH_REASON_UNSPECIFIED;
 }
 
-const VALID_TOOL_USE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const VALID_TOOL_USE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 /**
  * Ensures `tool_use` and `tool_result` IDs match Anthropic's pattern
- * (`^[a-zA-Z0-9_-]+$`), consistently mapping invalid or missing IDs within a
- * request.
+ * (`^[a-zA-Z0-9_-]{1,128}$`), consistently mapping invalid or missing IDs
+ * within a request.
  */
 export class ToolUseIdSanitizer {
   private nextFallback = 0;
+  private readonly usedIds = new Set<string>();
   private readonly mapping = new Map<string, string>();
   private readonly unpairedCallsByName = new Map<string, string[]>();
   private readonly unpairedCallsList: string[] = [];
 
   private getNextFallback(): string {
-    return `toolu_fallback_${this.nextFallback++}`;
+    let candidate = `toolu_fallback_${this.nextFallback++}`;
+    while (this.usedIds.has(candidate)) {
+      candidate = `toolu_fallback_${this.nextFallback++}`;
+    }
+    this.usedIds.add(candidate);
+    return candidate;
   }
 
   sanitize(
@@ -351,6 +357,7 @@ export class ToolUseIdSanitizer {
     isCall: boolean,
   ): string {
     if (toolId && VALID_TOOL_USE_ID_PATTERN.test(toolId)) {
+      this.usedIds.add(toolId);
       return toolId;
     }
 

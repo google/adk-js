@@ -8,7 +8,12 @@ import type {Context} from '@google/adk';
 import {z} from 'zod';
 
 import type {BigQueryCredentials} from './bigquery_credentials.js';
-import {getBigQueryClient} from './client.js';
+import {
+  assertSafeBigQueryDatasetId,
+  assertSafeBigQueryTableId,
+  getBigQueryClient,
+  resolveValidatedProjectId,
+} from './client.js';
 import {
   type BigQueryToolErrorResult,
   throwIfAborted,
@@ -119,8 +124,13 @@ export async function listDatasetIds(
   toolContext?: Context,
 ): Promise<string[] | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const projectId = resolveValidatedProjectId(
+      args.project_id,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'project_id',
+    );
     const bqClient = getBigQueryClient({
-      projectId: args.project_id,
+      projectId,
       credentials: args.credentials,
       userAgent: 'list_dataset_ids',
     });
@@ -137,14 +147,23 @@ export async function getDatasetInfo(
   toolContext?: Context,
 ): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const projectId = resolveValidatedProjectId(
+      args.project_id,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'project_id',
+    );
+    const datasetId = assertSafeBigQueryDatasetId(
+      args.dataset_id,
+      'dataset_id',
+    );
     const bqClient = getBigQueryClient({
-      projectId: args.project_id,
+      projectId,
       credentials: args.credentials,
       userAgent: 'get_dataset_info',
     });
     return await bqClient.getDataset({
       projectId: bqClient.projectId,
-      datasetId: args.dataset_id,
+      datasetId,
     });
   });
 }
@@ -157,14 +176,23 @@ export async function listTableIds(
   toolContext?: Context,
 ): Promise<string[] | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const projectId = resolveValidatedProjectId(
+      args.project_id,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'project_id',
+    );
+    const datasetId = assertSafeBigQueryDatasetId(
+      args.dataset_id,
+      'dataset_id',
+    );
     const bqClient = getBigQueryClient({
-      projectId: args.project_id,
+      projectId,
       credentials: args.credentials,
       userAgent: 'list_table_ids',
     });
     const tables = await bqClient.listTables({
       projectId: bqClient.projectId,
-      datasetId: args.dataset_id,
+      datasetId,
     });
     return tables.map((table) => table.tableId);
   });
@@ -178,15 +206,25 @@ export async function getTableInfo(
   toolContext?: Context,
 ): Promise<Record<string, unknown> | BigQueryToolErrorResult> {
   return executeMetadataCall(toolContext, async () => {
+    const projectId = resolveValidatedProjectId(
+      args.project_id,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'project_id',
+    );
+    const datasetId = assertSafeBigQueryDatasetId(
+      args.dataset_id,
+      'dataset_id',
+    );
+    const tableId = assertSafeBigQueryTableId(args.table_id, 'table_id');
     const bqClient = getBigQueryClient({
-      projectId: args.project_id,
+      projectId,
       credentials: args.credentials,
       userAgent: 'get_table_info',
     });
     return await bqClient.getTable({
       projectId: bqClient.projectId,
-      datasetId: args.dataset_id,
-      tableId: args.table_id,
+      datasetId,
+      tableId,
     });
   });
 }

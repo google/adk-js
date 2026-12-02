@@ -17,6 +17,7 @@ import {
   type GoogleOAuthCredentials,
   GoogleOAuthCredentialsImpl,
   GoogleOAuthRefreshError,
+  InputValidationError,
   internalStateKey,
   InvocationContext,
   isBaseGoogleCredentialsConfig,
@@ -343,6 +344,124 @@ describe('GoogleCredentials', () => {
       expect(creds.valid).toBe(true);
       expect(creds.expired).toBe(false);
     });
+
+    it.each([
+      {
+        label: 'disallowed HTTPS host',
+        tokenUri: 'https://evil.example/token',
+      },
+      {
+        label: 'STS host not supporting refresh_token grant',
+        tokenUri: 'https://sts.googleapis.com/v1/token',
+      },
+      {
+        label: 'disallowed GCS upload path on www.googleapis.com',
+        tokenUri:
+          'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o',
+      },
+      {
+        label: 'disallowed GCS upload path with query string',
+        tokenUri:
+          'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
+      },
+      {
+        label: 'disallowed path on oauth2.googleapis.com',
+        tokenUri: 'https://oauth2.googleapis.com/token/',
+      },
+      {
+        label: 'dot-segment traversal path on oauth2.googleapis.com',
+        tokenUri: 'https://oauth2.googleapis.com/upload/../token',
+      },
+      {
+        label: 'query string on allowlisted endpoint',
+        tokenUri: 'https://oauth2.googleapis.com/token?foo=bar',
+      },
+      {
+        label: 'empty trailing query delimiter on allowlisted endpoint',
+        tokenUri: 'https://oauth2.googleapis.com/token?',
+      },
+      {
+        label: 'fragment on allowlisted endpoint',
+        tokenUri: 'https://oauth2.googleapis.com/token#frag',
+      },
+      {
+        label: 'non-default port on allowlisted host',
+        tokenUri: 'https://oauth2.googleapis.com:8443/token',
+      },
+      {
+        label: 'trailing dot on allowlisted host',
+        tokenUri: 'https://oauth2.googleapis.com./token',
+      },
+      {
+        label: 'embedded credentials',
+        tokenUri: `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
+      },
+      {
+        label: 'empty embedded authority marker',
+        tokenUri: 'https://@oauth2.googleapis.com/token',
+      },
+    ])(
+      'rejects refresh with InputValidationError for $label without calling fetch',
+      async ({tokenUri}) => {
+        const fetchMock = vi.fn();
+        vi.stubGlobal('fetch', fetchMock);
+
+        const creds = new GoogleOAuthCredentialsImpl({
+          token: 'stale-token',
+          refreshToken: 'refresh-1',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+          tokenUri,
+        });
+
+        await expect(creds.refresh()).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      'https://oauth2.googleapis.com/token',
+      'https://www.googleapis.com/oauth2/v4/token',
+      'https://www.googleapis.com/oauth2/v3/token',
+      'https://accounts.google.com/o/oauth2/token',
+      'https://accounts.google.com/o/oauth2/v2/token',
+    ])(
+      'allows refresh against canonical Google OAuth token endpoint %s with redirect error',
+      async (tokenUri) => {
+        const fetchMock = vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              access_token: 'allowlisted-token',
+              expires_in: 3600,
+            }),
+            {status: 200, headers: {'Content-Type': 'application/json'}},
+          ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const creds = new GoogleOAuthCredentialsImpl({
+          token: 'stale-token',
+          refreshToken: 'refresh-1',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+          tokenUri,
+        });
+
+        await creds.refresh();
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(fetchMock.mock.calls[0]?.[0]).toBe(tokenUri);
+        expect(fetchMock.mock.calls[0]?.[1]).toEqual(
+          expect.objectContaining({
+            method: 'POST',
+            redirect: 'error',
+          }),
+        );
+        expect(creds.token).toBe('allowlisted-token');
+      },
+    );
   });
 
   describe('GoogleCredentialsManager', () => {

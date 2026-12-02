@@ -233,7 +233,7 @@ describe('askDataInsights and GDA stream helpers', () => {
     );
 
     const result = await askDataInsights({
-      project_id: 'domain.com:test-project',
+      project_id: 'test-project',
       user_query_with_context: 'test query',
       table_references: [],
       credentials: {token: 'fake-token', valid: true},
@@ -246,7 +246,7 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(fetchSpy).toHaveBeenCalledOnce();
     const [requestUrl] = fetchSpy.mock.calls[0] ?? [];
     expect(requestUrl).toBe(
-      'https://geminidataanalytics.googleapis.com/v1/projects/domain.com:test-project/locations/global:chat',
+      'https://geminidataanalytics.googleapis.com/v1/projects/test-project/locations/global:chat',
     );
   });
 
@@ -404,25 +404,198 @@ describe('askDataInsights and GDA stream helpers', () => {
     });
   });
 
-  it.each(['', '.', '..', '.leading-dot', '-leading-hyphen', 'bad/project#id'])(
-    'rejects invalid project ID %j before making a network request',
-    async (invalidProjectId) => {
+  it.each([
+    {
+      invalidProjectId: '',
+      expected: /^project_id must be a non-empty string\.$/,
+    },
+    {
+      invalidProjectId: '   ',
+      expected: /^project_id must be a non-empty string\.$/,
+    },
+    {invalidProjectId: '.', expected: /^Invalid project_id:/},
+    {invalidProjectId: '..', expected: /^Invalid project_id:/},
+    {invalidProjectId: '.leading-dot', expected: /^Invalid project_id:/},
+    {invalidProjectId: '-leading-hyphen', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'bad/project#id', expected: /^Invalid project_id:/},
+    {
+      invalidProjectId: 'domain.com:test-project',
+      expected: /^Invalid project_id:/,
+    },
+    {invalidProjectId: 'proj:customAction', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'proj..escape', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'proj?foo=bar', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'proj with space', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'a'.repeat(129), expected: /^Invalid project_id:/},
+  ])(
+    'rejects invalid project ID $invalidProjectId before authentication or fetch',
+    async ({invalidProjectId, expected}) => {
       vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
       const fetchSpy = vi
         .spyOn(globalThis, 'fetch')
         .mockRejectedValue(new Error('Unexpected fetch call'));
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
 
       const result = await askDataInsights({
         project_id: invalidProjectId,
         user_query_with_context: 'test query',
         table_references: [],
-        credentials: {token: 'fake-token'},
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
       });
 
-      expect(result).toEqual({
-        status: 'ERROR',
-        error_details: 'A valid project_id is required for ask_data_insights.',
-      });
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects non-string project_id before authentication or fetch', async () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'fallback-project');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const getRequestHeadersSpy = vi.fn(async () => ({
+      Authorization: 'Bearer should-not-be-requested',
+    }));
+
+    const args = Object.assign(
+      JSON.parse(
+        '{"project_id":123,"user_query_with_context":"test query","table_references":[]}',
+      ) as AskDataInsightsArgs,
+      {credentials: {getRequestHeaders: getRequestHeadersSpy}},
+    );
+
+    const result = await askDataInsights(args);
+
+    expect(result).toEqual({
+      status: 'ERROR',
+      error_details: 'project_id must be a non-empty string.',
+    });
+    expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('accepts a 128-character project_id', async () => {
+    const maxLenProjectId = 'a'.repeat(128);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+        status: 200,
+      }),
+    );
+
+    const result = await askDataInsights({
+      project_id: maxLenProjectId,
+      user_query_with_context: 'test query',
+      table_references: [],
+      credentials: {token: 'fake-token', valid: true},
+    });
+
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      response: [{text: {parts: ['ok']}}],
+    });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      `https://geminidataanalytics.googleapis.com/v1/projects/${maxLenProjectId}/locations/global:chat`,
+    );
+  });
+
+  it.each([
+    {
+      label: 'non-array table_references',
+      rawTableRefs: 'not-an-array',
+      expected: /table_references must be an array/,
+    },
+    {
+      label: 'non-plain-object entry',
+      rawTableRefs: [new Date()],
+      expected: /table_references\[0\] must be a plain object/,
+    },
+    {
+      label: 'sparse array hole in table_references',
+      rawTableRefs: new Array(1),
+      expected: /table_references\[0\] must be a plain object/,
+    },
+    {
+      label: 'invalid projectId in table_references',
+      rawTableRefs: [
+        {projectId: 'bad:proj', datasetId: 'sales', tableId: 'orders'},
+      ],
+      expected: /Invalid table_references\[0\]\.projectId:/,
+    },
+    {
+      label: 'invalid datasetId in table_references',
+      rawTableRefs: [
+        {projectId: 'my-proj', datasetId: 'bad-ds', tableId: 'orders'},
+      ],
+      expected: /Invalid table_references\[0\]\.datasetId:/,
+    },
+    {
+      label: 'invalid tableId in table_references',
+      rawTableRefs: [
+        {projectId: 'my-proj', datasetId: 'sales', tableId: 'orders/../../etc'},
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+    {
+      label: 'custom-method colon tableId in table_references',
+      rawTableRefs: [
+        {
+          projectId: 'my-proj',
+          datasetId: 'sales',
+          tableId: 'orders:getIamPolicy',
+        },
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+    {
+      label: 'percent-encoded tableId in table_references',
+      rawTableRefs: [
+        {
+          projectId: 'my-proj',
+          datasetId: 'sales',
+          tableId: 'orders%2f%2e%2e%2fjobs',
+        },
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+    {
+      label: 'C1 control character tableId in table_references',
+      rawTableRefs: [
+        {
+          projectId: 'my-proj',
+          datasetId: 'sales',
+          tableId: 'orders\u0085x',
+        },
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+  ])(
+    'rejects $label before authentication or fetch',
+    async ({rawTableRefs, expected}) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
+
+      const args: AskDataInsightsArgs = {
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references:
+          rawTableRefs as AskDataInsightsArgs['table_references'],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+      };
+
+      const result = await askDataInsights(args);
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
     },
   );
@@ -539,6 +712,47 @@ describe('askDataInsights and GDA stream helpers', () => {
         );
       },
     );
+
+    it('returns undefined for inherited prototype headers while preserving own properties', () => {
+      const rowWithOwnPrototypeKeys: Record<string, unknown> = Object.create(
+        Object.prototype,
+      );
+      Object.defineProperty(rowWithOwnPrototypeKeys, 'constructor', {
+        value: 'own-constructor',
+        enumerable: true,
+      });
+      Object.defineProperty(rowWithOwnPrototypeKeys, 'toString', {
+        value: 'own-to-string',
+        enumerable: true,
+      });
+      Object.defineProperty(rowWithOwnPrototypeKeys, '__proto__', {
+        value: 'own-proto',
+        enumerable: true,
+      });
+
+      const result = {
+        data: [{col1: 'val1'}, rowWithOwnPrototypeKeys],
+        schema: {
+          fields: [
+            {name: 'col1'},
+            {name: 'constructor'},
+            {name: 'toString'},
+            {name: '__proto__'},
+          ],
+        },
+      };
+
+      expect(formatDataRetrieved(result, 10)).toEqual({
+        'Data Retrieved': {
+          headers: ['col1', 'constructor', 'toString', '__proto__'],
+          rows: [
+            ['val1', undefined, undefined, undefined],
+            [undefined, 'own-constructor', 'own-to-string', 'own-proto'],
+          ],
+          summary: 'Showing all 2 rows.',
+        },
+      });
+    });
   });
 
   describe('getStream', () => {

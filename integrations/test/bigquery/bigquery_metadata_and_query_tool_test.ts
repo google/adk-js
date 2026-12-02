@@ -8,6 +8,7 @@ import {
   Context,
   createSession,
   GoogleTool,
+  InputValidationError,
   InvocationContext,
   LlmAgent,
   PluginManager,
@@ -707,6 +708,110 @@ describe('getBigQueryClient and BigQueryClient', () => {
       },
     });
   });
+
+  it('preserves undefined projectId when projectId and GOOGLE_CLOUD_PROJECT are omitted or empty', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    expect(getBigQueryClient().projectId).toBeUndefined();
+    expect(getBigQueryClient({projectId: ''}).projectId).toBeUndefined();
+  });
+
+  it.each(['proj:bad', 'proj..bad', 'proj?a=1', 'a'.repeat(129)])(
+    'rejects invalid projectId %s across constructor and BigQueryClient methods without calling sdkLoader',
+    async (invalidProjectId) => {
+      const sdkLoader = vi.fn();
+
+      expect(() =>
+        getBigQueryClient({
+          projectId: invalidProjectId,
+          sdkLoader,
+        } as InternalGetBigQueryClientOptions),
+      ).toThrow(InputValidationError);
+
+      const client = getBigQueryClient({
+        projectId: 'valid-proj',
+        sdkLoader,
+      } as InternalGetBigQueryClientOptions);
+
+      await expect(client.listDatasets(invalidProjectId)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(
+        client.getDataset({projectId: invalidProjectId, datasetId: 'ds_1'}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.listTables({projectId: invalidProjectId, datasetId: 'ds_1'}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.getTable({
+          projectId: invalidProjectId,
+          datasetId: 'ds_1',
+          tableId: 'tbl_1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.query({query: 'SELECT 1', projectId: invalidProjectId}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.dryRun({query: 'SELECT 1', projectId: invalidProjectId}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['', 'bad-ds', 'ds.name', 'ds/a', 'a'.repeat(1025)])(
+    'rejects invalid datasetId %j across BigQueryClient metadata methods without calling sdkLoader',
+    async (invalidDatasetId) => {
+      const sdkLoader = vi.fn();
+      const client = getBigQueryClient({
+        projectId: 'valid-proj',
+        sdkLoader,
+      } as InternalGetBigQueryClientOptions);
+
+      await expect(
+        client.getDataset({datasetId: invalidDatasetId}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.listTables({datasetId: invalidDatasetId}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.getTable({datasetId: invalidDatasetId, tableId: 'tbl_1'}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    '',
+    'a'.repeat(1025),
+    'tbl\x00x',
+    'tbl\u0085x',
+    'tbl\u009fx',
+    'tbl/x',
+    'tbl\\x',
+    '.',
+    'tbl..x',
+    'tbl?x=1',
+    'tbl#frag',
+    'orders:getIamPolicy',
+    'orders%2f%2e%2e%2fjobs',
+  ])(
+    'rejects invalid tableId %j in BigQueryClient.getTable without calling sdkLoader',
+    async (invalidTableId) => {
+      const sdkLoader = vi.fn();
+      const client = getBigQueryClient({
+        projectId: 'valid-proj',
+        sdkLoader,
+      } as InternalGetBigQueryClientOptions);
+
+      await expect(
+        client.getTable({datasetId: 'ds_1', tableId: invalidTableId}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('BigQuery metadata tools', () => {
@@ -883,6 +988,168 @@ describe('BigQuery metadata tools', () => {
     expect(result).toEqual({
       status: 'ERROR',
       error_details: 'Table not found',
+    });
+  });
+
+  it.each(['proj:bad', 'proj..bad', 'proj?a=1', 'a'.repeat(129)])(
+    'rejects invalid project_id %s across all metadata tools without calling BigQueryClient methods',
+    async (invalidProjectId) => {
+      const listDatasetsSpy = vi.spyOn(
+        BigQueryClient.prototype,
+        'listDatasets',
+      );
+      const getDatasetSpy = vi.spyOn(BigQueryClient.prototype, 'getDataset');
+      const listTablesSpy = vi.spyOn(BigQueryClient.prototype, 'listTables');
+      const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+      const results = await Promise.all([
+        listDatasetIds({
+          project_id: invalidProjectId,
+          credentials: mockCredentials,
+        }),
+        getDatasetInfo({
+          project_id: invalidProjectId,
+          dataset_id: 'valid_ds',
+          credentials: mockCredentials,
+        }),
+        listTableIds({
+          project_id: invalidProjectId,
+          dataset_id: 'valid_ds',
+          credentials: mockCredentials,
+        }),
+        getTableInfo({
+          project_id: invalidProjectId,
+          dataset_id: 'valid_ds',
+          table_id: 'valid_tbl',
+          credentials: mockCredentials,
+        }),
+      ]);
+
+      for (const result of results) {
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details: expect.stringMatching(/^Invalid project_id:/),
+        });
+      }
+      expect(listDatasetsSpy).not.toHaveBeenCalled();
+      expect(getDatasetSpy).not.toHaveBeenCalled();
+      expect(listTablesSpy).not.toHaveBeenCalled();
+      expect(getTableSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['', 'bad-ds', 'ds.name', 'ds/a', 'a'.repeat(1025)])(
+    'rejects invalid dataset_id %j across metadata tools without calling BigQueryClient methods',
+    async (invalidDatasetId) => {
+      const getDatasetSpy = vi.spyOn(BigQueryClient.prototype, 'getDataset');
+      const listTablesSpy = vi.spyOn(BigQueryClient.prototype, 'listTables');
+      const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+      const results = await Promise.all([
+        getDatasetInfo({
+          project_id: 'my-project',
+          dataset_id: invalidDatasetId,
+          credentials: mockCredentials,
+        }),
+        listTableIds({
+          project_id: 'my-project',
+          dataset_id: invalidDatasetId,
+          credentials: mockCredentials,
+        }),
+        getTableInfo({
+          project_id: 'my-project',
+          dataset_id: invalidDatasetId,
+          table_id: 'valid_tbl',
+          credentials: mockCredentials,
+        }),
+      ]);
+
+      for (const result of results) {
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details: expect.stringMatching(/dataset_id/),
+        });
+      }
+      expect(getDatasetSpy).not.toHaveBeenCalled();
+      expect(listTablesSpy).not.toHaveBeenCalled();
+      expect(getTableSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    '',
+    'a'.repeat(1025),
+    'tbl\x00x',
+    'tbl\u0085x',
+    'tbl\u009fx',
+    'tbl/x',
+    'tbl\\x',
+    '.',
+    'tbl..x',
+    'tbl?x=1',
+    'tbl#frag',
+    'orders:getIamPolicy',
+    'orders%2f%2e%2e%2fjobs',
+  ])(
+    'rejects invalid table_id %j in getTableInfo without calling BigQueryClient.getTable',
+    async (invalidTableId) => {
+      const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+      const result = await getTableInfo({
+        project_id: 'my-project',
+        dataset_id: 'valid_ds',
+        table_id: invalidTableId,
+        credentials: mockCredentials,
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringMatching(/table_id/),
+      });
+      expect(getTableSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('accepts 1024-character dataset_id and table_id and partition-suffixed table_id', async () => {
+    const maxDatasetId = 'd'.repeat(1024);
+    const maxTableId = 't'.repeat(1024);
+    const partitionTableId = 'events$20250101';
+
+    const getDatasetSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getDataset')
+      .mockResolvedValue({id: `my-project:${maxDatasetId}`});
+    const getTableSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getTable')
+      .mockResolvedValue({id: 'ok'});
+
+    const datasetResult = await getDatasetInfo({
+      project_id: 'my-project',
+      dataset_id: maxDatasetId,
+      credentials: mockCredentials,
+    });
+    expect(datasetResult).toEqual({id: `my-project:${maxDatasetId}`});
+    expect(getDatasetSpy).toHaveBeenCalledOnce();
+
+    const maxTableResult = await getTableInfo({
+      project_id: 'my-project',
+      dataset_id: maxDatasetId,
+      table_id: maxTableId,
+      credentials: mockCredentials,
+    });
+    expect(maxTableResult).toEqual({id: 'ok'});
+
+    const partitionTableResult = await getTableInfo({
+      project_id: 'my-project',
+      dataset_id: 'analytics',
+      table_id: partitionTableId,
+      credentials: mockCredentials,
+    });
+    expect(partitionTableResult).toEqual({id: 'ok'});
+    expect(getTableSpy).toHaveBeenCalledTimes(2);
+    expect(getTableSpy).toHaveBeenLastCalledWith({
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: partitionTableId,
     });
   });
 });
