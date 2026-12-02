@@ -221,18 +221,33 @@ function compileField(
  * Resolves a local JSON Pointer (`#/properties/foo`) against `document`.
  */
 function resolvePointer(document: unknown, ref: string): unknown {
-  if (!ref.startsWith('#')) {
+  if (ref !== '#' && !ref.startsWith('#/')) {
     throw UNRESOLVABLE_REF;
   }
   let node: unknown = document;
-  for (const rawSegment of ref.slice(1).split('/').filter(Boolean)) {
+  const segments = ref === '#' ? [] : ref.slice(2).split('/');
+  for (const rawSegment of segments) {
     const segment = decodeURIComponent(rawSegment)
       .replaceAll('~1', '/')
       .replaceAll('~0', '~');
     if (node === null || typeof node !== 'object') {
       throw UNRESOLVABLE_REF;
     }
-    node = (node as Record<string, unknown>)[segment];
+    if (Array.isArray(node)) {
+      if (!/^(0|[1-9]\d*)$/.test(segment)) {
+        throw UNRESOLVABLE_REF;
+      }
+      const index = Number(segment);
+      if (index >= node.length) {
+        throw UNRESOLVABLE_REF;
+      }
+      node = node[index];
+    } else {
+      if (!Object.hasOwn(node, segment)) {
+        throw UNRESOLVABLE_REF;
+      }
+      node = (node as Record<string, unknown>)[segment];
+    }
   }
   if (node === undefined) {
     throw UNRESOLVABLE_REF;
@@ -265,7 +280,9 @@ function inlineRefs(
     return node;
   }
   const entries = Object.entries(node as Record<string, unknown>);
-  const ref = (node as Record<string, unknown>)['$ref'];
+  const ref = Object.hasOwn(node, '$ref')
+    ? (node as Record<string, unknown>)['$ref']
+    : undefined;
   if (typeof ref === 'string') {
     if (seen.has(ref)) {
       throw UNRESOLVABLE_REF;
@@ -275,8 +292,17 @@ function inlineRefs(
       document,
       new Set([...seen, ref]),
     );
+    if (
+      target === null ||
+      typeof target !== 'object' ||
+      Array.isArray(target)
+    ) {
+      throw UNRESOLVABLE_REF;
+    }
     const siblings = Object.fromEntries(
-      entries.filter(([key]) => key !== '$ref'),
+      entries
+        .filter(([key]) => key !== '$ref')
+        .map(([key, value]) => [key, inlineRefs(value, document, seen)]),
     );
     return {...(target as Record<string, unknown>), ...siblings};
   }

@@ -1625,6 +1625,99 @@ describe('getContents', () => {
         result: 'success2',
       });
     });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'appends a function response part whose id is %s without prototype collision',
+      (prototypeKey) => {
+        const e0 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: 'initial-call',
+                  response: {result: 'initial'},
+                },
+              },
+            ],
+          },
+        });
+        const e1 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool2',
+                  id: prototypeKey,
+                  response: {result: 'appended'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([e0, e1]);
+
+        expect(merged.content?.parts).toHaveLength(2);
+        expect(merged.content?.parts?.[0]?.functionResponse?.id).toBe(
+          'initial-call',
+        );
+        expect(merged.content?.parts?.[1]?.functionResponse).toEqual({
+          name: 'tool2',
+          id: prototypeKey,
+          response: {result: 'appended'},
+        });
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'replaces an existing function response part whose id is %s',
+      (prototypeKey) => {
+        const e0 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: prototypeKey,
+                  response: {status: 'pending'},
+                },
+              },
+            ],
+          },
+        });
+        const e1 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: prototypeKey,
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([e0, e1]);
+
+        expect(merged.content?.parts).toHaveLength(1);
+        expect(merged.content?.parts?.[0]?.functionResponse).toEqual({
+          name: 'tool1',
+          id: prototypeKey,
+          response: {status: 'done'},
+        });
+      },
+    );
   });
 
   it('should skip tool confirmation events in getContents', () => {

@@ -63,6 +63,10 @@ const STRINGIFIED_CONSTRAINT_FIELDS = [
 /** Constraint keywords the genai `Schema` declares as numbers. */
 const NUMERIC_CONSTRAINT_FIELDS = ['maximum', 'minimum'] as const;
 
+const STRINGIFIED_CONSTRAINT_FIELD_SET: ReadonlySet<string> = new Set(
+  STRINGIFIED_CONSTRAINT_FIELDS,
+);
+
 /**
  * Formats whose accompanying `pattern` is redundant: the Zod serializer emits
  * a large generated regex next to the format, and `zodObjectToSchema` has
@@ -290,11 +294,14 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
 
     if (geminiType === Type.OBJECT) {
       geminiSchema.properties = {};
-      if (mcp.properties) {
-        for (const name in mcp.properties) {
-          geminiSchema.properties[name] = recursiveConvert(
-            mcp.properties[name],
-          );
+      if (mcp.properties && typeof mcp.properties === 'object') {
+        for (const name of Object.keys(mcp.properties)) {
+          Object.defineProperty(geminiSchema.properties, name, {
+            value: recursiveConvert(mcp.properties[name]),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
       }
       if (mcp.required) {
@@ -417,8 +424,25 @@ function convertSchemaField(field: string, value: unknown): unknown {
       ]),
     );
   }
-  if (field === 'items' && isPlainObject(value)) {
-    return openApiSchemaToGeminiSchema(value);
+  if (field === 'items') {
+    if (value === true) {
+      return {type: Type.OBJECT};
+    }
+    if (isPlainObject(value)) {
+      return openApiSchemaToGeminiSchema(value);
+    }
+    return undefined;
+  }
+  if (field === 'enum' && Array.isArray(value)) {
+    const filtered = value.filter((v) => v != null).map(String);
+    return filtered.length > 0 ? filtered : undefined;
+  }
+  if (
+    STRINGIFIED_CONSTRAINT_FIELD_SET.has(field) &&
+    typeof value === 'number' &&
+    Number.isFinite(value)
+  ) {
+    return String(value);
   }
   return value;
 }
@@ -458,8 +482,8 @@ function takeUnionBranches(
  *
  * This is the counterpart of `toGeminiSchema` for an arbitrary OpenAPI schema
  * rather than an MCP tool input schema. An OpenAPI document may carry any key
- * it likes, so a key the Gemini `Schema` does not declare is dropped instead of
- * being forwarded to a backend that rejects it.
+ * it likes, so nullish fields and keys the Gemini `Schema` does not declare are
+ * dropped instead of being forwarded to a backend that rejects them.
  *
  * `oneOf` branches are folded into `anyOf`. A `{type: 'null'}` branch is
  * removed and marks the schema `nullable`. When only one branch remains, it is
@@ -520,10 +544,13 @@ export function openApiSchemaToGeminiSchema(
   // Every key is checked against GEMINI_SCHEMA_FIELDS before it is written, so
   // the accumulated record holds only fields the Gemini `Schema` declares.
   const converted: Record<string, unknown> = {};
+  let forbidItems = false;
+  let enumHasNull = false;
   for (const [key, value] of Object.entries(source)) {
     const field = toGeminiSchemaField(key);
     if (
       value === undefined ||
+      value === null ||
       !GEMINI_SCHEMA_FIELDS.has(field) ||
       GEMINI_REJECTED_SCHEMA_FIELDS.has(field)
     ) {
@@ -537,7 +564,24 @@ export function openApiSchemaToGeminiSchema(
       }
       continue;
     }
-    converted[field] = convertSchemaField(field, value);
+    if (field === 'items' && value === false) {
+      forbidItems = true;
+      continue;
+    }
+    if (field === 'enum' && Array.isArray(value) && value.includes(null)) {
+      enumHasNull = true;
+    }
+    const convertedValue = convertSchemaField(field, value);
+    if (convertedValue !== undefined) {
+      converted[field] = convertedValue;
+    }
+  }
+  if (forbidItems) {
+    // JSON Schema `items: false` forbids any element, i.e. an empty array.
+    converted['maxItems'] = '0';
+  }
+  if (enumHasNull) {
+    converted['nullable'] = true;
   }
   if (anyOf) {
     converted['anyOf'] = anyOf;
