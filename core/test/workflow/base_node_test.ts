@@ -102,4 +102,18 @@ describe('toContent', () => {
     expect(() => toContent(circular)).not.toThrow();
     expect(typeof text(toContent(circular))).toBe('string');
   });
+
+  it('does not throw on a null-prototype object JSON cannot serialize', () => {
+    const circular: Record<string, unknown> = Object.create(null);
+    circular.self = circular;
+    expect(text(toContent(circular))).toBe('[object Object]');
+
+    const withBigInt: Record<string, unknown> = Object.create(null);
+    withBigInt.count = BigInt(42);
+    expect(text(toContent(withBigInt))).toBe('[object Object]');
+
+    const withUndefinedToJson: Record<string, unknown> = Object.create(null);
+    withUndefinedToJson.toJSON = () => undefined;
+    expect(text(toContent(withUndefinedToJson))).toBe('[object Object]');
+  });
 });

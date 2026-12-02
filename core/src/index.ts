@@ -49,7 +49,10 @@ export {
 export {DatabaseSessionService} from './sessions/database_session_service.js';
 export type {DatabaseSessionServiceOptions} from './sessions/database_session_service.js';
 export {getSessionServiceFromUri} from './sessions/registry.js';
-export {VertexAiSessionService} from './sessions/vertex_ai_session_service.js';
+export {
+  isVertexAiSessionService,
+  VertexAiSessionService,
+} from './sessions/vertex_ai_session_service.js';
 export type {
   VertexAiCreateSessionRequest,
   VertexAiSessionServiceOptions,
@@ -201,6 +204,7 @@ export {
   EVAL_SESSION_ID_PREFIX,
   EvalStatus,
   getEvaluationCriteriaOrDefault,
+  getRegisteredEvalMetrics,
   getRootAgent,
   loadEvalSetFromFile,
   LocalEvalSetResultsManager,
@@ -227,6 +231,10 @@ export type {
   EvalSetResultsManager,
   EvalSetsManager,
   InvocationEvalMetricResult,
+  ListMetricsInfoResponse,
+  MetricInfo,
+  MetricInterval,
+  MetricValueInfo,
   RunEvalRequest,
   RunEvalResult,
   RunEvalsOptions,

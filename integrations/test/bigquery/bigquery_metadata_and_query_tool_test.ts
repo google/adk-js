@@ -11,6 +11,7 @@ import {
   BigQueryClient,
   type BigQueryConnectionProperty,
   type BigQueryDryRunResult,
+  BigQueryToolConfig,
   executeSql,
   getBigQueryClient,
   getDatasetInfo,
@@ -274,6 +275,112 @@ describe('getBigQueryClient and BigQueryClient', () => {
       {maxResults: 3},
     );
     expect(rows).toEqual([{id: 0}, {id: 1}, {id: 2}]);
+  });
+
+  it('disables autoPaginate when maxResults is 0 or negative in query()', async () => {
+    const querySpy = vi.fn(
+      async (
+        _options: unknown,
+        _resultsOptions?: unknown,
+      ): Promise<[Array<Record<string, unknown>>]> => [[{id: 0}, {id: 1}]],
+    );
+    const fakeSdkClient: BigQuerySdkClient = {
+      getDatasets: async () => [[]],
+      dataset: () => ({}),
+      query: querySpy,
+      createQueryJob: async () => [
+        {
+          id: 'job-1',
+          metadata: {statistics: {query: {statementType: 'SELECT'}}},
+        },
+      ],
+    };
+    const fakeModule: BigQuerySdkModule = {
+      BigQuery: class {
+        constructor() {
+          return fakeSdkClient;
+        }
+      } as unknown as BigQuerySdkModule['BigQuery'],
+    };
+
+    const client = getBigQueryClient({
+      projectId: 'proj',
+      sdkLoader: async () => fakeModule,
+    } as InternalGetBigQueryClientOptions);
+
+    const zeroRows = await client.query({
+      query: 'SELECT id FROM tbl',
+      maxResults: 0,
+    });
+    expect(querySpy).toHaveBeenCalledWith(
+      {
+        query: 'SELECT id FROM tbl',
+        projectId: 'proj',
+        location: undefined,
+        maxResults: 0,
+      },
+      {maxResults: 0, autoPaginate: false},
+    );
+    expect(zeroRows).toEqual([]);
+
+    const negativeRows = await client.query({
+      query: 'SELECT id FROM tbl',
+      maxResults: -5,
+    });
+    expect(querySpy).toHaveBeenLastCalledWith(
+      {
+        query: 'SELECT id FROM tbl',
+        projectId: 'proj',
+        location: undefined,
+        maxResults: -5,
+      },
+      {maxResults: 0, autoPaginate: false},
+    );
+    expect(negativeRows).toEqual([]);
+  });
+
+  it('instantiates an SDK client with effective projectId when options.projectId differs in query()', async () => {
+    const capturedProjectIds: Array<unknown> = [];
+    const querySpy = vi.fn(
+      async (): Promise<[Array<Record<string, unknown>>]> => [[{ok: true}]],
+    );
+    const fakeSdkClient: BigQuerySdkClient = {
+      getDatasets: async () => [[]],
+      dataset: () => ({}),
+      query: querySpy,
+      createQueryJob: async () => [
+        {
+          id: 'job-1',
+          metadata: {statistics: {query: {statementType: 'SELECT'}}},
+        },
+      ],
+    };
+    const fakeModule: BigQuerySdkModule = {
+      BigQuery: class {
+        constructor(options?: Record<string, unknown>) {
+          capturedProjectIds.push(options?.['projectId']);
+          return fakeSdkClient;
+        }
+      } as unknown as BigQuerySdkModule['BigQuery'],
+    };
+
+    const client = getBigQueryClient({
+      projectId: 'client-proj',
+      sdkLoader: async () => fakeModule,
+    } as InternalGetBigQueryClientOptions);
+
+    const rows = await client.query({
+      query: 'SELECT 1',
+      projectId: 'override-proj',
+    });
+
+    expect(rows).toEqual([{ok: true}]);
+    expect(capturedProjectIds).toEqual(['override-proj']);
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT 1',
+      projectId: 'override-proj',
+      location: undefined,
+    });
   });
 
   it('passes getRequestHeaders-capable credentials directly as authClient', async () => {
@@ -828,6 +935,53 @@ describe('executeSql query tool', () => {
       result_is_likely_truncated: true,
     });
   });
+
+  it('respects custom config.maxQueryResultRows for maxResults and truncation flag', async () => {
+    const tenRows = Array.from({length: 10}, (_, index) => ({id: index}));
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue(tenRows);
+
+    const result = await executeSql({
+      project_id: 'my-project',
+      query: 'SELECT id FROM largeTable',
+      credentials: mockCredentials,
+      config: {maxQueryResultRows: 10},
+    });
+
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'SELECT id FROM largeTable',
+      projectId: 'my-project',
+      maxResults: 10,
+    });
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      rows: tenRows,
+      result_is_likely_truncated: true,
+    });
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])(
+    'returns ERROR when config.maxQueryResultRows is %s',
+    async (invalidRows) => {
+      const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+      const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+      const result = await executeSql({
+        project_id: 'my-project',
+        query: 'SELECT id FROM largeTable',
+        credentials: mockCredentials,
+        config: {maxQueryResultRows: invalidRows},
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: 'maxQueryResultRows must be a positive integer.',
+      });
+      expect(dryRunSpy).not.toHaveBeenCalled();
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
 
   it('caps rows at 50 and sets result_is_likely_truncated when the fake SDK returns more than 50 rows', async () => {
     const sixtyRows = Array.from({length: 60}, (_, index) => ({id: index}));
@@ -1560,6 +1714,73 @@ describe('executeSql query tool', () => {
     ]);
   });
 
+  it('creates a separate BigQuery session per projectId within the same ADK session in WriteMode.PROTECTED', async () => {
+    const sessionIdsByProject: Record<string, string> = {
+      'project-a': 'bq-session-project-a',
+      'project-b': 'bq-session-project-b',
+    };
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (opts) => {
+        if (opts.createSession) {
+          const sessionId =
+            sessionIdsByProject[opts.projectId ?? ''] ?? 'unknown-session';
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId},
+            destinationTable: {datasetId: `_anon_${sessionId}`},
+          };
+        }
+        return {
+          statementType: 'SELECT',
+        };
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([]);
+    const toolContext = createSessionToolContext('multi-project-session');
+
+    await executeSql(
+      {
+        project_id: 'project-a',
+        query: 'SELECT 1',
+        credentials: mockCredentials,
+        config: {writeMode: WriteMode.PROTECTED},
+      },
+      toolContext,
+    );
+    await executeSql(
+      {
+        project_id: 'project-b',
+        query: 'SELECT 2',
+        credentials: mockCredentials,
+        config: {writeMode: WriteMode.PROTECTED},
+      },
+      toolContext,
+    );
+    await executeSql(
+      {
+        project_id: 'project-a',
+        query: 'SELECT 3',
+        credentials: mockCredentials,
+        config: {writeMode: WriteMode.PROTECTED},
+      },
+      toolContext,
+    );
+
+    expect(dryRunSpy).toHaveBeenCalledTimes(5);
+    expect(querySpy).toHaveBeenCalledTimes(3);
+    expect(querySpy.mock.calls[0]?.[0]?.connectionProperties).toEqual([
+      {key: 'session_id', value: 'bq-session-project-a'},
+    ]);
+    expect(querySpy.mock.calls[1]?.[0]?.connectionProperties).toEqual([
+      {key: 'session_id', value: 'bq-session-project-b'},
+    ]);
+    expect(querySpy.mock.calls[2]?.[0]?.connectionProperties).toEqual([
+      {key: 'session_id', value: 'bq-session-project-a'},
+    ]);
+  });
+
   it.each([
     {modeName: 'blocked', writeMode: WriteMode.BLOCKED},
     {modeName: 'protected', writeMode: WriteMode.PROTECTED},
@@ -1625,6 +1846,32 @@ describe('executeSql query tool', () => {
       expect(capturedClientOptions?.['authClient']).toBeDefined();
     },
   );
+
+  it('preserves a __proto__ column as an own property without mutating the row prototype', async () => {
+    const rawRow: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"id":1}',
+    );
+    vi.spyOn(BigQueryClient.prototype, 'query').mockResolvedValue([rawRow]);
+
+    const result = await executeSql({
+      project_id: 'my_project',
+      query: 'SELECT 1 AS `__proto__`, 1 AS id',
+      credentials: mockCredentials,
+    });
+
+    expect(result.status).toBe('SUCCESS');
+    if (result.status !== 'SUCCESS') {
+      throw new Error(`Expected SUCCESS, got ${result.status}`);
+    }
+    expect(result.rows).toHaveLength(1);
+    const row = result.rows[0];
+    expect(Object.getPrototypeOf(row)).toBe(Object.prototype);
+    expect(Object.hasOwn(row, '__proto__')).toBe(true);
+    expect(row['__proto__']).toEqual({polluted: true});
+    expect(row['id']).toBe(1);
+    expect('polluted' in row).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
 });
 
 describe('getExecuteSql and getExecuteSqlDescription', () => {
@@ -1672,6 +1919,35 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       'Only temporary tables can be created, inserted into or deleted.',
     );
   });
+
+  it('interpolates custom maxQueryResultRows in getExecuteSqlDescription', () => {
+    expect(getExecuteSqlDescription()).toContain(
+      'At most 50 rows are returned.',
+    );
+    expect(getExecuteSqlDescription({maxQueryResultRows: 1})).toContain(
+      'At most 1 row is returned.',
+    );
+    const customAllowedDesc = getExecuteSqlDescription(
+      new BigQueryToolConfig({
+        writeMode: WriteMode.ALLOWED,
+        maxQueryResultRows: 25,
+      }),
+    );
+    expect(customAllowedDesc).toContain('At most 25 rows are returned.');
+    expect(customAllowedDesc).toContain('CREATE TABLE');
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])(
+    'throws RangeError in getExecuteSqlDescription when maxQueryResultRows is %s',
+    (invalidRows) => {
+      expect(() =>
+        getExecuteSqlDescription({maxQueryResultRows: invalidRows}),
+      ).toThrow(RangeError);
+      expect(() =>
+        getExecuteSqlDescription({maxQueryResultRows: invalidRows}),
+      ).toThrow('maxQueryResultRows must be a positive integer.');
+    },
+  );
 
   it('enforces bound config precedence over args.config in getExecuteSql', async () => {
     const dryRunSpy = vi

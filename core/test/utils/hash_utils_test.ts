@@ -4,8 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {createHash} from 'node:crypto';
 import {describe, expect, it} from 'vitest';
-import {stableHash, stableStringify} from '../../src/utils/hash_utils.js';
+import {
+  sha256Hex,
+  stableHash,
+  stableStringify,
+} from '../../src/utils/hash_utils.js';
 
 describe('stableStringify', () => {
   it('sorts top-level keys, so assignment order does not matter', () => {
@@ -41,6 +46,17 @@ describe('stableStringify', () => {
     expect(stableStringify(undefined)).toBe('undefined');
     expect(stableStringify(() => 1)).toBe('undefined');
   });
+
+  it('preserves __proto__, constructor, and toString keys in sorted output without polluting prototypes', () => {
+    const input: unknown = JSON.parse(
+      '{"toString": 2, "a": 3, "__proto__": {"polluted": true}, "constructor": 1}',
+    );
+
+    expect(stableStringify(input)).toBe(
+      '{"__proto__":{"polluted":true},"a":3,"constructor":1,"toString":2}',
+    );
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
 });
 
 describe('stableHash', () => {
@@ -64,5 +80,54 @@ describe('stableHash', () => {
 
   it('does not throw on a value JSON cannot represent', () => {
     expect(stableHash(undefined)).toMatch(/^[0-9a-f]+$/);
+  });
+
+  it('hashes __proto__, constructor, and toString keys consistently without colliding with objects lacking __proto__', () => {
+    const first: unknown = JSON.parse(
+      '{"__proto__": {"polluted": true}, "constructor": 1, "toString": 2, "a": 3}',
+    );
+    const second: unknown = JSON.parse(
+      '{"a": 3, "toString": 2, "constructor": 1, "__proto__": {"polluted": true}}',
+    );
+    const withoutProto: unknown = JSON.parse(
+      '{"constructor": 1, "toString": 2, "a": 3}',
+    );
+
+    expect(stableHash(first)).toBe(stableHash(second));
+    expect(stableHash(first)).not.toBe(stableHash(withoutProto));
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+});
+
+describe('sha256Hex', () => {
+  it.each([
+    [
+      'empty string',
+      '',
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    ],
+    [
+      'short ASCII vector',
+      'abc',
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    ],
+    [
+      '448-bit padding boundary (56 ASCII bytes)',
+      'abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq',
+      '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1',
+    ],
+  ])('matches FIPS 180-4 test vector for %s', (_label, input, expected) => {
+    expect(sha256Hex(input)).toBe(expected);
+  });
+
+  it.each([
+    ['55-byte boundary', 'a'.repeat(55)],
+    ['64-byte single block', 'a'.repeat(64)],
+    ['65-byte multi-block', 'a'.repeat(65)],
+    ['multi-block UTF-8', '€🔑'.repeat(30)],
+  ])('matches Node crypto SHA-256 on %s', (_label, input) => {
+    const expected = createHash('sha256').update(input, 'utf8').digest('hex');
+    expect(sha256Hex(input)).toBe(expected);
+    expect(sha256Hex(input)).toMatch(/^[0-9a-f]{64}$/);
   });
 });

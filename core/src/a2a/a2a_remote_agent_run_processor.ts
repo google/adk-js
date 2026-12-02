@@ -155,10 +155,10 @@ export class A2ARemoteAgentRunProcessor {
     }
 
     if (event.customMetadata) {
-      if (!agg.customMeta) {
-        agg.customMeta = {};
-      }
-      Object.assign(agg.customMeta, event.customMetadata);
+      const customMeta: Record<string, unknown> =
+        agg.customMeta ?? Object.create(null);
+      agg.customMeta = customMeta;
+      Object.assign(customMeta, event.customMetadata);
     }
 
     if (event.groundingMetadata) {

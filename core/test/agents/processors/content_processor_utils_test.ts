@@ -429,6 +429,133 @@ describe('getContents', () => {
     );
   });
 
+  it('removes intermediate events when matching one response out of multiple function calls', () => {
+    const callEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'myAgent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'func-123',
+              name: 'testFunction',
+              args: {param: 'value1'},
+            },
+          },
+          {
+            functionCall: {
+              id: 'func-456',
+              name: 'testFunction2',
+              args: {param: 'value2'},
+            },
+          },
+        ],
+      },
+    });
+    const intermediateEvent = createEvent({
+      invocationId: 'inv-2',
+      author: 'myAgent',
+      content: {
+        role: 'model',
+        parts: [{text: 'Processing...'}],
+      },
+    });
+    const responseEvent = createEvent({
+      invocationId: 'inv-3',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'func-123',
+              name: 'testFunction',
+              response: {result: 'success'},
+            },
+          },
+        ],
+      },
+    });
+
+    const contents = getContents(
+      [callEvent, intermediateEvent, responseEvent],
+      'myAgent',
+    );
+
+    expect(contents).toHaveLength(2);
+    expect(contents[0].parts?.map((p) => p.functionCall?.id)).toEqual([
+      'func-123',
+      'func-456',
+    ]);
+    expect(contents[1].parts?.map((p) => p.functionResponse?.id)).toEqual([
+      'func-123',
+    ]);
+  });
+
+  it('throws subset error when latest response mixes a matching id with an unknown id across multiple calls', () => {
+    const callEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'myAgent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'func-123',
+              name: 'testFunction',
+              args: {param: 'value1'},
+            },
+          },
+          {
+            functionCall: {
+              id: 'func-456',
+              name: 'testFunction2',
+              args: {param: 'value2'},
+            },
+          },
+        ],
+      },
+    });
+    const intermediateEvent = createEvent({
+      invocationId: 'inv-2',
+      author: 'myAgent',
+      content: {
+        role: 'model',
+        parts: [{text: 'Processing...'}],
+      },
+    });
+    const responseEvent = createEvent({
+      invocationId: 'inv-3',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'func-123',
+              name: 'testFunction',
+              response: {result: 'success'},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'func-789',
+              name: 'testFunction3',
+              response: {result: 'other'},
+            },
+          },
+        ],
+      },
+    });
+
+    expect(() =>
+      getContents([callEvent, intermediateEvent, responseEvent], 'myAgent'),
+    ).toThrowError(
+      'Last response event should only contain the responses for the function calls in the same function call event.',
+    );
+  });
+
   it('should handle empty events list gracefully', () => {
     const contents = getContents([], 'my_agent');
     expect(contents).toEqual([]);
@@ -1498,6 +1625,150 @@ describe('getContents', () => {
         result: 'success2',
       });
     });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'appends a function response part whose id is %s without prototype collision',
+      (prototypeKey) => {
+        const e0 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: 'initial-call',
+                  response: {result: 'initial'},
+                },
+              },
+            ],
+          },
+        });
+        const e1 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool2',
+                  id: prototypeKey,
+                  response: {result: 'appended'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([e0, e1]);
+
+        expect(merged.content?.parts).toHaveLength(2);
+        expect(merged.content?.parts?.[0]?.functionResponse?.id).toBe(
+          'initial-call',
+        );
+        expect(merged.content?.parts?.[1]?.functionResponse).toEqual({
+          name: 'tool2',
+          id: prototypeKey,
+          response: {result: 'appended'},
+        });
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'replaces an existing function response part whose id is %s',
+      (prototypeKey) => {
+        const e0 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: prototypeKey,
+                  response: {status: 'pending'},
+                },
+              },
+            ],
+          },
+        });
+        const e1 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: prototypeKey,
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([e0, e1]);
+
+        expect(merged.content?.parts).toHaveLength(1);
+        expect(merged.content?.parts?.[0]?.functionResponse).toEqual({
+          name: 'tool1',
+          id: prototypeKey,
+          response: {status: 'done'},
+        });
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'replaces resumed functionResponse parts when id is %s without polluting Object.prototype',
+      (functionCallId) => {
+        const preAuthResponse = createEvent({
+          author: 'myAgent',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: functionCallId,
+                  name: 'authTool',
+                  response: {status: 'auth_required'},
+                },
+              },
+            ],
+          },
+        });
+        const resumedResponse = createEvent({
+          author: 'myAgent',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: functionCallId,
+                  name: 'authTool',
+                  response: {status: 'ok', result: 'resumed-value'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([
+          preAuthResponse,
+          resumedResponse,
+        ]);
+
+        expect(merged.content?.parts).toHaveLength(1);
+        expect(merged.content?.parts?.[0]?.functionResponse).toEqual({
+          id: functionCallId,
+          name: 'authTool',
+          response: {status: 'ok', result: 'resumed-value'},
+        });
+        expect(
+          Object.getOwnPropertyDescriptor(Object.prototype, '0'),
+        ).toBeUndefined();
+      },
+    );
   });
 
   it('should skip tool confirmation events in getContents', () => {

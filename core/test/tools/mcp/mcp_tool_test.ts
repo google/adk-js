@@ -19,6 +19,7 @@ import {
   MCPSessionManager,
   MCPTool,
   MCPToolOptions,
+  tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -490,7 +491,7 @@ describe('MCPTool', () => {
       vi.spyOn(logger, 'error').mockImplementation(() => {});
       const toolContext = createToolContext({
         state: {
-          'temp:mcp-oauth2-key': {
+          [tempInternalStateKey('auth_mcp-oauth2-key')]: {
             authType: AuthCredentialTypes.OAUTH2,
             oauth2: {clientId: 'client-id'},
             http: {scheme: 'bearer', credentials: {token: 'unrelated-token'}},
@@ -563,7 +564,7 @@ describe('MCPTool', () => {
       const {sessionManager, mcpSessionManager} = createMocks();
       const toolContext = createToolContext({
         state: {
-          'temp:mcp-test-key': {
+          [tempInternalStateKey('auth_mcp-test-key')]: {
             authType: AuthCredentialTypes.HTTP,
             http: {scheme: 'bearer', additionalHeaders: {'X-Tenant': 't-1'}},
           },

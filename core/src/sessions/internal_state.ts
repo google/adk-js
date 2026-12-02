@@ -1,0 +1,236 @@
+/**
+ * @license
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * Session state keys reserved for ADK internal use and caller state validation.
+ */
+
+import {InputValidationError} from '../errors/input_validation_error.js';
+import {logger} from '../utils/logger.js';
+
+/**
+ * Prefix of session state keys that only ADK code may write or read.
+ *
+ * Keys whose base name (after an optional `app:`, `user:`, or `temp:` scope
+ * prefix) starts with this prefix are stripped from caller-supplied state on
+ * ingress and redacted from sessions and events on egress.
+ */
+export const INTERNAL_STATE_PREFIX = '__adk_internal_';
+
+const SCOPE_PREFIXES = ['app:', 'user:', 'temp:'] as const;
+
+const DANGEROUS_PROTOTYPE_KEYS = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+const MAX_LOGGED_DROPPED_KEYS = 20;
+
+/**
+ * Formats a bounded, sorted preview of dropped state keys for logging.
+ */
+export function formatDroppedKeysPreview(keys: readonly string[]): string {
+  const sorted = [...keys].sort();
+  if (sorted.length <= MAX_LOGGED_DROPPED_KEYS) {
+    return JSON.stringify(sorted);
+  }
+  const preview = sorted.slice(0, MAX_LOGGED_DROPPED_KEYS);
+  return `${JSON.stringify(preview)} (+${sorted.length - MAX_LOGGED_DROPPED_KEYS} more, ${sorted.length} total)`;
+}
+
+function stripScopePrefix(key: string): string {
+  for (const prefix of SCOPE_PREFIXES) {
+    if (key.startsWith(prefix)) {
+      return key.slice(prefix.length);
+    }
+  }
+  return key;
+}
+
+function isStateRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isStateRecord(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertNoNestedProtoKeys(
+  rootValues: Iterable<unknown>,
+  fieldName: string,
+  seen: WeakSet<object>,
+): void {
+  const stack: object[] = [];
+  for (const value of rootValues) {
+    if (typeof value === 'object' && value !== null) {
+      stack.push(value);
+    }
+  }
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+
+    if (Object.hasOwn(current, '__proto__')) {
+      throw new InputValidationError(
+        `${fieldName} contains disallowed nested key ${JSON.stringify('__proto__')}.`,
+      );
+    }
+
+    if (!Array.isArray(current) && !isPlainObject(current)) {
+      continue;
+    }
+
+    for (const child of Object.values(current)) {
+      if (typeof child === 'object' && child !== null) {
+        stack.push(child);
+      }
+    }
+  }
+}
+
+/**
+ * Returns whether `key` belongs to the ADK-internal session state namespace,
+ * stripping one optional leading `app:`, `user:`, or `temp:` scope prefix.
+ */
+export function isInternalStateKey(key: string): boolean {
+  return stripScopePrefix(key).startsWith(INTERNAL_STATE_PREFIX);
+}
+
+/**
+ * Builds an ADK-internal session state key with {@link INTERNAL_STATE_PREFIX}.
+ */
+export function internalStateKey(name: string): string {
+  return `${INTERNAL_STATE_PREFIX}${name}`;
+}
+
+/**
+ * Builds a temporary (`temp:`) ADK-internal session state key.
+ */
+export function tempInternalStateKey(name: string): string {
+  return `temp:${INTERNAL_STATE_PREFIX}${name}`;
+}
+
+/**
+ * Returns a null-prototype shallow copy of `state` without ADK-internal keys.
+ *
+ * Use at ingress boundaries where callers supply initial session state. Dropped
+ * keys are logged at debug level.
+ */
+export function withoutInternalState(
+  state: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!isStateRecord(state)) {
+    return undefined;
+  }
+  const kept: Record<string, unknown> = Object.create(null);
+  const dropped: string[] = [];
+  for (const [key, value] of Object.entries(state)) {
+    if (isInternalStateKey(key)) {
+      dropped.push(key);
+    } else {
+      kept[key] = value;
+    }
+  }
+  if (dropped.length > 0) {
+    logger.debug(
+      `Dropping ADK-internal session state keys: ${formatDroppedKeysPreview(dropped)}`,
+    );
+  }
+  return kept;
+}
+
+/**
+ * Defines `key` as an own data property on `target` so setting `'__proto__'`
+ * on a plain object does not invoke the inherited `Object.prototype.__proto__`
+ * setter and re-parent `target`.
+ */
+export function defineStateProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Returns a plain-object shallow copy of `state` without ADK-internal keys.
+ *
+ * Use at egress boundaries where sessions, events, or evaluation snapshots
+ * leave ADK. Removal there is routine, so nothing is logged.
+ */
+export function publicState(
+  state: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!isStateRecord(state)) {
+    return out;
+  }
+  for (const [key, value] of Object.entries(state)) {
+    if (!isInternalStateKey(key)) {
+      defineStateProperty(out, key, value);
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns whether `key` is safe for an untrusted caller to set in session
+ * state, rejecting scoped (`app:`, `user:`, `temp:`), ADK-internal, and
+ * prototype-polluting keys.
+ */
+export function isCallerAllowedStateKey(key: string): boolean {
+  if (SCOPE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+    return false;
+  }
+  if (isInternalStateKey(key)) {
+    return false;
+  }
+  return !DANGEROUS_PROTOTYPE_KEYS.has(key);
+}
+
+/**
+ * Validates that `state` is a plain object whose top-level keys are allowed for
+ * untrusted callers and that contains no nested own `__proto__` properties.
+ *
+ * @throws {InputValidationError} When `state` is not a plain object or contains
+ *     a disallowed top-level key or nested own `__proto__` key.
+ */
+export function assertCallerAllowedStateKeys(
+  state: unknown,
+  fieldName: string,
+): void {
+  if (!isPlainObject(state)) {
+    throw new InputValidationError(`${fieldName} must be a plain object.`);
+  }
+  if (Object.hasOwn(state, '__proto__')) {
+    throw new InputValidationError(
+      `${fieldName} contains disallowed state key ${JSON.stringify('__proto__')}.`,
+    );
+  }
+  for (const key of Object.keys(state)) {
+    if (!isCallerAllowedStateKey(key)) {
+      throw new InputValidationError(
+        `${fieldName} contains disallowed state key ${JSON.stringify(key)}.`,
+      );
+    }
+  }
+  const seen = new WeakSet<object>([state]);
+  assertNoNestedProtoKeys(Object.values(state), fieldName, seen);
+}

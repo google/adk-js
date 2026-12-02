@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Event} from '../events/event.js';
+import {Event, getFunctionResponses} from '../events/event.js';
 
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
@@ -77,9 +77,15 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
 
     while (iteration < this.maxIterations) {
       for (const subAgent of this.subAgents) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
         let shouldExit = false;
         for await (const event of subAgent.runAsync(context)) {
-          if (context.abortSignal?.aborted) {
+          if (
+            context.abortSignal?.aborted &&
+            getFunctionResponses(event).length === 0
+          ) {
             return;
           }
 
@@ -90,7 +96,7 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
           }
         }
 
-        if (shouldExit) {
+        if (shouldExit || context.abortSignal?.aborted) {
           return;
         }
       }

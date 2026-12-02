@@ -12,7 +12,6 @@ const ADK_LABEL = 'google-adk';
 const LANGUAGE_LABEL = 'gl-typescript';
 const AGENT_ENGINE_TELEMETRY_TAG = 'remote_reasoning_engine';
 const AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME = 'GOOGLE_CLOUD_AGENT_ENGINE_ID';
-const TRACKING_HEADER_NAMES = ['x-goog-api-client', 'user-agent'] as const;
 
 /**
  * The header shapes that `fetch` accepts. This matches the DOM library's
@@ -46,7 +45,7 @@ export function parseUserAgent(userAgent: string): string {
   return 'Browser';
 }
 
-function _getDefaultLabels(): string[] {
+function getDefaultLabels(): string[] {
   let frameworkLabel = `${ADK_LABEL}/${version}`;
 
   if (!isBrowser() && process.env[AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME]) {
@@ -60,6 +59,16 @@ function _getDefaultLabels(): string[] {
 
   const languageLabel = `${LANGUAGE_LABEL}/${languageLabelDetail}`;
   return [frameworkLabel, languageLabel];
+}
+
+/**
+ * Returns the client label for calls made by a classifier, such as `'llm'`.
+ *
+ * @param kind Identifier for the classifier implementation.
+ * @return The formatted classifier client label token.
+ */
+export function classifierClientLabel(kind: string): string {
+  return `google-adk-classifier/${version}+${kind}`;
 }
 
 /**
@@ -82,10 +91,28 @@ export function runWithClientLabel<R>(
 }
 
 /**
+ * Runs `callback` with `clientLabel` unless an outer client label is already
+ * active in the current async context.
+ *
+ * @param clientLabel The fallback client label to apply when none is active.
+ * @param callback The callback function to execute.
+ * @return The result of the callback.
+ */
+export function runWithDefaultClientLabel<R>(
+  clientLabel: string,
+  callback: () => R,
+): R {
+  if (clientLabelLocalStorage.getStore() !== undefined) {
+    return callback();
+  }
+  return runWithClientLabel(clientLabel, callback);
+}
+
+/**
  * Returns the current list of client labels that can be added to HTTP Headers.
  */
 export function getClientLabels(): string[] {
-  const labels = _getDefaultLabels();
+  const labels = getDefaultLabels();
   const contextLabel = clientLabelLocalStorage.getStore();
   if (contextLabel) {
     labels.push(contextLabel);
@@ -105,10 +132,6 @@ export function getTrackingHeaders(): Record<string, string> {
     'x-goog-api-client': headerValue,
     'user-agent': headerValue,
   };
-}
-
-function isTrackingHeaderName(name: string): boolean {
-  return TRACKING_HEADER_NAMES.some((trackingName) => trackingName === name);
 }
 
 function isHeaders(
@@ -157,18 +180,33 @@ export function headerEntries(headers?: HeadersInput): Array<[string, string]> {
  * The input is never mutated.
  *
  * @param headers The caller's headers, in any `HeadersInit` shape.
+ * @param trackingHeaders Base tracking headers to merge first; defaults to
+ *     {@link getTrackingHeaders}.
  * @return A new plain object with the merged headers.
  */
 export function mergeTrackingHeaders(
   headers?: HeadersInput,
+  trackingHeaders: Record<string, string> = getTrackingHeaders(),
 ): Record<string, string> {
+  const normalizedTrackingHeaders = new Map<string, string[]>();
+  for (const [name, trackingValue] of Object.entries(trackingHeaders)) {
+    const lowerName = name.toLowerCase();
+    const tokens = normalizedTrackingHeaders.get(lowerName) ?? [];
+    for (const token of trackingValue.split(/\s+/)) {
+      if (token && !tokens.includes(token)) {
+        tokens.push(token);
+      }
+    }
+    normalizedTrackingHeaders.set(lowerName, tokens);
+  }
+
   const otherHeaders = new Headers();
   const originalNames = new Map<string, string>();
   const callerValues = new Map<string, string[]>();
 
   for (const [name, value] of headerEntries(headers)) {
     const lowerName = name.toLowerCase();
-    if (isTrackingHeaderName(lowerName)) {
+    if (normalizedTrackingHeaders.has(lowerName)) {
       callerValues.set(lowerName, [
         ...(callerValues.get(lowerName) ?? []),
         value,
@@ -193,8 +231,8 @@ export function mergeTrackingHeaders(
 
   const merged = Object.fromEntries(mergedEntries) as Record<string, string>;
 
-  for (const [name, trackingValue] of Object.entries(getTrackingHeaders())) {
-    const tokens = trackingValue.split(' ');
+  for (const [name, baseTokens] of normalizedTrackingHeaders) {
+    const tokens = [...baseTokens];
     for (const value of callerValues.get(name) ?? []) {
       for (const token of value.split(/\s+/)) {
         if (token && !tokens.includes(token)) {
