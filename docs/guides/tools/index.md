@@ -4,8 +4,10 @@ Tools in the Agent Development Kit expose TypeScript functions, child agents, ex
 
 The `tools` subsystem provides core abstractions, ecosystem adapters, built-in model tools, and specialized tool families:
 
-- `BaseTool`, `BaseAuthenticatedTool`, and `BaseToolset` - Abstract contracts for individual tools, credential-resolving tools, and dynamic collections of tools passed in an `LlmAgent` `tools` array.
+- `BaseTool`, `BaseAuthenticatedTool`, and `BaseToolset` - Abstract contracts for individual tools, credential-resolving tools, and dynamic collections of tools passed in an `LlmAgent` `tools` array (supporting `toolNamePrefix` via `getToolsWithPrefix` and a default no-op `close()`).
 - `FunctionTool`, `AuthenticatedFunctionTool`, and `LongRunningFunctionTool` - Wrap synchronous, asynchronous, or async-generator TypeScript functions with Zod or `@google/genai` `Schema` declarations, optional `response` schemas, `CredentialManager` authentication, human-in-the-loop `requireConfirmation`, and live streaming via `_callLive`.
+- `GoogleTool`, `BaseGoogleCredentialsConfig`, and `GoogleCredentialsManager` - Provide reusable Google OAuth2 / auth-client credential resolution, token caching, and tool-level `credentials` and `settings` injection while stripping internal configuration parameters from model declarations.
+- `SetModelResponseTool` - Internal tool attached for `outputSchema` agents paired with other tools when the model cannot combine native `responseSchema` with function calling, validating structured arguments and writing `EventActions.setModelResponse`.
 - `AgentTool` - Wraps any `BaseAgent` as a callable tool, validating arguments and outputs against `inputSchema` and `outputSchema` when wrapping an `LlmAgent` and forwarding session state and artifacts.
 - `ToolContext` and `Context` - Provide tool callbacks with access to session `state`, `EventActions` mutations, `saveArtifact` and `loadArtifact`, `searchMemory`, credential exchange, and tool confirmation.
 - `ToolboxToolset` - Adapt Google GenAI Toolbox toolsets into ADK tools.
@@ -135,6 +137,20 @@ The `AgentToolConfig` interface configures `new AgentTool(config)`.
 | `skipSummarization` | `boolean`   | `false`  | Configures whether summarization of the child agent output is skipped.                         |
 
 When `agent` is an `LlmAgent` with `inputSchema`, `AgentTool` uses that schema as its parameter declaration, validates tool arguments with `parseWithSchema`, and strips `null` and `undefined` fields before running the child agent. When `agent` also defines `outputSchema`, `AgentTool` parses the final text response as JSON, validates it against `outputSchema`, and strips `null` and `undefined` fields.
+
+### `BaseToolsetOptions` and Tool Name Prefixing
+
+`BaseToolset` accepts either `(toolFilter, prefix?, toolNamePrefix?)` or a `BaseToolsetOptions` object (`{toolFilter, prefix, toolNamePrefix}`), provides a default no-op `close()`, and exposes `getToolsWithPrefix(context)` to wrap returned tools in non-mutating `Proxy` instances prefixed with `${toolNamePrefix}_` without altering the underlying tool instances.
+
+### `GoogleTool` and `BaseGoogleCredentialsConfig`
+
+`GoogleTool` extends `FunctionTool` with `credentialsConfig` (`BaseGoogleCredentialsConfig`) and `toolSettings`. `BaseGoogleCredentialsConfig` accepts one of `credentials` (`GoogleOAuthCredentials` or a `GoogleAuthClient` such as `JWT`, `OAuth2Client`, or `GoogleAuth`), `externalAccessTokenKey`, or `clientId` and `clientSecret`, together with an optional `tokenCacheKey` that defaults to `GOOGLE_TOKEN_CACHE_KEY` (`internalStateKey('google_token_cache')`). `tokenCacheKey` requires an ADK-internal state key (`internalStateKey(...)`, `user:__adk_internal_...`, or `temp:__adk_internal_...`) so cached tokens remain user-scoped and redacted on egress while rejecting `app:`-prefixed keys, non-internal keys, non-strings, empty or whitespace-only strings, and prototype keys (`'__proto__'`, `'constructor'`, `'prototype'`).
+
+Before executing the callback, `GoogleCredentialsManager` resolves credentials from pre-configured Google OAuth2 or auth-client instances, `externalAccessTokenKey`, cached tokens at `tokenCacheKey`, or interactive OAuth2 authorization code exchange. `fromAuthorizedUserInfo` pins `tokenUri` to `https://oauth2.googleapis.com/token` rather than trusting serialized `token_uri`, while `GoogleOAuthCredentialsImpl.refresh()` validates `tokenUri` and omits `client_secret` from `toJson()`. `GoogleTool` hides `credentials` and `settings` from model declarations, confirmation checks, and schema parsing, checks `abortSignal` before confirmation, injects resolved credentials and settings into `execute` only after validation passes, rethrows cancellations, and maps operational errors to `{status: 'ERROR', error_details}`.
+
+### `SetModelResponseTool` (`SET_MODEL_RESPONSE_TOOL_NAME`)
+
+When an `LlmAgent` configures `outputSchema` together with function tools (or active transfer targets via `AgentTransferLlmRequestProcessor`) during a non-live, non-CFC invocation on a model that cannot combine native `responseSchema` with tools, `LlmAgent` attaches `SetModelResponseTool` (`'set_model_response'`). The tool converts Zod, `@google/genai` `Schema`, or plain JSON Schema definitions into a `FunctionDeclaration` (wrapping array-of-object schemas under `items` and primitive/record/other schemas under `response`), strips optional nullish fields before parsing, stores validated outputs in `toolContext.actions.setModelResponse`, and returns actionable validation feedback to the model if parsing fails.
 
 ### `ToolboxToolsetOptions`
 
@@ -275,7 +291,7 @@ export const asyncToolboxToolset = new ToolboxToolset({
 
 ## Related samples
 
-- [`samples/tools/`](../../../samples/tools/README.md) - Runnable tool samples covering `FunctionTool` with `response` schema and `_callLive` streaming, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `LongRunningFunctionTool`, `AgentTool` with `inputSchema` and `outputSchema`, `ExitLoopTool`, `ToolboxToolset`, `ToolContext` state and artifact operations, retrieval tools, OpenAPI toolsets, and API Hub toolsets.
+- [`samples/tools/`](../../../samples/tools/README.md) - Runnable tool samples covering `FunctionTool` with `response` schema and `_callLive` streaming, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool` with `BaseGoogleCredentialsConfig`, `SetModelResponseTool`, `BaseToolset.getToolsWithPrefix`, `LongRunningFunctionTool`, `AgentTool` with `inputSchema` and `outputSchema`, `ExitLoopTool`, `ToolboxToolset`, `ToolContext` state and artifact operations, retrieval tools, OpenAPI toolsets, and API Hub toolsets.
 
 ## Related guides
 

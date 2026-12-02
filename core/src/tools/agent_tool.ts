@@ -34,6 +34,7 @@ import {State} from '../sessions/state.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
 import {ForwardingArtifactService} from './forwarding_artifact_service.js';
 
+import {Aclosing} from '../utils/context_utils.js';
 import {parseWithSchema} from '../utils/schema.js';
 import {isZodSchema} from '../utils/simple_zod_to_json.js';
 
@@ -435,14 +436,16 @@ export class AgentTool extends BaseTool {
     }
 
     let lastEvent: Event | undefined;
-    for await (const event of runner.runAsync({
-      userId: session.userId,
-      sessionId: session.id,
-      newMessage: content,
-      stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
-      allowAppStateDelta: true,
-      abortSignal: toolContext.abortSignal,
-    })) {
+    for await (const event of new Aclosing(
+      runner.runAsync({
+        userId: session.userId,
+        sessionId: session.id,
+        newMessage: content,
+        stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
+        allowAppStateDelta: true,
+        abortSignal: toolContext.abortSignal,
+      }),
+    )) {
       if (toolContext.abortSignal?.aborted) {
         return;
       }

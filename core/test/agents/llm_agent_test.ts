@@ -33,6 +33,7 @@ import {
   INTERACTIONS_REQUEST_PROCESSOR,
   internalStateKey,
   InvocationContext,
+  isFinalResponse,
   LiveRequestQueue,
   LlmAgent,
   LlmRequest,
@@ -1441,15 +1442,41 @@ describe('LlmAgent long running tool termination', () => {
     expect(lastEvent.content).toBeUndefined();
     expect(lastEvent.actions.skipSummarization).toBe(true);
   });
+});
 
+describe('LlmAgent trailing empty chunk continuation', () => {
   it('should keep running the step loop after a trailing empty chunk with default actions', async () => {
     const model = new CountingMockLlm([
-      [startJobCall, {content: {role: 'model'}}],
-      [secondTurnText],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{functionCall: {name: 'startJob', args: {}, id: 'call_1'}}],
+          },
+        },
+        {content: {role: 'model'}},
+      ],
+      [{content: {role: 'model', parts: [{text: 'second turn'}]}}],
     ]);
+    const regularStartJob = new FunctionTool({
+      name: 'startJob',
+      description: 'starts a background job',
+      execute: async () => ({started: true}),
+    });
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model,
+      tools: [regularStartJob],
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv_123',
+      session: createSession({id: 'sess_123', appName: 'test_app'}),
+      agent,
+      pluginManager: new PluginManager(),
+    });
 
     const events: Event[] = [];
-    for await (const event of runAgent(model, createStartJobTool())) {
+    for await (const event of agent.runAsync(invocationContext)) {
       events.push(event);
     }
 
@@ -4851,5 +4878,644 @@ describe('LlmAgent outputKey internal state guard and null-prototype toolsDict',
       // drain
     }
     expect(liveToolsDictProto).toBeNull();
+  });
+
+  describe('toolNamePrefix, SetModelResponseTool, and termination handling', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('resolves toolsets with toolNamePrefix via getToolsWithPrefix', async () => {
+      class MathToolset extends BaseToolset {
+        constructor(toolNamePrefix: string) {
+          super({toolNamePrefix});
+        }
+        override async getTools(): Promise<BaseTool[]> {
+          return [
+            new FunctionTool({
+              name: 'doubleValue',
+              description: 'Doubles a number',
+              parameters: z4.object({value: z4.number()}),
+              execute: async ({value}) => ({doubled: value * 2}),
+            }),
+          ];
+        }
+      }
+
+      const model = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-double',
+                    name: 'math_doubleValue',
+                    args: {value: 7},
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        [{content: {role: 'model', parts: [{text: '14'}]}}],
+      ]);
+
+      const agent = new LlmAgent({
+        name: 'prefixedAgent',
+        model,
+        tools: [new MathToolset('math')],
+      });
+      const session = createSession({id: 'sess-pref', appName: 'test-app'});
+      const context = new InvocationContext({
+        invocationId: 'inv-pref',
+        session,
+        agent,
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(context)) {
+        events.push(event);
+      }
+
+      const fnResponse = events.flatMap(getFunctionResponses)[0];
+      expect(fnResponse?.name).toBe('math_doubleValue');
+      expect(fnResponse?.response).toEqual({doubled: 14});
+      expect(events.at(-1)?.content?.parts?.[0]?.text).toBe('14');
+    });
+
+    it('runs SetModelResponseTool, strips optional nulls, preserves transformed stateDelta, and halts even after trailing metadata chunk', async () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+      const weatherTool = new FunctionTool({
+        name: 'getWeather',
+        description: 'Gets weather',
+        execute: async () => ({tempC: 22}),
+      });
+      const outputSchema = z4.object({
+        summary: z4.string(),
+        note: z4.string().optional(),
+        count: z4.string().transform(Number),
+      });
+
+      const model = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-smr-ok',
+                    name: 'set_model_response',
+                    args: {
+                      summary: 'Sunny',
+                      note: null,
+                      count: '12',
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model'}},
+        ],
+        [{content: {role: 'model', parts: [{text: 'unexpected second turn'}]}}],
+      ]);
+
+      const agent = new LlmAgent({
+        name: 'structuredAgent',
+        model,
+        tools: [weatherTool],
+        outputSchema,
+        outputKey: 'structuredResult',
+      });
+      const session = createSession({id: 'sess-smr-ok', appName: 'test-app'});
+      const context = new InvocationContext({
+        invocationId: 'inv-smr-ok',
+        session,
+        agent,
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(context)) {
+        events.push(event);
+      }
+
+      expect(model.callCount).toBe(1);
+      const finalEvent = events.find(
+        (event) =>
+          isFinalResponse(event) &&
+          event.actions.setModelResponse !== undefined,
+      );
+      expect(finalEvent).toBeDefined();
+      expect(finalEvent?.actions.setModelResponse).toEqual({
+        summary: 'Sunny',
+        count: 12,
+      });
+      expect(finalEvent?.actions.stateDelta['structuredResult']).toEqual({
+        summary: 'Sunny',
+        count: 12,
+      });
+      expect(JSON.parse(finalEvent?.content?.parts?.[0]?.text ?? '{}')).toEqual(
+        {
+          summary: 'Sunny',
+          count: 12,
+        },
+      );
+    });
+
+    it('completes without false retries when outputSchema declares an error field', async () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+      const helperTool = new FunctionTool({
+        name: 'helperTool',
+        description: 'Helper',
+        execute: async () => 'ok',
+      });
+      const outputSchema = z4.object({
+        error: z4.string(),
+        code: z4.number(),
+      });
+
+      const model = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-smr-err-prop',
+                    name: 'set_model_response',
+                    args: {error: 'none', code: 0},
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        [{content: {role: 'model', parts: [{text: 'unexpected retry'}]}}],
+      ]);
+
+      const agent = new LlmAgent({
+        name: 'errorFieldAgent',
+        model,
+        tools: [helperTool],
+        outputSchema,
+        outputKey: 'structuredOutcome',
+      });
+
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-smr-err-prop',
+          session: createSession({
+            id: 'sess-smr-err-prop',
+            appName: 'test-app',
+          }),
+          agent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        events.push(event);
+      }
+
+      expect(model.callCount).toBe(1);
+      expect(events.at(-1)?.actions.stateDelta['structuredOutcome']).toEqual({
+        error: 'none',
+        code: 0,
+      });
+    });
+
+    it('returns validation feedback on invalid set_model_response calls and allows model retry', async () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+      const helperTool = new FunctionTool({
+        name: 'helperTool',
+        description: 'Helper',
+        execute: async () => 'ok',
+      });
+      const outputSchema = z4.object({
+        answer: z4.string(),
+        score: z4.number(),
+      });
+
+      const model = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-bad',
+                    name: 'set_model_response',
+                    args: {answer: 'incomplete'},
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-good',
+                    name: 'set_model_response',
+                    args: {answer: 'complete', score: 95},
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      ]);
+
+      const agent = new LlmAgent({
+        name: 'retryStructuredAgent',
+        model,
+        tools: [helperTool],
+        outputSchema,
+        outputKey: 'finalScore',
+      });
+      const session = createSession({
+        id: 'sess-smr-retry',
+        appName: 'test-app',
+      });
+      const context = new InvocationContext({
+        invocationId: 'inv-smr-retry',
+        session,
+        agent,
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(context)) {
+        events.push(event);
+      }
+
+      expect(model.callCount).toBe(2);
+      const firstToolResp = events.flatMap(getFunctionResponses)[0];
+      expect(String(firstToolResp?.response?.['error'])).toContain(
+        'Validation Error found:',
+      );
+      expect(events.at(-1)?.actions.stateDelta['finalScore']).toEqual({
+        answer: 'complete',
+        score: 95,
+      });
+    });
+
+    it('attaches set_model_response when outputSchema pairs with transfer_to_agent and skips it in live, CFC, or custom non-transfer processors', async () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+      const capturedRequests: LlmRequest[] = [];
+      const capturedLiveRequests: LlmRequest[] = [];
+      class CapturingLlm extends BaseLlm {
+        constructor() {
+          super({model: 'gemini-2.5-flash'});
+        }
+        override async *generateContentAsync(
+          llmRequest: LlmRequest,
+        ): AsyncGenerator<LlmResponse, void, void> {
+          capturedRequests.push(llmRequest);
+          yield {
+            content: {role: 'model', parts: [{text: '{"answer":"done"}'}]},
+          };
+        }
+        override async connect(
+          llmRequest: LlmRequest,
+        ): Promise<BaseLlmConnection> {
+          capturedLiveRequests.push(llmRequest);
+          return new MockLlmConnection();
+        }
+      }
+
+      const subAgent = new LlmAgent({
+        name: 'workerSub',
+        model: 'gemini-2.5-flash',
+      });
+      const transferAgent = new LlmAgent({
+        name: 'parentWithSub',
+        model: new CapturingLlm(),
+        subAgents: [subAgent],
+        outputSchema: z4.object({answer: z4.string()}),
+      });
+
+      for await (const _ of transferAgent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-sub-attach',
+          session: createSession({id: 'sess-sub-attach', appName: 'test-app'}),
+          agent: transferAgent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+      expect(capturedRequests[0].toolsDict).toHaveProperty('transfer_to_agent');
+      expect(capturedRequests[0].toolsDict).toHaveProperty(
+        'set_model_response',
+      );
+      expect(capturedRequests[0].config?.responseSchema).toBeUndefined();
+
+      for await (const _ of transferAgent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-cfc-skip',
+          session: createSession({id: 'sess-cfc-skip', appName: 'test-app'}),
+          agent: transferAgent,
+          pluginManager: new PluginManager(),
+          runConfig: createRunConfig({supportCfc: true}),
+        }),
+      )) {
+        // drain
+      }
+      expect(capturedLiveRequests).toHaveLength(1);
+      expect(capturedLiveRequests[0].toolsDict).not.toHaveProperty(
+        'set_model_response',
+      );
+      expect(capturedLiveRequests[0].config?.responseSchema).toBeUndefined();
+
+      const customSubAgent = new LlmAgent({
+        name: 'workerSubCustom',
+        model: 'gemini-2.5-flash',
+      });
+      const customNoTransferAgent = new LlmAgent({
+        name: 'parentCustomProcessors',
+        model: new CapturingLlm(),
+        subAgents: [customSubAgent],
+        outputSchema: z4.object({answer: z4.string()}),
+      });
+      customNoTransferAgent.requestProcessors = [
+        BASIC_LLM_REQUEST_PROCESSOR,
+        INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+      ];
+      for await (const _ of customNoTransferAgent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-custom-proc',
+          session: createSession({id: 'sess-custom-proc', appName: 'test-app'}),
+          agent: customNoTransferAgent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+      expect(capturedRequests[1].toolsDict).not.toHaveProperty(
+        'transfer_to_agent',
+      );
+      expect(capturedRequests[1].toolsDict).not.toHaveProperty(
+        'set_model_response',
+      );
+      expect(capturedRequests[1].config?.responseSchema).toBeDefined();
+    });
+
+    it('stops step loop on skipSummarization, longRunningToolIds, and toolConfirmation pauses even after trailing usageMetadata-only chunk', async () => {
+      const skipTool = new FunctionTool({
+        name: 'finishEarly',
+        description: 'Sets skipSummarization and stops loop',
+        execute: async (_args, toolContext) => {
+          if (toolContext) {
+            toolContext.actions.skipSummarization = true;
+          }
+          return {done: true};
+        },
+      });
+      const skipModel = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-skip-1',
+                    name: 'finishEarly',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          },
+          {usageMetadata: {promptTokenCount: 12, totalTokenCount: 15}},
+        ],
+        [{content: {role: 'model', parts: [{text: 'spurious second turn'}]}}],
+      ]);
+      const skipAgent = new LlmAgent({
+        name: 'skipSummaryAgent',
+        model: skipModel,
+        tools: [skipTool],
+      });
+      const skipEvents: Event[] = [];
+      for await (const event of skipAgent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-skip-usage',
+          session: createSession({id: 'sess-skip-usage', appName: 'test-app'}),
+          agent: skipAgent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        skipEvents.push(event);
+      }
+      expect(skipModel.callCount).toBe(1);
+      expect(
+        skipEvents.some((event) =>
+          event.content?.parts?.some(
+            (part) => part.text === 'spurious second turn',
+          ),
+        ),
+      ).toBe(false);
+
+      const longRunningTool = new LongRunningFunctionTool({
+        name: 'backgroundJob',
+        description: 'Starts async job',
+        execute: async () => undefined,
+      });
+      const longRunningModel = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-lr-1',
+                    name: 'backgroundJob',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          },
+          {usageMetadata: {promptTokenCount: 8, totalTokenCount: 10}},
+        ],
+        [{content: {role: 'model', parts: [{text: 'spurious lr turn'}]}}],
+      ]);
+      const longRunningAgent = new LlmAgent({
+        name: 'longRunningAgent',
+        model: longRunningModel,
+        tools: [longRunningTool],
+      });
+      for await (const _ of longRunningAgent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-lr-usage',
+          session: createSession({id: 'sess-lr-usage', appName: 'test-app'}),
+          agent: longRunningAgent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+      expect(longRunningModel.callCount).toBe(1);
+
+      const confirmTool = new FunctionTool({
+        name: 'sensitiveAction',
+        description: 'Requires confirmation',
+        requireConfirmation: true,
+        execute: async () => ({ok: true}),
+      });
+      const confirmModel = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-confirm-1',
+                    name: 'sensitiveAction',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          },
+          {usageMetadata: {promptTokenCount: 6, totalTokenCount: 8}},
+        ],
+        [{content: {role: 'model', parts: [{text: 'spurious confirm turn'}]}}],
+      ]);
+      const confirmAgent = new LlmAgent({
+        name: 'confirmAgent',
+        model: confirmModel,
+        tools: [confirmTool],
+      });
+      for await (const _ of confirmAgent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-confirm-usage',
+          session: createSession({
+            id: 'sess-confirm-usage',
+            appName: 'test-app',
+          }),
+          agent: confirmAgent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+      expect(confirmModel.callCount).toBe(1);
+
+      class SilentChildAgent extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      }
+      const silentChild = new SilentChildAgent({name: 'silentChild'});
+      const transferModel = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-transfer-1',
+                    name: 'transfer_to_agent',
+                    args: {agent_name: 'silentChild'},
+                  },
+                },
+              ],
+            },
+          },
+          {usageMetadata: {promptTokenCount: 5, totalTokenCount: 7}},
+        ],
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [{text: 'spurious post-transfer turn'}],
+            },
+          },
+        ],
+      ]);
+      const transferParent = new LlmAgent({
+        name: 'transferParentAgent',
+        model: transferModel,
+        subAgents: [silentChild],
+      });
+      for await (const _ of transferParent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-silent-transfer',
+          session: createSession({
+            id: 'sess-silent-transfer',
+            appName: 'test-app',
+          }),
+          agent: transferParent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+      expect(transferModel.callCount).toBe(1);
+    });
+
+    it('terminates step loop when trailing empty event carries errorCode', async () => {
+      const dummyTool = new FunctionTool({
+        name: 'pingTool',
+        description: 'Pings',
+        execute: async () => 'pong',
+      });
+      const model = new CountingMockLlm([
+        [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'fc-ping', name: 'pingTool', args: {}}},
+              ],
+            },
+          },
+          {errorCode: 'INTERNAL', errorMessage: 'backend error'},
+        ],
+        [{content: {role: 'model', parts: [{text: 'should not run'}]}}],
+      ]);
+
+      const agent = new LlmAgent({
+        name: 'errorTermAgent',
+        model,
+        tools: [dummyTool],
+      });
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(
+        new InvocationContext({
+          invocationId: 'inv-err-term',
+          session: createSession({id: 'sess-err-term', appName: 'test-app'}),
+          agent,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        events.push(event);
+      }
+
+      expect(model.callCount).toBe(1);
+      expect(events.at(-1)?.errorCode).toBe('INTERNAL');
+    });
   });
 });

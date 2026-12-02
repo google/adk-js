@@ -12,6 +12,7 @@ import {
   createEvent,
   createEventActions,
   createSession,
+  type Event,
   FunctionTool,
   InMemoryCredentialService,
   InMemorySessionService,
@@ -1250,6 +1251,148 @@ describe('AgentTool', () => {
         expect(output.nested['keep']).toBe('ok');
         expect(Object.hasOwn(output.nested, 'drop')).toBe(false);
         expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
+    });
+  });
+
+  describe('async generator cleanup', () => {
+    function createSpyEventStream(options: {
+      onSecondNext: () => Promise<IteratorResult<Event, void>>;
+    }): {
+      generator: AsyncGenerator<Event, void, void>;
+      returnSpy: ReturnType<typeof vi.fn>;
+    } {
+      let step = 0;
+      const returnSpy = vi.fn(async () => ({
+        done: true as const,
+        value: undefined,
+      }));
+      const generator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          step += 1;
+          if (step === 1) {
+            return {
+              done: false,
+              value: createEvent({
+                invocationId: 'inv-cleanup',
+                author: 'child',
+                content: {role: 'model', parts: [{text: 'first'}]},
+              }),
+            };
+          }
+          return options.onSecondNext();
+        },
+        return: returnSpy,
+        throw: async (error?: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      return {generator, returnSpy};
+    }
+
+    it('closes runner.runAsync via Aclosing on normal completion, next() rejection, and early abort return', async () => {
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      const subAgent = new LlmAgent({
+        name: 'closableChild',
+        model: 'gemini-2.5-flash',
+      });
+      const tool = new AgentTool({agent: subAgent});
+      const parentAgent = new LlmAgent({
+        name: 'parentAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'test-app',
+        userId: 'test-user',
+      });
+
+      const createContext = (abortSignal?: AbortSignal) =>
+        new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-parent',
+            agent: parentAgent,
+            session,
+            pluginManager: new PluginManager(),
+            sessionService,
+            abortSignal,
+          }),
+          functionCallId: 'fc-close',
+        });
+
+      let currentStream:
+        | {
+            generator: AsyncGenerator<Event, void, void>;
+            returnSpy: ReturnType<typeof vi.fn>;
+          }
+        | undefined;
+
+      vi.mocked(Runner).mockImplementation(function (config) {
+        return {
+          appName: config?.appName,
+          sessionService:
+            config?.sessionService ?? new InMemorySessionService(),
+          runAsync: () => {
+            if (!currentStream) {
+              throw new Error('Expected test stream to be initialized.');
+            }
+            return currentStream.generator;
+          },
+        } as unknown as Runner;
+      });
+
+      try {
+        currentStream = createSpyEventStream({
+          onSecondNext: async () => ({done: true, value: undefined}),
+        });
+        await expect(
+          tool.runAsync({
+            args: {request: 'normal'},
+            toolContext: createContext(),
+          }),
+        ).resolves.toBe('first');
+        expect(currentStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const streamError = new Error('stream failed mid-turn');
+        currentStream = createSpyEventStream({
+          onSecondNext: async () => {
+            throw streamError;
+          },
+        });
+        await expect(
+          tool.runAsync({
+            args: {request: 'reject'},
+            toolContext: createContext(),
+          }),
+        ).rejects.toBe(streamError);
+        expect(currentStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const abortController = new AbortController();
+        currentStream = createSpyEventStream({
+          onSecondNext: async () => {
+            abortController.abort(new DOMException('stop', 'AbortError'));
+            return {
+              done: false,
+              value: createEvent({
+                invocationId: 'inv-cleanup',
+                author: 'child',
+                content: {role: 'model', parts: [{text: 'second'}]},
+              }),
+            };
+          },
+        });
+        await tool.runAsync({
+          args: {request: 'abort'},
+          toolContext: createContext(abortController.signal),
+        });
+        expect(currentStream.returnSpy).toHaveBeenCalledTimes(1);
       } finally {
         if (previousRunnerImpl) {
           vi.mocked(Runner).mockImplementation(previousRunnerImpl);

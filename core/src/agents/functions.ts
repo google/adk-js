@@ -35,6 +35,7 @@ import {BaseTool} from '../tools/base_tool.js';
 import {isComputerUseTool} from '../tools/computer_use/computer_use_tool.js';
 import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
+import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
 import {logger} from '../utils/logger.js';
 import {Task} from '../utils/task.js';
@@ -681,6 +682,7 @@ async function executeSingleFunctionCall({
 
   // Step 4: Check if plugin afterToolCallback overrides the function
   // response.
+  const previousSetModelResponse = toolContext.actions.setModelResponse;
   const callbackResult = functionResponse ?? {};
   let alteredFunctionResponse =
     await invocationContext.pluginManager.runAfterToolCallback({
@@ -711,6 +713,12 @@ async function executeSingleFunctionCall({
   // instead of the original function response.
   if (alteredFunctionResponse != null) {
     functionResponse = normalizeCallbackResponse(alteredFunctionResponse);
+    if (
+      alteredFunctionResponse !== callbackResult &&
+      toolContext.actions.setModelResponse === previousSetModelResponse
+    ) {
+      toolContext.actions.setModelResponse = undefined;
+    }
   }
 
   // Allow a long-running function to return no response.
@@ -942,6 +950,17 @@ export async function handleFunctionCallList({
   const mergedEvent = mergeParallelFunctionResponseEvents(
     functionResponseEvents,
   );
+  if (
+    functionResponseEvents.some(
+      (event) =>
+        event.actions.setModelResponse === undefined &&
+        getFunctionResponses(event).some(
+          (response) => response.name === SET_MODEL_RESPONSE_TOOL_NAME,
+        ),
+    )
+  ) {
+    mergedEvent.actions.setModelResponse = undefined;
+  }
   if (functionResponseEvents.length > 1 && invocationContext.session?.state) {
     applyLatestStateWrites(
       mergedEvent,

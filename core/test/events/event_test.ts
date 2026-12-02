@@ -463,5 +463,34 @@ describe('Event Utils', () => {
       populateClientFunctionCallId(event);
       expect(event.content!.parts![0].text).toBe('hello');
     });
+
+    it('preserves user keys inside actions.setModelResponse across snakeCase and camelCase conversion', () => {
+      const event = createEvent({
+        invocationId: 'inv-1',
+        author: 'agent',
+        actions: createEventActions({
+          setModelResponse: {
+            first_name: 'Ada',
+            lastName: 'Lovelace',
+            nested_items: [{item_id: 7}],
+          },
+        }),
+      });
+
+      const snake = transformToSnakeCaseEvent(event);
+      const snakeActions = snake['actions'] as Record<string, unknown>;
+      expect(snakeActions['set_model_response']).toEqual({
+        first_name: 'Ada',
+        lastName: 'Lovelace',
+        nested_items: [{item_id: 7}],
+      });
+
+      const roundTripped = transformToCamelCaseEvent(snake);
+      expect(roundTripped.actions.setModelResponse).toEqual({
+        first_name: 'Ada',
+        lastName: 'Lovelace',
+        nested_items: [{item_id: 7}],
+      });
+    });
   });
 });
