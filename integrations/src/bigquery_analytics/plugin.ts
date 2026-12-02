@@ -21,6 +21,7 @@ import {
   type LlmRequest,
   type LlmResponse,
   logger,
+  publicState,
 } from '@google/adk';
 import {type Content} from '@google/genai';
 import {
@@ -634,14 +635,14 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
         }
       }
 
-      const stateDelta = event.actions.stateDelta;
+      const stateDelta = publicState(event.actions.stateDelta);
       if (Object.keys(stateDelta).length > 0) {
         await this.logEvent({
           eventType: 'STATE_DELTA',
           context,
           eventData: {
             sourceEvent: event,
-            extraAttributes: {state_delta: {...stateDelta}},
+            extraAttributes: {state_delta: stateDelta},
           },
         });
       }

@@ -496,4 +496,16 @@ describe('LlmClassifier', () => {
       new Error('cancelled via config'),
     );
   });
+
+  it('initializes request.toolsDict with a null prototype', async () => {
+    const llm = new FakeLlm({reply: {risky: {probability: 0.4}}});
+    const classifier = new LlmClassifier({model: llm});
+
+    await classifier.classify({
+      input: 'hello',
+      questions: {risky: createBinary()},
+    });
+
+    expect(Object.getPrototypeOf(llm.requests[0].toolsDict)).toBeNull();
+  });
 });

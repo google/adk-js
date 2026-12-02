@@ -17,6 +17,7 @@ import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
 import {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 
 import {
   createEvent,
@@ -47,6 +48,10 @@ import {isBuiltInPlanner} from '../planners/built_in_planner.js';
 import {BaseTool, isBaseTool} from '../tools/base_tool.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
 
+import {
+  defineStateProperty,
+  isInternalStateKey,
+} from '../sessions/internal_state.js';
 import {logger} from '../utils/logger.js';
 import {canUseOutputSchemaWithTools} from '../utils/output_schema_utils.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
@@ -607,6 +612,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       : config.outputSchema;
     this.mode = config.mode;
     this.outputKey = config.outputKey;
+    if (this.outputKey && isInternalStateKey(this.outputKey)) {
+      throw new InputValidationError(
+        `LlmAgent '${this.name}' cannot use ADK-internal state key ` +
+          `${JSON.stringify(this.outputKey)} as outputKey.`,
+      );
+    }
     this.beforeModelCallback = config.beforeModelCallback;
     this.afterModelCallback = config.afterModelCallback;
     this.beforeToolCallback = config.beforeToolCallback;
@@ -888,6 +899,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       );
       return;
     }
+    if (isInternalStateKey(this.outputKey)) {
+      logger.warn(
+        `Skipping output save for agent ${this.name}: outputKey ` +
+          `${JSON.stringify(this.outputKey)} is an ADK-internal state key.`,
+      );
+      return;
+    }
     if (!isFinalResponse(event)) {
       logger.debug(
         `Skipping output save for agent ${
@@ -937,12 +955,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         // failure is visible without dropping the response, exactly as this
         // path already behaved.
         logger.error(`Error parsing output for agent ${this.name}`, e);
-        Object.defineProperty(event.actions.stateDelta, this.outputKey, {
-          value: resultStr,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
+        defineStateProperty(
+          event.actions.stateDelta,
+          this.outputKey,
+          resultStr,
+        );
         return;
       }
       try {
@@ -960,12 +977,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         result = parsed;
       }
     }
-    Object.defineProperty(event.actions.stateDelta, this.outputKey, {
-      value: result,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
+    defineStateProperty(event.actions.stateDelta, this.outputKey, result);
   }
 
   /**
@@ -1096,7 +1108,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     const llmRequest: LlmRequest = {
       contents: [],
-      toolsDict: {},
+      toolsDict: Object.create(null),
       liveConnectConfig: {},
     };
 
@@ -1640,7 +1652,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   ): AsyncGenerator<Event, void, void> {
     const llmRequest: LlmRequest = {
       contents: [],
-      toolsDict: {},
+      toolsDict: Object.create(null),
       liveConnectConfig: {},
     };
 

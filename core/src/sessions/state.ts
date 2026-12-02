@@ -5,7 +5,7 @@
  */
 
 import {objectSchemaFields, SchemaLike} from '../utils/schema.js';
-import {isInternalStateKey} from './internal_state.js';
+import {defineStateProperty, isInternalStateKey} from './internal_state.js';
 import {recordStateWrite} from './state_write_order.js';
 
 /** Raised when a state mutation violates the declared state schema. */
@@ -20,24 +20,6 @@ export class StateSchemaError extends TypeError {
 /** Type guard for {@link StateSchemaError}. */
 export function isStateSchemaError(e: unknown): e is StateSchemaError {
   return e instanceof Error && e.name === 'StateSchemaError';
-}
-
-/**
- * Defines `key` as an own data property on `target` so setting `'__proto__'`
- * on a plain object does not invoke the inherited `Object.prototype.__proto__`
- * setter and re-parent `target`.
- */
-function defineStateProperty(
-  target: Record<string, unknown>,
-  key: string,
-  value: unknown,
-): void {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
 }
 
 /**

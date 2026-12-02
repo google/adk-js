@@ -32,6 +32,7 @@ import {
   InMemorySessionService,
   InputValidationError,
   isApp,
+  isCallerAllowedStateKey,
   LiveRequest,
   LiveRequestQueue,
   loadDotenvForAgent,
@@ -44,6 +45,7 @@ import {
   NotFoundError,
   publicEvent,
   publicSession,
+  publicState,
   RunConfig,
   RunEvalRequest,
   RunEvalResult,
@@ -98,7 +100,10 @@ import {
   createOriginCheckMiddleware,
   parseAllowedOrigins,
 } from './origin_check.js';
-import {parseCreateSessionBody} from './session_event_utils.js';
+import {
+  assertCallerAllowedStateKeys,
+  parseCreateSessionBody,
+} from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
 
 /**
@@ -1238,7 +1243,7 @@ export class AdkApiServer {
           const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
           const initialSessionState = createEmptyState(
             rootAgent,
-            session.state,
+            filterCallerAllowedState(session.state),
           );
 
           const newEvalCase: EvalCase = {
@@ -1377,6 +1382,12 @@ export class AdkApiServer {
             ...body,
             evalId: evalCaseId,
           });
+          if (updatedEvalCase.sessionInput?.state !== undefined) {
+            assertCallerAllowedStateKeys(
+              updatedEvalCase.sessionInput.state,
+              'sessionInput.state',
+            );
+          }
           await this.evalSetsManager.updateEvalCase(
             appName,
             evalSetId,
@@ -1479,8 +1490,8 @@ export class AdkApiServer {
             resetFunc,
             evalMetrics.length > 0 ? evalMetrics : undefined,
             /* printDetailedResults= */ false,
-            this.sessionService,
-            this.artifactService,
+            new InMemorySessionService(),
+            new InMemoryArtifactService(),
           )) {
             const sessionDetails =
               evalResult.session_details &&
@@ -1615,6 +1626,11 @@ export class AdkApiServer {
       const appNameError = getAppNameError(appName);
       if (appNameError) {
         res.status(400).json({error: appNameError});
+        return;
+      }
+      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      if (stateDeltaError) {
+        res.status(400).json({error: stateDeltaError});
         return;
       }
       const session = await this.sessionService.getSession({
@@ -1893,12 +1909,20 @@ export class AdkApiServer {
       }
 
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
+      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      if (stateDeltaError) {
+        return {status: 400, error: stateDeltaError};
+      }
       const customMetadata = pickField(sources, [
         'custom_metadata',
         'customMetadata',
       ]);
       const rawRunConfig = pickField(sources, ['run_config', 'runConfig']);
       const state = pickField([input], ['state']);
+      const stateError = getCallerStateError(state, 'state');
+      if (stateError) {
+        return {status: 400, error: stateError};
+      }
 
       return {
         classMethod,
@@ -2125,6 +2149,11 @@ export class AdkApiServer {
       const appNameError = getAppNameError(appName);
       if (appNameError) {
         res.status(400).json({error: appNameError});
+        return;
+      }
+      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      if (stateDeltaError) {
+        res.status(400).json({error: stateDeltaError});
         return;
       }
 
@@ -2705,4 +2734,47 @@ function getAppNameError(appName: string): string | undefined {
     }
     throw e;
   }
+}
+
+/**
+ * Returns the validation message when a caller-supplied state record is not a
+ * plain object or carries disallowed or nested `__proto__` keys, or `undefined`
+ * when absent or valid.
+ */
+function getCallerStateError(
+  state: unknown,
+  fieldName: string,
+): string | undefined {
+  if (state === undefined || state === null) {
+    return undefined;
+  }
+  try {
+    assertCallerAllowedStateKeys(state, fieldName);
+    return undefined;
+  } catch (e: unknown) {
+    if (e instanceof InputValidationError) {
+      return e.message;
+    }
+    throw e;
+  }
+}
+
+/**
+ * Returns a plain-object copy of `state` containing only caller-allowed keys.
+ */
+function filterCallerAllowedState(
+  state: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(publicState(state))) {
+    if (isCallerAllowedStateKey(key)) {
+      Object.defineProperty(filtered, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return filtered;
 }

@@ -5,6 +5,7 @@
  */
 
 import {
+  assertCallerAllowedStateKeys,
   createEvent,
   createEventActions,
   CreateEventParams,
@@ -17,6 +18,8 @@ import {
   REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from '@google/adk';
 import {Content, Part} from '@google/genai';
+
+export {assertCallerAllowedStateKeys};
 
 /**
  * Function names that only ADK emits. A client may not import events that use
@@ -168,10 +171,13 @@ export function parseCreateSessionBody(body: unknown): CreateSessionBody {
   }
 
   const rawState = body['state'];
-  if (!isAbsent(rawState) && !isPlainRecord(rawState)) {
-    throw new InputValidationError(
-      'Invalid create session request: state must be an object.',
-    );
+  if (!isAbsent(rawState)) {
+    if (!isPlainRecord(rawState)) {
+      throw new InputValidationError(
+        'Invalid create session request: state must be an object.',
+      );
+    }
+    assertCallerAllowedStateKeys(rawState, 'state');
   }
 
   const sessionId =

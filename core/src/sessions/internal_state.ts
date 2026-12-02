@@ -152,6 +152,24 @@ export function withoutInternalState(
 }
 
 /**
+ * Defines `key` as an own data property on `target` so setting `'__proto__'`
+ * on a plain object does not invoke the inherited `Object.prototype.__proto__`
+ * setter and re-parent `target`.
+ */
+export function defineStateProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
  * Returns a plain-object shallow copy of `state` without ADK-internal keys.
  *
  * Use at egress boundaries where sessions, events, or evaluation snapshots
@@ -166,12 +184,7 @@ export function publicState(
   }
   for (const [key, value] of Object.entries(state)) {
     if (!isInternalStateKey(key)) {
-      Object.defineProperty(out, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      defineStateProperty(out, key, value);
     }
   }
   return out;
