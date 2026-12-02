@@ -12,7 +12,7 @@
  */
 
 import {Content} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {LlmAgent} from '../../src/agents/llm_agent.js';
 import {Event} from '../../src/events/event.js';
 import {BaseLlm} from '../../src/models/base_llm.js';
@@ -21,6 +21,8 @@ import type {LlmRequest} from '../../src/models/llm_request.js';
 import type {LlmResponse} from '../../src/models/llm_response.js';
 import {LLMRegistry} from '../../src/models/registry.js';
 import {InMemoryRunner} from '../../src/runner/in_memory_runner.js';
+import {internalStateKey} from '../../src/sessions/internal_state.js';
+import {logger} from '../../src/utils/logger.js';
 import {node} from '../../src/workflow/node.js';
 import {NodeContext} from '../../src/workflow/node_context.js';
 import {Workflow} from '../../src/workflow/workflow.js';
@@ -52,6 +54,10 @@ class TwoTurnLlm extends BaseLlm {
 LLMRegistry.register(TwoTurnLlm);
 
 describe('task-mode agent node across turns', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('holds the graph while the agent is still asking', async () => {
     const intake = new LlmAgent({
       name: 'intake',
@@ -106,5 +112,55 @@ describe('task-mode agent node across turns', () => {
     const turn2 = await run('Ada');
     expect(downstreamRuns).toBe(1);
     expect(turn2.some((e) => e.output === 'hello Ada')).toBe(true);
+  }, 30000);
+
+  it('refuses to write an ADK-internal outputKey in task mode if mutated after construction', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const taskAgent = new LlmAgent({
+      name: 'intake',
+      model: 'two-turn-1',
+      mode: 'task',
+      instruction: 'Collect the name.',
+      outputKey: 'safeName',
+      outputSchema: {
+        type: 'OBJECT',
+        properties: {name: {type: 'STRING'}},
+      } as never,
+    });
+    const internalKey = internalStateKey('taskSecret');
+    taskAgent.outputKey = internalKey;
+
+    const wf = new Workflow({
+      name: 'guarded_task_flow',
+      edges: [['START', taskAgent]],
+    });
+    const runner = new InMemoryRunner({agent: wf, appName: 'app'});
+    const session = await runner.sessionService.createSession({
+      appName: 'app',
+      userId: 'u',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'u',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Ada'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(events.some((e) => e.output !== undefined)).toBe(true);
+    for (const event of events) {
+      expect(Object.hasOwn(event.actions.stateDelta, internalKey)).toBe(false);
+    }
+    const updatedSession = await runner.sessionService.getSession({
+      appName: 'app',
+      userId: 'u',
+      sessionId: session.id,
+    });
+    expect(updatedSession?.state[internalKey]).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('ADK-internal state key'),
+    );
   }, 30000);
 });

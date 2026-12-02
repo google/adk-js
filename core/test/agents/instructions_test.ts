@@ -370,7 +370,7 @@ describe('injectSessionState', () => {
     );
   });
 
-  it('serializes non-text Part artifact object to JSON string', async () => {
+  it('formats supported inline media artifacts as binary placeholders', async () => {
     const mockArtifactService = {
       loadArtifact: vi.fn().mockResolvedValue({
         inlineData: {mimeType: 'image/png', data: 'abc'},
@@ -378,7 +378,48 @@ describe('injectSessionState', () => {
     };
     const ctx = makeContext({}, mockArtifactService);
     expect(await injectSessionState('Data: {artifact.chart.png}', ctx)).toBe(
-      'Data: {"inlineData":{"mimeType":"image/png","data":"abc"}}',
+      'Data: [Binary artifact: chart.png, type: image/png, size: 0.0 KB. Content cannot be displayed inline.]',
+    );
+  });
+
+  it('formats inline PDF artifacts as binary placeholders', async () => {
+    const mockArtifactService = {
+      loadArtifact: vi.fn().mockResolvedValue({
+        inlineData: {mimeType: 'application/pdf', data: 'JVBERi0xLjQ='},
+      }),
+    };
+    const ctx = makeContext({}, mockArtifactService);
+    expect(await injectSessionState('Document: {artifact.doc.pdf}', ctx)).toBe(
+      'Document: [Binary artifact: doc.pdf, type: application/pdf, size: 0.0 KB. Content cannot be displayed inline.]',
+    );
+  });
+
+  it('formats fileData artifacts as text placeholders', async () => {
+    const mockArtifactService = {
+      loadArtifact: vi.fn().mockResolvedValue({
+        fileData: {
+          fileUri: 'gs://bucket/contract.pdf',
+          mimeType: 'application/pdf',
+        },
+      }),
+    };
+    const ctx = makeContext({}, mockArtifactService);
+    expect(
+      await injectSessionState('Document: {artifact.contract.pdf}', ctx),
+    ).toBe(
+      'Document: [Artifact: contract.pdf, uri: gs://bucket/contract.pdf, type: application/pdf.]',
+    );
+  });
+
+  it('serializes custom non-text Part artifact object to JSON string', async () => {
+    const mockArtifactService = {
+      loadArtifact: vi.fn().mockResolvedValue({
+        executableCode: {code: 'print(42)', language: 'PYTHON'},
+      }),
+    };
+    const ctx = makeContext({}, mockArtifactService);
+    expect(await injectSessionState('Data: {artifact.code}', ctx)).toBe(
+      'Data: {"executableCode":{"code":"print(42)","language":"PYTHON"}}',
     );
   });
 
@@ -464,6 +505,33 @@ describe('injectSessionState', () => {
       const ctx = makeContext({}, mockArtifactService);
       expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
         'Notes: ???',
+      );
+    });
+
+    it('injects empty string for 0-byte text artifact', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue({
+          inlineData: {mimeType: 'text/plain', data: ''},
+        }),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.empty.txt}', ctx)).toBe(
+        'Notes: ',
+      );
+    });
+
+    it('normalizes mixed-case text MIME types with parameters', async () => {
+      const mockArtifactService = {
+        loadArtifact: vi.fn().mockResolvedValue({
+          inlineData: {
+            mimeType: 'Text/Plain; charset=UTF-8',
+            data: 'QnV5IG1pbGsu',
+          },
+        }),
+      };
+      const ctx = makeContext({}, mockArtifactService);
+      expect(await injectSessionState('Notes: {artifact.notes}', ctx)).toBe(
+        'Notes: Buy milk.',
       );
     });
   });
@@ -560,5 +628,46 @@ describe('injectSessionState', () => {
         await injectSessionState('{tone}: <City.city from lookup> now', ctx),
       ).toBe('formal: Rome now');
     });
+
+    it('does not resolve inherited Object.prototype properties on workflow input or outputsByNode', async () => {
+      const ctx = makeContext({}, undefined, {
+        input: {city: 'Paris'},
+        outputsByNode: {node: {city: 'Rome'}},
+      });
+
+      expect(await injectSessionState('A {Class.toString} B', ctx)).toBe(
+        'A {Class.toString} B',
+      );
+      expect(
+        await injectSessionState('A <Class.toString from node> B', ctx),
+      ).toBe('A <Class.toString from node> B');
+      expect(
+        await injectSessionState('A <Class.name from constructor> B', ctx),
+      ).toBe('A <Class.name from constructor> B');
+    });
+  });
+
+  describe('internal state key isolation', () => {
+    it.each([
+      '{__adk_internal_secret}',
+      '{__adk_internal_secret?}',
+      '{app:__adk_internal_secret}',
+      '{user:__adk_internal_secret}',
+      '{temp:__adk_internal_secret}',
+    ])(
+      'leaves internal state placeholder %s untouched even when present in state',
+      async (placeholder) => {
+        const ctx = makeContext({
+          __adk_internal_secret: 'top-secret',
+          'app:__adk_internal_secret': 'top-secret',
+          'user:__adk_internal_secret': 'top-secret',
+          'temp:__adk_internal_secret': 'top-secret',
+        });
+
+        expect(await injectSessionState(`Value: ${placeholder}`, ctx)).toBe(
+          `Value: ${placeholder}`,
+        );
+      },
+    );
   });
 });

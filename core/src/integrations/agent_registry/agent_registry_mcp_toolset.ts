@@ -10,17 +10,32 @@ import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {BaseToolset, ToolPredicate} from '../../tools/base_toolset.js';
+import {mergeHeaders} from '../../tools/mcp/mcp_auth_utils.js';
 import {
   MCPSessionManager,
   StreamableHTTPConnectionParams,
 } from '../../tools/mcp/mcp_session_manager.js';
 import {MCPTool} from '../../tools/mcp/mcp_tool.js';
+import {headerEntries, HeadersInput} from '../../utils/client_labels.js';
 import {logger} from '../../utils/logger.js';
 import {GCP_MCP_SERVER_DESTINATION_ID} from './types.js';
 
+function mergeHeaderInputs(
+  base: HeadersInput | undefined,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  const baseRecord: Record<string, string> = {};
+  for (const [name, value] of headerEntries(base)) {
+    baseRecord[name] = value;
+  }
+  return mergeHeaders(baseRecord, extra);
+}
+
 function serializeHeaders(headers: Record<string, string>): string {
   return JSON.stringify(
-    Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)),
+    Object.entries(headers)
+      .map(([name, value]): [string, string] => [name.toLowerCase(), value])
+      .sort(([a], [b]) => a.localeCompare(b)),
   );
 }
 
@@ -88,22 +103,21 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
    * @returns The resolved and optionally filtered list of {@link MCPTool} instances.
    */
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    const headers: Record<string, string> = {};
-
     // Resolve dynamic headers from the header provider (e.g., refreshing GCP tokens)
-    if (this.headerProvider) {
-      const providerHeaders = await this.headerProvider(context);
-      Object.assign(headers, providerHeaders);
-    }
+    const providerHeaders = this.headerProvider
+      ? await this.headerProvider(context)
+      : undefined;
 
-    const mergedHeaders = {
-      ...this.connectionParams.transportOptions?.requestInit?.headers,
-      ...headers,
-    } as Record<string, string>;
+    const mergedHeaders = mergeHeaderInputs(
+      this.connectionParams.transportOptions?.requestInit?.headers as
+        HeadersInput | undefined,
+      providerHeaders,
+    );
 
     const headersKey = serializeHeaders(mergedHeaders);
-    if (!this.sessionManager || this.sessionManagerHeadersKey !== headersKey) {
-      const previousManager = this.sessionManager;
+    let sessionManager = this.sessionManager;
+    if (!sessionManager || this.sessionManagerHeadersKey !== headersKey) {
+      const previousManager = sessionManager;
       // Merge resolved headers into transport request options
       const connectionParamsCopy: StreamableHTTPConnectionParams = {
         ...this.connectionParams,
@@ -115,7 +129,8 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
           },
         },
       };
-      this.sessionManager = new MCPSessionManager(connectionParamsCopy);
+      sessionManager = new MCPSessionManager(connectionParamsCopy);
+      this.sessionManager = sessionManager;
       this.sessionManagerHeadersKey = headersKey;
       if (previousManager) {
         await previousManager.close();
@@ -123,7 +138,6 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
     }
 
     // Establish session using the cached MCPSessionManager for this header set
-    const sessionManager = this.sessionManager;
     const session = await sessionManager.createSession();
 
     // Retrieve tools from the remote server and close the discovery session

@@ -11,6 +11,7 @@ import {
   GeminiParams,
   GoogleLLMVariant,
   InvocationContext,
+  LLMRegistry,
   LlmAgent,
   LlmRequest,
   LlmResponse,
@@ -21,6 +22,7 @@ import {
 } from '@google/adk';
 import {
   Environment,
+  FinishReason,
   GenerateContentResponse,
   GoogleGenAI,
   HttpOptions,
@@ -131,6 +133,23 @@ describe('GoogleLlm', () => {
     expect(options).toBeDefined();
     expect(options.headers!['x-custom-header']).toEqual('custom-value');
     expect(options.headers!['x-goog-api-client']).toContain('google-adk/');
+  });
+
+  it('should store retryOptions and forward them on apiClient httpOptions', () => {
+    const retryOptions = {initialDelay: 1, attempts: 2};
+    const llm = new Gemini({apiKey: 'test-key', retryOptions});
+    const spy = vi.mocked(GoogleGenAI);
+    spy.mockClear();
+
+    expect(llm.retryOptions).toEqual(retryOptions);
+    expect(llm.apiClient).toBeDefined();
+    expect(spy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        httpOptions: expect.objectContaining({
+          retryOptions,
+        }),
+      }),
+    );
   });
 
   it('should initialize liveApiClient with only tracking headers and apiVersion', () => {
@@ -594,6 +613,430 @@ describe('GoogleLlm', () => {
         }),
       );
     });
+
+    it('should strip displayName from fileData and inlineData when calling the Gemini API backend', async () => {
+      const llm = new TestGemini({apiKey: 'test-key'});
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      const originalFileData = {
+        fileUri: 'gs://bucket/file.pdf',
+        mimeType: 'application/pdf',
+        displayName: 'My Test PDF',
+      };
+      const originalInlineData = {
+        data: 'c29tZV9ieXRlcw==',
+        mimeType: 'image/png',
+        displayName: 'My Test Image',
+      };
+
+      const llmRequest: LlmRequest = {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                fileData: originalFileData,
+              },
+              {
+                inlineData: originalInlineData,
+              },
+            ],
+          },
+        ],
+        config: {labels: {env: 'prod'}},
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      for await (const _ of llm.generateContentAsync(llmRequest, false)) {
+        // consume response
+      }
+
+      expect(llm.apiBackend).toBe(GoogleLLMVariant.GEMINI_API);
+      const parts = llmRequest.contents?.[0]?.parts;
+      expect(parts?.[0]?.fileData?.displayName).toBeUndefined();
+      expect(parts?.[1]?.inlineData?.displayName).toBeUndefined();
+      expect(originalFileData.displayName).toBe('My Test PDF');
+      expect(originalInlineData.displayName).toBe('My Test Image');
+      expect(parts?.[0]?.fileData).not.toBe(originalFileData);
+      expect(parts?.[1]?.inlineData).not.toBe(originalInlineData);
+      expect(llmRequest.config?.labels).toBeUndefined();
+      expect(generateContentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contents: expect.arrayContaining([
+            expect.objectContaining({
+              parts: expect.arrayContaining([
+                expect.objectContaining({
+                  fileData: expect.objectContaining({
+                    fileUri: 'gs://bucket/file.pdf',
+                    mimeType: 'application/pdf',
+                    displayName: undefined,
+                  }),
+                }),
+                expect.objectContaining({
+                  inlineData: expect.objectContaining({
+                    data: 'c29tZV9ieXRlcw==',
+                    mimeType: 'image/png',
+                    displayName: undefined,
+                  }),
+                }),
+              ]),
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it('should preserve displayName on fileData and inlineData when calling the Vertex AI backend', async () => {
+      const llm = new TestGemini({
+        vertexai: true,
+        project: 'test-project',
+        location: 'us-central1',
+      });
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      const llmRequest: LlmRequest = {
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                fileData: {
+                  fileUri: 'gs://bucket/file.pdf',
+                  mimeType: 'application/pdf',
+                  displayName: 'My Test PDF',
+                },
+              },
+              {
+                inlineData: {
+                  data: 'c29tZV9ieXRlcw==',
+                  mimeType: 'image/png',
+                  displayName: 'My Test Image',
+                },
+              },
+            ],
+          },
+        ],
+        config: {labels: {env: 'prod'}},
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      for await (const _ of llm.generateContentAsync(llmRequest, false)) {
+        // consume response
+      }
+
+      expect(llm.apiBackend).toBe(GoogleLLMVariant.VERTEX_AI);
+      const parts = llmRequest.contents?.[0]?.parts;
+      expect(parts?.[0]?.fileData?.displayName).toBe('My Test PDF');
+      expect(parts?.[1]?.inlineData?.displayName).toBe('My Test Image');
+      expect(llmRequest.config?.labels).toEqual({env: 'prod'});
+      expect(generateContentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contents: expect.arrayContaining([
+            expect.objectContaining({
+              parts: expect.arrayContaining([
+                expect.objectContaining({
+                  fileData: expect.objectContaining({
+                    displayName: 'My Test PDF',
+                  }),
+                }),
+                expect.objectContaining({
+                  inlineData: expect.objectContaining({
+                    displayName: 'My Test Image',
+                  }),
+                }),
+              ]),
+            }),
+          ]),
+        }),
+      );
+    });
+
+    it('should merge tracking headers into custom httpOptions headers in non-streaming requests', async () => {
+      const llm = new TestGemini({apiKey: 'test-key'});
+      const trackingHeaders = llm.getTrackingHeaders();
+      const customHeaders: Record<string, string> = {
+        'custom-header': 'custom-value',
+      };
+      for (const [key, value] of Object.entries(trackingHeaders)) {
+        customHeaders[key] = `custom ${value}`;
+      }
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      const llmRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {httpOptions: {headers: {...customHeaders}}},
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        llmRequest,
+        false,
+      )) {
+        responses.push(response);
+      }
+
+      const expectedTrackingHeaders = Object.fromEntries(
+        Object.entries(trackingHeaders).map(([key, value]) => [
+          key,
+          `${value} custom`,
+        ]),
+      );
+      expect(responses).toHaveLength(1);
+      expect(generateContentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'custom-header': 'custom-value',
+                ...expectedTrackingHeaders,
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it('should merge tracking headers into custom httpOptions headers in streaming requests', async () => {
+      const llm = new TestGemini({apiKey: 'test-key'});
+      const trackingHeaders = llm.getTrackingHeaders();
+      const generateContentStreamMock = vi
+        .fn()
+        .mockResolvedValue([
+          {candidates: [{content: {parts: [{text: 'Hello'}]}}]},
+        ]);
+      llm.apiClient.models.generateContentStream = generateContentStreamMock;
+
+      const llmRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {httpOptions: {headers: {'custom-header': 'custom-value'}}},
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(llmRequest, true)) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(2);
+      expect(generateContentStreamMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'custom-header': 'custom-value',
+                ...trackingHeaders,
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it.each([true, false])(
+      'should patch tracking headers when config.httpOptions is undefined (stream=%s)',
+      async (stream) => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        const trackingHeaders = llm.getTrackingHeaders();
+        const responseChunk = {
+          candidates: [{content: {parts: [{text: 'response'}]}}],
+        };
+        const generateContentMock = vi.fn().mockResolvedValue(responseChunk);
+        const generateContentStreamMock = vi
+          .fn()
+          .mockResolvedValue([responseChunk]);
+        llm.apiClient.models.generateContent = generateContentMock;
+        llm.apiClient.models.generateContentStream = generateContentStreamMock;
+
+        const llmRequest: LlmRequest = {
+          contents: [{role: 'user', parts: [{text: 'hello'}]}],
+          config: {},
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        const responses: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          llmRequest,
+          stream,
+        )) {
+          responses.push(response);
+        }
+
+        expect(responses).toHaveLength(stream ? 2 : 1);
+        const targetMock = stream
+          ? generateContentStreamMock
+          : generateContentMock;
+        expect(targetMock).toHaveBeenCalledTimes(1);
+        expect(targetMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({
+              httpOptions: {
+                headers: trackingHeaders,
+              },
+            }),
+          }),
+        );
+      },
+    );
+
+    it('should preserve constructor tracking headers alongside ADK labels and combine per-request headers without duplicating non-tracking headers', async () => {
+      const spy = vi.mocked(GoogleGenAI);
+      spy.mockClear();
+      const llm = new TestGemini({
+        apiKey: 'test-key',
+        headers: {
+          'x-custom-header': 'client-value',
+          'User-Agent': 'ctor-agent/1.0',
+          'X-Goog-Api-Client': 'ctor-client/1.0',
+        },
+      });
+      const baseTracking = llm.getTrackingHeaders();
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      expect(spy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          httpOptions: {
+            headers: {
+              'x-custom-header': 'client-value',
+              'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0`,
+              'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0`,
+            },
+          },
+        }),
+      );
+
+      const defaultRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {},
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      for await (const _ of llm.generateContentAsync(defaultRequest, false)) {
+        // consume response
+      }
+
+      expect(generateContentMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0`,
+                'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0`,
+              },
+            },
+          }),
+        }),
+      );
+
+      const overrideRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {
+          httpOptions: {
+            headers: {
+              'x-custom-header': 'request-value',
+              'user-agent': 'req-agent/2.0',
+              'x-goog-api-client': 'req-client/2.0',
+            },
+          },
+        },
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      for await (const _ of llm.generateContentAsync(overrideRequest, false)) {
+        // consume response
+      }
+
+      expect(generateContentMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-custom-header': 'request-value',
+                'x-goog-api-client': `${baseTracking['x-goog-api-client']} ctor-client/1.0 req-client/2.0`,
+                'user-agent': `${baseTracking['user-agent']} ctor-agent/1.0 req-agent/2.0`,
+              },
+            },
+          }),
+        }),
+      );
+    });
+
+    it('should honor overridden trackingHeaders on a Gemini subclass in generateContentAsync', async () => {
+      class SubclassGemini extends Gemini {
+        protected override get trackingHeaders(): Record<string, string> {
+          return {
+            'x-goog-api-client': 'subclass-client/1.0',
+            'user-agent': 'subclass-agent/1.0',
+          };
+        }
+      }
+
+      const spy = vi.mocked(GoogleGenAI);
+      spy.mockClear();
+      const llm = new SubclassGemini({
+        apiKey: 'test-key',
+        headers: {'User-Agent': 'ctor-agent/1.0'},
+      });
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {parts: [{text: 'response'}]}}],
+      });
+      llm.apiClient.models.generateContent = generateContentMock;
+
+      expect(spy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          httpOptions: {
+            headers: {
+              'x-goog-api-client': 'subclass-client/1.0',
+              'user-agent': 'subclass-agent/1.0 ctor-agent/1.0',
+            },
+          },
+        }),
+      );
+
+      const llmRequest: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'hello'}]}],
+        config: {
+          httpOptions: {
+            headers: {'user-agent': 'req-agent/2.0'},
+          },
+        },
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      for await (const _ of llm.generateContentAsync(llmRequest, false)) {
+        // consume response
+      }
+
+      expect(generateContentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'x-goog-api-client': 'subclass-client/1.0',
+                'user-agent': 'subclass-agent/1.0 ctor-agent/1.0 req-agent/2.0',
+              },
+            },
+          }),
+        }),
+      );
+    });
   });
 
   describe('generateContentAsync streaming', () => {
@@ -999,6 +1442,225 @@ describe('GoogleLlm', () => {
         {text: 'Answer.'},
       ]);
     });
+
+    function textChunk(
+      text: string,
+      candidate: {finishReason?: FinishReason; finishMessage?: string} = {},
+    ) {
+      return {
+        candidates: [{content: {role: 'model', parts: [{text}]}, ...candidate}],
+      };
+    }
+
+    function thoughtChunk(text: string) {
+      return {
+        candidates: [
+          {content: {role: 'model', parts: [{text, thought: true}]}},
+        ],
+      };
+    }
+
+    function functionCallChunk(
+      name: string,
+      candidate: {finishReason?: FinishReason} = {},
+    ) {
+      return {
+        candidates: [
+          {
+            content: {role: 'model', parts: [{functionCall: {name, args: {}}}]},
+            ...candidate,
+          },
+        ],
+      };
+    }
+
+    it.each([
+      FinishReason.MAX_TOKENS,
+      FinishReason.SAFETY,
+      FinishReason.RECITATION,
+      FinishReason.OTHER,
+    ])(
+      'aggregates the text and reports finish reason %s as the error',
+      async (finishReason) => {
+        const gemini = createStreamingGemini([
+          textChunk('Hello'),
+          textChunk(' world', {
+            finishReason,
+            finishMessage: `Finished with ${finishReason}`,
+          }),
+        ]);
+
+        const responses = await collectResponses(gemini, true);
+
+        expect(responses).toHaveLength(3);
+        expect(responses[0].partial).toBe(true);
+        expect(responses[1].partial).toBe(true);
+        expect(responses[2].partial).toBe(false);
+        expect(responses[2].content?.parts).toEqual([{text: 'Hello world'}]);
+        expect(responses[2].errorCode).toBe(finishReason);
+        expect(responses[2].errorMessage).toBe(`Finished with ${finishReason}`);
+      },
+    );
+
+    it('keeps thought and text parts apart when the stream stops at MAX_TOKENS', async () => {
+      const gemini = createStreamingGemini([
+        thoughtChunk('Think1'),
+        textChunk('Answer', {
+          finishReason: FinishReason.MAX_TOKENS,
+          finishMessage: 'Maximum tokens reached',
+        }),
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      expect(responses).toHaveLength(3);
+      expect(responses[0].partial).toBe(true);
+      expect(responses[1].partial).toBe(true);
+      expect(responses[2].content?.parts).toEqual([
+        {text: 'Think1', thought: true},
+        {text: 'Answer'},
+      ]);
+      expect(responses[2].errorCode).toBe(FinishReason.MAX_TOKENS);
+      expect(responses[2].errorMessage).toBe('Maximum tokens reached');
+    });
+
+    it('leaves errorCode and errorMessage unset when the stream stops normally', async () => {
+      const gemini = createStreamingGemini([
+        textChunk('Hello'),
+        textChunk(' world', {
+          finishReason: FinishReason.STOP,
+          finishMessage: 'Successfully completed',
+        }),
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      expect(responses).toHaveLength(3);
+      expect(responses[0].partial).toBe(true);
+      expect(responses[1].partial).toBe(true);
+      expect(responses[2].content?.parts).toEqual([{text: 'Hello world'}]);
+      expect(responses[2].finishReason).toBe(FinishReason.STOP);
+      expect(responses[2].errorCode).toBeUndefined();
+      expect(responses[2].errorMessage).toBeUndefined();
+    });
+
+    it('yields only the function call when the stream has no text', async () => {
+      const gemini = createStreamingGemini([
+        functionCallChunk('lookup', {finishReason: FinishReason.STOP}),
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      expect(responses).toHaveLength(1);
+      expect(responses[0].content?.parts?.[0]?.functionCall?.name).toBe(
+        'lookup',
+      );
+    });
+
+    it('aggregates text before and after a function call separately', async () => {
+      const gemini = createStreamingGemini([
+        textChunk('First text'),
+        functionCallChunk('lookup'),
+        textChunk(' second text', {finishReason: FinishReason.STOP}),
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      expect(responses).toHaveLength(5);
+      expect(responses[0].partial).toBe(true);
+      expect(responses[0].content?.parts).toEqual([{text: 'First text'}]);
+      expect(responses[1].partial).toBe(false);
+      expect(responses[1].content?.parts).toEqual([{text: 'First text'}]);
+      expect(responses[2].content?.parts?.[0]?.functionCall?.name).toBe(
+        'lookup',
+      );
+      expect(responses[3].partial).toBe(true);
+      expect(responses[3].content?.parts).toEqual([{text: ' second text'}]);
+      expect(responses[4].partial).toBe(false);
+      expect(responses[4].content?.parts).toEqual([{text: ' second text'}]);
+      expect(responses[4].errorCode).toBeUndefined();
+    });
+
+    it('aggregates several text parts of one chunk', async () => {
+      const gemini = createStreamingGemini([
+        {
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{text: 'First part'}, {text: ' second part'}],
+              },
+              finishReason: FinishReason.STOP,
+            },
+          ],
+        },
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      expect(responses).toHaveLength(2);
+      expect(responses[0].partial).toBe(true);
+      expect(responses[0].content?.parts?.[0]?.text).toBe('First part');
+      expect(responses[1].partial).toBe(false);
+      expect(responses[1].content?.parts).toEqual([
+        {text: 'First part second part'},
+      ]);
+    });
+
+    it('aggregates thought and text on each side of a function call', async () => {
+      const gemini = createStreamingGemini([
+        thoughtChunk('Thinking...'),
+        textChunk("Here's my answer"),
+        functionCallChunk('lookup'),
+        thoughtChunk('More thinking...'),
+        textChunk(' and conclusion', {finishReason: FinishReason.STOP}),
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      expect(responses).toHaveLength(7);
+      expect(responses[2].partial).toBe(false);
+      expect(responses[2].content?.parts).toEqual([
+        {text: 'Thinking...', thought: true},
+        {text: "Here's my answer"},
+      ]);
+      expect(responses[6].partial).toBe(false);
+      expect(responses[6].content?.parts).toEqual([
+        {text: 'More thinking...', thought: true},
+        {text: ' and conclusion'},
+      ]);
+      expect(responses[6].errorCode).toBeUndefined();
+    });
+
+    it('produces one aggregate for each run of text around a function call', async () => {
+      const gemini = createStreamingGemini([
+        textChunk('First'),
+        textChunk(' chunk'),
+        functionCallChunk('divide'),
+        textChunk('Second'),
+        textChunk(' chunk', {finishReason: FinishReason.STOP}),
+      ]);
+
+      const responses = await collectResponses(gemini, true);
+
+      const aggregatedTexts = responses
+        .filter(
+          (response) => !response.partial && response.content?.parts?.[0]?.text,
+        )
+        .map((response) => response.content?.parts);
+      expect(aggregatedTexts).toEqual([
+        [{text: 'First chunk'}],
+        [{text: 'Second chunk'}],
+      ]);
+      expect(responses.at(-1)?.errorCode).toBeUndefined();
+      expect(
+        responses.flatMap((response) =>
+          (response.content?.parts ?? []).flatMap(
+            (part) => part.functionCall?.name ?? [],
+          ),
+        ),
+      ).toEqual(['divide']);
+    });
   });
 
   describe('connect', () => {
@@ -1064,6 +1726,83 @@ describe('GoogleLlm', () => {
         }),
       );
     });
+
+    it('merges tracking headers and sets apiVersion when liveConnectConfig.httpOptions is provided', async () => {
+      const llm = new TestGemini({apiKey: 'test-key'});
+      const trackingHeaders = llm.getTrackingHeaders();
+      const request: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [],
+        liveConnectConfig: {
+          httpOptions: {
+            headers: {'custom-live-header': 'live-value'},
+          },
+        },
+        config: {
+          systemInstruction: 'You are a helpful assistant.',
+          tools: [{googleSearch: {}}],
+        },
+        toolsDict: {},
+      };
+
+      const connection = await llm.connect(request);
+      expect(connection).toBeDefined();
+
+      expect(llm.liveApiClient.live.connect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          model: 'gemini-2.5-flash',
+          config: expect.objectContaining({
+            httpOptions: {
+              headers: {
+                'custom-live-header': 'live-value',
+                ...trackingHeaders,
+              },
+              apiVersion: llm.liveApiVersion,
+            },
+            systemInstruction: {
+              role: 'system',
+              parts: [{text: 'You are a helpful assistant.'}],
+            },
+            tools: [{googleSearch: {}}],
+          }),
+        }),
+      );
+    });
+
+    it('leaves liveConnectConfig.httpOptions undefined when no custom headers are provided', async () => {
+      const llm = new TestGemini({apiKey: 'test-key'});
+      const request: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [],
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: 'You are a helpful assistant.',
+          tools: [{googleSearch: {}}],
+        },
+        toolsDict: {},
+      };
+
+      const connection = await llm.connect(request);
+      expect(connection).toBeDefined();
+      expect(request.liveConnectConfig.httpOptions).toBeUndefined();
+      expect(
+        vi.mocked(llm.liveApiClient.live.connect).mock.calls[0]?.[0]?.config
+          ?.httpOptions,
+      ).toBeUndefined();
+
+      expect(llm.liveApiClient.live.connect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          model: 'gemini-2.5-flash',
+          config: expect.objectContaining({
+            systemInstruction: {
+              role: 'system',
+              parts: [{text: 'You are a helpful assistant.'}],
+            },
+            tools: [{googleSearch: {}}],
+          }),
+        }),
+      );
+    });
   });
 
   describe('liveApiVersion', () => {
@@ -1083,6 +1822,37 @@ describe('GoogleLlm', () => {
         model: 'gemini-3.1-flash-live-preview',
       });
       expect(llm.liveApiVersion).toBe('v1alpha');
+    });
+  });
+
+  describe('supportedModels', () => {
+    it('defines regex patterns matching supported Gemini model names and Vertex endpoints', () => {
+      expect(Gemini.supportedModels).toEqual(
+        expect.arrayContaining([
+          /gemini-.*/,
+          /^model-optimizer-.*/,
+          /projects\/.+\/locations\/.+\/endpoints\/.+/,
+          /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
+        ]),
+      );
+
+      const isSupported = (model: string) =>
+        Gemini.supportedModels.some((pattern) =>
+          typeof pattern === 'string' ? pattern === model : pattern.test(model),
+        );
+
+      expect(isSupported('gemini-1.5-flash')).toBe(true);
+      expect(isSupported('gemini-1.5-pro')).toBe(true);
+      expect(isSupported('model-optimizer-exp-04-09')).toBe(true);
+      expect(isSupported('custom-model-optimizer-foo')).toBe(false);
+      expect(LLMRegistry.resolve('model-optimizer-exp-04-09')).toBe(Gemini);
+      expect(isSupported('projects/p/locations/l/endpoints/e')).toBe(true);
+      expect(
+        isSupported(
+          'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
+        ),
+      ).toBe(true);
+      expect(isSupported('unsupported-model')).toBe(false);
     });
   });
 });
@@ -1166,5 +1936,29 @@ describe('Gemini computer use requests', () => {
       'You are a browser agent.',
     );
     expect(llmRequest.toolsDict).toEqual({wait: waitTool});
+  });
+
+  it('handles a request when config is omitted', async () => {
+    const {llmRequest, waitTool} = makeComputerUseRequest('gemini-2.5-flash');
+    llmRequest.config = undefined;
+
+    await send(llmRequest);
+
+    expect(llmRequest.config).toEqual({
+      httpOptions: {
+        headers: new TestGemini({apiKey: 'test-key'}).getTrackingHeaders(),
+      },
+    });
+    expect(llmRequest.toolsDict).toEqual({wait: waitTool});
+  });
+
+  it('does not add wait_5_seconds when wait is absent from toolsDict', async () => {
+    const {llmRequest} = makeComputerUseRequest('gemini-2.5-flash');
+    llmRequest.toolsDict = {};
+
+    await send(llmRequest);
+
+    expect(llmRequest.config?.systemInstruction).toBeUndefined();
+    expect(llmRequest.toolsDict).toEqual({});
   });
 });

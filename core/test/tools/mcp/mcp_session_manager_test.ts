@@ -92,7 +92,67 @@ describe('MCPSessionManager', () => {
       command: 'test-command',
       args: ['arg1', 'arg2'],
     });
-    expect(client.connect).toHaveBeenCalled();
+    // No timeout is set, so the MCP SDK applies its own default.
+    expect(client.connect).toHaveBeenCalledWith(expect.anything(), {});
+  });
+
+  it('passes a custom stdio timeout in milliseconds when connecting', async () => {
+    const manager = new MCPSessionManager({
+      type: 'StdioConnectionParams',
+      serverParams: {
+        command: 'test-command',
+      },
+      timeout: 12,
+    });
+
+    const client = await manager.createSession();
+
+    expect(client.connect).toHaveBeenCalledWith(expect.anything(), {
+      timeout: 12000,
+    });
+  });
+
+  it('builds request options with a timeout only for stdio with a configured timeout', () => {
+    const controller = new AbortController();
+    const stdioDefault = new MCPSessionManager({
+      type: 'StdioConnectionParams',
+      serverParams: {command: 'test-command'},
+    });
+    expect(stdioDefault.getRequestOptions()).toEqual({});
+    expect(stdioDefault.getRequestOptions()).not.toHaveProperty('timeout');
+    expect(stdioDefault.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
+
+    const stdioCustom = new MCPSessionManager({
+      type: 'StdioConnectionParams',
+      serverParams: {command: 'test-command'},
+      timeout: 15,
+    });
+    expect(stdioCustom.getRequestOptions()).toEqual({timeout: 15000});
+    expect(stdioCustom.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+      timeout: 15000,
+    });
+
+    const httpManager = new MCPSessionManager({
+      type: 'StreamableHTTPConnectionParams',
+      url: 'http://test-url',
+      timeout: 30,
+    });
+    expect(httpManager.getRequestOptions()).toEqual({});
+    expect(httpManager.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
+
+    const sseManager = new MCPSessionManager({
+      type: 'SseConnectionParams',
+      url: 'http://test-sse-url/sse',
+    });
+    expect(sseManager.getRequestOptions()).toEqual({});
+    expect(sseManager.getRequestOptions(controller.signal)).toEqual({
+      signal: controller.signal,
+    });
   });
 
   it('creates an http client with transport options headers', async () => {
@@ -359,6 +419,150 @@ describe('MCPSessionManager', () => {
       await manager.createSession();
 
       expect(StdioClientTransport).toHaveBeenLastCalledWith(serverParams);
+      expect(vi.mocked(StdioClientTransport).mock.lastCall).toEqual([
+        {command: 'test-command', args: ['arg1']},
+      ]);
+    });
+  });
+
+  describe('extra session headers', () => {
+    it('adds extra headers to the streamable HTTP transportOptions headers, replacing a caller header in any casing', async () => {
+      const transportOptions = {
+        requestInit: {
+          headers: {'X-Test-Header': 'value', 'Authorization': 'Bearer old'},
+        },
+      };
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url',
+        transportOptions,
+      });
+
+      await manager.createSession({authorization: 'Bearer new'});
+
+      expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-url'),
+        {
+          requestInit: {
+            headers: {
+              'X-Test-Header': 'value',
+              'authorization': 'Bearer new',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+      expect(transportOptions.requestInit.headers).toEqual({
+        'X-Test-Header': 'value',
+        'Authorization': 'Bearer old',
+      });
+    });
+
+    it('adds extra headers to the deprecated streamable HTTP header field', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url',
+        header: {'x-test-header': 'value'},
+      });
+
+      await manager.createSession({'X-API-Key': 'key-1'});
+
+      expect(StreamableHTTPClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-url'),
+        {
+          requestInit: {
+            headers: {
+              'x-test-header': 'value',
+              'X-API-Key': 'key-1',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('adds extra headers to the SSE headers, replacing a caller header in any casing', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {'x-sse-header': 'sse-value', 'AUTHORIZATION': 'Bearer old'},
+      });
+
+      await manager.createSession({Authorization: 'Bearer new'});
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'x-sse-header': 'sse-value',
+              'Authorization': 'Bearer new',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('adds extra headers to the SSE transportOptions headers', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        transportOptions: {
+          requestInit: {headers: {'x-priority': 'transport-options'}},
+        },
+      });
+
+      await manager.createSession({Authorization: 'Bearer token'});
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              'x-priority': 'transport-options',
+              'Authorization': 'Bearer token',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('collapses extra headers that differ only in casing to the later one', async () => {
+      const manager = new MCPSessionManager({
+        type: 'SseConnectionParams',
+        url: 'http://test-sse-url/sse',
+        headers: {'Authorization': 'Bearer old'},
+      });
+
+      await manager.createSession({
+        Authorization: 'Bearer first',
+        authorization: 'Bearer second',
+      });
+
+      expect(SSEClientTransport).toHaveBeenLastCalledWith(
+        new URL('http://test-sse-url/sse'),
+        {
+          requestInit: {
+            headers: {
+              authorization: 'Bearer second',
+              ...trackingHeaders(),
+            },
+          },
+        },
+      );
+    });
+
+    it('ignores extra headers for stdio', async () => {
+      const serverParams = {command: 'test-command', args: ['arg1']};
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams,
+      });
+
+      await manager.createSession({Authorization: 'Bearer token'});
+
       expect(vi.mocked(StdioClientTransport).mock.lastCall).toEqual([
         {command: 'test-command', args: ['arg1']},
       ]);
@@ -898,6 +1102,132 @@ describe('MCPSessionManager', () => {
       await manager.releaseSession(session1);
       expect(session1.close).toHaveBeenCalledTimes(1);
       expect(manager.getActiveSessions()).toEqual([session2]);
+    });
+
+    it('keys HTTP/SSE shared sessions by normalized case-insensitive headers and isolates credentials', async () => {
+      vi.mocked(Client).mockClear();
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url/mcp',
+      });
+
+      const discoverySession = await manager.getSession();
+      const emptyHeadersSession = await manager.getSession({});
+      expect(emptyHeadersSession).toBe(discoverySession);
+
+      const user1SessionA = await manager.getSession({
+        Authorization: 'Bearer token-1',
+      });
+      const user1SessionB = await manager.getSession({
+        authorization: 'Bearer token-1',
+      });
+      const user2Session = await manager.getSession({
+        Authorization: 'Bearer token-2',
+      });
+
+      expect(user1SessionA).not.toBe(discoverySession);
+      expect(user1SessionB).toBe(user1SessionA);
+      expect(user2Session).not.toBe(user1SessionA);
+      expect(Client).toHaveBeenCalledTimes(3);
+      expect(manager.getActiveSessions()).toHaveLength(3);
+
+      await manager.close();
+      expect(manager.getActiveSessions()).toEqual([]);
+    });
+
+    it('ignores HTTP headers for stdio shared sessions', async () => {
+      vi.mocked(Client).mockClear();
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const s1 = await manager.getSession();
+      const s2 = await manager.getSession({Authorization: 'Bearer ignored'});
+
+      expect(s2).toBe(s1);
+      expect(Client).toHaveBeenCalledTimes(1);
+      await manager.close();
+    });
+
+    it('retains atomically inside acquireSession so concurrent close() cannot close before caller resumes', async () => {
+      let resolveConnect: () => void = () => {};
+      const connectGate = new Promise<void>((resolve) => {
+        resolveConnect = resolve;
+      });
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockImplementation(() => connectGate),
+          close: vi.fn().mockResolvedValue(undefined),
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      // Cold-start concurrent acquireSession calls both retain atomically on connect.
+      const p1 = manager.acquireSession();
+      const p2 = manager.acquireSession();
+      resolveConnect();
+      const [s1, s2] = await Promise.all([p1, p2]);
+      expect(s1).toBe(s2);
+
+      // Even if close() runs before either caller releases, teardown is deferred.
+      await manager.close();
+      expect(s1.close).not.toHaveBeenCalled();
+
+      await manager.releaseSession(s1);
+      expect(s1.close).not.toHaveBeenCalled();
+      await manager.releaseSession(s2);
+      expect(s1.close).toHaveBeenCalledTimes(1);
+
+      // Fast-path cached acquireSession also retains synchronously before microtask close().
+      const cached = await manager.getSession();
+      const acquiredPromise = manager.acquireSession();
+      const closePromise = manager.close();
+      const acquired = await acquiredPromise;
+      await closePromise;
+      expect(acquired).toBe(cached);
+      expect(cached.close).not.toHaveBeenCalled();
+
+      await manager.releaseSession(acquired);
+      expect(cached.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('evictSession detaches shared session immediately and defers close while retained by another caller', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const s1 = await manager.acquireSession();
+      const s1Again = await manager.acquireSession();
+      expect(s1Again).toBe(s1);
+
+      // First caller hits a disconnect and evicts s1 while second caller is still active.
+      await manager.evictSession(s1);
+      expect(s1.close).not.toHaveBeenCalled();
+
+      // Next caller (or retry) immediately gets a fresh session.
+      const fresh = await manager.acquireSession();
+      expect(fresh).not.toBe(s1);
+
+      // Releasing caller 1 leaves caller 2 holding s1 open.
+      await manager.releaseSession(s1);
+      expect(s1.close).not.toHaveBeenCalled();
+
+      // Releasing caller 2 finally closes s1.
+      await manager.releaseSession(s1Again);
+      expect(s1.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([fresh]);
+
+      // Idle eviction closes immediately.
+      await manager.releaseSession(fresh);
+      await manager.evictSession();
+      expect(fresh.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
     });
   });
 

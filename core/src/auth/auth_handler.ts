@@ -6,6 +6,7 @@
 
 import {cloneDeep} from 'lodash-es';
 
+import {tempInternalStateKey} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 
@@ -19,6 +20,10 @@ import {
 
 /** The only PKCE code challenge method this handler supports. */
 const S256_CODE_CHALLENGE_METHOD = 'S256';
+
+function authResponseStateKey(credentialKey: string): string {
+  return tempInternalStateKey(`auth_${credentialKey}`);
+}
 
 /**
  * A handler that handles the auth flow in Agent Development Kit to help
@@ -34,9 +39,28 @@ export class AuthHandler {
   constructor(public authConfig: AuthConfig) {}
 
   getAuthResponse(state: State): AuthCredential | undefined {
-    const credentialKey = 'temp:' + this.authConfig.credentialKey;
+    return state.get<AuthCredential>(
+      authResponseStateKey(this.authConfig.credentialKey),
+    );
+  }
 
-    return state.get<AuthCredential>(credentialKey);
+  /**
+   * Exchanges the authorization response in {@link authConfig} for tokens.
+   *
+   * @return The exchanged credential, or `undefined` if no exchanged credential
+   *     is present.
+   */
+  async exchangeAuthToken(): Promise<AuthCredential | undefined> {
+    if (!this.authConfig.exchangedAuthCredential) {
+      return undefined;
+    }
+
+    const exchanger = new OAuth2CredentialExchanger();
+    const exchangedCredential = await exchanger.exchange({
+      authCredential: this.authConfig.exchangedAuthCredential,
+      authScheme: this.authConfig.authScheme,
+    });
+    return exchangedCredential.credential;
   }
 
   /**
@@ -50,7 +74,7 @@ export class AuthHandler {
       throw new Error('credentialKey is empty.');
     }
 
-    const credentialKey = 'temp:' + this.authConfig.credentialKey;
+    const credentialKey = authResponseStateKey(this.authConfig.credentialKey);
 
     const authSchemeType = this.authConfig.authScheme.type;
     if (!['oauth2', 'openIdConnect'].includes(authSchemeType)) {
@@ -60,12 +84,7 @@ export class AuthHandler {
     }
 
     if (this.authConfig.exchangedAuthCredential) {
-      const exchanger = new OAuth2CredentialExchanger();
-      const exchangedCredential = await exchanger.exchange({
-        authCredential: this.authConfig.exchangedAuthCredential,
-        authScheme: this.authConfig.authScheme,
-      });
-      state.set(credentialKey, exchangedCredential.credential);
+      state.set(credentialKey, await this.exchangeAuthToken());
     }
   }
 

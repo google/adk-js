@@ -8,12 +8,22 @@ import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
   createEvent,
   createSession,
+  InMemorySessionService,
   isCompactedEvent,
+  isVertexAiSessionService,
   State,
   VertexAiSessionService,
 } from '@google/adk';
 import {ApiError} from '@google/genai';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import {
   isFastForwardable,
   reconstructNodeStates,
@@ -44,6 +54,34 @@ import {
   quoteFilterLiteral,
 } from '@google/adk/sessions/vertex_ai_session_service.js';
 import {logger} from '@google/adk/utils/logger.js';
+
+describe('isVertexAiSessionService', () => {
+  it('returns true for VertexAiSessionService instances and symbol-branded copies', () => {
+    const vertexService = new VertexAiSessionService({
+      projectId: 'test-project',
+      location: 'us-central1',
+    });
+    const crossCopy = {
+      [Symbol.for('google.adk.vertexAiSessionService')]: true,
+    };
+
+    expect(isVertexAiSessionService(vertexService)).toBe(true);
+    expect(isVertexAiSessionService(crossCopy)).toBe(true);
+  });
+
+  it('returns false for other session services, non-matching symbols, and non-objects', () => {
+    expect(isVertexAiSessionService(new InMemorySessionService())).toBe(false);
+    expect(
+      isVertexAiSessionService({
+        [Symbol.for('google.adk.vertexAiSessionService')]: false,
+      }),
+    ).toBe(false);
+    expect(isVertexAiSessionService({})).toBe(false);
+    expect(isVertexAiSessionService(null)).toBe(false);
+    expect(isVertexAiSessionService(undefined)).toBe(false);
+    expect(isVertexAiSessionService('vertexai')).toBe(false);
+  });
+});
 
 describe('isVertexAiConnectionString', () => {
   it('returns true for vertexai://', () => {
@@ -282,6 +320,63 @@ describe('VertexAiSessionService', () => {
       });
     });
 
+    it('strips bare and scoped ADK-internal keys in createSession while appendEvent preserves them', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        state: {
+          foo: 'bar',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {sessionState: {foo: 'bar'}},
+      });
+
+      const session = createSession({
+        id: 'session-internal',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-internal',
+          author: 'model',
+          actions: {
+            stateDelta: {
+              __adk_internal_checkpoint: 'saved',
+              'app:__adk_internal_flag': true,
+            },
+            artifactDelta: {},
+            requestedAuthConfigs: {},
+            requestedToolConfirmations: {},
+          },
+        }),
+      });
+
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            actions: expect.objectContaining({
+              stateDelta: {
+                __adk_internal_checkpoint: 'saved',
+                'app:__adk_internal_flag': true,
+              },
+            }),
+          }),
+        }),
+      );
+      expect(session.state['__adk_internal_checkpoint']).toBe('saved');
+    });
+
     it('passes sessionId in config if provided', async () => {
       await service.createSession({
         appName: '12345',
@@ -455,6 +550,32 @@ describe('VertexAiSessionService', () => {
       );
 
       loggerSpy.mockRestore();
+    });
+
+    it('throws error if session does not belong to user when agentEngineId is configured', async () => {
+      const serviceWithEngineId = new VertexAiSessionService({
+        sessions: mockClient as unknown as Sessions,
+        agentEngineId: '123',
+      });
+      mockClient.get.mockResolvedValue({
+        name: 'reasoningEngines/123/sessions/my-session-id',
+        userId: 'otherUser',
+      });
+      const loggerSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      onTestFinished(() => loggerSpy.mockRestore());
+
+      await expect(
+        serviceWithEngineId.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'my-session-id',
+        }),
+      ).rejects.toThrow(
+        'Session my-session-id does not belong to user testUser',
+      );
+      expect(mockClient.get).toHaveBeenCalledWith({
+        name: 'reasoningEngines/123/sessions/my-session-id',
+      });
     });
 
     it('parses events from API response including compaction and usage metadata', async () => {
@@ -656,6 +777,27 @@ describe('VertexAiSessionService', () => {
       expect(session).toBeUndefined();
       expect(loggerSpy).not.toHaveBeenCalled();
       loggerSpy.mockRestore();
+    });
+
+    it('uses agentEngineId when configured and returns undefined if session does not exist', async () => {
+      const serviceWithEngineId = new VertexAiSessionService({
+        sessions: mockClient as unknown as Sessions,
+        agentEngineId: 'custom-engine-id',
+      });
+      mockClient.get.mockRejectedValueOnce(
+        new ApiError({message: 'Session not found', status: 404}),
+      );
+
+      const session = await serviceWithEngineId.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session).toBeUndefined();
+      expect(mockClient.get).toHaveBeenCalledWith({
+        name: 'reasoningEngines/custom-engine-id/sessions/my-session-id',
+      });
     });
 
     it('returns undefined when events.listInternal rejects with an ApiError 404', async () => {

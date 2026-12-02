@@ -8,7 +8,13 @@ import {FunctionDeclaration, Schema, Type} from '@google/genai';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
-import {isZodObject, zodObjectToSchema} from '../utils/simple_zod_to_json.js';
+import {
+  getZodVoidOrUndefinedDescription,
+  isZodObject,
+  isZodSchema,
+  isZodVoidOrUndefined,
+  zodObjectToSchema,
+} from '../utils/simple_zod_to_json.js';
 
 import {Context} from '../agents/context.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
@@ -95,6 +101,8 @@ export type ToolOptions<TParameters extends ToolInputParameters> = {
   response?: SchemaLike;
   execute: ToolExecuteFunction<TParameters>;
   isLongRunning?: boolean;
+  /** Optional JSON-serializable key-value metadata associated with the tool. */
+  customMetadata?: Record<string, unknown>;
   /**
    * Whether this tool requires user confirmation before it runs. A boolean, or
    * a predicate over the (validated) call arguments and tool context returning
@@ -142,12 +150,11 @@ function toResponseSchema(response: SchemaLike): Schema {
   if (isZodObject(response)) {
     return zodObjectToSchema(response);
   }
-  if (
-    typeof response === 'object' &&
-    response !== null &&
-    'safeParse' in response &&
-    typeof (response as {safeParse?: unknown}).safeParse === 'function'
-  ) {
+  if (isZodSchema(response)) {
+    if (isZodVoidOrUndefined(response)) {
+      const description = getZodVoidOrUndefinedDescription(response);
+      return description ? {type: Type.NULL, description} : {type: Type.NULL};
+    }
     const jsonSchema = toJsonSchema(response);
     // `toGeminiSchema` carries the schema constraints (bounds, lengths,
     // patterns) at every depth, so nothing is restored here afterwards.
@@ -243,6 +250,7 @@ export class FunctionTool<
       name,
       description: options.description,
       isLongRunning: options.isLongRunning,
+      customMetadata: options.customMetadata,
     });
     this.execute = options.execute;
     this.parameters = options.parameters;
@@ -292,12 +300,30 @@ export class FunctionTool<
         return pending;
       }
 
-      return await this.execute(validatedArgs, req.toolContext);
+      return await this.invokeExecute(validatedArgs, req);
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       throw new Error(`Error in tool '${this.name}': ${errorMessage}`);
     }
+  }
+
+  /**
+   * Calls the user-defined `execute` function for one {@link runAsync} call,
+   * after argument validation and the confirmation gate.
+   *
+   * A subclass overrides this to pass values that belong to one call, carried
+   * on `req`, to its own callback without storing them on the instance.
+   *
+   * @param input The validated arguments.
+   * @param req The request passed to {@link runAsync}.
+   * @returns The return value of the `execute` function.
+   */
+  protected invokeExecute(
+    input: ToolExecuteArgument<TParameters>,
+    req: RunAsyncToolRequest,
+  ): Promise<unknown> | unknown {
+    return this.execute(input, req.toolContext);
   }
 
   /**
@@ -313,7 +339,11 @@ export class FunctionTool<
     const argsToCall: Record<string, unknown> = isPlainRecord(validatedArgs)
       ? {...validatedArgs}
       : {...req.args};
-    const activeTool = req.invocationContext.activeStreamingTools?.[this.name];
+    const activeStreamingTools = req.invocationContext.activeStreamingTools;
+    const activeTool =
+      activeStreamingTools && Object.hasOwn(activeStreamingTools, this.name)
+        ? activeStreamingTools[this.name]
+        : undefined;
     if (activeTool?.stream) {
       argsToCall['inputStream'] = activeTool.stream;
     }
@@ -438,6 +468,7 @@ const SCHEMA_TYPE_MAP: Readonly<Record<string, Type>> = {
   List: Type.ARRAY,
   Tuple: Type.ARRAY,
   Any: Type.TYPE_UNSPECIFIED,
+  any: Type.TYPE_UNSPECIFIED,
   STRING: Type.STRING,
   INTEGER: Type.INTEGER,
   NUMBER: Type.NUMBER,
@@ -446,8 +477,16 @@ const SCHEMA_TYPE_MAP: Readonly<Record<string, Type>> = {
   OBJECT: Type.OBJECT,
   NULL: Type.NULL,
   null: Type.NULL,
+  void: Type.NULL,
+  undefined: Type.NULL,
   TYPE_UNSPECIFIED: Type.TYPE_UNSPECIFIED,
 };
+
+function lookupSchemaType(rawType: string): Type {
+  return Object.hasOwn(SCHEMA_TYPE_MAP, rawType)
+    ? SCHEMA_TYPE_MAP[rawType]
+    : Type.TYPE_UNSPECIFIED;
+}
 
 function annotateNullableFields(schema: Record<string, unknown>): void {
   const properties = schema['properties'];
@@ -492,7 +531,7 @@ function annotateRequiredFields(schema: Record<string, unknown>): void {
     if (
       isPlainRecord(fieldSchema) &&
       !fieldSchema['nullable'] &&
-      !('default' in fieldSchema)
+      !Object.hasOwn(fieldSchema, 'default')
     ) {
       required.push(fieldName);
     }
@@ -518,7 +557,14 @@ function removeAnyOf(schema: Record<string, unknown>): void {
           branch['type'] !== 'null' &&
           branch['type'] !== Type.NULL
         ) {
-          Object.assign(propertySchema, branch);
+          for (const [key, value] of Object.entries(branch)) {
+            Object.defineProperty(propertySchema, key, {
+              value,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
           break;
         }
       }
@@ -583,7 +629,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
     propertySchema['type'] = Type.OBJECT;
     propertySchema['nullable'] = true;
   } else if (typeof rawType === 'string') {
-    propertySchema['type'] = SCHEMA_TYPE_MAP[rawType] ?? Type.TYPE_UNSPECIFIED;
+    propertySchema['type'] = lookupSchemaType(rawType);
     if (
       propertySchema['type'] === Type.ARRAY &&
       isPlainRecord(propertySchema['items'])
@@ -601,8 +647,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
   if (Array.isArray(propertySchema['anyOf'])) {
     for (const branch of propertySchema['anyOf']) {
       if (isPlainRecord(branch) && typeof branch['type'] === 'string') {
-        branch['type'] =
-          SCHEMA_TYPE_MAP[branch['type']] ?? Type.TYPE_UNSPECIFIED;
+        branch['type'] = lookupSchemaType(branch['type']);
         propertySchema['type'] = branch['type'];
       }
     }
@@ -627,22 +672,28 @@ function resolveReturnSchema(
 ): Schema | undefined {
   const funcObj =
     typeof func === 'function' || isPlainRecord(func)
-      ? (func as {response?: SchemaLike; returnType?: string})
+      ? (func as {response?: SchemaLike | null; returnType?: string | null})
       : undefined;
   const responseCandidate =
-    funcObj?.response ??
-    (beforeParamSchema['response'] as SchemaLike | undefined);
+    funcObj?.response !== undefined
+      ? funcObj.response
+      : beforeParamSchema['response'];
+  if (responseCandidate === null) {
+    return {type: Type.NULL};
+  }
   if (responseCandidate !== undefined) {
-    return toResponseSchema(responseCandidate);
+    return toResponseSchema(responseCandidate as SchemaLike);
   }
   const returnTypeCandidate =
-    funcObj?.returnType ??
-    (typeof beforeParamSchema['returnType'] === 'string'
-      ? beforeParamSchema['returnType']
-      : undefined);
+    funcObj?.returnType !== undefined
+      ? funcObj.returnType
+      : beforeParamSchema['returnType'];
+  if (returnTypeCandidate === null) {
+    return {type: Type.NULL};
+  }
   if (typeof returnTypeCandidate === 'string') {
     return {
-      type: SCHEMA_TYPE_MAP[returnTypeCandidate] ?? Type.TYPE_UNSPECIFIED,
+      type: lookupSchemaType(returnTypeCandidate),
     };
   }
   if (typeof func === 'function') {
@@ -661,7 +712,8 @@ export function buildFunctionDeclarationUtil(
   func: unknown,
   beforeParamSchema: Record<string, unknown>,
 ): FunctionDeclaration {
-  const schemaCopy = structuredClone(beforeParamSchema);
+  const {response: _response, ...clonableSchema} = beforeParamSchema;
+  const schemaCopy = structuredClone(clonableSchema);
   mapSchemaTypes(schemaCopy);
   const properties = isPlainRecord(schemaCopy['properties'])
     ? (schemaCopy['properties'] as Record<string, Schema>)
@@ -685,7 +737,7 @@ export function buildFunctionDeclarationUtil(
     declaration.parameters = parameters;
   }
   if (vertexai) {
-    const responseSchema = resolveReturnSchema(func, schemaCopy);
+    const responseSchema = resolveReturnSchema(func, beforeParamSchema);
     if (responseSchema !== undefined) {
       declaration.response = responseSchema;
     }

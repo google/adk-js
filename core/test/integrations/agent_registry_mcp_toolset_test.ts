@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   AgentRegistrySingleMCPToolset,
@@ -351,6 +353,98 @@ describe('AgentRegistrySingleMCPToolset', () => {
 
       await toolset.close();
       expect(mockClose).toHaveBeenCalledTimes(4);
+    });
+
+    it('handles Headers and tuple requestInit headers with case-insensitive key matching', async () => {
+      let headerVariant: Record<string, string> = {
+        Authorization: 'Bearer case-token',
+      };
+      const toolset = new AgentRegistrySingleMCPToolset({
+        connectionParams: {
+          ...BASE_PARAMS,
+          transportOptions: {
+            requestInit: {
+              headers: new Headers([
+                ['X-Base', 'base-val'],
+                ['authorization', 'Bearer stale-base'],
+              ]),
+            },
+          },
+        },
+        headerProvider: async () => headerVariant,
+      });
+
+      const toolContext = new Context({
+        invocationContext: {
+          abortSignal: new AbortController().signal,
+          session: {state: {}},
+        } as unknown as InvocationContext,
+      });
+
+      const tools1 = await toolset.getTools();
+      expect(
+        vi.mocked(StreamableHTTPClientTransport).mock.calls.at(-1)?.[1]
+          ?.requestInit?.headers,
+      ).toMatchObject({
+        'x-base': 'base-val',
+        Authorization: 'Bearer case-token',
+      });
+      await tools1[0].runAsync({args: {q: '1'}, toolContext});
+
+      // Same token with different header name casing reuses the existing manager.
+      headerVariant = {authorization: 'Bearer case-token'};
+      const tools2 = await toolset.getTools();
+      await tools2[1].runAsync({
+        args: {url: 'https://example.com'},
+        toolContext,
+      });
+
+      // 2 discovery sessions (closed) + 1 shared execution session reused across both calls.
+      expect(mockConnect).toHaveBeenCalledTimes(3);
+      expect(mockClose).toHaveBeenCalledTimes(2);
+
+      await toolset.close();
+      expect(mockClose).toHaveBeenCalledTimes(3);
+    });
+
+    it('reuses a single manager across concurrent cold-start getTools calls with identical headers', async () => {
+      let releaseHeaders: () => void = () => {};
+      const headerGate = new Promise<void>((resolve) => {
+        releaseHeaders = resolve;
+      });
+      const toolset = new AgentRegistrySingleMCPToolset({
+        connectionParams: BASE_PARAMS,
+        headerProvider: async () => {
+          await headerGate;
+          return {Authorization: 'Bearer concurrent-token'};
+        },
+      });
+      const toolContext = new Context({
+        invocationContext: {
+          abortSignal: new AbortController().signal,
+          session: {state: {}},
+        } as unknown as InvocationContext,
+      });
+
+      const p1 = toolset.getTools();
+      const p2 = toolset.getTools();
+      releaseHeaders();
+      const [tools1, tools2] = await Promise.all([p1, p2]);
+
+      // Both returned tools share the exact same underlying MCPSessionManager.
+      await tools1[0].runAsync({args: {q: 'a'}, toolContext});
+      await tools2[1].runAsync({
+        args: {url: 'https://example.com'},
+        toolContext,
+      });
+
+      // 2 discovery sessions (closed) + 1 shared execution session.
+      expect(Client).toHaveBeenCalledTimes(3);
+      expect(mockConnect).toHaveBeenCalledTimes(3);
+      expect(mockClose).toHaveBeenCalledTimes(2);
+
+      await toolset.close();
+      expect(mockClose).toHaveBeenCalledTimes(3);
     });
   });
 });
