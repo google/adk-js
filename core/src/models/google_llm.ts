@@ -16,13 +16,13 @@ import {
 } from '@google/genai';
 
 import {adaptComputerUseTool} from '../tools/computer_use/computer_use_toolset.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
+import {AsyncQueue} from '../utils/async_queue.js';
 import {mergeTrackingHeaders} from '../utils/client_labels.js';
 import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
-import {GoogleLLMVariant} from '../utils/variant_utils.js';
-
-import {AsyncQueue} from '../utils/async_queue.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
+import {GoogleLLMVariant} from '../utils/variant_utils.js';
 import {BaseLlm} from './base_llm.js';
 import {BaseLlmConnection} from './base_llm_connection.js';
 import {GeminiLlmConnection} from './gemini_llm_connection.js';
@@ -215,7 +215,7 @@ export class Gemini extends BaseLlm {
       const streamResult =
         await this.apiClient.models.generateContentStream(params);
       const aggregator = new GeminiStreamingResponseAggregator();
-      for await (const response of streamResult) {
+      for await (const response of toClosableAsyncIterable(streamResult)) {
         yield* aggregator.processResponse(response);
       }
       const finalResponse = aggregator.close();
