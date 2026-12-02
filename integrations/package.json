@@ -64,6 +64,7 @@
     "@anthropic-ai/vertex-sdk": "^1.0.0",
     "@google-cloud/bigquery": "^9.2.0",
     "@google-cloud/bigquery-storage": "^6.1.0",
+    "@google-cloud/bigtable": "^7.5.1",
     "@google-cloud/spanner": "^9.1.0",
     "@google-cloud/storage": "^7.17.1",
     "@langchain/core": "^1.0.0"
@@ -73,6 +74,7 @@
     "@anthropic-ai/vertex-sdk": "^1.0.0",
     "@google-cloud/bigquery": "^9.2.0",
     "@google-cloud/bigquery-storage": "^6.1.0",
+    "@google-cloud/bigtable": "^7.5.1",
     "@google-cloud/spanner": "^9.1.0",
     "@google-cloud/storage": "^7.17.1",
     "@langchain/core": "^0.3.0 || ^1.0.0"
@@ -88,6 +90,9 @@
       "optional": true
     },
     "@google-cloud/bigquery-storage": {
+      "optional": true
+    },
+    "@google-cloud/bigtable": {
       "optional": true
     },
     "@google-cloud/spanner": {

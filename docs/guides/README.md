@@ -72,6 +72,7 @@ Third-party model and ecosystem integrations packaged in `@google/adk-integratio
 - [LangChain tool](integrations/langchain/index.md) - `LangchainTool`, `isLangchainTool`, and adapting LangChain structured and simple tools into ADK tools.
 - [BigQuery agent analytics](integrations/plugins/bigquery_agent_analytics_plugin/index.md) - `BigQueryAgentAnalyticsPlugin` from `@google/adk-integrations/bigquery`, logging agent events to BigQuery through the Storage Write API.
 - [Spanner toolset](integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, `getSpannerClient`, `executeSpannerSql`, and the first-party Cloud Spanner schema inspection and read-only SQL query tools.
+- [Bigtable toolset](integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `getBigtableAdminClient`, `getBigtableDataClient`, `executeBigtableSql`, and the first-party Cloud Bigtable instance/table metadata and GoogleSQL query tools.
 
 ### Memory
 
