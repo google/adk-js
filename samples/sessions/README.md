@@ -1,23 +1,24 @@
 # Sessions Sample (`Session`, `State`, and `InMemorySessionService`)
 
-This sample demonstrates how session state is scoped. One agent writes a session key, a `user:` key, an `app:` key and a `temp:` key through `EventActions.stateDelta`, and `InMemorySessionService` stores each scope separately.
+This sample demonstrates how session state is scoped. One agent writes a session key, two `user:` keys, an `app:` key and a `temp:` key through `EventActions.stateDelta`, and `InMemorySessionService` stores each scope separately. It also shows `State.setDefault`, which initializes a key once.
 
 ## Overview
 
-`SessionStateAgent` is a deterministic `BaseAgent` subclass that calls no model. On each turn it reads `ctx.session.state` and emits one event whose `stateDelta` sets:
+`SessionStateAgent` is a deterministic `BaseAgent` subclass that calls no model. On each turn it wraps `ctx.session.state` and a new `stateDelta` object in a `State`, writes through that `State`, and emits one event that carries the `stateDelta`. The delta sets:
 
 - `turnCount`, a session key, so it counts turns in the current session only.
 - `user:visits`, a user key, so it counts turns across every session of the user.
+- `user:locale`, a user key that `state.setDefault('user:locale', 'en-US')` writes on the first turn of the user only. On later turns the key exists, so `setDefault` returns the stored value and adds nothing to the delta.
 - `app:totalTurns`, an app key, so it counts turns across every user of the app.
 - `temp:lastMessage`, a temporary key, so the session service never stores it.
 
-The `main()` driver creates a session with the padded id `'  first-session  '`, which the service stores as `'first-session'`. It runs two turns in that session and one in a second session for the same user, and prints the state that `getSession` returns after each turn. In the second session, `user:visits` and `app:totalTurns` continue from the first session, `turnCount` starts again at `1`, and `temp:lastMessage` is absent everywhere.
+The `main()` driver creates a session with the padded id `'  first-session  '`, which the service stores as `'first-session'`. It runs two turns in that session and one in a second session for the same user, and prints the state that `getSession` returns after each turn. In the second session, `user:visits` and `app:totalTurns` continue from the first session, `user:locale` keeps its value, `turnCount` starts again at `1`, and `temp:lastMessage` is absent everywhere.
 
 ## Sample Inputs
 
 - `Hello`
 
-  _Turn 1 of the session: every counter reads `1`._
+  _Turn 1 of the session: every counter reads `1`, and `user:locale` is set to `en-US`._
 
 - `Hello again`
 

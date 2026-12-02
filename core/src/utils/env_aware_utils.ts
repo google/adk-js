@@ -9,6 +9,14 @@ import {logger} from './logger.js';
 
 const ENTERPRISE_MODE_ENV_VAR = 'GOOGLE_GENAI_USE_ENTERPRISE';
 const DEPRECATED_ENTERPRISE_MODE_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';
+const SUPPRESS_EXPERIMENTAL_WARNINGS_ENV_VAR =
+  'ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS';
+const TRUTHY_ENV_VALUES: ReadonlySet<string> = new Set([
+  '1',
+  'true',
+  'yes',
+  'on',
+]);
 
 /**
  * Returns true if the environment is a browser.
@@ -156,6 +164,10 @@ export function getEnvVar(envVar: string): string | undefined {
 /**
  * Gets the boolean value of the given environment variable.
  *
+ * This is the strict reader for the `GOOGLE_GENAI_USE_*` variables: only `1`
+ * and `true` count as true, ignoring case, and whitespace is not trimmed. Other
+ * flags are read with {@link isEnvEnabled}.
+ *
  * @param envVar The environment variable to get the value of.
  * @return The boolean value of the environment variable.
  */
@@ -163,6 +175,30 @@ export function getBooleanEnvVar(envVar: string): boolean {
   const envVarValue = (getEnvVar(envVar) || '').toLowerCase();
 
   return ['true', '1'].includes(envVarValue);
+}
+
+/**
+ * Returns whether the given environment variable holds `1`, `true`, `yes` or
+ * `on`, ignoring case and surrounding whitespace.
+ *
+ * @param envVar The environment variable to read.
+ * @param defaultValue The value to parse when the variable is unset. A
+ *     variable that is set to an empty string does not use it.
+ * @return `true` if the value is one of the accepted truthy values.
+ */
+export function isEnvEnabled(envVar: string, defaultValue = '0'): boolean {
+  return TRUTHY_ENV_VALUES.has(
+    (getEnvVar(envVar) ?? defaultValue).trim().toLowerCase(),
+  );
+}
+
+/**
+ * Returns whether `ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS` silences the
+ * one-time warnings from the `experimental` decorator and the one-time
+ * `[EXPERIMENTAL]` warning from the feature registry.
+ */
+export function isExperimentalWarningSuppressed(): boolean {
+  return isEnvEnabled(SUPPRESS_EXPERIMENTAL_WARNINGS_ENV_VAR);
 }
 
 let warnedDeprecatedEnterpriseModeEnvVar = false;
