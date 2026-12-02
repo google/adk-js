@@ -13,6 +13,7 @@ import {Event} from '../events/event.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
 import {Runner} from '../runner/runner.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
+import {isInternalStateKey} from '../sessions/internal_state.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 
 import {State} from '../sessions/state.js';
@@ -37,7 +38,12 @@ function excludeNone<T>(value: T): T {
     const result: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       if (val !== null && val !== undefined) {
-        result[key] = excludeNone(val);
+        Object.defineProperty(result, key, {
+          value: excludeNone(val),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
     }
     return result as T;
@@ -217,21 +223,28 @@ export class AgentTool extends BaseTool {
     });
 
     const parentState = toolContext.state.toRecord();
+    const publicParentState = Object.fromEntries(
+      Object.entries(parentState).filter(([key]) => !isInternalStateKey(key)),
+    );
     const session = await runner.sessionService.getOrCreateSession({
       appName: this.agent.name,
       userId: toolContext.invocationContext.userId,
       sessionId: toolContext.invocationContext.session.id,
-      state: parentState,
+      state: publicParentState,
     });
 
     // A reused session still holds the state from the previous call, so carry
     // over whatever the parent changed since then.
     const stateDelta = Object.fromEntries(
-      Object.entries(parentState).filter(
-        ([key, value]) =>
-          !key.startsWith(State.TEMP_PREFIX) &&
-          !isEqual(session.state[key], value),
-      ),
+      Object.entries(publicParentState).filter(([key, value]) => {
+        if (key.startsWith(State.TEMP_PREFIX)) {
+          return false;
+        }
+        const existingValue = Object.hasOwn(session.state, key)
+          ? session.state[key]
+          : undefined;
+        return !isEqual(existingValue, value);
+      }),
     );
 
     if (toolContext.abortSignal?.aborted) {
@@ -253,7 +266,8 @@ export class AgentTool extends BaseTool {
       if (event.actions.stateDelta) {
         const filteredDelta = Object.fromEntries(
           Object.entries(event.actions.stateDelta).filter(
-            ([key]) => !key.startsWith(State.TEMP_PREFIX),
+            ([key]) =>
+              !key.startsWith(State.TEMP_PREFIX) && !isInternalStateKey(key),
           ),
         );
         if (Object.keys(filteredDelta).length > 0) {

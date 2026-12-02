@@ -189,16 +189,3 @@ export class State {
     return {...this.value, ...this.delta};
   }
 }
-
-function defineStateProperty(
-  target: Record<string, unknown>,
-  key: string,
-  value: unknown,
-): void {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
-}

@@ -19,6 +19,15 @@ import {ToolConfirmation} from '../tools/tool_confirmation.js';
 import {InvocationContext} from './invocation_context.js';
 import {ReadonlyContext} from './readonly_context.js';
 
+function defineOwnProperty(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 /**
  * The context of various callbacks within an agent run.
  *
@@ -119,7 +128,7 @@ export class Context extends ReadonlyContext {
       filename,
       artifact,
     });
-    this.eventActions.artifactDelta[filename] = version;
+    defineOwnProperty(this.eventActions.artifactDelta, filename, version);
 
     return version;
   }
@@ -163,8 +172,11 @@ export class Context extends ReadonlyContext {
     }
 
     const authHandler = new AuthHandler(authConfig);
-    this.eventActions.requestedAuthConfigs[this.functionCallId] =
-      authHandler.generateAuthRequest();
+    defineOwnProperty(
+      this.eventActions.requestedAuthConfigs,
+      this.functionCallId,
+      authHandler.generateAuthRequest(),
+    );
   }
 
   /**
@@ -218,11 +230,14 @@ export class Context extends ReadonlyContext {
     if (!this.functionCallId) {
       throw new Error('functionCallId is not set.');
     }
-    this.eventActions.requestedToolConfirmations[this.functionCallId] =
+    defineOwnProperty(
+      this.eventActions.requestedToolConfirmations,
+      this.functionCallId,
       new ToolConfirmation({
         hint: hint,
         confirmed: false,
         payload: payload,
-      });
+      }),
+    );
   }
 }
