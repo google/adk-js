@@ -4007,7 +4007,9 @@ describe('getMemoryServiceFromOptions', () => {
       getMemoryServiceFromOptions({
         memoryServiceUri: 'agentengine://123',
       }),
-    ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
+    ).toThrow(
+      'GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_AGENT_ENGINE_LOCATION / GOOGLE_CLOUD_LOCATION not set.',
+    );
   });
 
   it('loads GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION from .env when baseDir is provided', () => {
@@ -4116,6 +4118,21 @@ describe('getSessionServiceFromOptions', () => {
     });
   });
 
+  it('prefers GOOGLE_CLOUD_AGENT_ENGINE_LOCATION over GOOGLE_CLOUD_LOCATION for agentengine:// short ID', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-proj');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'global');
+    vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_LOCATION', 'europe-west1');
+    const service = getSessionServiceFromOptions({
+      sessionServiceUri: 'agentengine://123',
+    });
+    expect(service).toBeInstanceOf(VertexAiSessionService);
+    expect(vertexAiSessionServiceOptions).toHaveBeenCalledWith({
+      projectId: 'test-proj',
+      location: 'europe-west1',
+      agentEngineId: '123',
+    });
+  });
+
   it('loads GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION from .env when baseDir is provided', () => {
     vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
     vi.stubEnv('GOOGLE_CLOUD_LOCATION', '');
@@ -4190,7 +4207,9 @@ describe('getSessionServiceFromOptions', () => {
       getSessionServiceFromOptions({
         sessionServiceUri: 'agentengine://123',
       }),
-    ).toThrow('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
+    ).toThrow(
+      'GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_AGENT_ENGINE_LOCATION / GOOGLE_CLOUD_LOCATION not set.',
+    );
   });
 
   it('forwards sessionDbOptions when constructing a DatabaseSessionService', async () => {

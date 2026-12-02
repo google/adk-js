@@ -33,6 +33,7 @@ import {
   InputValidationError,
   isApp,
   isCallerAllowedStateKey,
+  isInternalStateKey,
   LiveRequest,
   LiveRequestQueue,
   loadDotenvForAgent,
@@ -53,11 +54,12 @@ import {
   RunnableRoot,
   Runner,
   runWithAgentEngineContext,
+  Session,
   StreamingMode,
   toA2a,
   validatePathSegment,
 } from '@google/adk';
-import {Content} from '@google/genai';
+import {Content, Part} from '@google/genai';
 import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';
 import cors from 'cors';
@@ -103,6 +105,7 @@ import {
 import {
   assertCallerAllowedStateKeys,
   parseCreateSessionBody,
+  validateAndNormalizeSessionEvents,
 } from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
 
@@ -1783,7 +1786,32 @@ export class AdkApiServer {
       return typeof value === 'string' && value.length > 0 ? value : undefined;
     };
 
-    /** Converts snake_case keys to camelCase, leaving `a2aMetadata` as is. */
+    const parseInteger = (value: unknown): number | undefined => {
+      if (typeof value === 'number') {
+        return Number.isSafeInteger(value) ? value : undefined;
+      }
+      if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!/^-?\d+$/.test(trimmed)) {
+          return undefined;
+        }
+        const parsed = Number(trimmed);
+        return Number.isSafeInteger(parsed) ? parsed : undefined;
+      }
+      return undefined;
+    };
+
+    const preservedDictKeys = new Set([
+      'a2aMetadata',
+      'stateDelta',
+      'artifactDelta',
+      'customMetadata',
+    ]);
+
+    /**
+     * Converts snake_case keys to camelCase, leaving user-keyed dictionaries
+     * (`a2aMetadata`, `stateDelta`, `artifactDelta`, `customMetadata`) as is.
+     */
     const snakeToCamelKeys = (value: unknown): unknown => {
       if (Array.isArray(value)) {
         return value.map(snakeToCamelKeys);
@@ -1798,7 +1826,7 @@ export class AdkApiServer {
           );
           return [
             camelKey,
-            camelKey === 'a2aMetadata' ? nested : snakeToCamelKeys(nested),
+            preservedDictKeys.has(camelKey) ? nested : snakeToCamelKeys(nested),
           ];
         }),
       );
@@ -1856,6 +1884,73 @@ export class AdkApiServer {
         : content;
     };
 
+    /**
+     * Checks that a GenAI `Part` has valid, non-empty artifact content
+     * accepted by `BaseArtifactService.saveArtifact`.
+     */
+    const isValidArtifactPart = (part: Part): boolean => {
+      if (part.text !== undefined && typeof part.text !== 'string') {
+        return false;
+      }
+      if (part.inlineData !== undefined && !isJsonRecord(part.inlineData)) {
+        return false;
+      }
+      if (part.fileData !== undefined && !isJsonRecord(part.fileData)) {
+        return false;
+      }
+      return (
+        (typeof part.text === 'string' && part.text.length > 0) ||
+        isJsonRecord(part.inlineData) ||
+        isJsonRecord(part.fileData)
+      );
+    };
+
+    /** Normalizes a non-empty string or valid Part JSON object into a `Part`. */
+    const toReasoningEngineArtifactPart = (raw: unknown): Part | undefined => {
+      if (typeof raw === 'string') {
+        return raw.length > 0 ? {text: raw} : undefined;
+      }
+      if (!isJsonRecord(raw)) {
+        return undefined;
+      }
+      const part = snakeToCamelKeys(raw) as Part;
+      return isValidArtifactPart(part) ? part : undefined;
+    };
+
+    /**
+     * Normalizes an artifact version's `data` field from a
+     * `streaming_agent_run_with_events` request into a GenAI `Part`.
+     */
+    const toStreamRunArtifactPart = (raw: unknown): Part | undefined => {
+      if (typeof raw === 'string') {
+        return {
+          inlineData: {
+            mimeType: 'text/plain',
+            data: Buffer.from(raw, 'utf-8').toString('base64'),
+          },
+        };
+      }
+      if (!isJsonRecord(raw)) {
+        return undefined;
+      }
+      if (
+        'text' in raw ||
+        'inlineData' in raw ||
+        'inline_data' in raw ||
+        'fileData' in raw ||
+        'file_data' in raw
+      ) {
+        const part = snakeToCamelKeys(raw) as Part;
+        return isValidArtifactPart(part) ? part : undefined;
+      }
+      return {
+        inlineData: {
+          mimeType: 'application/json',
+          data: Buffer.from(JSON.stringify(raw), 'utf-8').toString('base64'),
+        },
+      };
+    };
+
     const reasoningEngineQueryMethods: ReadonlyArray<string | undefined> = [
       undefined,
       'query',
@@ -1877,13 +1972,22 @@ export class AdkApiServer {
           customMetadata?: Record<string, unknown>;
           runConfig?: RunConfig;
           state?: Record<string, unknown>;
+          ttl?: string;
+          expireTime?: string;
+          query?: string;
+          filename?: string;
+          version?: number;
+          artifact?: Part;
+          rawSession?: Record<string, unknown>;
+          sessionEvents?: Event[];
+          runEvents?: Event[];
+          runArtifacts?: Array<Record<string, unknown>>;
         };
 
     const resolveReasoningEngineRequest = async (
       body: Record<string, unknown>,
     ): Promise<ReasoningEngineRequest> => {
       const input = isJsonRecord(body['input']) ? body['input'] : {};
-      const sources = [input, body];
 
       const rawClassMethod = pickField([body], ['class_method', 'classMethod']);
       if (rawClassMethod !== undefined && typeof rawClassMethod !== 'string') {
@@ -1893,6 +1997,42 @@ export class AdkApiServer {
         };
       }
       const classMethod = rawClassMethod;
+
+      let requestJsonRecord: Record<string, unknown> | undefined;
+      const rawRequestJson = pickField(
+        [input, body],
+        ['request_json', 'requestJson'],
+      );
+      if (rawRequestJson !== undefined) {
+        if (typeof rawRequestJson === 'string') {
+          try {
+            const parsed: unknown = JSON.parse(rawRequestJson);
+            if (!isJsonRecord(parsed)) {
+              return {
+                status: 400,
+                error: 'request_json must be a valid JSON object',
+              };
+            }
+            requestJsonRecord = parsed;
+          } catch {
+            return {
+              status: 400,
+              error: 'request_json must be a valid JSON object',
+            };
+          }
+        } else if (isJsonRecord(rawRequestJson)) {
+          requestJsonRecord = rawRequestJson;
+        } else {
+          return {
+            status: 400,
+            error: 'request_json must be a valid JSON object',
+          };
+        }
+      }
+
+      const sources = requestJsonRecord
+        ? [requestJsonRecord, input, body]
+        : [input, body];
 
       let appName = pickString(sources, ['appName', 'app_name']);
       if (appName === undefined) {
@@ -1908,39 +2048,436 @@ export class AdkApiServer {
         appName = apps[0];
       }
 
+      const sessionId = pickString(sources, ['session_id', 'sessionId']);
+      const rawSessionEvents = pickField(sources, [
+        'session_events',
+        'sessionEvents',
+      ]);
+      let sessionEvents: Event[] | undefined;
+      if (rawSessionEvents !== undefined) {
+        if (!Array.isArray(rawSessionEvents)) {
+          return {status: 400, error: 'session_events must be an array'};
+        }
+        if (sessionId !== undefined) {
+          return {
+            status: 400,
+            error:
+              'Only one of session_id and session_events should be specified.',
+          };
+        }
+        try {
+          sessionEvents = validateAndNormalizeSessionEvents(rawSessionEvents, {
+            allowSessionScopedStateDelta: true,
+          });
+        } catch (err: unknown) {
+          if (err instanceof InputValidationError) {
+            return {status: 400, error: err.message};
+          }
+          throw err;
+        }
+      }
+
+      const rawRunEvents = pickField(sources, ['events']);
+      let runEvents: Event[] | undefined;
+      if (rawRunEvents !== undefined) {
+        if (!Array.isArray(rawRunEvents)) {
+          return {status: 400, error: 'events must be an array'};
+        }
+        try {
+          runEvents = validateAndNormalizeSessionEvents(rawRunEvents, {
+            allowSessionScopedStateDelta: true,
+          });
+        } catch (err: unknown) {
+          if (err instanceof InputValidationError) {
+            return {status: 400, error: err.message};
+          }
+          throw err;
+        }
+      }
+
+      const rawRunArtifacts = pickField(sources, ['artifacts']);
+      let runArtifacts: Array<Record<string, unknown>> | undefined;
+      if (rawRunArtifacts !== undefined) {
+        if (!Array.isArray(rawRunArtifacts)) {
+          return {status: 400, error: 'artifacts must be an array'};
+        }
+        for (const item of rawRunArtifacts) {
+          if (!isJsonRecord(item)) {
+            return {
+              status: 400,
+              error: 'Each item in artifacts must be an object',
+            };
+          }
+          const rawVersions = item['versions'];
+          if (rawVersions !== undefined && rawVersions !== null) {
+            if (!Array.isArray(rawVersions)) {
+              return {
+                status: 400,
+                error: 'artifact versions must be an array',
+              };
+            }
+            for (const ver of rawVersions) {
+              if (!isJsonRecord(ver)) {
+                return {
+                  status: 400,
+                  error: 'Each item in artifact versions must be an object',
+                };
+              }
+              const verNum = ver['version'];
+              if (verNum !== undefined && verNum !== null) {
+                const parsedVer = parseInteger(verNum);
+                if (parsedVer === undefined || parsedVer < 0) {
+                  return {
+                    status: 400,
+                    error: 'artifact version must be a non-negative integer',
+                  };
+                }
+              }
+              if (
+                ver['data'] !== undefined &&
+                ver['data'] !== null &&
+                !toStreamRunArtifactPart(ver['data'])
+              ) {
+                return {
+                  status: 400,
+                  error:
+                    'artifact version data must be a string or a valid Part/JSON object',
+                };
+              }
+            }
+          }
+        }
+        runArtifacts = rawRunArtifacts;
+      }
+
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
       const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
       if (stateDeltaError) {
         return {status: 400, error: stateDeltaError};
       }
+      let mergedStateDelta = isJsonRecord(stateDelta)
+        ? {...stateDelta}
+        : undefined;
+      const rawAuthorizations = pickField(sources, ['authorizations']);
+      if (rawAuthorizations !== undefined && !isJsonRecord(rawAuthorizations)) {
+        return {status: 400, error: 'authorizations must be an object'};
+      }
+      if (rawAuthorizations) {
+        for (const [authId, authVal] of Object.entries(rawAuthorizations)) {
+          if (
+            isInternalStateKey(authId) ||
+            isInternalStateKey(`temp:${authId}`) ||
+            authId === '__proto__' ||
+            authId === 'constructor' ||
+            authId === 'prototype'
+          ) {
+            return {
+              status: 400,
+              error: `authorizations contains disallowed key ${JSON.stringify(authId)}.`,
+            };
+          }
+          if (isJsonRecord(authVal)) {
+            const token = pickString(
+              [authVal],
+              ['access_token', 'accessToken'],
+            );
+            if (token) {
+              mergedStateDelta = mergedStateDelta ?? {};
+              mergedStateDelta[`temp:${authId}`] = token;
+            }
+          }
+        }
+      }
+
       const customMetadata = pickField(sources, [
         'custom_metadata',
         'customMetadata',
       ]);
+      if (customMetadata !== undefined && !isJsonRecord(customMetadata)) {
+        return {status: 400, error: 'custom_metadata must be an object'};
+      }
+
       const rawRunConfig = pickField(sources, ['run_config', 'runConfig']);
-      const state = pickField([input], ['state']);
+      if (rawRunConfig !== undefined && !isJsonRecord(rawRunConfig)) {
+        return {status: 400, error: 'run_config must be an object'};
+      }
+
+      const state = pickField(
+        requestJsonRecord ? [requestJsonRecord, input] : [input],
+        ['state'],
+      );
       const stateError = getCallerStateError(state, 'state');
       if (stateError) {
         return {status: 400, error: stateError};
+      }
+      const validState = isJsonRecord(state) ? state : undefined;
+
+      const rawSession = pickField(sources, ['session']);
+      if (rawSession !== undefined && !isJsonRecord(rawSession)) {
+        return {status: 400, error: 'session must be an object'};
+      }
+
+      const rawTtl = pickField(sources, ['ttl']);
+      if (rawTtl !== undefined && typeof rawTtl !== 'string') {
+        return {status: 400, error: 'ttl must be a string'};
+      }
+
+      const rawExpireTime = pickField(sources, ['expire_time', 'expireTime']);
+      if (rawExpireTime !== undefined && typeof rawExpireTime !== 'string') {
+        return {status: 400, error: 'expire_time must be a string'};
+      }
+
+      const rawVersion = pickField(sources, ['version']);
+      let version: number | undefined;
+      if (rawVersion !== undefined) {
+        const parsedVersion = parseInteger(rawVersion);
+        if (parsedVersion === undefined || parsedVersion < 0) {
+          return {
+            status: 400,
+            error: 'version must be a non-negative integer',
+          };
+        }
+        version = parsedVersion;
+      }
+
+      const rawArtifact = pickField(sources, ['artifact']);
+      let artifact: Part | undefined;
+      if (rawArtifact !== undefined) {
+        artifact = toReasoningEngineArtifactPart(rawArtifact);
+        if (!artifact) {
+          return {
+            status: 400,
+            error:
+              'artifact must be a non-empty string or a Part object with text, inlineData, or fileData',
+          };
+        }
       }
 
       return {
         classMethod,
         appName,
         userId: pickString(sources, ['user_id', 'userId']) ?? 'default-user',
-        sessionId: pickString(sources, ['session_id', 'sessionId']),
+        sessionId,
         newMessage: toReasoningEngineContent(
           pickField(sources, ['newMessage', 'new_message', 'message']),
         ),
-        stateDelta: isJsonRecord(stateDelta) ? stateDelta : undefined,
-        customMetadata: isJsonRecord(customMetadata)
-          ? customMetadata
-          : undefined,
+        stateDelta: mergedStateDelta,
+        customMetadata,
         // The runner reads only the `RunConfig` fields it knows.
-        runConfig: isJsonRecord(rawRunConfig)
+        runConfig: rawRunConfig
           ? (toCallerRunConfig(rawRunConfig) as RunConfig)
           : undefined,
-        state: isJsonRecord(state) ? state : undefined,
+        state: validState,
+        ttl: rawTtl && rawTtl.length > 0 ? rawTtl : undefined,
+        expireTime:
+          rawExpireTime && rawExpireTime.length > 0 ? rawExpireTime : undefined,
+        query: pickString(sources, ['query']),
+        filename: pickString(sources, [
+          'filename',
+          'file_name',
+          'fileName',
+          'artifact_name',
+          'artifactName',
+        ]),
+        version,
+        artifact,
+        rawSession,
+        sessionEvents,
+        runEvents,
+        runArtifacts,
+      };
+    };
+
+    const createScratchCleanup =
+      (appName: string, userId: string, scratchSessionId: string) =>
+      async (): Promise<void> => {
+        try {
+          await this.sessionService.deleteSession({
+            appName,
+            userId,
+            sessionId: scratchSessionId,
+          });
+        } catch (cleanupErr: unknown) {
+          this.logger.error(
+            `Failed to delete temporary session ${scratchSessionId}: ${cleanupErr}`,
+          );
+        }
+      };
+
+    const createResponseAbortController = (res: Response): AbortController => {
+      const abortController = new AbortController();
+      // `req` can emit 'close' as soon as its body is read, so only an early
+      // close of the response aborts the run.
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      });
+      return abortController;
+    };
+
+    const prepareQuerySession = async (
+      request: Extract<ReasoningEngineRequest, {status?: undefined}>,
+    ): Promise<{session: Session; cleanup: () => Promise<void>}> => {
+      const {appName, userId, sessionId, sessionEvents, state} = request;
+      if (sessionEvents !== undefined) {
+        const scratch = await this.sessionService.createSession({
+          appName,
+          userId,
+          state: state ?? {},
+        });
+        const cleanup = createScratchCleanup(appName, userId, scratch.id);
+        try {
+          for (const event of sessionEvents) {
+            await this.sessionService.appendEvent({
+              session: scratch,
+              event: markRestored(event),
+            });
+          }
+        } catch (err: unknown) {
+          await cleanup();
+          throw err;
+        }
+        return {session: scratch, cleanup};
+      }
+      const session = await this.sessionService.getOrCreateSession({
+        appName,
+        userId,
+        sessionId: sessionId ?? 'default-session',
+        state: {},
+      });
+      return {session, cleanup: async () => {}};
+    };
+
+    const prepareStreamRunWithEventsSession = async (
+      request: Extract<ReasoningEngineRequest, {status?: undefined}>,
+    ): Promise<{session: Session; cleanup: () => Promise<void>}> => {
+      const {appName, userId, sessionId, state, runEvents, runArtifacts} =
+        request;
+
+      const saveRequestArtifacts = async (targetSessionId: string) => {
+        for (const artifactItem of runArtifacts ?? []) {
+          const fileName = pickString(
+            [artifactItem],
+            ['file_name', 'fileName', 'filename'],
+          );
+          if (!fileName) {
+            continue;
+          }
+          const rawVersions = Array.isArray(artifactItem['versions'])
+            ? artifactItem['versions'].filter(isJsonRecord)
+            : [];
+          const sortedVersions = [...rawVersions].sort(
+            (a, b) =>
+              (parseInteger(a['version']) ?? 0) -
+              (parseInteger(b['version']) ?? 0),
+          );
+          for (const ver of sortedVersions) {
+            const part = toStreamRunArtifactPart(ver['data']);
+            if (!part) {
+              continue;
+            }
+            await this.artifactService.saveArtifact({
+              appName,
+              userId,
+              sessionId: targetSessionId,
+              filename: fileName,
+              artifact: part,
+            });
+          }
+        }
+      };
+
+      if (sessionId) {
+        const existing = await this.sessionService.getSession({
+          appName,
+          userId,
+          sessionId,
+        });
+        if (existing) {
+          await saveRequestArtifacts(existing.id);
+          return {session: existing, cleanup: async () => {}};
+        }
+        const created = await this.sessionService.createSession({
+          appName,
+          userId,
+          state: {
+            ...(state ?? {}),
+            'agent_engine:upstream_session_id': sessionId,
+          },
+        });
+        try {
+          for (const event of runEvents ?? []) {
+            await this.sessionService.appendEvent({
+              session: created,
+              event: markRestored(event),
+            });
+          }
+          await saveRequestArtifacts(created.id);
+        } catch (err: unknown) {
+          await createScratchCleanup(appName, userId, created.id)();
+          throw err;
+        }
+        return {session: created, cleanup: async () => {}};
+      }
+
+      const scratch = await this.sessionService.createSession({
+        appName,
+        userId,
+        state: state ?? {},
+      });
+      const cleanup = createScratchCleanup(appName, userId, scratch.id);
+      try {
+        for (const event of runEvents ?? []) {
+          await this.sessionService.appendEvent({
+            session: scratch,
+            event: markRestored(event),
+          });
+        }
+        await saveRequestArtifacts(scratch.id);
+      } catch (err: unknown) {
+        await cleanup();
+        throw err;
+      }
+      return {session: scratch, cleanup};
+    };
+
+    const buildStreamRunWithEventsChunk = async (
+      appName: string,
+      userId: string,
+      activeSessionId: string,
+      event: Event,
+    ): Promise<Record<string, unknown>> => {
+      const artifactDelta = event.actions?.artifactDelta ?? {};
+      const loadedArtifacts = await Promise.all(
+        Object.entries(artifactDelta).map(async ([fileName, versionNum]) => {
+          const loaded = await this.artifactService.loadArtifact({
+            appName,
+            userId,
+            sessionId: activeSessionId,
+            filename: fileName,
+            ...(typeof versionNum === 'number' ? {version: versionNum} : {}),
+          });
+          return loaded !== undefined
+            ? {
+                file_name: fileName,
+                versions: [{version: versionNum, data: loaded}],
+              }
+            : undefined;
+        }),
+      );
+      const artifacts = loadedArtifacts.filter(
+        (
+          item,
+        ): item is {
+          file_name: string;
+          versions: Array<{version: number; data: Part}>;
+        } => item !== undefined,
+      );
+      return {
+        events: [publicEvent(event)],
+        ...(artifacts.length > 0 ? {artifacts} : {}),
+        session_id: activeSessionId,
       };
     };
 
@@ -1961,11 +2498,20 @@ export class AdkApiServer {
         switch (classMethod) {
           case 'create_session':
           case 'async_create_session': {
+            if (request.ttl !== undefined && request.expireTime !== undefined) {
+              res.status(400).json({
+                error:
+                  "Cannot specify both 'ttl' and 'expire_time' simultaneously.",
+              });
+              return;
+            }
             const created = await this.sessionService.createSession({
               appName,
               userId,
               state: request.state ?? {},
               ...(sessionId ? {sessionId} : {}),
+              ...(request.ttl ? {ttl: request.ttl} : {}),
+              ...(request.expireTime ? {expireTime: request.expireTime} : {}),
             });
             res.json({output: publicSession(created)});
             return;
@@ -2018,6 +2564,263 @@ export class AdkApiServer {
             res.json({output: null});
             return;
           }
+          case 'add_session_to_memory':
+          case 'async_add_session_to_memory': {
+            const rawSession = request.rawSession;
+            if (!rawSession && !sessionId) {
+              res.status(400).json({error: 'session is required'});
+              return;
+            }
+            const sessionRecord = rawSession ?? {};
+            const targetSessionId =
+              pickString([sessionRecord], ['id', 'session_id', 'sessionId']) ??
+              sessionId;
+            const targetUserId =
+              pickString([sessionRecord], ['userId', 'user_id']) ?? userId;
+            const targetAppName =
+              pickString([sessionRecord], ['appName', 'app_name']) ?? appName;
+            if (
+              sessionRecord['state'] !== undefined &&
+              sessionRecord['state'] !== null &&
+              !isJsonRecord(sessionRecord['state'])
+            ) {
+              res.status(400).json({error: 'session.state must be an object'});
+              return;
+            }
+            let rawEvents: Event[] = [];
+            if (
+              sessionRecord['events'] !== undefined &&
+              sessionRecord['events'] !== null
+            ) {
+              try {
+                rawEvents = validateAndNormalizeSessionEvents(
+                  sessionRecord['events'],
+                  {allowSessionScopedStateDelta: true},
+                ).map((event) => publicEvent(event));
+              } catch (err: unknown) {
+                if (err instanceof InputValidationError) {
+                  res.status(400).json({error: err.message});
+                  return;
+                }
+                throw err;
+              }
+            }
+
+            let sessionToAdd: Session | undefined;
+            if (rawEvents.length > 0) {
+              sessionToAdd = {
+                id: targetSessionId ?? 'default-session',
+                appName: targetAppName,
+                userId: targetUserId,
+                state: isJsonRecord(sessionRecord['state'])
+                  ? publicState(sessionRecord['state'])
+                  : {},
+                events: rawEvents,
+                lastUpdateTime:
+                  typeof sessionRecord['lastUpdateTime'] === 'number'
+                    ? sessionRecord['lastUpdateTime']
+                    : typeof sessionRecord['last_update_time'] === 'number'
+                      ? sessionRecord['last_update_time']
+                      : Date.now(),
+              };
+            } else if (targetSessionId) {
+              sessionToAdd = await this.sessionService.getSession({
+                appName: targetAppName,
+                userId: targetUserId,
+                sessionId: targetSessionId,
+              });
+            }
+
+            if (!sessionToAdd) {
+              if (!rawSession) {
+                res
+                  .status(404)
+                  .json({error: `Session not found: ${targetSessionId}`});
+                return;
+              }
+              sessionToAdd = {
+                id: targetSessionId ?? 'default-session',
+                appName: targetAppName,
+                userId: targetUserId,
+                state: isJsonRecord(sessionRecord['state'])
+                  ? publicState(sessionRecord['state'])
+                  : {},
+                events: [],
+                lastUpdateTime:
+                  typeof sessionRecord['lastUpdateTime'] === 'number'
+                    ? sessionRecord['lastUpdateTime']
+                    : typeof sessionRecord['last_update_time'] === 'number'
+                      ? sessionRecord['last_update_time']
+                      : Date.now(),
+              };
+            }
+
+            await this.memoryService.addSessionToMemory(sessionToAdd);
+            res.json({output: null});
+            return;
+          }
+          case 'search_memory':
+          case 'async_search_memory': {
+            if (!request.query) {
+              res.status(400).json({error: 'query is required'});
+              return;
+            }
+            const result = await this.memoryService.searchMemory({
+              appName,
+              userId,
+              query: request.query,
+            });
+            res.json({output: result});
+            return;
+          }
+          case 'save_artifact':
+          case 'async_save_artifact': {
+            if (!request.filename) {
+              res.status(400).json({error: 'filename is required'});
+              return;
+            }
+            if (!request.artifact) {
+              res.status(400).json({error: 'artifact is required'});
+              return;
+            }
+            const savedVersion = await this.artifactService.saveArtifact({
+              appName,
+              userId,
+              sessionId: sessionId ?? 'default-session',
+              filename: request.filename,
+              artifact: request.artifact,
+              ...(request.customMetadata
+                ? {customMetadata: request.customMetadata}
+                : {}),
+            });
+            res.json({output: savedVersion});
+            return;
+          }
+          case 'load_artifact':
+          case 'async_load_artifact': {
+            if (!request.filename) {
+              res.status(400).json({error: 'filename is required'});
+              return;
+            }
+            const loaded = await this.artifactService.loadArtifact({
+              appName,
+              userId,
+              sessionId: sessionId ?? 'default-session',
+              filename: request.filename,
+              ...(request.version !== undefined
+                ? {version: request.version}
+                : {}),
+            });
+            res.json({output: loaded ?? null});
+            return;
+          }
+          case 'list_artifact_keys':
+          case 'async_list_artifact_keys': {
+            const keys = await this.artifactService.listArtifactKeys({
+              appName,
+              userId,
+              sessionId: sessionId ?? 'default-session',
+            });
+            res.json({output: keys});
+            return;
+          }
+          case 'delete_artifact':
+          case 'async_delete_artifact': {
+            if (!request.filename) {
+              res.status(400).json({error: 'filename is required'});
+              return;
+            }
+            await this.artifactService.deleteArtifact({
+              appName,
+              userId,
+              sessionId: sessionId ?? 'default-session',
+              filename: request.filename,
+            });
+            res.json({output: null});
+            return;
+          }
+          case 'list_versions':
+          case 'async_list_versions': {
+            if (!request.filename) {
+              res.status(400).json({error: 'filename is required'});
+              return;
+            }
+            const versions = await this.artifactService.listVersions({
+              appName,
+              userId,
+              sessionId: sessionId ?? 'default-session',
+              filename: request.filename,
+            });
+            res.json({output: versions});
+            return;
+          }
+          case 'list_artifact_versions':
+          case 'async_list_artifact_versions': {
+            if (!request.filename) {
+              res.status(400).json({error: 'filename is required'});
+              return;
+            }
+            const artifactVersions =
+              await this.artifactService.listArtifactVersions({
+                appName,
+                userId,
+                sessionId: sessionId ?? 'default-session',
+                filename: request.filename,
+              });
+            res.json({output: artifactVersions});
+            return;
+          }
+          case 'get_artifact_version':
+          case 'async_get_artifact_version': {
+            if (!request.filename) {
+              res.status(400).json({error: 'filename is required'});
+              return;
+            }
+            const artifactVersion =
+              await this.artifactService.getArtifactVersion({
+                appName,
+                userId,
+                sessionId: sessionId ?? 'default-session',
+                filename: request.filename,
+                ...(request.version !== undefined
+                  ? {version: request.version}
+                  : {}),
+              });
+            res.json({output: artifactVersion ?? null});
+            return;
+          }
+          case 'streaming_agent_run_with_events': {
+            const {session, cleanup} =
+              await prepareStreamRunWithEventsSession(request);
+            try {
+              const abortController = createResponseAbortController(res);
+              const chunks: Array<Record<string, unknown>> = [];
+              for await (const e of this.executeAgentRun({
+                appName,
+                userId,
+                sessionId: session.id,
+                newMessage: request.newMessage as Content,
+                stateDelta: request.stateDelta,
+                customMetadata: request.customMetadata,
+                runConfig: request.runConfig,
+                abortSignal: abortController.signal,
+              })) {
+                events.push(e);
+                chunks.push(
+                  await buildStreamRunWithEventsChunk(
+                    appName,
+                    userId,
+                    session.id,
+                    e,
+                  ),
+                );
+              }
+              res.json({output: chunks});
+            } finally {
+              await cleanup();
+            }
+            return;
+          }
           default:
             break;
         }
@@ -2029,36 +2832,33 @@ export class AdkApiServer {
           return;
         }
 
-        const effectiveSessionId = sessionId ?? 'default-session';
-        await this.sessionService.getOrCreateSession({
-          appName,
-          userId,
-          sessionId: effectiveSessionId,
-          state: {},
-        });
-        const abortController = new AbortController();
-        req.on('close', () => {
-          abortController.abort();
-        });
-        for await (const e of this.executeAgentRun({
-          appName,
-          userId,
-          sessionId: effectiveSessionId,
-          // `Runner.runAsync` accepts a run with no new message, which this
-          // route has always allowed.
-          newMessage: request.newMessage as Content,
-          stateDelta: request.stateDelta,
-          customMetadata: request.customMetadata,
-          runConfig: request.runConfig,
-          abortSignal: abortController.signal,
-        })) {
-          events.push(e);
+        const {session, cleanup} = await prepareQuerySession(request);
+        try {
+          const abortController = createResponseAbortController(res);
+          for await (const e of this.executeAgentRun({
+            appName,
+            userId,
+            sessionId: session.id,
+            // `Runner.runAsync` accepts a run with no new message, which this
+            // route has always allowed.
+            newMessage: request.newMessage as Content,
+            stateDelta: request.stateDelta,
+            customMetadata: request.customMetadata,
+            runConfig: request.runConfig,
+            abortSignal: abortController.signal,
+          })) {
+            events.push(e);
+          }
+          res.json({output: events});
+        } finally {
+          await cleanup();
         }
-        res.json({output: events});
       } catch (e: unknown) {
         const error = `Failed to run agent via Reasoning Engine API: ${e}`;
-        res.status(500).json({error, output: events});
         this.logger.error(error);
+        if (!res.headersSent) {
+          res.status(500).json({error, output: events});
+        }
       }
     });
 
@@ -2076,58 +2876,65 @@ export class AdkApiServer {
             res.status(request.status).json({error: request.error});
             return;
           }
-          const {classMethod, appName, userId, sessionId} = request;
-          if (!reasoningEngineQueryMethods.includes(classMethod)) {
+          const {classMethod, appName, userId} = request;
+          const isStreamRunWithEvents =
+            classMethod === 'streaming_agent_run_with_events';
+          if (
+            !isStreamRunWithEvents &&
+            !reasoningEngineQueryMethods.includes(classMethod)
+          ) {
             res
               .status(400)
               .json({error: `Unsupported class_method: ${classMethod}`});
             return;
           }
 
-          const session = await this.sessionService.getOrCreateSession({
-            appName,
-            userId,
-            sessionId: sessionId ?? 'default-session',
-            state: {},
-          });
-          const abortController = new AbortController();
-          // `req` can emit 'close' as soon as its body is read, so only an
-          // early close of the response aborts the run.
-          res.on('close', () => {
-            if (!res.writableEnded) {
-              abortController.abort();
-            }
-          });
+          const {session, cleanup} = isStreamRunWithEvents
+            ? await prepareStreamRunWithEventsSession(request)
+            : await prepareQuerySession(request);
+          try {
+            const abortController = createResponseAbortController(res);
 
-          // Headers go out with the first event, so a failure before it still
-          // gets a clean error status.
-          const startStream = () => {
-            if (!streaming) {
-              streaming = true;
-              res.setHeader('Content-Type', 'application/json');
-              res.setHeader('Cache-Control', 'no-cache');
+            // Headers go out with the first event, so a failure before it still
+            // gets a clean error status.
+            const startStream = () => {
+              if (!streaming) {
+                streaming = true;
+                res.setHeader('Content-Type', 'application/json');
+                res.setHeader('Cache-Control', 'no-cache');
+              }
+            };
+            for await (const event of this.executeAgentRun({
+              appName,
+              userId,
+              sessionId: session.id,
+              // `Runner.runAsync` accepts a run with no new message.
+              newMessage: request.newMessage as Content,
+              stateDelta: request.stateDelta,
+              customMetadata: request.customMetadata,
+              runConfig: request.runConfig,
+              abortSignal: abortController.signal,
+            })) {
+              const payload = isStreamRunWithEvents
+                ? await buildStreamRunWithEventsChunk(
+                    appName,
+                    userId,
+                    session.id,
+                    event,
+                  )
+                : event;
+              startStream();
+              res.write(`${JSON.stringify(payload)}\n`);
             }
-          };
-          for await (const event of this.executeAgentRun({
-            appName,
-            userId,
-            sessionId: session.id,
-            // `Runner.runAsync` accepts a run with no new message.
-            newMessage: request.newMessage as Content,
-            stateDelta: request.stateDelta,
-            customMetadata: request.customMetadata,
-            runConfig: request.runConfig,
-            abortSignal: abortController.signal,
-          })) {
             startStream();
-            res.write(`${JSON.stringify(event)}\n`);
+            res.end();
+          } finally {
+            await cleanup();
           }
-          startStream();
-          res.end();
         } catch (e: unknown) {
           const error = `Failed to run agent via Reasoning Engine API: ${e}`;
           this.logger.error(error);
-          if (!streaming) {
+          if (!streaming && !res.headersSent) {
             res.status(500).json({error});
           } else if (!res.writableEnded) {
             res.end(`${JSON.stringify({error})}\n`);

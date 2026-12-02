@@ -232,4 +232,87 @@ describe('validateAndNormalizeSessionEvents', () => {
       validateAndNormalizeSessionEvents([{}, {invocation_id: 7}]),
     ).toThrow('Invalid session initialization event 1: invocationId');
   });
+
+  it('rejects state_delta by default', () => {
+    expect(() =>
+      validateAndNormalizeSessionEvents([
+        {actions: {state_delta: {session_key: 'val'}}},
+      ]),
+    ).toThrow('Session initialization event 0 cannot include event actions.');
+  });
+
+  it('allows session-scoped state_delta when allowSessionScopedStateDelta is true', () => {
+    const [event] = validateAndNormalizeSessionEvents(
+      [
+        {
+          author: 'user',
+          actions: {
+            state_delta: {prior_key: 'prior_val', overlap: 'snake'},
+            stateDelta: {overlap: 'camel'},
+          },
+        },
+      ],
+      {allowSessionScopedStateDelta: true},
+    );
+
+    expect(event.actions.stateDelta).toEqual({
+      prior_key: 'prior_val',
+      overlap: 'camel',
+    });
+  });
+
+  it.each([
+    [
+      'app: scoped key',
+      '{"actions":{"state_delta":{"app:global":"injected"}}}',
+    ],
+    [
+      'user: scoped key',
+      '{"actions":{"state_delta":{"user:profile":"injected"}}}',
+    ],
+    [
+      'temp: scoped key',
+      '{"actions":{"state_delta":{"temp:secret":"injected"}}}',
+    ],
+    [
+      'bare __adk_internal_* key',
+      '{"actions":{"state_delta":{"__adk_internal_flag":true}}}',
+    ],
+    [
+      'scoped __adk_internal_* key',
+      '{"actions":{"state_delta":{"app:__adk_internal_flag":1}}}',
+    ],
+    [
+      'top-level __proto__',
+      '{"actions":{"state_delta":{"__proto__":{"polluted":true}}}}',
+    ],
+    [
+      'top-level constructor',
+      '{"actions":{"state_delta":{"constructor":"bad"}}}',
+    ],
+    ['top-level prototype', '{"actions":{"state_delta":{"prototype":"bad"}}}'],
+    [
+      'nested __proto__',
+      '{"actions":{"state_delta":{"nested":{"__proto__":{"polluted":true}}}}}',
+    ],
+  ])(
+    'rejects %s in state_delta even when allowSessionScopedStateDelta is true',
+    (_label, rawEventJson) => {
+      const rawEvent = JSON.parse(rawEventJson) as unknown;
+      expect(() =>
+        validateAndNormalizeSessionEvents([rawEvent], {
+          allowSessionScopedStateDelta: true,
+        }),
+      ).toThrow(InputValidationError);
+    },
+  );
+
+  it('still rejects non-stateDelta actions when allowSessionScopedStateDelta is true', () => {
+    expect(() =>
+      validateAndNormalizeSessionEvents(
+        [{actions: {transfer_to_agent: 'other'}}],
+        {allowSessionScopedStateDelta: true},
+      ),
+    ).toThrow('Session initialization event 0 cannot include event actions.');
+  });
 });

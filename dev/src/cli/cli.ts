@@ -115,8 +115,8 @@ interface AgentEngineResource {
  * Parses an `agentengine://` URI.
  *
  * Accepts a bare resource ID, which reads the project and location from
- * `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, or a full resource name
- * of the form
+ * `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_AGENT_ENGINE_LOCATION` (falling
+ * back to `GOOGLE_CLOUD_LOCATION`), or a full resource name of the form
  * `projects/{project}/locations/{location}/reasoningEngines/{id}`.
  *
  * @param uri A URI that starts with `agentengine://`.
@@ -133,9 +133,13 @@ function parseAgentEngineUri(uri: string): AgentEngineResource {
   }
   if (!uriPart.includes('/')) {
     const projectId = process.env['GOOGLE_CLOUD_PROJECT'];
-    const location = process.env['GOOGLE_CLOUD_LOCATION'];
+    const location =
+      process.env['GOOGLE_CLOUD_AGENT_ENGINE_LOCATION'] ||
+      process.env['GOOGLE_CLOUD_LOCATION'];
     if (!projectId || !location) {
-      throw new Error('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
+      throw new Error(
+        'GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_AGENT_ENGINE_LOCATION / GOOGLE_CLOUD_LOCATION not set.',
+      );
     }
     return {projectId, location, agentEngineId: uriPart};
   }
