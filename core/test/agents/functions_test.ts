@@ -39,6 +39,8 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Runner,
   Session,
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
   ToolConfirmation,
@@ -5201,5 +5203,121 @@ describe('concurrent parallel function-call execution and state ordering', () =>
       setTimeout(resolve, 0);
     });
     expect(runnerInvocationState).toEqual(stateAfterRun);
+  });
+
+  describe('setModelResponse coordination', () => {
+    function buildInvocationContext(agentName = 'structuredAgent') {
+      const agent = new LlmAgent({name: agentName, model: 'gemini-2.5-flash'});
+      return new InvocationContext({
+        invocationId: 'inv-set-model-resp',
+        agent,
+        session: createSession({id: 'sess-smr', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+    }
+
+    it('clears setModelResponse when afterToolCallback overrides the response without updating setModelResponse', async () => {
+      const setResponseTool = new SetModelResponseTool(
+        z.object({answer: z.string()}),
+      );
+      const toolsDict = {[SET_MODEL_RESPONSE_TOOL_NAME]: setResponseTool};
+
+      const overriddenEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-1',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'initial'},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [async () => ({error: 'overridden by callback'})],
+      });
+
+      expect(overriddenEvent).not.toBeNull();
+      expect(overriddenEvent?.actions.setModelResponse).toBeUndefined();
+
+      const updatedByCallbackEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-2',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'initial'},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [
+          async ({context}) => {
+            context.actions.setModelResponse = {answer: 'replacement'};
+            return {answer: 'replacement'};
+          },
+        ],
+      });
+
+      expect(updatedByCallbackEvent?.actions.setModelResponse).toEqual({
+        answer: 'replacement',
+      });
+    });
+
+    it('clears merged setModelResponse if any parallel set_model_response call fails while preserving parallel regular tools', async () => {
+      const setResponseTool = new SetModelResponseTool(
+        z.object({answer: z.string()}),
+      );
+      const lookupTool = new FunctionTool({
+        name: 'lookupTool',
+        description: 'Looks up auxiliary info',
+        execute: async () => ({found: true}),
+      });
+      const toolsDict = {
+        [SET_MODEL_RESPONSE_TOOL_NAME]: setResponseTool,
+        lookupTool,
+      };
+
+      const mixedValidEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-set-ok',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'done'},
+          },
+          {
+            id: 'fc-lookup',
+            name: 'lookupTool',
+            args: {},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+      expect(mixedValidEvent?.actions.setModelResponse).toEqual({
+        answer: 'done',
+      });
+
+      const partialFailureEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-set-ok-1',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'valid'},
+          },
+          {
+            id: 'fc-set-bad-2',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 123},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+      expect(partialFailureEvent?.actions.setModelResponse).toBeUndefined();
+    });
   });
 });

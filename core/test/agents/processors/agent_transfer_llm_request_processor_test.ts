@@ -10,11 +10,16 @@ import {
   Context,
   createSession,
   InvocationContext,
+  isAgentTransferLlmRequestProcessor,
   LlmAgent,
   LlmRequest,
   PluginManager,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {
+  getTransferTargets,
+  hasTransferTargets,
+} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
 
 const AGENT_TRANSFER_LLM_REQUEST_PROCESSOR =
   new AgentTransferLlmRequestProcessor();
@@ -338,5 +343,34 @@ describe('AgentTransferLlmRequestProcessor', () => {
       }),
     ).rejects.toThrow();
     expect(toolContext.actions.transferToAgent).toBeUndefined();
+  });
+
+  it('identifies processors via isAgentTransferLlmRequestProcessor and resolves transfer targets', () => {
+    expect(
+      isAgentTransferLlmRequestProcessor(AGENT_TRANSFER_LLM_REQUEST_PROCESSOR),
+    ).toBe(true);
+    expect(isAgentTransferLlmRequestProcessor({})).toBe(false);
+    expect(isAgentTransferLlmRequestProcessor(null)).toBe(false);
+
+    const isolatedAgent = new LlmAgent({
+      name: 'isolatedAgent',
+      model: 'gemini-2.5-flash',
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
+    });
+    expect(getTransferTargets(isolatedAgent)).toEqual([]);
+    expect(hasTransferTargets(isolatedAgent)).toBe(false);
+
+    const childAgent = new LlmAgent({
+      name: 'childAgent',
+      model: 'gemini-2.5-flash',
+    });
+    const parentAgent = new LlmAgent({
+      name: 'parentAgent',
+      model: 'gemini-2.5-flash',
+      subAgents: [childAgent],
+    });
+    expect(getTransferTargets(parentAgent)).toEqual([childAgent]);
+    expect(hasTransferTargets(parentAgent)).toBe(true);
   });
 });

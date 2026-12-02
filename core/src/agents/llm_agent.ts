@@ -6,7 +6,10 @@
 
 import {GenerateContentConfig, Modality, Schema} from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
-import {FunctionTool} from '../tools/function_tool.js';
+import {
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../tools/set_model_response_tool.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {isBaseNode, type BaseNode} from '../workflow/base_node.js';
 import {NodeContext} from '../workflow/node_context.js';
@@ -25,7 +28,6 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
-  hasTrailingCodeExecutionResult,
   isEvent,
   isFinalResponse,
   populateClientFunctionCallId,
@@ -506,7 +508,50 @@ async function convertToolUnionToTools(
     // model can call it (mirrors Python's Agent(tools=[node/workflow])).
     return [new NodeTool(toolUnion)];
   }
-  return await toolUnion.getTools(context);
+  return typeof toolUnion.getToolsWithPrefix === 'function'
+    ? await toolUnion.getToolsWithPrefix(context)
+    : await toolUnion.getTools(context);
+}
+
+function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
+  return (
+    event.author === agentName &&
+    !event.partial &&
+    !event.errorCode &&
+    !event.interrupted &&
+    (!event.content?.parts || event.content.parts.length === 0) &&
+    isDefaultEventActions(event.actions)
+  );
+}
+
+function getStructuredModelResponse(
+  functionResponseEvent: Event,
+): string | undefined {
+  const responseValue = functionResponseEvent.actions.setModelResponse;
+  if (responseValue === undefined) {
+    return undefined;
+  }
+  return JSON.stringify(responseValue) ?? '';
+}
+
+function createFinalModelResponseEvent(params: {
+  invocationContext: InvocationContext;
+  author: string;
+  jsonResponse: string;
+  setModelResponse: unknown;
+}): Event {
+  return createEvent({
+    invocationId: params.invocationContext.invocationId,
+    author: params.author,
+    branch: params.invocationContext.branch,
+    content: {
+      role: 'model',
+      parts: [{text: params.jsonResponse}],
+    },
+    actions: createEventActions({
+      setModelResponse: params.setModelResponse,
+    }),
+  });
 }
 
 /**
@@ -914,6 +959,14 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       );
       return;
     }
+    if (event.actions.setModelResponse !== undefined) {
+      defineStateProperty(
+        event.actions.stateDelta,
+        this.outputKey,
+        event.actions.setModelResponse,
+      );
+      return;
+    }
     if (!event.content?.parts?.length) {
       logger.debug(
         `Skipping output save for agent ${this.name}: event content is empty`,
@@ -1016,7 +1069,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   ): AsyncGenerator<Event, void, void> {
     while (true) {
       let lastEvent: Event | undefined = undefined;
-      let stepHadToolCalls = false;
+      let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
       for await (const event of this.runOneStepAsync(context)) {
         if (context.abortSignal?.aborted) {
@@ -1024,16 +1077,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
 
         lastEvent = event;
-        // A code execution result needs another model call to be answered,
-        // the same as a function response. Only a complete event counts: a
-        // streamed chunk that ends in a result can still be followed by the
-        // model's answer in the same response.
-        if (
-          getFunctionCalls(event).length > 0 ||
-          getFunctionResponses(event).length > 0 ||
-          (!event.partial && hasTrailingCodeExecutionResult(event))
-        ) {
-          stepHadToolCalls = true;
+        if (!isEmptyMetadataEvent(event, this.name)) {
+          lastMeaningfulEvent = event;
         }
         if (event.author === this.name && event.actions.transferToAgent) {
           stepTransferred = true;
@@ -1046,15 +1091,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         break;
       }
 
-      const isEmptyMetadataEvent =
-        lastEvent.author === this.name &&
-        !lastEvent.partial &&
-        (!lastEvent.content?.parts || lastEvent.content.parts.length === 0) &&
-        isDefaultEventActions(lastEvent.actions);
-
+      const emptyMetadataEvent = isEmptyMetadataEvent(lastEvent, this.name);
       if (
-        isFinalResponse(lastEvent) &&
-        !(isEmptyMetadataEvent && stepHadToolCalls && !stepTransferred)
+        isFinalResponse(lastMeaningfulEvent ?? lastEvent) ||
+        (emptyMetadataEvent && stepTransferred)
       ) {
         break;
       }
@@ -1675,28 +1715,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // TODO - b/425992518: check if tool preprocessors can be simplified.
     // Run pre-processors for tools.
     const allTools = [...this.tools];
+    const outputSchemaForTool = this.outputSchemaSource ?? this.outputSchema;
     if (this.mode === 'task') {
       // Task mode: the agent completes by calling `finish_task` (whose params
       // mirror the output schema) rather than emitting structured output.
       allTools.push(this.finishTaskTool);
     } else if (
-      this.outputSchema &&
-      allTools.length > 0 &&
+      outputSchemaForTool &&
+      !invocationContext.liveRequestQueue &&
+      !invocationContext.runConfig?.supportCfc &&
+      (allTools.length > 0 || Object.keys(llmRequest.toolsDict).length > 0) &&
       !canUseOutputSchemaWithTools(this.canonicalModel)
     ) {
-      const setModelResponseTool = new FunctionTool({
-        name: 'set_model_response',
-        description:
-          'Call this tool to submit your final response conforming to the output schema. Use this tool only when you have collected all the information and are ready to return the final answer.',
-        parameters: this.outputSchema,
-        execute: async (args, toolContext) => {
-          if (toolContext) {
-            toolContext.actions.skipSummarization = true;
-          }
-          return JSON.stringify(args);
-        },
-      });
-      allTools.push(setModelResponseTool);
+      allTools.push(new SetModelResponseTool(outputSchemaForTool));
     }
     // Collect turn metadata and event actions
     // TODO - b/425992518: misleading, this is passing metadata.
@@ -1732,7 +1763,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         return (
           !llmRequest.allowedTools ||
           llmRequest.allowedTools.includes(tool.name) ||
-          tool.name === 'set_model_response'
+          tool.name === SET_MODEL_RESPONSE_TOOL_NAME
         );
       });
 
@@ -1869,14 +1900,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     if (mergedEvent.content) {
       const functionCalls = getFunctionCalls(mergedEvent);
-      const setModelResponseCall = functionCalls.find(
-        (call) => call.name === 'set_model_response',
-      );
-      if (setModelResponseCall) {
-        const args = setModelResponseCall.args;
-        mergedEvent.content.parts = [{text: JSON.stringify(args)}];
-        mergedEvent.actions.skipSummarization = true;
-      } else if (functionCalls && functionCalls.length) {
+      if (functionCalls && functionCalls.length) {
         populateClientFunctionCallId(mergedEvent);
         // TODO - b/425992518: hacky, transaction log, simplify.
         // Long running is a property of tool in registry.
@@ -1989,6 +2013,18 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     yield functionResponseEvent;
+
+    const structuredResponse = getStructuredModelResponse(
+      functionResponseEvent,
+    );
+    if (structuredResponse !== undefined) {
+      yield createFinalModelResponseEvent({
+        invocationContext,
+        author: this.name,
+        jsonResponse: structuredResponse,
+        setModelResponse: functionResponseEvent.actions.setModelResponse,
+      });
+    }
 
     // If model instruct to transfer to an agent, run the transferred agent.
     const nextAgentName = functionResponseEvent.actions.transferToAgent;

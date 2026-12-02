@@ -8,10 +8,12 @@ import {
   BaseAgent,
   BaseLlm,
   BaseLlmConnection,
+  createRunConfig,
   createSession,
   FunctionTool,
   Gemini,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   LlmRequest,
   LlmResponse,
@@ -693,6 +695,139 @@ describe('InstructionsLlmRequestProcessor', () => {
       expect(request.config?.systemInstruction).toBe(
         'Use the echo_info tool to echo 1234567890, app_value, user_value, {a:key}.',
       );
+    });
+
+    it('skips set_model_response instruction for live or CFC requests and checks AgentTransferLlmRequestProcessor for subAgents', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      try {
+        const model = new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        });
+        const dummyTool = new FunctionTool({
+          name: 'dummyTool',
+          description: 'Dummy tool',
+          execute: async () => 'ok',
+        });
+
+        const liveQueue = new LiveRequestQueue();
+        liveQueue.close();
+        const toolAgent = new LlmAgent({
+          name: 'toolAgent',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          tools: [dummyTool],
+        });
+
+        const liveRequest: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-live',
+            agent: toolAgent,
+            session: createSession({id: 'sess-live', appName: 'test-app'}),
+            pluginManager: new PluginManager(),
+            liveRequestQueue: liveQueue,
+          }),
+          liveRequest,
+        )) {
+          // empty
+        }
+        expect(liveRequest.config?.systemInstruction ?? '').not.toContain(
+          'set_model_response',
+        );
+
+        const cfcRequest: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-cfc',
+            agent: toolAgent,
+            session: createSession({id: 'sess-cfc', appName: 'test-app'}),
+            pluginManager: new PluginManager(),
+            runConfig: createRunConfig({supportCfc: true}),
+          }),
+          cfcRequest,
+        )) {
+          // empty
+        }
+        expect(cfcRequest.config?.systemInstruction ?? '').not.toContain(
+          'set_model_response',
+        );
+
+        const subAgentWithTransfer = new MockRootAgent(
+          'transferTargetWithProc',
+        );
+        const withTransferAgent = new LlmAgent({
+          name: 'transferOwner',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          subAgents: [subAgentWithTransfer],
+        });
+        const transferReq: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-transfer',
+            agent: withTransferAgent,
+            session: createSession({id: 'sess-transfer', appName: 'test-app'}),
+            pluginManager: new PluginManager(),
+          }),
+          transferReq,
+        )) {
+          // empty
+        }
+        expect(transferReq.config?.systemInstruction).toContain(
+          SET_MODEL_RESPONSE_INSTRUCTION,
+        );
+
+        const subAgentWithoutTransfer = new MockRootAgent(
+          'transferTargetWithoutProc',
+        );
+        const withoutTransferAgent = new LlmAgent({
+          name: 'noTransferProcessorAgent',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          subAgents: [subAgentWithoutTransfer],
+        });
+        withoutTransferAgent.requestProcessors = [
+          INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+        ];
+        const noTransferReq: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-no-transfer',
+            agent: withoutTransferAgent,
+            session: createSession({
+              id: 'sess-no-transfer',
+              appName: 'test-app',
+            }),
+            pluginManager: new PluginManager(),
+          }),
+          noTransferReq,
+        )) {
+          // empty
+        }
+        expect(noTransferReq.config?.systemInstruction ?? '').not.toContain(
+          'set_model_response',
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
   });
 });
