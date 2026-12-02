@@ -96,24 +96,21 @@ interface DiscoveryEngineSearchApiResponse {
  * Transport interface for executing Discovery Engine search requests.
  */
 export interface DiscoveryEngineSearchClient {
-  search(
-    request: {
-      servingConfig: string;
-      query: string;
-      contentSearchSpec: {
-        searchResultMode: DiscoveryEngineSearchResultMode;
-        chunkSpec?: {
-          numPreviousChunks: number;
-          numNextChunks: number;
-        };
+  search(request: {
+    servingConfig: string;
+    query: string;
+    contentSearchSpec: {
+      searchResultMode: DiscoveryEngineSearchResultMode;
+      chunkSpec?: {
+        numPreviousChunks: number;
+        numNextChunks: number;
       };
-      dataStoreSpecs?: DiscoveryEngineDataStoreSpec[];
-      filter?: string;
-      pageSize?: number;
-      signal?: AbortSignal;
-    },
-    signal?: AbortSignal,
-  ): Promise<{
+    };
+    dataStoreSpecs?: DiscoveryEngineDataStoreSpec[];
+    filter?: string;
+    pageSize?: number;
+    signal?: AbortSignal;
+  }): Promise<{
     results?: Array<{
       chunk?: {
         content?: string;
@@ -331,7 +328,6 @@ class DiscoveryEngineRestClient implements DiscoveryEngineSearchClient {
 
   async search(
     request: DiscoveryEngineSearchApiRequest,
-    signal?: AbortSignal,
   ): Promise<DiscoveryEngineSearchApiResponse> {
     validateResourcePath(request.servingConfig, 'servingConfig');
     const url = `${this.baseUrl}/v1beta/${request.servingConfig}:search`;
@@ -343,10 +339,7 @@ class DiscoveryEngineRestClient implements DiscoveryEngineSearchClient {
     }
 
     const authClient = await this.auth.getClient();
-    const rawHeaders = await authClient.getRequestHeaders(url);
-    const headers = new Headers(
-      rawHeaders as ConstructorParameters<typeof Headers>[0],
-    );
+    const headers = new Headers(await authClient.getRequestHeaders(url));
     headers.set('Content-Type', 'application/json');
     if (authClient.quotaProjectId && !headers.has('x-goog-user-project')) {
       headers.set('x-goog-user-project', authClient.quotaProjectId);
@@ -366,12 +359,11 @@ class DiscoveryEngineRestClient implements DiscoveryEngineSearchClient {
       body.pageSize = request.pageSize;
     }
 
-    const resolvedSignal = signal ?? request.signal;
     const response = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: resolvedSignal,
+      signal: request.signal,
     });
 
     if (!response.ok) {
@@ -421,6 +413,12 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
   private readonly client: DiscoveryEngineSearchClient;
 
   constructor(params: DiscoveryEngineSearchToolParams) {
+    if (!params) {
+      throw new InputValidationError(
+        'Either dataStoreId or searchEngineId must be specified.',
+      );
+    }
+
     const {
       dataStoreId,
       dataStoreSpecs,
@@ -433,10 +431,11 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
       description,
       googleAuthOptions,
       client,
-    } = params ?? ({} as DiscoveryEngineSearchToolParams);
+    } = params;
 
+    const resourceId = dataStoreId ?? searchEngineId;
     if (
-      (dataStoreId === undefined && searchEngineId === undefined) ||
+      resourceId === undefined ||
       (dataStoreId !== undefined && searchEngineId !== undefined)
     ) {
       throw new InputValidationError(
@@ -459,7 +458,6 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
       );
     }
 
-    const resourceId = (dataStoreId ?? searchEngineId)!;
     const resolvedLocation = resolveLocation(resourceId, location);
     validateResourcePath(
       resourceId,
@@ -539,8 +537,8 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
               error instanceof ToolExecutionError &&
               STRUCTURED_STORE_ERROR_PATTERN.test(error.message)
             ) {
-              logger.info(
-                'CHUNKS mode failed for structured datastore, retrying with DOCUMENTS mode.',
+              logger.debug(
+                '[DiscoveryEngineSearchTool] CHUNKS mode failed for structured datastore, retrying with DOCUMENTS mode.',
               );
               this.searchResultMode = DiscoveryEngineSearchResultMode.DOCUMENTS;
               return {};
@@ -559,7 +557,11 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
         if (probeOutcome.error !== undefined) {
           throw probeOutcome.error;
         }
-        return await this.doSearch(query, this.searchResultMode!, abortSignal);
+        return await this.doSearch(
+          query,
+          DiscoveryEngineSearchResultMode.DOCUMENTS,
+          abortSignal,
+        );
       }
 
       await this.modeProbePromise;
@@ -606,7 +608,7 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
       request.signal = abortSignal;
     }
 
-    const response = await this.client.search(request, abortSignal);
+    const response = await this.client.search(request);
     const results: DiscoveryEngineSearchResultItem[] = [];
     for (const item of response.results ?? []) {
       if (mode === DiscoveryEngineSearchResultMode.DOCUMENTS) {
@@ -708,8 +710,8 @@ export class DiscoveryEngineSearchTool extends FunctionTool<DiscoveryEngineSearc
       if (Array.isArray(snippets) && snippets.length > 0) {
         const snippetTexts: string[] = [];
         for (const s of snippets) {
-          if (isPlainRecord(s) && s.snippet) {
-            snippetTexts.push(String(s.snippet));
+          if (isPlainRecord(s) && typeof s.snippet === 'string') {
+            snippetTexts.push(s.snippet);
           } else {
             snippetTexts.push(typeof s === 'string' ? s : JSON.stringify(s));
           }

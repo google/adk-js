@@ -22,6 +22,8 @@ type SearchResponse = Awaited<
   ReturnType<DiscoveryEngineSearchClient['search']>
 >;
 
+type AuthClient = Awaited<ReturnType<GoogleAuth['getClient']>>;
+
 function invalidParams(
   params: Record<string, unknown>,
 ): DiscoveryEngineSearchToolParams {
@@ -29,10 +31,27 @@ function invalidParams(
 }
 
 function createMockClient(
-  impl?: (req: SearchRequest, signal?: AbortSignal) => Promise<SearchResponse>,
+  impl?: (req: SearchRequest) => Promise<SearchResponse>,
 ) {
   const search = vi.fn(impl ?? (async (): Promise<SearchResponse> => ({})));
   return {client: {search} satisfies DiscoveryEngineSearchClient, search};
+}
+
+function mockAuthClient(options?: {
+  headers?: Record<string, string>;
+  quotaProjectId?: string;
+}) {
+  const getRequestHeaders = vi
+    .fn<AuthClient['getRequestHeaders']>()
+    .mockResolvedValue(new Headers(options?.headers));
+  const client: Pick<AuthClient, 'getRequestHeaders' | 'quotaProjectId'> = {
+    getRequestHeaders,
+    quotaProjectId: options?.quotaProjectId,
+  };
+  vi.spyOn(GoogleAuth.prototype, 'getClient').mockResolvedValue(
+    client as AuthClient,
+  );
+  return {getRequestHeaders};
 }
 
 describe('DiscoveryEngineSearchTool', () => {
@@ -238,9 +257,7 @@ describe('DiscoveryEngineSearchTool', () => {
     ])(
       'resolves regional and global endpoints correctly for %o',
       async (toolParams, expectedLocation, expectedBaseUrl) => {
-        vi.spyOn(GoogleAuth.prototype, 'getClient').mockResolvedValue({
-          getRequestHeaders: vi.fn().mockResolvedValue({}),
-        } as unknown as Awaited<ReturnType<GoogleAuth['getClient']>>);
+        mockAuthClient();
         const fetchSpy = vi
           .spyOn(globalThis, 'fetch')
           .mockResolvedValue(
@@ -345,13 +362,10 @@ describe('DiscoveryEngineSearchTool', () => {
 
   describe('default REST transport and abortSignal handling', () => {
     it('sends authenticated POST request with quota project header, abortSignal, and parses response', async () => {
-      const getRequestHeaders = vi
-        .fn()
-        .mockResolvedValue({Authorization: 'Bearer test-token'});
-      vi.spyOn(GoogleAuth.prototype, 'getClient').mockResolvedValue({
-        getRequestHeaders,
+      mockAuthClient({
+        headers: {Authorization: 'Bearer test-token'},
         quotaProjectId: 'test-quota-project',
-      } as unknown as Awaited<ReturnType<GoogleAuth['getClient']>>);
+      });
 
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(
@@ -423,9 +437,7 @@ describe('DiscoveryEngineSearchTool', () => {
     });
 
     it('surfaces structured JSON error message when HTTP response is non-OK', async () => {
-      vi.spyOn(GoogleAuth.prototype, 'getClient').mockResolvedValue({
-        getRequestHeaders: vi.fn().mockResolvedValue({}),
-      } as unknown as Awaited<ReturnType<GoogleAuth['getClient']>>);
+      mockAuthClient();
 
       vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response(
@@ -464,9 +476,7 @@ describe('DiscoveryEngineSearchTool', () => {
     });
 
     it('threads toolContext.abortSignal through runAsync into fetch and propagates AbortError', async () => {
-      vi.spyOn(GoogleAuth.prototype, 'getClient').mockResolvedValue({
-        getRequestHeaders: vi.fn().mockResolvedValue({}),
-      } as unknown as Awaited<ReturnType<GoogleAuth['getClient']>>);
+      mockAuthClient();
 
       const abortError = new DOMException(
         'The operation was aborted.',
@@ -512,7 +522,6 @@ describe('DiscoveryEngineSearchTool', () => {
         expect.objectContaining({
           dataStoreSpecs: [{dataStore, filter: 'f'}, {dataStore}],
         }),
-        undefined,
       );
     });
 
@@ -598,6 +607,41 @@ describe('DiscoveryEngineSearchTool', () => {
             title: 'FAQ Page',
             url: 'https://example.com/faq',
             content: 'Answer line 1\nAnswer line 2',
+          },
+        ],
+      });
+    });
+
+    it('preserves empty string snippets without falling through to JSON.stringify', async () => {
+      const {client} = createMockClient(async () => ({
+        results: [
+          {
+            document: {
+              id: 'doc-empty-snippet',
+              derivedStructData: {
+                title: 'Empty Snippet Doc',
+                link: 'https://example.com/empty',
+                snippets: [{snippet: ''}],
+              },
+            },
+          },
+        ],
+      }));
+
+      const tool = new DiscoveryEngineSearchTool({
+        dataStoreId: 'test_data_store',
+        searchResultMode: DiscoveryEngineSearchResultMode.DOCUMENTS,
+        client,
+      });
+
+      const result = await tool.discoveryEngineSearch('test query');
+      expect(result).toEqual({
+        status: 'success',
+        results: [
+          {
+            title: 'Empty Snippet Doc',
+            url: 'https://example.com/empty',
+            content: '',
           },
         ],
       });

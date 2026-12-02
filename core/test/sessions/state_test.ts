@@ -5,7 +5,8 @@
  */
 
 import {describe, expect, it} from 'vitest';
-import {State} from '../../src/sessions/state.js';
+import {z} from 'zod';
+import {State, StateSchemaError} from '../../src/sessions/state.js';
 
 describe('State', () => {
   describe('update', () => {
@@ -97,6 +98,126 @@ describe('State', () => {
       expect(state.has('key')).toBe(true);
       expect(state.get('key')).toBe('v');
       expect(state.has('toString')).toBe(false);
+    });
+
+    it('stores __proto__ as an own property in set() and update() without re-parenting plain maps', () => {
+      const setValue: Record<string, unknown> = {};
+      const setDelta: Record<string, unknown> = {};
+      const setState = new State(setValue, setDelta);
+
+      setState.set('__proto__', {polluted: true});
+
+      expect(Object.getPrototypeOf(setValue)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(setDelta)).toBe(Object.prototype);
+      expect(setValue['polluted']).toBeUndefined();
+      expect(setDelta['polluted']).toBeUndefined();
+      expect(Object.hasOwn(setValue, '__proto__')).toBe(true);
+      expect(Object.hasOwn(setDelta, '__proto__')).toBe(true);
+      expect(setState.get('__proto__')).toEqual({polluted: true});
+      expect(Object.getPrototypeOf(setState.toRecord())).toBe(Object.prototype);
+
+      const updateValue: Record<string, unknown> = {};
+      const updateDelta: Record<string, unknown> = {};
+      const updateState = new State(updateValue, updateDelta);
+      const parsed = JSON.parse(
+        '{"__proto__":{"polluted":true},"ok":1}',
+      ) as Record<string, unknown>;
+
+      updateState.update(parsed);
+
+      expect(Object.getPrototypeOf(updateValue)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(updateDelta)).toBe(Object.prototype);
+      expect(updateValue['polluted']).toBeUndefined();
+      expect(updateDelta['polluted']).toBeUndefined();
+      expect(Object.hasOwn(updateValue, '__proto__')).toBe(true);
+      expect(Object.hasOwn(updateDelta, '__proto__')).toBe(true);
+      expect(updateState.get('__proto__')).toEqual({polluted: true});
+      expect(updateState.get('ok')).toBe(1);
+    });
+  });
+
+  describe('schema validation', () => {
+    const schema = z.object({
+      count: z.number(),
+    });
+
+    it('exempts ADK-internal keys in set, update, and validateDelta', () => {
+      const state = new State({}, {}, schema);
+
+      expect(() =>
+        state.set('__adk_internal_checkpoint', {step: 1}),
+      ).not.toThrow();
+      expect(() =>
+        state.update({
+          count: 2,
+          __adk_internal_meta: 'ok',
+          'temp:__adk_internal_scratch': true,
+        }),
+      ).not.toThrow();
+      expect(() =>
+        state.validateDelta({
+          count: 3,
+          __adk_internal_cursor: 'c1',
+          'app:__adk_internal_flag': true,
+          'user:__adk_internal_flag': false,
+        }),
+      ).not.toThrow();
+      expect(state.get('__adk_internal_checkpoint')).toEqual({step: 1});
+      expect(state.get('count')).toBe(2);
+    });
+
+    it('still throws StateSchemaError for undeclared non-internal keys and wrong types', () => {
+      const state = new State({}, {}, schema);
+
+      expect(() => state.set('undeclared', 'value')).toThrow(StateSchemaError);
+      expect(() => state.set('count', 'notANumber')).toThrow(StateSchemaError);
+      expect(() => state.update({undeclared: 1})).toThrow(StateSchemaError);
+      expect(() => state.validateDelta({count: 'wrong'})).toThrow(
+        StateSchemaError,
+      );
+    });
+  });
+
+  describe('__proto__ write hardening', () => {
+    it('defines __proto__ as an own property in set() without mutating prototypes', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+
+      state.set('__proto__', {polluted: true});
+
+      expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+      expect('polluted' in value).toBe(false);
+      expect('polluted' in delta).toBe(false);
+      expect(Object.hasOwn(value, '__proto__')).toBe(true);
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect(state.get('__proto__')).toEqual({polluted: true});
+    });
+
+    it('defines __proto__ as an own property in update() without mutating prototypes', () => {
+      const value: Record<string, unknown> = {};
+      const delta: Record<string, unknown> = {};
+      const state = new State(value, delta);
+      const parsedDelta: Record<string, unknown> = JSON.parse(
+        '{"__proto__":{"polluted":true},"safe":"ok"}',
+      );
+
+      state.update(parsedDelta);
+
+      expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+      expect('polluted' in value).toBe(false);
+      expect('polluted' in delta).toBe(false);
+      expect(Object.hasOwn(value, '__proto__')).toBe(true);
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect(state.get('__proto__')).toEqual({polluted: true});
+      expect(state.get('safe')).toBe('ok');
+
+      const record = state.toRecord();
+      expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
+      expect('polluted' in record).toBe(false);
+      expect(Object.hasOwn(record, '__proto__')).toBe(true);
     });
   });
 });

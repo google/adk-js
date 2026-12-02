@@ -62,9 +62,17 @@ description: A test skill`;
 - item2
 ---
 Body`;
-      expect(() => parseSkillMdContent(content)).toThrow(
-        'Invalid YAML in frontmatter:',
+      let error: unknown;
+      try {
+        parseSkillMdContent(content);
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(InputValidationError);
+      expect((error as InputValidationError).message).toBe(
+        'Invalid YAML in frontmatter: SKILL.md frontmatter must be a YAML mapping',
       );
+      expect((error as Error).cause).toBeUndefined();
     });
 
     it('throws error on invalid YAML', () => {
@@ -193,11 +201,54 @@ ${body}
 
       it('reports empty frontmatter as a non-mapping, not as unclosed', () => {
         expect(() => parseSkillMdContent('---\n---\nBody')).toThrow(
-          'Invalid YAML in frontmatter:',
+          'Invalid YAML in frontmatter: SKILL.md frontmatter must be a YAML mapping',
         );
         expect(() => parseSkillMdContent('---\n---\nBody')).toThrow(
           InputValidationError,
         );
+      });
+
+      it.each([
+        ['empty', '---\n---\nBody'],
+        ['whitespace-only', '---\n   \n---\nBody'],
+        ['comment-only', '---\n# just a comment\n---\nBody'],
+      ])(
+        'reports %s frontmatter as a non-mapping without cause wrapping',
+        (_label, content) => {
+          let error: unknown;
+          try {
+            parseSkillMdContent(content);
+          } catch (e) {
+            error = e;
+          }
+          expect(error).toBeInstanceOf(InputValidationError);
+          expect((error as InputValidationError).message).toBe(
+            'Invalid YAML in frontmatter: SKILL.md frontmatter must be a YAML mapping',
+          );
+          expect((error as Error).cause).toBeUndefined();
+        },
+      );
+
+      it.each([
+        [
+          'four dashes',
+          '----\nname: test-skill\ndescription: A test skill\n---\nBody',
+        ],
+        ['extra suffix', '---extra\nname: test-skill\n---\nBody'],
+      ])('rejects invalid opening delimiter with %s', (_label, content) => {
+        expect(() => parseSkillMdContent(content)).toThrow(
+          'SKILL.md must start with YAML frontmatter (---)',
+        );
+        expect(() => parseSkillMdContent(content)).toThrow(
+          InputValidationError,
+        );
+      });
+
+      it('throws unclosed error when content is only an opening delimiter', () => {
+        expect(() => parseSkillMdContent('---')).toThrow(
+          'SKILL.md frontmatter not properly closed with ---',
+        );
+        expect(() => parseSkillMdContent('---')).toThrow(InputValidationError);
       });
     });
   });
@@ -407,6 +458,58 @@ Instructions`,
       expect(asset).toEqual(pngBytes);
 
       await fs.rm(tempDir, {recursive: true, force: true});
+    });
+
+    it('uses null-prototype resource maps and loads __proto__ files safely', async () => {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-skill-test-'));
+      try {
+        const skillDir = path.join(tempDir, 'test-skill');
+        await fs.mkdir(path.join(skillDir, 'references'), {recursive: true});
+        await fs.mkdir(path.join(skillDir, 'assets'), {recursive: true});
+        await fs.mkdir(path.join(skillDir, 'scripts'), {recursive: true});
+
+        await fs.writeFile(
+          path.join(skillDir, 'SKILL.md'),
+          `---
+name: test-skill
+description: A test skill
+---
+Instructions`,
+        );
+        await fs.writeFile(
+          path.join(skillDir, 'references', '__proto__'),
+          'ref-proto',
+        );
+        await fs.writeFile(
+          path.join(skillDir, 'assets', '__proto__'),
+          'asset-proto',
+        );
+        await fs.writeFile(
+          path.join(skillDir, 'scripts', '__proto__'),
+          'echo proto',
+        );
+
+        const skill = await loadSkillFromDir(skillDir);
+        const references = skill.resources?.references;
+        const assets = skill.resources?.assets;
+        const scripts = skill.resources?.scripts;
+
+        if (!references || !assets || !scripts) {
+          expect.fail('expected loaded skill resources to be defined');
+        }
+        expect(Object.getPrototypeOf(references)).toBeNull();
+        expect(Object.getPrototypeOf(assets)).toBeNull();
+        expect(Object.getPrototypeOf(scripts)).toBeNull();
+        expect(Object.hasOwn(references, '__proto__')).toBe(true);
+        expect(Object.hasOwn(assets, '__proto__')).toBe(true);
+        expect(Object.hasOwn(scripts, '__proto__')).toBe(true);
+        expect(references['__proto__']).toBe('ref-proto');
+        expect(assets['__proto__']).toBe('asset-proto');
+        expect(scripts['__proto__']).toEqual({src: 'echo proto'});
+        expect(scripts['src']).toBeUndefined();
+      } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
     });
   });
 
@@ -768,6 +871,30 @@ Instructions`,
 
       await fs.rm(tempDir, {recursive: true, force: true});
     });
+
+    it('returns a null-prototype skills map', async () => {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-skill-test-'));
+      try {
+        const skillDir = path.join(tempDir, 'skill-1');
+        await fs.mkdir(skillDir);
+        await fs.writeFile(
+          path.join(skillDir, 'SKILL.md'),
+          `---
+name: skill-1
+description: Skill 1
+---
+Instructions`,
+        );
+
+        const skills = await loadAllSkillsInDir(tempDir);
+        expect(Object.getPrototypeOf(skills)).toBeNull();
+        expect(skills['constructor']).toBeUndefined();
+        expect(skills['toString']).toBeUndefined();
+        expect(skills['skill-1']?.frontmatter.name).toBe('skill-1');
+      } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
+    });
   });
 
   describe('loadSkillFromZipBuffer', () => {
@@ -862,7 +989,7 @@ Instruction body`;
       );
     });
 
-    it.each(['../evil', 'a/b', '..'])(
+    it.each(['../evil', 'a/b', '..', 'foo\\bar', '..\\evil'])(
       'rejects the non-bare skill name %s',
       (name) => {
         expect(() =>
@@ -890,9 +1017,17 @@ Instruction body`;
       const zipBuffer = createZipWithSkillMd(
         '---\n- item1\n- item2\n---\nBody',
       );
-      expect(() => loadSkillFromZipBuffer(zipBuffer)).toThrow(
+      let error: unknown;
+      try {
+        loadSkillFromZipBuffer(zipBuffer);
+      } catch (e) {
+        error = e;
+      }
+      expect(error).toBeInstanceOf(InputValidationError);
+      expect((error as InputValidationError).message).toBe(
         'Invalid YAML in frontmatter: SKILL.md frontmatter must be a YAML mapping',
       );
+      expect((error as Error).cause).toBeUndefined();
     });
 
     it('still reports a missing SKILL.md in a benign archive', () => {
@@ -901,6 +1036,16 @@ Instruction body`;
 
       expect(() => loadSkillFromZipBuffer(zip.toBuffer())).toThrow(
         'SKILL.md not found in zipped filesystem.',
+      );
+    });
+
+    it('reports a 0-byte SKILL.md as invalid frontmatter instead of missing', () => {
+      const zipBuffer = createZipWithSkillMd('');
+      expect(() => loadSkillFromZipBuffer(zipBuffer)).toThrow(
+        'SKILL.md must start with YAML frontmatter (---)',
+      );
+      expect(() => loadSkillFromZipBuffer(zipBuffer)).toThrow(
+        InputValidationError,
       );
     });
 
@@ -928,6 +1073,34 @@ Instruction body`;
       }
       expect(error).toBeInstanceOf(InputValidationError);
       expect((error as Error).cause).toBeInstanceOf(Error);
+    });
+
+    it('uses null-prototype resource maps and safely stores __proto__ zip entries', () => {
+      const zip = new AdmZip();
+      zip.addFile('SKILL.md', Buffer.from(validSkillMd, 'utf-8'));
+      zip.addFile('references/__proto__', Buffer.from('ref-proto', 'utf-8'));
+      zip.addFile('assets/__proto__', Buffer.from('asset-proto', 'utf-8'));
+      zip.addFile('scripts/__proto__', Buffer.from('echo proto', 'utf-8'));
+
+      const skill = loadSkillFromZipBuffer(zip.toBuffer());
+      const references = skill.resources?.references;
+      const assets = skill.resources?.assets;
+      const scripts = skill.resources?.scripts;
+
+      if (!references || !assets || !scripts) {
+        expect.fail('expected loaded zip skill resources to be defined');
+      }
+      expect(Object.getPrototypeOf(references)).toBeNull();
+      expect(Object.getPrototypeOf(assets)).toBeNull();
+      expect(Object.getPrototypeOf(scripts)).toBeNull();
+      expect(Object.hasOwn(references, '__proto__')).toBe(true);
+      expect(Object.hasOwn(assets, '__proto__')).toBe(true);
+      expect(Object.hasOwn(scripts, '__proto__')).toBe(true);
+      expect(references['__proto__']).toBe('ref-proto');
+      expect(assets['__proto__']).toBe('asset-proto');
+      expect(scripts['__proto__']).toEqual({src: 'echo proto'});
+      expect(scripts['src']).toBeUndefined();
+      expect(Object.hasOwn(Object.prototype, 'src')).toBe(false);
     });
   });
 });
