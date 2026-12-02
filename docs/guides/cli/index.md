@@ -21,6 +21,7 @@ This example initializes state placeholders with `createEmptyState`, runs one tu
 
 ```ts
 import {
+  Aclosing,
   BaseAgent,
   convertSessionToEvalInvocations,
   createEmptyState,
@@ -77,11 +78,13 @@ const session = await runner.sessionService.createSession({
   state: initialState,
 });
 
-for await (const _event of runner.runAsync({
-  userId: 'user-1',
-  sessionId: session.id,
-  newMessage: {role: 'user', parts: [{text: 'check status'}]},
-})) {
+for await (const _event of new Aclosing(
+  runner.runAsync({
+    userId: 'user-1',
+    sessionId: session.id,
+    newMessage: {role: 'user', parts: [{text: 'check status'}]},
+  }),
+)) {
   // Consume events.
 }
 
@@ -92,12 +95,14 @@ const updatedSession = await runner.sessionService.getSession({
 });
 const conversation = convertSessionToEvalInvocations(updatedSession);
 
-for await (const result of runEvals({
-  evalCasesByEvalSetId: {
-    demo_set: [{evalId: 'status_case', conversation}],
-  },
-  rootAgent: agent,
-})) {
+for await (const result of new Aclosing(
+  runEvals({
+    evalCasesByEvalSetId: {
+      demoSet: [{evalId: 'statusCase', conversation}],
+    },
+    rootAgent: agent,
+  }),
+)) {
   process.stdout.write(
     `${result.eval_id}: ${EvalStatus[result.final_eval_status]}\n`,
   );
@@ -145,7 +150,12 @@ An agent that imports a file from the directory of another agent is not reloaded
 adk web path/to/agents --reload_agents
 ```
 
-`adk web` and `adk api_server` accept `--a2a [boolean]` (default `false`). With the option, the server serves each agent that it loaded at startup over the Agent2Agent (A2A) protocol below `/a2a/<appName>`. `--a2a-auth-token, --a2a_auth_token <string>` sets a shared bearer token for these endpoints, and callers must send `Authorization: Bearer <token>`. The `ADK_A2A_AUTH_TOKEN` environment variable sets the same token when the option is absent. Without a token, the server serves the A2A endpoints without authentication.
+`adk web` and `adk api_server` accept `--a2a [boolean]` (default `false`). With the option, the server serves each agent that it loaded at startup over the Agent2Agent (A2A) protocol below `/a2a/<appName>` (with JSON-RPC at `/a2a/<appName>/jsonrpc` and REST at `/a2a/<appName>/rest`).
+
+- **Custom `agent.json` card preservation:** When `<agents dir>/<appName>/agent.json` exists in directory mode — or `<dirname(agents_dir)>/agent.json` exists in single-file mode — `AdkApiServer` passes that file to `toA2a` so `GET /a2a/<appName>/.well-known/agent-card.json` preserves the card's configured `url` and metadata instead of overwriting `url` with `--host` and `--port`. `toA2a` requires an absolute `url` on the card (for example `http://localhost:8000/a2a/<appName>/jsonrpc` or `http://localhost:8000/a2a/<appName>/rest`).
+- **Auto-generated fallback and error isolation:** When no `agent.json` file exists — or when a custom `BaseAgentLoader` has no `agentsDir` or serves a multi-segment `appName` — `AdkApiServer` falls back to generating the `AgentCard` automatically from the agent definition. If loading `agent.json` or mounting one agent fails, `AdkApiServer` closes and evicts any newly created `Runner`, logs the error, and continues mounting the remaining A2A agents.
+
+`--a2a-auth-token, --a2a_auth_token <string>` sets a shared bearer token for these endpoints, and callers must send `Authorization: Bearer <token>`. The `ADK_A2A_AUTH_TOKEN` environment variable sets the same token when the option is absent. Without a token, the server serves the A2A endpoints without authentication.
 
 ```bash
 export ADK_A2A_AUTH_TOKEN=<token>
@@ -253,11 +263,11 @@ On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `
 
 1. Calls `resetFunc()` when provided.
 2. Creates an isolated session whose id starts with `EVAL_SESSION_ID_PREFIX` (`'___eval___session___'`) and whose state is populated via `createEmptyState`.
-3. Runs every user turn in the case through a `Runner` and converts the recorded session with `convertSessionToEvalFormat`.
+3. Runs every user turn in the case through a `Runner` (consuming each `runner.runAsync` stream inside `Aclosing` so `return(undefined)` runs deterministically on early exit or rejection) and converts the recorded session with `convertSessionToEvalFormat`.
 4. Scores each requested `EvalMetric`:
    - `TOOL_TRAJECTORY_SCORE_KEY` (`'tool_trajectory_avg_score'`): `1.0` for a turn when the actual `expected_tool_use` list matches the expected list in length, `tool_name`, and deep `tool_input`; `0.0` otherwise.
    - `RESPONSE_MATCH_SCORE_KEY` (`'response_match_score'`) and `RESPONSE_EVALUATION_SCORE_KEY` (`'response_evaluation_score'`): unigram ROUGE-1 F1 score in `[0, 1]` between the expected `reference` and the actual `reference`.
-5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`.
+5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also wrap its generator in `Aclosing` for deterministic stream cleanup.
 
 `getRegisteredEvalMetrics()` returns fresh `MetricInfo[]` descriptors (`{metricName, description, metricValueInfo: {interval: {minValue: 0, openAtMin: false, maxValue: 1, openAtMax: false}}, requiresThreshold: true}`) for the three supported metrics (`MetricInfo`, `MetricValueInfo`, `MetricInterval`, and `ListMetricsInfoResponse` are exported from `@google/adk`). On `AdkApiServer`, `GET /apps/:appName/eval_metrics` returns `MetricInfo[]` and `GET /dev/apps/:appName/metrics-info` returns `ListMetricsInfoResponse` (`{metricsInfo: MetricInfo[]}`), validating `appName` as a single path segment and returning HTTP 400 on invalid input.
 

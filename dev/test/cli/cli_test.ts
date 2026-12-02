@@ -8,6 +8,7 @@ import {
   createEvent,
   DatabaseSessionService,
   type DatabaseSessionServiceOptions,
+  type EvalResult,
   GcsArtifactService,
   InMemoryMemoryService,
   InMemorySessionService,
@@ -95,6 +96,7 @@ const {
   getSessionServiceFromUriCalls,
   getEvaluationCriteriaOrDefaultCalls,
   runEvalsCalls,
+  runEvalsOverride,
   agentFileCalls,
   agentFileDisposeCalls,
 } = vi.hoisted(() => ({
@@ -104,6 +106,13 @@ const {
   getSessionServiceFromUriCalls: vi.fn(),
   getEvaluationCriteriaOrDefaultCalls: vi.fn(),
   runEvalsCalls: vi.fn(),
+  runEvalsOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<typeof import('@google/adk').runEvals>
+        ) => ReturnType<typeof import('@google/adk').runEvals>)
+      | undefined,
+  },
   agentFileCalls: vi.fn(),
   agentFileDisposeCalls: vi.fn(),
 }));
@@ -177,9 +186,12 @@ vi.mock('@google/adk', async (importOriginal) => {
       getEvaluationCriteriaOrDefaultCalls(...args);
       return actual.getEvaluationCriteriaOrDefault(...args);
     },
-    runEvals: async function* (...args: Parameters<typeof actual.runEvals>) {
+    runEvals: (...args: Parameters<typeof actual.runEvals>) => {
       runEvalsCalls(...args);
-      yield* actual.runEvals(...args);
+      if (runEvalsOverride.current) {
+        return runEvalsOverride.current(...args);
+      }
+      return actual.runEvals(...args);
     },
     setupAdkLogger: vi.fn(),
     logToTmpFolder: vi.fn(),
@@ -207,6 +219,7 @@ describe('CLI Entrypoint', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    runEvalsOverride.current = undefined;
     originalExitCode = process.exitCode;
     program = createProgram();
     program.exitOverride();
@@ -2054,6 +2067,48 @@ describe('CLI Entrypoint', () => {
 
         expect(process.exitCode).toBe(1);
         expect(evalSetsManager.getEvalSet).not.toHaveBeenCalled();
+      });
+
+      it('closes the runEvals generator via return when evaluation rejects', async () => {
+        evalSetsManager.getEvalSet.mockResolvedValue({
+          evalSetId: 'remoteSet',
+          evalCases: [],
+        });
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<EvalResult, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<EvalResult, void, void> = {
+          next: async () => {
+            throw new Error('eval stream failure');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        runEvalsOverride.current = () => customGenerator;
+
+        try {
+          await parse([
+            'eval',
+            agentDir,
+            'remoteSet',
+            '--eval_storage_uri',
+            'gs://eval-bucket',
+          ]);
+        } finally {
+          runEvalsOverride.current = undefined;
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(process.exitCode).toBe(1);
       });
     });
   });

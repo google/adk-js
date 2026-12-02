@@ -43,6 +43,7 @@ import {
   RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
   runEvals,
+  Runner,
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
@@ -634,6 +635,57 @@ describe('cli/cli_eval', () => {
       expect(results[0].session_details?.appName).toBe('EvaluationGenerator');
       expect(results[0].user_id).toBe('test_user_id');
       expect(results[0].session_details?.state['foo']).toBe('bar');
+    });
+
+    it('closes the runner event generator via return when next rejects', async () => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, undefined> = {
+        next: async () => {
+          throw new Error('inference stream failure');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const runAsyncSpy = vi
+        .spyOn(Runner.prototype, 'runAsync')
+        .mockReturnValue(customGenerator);
+
+      try {
+        const evalGenerator = runEvals({
+          evalCasesByEvalSetId: {
+            failingSet: [
+              {
+                evalId: 'failingCase',
+                conversation: [
+                  {
+                    userContent: {role: 'user', parts: [{text: 'hello'}]},
+                    finalResponse: {role: 'model', parts: [{text: 'world'}]},
+                  },
+                ],
+              },
+            ],
+          },
+          rootAgent: new DeterministicEvalAgent(),
+        });
+
+        await expect(evalGenerator.next()).rejects.toThrow(
+          'inference stream failure',
+        );
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
     });
   });
 
