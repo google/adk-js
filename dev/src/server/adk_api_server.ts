@@ -55,6 +55,7 @@ import {
   RunnableRoot,
   Runner,
   runWithAgentEngineContext,
+  type Session,
   StreamingMode,
   toA2a,
   validatePathSegment,
@@ -102,6 +103,10 @@ import {
   createOriginCheckMiddleware,
   parseAllowedOrigins,
 } from './origin_check.js';
+import {
+  validateArtifactNameSegment,
+  validateRequestPathSegment,
+} from './path_validation_utils.js';
 import {
   assertCallerAllowedStateKeys,
   parseCreateSessionBody,
@@ -573,6 +578,80 @@ export class AdkApiServer {
       next();
     });
 
+    const pathSegmentParams = [
+      'appName',
+      'userId',
+      'sessionId',
+      'evalSetId',
+      'evalCaseId',
+      'evalResultId',
+      'eventId',
+    ] as const;
+    for (const paramName of pathSegmentParams) {
+      app.param(
+        paramName,
+        (
+          _req: Request,
+          res: Response,
+          next: express.NextFunction,
+          value: string,
+        ) => {
+          try {
+            validateRequestPathSegment(value, paramName);
+            next();
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              res.status(400).json({error: e.message});
+              return;
+            }
+            next(e);
+          }
+        },
+      );
+    }
+
+    app.param(
+      'artifactName',
+      (
+        _req: Request,
+        res: Response,
+        next: express.NextFunction,
+        value: string,
+      ) => {
+        try {
+          validateArtifactNameSegment(value, 'artifactName');
+          next();
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          next(e);
+        }
+      },
+    );
+
+    app.param(
+      'versionId',
+      (
+        _req: Request,
+        res: Response,
+        next: express.NextFunction,
+        value: string,
+      ) => {
+        try {
+          parseStrictVersionParam(value, 'versionId');
+          next();
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          next(e);
+        }
+      },
+    );
+
     app.get('/list-apps', async (req: Request, res: Response) => {
       try {
         const apps = await this.agentLoader.listAgents();
@@ -728,7 +807,11 @@ export class AdkApiServer {
           return res.send({
             dotSrc: await getAgentGraphAsDot(rootAgent!, [[event.author!, '']]),
           });
-        } catch (e) {
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to get agent graph: ${e}`;
 
           res.status(500).json({error});
@@ -760,7 +843,11 @@ export class AdkApiServer {
               await agentFile.readReadme?.(),
             ),
           );
-        } catch (e) {
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to get app info: ${e}`;
 
           res.status(500).json({error});
@@ -819,7 +906,11 @@ export class AdkApiServer {
             ...results,
             dotSrc: results[nodePath]?.dotSrc,
           });
-        } catch (e) {
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to get app graph image: ${e}`;
 
           res.status(500).json({error});
@@ -851,6 +942,10 @@ export class AdkApiServer {
 
           res.json(publicSession(session));
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to get session: ${e}`;
 
           res.status(500).json({error});
@@ -878,6 +973,10 @@ export class AdkApiServer {
               .map((s) => publicSession(s)),
           });
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to list sessions: ${e}`;
 
           res.status(500).json({error});
@@ -898,6 +997,7 @@ export class AdkApiServer {
           if (!sessionId) {
             throw new InputValidationError('Session ID cannot be empty.');
           }
+          validatePathSegment(sessionId, 'sessionId');
           const {state, events} = parseCreateSessionBody(req.body);
 
           const existingSession = await this.sessionService.getSession({
@@ -949,7 +1049,8 @@ export class AdkApiServer {
           const userId = req.params['userId'];
           const {state, sessionId, events} = parseCreateSessionBody(req.body);
 
-          if (sessionId) {
+          if (sessionId !== undefined) {
+            validateRequestPathSegment(sessionId, 'sessionId');
             const existingSession = await this.sessionService.getSession({
               appName,
               userId,
@@ -1018,6 +1119,10 @@ export class AdkApiServer {
 
           res.status(204).json({});
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to delete session: ${e}`;
 
           res.status(500).json({error});
@@ -1037,8 +1142,8 @@ export class AdkApiServer {
           const artifactName = req.params['artifactName'];
           const versionParam = req.query['version'];
           const parsedVersion =
-            typeof versionParam === 'string' && versionParam.length > 0
-              ? parseInt(versionParam, 10)
+            versionParam !== undefined && versionParam !== ''
+              ? parseStrictVersionParam(versionParam, 'version')
               : undefined;
 
           const artifact = await this.artifactService.loadArtifact({
@@ -1046,9 +1151,7 @@ export class AdkApiServer {
             userId,
             sessionId,
             filename: artifactName,
-            ...(parsedVersion !== undefined && !Number.isNaN(parsedVersion)
-              ? {version: parsedVersion}
-              : {}),
+            ...(parsedVersion !== undefined ? {version: parsedVersion} : {}),
           });
 
           if (!artifact) {
@@ -1060,6 +1163,10 @@ export class AdkApiServer {
 
           res.json(artifact);
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to load artifact: ${e}`;
 
           res.status(500).json({error});
@@ -1076,14 +1183,17 @@ export class AdkApiServer {
           const userId = req.params['userId'];
           const sessionId = req.params['sessionId'];
           const artifactName = req.params['artifactName'];
-          const versionId = req.params['versionId'];
+          const version = parseStrictVersionParam(
+            req.params['versionId'],
+            'versionId',
+          );
 
           const artifact = await this.artifactService.loadArtifact({
             appName,
             userId,
             sessionId,
             filename: artifactName,
-            version: parseInt(versionId, 10),
+            version,
           });
 
           if (!artifact) {
@@ -1095,6 +1205,10 @@ export class AdkApiServer {
 
           res.json(artifact);
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to load artifact version: ${(e as Error).message}`;
 
           res.status(500).json({error});
@@ -1119,6 +1233,10 @@ export class AdkApiServer {
 
           res.json(artifactKeys);
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to list artifacts: ${e}`;
 
           res.status(500).json({error});
@@ -1145,6 +1263,10 @@ export class AdkApiServer {
 
           res.json(artifactVersions);
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to list artifact versions: ${e}`;
 
           res.status(500).json({error});
@@ -1171,6 +1293,10 @@ export class AdkApiServer {
 
           res.status(204).json({});
         } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to delete artifact: ${e}`;
 
           res.status(500).json({error});
@@ -1233,12 +1359,29 @@ export class AdkApiServer {
         try {
           const appName = req.params['appName'];
           const evalSetId = req.params['evalSetId'];
-          const body = (req.body ?? {}) as Record<string, unknown>;
-          const evalId = String(body['evalId'] ?? body['eval_id'] ?? '');
-          const sessionId = String(
-            body['sessionId'] ?? body['session_id'] ?? '',
+          const rawBody: unknown = req.body ?? {};
+          if (
+            typeof rawBody !== 'object' ||
+            rawBody === null ||
+            Array.isArray(rawBody)
+          ) {
+            return res.status(400).json({
+              error: 'Invalid add session request: expected a JSON object.',
+            });
+          }
+          const body = rawBody as Record<string, unknown>;
+          const evalId = assertPathSegmentParam(
+            body['evalId'] ?? body['eval_id'],
+            'evalId',
           );
-          const userId = String(body['userId'] ?? body['user_id'] ?? '');
+          const sessionId = assertPathSegmentParam(
+            body['sessionId'] ?? body['session_id'],
+            'sessionId',
+          );
+          const userId = assertPathSegmentParam(
+            body['userId'] ?? body['user_id'],
+            'userId',
+          );
 
           // `addEvalCase` validates the eval ID format below.
           const existingEvalSet = await this.evalSetsManager.getEvalSet(
@@ -1359,7 +1502,10 @@ export class AdkApiServer {
             error: `Eval set \`${evalSetId}\` or Eval \`${evalCaseId}\` not found.`,
           });
         } catch (e: unknown) {
-          if (e instanceof NotFoundError || e instanceof InputValidationError) {
+          if (e instanceof InputValidationError) {
+            return res.status(400).json({error: e.message});
+          }
+          if (e instanceof NotFoundError) {
             return res.status(404).json({error: e.message});
           }
           const error = `Failed to get eval case: ${getErrorMessage(e)}`;
@@ -1457,7 +1603,10 @@ export class AdkApiServer {
           );
           return res.status(200).json({});
         } catch (e: unknown) {
-          if (e instanceof NotFoundError || e instanceof InputValidationError) {
+          if (e instanceof InputValidationError) {
+            return res.status(400).json({error: e.message});
+          }
+          if (e instanceof NotFoundError) {
             return res.status(404).json({error: e.message});
           }
           const error = `Failed to delete eval case: ${getErrorMessage(e)}`;
@@ -1587,7 +1736,10 @@ export class AdkApiServer {
             );
           return res.json(evalSetResult);
         } catch (e: unknown) {
-          if (e instanceof NotFoundError || e instanceof InputValidationError) {
+          if (e instanceof InputValidationError) {
+            return res.status(400).json({error: e.message});
+          }
+          if (e instanceof NotFoundError) {
             return res.status(404).json({error: e.message});
           }
           const error = `Failed to get eval result: ${getErrorMessage(e)}`;
@@ -1607,7 +1759,7 @@ export class AdkApiServer {
           );
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
-            return res.status(404).json({error: e.message});
+            return res.status(400).json({error: e.message});
           }
           const error = `Failed to list eval results: ${getErrorMessage(e)}`;
           this.logger.error(error);
@@ -1618,7 +1770,7 @@ export class AdkApiServer {
 
     app.get('/apps/:appName/eval_metrics', (req: Request, res: Response) => {
       try {
-        validatePathSegment(req.params['appName'], 'appName');
+        validateRequestPathSegment(req.params['appName'], 'appName');
         return res.json(getRegisteredEvalMetrics());
       } catch (e: unknown) {
         if (e instanceof InputValidationError) {
@@ -1634,7 +1786,7 @@ export class AdkApiServer {
       '/dev/apps/:appName/metrics-info',
       (req: Request, res: Response) => {
         try {
-          validatePathSegment(req.params['appName'], 'appName');
+          validateRequestPathSegment(req.params['appName'], 'appName');
           return res.json({metricsInfo: getRegisteredEvalMetrics()});
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
@@ -1657,21 +1809,32 @@ export class AdkApiServer {
         stateDelta,
         customMetadata,
       } = req.body ?? {};
-      const appNameError = getAppNameError(appName);
-      if (appNameError) {
-        res.status(400).json({error: appNameError});
+      const validationError =
+        getAppNameError(appName) ??
+        getPathSegmentError(userId, 'userId') ??
+        getPathSegmentError(sessionId, 'sessionId') ??
+        getCallerStateError(stateDelta, 'stateDelta');
+      if (validationError) {
+        res.status(400).json({error: validationError});
         return;
       }
-      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
-      if (stateDeltaError) {
-        res.status(400).json({error: stateDeltaError});
+      let session: Session | undefined;
+      try {
+        session = await this.sessionService.getSession({
+          appName,
+          userId,
+          sessionId,
+        });
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        const error = `Failed to get session: ${getErrorMessage(e)}`;
+        res.status(500).json({error});
+        this.logger.error(error);
         return;
       }
-      const session = await this.sessionService.getSession({
-        appName,
-        userId,
-        sessionId,
-      });
 
       if (!session) {
         res.status(404).json({error: `Session not found: ${sessionId}`});
@@ -1811,14 +1974,6 @@ export class AdkApiServer {
       return undefined;
     };
 
-    const pickString = (
-      sources: ReadonlyArray<Record<string, unknown>>,
-      keys: readonly string[],
-    ): string | undefined => {
-      const value = pickField(sources, keys);
-      return typeof value === 'string' && value.length > 0 ? value : undefined;
-    };
-
     /** Converts snake_case keys to camelCase, leaving `a2aMetadata` as is. */
     const snakeToCamelKeys = (value: unknown): unknown => {
       if (Array.isArray(value)) {
@@ -1930,18 +2085,42 @@ export class AdkApiServer {
       }
       const classMethod = rawClassMethod;
 
-      let appName = pickString(sources, ['appName', 'app_name']);
-      if (appName === undefined) {
-        const usesAgentEngineProtocol =
-          classMethod !== undefined ||
-          pickField(sources, ['message']) !== undefined;
-        const apps = usesAgentEngineProtocol
-          ? await this.agentLoader.listAgents()
-          : [];
-        if (apps.length !== 1) {
-          return {status: 400, error: 'appName is required in input'};
+      let appName: string;
+      let userId: string;
+      let sessionId: string | undefined;
+      try {
+        const rawAppName = pickField(sources, ['appName', 'app_name']);
+        if (rawAppName !== undefined) {
+          appName = assertPathSegmentParam(rawAppName, 'appName');
+        } else {
+          const usesAgentEngineProtocol =
+            classMethod !== undefined ||
+            pickField(sources, ['message']) !== undefined;
+          const apps = usesAgentEngineProtocol
+            ? await this.agentLoader.listAgents()
+            : [];
+          if (apps.length !== 1) {
+            return {status: 400, error: 'appName is required in input'};
+          }
+          appName = assertPathSegmentParam(apps[0], 'appName');
         }
-        appName = apps[0];
+
+        const rawUserId = pickField(sources, ['user_id', 'userId']);
+        userId =
+          rawUserId !== undefined
+            ? assertPathSegmentParam(rawUserId, 'userId')
+            : 'default-user';
+
+        const rawSessionId = pickField(sources, ['session_id', 'sessionId']);
+        sessionId =
+          rawSessionId !== undefined
+            ? assertTrimmedPathSegmentParam(rawSessionId, 'sessionId')
+            : undefined;
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          return {status: 400, error: e.message};
+        }
+        throw e;
       }
 
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
@@ -1963,8 +2142,8 @@ export class AdkApiServer {
       return {
         classMethod,
         appName,
-        userId: pickString(sources, ['user_id', 'userId']) ?? 'default-user',
-        sessionId: pickString(sources, ['session_id', 'sessionId']),
+        userId,
+        sessionId,
         newMessage: toReasoningEngineContent(
           pickField(sources, ['newMessage', 'new_message', 'message']),
         ),
@@ -1986,6 +2165,7 @@ export class AdkApiServer {
         return;
       }
       const events: Event[] = [];
+      let runStarted = false;
       try {
         const request = await resolveReasoningEngineRequest(body);
         if (request.status !== undefined) {
@@ -2076,6 +2256,7 @@ export class AdkApiServer {
         req.on('close', () => {
           abortController.abort();
         });
+        runStarted = true;
         for await (const e of new Aclosing(
           this.executeAgentRun({
             appName,
@@ -2094,6 +2275,10 @@ export class AdkApiServer {
         }
         res.json({output: events});
       } catch (e: unknown) {
+        if (!runStarted && e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
         const error = `Failed to run agent via Reasoning Engine API: ${e}`;
         res.status(500).json({error, output: events});
         this.logger.error(error);
@@ -2108,6 +2293,7 @@ export class AdkApiServer {
           return;
         }
         let streaming = false;
+        let runStarted = false;
         try {
           const request = await resolveReasoningEngineRequest(body);
           if (request.status !== undefined) {
@@ -2146,6 +2332,7 @@ export class AdkApiServer {
               res.setHeader('Cache-Control', 'no-cache');
             }
           };
+          runStarted = true;
           for await (const event of new Aclosing(
             this.executeAgentRun({
               appName,
@@ -2165,6 +2352,10 @@ export class AdkApiServer {
           startStream();
           res.end();
         } catch (e: unknown) {
+          if (!runStarted && e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to run agent via Reasoning Engine API: ${e}`;
           this.logger.error(error);
           if (!streaming) {
@@ -2186,22 +2377,33 @@ export class AdkApiServer {
         stateDelta,
         customMetadata,
       } = req.body ?? {};
-      const appNameError = getAppNameError(appName);
-      if (appNameError) {
-        res.status(400).json({error: appNameError});
-        return;
-      }
-      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
-      if (stateDeltaError) {
-        res.status(400).json({error: stateDeltaError});
+      const validationError =
+        getAppNameError(appName) ??
+        getPathSegmentError(userId, 'userId') ??
+        getPathSegmentError(sessionId, 'sessionId') ??
+        getCallerStateError(stateDelta, 'stateDelta');
+      if (validationError) {
+        res.status(400).json({error: validationError});
         return;
       }
 
-      const session = await this.sessionService.getSession({
-        appName,
-        userId,
-        sessionId,
-      });
+      let session: Session | undefined;
+      try {
+        session = await this.sessionService.getSession({
+          appName,
+          userId,
+          sessionId,
+        });
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        const error = `Failed to get session: ${getErrorMessage(e)}`;
+        res.status(500).json({error});
+        this.logger.error(error);
+        return;
+      }
 
       if (!session) {
         const error = `Session not found: ${sessionId}`;
@@ -2819,13 +3021,60 @@ function resolveAgentCardPath({
     : undefined;
 }
 
+const STRICT_VERSION_RE = /^[0-9]+$/;
+
 /**
- * Returns the validation message for an invalid request `appName`, or
- * `undefined` when `appName` is a safe single path segment.
+ * Parses a strict non-negative safe integer version parameter from a route or
+ * query string.
  */
-function getAppNameError(appName: string): string | undefined {
+function parseStrictVersionParam(value: unknown, fieldName: string): number {
+  if (typeof value !== 'string' || !STRICT_VERSION_RE.test(value)) {
+    throw new InputValidationError(
+      `${fieldName} must be a non-negative integer.`,
+    );
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new InputValidationError(
+      `${fieldName} must be a safe non-negative integer.`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Validates that a caller-supplied parameter is a string and a safe single path
+ * segment both raw and after trimming.
+ */
+function assertPathSegmentParam(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string') {
+    throw new InputValidationError(`${fieldName} must be a string.`);
+  }
+  validateRequestPathSegment(value, fieldName);
+  return value;
+}
+
+/**
+ * Validates that a caller-supplied parameter is a safe single path segment
+ * both raw and after trimming, returning the trimmed value.
+ */
+function assertTrimmedPathSegmentParam(
+  value: unknown,
+  fieldName: string,
+): string {
+  return assertPathSegmentParam(value, fieldName).trim();
+}
+
+/**
+ * Returns the validation message for an invalid request path segment, or
+ * `undefined` when `value` is a safe single path segment.
+ */
+function getPathSegmentError(
+  value: unknown,
+  fieldName: string,
+): string | undefined {
   try {
-    validatePathSegment(appName, 'appName');
+    assertPathSegmentParam(value, fieldName);
     return undefined;
   } catch (e: unknown) {
     if (e instanceof InputValidationError) {
@@ -2833,6 +3082,14 @@ function getAppNameError(appName: string): string | undefined {
     }
     throw e;
   }
+}
+
+/**
+ * Returns the validation message for an invalid request `appName`, or
+ * `undefined` when `appName` is a safe single path segment.
+ */
+function getAppNameError(appName: unknown): string | undefined {
+  return getPathSegmentError(appName, 'appName');
 }
 
 /**

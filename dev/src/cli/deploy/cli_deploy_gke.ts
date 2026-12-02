@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {LogLevel} from '@google/adk';
+import {LogLevel, validatePathSegment} from '@google/adk';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
@@ -284,6 +284,7 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     (isFileProvided
       ? path.parse(normalizedAgentPath).name
       : path.basename(normalizedAgentPath));
+  validatePathSegment(appName, 'appName');
   assertSafeDockerfileToken(appName, 'appName');
 
   const adkVersion = options.adkVersion ?? version;

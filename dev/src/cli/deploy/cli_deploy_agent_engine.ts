@@ -7,11 +7,21 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 import {Client} from '@google-cloud/vertexai';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  InputValidationError,
+  parseReasoningEngineResourceName,
+  validateGcpResourcePath,
+  validatePathSegment,
+} from '@google/adk';
 import dotenv from 'dotenv';
 
 import {AgentLoader} from '../../utils/agent_loader.js';
 import {createTempDir, isFile, isFolderExists} from '../../utils/file_utils.js';
 import {
+  assertSafeDockerfileToken,
   BaseDeployOptions,
   copyAgentFiles,
   createDockerFile,
@@ -56,6 +66,62 @@ export type DeploymentEnv =
 
 const ENABLE_TELEMETRY_ENV_VAR = 'GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY';
 const CAPTURE_MESSAGE_CONTENT_ENV_VAR = 'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS';
+const NUMERIC_REASONING_ENGINE_ID_RE = /^\d+$/;
+const MAX_ARTIFACT_REGISTRY_REPO_LENGTH = 63;
+const MAX_GCS_BUCKET_LABEL_LENGTH = 63;
+const GCS_BUCKET_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/;
+
+/**
+ * Validates a Google Cloud Storage bucket name (without a `gs://` prefix).
+ *
+ * @throws {InputValidationError} If `value` is not a valid GCS bucket name.
+ */
+function assertSafeGcsBucketName(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InputValidationError(`${label} must be a non-empty string.`);
+  }
+  if (
+    value.includes('..') ||
+    !GCS_BUCKET_NAME_RE.test(value) ||
+    value.split('.').some((part) => part.length > MAX_GCS_BUCKET_LABEL_LENGTH)
+  ) {
+    throw new InputValidationError(
+      `Invalid ${label}: must be a valid GCS bucket name without '/' or '..'.`,
+    );
+  }
+  return value;
+}
+
+interface ResolveReasoningEngineNameParams {
+  agentEngineId: string;
+  project: string;
+  region: string;
+}
+
+/**
+ * Validates `agentEngineId` as either a numeric ID or a full Vertex AI
+ * Reasoning Engine resource name, and returns the canonical resource name.
+ */
+function resolveReasoningEngineName({
+  agentEngineId,
+  project,
+  region,
+}: ResolveReasoningEngineNameParams): string {
+  if (typeof agentEngineId !== 'string' || agentEngineId.length === 0) {
+    throw new InputValidationError('agentEngineId must be a non-empty string.');
+  }
+  if (agentEngineId.includes('/')) {
+    const {projectId, location, reasoningEngineId} =
+      parseReasoningEngineResourceName(agentEngineId);
+    return `projects/${projectId}/locations/${location}/reasoningEngines/${reasoningEngineId}`;
+  }
+  if (!NUMERIC_REASONING_ENGINE_ID_RE.test(agentEngineId)) {
+    throw new InputValidationError(
+      'agentEngineId must be a numeric ID or a valid Reasoning Engine resource name.',
+    );
+  }
+  return `projects/${project}/locations/${region}/reasoningEngines/${agentEngineId}`;
+}
 
 async function readAgentDotenv(
   envFilePath: string,
@@ -161,9 +227,27 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
   const agentDir = isFileProvided
     ? path.dirname(options.agentPath)
     : options.agentPath;
-  const appName = isFileProvided
+  const derivedAppName = isFileProvided
     ? path.parse(options.agentPath).name
     : path.basename(options.agentPath);
+  const appName = options.appName || derivedAppName;
+  validatePathSegment(appName, 'appName');
+  assertSafeDockerfileToken(appName, 'appName');
+
+  if (options.project) {
+    assertSafeGcpProjectId(options.project, 'project');
+  }
+  if (options.region) {
+    assertSafeGcpLocation(options.region, 'region');
+  }
+  if (options.repository) {
+    assertSafeGcpResourceId(options.repository, 'repository', {
+      maxLength: MAX_ARTIFACT_REGISTRY_REPO_LENGTH,
+    });
+  }
+  if (options.stagingBucket) {
+    assertSafeGcsBucketName(options.stagingBucket, 'stagingBucket');
+  }
 
   const displayName = options.displayName || appName;
 
@@ -194,6 +278,7 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       'Project is not specified and default value for "project" is not set in gcloud config.',
     );
   }
+  assertSafeGcpProjectId(project, 'project');
   if (!options.project) {
     options.project = project;
   }
@@ -222,6 +307,7 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       'Region is not specified and default value for "run/region" is not set in gcloud config.',
     );
   }
+  assertSafeGcpLocation(region, 'region');
   if (!options.region) {
     options.region = region;
   }
@@ -234,6 +320,16 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
         `  gcloud artifacts repositories create <repository-name> --repository-format=docker --location=${options.region} --project=${options.project}`,
     );
   }
+
+  const reasoningEngineName =
+    options.agentEngineId !== undefined
+      ? resolveReasoningEngineName({
+          agentEngineId: options.agentEngineId,
+          project: options.project,
+          region: options.region,
+        })
+      : undefined;
+  const isUpdate = reasoningEngineName !== undefined;
 
   const agentLoader = new AgentLoader(
     options.agentPath,
@@ -313,7 +409,6 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       location: options.region,
     });
 
-    const isUpdate = Boolean(options.agentEngineId);
     const config = {
       // On update, the display name is sent only when the caller sets it, so
       // a name chosen at create time is kept.
@@ -352,11 +447,8 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
     };
 
     let apiResponse;
-    if (options.agentEngineId) {
+    if (reasoningEngineName !== undefined) {
       console.info('Updating Reasoning Engine resource in Vertex AI...');
-      const name = options.agentEngineId.startsWith('projects/')
-        ? options.agentEngineId
-        : `projects/${options.project}/locations/${options.region}/reasoningEngines/${options.agentEngineId}`;
       // Without a mask the PATCH replaces the whole spec and drops fields the
       // server manages, such as the telemetry flag in deploymentSpec.env.
       // The display name, description and scaling fields go into the mask
@@ -376,7 +468,7 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
         ...(env.length > 0 ? ['spec.deployment_spec.env'] : []),
       ].join(',');
       apiResponse = await client.agentEnginesInternal.updateInternal({
-        name,
+        name: reasoningEngineName,
         config: {...config, updateMask},
       });
     } else {
@@ -386,7 +478,7 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       });
     }
 
-    const operationName = apiResponse.name!;
+    const operationName = validateGcpResourcePath(apiResponse.name);
     console.info(`Waiting for operation ${operationName} to complete...`);
 
     let attempts = 0;
@@ -403,19 +495,19 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
 
     if (!apiResponse.done) {
       throw new Error(
-        `Reasoning Engine ${options.agentEngineId ? 'update' : 'creation'} operation ${operationName} did not complete in time.`,
+        `Reasoning Engine ${isUpdate ? 'update' : 'creation'} operation ${operationName} did not complete in time.`,
       );
     }
 
     if (apiResponse.error) {
       throw new Error(
-        `Reasoning Engine ${options.agentEngineId ? 'update' : 'creation'} failed: [Code ${apiResponse.error.code}] ${apiResponse.error.message}`,
+        `Reasoning Engine ${isUpdate ? 'update' : 'creation'} failed: [Code ${apiResponse.error.code}] ${apiResponse.error.message}`,
       );
     }
 
     const response = apiResponse.response!;
     console.info(
-      `\x1b[32mSuccessfully ${options.agentEngineId ? 'updated' : 'deployed'} Reasoning Engine: ${response.name}\x1b[0m`,
+      `\x1b[32mSuccessfully ${isUpdate ? 'updated' : 'deployed'} Reasoning Engine: ${response.name}\x1b[0m`,
     );
   } catch (e: unknown) {
     console.error(

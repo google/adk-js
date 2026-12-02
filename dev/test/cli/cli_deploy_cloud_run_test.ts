@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
@@ -866,6 +867,61 @@ describe('deployToCloudRun', () => {
         path.join('/tmp/test-deploy', 'Dockerfile'),
         expect.stringContaining('agents/custom-app-name'),
       );
+    });
+
+    it.each(['..', '.', '../evil'])(
+      'rejects traversal appName %j before staging or creating a temp folder',
+      async (appName) => {
+        (isFolderExists as Mock).mockResolvedValue(true);
+
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            appName,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects traversal appName derived from agentPath before staging', async () => {
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await expect(
+        deployToCloudRun({
+          ...defaultOptions,
+          agentPath: '..',
+          appName: undefined,
+          tempFolder: undefined,
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(fs.rm).not.toHaveBeenCalled();
+      expect(fs.cp).not.toHaveBeenCalled();
+    });
+
+    it('rejects non-traversal invalid Dockerfile token appName before AgentLoader or staging', async () => {
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await expect(
+        deployToCloudRun({
+          ...defaultOptions,
+          appName: 'bad app\nRUN id',
+          tempFolder: undefined,
+        }),
+      ).rejects.toThrow(/Invalid appName/);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(fs.rm).not.toHaveBeenCalled();
+      expect(fs.cp).not.toHaveBeenCalled();
     });
   });
 

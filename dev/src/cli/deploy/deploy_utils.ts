@@ -96,9 +96,13 @@ const SAFE_DOCKERFILE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,128}$/;
  * generated deployment files.
  */
 export function assertSafeDockerfileToken(value: string, label: string): void {
-  if (!SAFE_DOCKERFILE_TOKEN_RE.test(value)) {
+  if (
+    value === '.' ||
+    value === '..' ||
+    !SAFE_DOCKERFILE_TOKEN_RE.test(value)
+  ) {
     throw new Error(
-      `Invalid ${label} ${JSON.stringify(value)}: must match ${SAFE_DOCKERFILE_TOKEN_RE} to be safely embedded in the generated Dockerfile.`,
+      `Invalid ${label} ${JSON.stringify(value)}: must match ${SAFE_DOCKERFILE_TOKEN_RE} and must not be '.' or '..' to be safely embedded in the generated Dockerfile.`,
     );
   }
 }
