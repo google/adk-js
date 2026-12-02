@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -1298,5 +1299,212 @@ describe('deployToAgentEngine', () => {
       );
       expect(getDockerfileContent()).toContain('--otel_to_cloud');
     });
+  });
+
+  describe('input and resource validation', () => {
+    it.each([
+      {label: 'dot appName', overrides: {appName: '.'}},
+      {label: 'dot-dot appName', overrides: {appName: '..'}},
+      {label: 'traversal appName', overrides: {appName: '../evil'}},
+      {
+        label: 'traversal derived from agentPath',
+        overrides: {agentPath: '..', appName: undefined},
+      },
+    ])(
+      'rejects $label before staging or spawning gcloud',
+      async ({overrides}) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: undefined,
+            ...overrides,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+        expect(mockUpdateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects non-traversal invalid Dockerfile token appName before AgentLoader or staging', async () => {
+      await expect(
+        deployToAgentEngine({
+          ...defaultOptions,
+          appName: 'bad app\nRUN id',
+          tempFolder: undefined,
+        }),
+      ).rejects.toThrow(/Invalid appName/);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(mockCreateInternal).not.toHaveBeenCalled();
+    });
+
+    it('uses options.appName when provided instead of deriving from agentPath', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        appName: 'custom-engine-app',
+      });
+
+      expect(spawnMock).toHaveBeenCalledWith(
+        'gcloud',
+        expect.arrayContaining([
+          '--tag',
+          'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-custom-engine-app:latest',
+        ]),
+        expect.any(Object),
+      );
+    });
+
+    it.each(['../evil', 'bad/project', 'proj:id', 'bad..proj', '.'])(
+      'rejects malformed project %j before staging or calling Vertex AI',
+      async (project) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            project,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['../evil', 'us/central1', 'us.central1', '.'])(
+      'rejects malformed region %j before staging or calling Vertex AI',
+      async (region) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            region,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '../evil',
+      'repo/sub',
+      '-flag',
+      'repo;rm',
+      'repo.dot',
+      'a'.repeat(64),
+    ])(
+      'rejects malformed repository %j before AgentLoader, staging, or gcloud',
+      async (repository) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            repository,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '../evil',
+      'bucket/sub',
+      'gs://custom-bucket',
+      'bucket..name',
+      'UPPER_BUCKET',
+      'ab',
+      '-flag',
+      'bucket;rm',
+      'a'.repeat(64),
+    ])(
+      'rejects malformed stagingBucket %j before AgentLoader, staging, or gcloud',
+      async (stagingBucket) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            stagingBucket,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts a valid dot-separated GCS stagingBucket name', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        stagingBucket: 'my.staging-bucket_1',
+      });
+
+      expect(spawnMock).toHaveBeenCalledWith(
+        'gcloud',
+        expect.arrayContaining([
+          '--gcs-log-dir',
+          'gs://my.staging-bucket_1/logs',
+        ]),
+        expect.any(Object),
+      );
+    });
+
+    it.each([
+      '',
+      'abc',
+      '123/../456',
+      'projects/p/locations/l/datasets/123',
+      'projects/p/locations/l/reasoningEngines/abc',
+      'projects/../locations/us-central1/reasoningEngines/123',
+    ])(
+      'rejects malformed agentEngineId %j before staging, Cloud Build, or updateInternal',
+      async (agentEngineId) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            agentEngineId,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+        expect(mockUpdateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {label: 'traversal path', operationName: 'operations/../secret'},
+      {label: 'query injection', operationName: 'operations/op?x=1'},
+      {label: 'missing operation name', operationName: undefined},
+    ])(
+      'rejects malformed LRO operationName ($label) before polling getAgentOperationInternal',
+      async ({operationName}) => {
+        mockCreateInternal.mockResolvedValue({
+          name: operationName,
+          done: false,
+        });
+
+        await expect(
+          deployToAgentEngine(defaultOptions),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(mockGetAgentOperationInternal).not.toHaveBeenCalled();
+      },
+    );
   });
 });

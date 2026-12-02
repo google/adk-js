@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
@@ -272,7 +273,7 @@ describe('createGkeDeploymentManifest', () => {
     },
   );
 
-  it.each(['', 'proj with spaces', 'proj\nenv:'])(
+  it.each(['', '.', '..', 'proj with spaces', 'proj\nenv:'])(
     'rejects invalid project %j',
     (project) => {
       expect(() =>
@@ -284,7 +285,7 @@ describe('createGkeDeploymentManifest', () => {
     },
   );
 
-  it.each(['us central1', 'us-east1\nenv:'])(
+  it.each(['.', '..', 'us central1', 'us-east1\nenv:'])(
     'rejects invalid region %j',
     (region) => {
       expect(() =>
@@ -860,6 +861,71 @@ describe('deployToGke', () => {
         force: true,
       });
       expect(disposeAllMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    {label: 'dot appName', overrides: {appName: '.'}},
+    {label: 'dot-dot appName', overrides: {appName: '..'}},
+    {label: 'path traversal appName', overrides: {appName: '../evil'}},
+    {
+      label: 'dot-dot derived from agentPath',
+      overrides: {agentPath: '..', appName: undefined},
+    },
+  ])(
+    'rejects $label with InputValidationError before staging',
+    async ({overrides}) => {
+      await expect(
+        deployToGke({
+          ...defaultDeployOptions,
+          tempFolder: undefined,
+          ...overrides,
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(fs.mkdir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    {
+      label: 'dot project',
+      overrides: {project: '.'},
+      expectedError: /Invalid project/,
+    },
+    {
+      label: 'dot-dot project',
+      overrides: {project: '..'},
+      expectedError: /Invalid project/,
+    },
+    {
+      label: 'dot region',
+      overrides: {region: '.'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'dot-dot region',
+      overrides: {region: '..'},
+      expectedError: /Invalid region/,
+    },
+  ])(
+    'rejects $label before creating tempFolder or spawning commands',
+    async ({overrides, expectedError}) => {
+      await expect(
+        deployToGke({
+          ...defaultDeployOptions,
+          tempFolder: undefined,
+          ...overrides,
+        }),
+      ).rejects.toThrow(expectedError);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(fs.mkdir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
     },
   );
 });
