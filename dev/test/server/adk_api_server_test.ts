@@ -1776,6 +1776,128 @@ describe('AdkWebServer', () => {
 
       spy.mockRestore();
     });
+
+    it('should forward serviceTier to Runner.runAsync in /run', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'sessionId',
+      });
+
+      const spy = vi.spyOn(Runner.prototype, 'runAsync');
+      try {
+        const response = await client.post('/run', {
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'sessionId',
+          serviceTier: 'priority',
+          newMessage: {
+            parts: [{text: 'Hello test agent!'}],
+            role: 'user',
+          },
+        });
+
+        expect(response.status).toBe(200);
+        expect(spy).toHaveBeenCalled();
+        const runAsyncParams = spy.mock.calls[0][0];
+        expect(runAsyncParams.runConfig?.serviceTier).toBe('priority');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.each(['/run', '/run_sse'])(
+      'should forward custom non-empty service_tier strings in %s',
+      async (endpoint) => {
+        await sessionService.createSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'sessionId',
+        });
+
+        const spy = vi.spyOn(Runner.prototype, 'runAsync');
+        try {
+          const response = await client.post(endpoint, {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'sessionId',
+            service_tier: 'custom_backend_tier',
+            newMessage: {
+              parts: [{text: 'Hello test agent!'}],
+              role: 'user',
+            },
+          });
+
+          expect(response.status).toBe(200);
+          expect(spy).toHaveBeenCalled();
+          const runAsyncParams = spy.mock.calls[0][0];
+          expect(runAsyncParams.runConfig?.serviceTier).toBe(
+            'custom_backend_tier',
+          );
+        } finally {
+          spy.mockRestore();
+        }
+      },
+    );
+
+    it('should return 422 in /run_sse when serviceTier=deferred is combined with streaming=true', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'sessionId',
+      });
+
+      await expect(
+        client.post('/run_sse', {
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'sessionId',
+          streaming: true,
+          serviceTier: 'deferred',
+          newMessage: {
+            parts: [{text: 'Hello test agent!'}],
+            role: 'user',
+          },
+        }),
+      ).rejects.toMatchObject({response: {status: 422}});
+    });
+
+    it.each(['/run', '/run_sse'])(
+      'should return 400 in %s when serviceTier is not a non-empty string',
+      async (endpoint) => {
+        await sessionService.createSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'sessionId',
+        });
+
+        await expect(
+          client.post(endpoint, {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'sessionId',
+            serviceTier: 12345,
+            newMessage: {
+              parts: [{text: 'Hello test agent!'}],
+              role: 'user',
+            },
+          }),
+        ).rejects.toMatchObject({response: {status: 400}});
+
+        await expect(
+          client.post(endpoint, {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'sessionId',
+            service_tier: '   ',
+            newMessage: {
+              parts: [{text: 'Hello test agent!'}],
+              role: 'user',
+            },
+          }),
+        ).rejects.toMatchObject({response: {status: 400}});
+      },
+    );
   });
 
   describe('List Apps', () => {

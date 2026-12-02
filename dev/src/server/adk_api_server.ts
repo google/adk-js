@@ -16,6 +16,7 @@ import {
   closeRunners,
   convertSessionToEvalInvocations,
   createEmptyState,
+  createRunConfig,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -1622,6 +1623,8 @@ export class AdkApiServer {
         newMessage,
         stateDelta,
         customMetadata,
+        serviceTier,
+        service_tier,
       } = req.body ?? {};
       const appNameError = getAppNameError(appName);
       if (appNameError) {
@@ -1633,6 +1636,15 @@ export class AdkApiServer {
         res.status(400).json({error: stateDeltaError});
         return;
       }
+      const parsedServiceTier = parseServiceTier(serviceTier, service_tier);
+      if (parsedServiceTier.error) {
+        res.status(400).json({error: parsedServiceTier.error});
+        this.logger.error(parsedServiceTier.error);
+        return;
+      }
+      const runConfig: RunConfig | undefined = parsedServiceTier.serviceTier
+        ? {serviceTier: parsedServiceTier.serviceTier}
+        : undefined;
       const session = await this.sessionService.getSession({
         appName,
         userId,
@@ -1665,6 +1677,7 @@ export class AdkApiServer {
           newMessage,
           stateDelta,
           customMetadata,
+          runConfig,
           abortSignal: abortController.signal,
         })) {
           events.push(e);
@@ -2145,6 +2158,8 @@ export class AdkApiServer {
         streaming,
         stateDelta,
         customMetadata,
+        serviceTier,
+        service_tier,
       } = req.body ?? {};
       const appNameError = getAppNameError(appName);
       if (appNameError) {
@@ -2154,6 +2169,27 @@ export class AdkApiServer {
       const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
       if (stateDeltaError) {
         res.status(400).json({error: stateDeltaError});
+        return;
+      }
+      const parsedServiceTier = parseServiceTier(serviceTier, service_tier);
+      if (parsedServiceTier.error) {
+        res.status(400).json({error: parsedServiceTier.error});
+        this.logger.error(parsedServiceTier.error);
+        return;
+      }
+
+      let runConfig: RunConfig;
+      try {
+        runConfig = createRunConfig({
+          streamingMode: streaming ? StreamingMode.SSE : StreamingMode.NONE,
+          ...(parsedServiceTier.serviceTier
+            ? {serviceTier: parsedServiceTier.serviceTier}
+            : {}),
+        });
+      } catch (e: unknown) {
+        const error = getErrorMessage(e);
+        res.status(422).json({error});
+        this.logger.error(error);
         return;
       }
 
@@ -2196,9 +2232,7 @@ export class AdkApiServer {
           newMessage,
           stateDelta,
           customMetadata,
-          runConfig: {
-            streamingMode: streaming ? StreamingMode.SSE : StreamingMode.NONE,
-          },
+          runConfig,
           abortSignal: abortController.signal,
         })) {
           res.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -2777,4 +2811,25 @@ function filterCallerAllowedState(
     }
   }
   return filtered;
+}
+
+/**
+ * Parses and validates `serviceTier` (or snake_case `service_tier`) from a
+ * `/run` or `/run_sse` request body.
+ *
+ * Accepts any non-empty string to match {@link RunConfig.serviceTier}, so
+ * tiers added by the backend before ADK defines an enum member still work.
+ */
+function parseServiceTier(
+  serviceTier: unknown,
+  snakeCaseServiceTier: unknown,
+): {serviceTier?: string; error?: string} {
+  const raw = serviceTier ?? snakeCaseServiceTier;
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return {error: 'Invalid serviceTier: expected a non-empty string.'};
+  }
+  return {serviceTier: raw};
 }

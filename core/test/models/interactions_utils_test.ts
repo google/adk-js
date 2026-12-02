@@ -13,6 +13,7 @@ import {
   FunctionCall,
   FunctionResponse,
   GenerateContentConfig,
+  GoogleGenAI,
   Interactions,
   Language,
   Outcome,
@@ -22,6 +23,7 @@ import {
   Type,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
+import {Gemini} from '../../src/models/google_llm.js';
 import {
   convertContentToSteps,
   convertInteractionEventToLlmResponse,
@@ -32,6 +34,8 @@ import {
   generateContentViaInteractions,
   getLatestUserContents,
 } from '../../src/models/interactions_utils.js';
+import {LlmRequest} from '../../src/models/llm_request.js';
+import {ServiceTier} from '../../src/models/service_tier.js';
 
 describe('interactions_utils', () => {
   describe('getLatestUserContents', () => {
@@ -2350,6 +2354,336 @@ describe('interactions_utils', () => {
         responses.push(res);
       }
       expect(responses[0].interactionId).toBe('int-camel-case');
+    });
+
+    function createMockApiClient(interactions: {
+      create: ReturnType<typeof vi.fn>;
+      get?: ReturnType<typeof vi.fn>;
+    }): GoogleGenAI {
+      return {interactions} as unknown as GoogleGenAI;
+    }
+
+    it('should forward service_tier and set background=true for deferred tier', async () => {
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'int-deferred-1',
+        status: 'completed',
+        steps: [
+          {
+            type: 'model_output',
+            content: [{type: 'text', text: 'Deferred result'}],
+          },
+        ],
+      });
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: 'deferred',
+      };
+
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient,
+        llmRequest,
+        false,
+      )) {
+        responses.push(res);
+      }
+
+      expect(mockCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          service_tier: 'deferred',
+          background: true,
+        }),
+      );
+      expect(responses).toHaveLength(1);
+      expect(responses[0].content?.parts?.[0]?.text).toBe('Deferred result');
+    });
+
+    it('should reject serviceTier=deferred when stream=true', async () => {
+      const mockApiClient = createMockApiClient({
+        create: vi.fn(),
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: 'deferred',
+      };
+
+      const gen = generateContentViaInteractions(
+        mockApiClient,
+        llmRequest,
+        true,
+      );
+      await expect(gen.next()).rejects.toThrow(
+        "serviceTier='deferred' cannot be used with streaming.",
+      );
+    });
+
+    it('should poll pending (queued/in_progress) interactions until completed and tolerate transient read errors', async () => {
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'int-queued-1',
+        status: 'queued',
+      });
+      const mockGet = vi
+        .fn()
+        .mockRejectedValueOnce(new Error('transient network blip'))
+        .mockResolvedValueOnce({
+          id: 'int-queued-1',
+          status: 'in_progress',
+        })
+        .mockResolvedValueOnce({
+          id: 'int-queued-1',
+          status: 'completed',
+          steps: [
+            {
+              type: 'model_output',
+              content: [{type: 'text', text: 'Finished after polling'}],
+            },
+          ],
+        });
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+        get: mockGet,
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: 'deferred',
+      };
+      const recordedDelays: number[] = [];
+
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient,
+        llmRequest,
+        false,
+        {
+          sleepFn: async (ms) => {
+            recordedDelays.push(ms);
+          },
+        },
+      )) {
+        responses.push(res);
+      }
+
+      expect(mockGet).toHaveBeenCalledTimes(3);
+      expect(recordedDelays).toEqual([5000, 10000, 20000]);
+      expect(responses).toHaveLength(1);
+      expect(responses[0].content?.parts?.[0]?.text).toBe(
+        'Finished after polling',
+      );
+    });
+
+    it('should forward non-deferred service_tier (priority) and omit background=true', async () => {
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'int-priority-1',
+        status: 'completed',
+        steps: [
+          {
+            type: 'model_output',
+            content: [{type: 'text', text: 'Priority result'}],
+          },
+        ],
+      });
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: ServiceTier.PRIORITY,
+      };
+
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient,
+        llmRequest,
+        false,
+      )) {
+        responses.push(res);
+      }
+
+      expect(mockCreate).toHaveBeenCalledOnce();
+      const createArg = mockCreate.mock.calls[0][0];
+      expect(createArg.service_tier).toBe('priority');
+      expect(createArg.background).toBeUndefined();
+      expect(responses).toHaveLength(1);
+      expect(responses[0].content?.parts?.[0]?.text).toBe('Priority result');
+    });
+
+    it('should throw when a queued/in_progress interaction has no id to poll', async () => {
+      const mockCreate = vi.fn().mockResolvedValue({
+        status: 'queued',
+      });
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: ServiceTier.DEFERRED,
+      };
+
+      const gen = generateContentViaInteractions(
+        mockApiClient,
+        llmRequest,
+        false,
+      );
+      await expect(gen.next()).rejects.toThrow(
+        'Interaction is queued but has no id to poll.',
+      );
+    });
+
+    it('should rethrow after POLL_MAX_CONSECUTIVE_ERRORS (5) consecutive failed reads', async () => {
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'int-queued-fail',
+        status: 'queued',
+      });
+      const mockGet = vi
+        .fn()
+        .mockRejectedValue(new Error('persistent read error'));
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+        get: mockGet,
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: ServiceTier.DEFERRED,
+      };
+
+      const gen = generateContentViaInteractions(
+        mockApiClient,
+        llmRequest,
+        false,
+        {
+          sleepFn: async () => {},
+        },
+      );
+      await expect(gen.next()).rejects.toThrow('persistent read error');
+      expect(mockGet).toHaveBeenCalledTimes(5);
+    });
+
+    it('should reject when abortSignal aborts during the poll sleep', async () => {
+      const abortController = new AbortController();
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'int-abort-1',
+        status: 'queued',
+      });
+      const mockGet = vi.fn();
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+        get: mockGet,
+      });
+      const llmRequest: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
+        serviceTier: ServiceTier.DEFERRED,
+      };
+
+      vi.useFakeTimers();
+      try {
+        const gen = generateContentViaInteractions(
+          mockApiClient,
+          llmRequest,
+          false,
+          {
+            abortSignal: abortController.signal,
+          },
+        );
+        const nextPromise = gen.next();
+        const assertion = expect(nextPromise).rejects.toThrow(
+          'Aborted during poll sleep',
+        );
+        await vi.advanceTimersByTimeAsync(10);
+        abortController.abort(new Error('Aborted during poll sleep'));
+
+        await assertion;
+        expect(mockGet).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should forward serviceTier and abortSignal from Gemini.generateContentAsync to interactions API', async () => {
+      const abortController = new AbortController();
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'int-gemini-1',
+        status: 'queued',
+      });
+      const mockGet = vi.fn().mockResolvedValue({
+        id: 'int-gemini-1',
+        status: 'completed',
+        steps: [
+          {
+            type: 'model_output',
+            content: [{type: 'text', text: 'Completed via Gemini'}],
+          },
+        ],
+      });
+
+      const gemini = new Gemini({
+        model: 'gemini-2.5-flash',
+        apiKey: 'test-key',
+        useInteractionsApi: true,
+      });
+      vi.spyOn(gemini, 'apiClient', 'get').mockReturnValue(
+        createMockApiClient({
+          create: mockCreate,
+          get: mockGet,
+        }),
+      );
+
+      vi.useFakeTimers();
+      try {
+        const llmRequest: LlmRequest = {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          toolsDict: {},
+          liveConnectConfig: {},
+          serviceTier: ServiceTier.DEFERRED,
+        };
+        const gen = gemini.generateContentAsync(
+          llmRequest,
+          false,
+          abortController.signal,
+        );
+
+        const nextPromise = gen.next();
+        await vi.advanceTimersByTimeAsync(5000);
+        const {value} = await nextPromise;
+
+        expect(mockCreate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            service_tier: 'deferred',
+            background: true,
+          }),
+          {signal: abortController.signal},
+        );
+        expect(mockGet).toHaveBeenCalledWith('int-gemini-1', undefined, {
+          signal: abortController.signal,
+        });
+        expect(value?.content?.parts?.[0]?.text).toBe('Completed via Gemini');
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

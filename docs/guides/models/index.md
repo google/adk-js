@@ -105,6 +105,10 @@ When the model is interrupted, the connection yields the text it has so far, and
 
 `Gemini.connect` forwards `llmRequest.liveConnectConfig`, including `sessionResumption`, to the live session. On the Gemini API backend, `Gemini.connect` removes `sessionResumption.transparent` because only Vertex AI supports transparent resumption. Whenever the server sends `sessionResumptionUpdate`, `receive()` on the returned `BaseLlmConnection` yields an `LlmResponse` with `liveSessionResumptionUpdate`. Pass `newHandle` in `liveConnectConfig.sessionResumption.handle` on the next `connect` call to resume a live session. When the server plans to close the connection, `receive()` yields an `LlmResponse` with `goAway` so the caller can reconnect.
 
+### Serving tiers (`RunConfig.serviceTier`)
+
+Set `serviceTier` on `RunConfig` (using `ServiceTier.FLEX`, `ServiceTier.STANDARD`, `ServiceTier.PRIORITY`, `ServiceTier.DEFERRED`, or a plain backend tier string) when running a `Gemini` model configured with `useInteractionsApi: true`. `InteractionsRequestProcessor` copies `runConfig.serviceTier` onto `LlmRequest.serviceTier` and forwards it as `service_tier` on the interactions API call. `ServiceTier.DEFERRED` sets `background: true`, polls `queued` or `in_progress` interactions with exponential backoff until completion, and cannot be combined with `StreamingMode.SSE`.
+
 ## Related samples
 
 - [samples/models/](../../../samples/models/README.md) - A `BaseAgent` that builds an `LlmRequest`, calls `appendInstructions`, creates a custom `BaseLlm` with `LLMRegistry.newLlm`, and converts its response with `createLlmResponse`, with no API key.
