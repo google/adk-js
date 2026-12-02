@@ -647,6 +647,27 @@ export {
   isGemini3xFlashLive,
   isGemini3xLive,
 } from './utils/model_name.js';
+export {
+  SAFE_ARTIFACT_SEGMENT_RE,
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  assertSafeUrlSegment,
+  buildGcpResourceName,
+  buildGcsArtifactKey,
+  parseReasoningEngineResourceName,
+  parseSandboxResourceName,
+  validateGcpResourcePath,
+  validatePathSegment,
+} from './utils/resource_name_validation.js';
+export type {
+  AssertSafeGcpResourceIdOptions,
+  AssertSafeUrlSegmentOptions,
+  BuildGcsArtifactKeyParams,
+  ReasoningEngineResourceName,
+  SandboxResourceName,
+  ValidateGcpResourcePathOptions,
+} from './utils/resource_name_validation.js';
 export {toJsonSchema} from './utils/schema.js';
 export type {SchemaLike} from './utils/schema.js';
 export {

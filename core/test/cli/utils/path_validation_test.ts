@@ -25,6 +25,24 @@ describe('validatePathSegment', () => {
   it('accepts a plain name', () => {
     expect(() => validatePathSegment('my_agent', 'appName')).not.toThrow();
   });
+
+  it('accepts a name starting with two dots that is not ..', () => {
+    expect(() => validatePathSegment('..child', 'appName')).not.toThrow();
+  });
+
+  it.each([
+    ['an empty string', ''],
+    ['a null byte', 'my\x00agent'],
+    ['a forward slash', 'a/b'],
+    ['a backslash', 'a\\b'],
+    ['a drive prefix', 'C:evil'],
+    ['single dot', '.'],
+    ['double dot', '..'],
+  ])('throws InputValidationError for %s', (_label, value) => {
+    expect(() => validatePathSegment(value, 'appName')).toThrow(
+      InputValidationError,
+    );
+  });
 });
 
 describe('isStrictlyInside', () => {
