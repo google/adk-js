@@ -445,6 +445,40 @@ describe('Claude conversion helpers', () => {
         'toolu_fallback_0',
       );
     });
+
+    it('preserves 128-character valid tool IDs and remaps 129-character IDs consistently', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const maxValidId = 'a'.repeat(128);
+      const overlongId = 'b'.repeat(129);
+
+      expect(sanitizer.sanitize(maxValidId, 'lookup', true)).toBe(maxValidId);
+      expect(sanitizer.sanitize(maxValidId, 'lookup', false)).toBe(maxValidId);
+
+      expect(sanitizer.sanitize(overlongId, 'lookup', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', false)).toBe(
+        'toolu_fallback_0',
+      );
+    });
+
+    it('avoids colliding fallback IDs with incoming valid toolu_fallback_N IDs', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const overlongId = 'b'.repeat(129);
+
+      expect(sanitizer.sanitize('toolu_fallback_0', 'lookup', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'lookup', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', false)).toBe(
+        'toolu_fallback_1',
+      );
+    });
   });
 
   describe('partToMessageBlock', () => {
@@ -515,6 +549,70 @@ describe('Claude conversion helpers', () => {
           is_error: false,
         });
       }
+    });
+
+    it('preserves valid 128-character tool IDs and remaps 129-character IDs across paired functionCall and functionResponse blocks', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const maxValidId = 'a'.repeat(128);
+      const overlongId = 'b'.repeat(129);
+
+      expect(
+        partToMessageBlock(
+          {functionCall: {id: maxValidId, name: 'lookup', args: {}}},
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_use',
+        id: maxValidId,
+        name: 'lookup',
+        input: {},
+      });
+      expect(
+        partToMessageBlock(
+          {
+            functionResponse: {
+              id: maxValidId,
+              name: 'lookup',
+              response: {result: 'ok'},
+            },
+          },
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: maxValidId,
+        content: 'ok',
+        is_error: false,
+      });
+
+      expect(
+        partToMessageBlock(
+          {functionCall: {id: overlongId, name: 'lookup', args: {}}},
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_use',
+        id: 'toolu_fallback_0',
+        name: 'lookup',
+        input: {},
+      });
+      expect(
+        partToMessageBlock(
+          {
+            functionResponse: {
+              id: overlongId,
+              name: 'lookup',
+              response: {result: 'ok'},
+            },
+          },
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: 'toolu_fallback_0',
+        content: 'ok',
+        is_error: false,
+      });
     });
 
     it('sanitizes invalid or missing tool use IDs consistently across a shared ToolUseIdSanitizer', () => {

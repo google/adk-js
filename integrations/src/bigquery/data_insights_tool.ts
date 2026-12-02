@@ -4,14 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type Context, isGoogleAuthClient} from '@google/adk';
+import {
+  assertSafeGcpProjectId,
+  type Context,
+  InputValidationError,
+  isGoogleAuthClient,
+} from '@google/adk';
 import {z} from 'zod';
 
 import {
   type BigQueryCredentials,
   normalizeBigQueryCredentials,
 } from './bigquery_credentials.js';
-import type {BigQueryTableReference} from './client.js';
+import {
+  assertSafeBigQueryDatasetId,
+  assertSafeBigQueryTableId,
+  type BigQueryTableReference,
+} from './client.js';
 import {
   type BigQueryToolConfig,
   type BigQueryToolConfigOptions,
@@ -27,7 +36,6 @@ import {
 
 const GDA_CLIENT_ID = 'GOOGLE_ADK';
 const GDA_DEFAULT_ENDPOINT = 'https://geminidataanalytics.googleapis.com';
-const PROJECT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/;
 
 const ASK_DATA_INSIGHTS_INSTRUCTIONS = `**INSTRUCTIONS - FOLLOW THESE RULES:**
     1.  **CONTENT:** Your answer should present the supporting data and then provide a conclusion based on that data, including relevant details and observations where possible.
@@ -127,6 +135,49 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function validateTableReferences(
+  tableReferences: unknown,
+): BigQueryTableReference[] {
+  if (!Array.isArray(tableReferences)) {
+    throw new InputValidationError('table_references must be an array.');
+  }
+  const validated: BigQueryTableReference[] = [];
+  for (let index = 0; index < tableReferences.length; index++) {
+    const entry: unknown = tableReferences[index];
+    if (!isPlainObject(entry)) {
+      throw new InputValidationError(
+        `table_references[${index}] must be a plain object.`,
+      );
+    }
+    const datasetId = assertSafeBigQueryDatasetId(
+      Object.hasOwn(entry, 'datasetId') ? entry['datasetId'] : undefined,
+      `table_references[${index}].datasetId`,
+    );
+    const tableId = assertSafeBigQueryTableId(
+      Object.hasOwn(entry, 'tableId') ? entry['tableId'] : undefined,
+      `table_references[${index}].tableId`,
+    );
+    if (Object.hasOwn(entry, 'projectId') && entry['projectId'] !== undefined) {
+      const projectId = assertSafeGcpProjectId(
+        entry['projectId'],
+        `table_references[${index}].projectId`,
+      );
+      validated.push({projectId, datasetId, tableId});
+    } else {
+      validated.push({datasetId, tableId});
+    }
+  }
+  return validated;
+}
+
 /**
  * Extracts `systemMessage.data.result` when it contains a `data` array.
  */
@@ -187,7 +238,11 @@ export function formatDataRetrieved(
 
   for (const row of rawData.slice(0, numToDisplay)) {
     if (isPlainRecord(row)) {
-      rows.push(headers.map((header) => row[header]));
+      rows.push(
+        headers.map((header) =>
+          Object.hasOwn(row, header) ? row[header] : undefined,
+        ),
+      );
     }
   }
 
@@ -430,19 +485,17 @@ export async function askDataInsights(
     const maxQueryResultRows = resolveMaxQueryResultRows(
       resolvedSettings?.maxQueryResultRows,
     );
-    const projectId = (
-      args.project_id ||
-      process.env['GOOGLE_CLOUD_PROJECT'] ||
-      ''
-    ).trim();
-    if (!projectId || !PROJECT_ID_PATTERN.test(projectId)) {
-      return {
-        status: 'ERROR',
-        error_details: 'A valid project_id is required for ask_data_insights.',
-      };
+    if (args.project_id !== undefined && typeof args.project_id !== 'string') {
+      assertSafeGcpProjectId(args.project_id, 'project_id');
     }
+    const rawProjectId =
+      args.project_id !== undefined && args.project_id.length > 0
+        ? args.project_id
+        : (process.env['GOOGLE_CLOUD_PROJECT'] ?? '');
+    const projectId = assertSafeGcpProjectId(rawProjectId.trim(), 'project_id');
+    const tableReferences = validateTableReferences(args.table_references);
 
-    const caUrl = `${GDA_DEFAULT_ENDPOINT}/v1/projects/${projectId}/locations/global:chat`;
+    const caUrl = `${GDA_DEFAULT_ENDPOINT}/v1/projects/${encodeURIComponent(projectId)}/locations/global:chat`;
 
     const authorization = await resolveAuthorizationHeader(
       args.credentials,
@@ -466,7 +519,7 @@ export async function askDataInsights(
       messages: [{userMessage: {text: args.user_query_with_context}}],
       inlineContext: {
         datasourceReferences: {
-          bq: {tableReferences: args.table_references},
+          bq: {tableReferences},
         },
         systemInstruction: ASK_DATA_INSIGHTS_INSTRUCTIONS,
       },

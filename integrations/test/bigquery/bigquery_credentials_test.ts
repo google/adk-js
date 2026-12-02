@@ -13,6 +13,7 @@ import {
   GoogleCredentialsManager,
   GoogleOAuthRefreshError,
   InMemorySessionService,
+  InputValidationError,
   InvocationContext,
   isBaseGoogleCredentialsConfig,
   isGoogleOAuthCredentialsImpl,
@@ -1340,6 +1341,137 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
       );
       expect(refreshed.token).toBe('refreshed-token');
     });
+
+    it('pins tokenUri to Google OAuth endpoint when fromAuthorizedUserInfo receives a metadata IP token_uri', () => {
+      const manager = createManager();
+      const parsed = manager.fromAuthorizedUserInfo({
+        token: 'cached-token',
+        refresh_token: 'cached-refresh',
+        token_uri: 'http://169.254.169.254/',
+        client_id: 'test-client-id',
+        client_secret: 'test-client-secret',
+      });
+
+      expect(parsed.tokenUri).toBe('https://oauth2.googleapis.com/token');
+    });
+
+    it.each([
+      'http://169.254.169.254/',
+      'https://evil.example/token',
+      'http://oauth2.googleapis.com/token',
+      'https://sts.googleapis.com/v1/token',
+      'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
+      'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o',
+      'https://oauth2.googleapis.com/token?foo=bar',
+      'https://oauth2.googleapis.com/token#frag',
+      'https://oauth2.googleapis.com:8443/token',
+      'https://oauth2.googleapis.com./token',
+      `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
+    ])(
+      'rejects BigQueryOAuthCredentials.refresh for unsafe tokenUri %s without calling fetch',
+      async (unsafeTokenUri) => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const creds = new BigQueryOAuthCredentials({
+          token: 'expired-token',
+          refreshToken: 'refresh-token-1',
+          clientId: 'test-client-id',
+          clientSecret: 'test-client-secret',
+          tokenUri: unsafeTokenUri,
+        });
+
+        await expect(creds.refresh()).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects BigQueryOAuthCredentials.refresh when tokenUri is mutated to an unsafe URL after construction', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const creds = new BigQueryOAuthCredentials({
+        token: 'expired-token',
+        refreshToken: 'refresh-token-1',
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+      });
+      creds.tokenUri = 'https://evil.example/token';
+
+      await expect(creds.refresh()).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'http://169.254.169.254/',
+      'https://evil.example/token',
+      'http://oauth2.googleapis.com/token',
+      'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
+      'https://oauth2.googleapis.com:8443/token',
+      `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
+    ])(
+      'rejects plain GoogleOAuthCredentials refresh via BigQueryCredentialsConfig for unsafe tokenUri %s',
+      async (unsafeTokenUri) => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const config = new BigQueryCredentialsConfig({
+          credentials: {
+            token: 'expired-token',
+            refreshToken: 'refresh-token-1',
+            clientId: 'test-client-id',
+            clientSecret: 'test-client-secret',
+            tokenUri: unsafeTokenUri,
+            expiry: new Date(Date.now() - 60_000).toISOString(),
+          },
+        });
+        const manager = new GoogleCredentialsManager(config);
+        const {context} = createRealToolContext();
+
+        await expect(
+          manager.getValidCredentials(context),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      'https://oauth2.googleapis.com/token',
+      'https://www.googleapis.com/oauth2/v4/token',
+      'https://www.googleapis.com/oauth2/v3/token',
+      'https://accounts.google.com/o/oauth2/token',
+      'https://accounts.google.com/o/oauth2/v2/token',
+    ])(
+      'refreshes BigQueryOAuthCredentials against canonical endpoint %s with redirect error',
+      async (allowedTokenUri) => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              access_token: 'refreshed-allowlisted-token',
+              expires_in: 3600,
+            }),
+            {status: 200, headers: {'Content-Type': 'application/json'}},
+          ),
+        );
+        const creds = new BigQueryOAuthCredentials({
+          token: 'expired-token',
+          refreshToken: 'refresh-token-1',
+          clientId: 'test-client-id',
+          clientSecret: 'test-client-secret',
+          tokenUri: allowedTokenUri,
+        });
+
+        await creds.refresh();
+
+        expect(fetchSpy).toHaveBeenCalledOnce();
+        expect(fetchSpy.mock.calls[0]?.[0]).toBe(allowedTokenUri);
+        expect(fetchSpy.mock.calls[0]?.[1]).toEqual(
+          expect.objectContaining({
+            method: 'POST',
+            redirect: 'error',
+          }),
+        );
+        expect(creds.token).toBe('refreshed-allowlisted-token');
+      },
+    );
   });
 
   it('stores cached tokens under the reserved internal state key and ignores legacy key', async () => {

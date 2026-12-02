@@ -8,6 +8,7 @@ import {Context} from '../agents/context.js';
 import {AuthCredentialTypes} from '../auth/auth_credential.js';
 import type {AuthConfig} from '../auth/auth_tool.js';
 import {validateDiscoveryUrl} from '../auth/oauth2/oauth2_discovery.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {
   internalStateKey,
   isInternalStateKey,
@@ -24,6 +25,75 @@ export const GOOGLE_TOKEN_CACHE_KEY = internalStateKey('google_token_cache');
 const GOOGLE_OAUTH_AUTHORIZATION_URL =
   'https://accounts.google.com/o/oauth2/auth';
 const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_OAUTH_TOKEN_ENDPOINTS: ReadonlySet<string> = new Set([
+  'https://oauth2.googleapis.com/token',
+  'https://www.googleapis.com/oauth2/v4/token',
+  'https://www.googleapis.com/oauth2/v3/token',
+  'https://accounts.google.com/o/oauth2/token',
+  'https://accounts.google.com/o/oauth2/v2/token',
+]);
+
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertSafeGoogleOAuthTokenUri(tokenUri: string): string {
+  if (
+    typeof tokenUri !== 'string' ||
+    tokenUri.length === 0 ||
+    hasControlOrWhitespace(tokenUri) ||
+    tokenUri.includes('\\') ||
+    tokenUri.includes('@') ||
+    tokenUri.includes('?') ||
+    tokenUri.includes('#') ||
+    tokenUri.includes('..')
+  ) {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL is not an allowed Google OAuth token endpoint.',
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(tokenUri);
+  } catch {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL is not a valid URL.',
+    );
+  }
+
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.port !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    parsed.hostname.endsWith('.')
+  ) {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL is not an allowed Google OAuth token endpoint.',
+    );
+  }
+
+  const canonical = `${parsed.origin}${parsed.pathname}`;
+  if (
+    parsed.href !== canonical ||
+    !GOOGLE_OAUTH_TOKEN_ENDPOINTS.has(canonical)
+  ) {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL is not an allowed Google OAuth token endpoint.',
+    );
+  }
+
+  return canonical;
+}
 
 /**
  * Clock-skew and in-flight leeway subtracted from token expiry checks, matching
@@ -421,7 +491,9 @@ export class GoogleOAuthCredentialsImpl implements GoogleOAuthCredentials {
     }
 
     if (!validateDiscoveryUrl(this.tokenUri)) {
-      throw new Error('OAuth2 token endpoint URL failed security validation.');
+      throw new InputValidationError(
+        'OAuth2 token endpoint URL failed security validation.',
+      );
     }
     if (!this.refreshToken) {
       throw new GoogleOAuthRefreshError(
@@ -434,13 +506,15 @@ export class GoogleOAuthCredentialsImpl implements GoogleOAuthCredentials {
       );
     }
 
+    const validatedTokenUri = assertSafeGoogleOAuthTokenUri(this.tokenUri);
+
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: this.refreshToken,
       client_id: this.clientId,
       client_secret: this.clientSecret,
     });
-    const response = await fetch(this.tokenUri, {
+    const response = await fetch(validatedTokenUri, {
       method: 'POST',
       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
       body: body.toString(),
