@@ -454,6 +454,21 @@ describe('adk-js behaviour beyond the reference', () => {
     it('reports Any for an array whose items are absent at run time', () => {
       expect(getTypeHint(ITEMLESS_ARRAY_SCHEMA)).toBe('List[Any]');
     });
+
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+      'maps prototype key type %s to Any on direct and array item schemas',
+      (protoType) => {
+        const directSchema: OpenAPIV3.SchemaObject = JSON.parse(
+          JSON.stringify({type: protoType}),
+        );
+        const arraySchema: OpenAPIV3.SchemaObject = JSON.parse(
+          JSON.stringify({type: 'array', items: {type: protoType}}),
+        );
+
+        expect(getTypeHint(directSchema)).toBe('Any');
+        expect(getTypeHint(arraySchema)).toBe('List[Any]');
+      },
+    );
   });
 
   describe('generateReturnDoc', () => {
@@ -575,6 +590,54 @@ describe('adk-js behaviour beyond the reference', () => {
 
       expect(generateReturnDoc(responses)).toBe(
         'Returns (Dict[str, Any]): Opaque object',
+      );
+    });
+
+    it('ignores an inherited content property on a response object', () => {
+      const response = Object.create({
+        content: stringContent,
+      }) as OpenAPIV3.ResponseObject;
+      response.description = 'Inherited content only';
+
+      expect(generateReturnDoc({'200': response})).toBe('');
+    });
+
+    it('ignores an inherited $ref property on a response and its schema', () => {
+      const schema = Object.create({
+        $ref: '#/components/schemas/Inherited',
+      }) as OpenAPIV3.SchemaObject;
+      schema.type = 'string';
+      const response = Object.create({
+        $ref: '#/components/responses/Inherited',
+      }) as OpenAPIV3.ResponseObject;
+      response.description = 'Own response';
+      response.content = {'application/json': {schema}};
+
+      expect(generateReturnDoc({'200': response})).toBe(
+        'Returns (str): Own response',
+      );
+    });
+
+    it('skips non-object boolean property schemas in return documentation', () => {
+      const responses: OpenAPIV3.ResponsesObject = JSON.parse(`{
+        "200": {
+          "description": "Mixed object",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "flag": true,
+                  "name": {"type": "string", "description": "Display name"}
+                }
+              }
+            }
+          }
+        }
+      }`);
+
+      expect(generateReturnDoc(responses)).toBe(
+        'Returns (Dict[str, Any]): Mixed object Object properties:\n        name (str): Display name\n',
       );
     });
   });

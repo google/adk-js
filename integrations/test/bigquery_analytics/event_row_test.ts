@@ -8,7 +8,10 @@ import {
   type BaseAgent,
   Context,
   createEvent,
+  INTERNAL_METADATA_PREFIX,
+  internalStateKey,
   type InvocationContext,
+  tempInternalStateKey,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {
@@ -141,6 +144,191 @@ describe('buildEventRow', () => {
     expect(scopeOf(contextWith({branch: 'root.b'}), event).branch).toBe(
       'root.b',
     );
+  });
+
+  it('omits ADK-internal keys from session_metadata.state and omits state when only internal keys exist', () => {
+    const mixedContext = contextWith({
+      session: {
+        id: 's-mixed',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          keep: 'visible',
+          [internalStateKey('token')]: 'secret-1',
+          [`app:${internalStateKey('app')}`]: 'secret-2',
+          [tempInternalStateKey('temp')]: 'secret-3',
+        },
+        events: [],
+        lastUpdateTime: 0,
+      },
+    });
+    const baseSettings = settings();
+    const rowWithMixed = buildEventRow({
+      eventType: 'LLM_REQUEST',
+      context: mixedContext,
+      eventData: {},
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: {
+        ...baseSettings,
+        config: {...baseSettings.config, logSessionMetadata: true},
+      },
+    });
+    const mixedSessionMeta = (
+      rowWithMixed.attributes as {session_metadata: Record<string, unknown>}
+    ).session_metadata;
+    expect(mixedSessionMeta['state']).toEqual({keep: 'visible'});
+
+    const internalOnlyContext = contextWith({
+      session: {
+        id: 's-internal-only',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          [internalStateKey('only')]: 'secret',
+        },
+        events: [],
+        lastUpdateTime: 0,
+      },
+    });
+    const rowWithInternalOnly = buildEventRow({
+      eventType: 'LLM_REQUEST',
+      context: internalOnlyContext,
+      eventData: {},
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: {
+        ...baseSettings,
+        config: {...baseSettings.config, logSessionMetadata: true},
+      },
+    });
+    const internalOnlyMeta = (
+      rowWithInternalOnly.attributes as {
+        session_metadata: Record<string, unknown>;
+      }
+    ).session_metadata;
+    expect(internalOnlyMeta).not.toHaveProperty('state');
+  });
+
+  it('strips ADK-internal customMetadata keys even under * and _* wildcard allowlists', () => {
+    const baseSettings = settings();
+    const row = buildEventRow({
+      eventType: 'LLM_RESPONSE',
+      context: contextWith(),
+      eventData: {
+        customMetadata: {
+          tenant: 'acme',
+          _appTag: 'keep-me',
+          [`${INTERNAL_METADATA_PREFIX}restored_event`]: true,
+          [`${INTERNAL_METADATA_PREFIX}token`]: 'secret',
+        },
+      },
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: {
+        ...baseSettings,
+        customMetadata: {
+          exact: new Set(),
+          prefixes: ['', '_'],
+        },
+      },
+    });
+    const attributes = row.attributes as {
+      custom_metadata?: Record<string, unknown>;
+    };
+    expect(attributes.custom_metadata).toEqual({
+      tenant: 'acme',
+      _appTag: 'keep-me',
+    });
+  });
+
+  it('strips __adk_internal_* state keys holding credential payloads from session_metadata.state via publicState', () => {
+    const context = contextWith({
+      session: {
+        id: 's',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          publicKey: 'visible',
+          __adk_internal_cred_oauth: {
+            authType: 'oauth2',
+            oauth2: {
+              accessToken: 'secret-access-token',
+              refreshToken: 'secret-refresh-token',
+              clientSecret: 'secret-client-secret',
+            },
+          },
+          __adk_internal_bigquery_token_cache: JSON.stringify({
+            token: 'bq-secret-token',
+          }),
+          'temp:__adk_internal_auth_k': {
+            authType: 'apiKey',
+            apiKey: 'secret-api-key',
+          },
+        },
+        events: [],
+        lastUpdateTime: 0,
+      },
+    });
+
+    const row = buildEventRow({
+      eventType: 'LLM_RESPONSE',
+      context,
+      eventData: {},
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: settings(),
+    });
+
+    const sessionMeta = (
+      row.attributes as {session_metadata?: {state?: Record<string, unknown>}}
+    ).session_metadata;
+    expect(sessionMeta?.state).toEqual({publicKey: 'visible'});
+    const serialized = JSON.stringify(row);
+    expect(serialized).not.toContain('secret-access-token');
+    expect(serialized).not.toContain('secret-refresh-token');
+    expect(serialized).not.toContain('secret-client-secret');
+    expect(serialized).not.toContain('bq-secret-token');
+    expect(serialized).not.toContain('secret-api-key');
+  });
+
+  it('omits session_metadata.state when session state contains only internal credential keys', () => {
+    const context = contextWith({
+      session: {
+        id: 's',
+        appName: 'app',
+        userId: 'u',
+        state: {
+          __adk_internal_cred_only: {
+            authType: 'apiKey',
+            apiKey: 'secret-only-key',
+          },
+        },
+        events: [],
+        lastUpdateTime: 0,
+      },
+    });
+
+    const row = buildEventRow({
+      eventType: 'LLM_RESPONSE',
+      context,
+      eventData: {},
+      ids: {traceId: null, spanId: null, parentSpanId: null},
+      prepared: PREPARED,
+      parsed: PARSED,
+      settings: settings(),
+    });
+
+    const sessionMeta = (
+      row.attributes as {session_metadata?: Record<string, unknown>}
+    ).session_metadata;
+    expect(sessionMeta).toBeDefined();
+    expect(sessionMeta).not.toHaveProperty('state');
+    expect(JSON.stringify(row)).not.toContain('secret-only-key');
   });
 });
 

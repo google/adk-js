@@ -11,17 +11,21 @@ import {
   AuthScheme,
   BaseCredentialExchanger,
   Context,
+  createEvent,
+  createEventActions,
   createSession,
   CredentialExchangeError,
   ExchangeResult,
   InMemorySessionService,
   InvocationContext,
   isAuthCredential,
+  isInternalStateKey,
   LlmAgent,
   OAuth2BearerExchanger,
   OAuth2CredentialRefresher,
   OpenIdConnectWithConfig,
   PluginManager,
+  publicSession,
   ToolAuthHandler,
   ToolContextCredentialStore,
 } from '@google/adk';
@@ -669,14 +673,17 @@ describe('ToolContextCredentialStore', () => {
   it('leaves out the segment for an operand it was not given', () => {
     const {store} = storeOverNewContext();
 
-    expect(store.getCredentialKey()).toBe('__existing_exchanged_credential');
+    expect(store.getCredentialKey()).toBe(
+      '__adk_internal_tool_cred___existing_exchanged_credential',
+    );
+    expect(isInternalStateKey(store.getCredentialKey())).toBe(true);
     // Scheme only: the scheme segment is filled and the credential one is not.
     expect(store.getCredentialKey(API_KEY_SCHEME)).toMatch(
-      /^apiKey_[0-9a-f]+__existing_exchanged_credential$/,
+      /^__adk_internal_tool_cred_apiKey_[0-9a-f]+__existing_exchanged_credential$/,
     );
     // Credential only: the other way round.
     expect(store.getCredentialKey(undefined, OAUTH2_CREDENTIAL)).toMatch(
-      /^_oauth2_[0-9a-f]+_existing_exchanged_credential$/,
+      /^__adk_internal_tool_cred__oauth2_[0-9a-f]+_existing_exchanged_credential$/,
     );
   });
 
@@ -743,6 +750,67 @@ describe('ToolContextCredentialStore', () => {
     context.state.set(store.getCredentialKey(API_KEY_SCHEME), null);
 
     expect(store.getCredential(API_KEY_SCHEME)).toBeUndefined();
+  });
+
+  it('cannot be pre-seeded by caller createSession state and is redacted by publicSession', async () => {
+    const sessionService = new InMemorySessionService();
+    const key = cacheKeyFor(OAUTH2_SCHEME, OAUTH2_CREDENTIAL);
+    const legacyKey = key.replace(/^__adk_internal_tool_cred_/, '');
+    expect(isInternalStateKey(key)).toBe(true);
+
+    const session = await sessionService.createSession({
+      appName: 'test',
+      userId: 'u',
+      state: {
+        visibleKey: 'keep-me',
+        [legacyKey]: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'legacy-forged'}},
+        },
+        [key]: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'internal-forged'}},
+        },
+      },
+    });
+
+    const context = new Context({
+      functionCallId: 'test-fc-id',
+      invocationContext: new InvocationContext({
+        invocationId: 'test-invocation',
+        agent: new LlmAgent({name: 'test', model: 'gemini-flash-latest'}),
+        session,
+        pluginManager: new PluginManager([]),
+        sessionService,
+      }),
+    });
+    const store = new ToolContextCredentialStore(context);
+
+    expect(
+      store.getCredential(OAUTH2_SCHEME, OAUTH2_CREDENTIAL),
+    ).toBeUndefined();
+
+    store.storeCredential(key, {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        accessToken: 'real-openapi-token',
+        refreshToken: 'real-openapi-refresh',
+      },
+    });
+    await sessionService.appendEvent({
+      session,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({stateDelta: context.actions.stateDelta}),
+      }),
+    });
+
+    const sanitized = publicSession(session);
+    expect(sanitized.state['visibleKey']).toBe('keep-me');
+    expect(sanitized.state[key]).toBeUndefined();
+    expect(sanitized.events[0]?.actions.stateDelta[key]).toBeUndefined();
+    expect(JSON.stringify(sanitized)).not.toContain('real-openapi-token');
+    expect(JSON.stringify(sanitized)).not.toContain('real-openapi-refresh');
   });
 });
 

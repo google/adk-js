@@ -44,6 +44,7 @@ import {
   ListSessionsResponse,
   trimTempState,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
@@ -133,11 +134,30 @@ type EventsPage = {
   nextPageToken?: string;
 };
 
+const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.vertexAiSessionService',
+);
+
+/**
+ * Type guard to check if an object is an instance of {@link VertexAiSessionService}.
+ */
+export function isVertexAiSessionService(
+  obj: unknown,
+): obj is VertexAiSessionService {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
+    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
+  );
+}
+
 /**
  * A session service implementation that integrates with Vertex AI Agent Engine Sessions.
  */
 @experimental
 export class VertexAiSessionService extends BaseSessionService {
+  readonly [VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] = true;
   private sessions: Sessions;
   private agentEngineId?: string;
   private expressModeApiKey?: string;
@@ -223,7 +243,10 @@ export class VertexAiSessionService extends BaseSessionService {
     }
 
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const filteredState = state ? trimTempState(state) : undefined;
+    const cleanedState = withoutInternalState(state);
+    const filteredState = cleanedState
+      ? trimTempState(cleanedState)
+      : undefined;
     let apiResponse = await this.sessions.createInternal({
       name: `reasoningEngines/${reasoningEngineId}`,
       userId: userId,
@@ -349,7 +372,7 @@ export class VertexAiSessionService extends BaseSessionService {
           : eventsIterator;
 
       for (const event of recentEvents) {
-        session.events.push(_fromApiEvent(event));
+        session.events.push(fromApiEvent(event));
       }
 
       return session;
@@ -640,7 +663,7 @@ function applyWorkflowMetadata(
 
 /**
  * Renames `transferToAgent` to the `transferAgent` the Agent Engine sessions
- * API actually defines, mirroring what `_fromApiEvent` reads back and what
+ * API actually defines, mirroring what `fromApiEvent` reads back and what
  * adk-python writes. Returns a new object: `partialCopy` is shallow, so
  * rewriting the event's own `actions` in place would mutate the caller's event.
  */
@@ -709,7 +732,7 @@ interface ExtendedEvent extends Event {
   compactedContent?: string;
 }
 
-function _fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
+function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
   const rawEvent = apiEventObj.rawEvent;
   if (rawEvent) {
     const event = JSON.parse(JSON.stringify(rawEvent)) as Event;

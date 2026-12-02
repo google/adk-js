@@ -145,4 +145,46 @@ describe('LlmSummarizer', () => {
       'Cannot summarize an empty list of events.',
     );
   });
+
+  it('initializes request toolsDict with a null prototype', async () => {
+    let capturedRequest: LlmRequest | undefined;
+    class CapturingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'mock-model'});
+      }
+
+      async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        capturedRequest = llmRequest;
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: 'Summary text.'}],
+          },
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Method not implemented.');
+      }
+    }
+
+    const summarizer = new LlmSummarizer({llm: new CapturingLlm()});
+    await summarizer.summarize([
+      createEvent({
+        author: 'user',
+        timestamp: 1000,
+        content: {role: 'user', parts: [{text: 'Hello'}]},
+      }),
+    ]);
+
+    if (!capturedRequest) {
+      expect.unreachable('Expected summarize to pass an LlmRequest to the LLM');
+    }
+    expect(Object.getPrototypeOf(capturedRequest.toolsDict)).toBeNull();
+    expect('__proto__' in capturedRequest.toolsDict).toBe(false);
+    expect('constructor' in capturedRequest.toolsDict).toBe(false);
+    expect('toString' in capturedRequest.toolsDict).toBe(false);
+  });
 });

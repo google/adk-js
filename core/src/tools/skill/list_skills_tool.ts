@@ -8,7 +8,7 @@ import {FunctionDeclaration, Type} from '@google/genai';
 import {formatSkillsAsXml} from '../../skills/prompt.js';
 import {experimental} from '../../utils/experimental.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
-import {SkillToolset} from './skill_toolset.js';
+import type {SkillToolset} from './skill_toolset.js';
 
 @experimental
 export class ListSkillsTool extends BaseTool {

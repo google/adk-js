@@ -10,7 +10,7 @@
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
  * - `FunctionTool` with a `response` schema and bidirectional live streaming via
- *   `_callLive` with an `AsyncQueue` registered on `ctx.activeStreamingTools`
+ *   `_callLive` with a `LiveRequestQueue` registered on `ctx.activeStreamingTools`
  * - `AuthenticatedFunctionTool` and `BaseAuthenticatedTool` resolving
  *   `AuthCredential` values through `CredentialManager`
  * - `LongRunningFunctionTool` with `isLongRunning: true`
@@ -122,6 +122,10 @@ const convertCurrencyTool = new FunctionTool({
       currency: {type: Type.STRING},
     },
     required: ['amountEur', 'currency'],
+  },
+  customMetadata: {
+    domain: 'billing',
+    version: '1.0',
   },
   execute: async ({amountUsd}, toolContext?: ToolContext) => {
     const amountEur = Number((amountUsd * 0.92).toFixed(2));
@@ -463,6 +467,7 @@ class ToolsShowcaseAgent extends BaseAgent {
       hasResponseSchema: Boolean(
         convertCurrencyTool._getDeclaration().response,
       ),
+      toolCustomMetadata: convertCurrencyTool.customMetadata,
       isLongRunningTicket: approvalTicketTool.isLongRunning,
       quoteResult,
       conversionResult,

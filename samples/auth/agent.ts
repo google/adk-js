@@ -14,7 +14,7 @@
  * `getOAuthGrantTypeFromFlow` classify the scheme, and
  * `AutoAuthCredentialExchanger` and `generateAuthToken` turn an access token
  * into an HTTP bearer credential. `SessionStateCredentialService` keeps a
- * credential in session state under its `credentialKey`.
+ * credential in session state under `__adk_internal_cred_<credentialKey>`.
  *
  * Easy to get wrong: the credential has no `redirectUri`, so the URI carries
  * no `redirect_uri` at all and the provider uses the redirect registered for
@@ -140,10 +140,13 @@ async function describeCredentialManager(
   const manager = new CredentialManager(authConfig);
   const beforeResponse = await manager.getAuthCredential(toolContext);
 
-  toolContext.state.set(`temp:${authConfig.credentialKey}`, {
-    authType: AuthCredentialTypes.OAUTH2,
-    oauth2: {accessToken: PLACEHOLDER_ACCESS_TOKEN},
-  });
+  await new AuthHandler({
+    ...authConfig,
+    exchangedAuthCredential: {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {accessToken: PLACEHOLDER_ACCESS_TOKEN},
+    },
+  }).parseAndStoreAuthResponse(toolContext.state);
   const afterResponse = await manager.getAuthCredential(toolContext);
   const stored = await credentialService.loadCredential(
     authConfig,
@@ -186,7 +189,7 @@ async function describeSessionStateCredentialService(
   );
 
   return [
-    `SessionStateCredentialService state key: ${sessionAuthConfig.credentialKey}`,
+    `SessionStateCredentialService credential key: ${sessionAuthConfig.credentialKey}`,
     `SessionStateCredentialService loaded: ${loaded?.authType} ${redact(
       loaded?.oauth2?.accessToken,
     )}`,

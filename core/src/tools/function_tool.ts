@@ -8,7 +8,13 @@ import {FunctionDeclaration, Schema, Type} from '@google/genai';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
-import {isZodObject, zodObjectToSchema} from '../utils/simple_zod_to_json.js';
+import {
+  getZodVoidOrUndefinedDescription,
+  isZodObject,
+  isZodSchema,
+  isZodVoidOrUndefined,
+  zodObjectToSchema,
+} from '../utils/simple_zod_to_json.js';
 
 import {Context} from '../agents/context.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
@@ -95,6 +101,7 @@ export type ToolOptions<TParameters extends ToolInputParameters> = {
   response?: SchemaLike;
   execute: ToolExecuteFunction<TParameters>;
   isLongRunning?: boolean;
+  /** Optional JSON-serializable key-value metadata associated with the tool. */
   customMetadata?: Record<string, unknown>;
   /**
    * Whether this tool requires user confirmation before it runs. A boolean, or
@@ -143,12 +150,11 @@ function toResponseSchema(response: SchemaLike): Schema {
   if (isZodObject(response)) {
     return zodObjectToSchema(response);
   }
-  if (
-    typeof response === 'object' &&
-    response !== null &&
-    'safeParse' in response &&
-    typeof (response as {safeParse?: unknown}).safeParse === 'function'
-  ) {
+  if (isZodSchema(response)) {
+    if (isZodVoidOrUndefined(response)) {
+      const description = getZodVoidOrUndefinedDescription(response);
+      return description ? {type: Type.NULL, description} : {type: Type.NULL};
+    }
     const jsonSchema = toJsonSchema(response);
     // `toGeminiSchema` carries the schema constraints (bounds, lengths,
     // patterns) at every depth, so nothing is restored here afterwards.
@@ -333,7 +339,11 @@ export class FunctionTool<
     const argsToCall: Record<string, unknown> = isPlainRecord(validatedArgs)
       ? {...validatedArgs}
       : {...req.args};
-    const activeTool = req.invocationContext.activeStreamingTools?.[this.name];
+    const activeStreamingTools = req.invocationContext.activeStreamingTools;
+    const activeTool =
+      activeStreamingTools && Object.hasOwn(activeStreamingTools, this.name)
+        ? activeStreamingTools[this.name]
+        : undefined;
     if (activeTool?.stream) {
       argsToCall['inputStream'] = activeTool.stream;
     }
@@ -458,6 +468,7 @@ const SCHEMA_TYPE_MAP: Readonly<Record<string, Type>> = {
   List: Type.ARRAY,
   Tuple: Type.ARRAY,
   Any: Type.TYPE_UNSPECIFIED,
+  any: Type.TYPE_UNSPECIFIED,
   STRING: Type.STRING,
   INTEGER: Type.INTEGER,
   NUMBER: Type.NUMBER,
@@ -467,8 +478,15 @@ const SCHEMA_TYPE_MAP: Readonly<Record<string, Type>> = {
   NULL: Type.NULL,
   null: Type.NULL,
   void: Type.NULL,
+  undefined: Type.NULL,
   TYPE_UNSPECIFIED: Type.TYPE_UNSPECIFIED,
 };
+
+function lookupSchemaType(rawType: string): Type {
+  return Object.hasOwn(SCHEMA_TYPE_MAP, rawType)
+    ? SCHEMA_TYPE_MAP[rawType]
+    : Type.TYPE_UNSPECIFIED;
+}
 
 function annotateNullableFields(schema: Record<string, unknown>): void {
   const properties = schema['properties'];
@@ -513,7 +531,7 @@ function annotateRequiredFields(schema: Record<string, unknown>): void {
     if (
       isPlainRecord(fieldSchema) &&
       !fieldSchema['nullable'] &&
-      !('default' in fieldSchema)
+      !Object.hasOwn(fieldSchema, 'default')
     ) {
       required.push(fieldName);
     }
@@ -539,7 +557,14 @@ function removeAnyOf(schema: Record<string, unknown>): void {
           branch['type'] !== 'null' &&
           branch['type'] !== Type.NULL
         ) {
-          Object.assign(propertySchema, branch);
+          for (const [key, value] of Object.entries(branch)) {
+            Object.defineProperty(propertySchema, key, {
+              value,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          }
           break;
         }
       }
@@ -604,7 +629,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
     propertySchema['type'] = Type.OBJECT;
     propertySchema['nullable'] = true;
   } else if (typeof rawType === 'string') {
-    propertySchema['type'] = SCHEMA_TYPE_MAP[rawType] ?? Type.TYPE_UNSPECIFIED;
+    propertySchema['type'] = lookupSchemaType(rawType);
     if (
       propertySchema['type'] === Type.ARRAY &&
       isPlainRecord(propertySchema['items'])
@@ -622,8 +647,7 @@ function mapPropertySchemaType(propertySchema: Record<string, unknown>): void {
   if (Array.isArray(propertySchema['anyOf'])) {
     for (const branch of propertySchema['anyOf']) {
       if (isPlainRecord(branch) && typeof branch['type'] === 'string') {
-        branch['type'] =
-          SCHEMA_TYPE_MAP[branch['type']] ?? Type.TYPE_UNSPECIFIED;
+        branch['type'] = lookupSchemaType(branch['type']);
         propertySchema['type'] = branch['type'];
       }
     }
@@ -669,7 +693,7 @@ function resolveReturnSchema(
   }
   if (typeof returnTypeCandidate === 'string') {
     return {
-      type: SCHEMA_TYPE_MAP[returnTypeCandidate] ?? Type.TYPE_UNSPECIFIED,
+      type: lookupSchemaType(returnTypeCandidate),
     };
   }
   if (typeof func === 'function') {
