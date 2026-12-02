@@ -5,6 +5,9 @@
  */
 
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {AuthCredential} from '../auth/auth_credential.js';
+import {AuthHandler} from '../auth/auth_handler.js';
+import type {AuthConfig} from '../auth/auth_tool.js';
 import {Event} from '../events/event.js';
 import {createEventActions, EventActions} from '../events/event_actions.js';
 import {State} from '../sessions/state.js';
@@ -96,7 +99,6 @@ export class NodeContext {
    */
   outputDelegated = false;
   readonly actions: EventActions;
-  resumeInputs: Record<string, unknown>;
   isolationScope?: string;
 
   /** The structured output produced by the node during its run. */
@@ -145,6 +147,7 @@ export class NodeContext {
   readonly stateSchema?: SchemaLike;
 
   private readonly _state: State;
+  private resumeInputsMap: Record<string, unknown>;
   private readonly dynamicRunCounters = new Map<string, number>();
   /** Run ids this context handed out automatically, per node name. */
   private readonly autoRunIds = new Map<string, Set<string>>();
@@ -160,7 +163,7 @@ export class NodeContext {
     this.channel = opts.channel;
     this.nodePath = opts.nodePath;
     this.runId = opts.runId;
-    this.resumeInputs = opts.resumeInputs ?? {};
+    this.resumeInputsMap = toNullProtoRecord(opts.resumeInputs);
     this.isolationScope = opts.isolationScope;
     this.actions = opts.actions ?? createEventActions();
     // Writes via `ctx.state` accumulate into `actions.stateDelta`, mirroring
@@ -180,6 +183,20 @@ export class NodeContext {
     return this._state;
   }
 
+  /**
+   * Responses for resuming interrupted child nodes, keyed by interrupt id.
+   * Always backed by a null-prototype object so lookups for keys such as
+   * `'toString'` or `'constructor'` do not resolve inherited properties and
+   * `'__proto__'` is stored as an own property.
+   */
+  get resumeInputs(): Record<string, unknown> {
+    return this.resumeInputsMap;
+  }
+
+  set resumeInputs(value: Record<string, unknown>) {
+    this.resumeInputsMap = toNullProtoRecord(value);
+  }
+
   /** The branch of the owning invocation context. */
   get branch(): string | undefined {
     return this.invocationContext.branch;
@@ -193,6 +210,16 @@ export class NodeContext {
   /** The current session. */
   get session() {
     return this.invocationContext.session;
+  }
+
+  /**
+   * Gets the auth credential for the given auth config.
+   *
+   * @param authConfig The auth config to get the auth credential for.
+   * @return The auth credential for the given auth config.
+   */
+  getAuthResponse(authConfig: AuthConfig): AuthCredential | undefined {
+    return new AuthHandler(authConfig).getAuthResponse(this.state);
   }
 
   /**
@@ -310,6 +337,26 @@ export class NodeContext {
     }
     return child;
   }
+}
+
+/**
+ * Normalizes a resume-inputs record onto a null-prototype object while
+ * preserving reference identity when it already has a null prototype.
+ */
+function toNullProtoRecord(
+  record: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  if (!record) {
+    return Object.create(null);
+  }
+  if (Object.getPrototypeOf(record) === null) {
+    return record;
+  }
+  const copy: Record<string, unknown> = Object.create(null);
+  for (const [key, value] of Object.entries(record)) {
+    copy[key] = value;
+  }
+  return copy;
 }
 
 /** Returns the set stored under `key`, creating it on first use. */

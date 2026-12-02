@@ -70,7 +70,7 @@ async function drive(wf: Workflow, input: unknown): Promise<void> {
   await run;
 }
 
-const texts = (request: LlmRequest): string[] =>
+const texts = (request: Pick<LlmRequest, 'contents'>): string[] =>
   (request.contents ?? []).flatMap((c) =>
     (c.parts ?? []).map((p) => p.text ?? ''),
   );
@@ -168,6 +168,14 @@ describe('LlmAgent as a workflow node — request contents', () => {
 
   it('keeps nodeInput when a parent FunctionNode yields concurrently', async () => {
     requests.length = 0;
+    let signalChildStarted!: () => void;
+    const childStarted = new Promise<void>((resolve) => {
+      signalChildStarted = resolve;
+    });
+    let releaseChild!: () => void;
+    const parentEventObserved = new Promise<void>((resolve) => {
+      releaseChild = resolve;
+    });
     const child = new LlmAgent({
       name: 'child_worker',
       model: 'capture-1',
@@ -176,7 +184,8 @@ describe('LlmAgent as a workflow node — request contents', () => {
       isolationScope: true,
       instruction: 'answer',
       beforeAgentCallback: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        signalChildStarted();
+        await parentEventObserved;
         return undefined;
       },
     });
@@ -186,6 +195,7 @@ describe('LlmAgent as a workflow node — request contents', () => {
       const childPromise = ctx.runNode(child, 'Analyze quarterly revenue', {
         useSubBranch: true,
       });
+      await childStarted;
       yield createEvent({
         author: 'orchestrator',
         content: {role: 'model', parts: [{text: 'Checking status...'}]},
@@ -201,12 +211,14 @@ describe('LlmAgent as a workflow node — request contents', () => {
     });
     const runner = new Runner({appName: 'app', agent: wf, sessionService});
 
-    for await (const _event of runner.runAsync({
+    for await (const event of runner.runAsync({
       userId: 'u1',
       sessionId: session.id,
       newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
     })) {
-      // drain
+      if (event.author === 'orchestrator') {
+        releaseChild();
+      }
     }
 
     expect(requests).toHaveLength(1);
@@ -215,6 +227,14 @@ describe('LlmAgent as a workflow node — request contents', () => {
 
   it('keeps nodeInput when a parent emits via ctx.emit concurrently', async () => {
     requests.length = 0;
+    let signalChildStarted!: () => void;
+    const childStarted = new Promise<void>((resolve) => {
+      signalChildStarted = resolve;
+    });
+    let releaseChild!: () => void;
+    const parentEventObserved = new Promise<void>((resolve) => {
+      releaseChild = resolve;
+    });
     const child = new LlmAgent({
       name: 'child_worker',
       model: 'capture-1',
@@ -223,7 +243,8 @@ describe('LlmAgent as a workflow node — request contents', () => {
       isolationScope: true,
       instruction: 'answer',
       beforeAgentCallback: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        signalChildStarted();
+        await parentEventObserved;
         return undefined;
       },
     });
@@ -233,6 +254,7 @@ describe('LlmAgent as a workflow node — request contents', () => {
         const childPromise = ctx.runNode(child, 'Direct emit prompt', {
           useSubBranch: true,
         });
+        await childStarted;
         ctx.emit(
           createEvent({
             author: 'orchestrator',
@@ -251,12 +273,14 @@ describe('LlmAgent as a workflow node — request contents', () => {
     });
     const runner = new Runner({appName: 'app', agent: wf, sessionService});
 
-    for await (const _event of runner.runAsync({
+    for await (const event of runner.runAsync({
       userId: 'u1',
       sessionId: session.id,
       newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
     })) {
-      // drain
+      if (event.author === 'orchestrator') {
+        releaseChild();
+      }
     }
 
     expect(requests).toHaveLength(1);
@@ -265,6 +289,15 @@ describe('LlmAgent as a workflow node — request contents', () => {
 
   it('isolates prompts across concurrent fan-out children and parent yields', async () => {
     requests.length = 0;
+    let startedChildren = 0;
+    let signalBothChildrenStarted!: () => void;
+    const bothChildrenStarted = new Promise<void>((resolve) => {
+      signalBothChildrenStarted = resolve;
+    });
+    let releaseChildren!: () => void;
+    const parentEventObserved = new Promise<void>((resolve) => {
+      releaseChildren = resolve;
+    });
     const child = new LlmAgent({
       name: 'fan_worker',
       model: 'capture-1',
@@ -273,7 +306,11 @@ describe('LlmAgent as a workflow node — request contents', () => {
       isolationScope: true,
       instruction: 'answer',
       beforeAgentCallback: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 15));
+        startedChildren++;
+        if (startedChildren === 2) {
+          signalBothChildrenStarted();
+        }
+        await parentEventObserved;
         return undefined;
       },
     });
@@ -282,6 +319,7 @@ describe('LlmAgent as a workflow node — request contents', () => {
     ) {
       const p1 = ctx.runNode(child, 'Prompt Alpha', {useSubBranch: true});
       const p2 = ctx.runNode(child, 'Prompt Beta', {useSubBranch: true});
+      await bothChildrenStarted;
       yield createEvent({
         author: 'orchestrator',
         content: {role: 'model', parts: [{text: 'Fanned out work'}]},
@@ -297,12 +335,14 @@ describe('LlmAgent as a workflow node — request contents', () => {
     });
     const runner = new Runner({appName: 'app', agent: wf, sessionService});
 
-    for await (const _event of runner.runAsync({
+    for await (const event of runner.runAsync({
       userId: 'u1',
       sessionId: session.id,
       newMessage: {role: 'user', parts: [{text: 'Run workflow'}]},
     })) {
-      // drain
+      if (event.author === 'orchestrator') {
+        releaseChildren();
+      }
     }
 
     expect(requests).toHaveLength(2);
@@ -322,7 +362,7 @@ describe('LlmAgent as a workflow node — request contents', () => {
       releaseTool = resolve;
     });
 
-    const toolRequests: LlmRequest[] = [];
+    const toolRequests: Pick<LlmRequest, 'contents'>[] = [];
     let callCount = 0;
     class ToolStepLlm extends BaseLlm {
       constructor() {
@@ -332,9 +372,7 @@ describe('LlmAgent as a workflow node — request contents', () => {
       override async *generateContentAsync(
         llmRequest: LlmRequest,
       ): AsyncGenerator<LlmResponse, void> {
-        toolRequests.push(
-          structuredClone({contents: llmRequest.contents}) as LlmRequest,
-        );
+        toolRequests.push({contents: structuredClone(llmRequest.contents)});
         callCount++;
         if (callCount === 1) {
           yield {
@@ -350,12 +388,12 @@ describe('LlmAgent as a workflow node — request contents', () => {
                 },
               ],
             },
-          } as LlmResponse;
+          } satisfies LlmResponse;
           return;
         }
         yield {
           content: {role: 'model', parts: [{text: 'MRR is 42'}]},
-        } as LlmResponse;
+        } satisfies LlmResponse;
       }
 
       override connect(): Promise<BaseLlmConnection> {

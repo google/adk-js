@@ -29,7 +29,9 @@ import {
   getFunctionCalls,
   getFunctionResponses,
   InMemorySessionService,
+  InputValidationError,
   INTERACTIONS_REQUEST_PROCESSOR,
+  internalStateKey,
   InvocationContext,
   LiveRequestQueue,
   LlmAgent,
@@ -48,6 +50,7 @@ import {
   SingleBeforeToolCallback,
   SkillToolset,
   StreamingMode,
+  tempInternalStateKey,
   ToolProcessLlmRequest,
 } from '@google/adk';
 import {Content, FinishReason, Modality, Schema, Type} from '@google/genai';
@@ -713,6 +716,81 @@ describe('LlmAgent Output Processing', () => {
 
     expect(events).toHaveLength(1);
     expect(events[0].actions.stateDelta['result']).toBe('Test response');
+  });
+
+  it('defines __proto__ outputKey as an own property in stateDelta without mutating prototype', async () => {
+    const protoAgent = new LlmAgent({
+      name: 'protoAgent',
+      outputKey: '__proto__',
+      outputSchema: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      model: new MockLlm({
+        content: {
+          role: 'model',
+          parts: [{text: JSON.stringify({polluted: true})}],
+        },
+      }),
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-proto-json',
+      session: createSession({id: 'sess-proto-json', appName: 'test-app'}),
+      agent: protoAgent,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of protoAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    const stateDelta = events[0].actions.stateDelta;
+    expect(Object.getPrototypeOf(stateDelta)).toBe(Object.prototype);
+    expect('polluted' in stateDelta).toBe(false);
+    expect(Object.hasOwn(stateDelta, '__proto__')).toBe(true);
+    expect(stateDelta['__proto__']).toEqual({polluted: true});
+    expect('polluted' in Object.prototype).toBe(false);
+  });
+
+  it('defines __proto__ outputKey as an own property in stateDelta when output JSON is malformed', async () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    onTestFinished(() => errorSpy.mockRestore());
+
+    const malformedJson = '{polluted: true';
+    const protoAgent = new LlmAgent({
+      name: 'protoMalformedAgent',
+      outputKey: '__proto__',
+      outputSchema: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      model: new MockLlm({
+        content: {role: 'model', parts: [{text: malformedJson}]},
+      }),
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-proto-malformed',
+      session: createSession({
+        id: 'sess-proto-malformed',
+        appName: 'test-app',
+      }),
+      agent: protoAgent,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of protoAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(errorSpy).toHaveBeenCalledOnce();
+    expect(events).toHaveLength(1);
+    const stateDelta = events[0].actions.stateDelta;
+    expect(Object.getPrototypeOf(stateDelta)).toBe(Object.prototype);
+    expect(Object.hasOwn(stateDelta, '__proto__')).toBe(true);
+    expect(stateDelta['__proto__']).toBe(malformedJson);
   });
 
   it('does not save output when outputKey is not set', async () => {
@@ -4061,6 +4139,133 @@ describe('LlmAgent model callbacks', () => {
     });
   });
 
+  describe('afterModelCallback replacements while streaming', () => {
+    // A replacement that leaves partial, turnComplete or usageMetadata unset
+    // keeps them from the response it replaces, as in adk-python.
+    const usage = {
+      promptTokenCount: 10,
+      candidatesTokenCount: 2,
+      totalTokenCount: 12,
+    };
+    const text = (t: string) => ({role: 'model', parts: [{text: t}]});
+    const upperCase = (response: LlmResponse): LlmResponse => ({
+      content: text(response.content?.parts?.[0]?.text?.toUpperCase() ?? ''),
+    });
+
+    class UpperCasePlugin extends BasePlugin {
+      override async afterModelCallback({
+        llmResponse,
+      }: {
+        callbackContext: Context;
+        llmResponse: LlmResponse;
+      }): Promise<LlmResponse | undefined> {
+        return upperCase(llmResponse);
+      }
+    }
+
+    async function runStreamed(
+      afterModelCallback?: SingleAfterModelCallback,
+      plugins?: BasePlugin[],
+    ) {
+      const model = new CountingMockLlm([
+        [
+          {content: text('Hello '), partial: true},
+          {content: text('world'), partial: true},
+          {
+            content: text('Hello world'),
+            partial: false,
+            usageMetadata: usage,
+            turnComplete: true,
+          },
+        ],
+      ]);
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'test_app',
+        agent: new LlmAgent({name: 'test_agent', model, afterModelCallback}),
+        sessionService,
+        plugins,
+      });
+      const session = await sessionService.createSession({
+        appName: 'test_app',
+        userId: 'user',
+      });
+      const yielded: Array<[boolean, string | undefined]> = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+        runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      })) {
+        yielded.push([!!event.partial, event.content?.parts?.[0]?.text]);
+      }
+      const stored = await sessionService.getSession({
+        appName: 'test_app',
+        userId: 'user',
+        sessionId: session.id,
+      });
+      const saved =
+        stored?.events.filter((e) => e.author === 'test_agent') ?? [];
+      return {yielded, saved};
+    }
+
+    it('keeps partial, turnComplete and usageMetadata from the replaced response', async () => {
+      const {yielded, saved} = await runStreamed(({response}) =>
+        upperCase(response),
+      );
+
+      expect(yielded).toEqual([
+        [true, 'HELLO '],
+        [true, 'WORLD'],
+        [false, 'HELLO WORLD'],
+      ]);
+      expect(saved.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+        'HELLO WORLD',
+      ]);
+      expect(saved[0].usageMetadata).toEqual(usage);
+      expect(saved[0].turnComplete).toBe(true);
+    });
+
+    it('keeps them when a plugin afterModelCallback replaces the response', async () => {
+      const {saved} = await runStreamed(undefined, [
+        new UpperCasePlugin('upper_case'),
+      ]);
+
+      expect(saved.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+        'HELLO WORLD',
+      ]);
+      expect(saved[0].usageMetadata).toEqual(usage);
+    });
+
+    it('keeps a usageMetadata the replacement sets', async () => {
+      const own = {totalTokenCount: 1};
+      const {saved} = await runStreamed(({response}) => ({
+        ...upperCase(response),
+        usageMetadata: own,
+      }));
+
+      expect(saved.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+        'HELLO WORLD',
+      ]);
+      expect(saved[0].usageMetadata).toEqual(own);
+    });
+
+    it('keeps partial and turnComplete values the replacement sets', async () => {
+      const {yielded, saved} = await runStreamed(({response}) => ({
+        ...upperCase(response),
+        partial: false,
+        turnComplete: false,
+      }));
+
+      expect(yielded).toEqual([
+        [false, 'HELLO '],
+        [false, 'WORLD'],
+        [false, 'HELLO WORLD'],
+      ]);
+      expect(saved.map((e) => e.turnComplete)).toEqual([false, false, false]);
+    });
+  });
+
   describe('model callback chaining', () => {
     interface ModelCallbackChainSpec {
       name: string;
@@ -4540,5 +4745,111 @@ describe('LlmAgent.runAsync partial-event loop termination', () => {
     expect(events[0].partial).toBe(true);
     expect(events[0].content?.parts?.[0]?.text).toBe('Partial response');
     expect(model.callCount).toBe(1);
+  });
+});
+
+describe('LlmAgent outputKey internal state guard and null-prototype toolsDict', () => {
+  it.each([
+    internalStateKey('secret'),
+    `app:${internalStateKey('appSecret')}`,
+    `user:${internalStateKey('userSecret')}`,
+    tempInternalStateKey('tempSecret'),
+  ])('throws InputValidationError when outputKey targets %s', (key) => {
+    expect(() => new LlmAgent({name: 'guardedAgent', outputKey: key})).toThrow(
+      InputValidationError,
+    );
+  });
+
+  it('refuses to write to stateDelta if outputKey is mutated to an internal key after construction', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    onTestFinished(() => warnSpy.mockRestore());
+
+    const agent = new LlmAgent({
+      name: 'mutatedAgent',
+      outputKey: 'safeKey',
+      model: new MockLlm({
+        content: {role: 'model', parts: [{text: 'sensitive answer'}]},
+      }),
+    });
+    agent.outputKey = internalStateKey('mutated');
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-mutated',
+      session: createSession({id: 'sess-mutated', appName: 'test-app'}),
+      agent,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(events[0].actions.stateDelta).toEqual({});
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('ADK-internal state key'),
+    );
+  });
+
+  it('initializes llmRequest.toolsDict with a null prototype in runAsync and runLive', async () => {
+    let asyncToolsDictProto: unknown = Object.prototype;
+    const asyncAgent = new LlmAgent({
+      name: 'asyncToolsDictAgent',
+      model: new MockLlm({
+        content: {role: 'model', parts: [{text: 'ok'}]},
+      }),
+      beforeModelCallback: ({request}) => {
+        asyncToolsDictProto = Object.getPrototypeOf(request.toolsDict);
+        return undefined;
+      },
+    });
+    const asyncCtx = new InvocationContext({
+      invocationId: 'inv-async-dict',
+      session: createSession({id: 'sess-async-dict', appName: 'test-app'}),
+      agent: asyncAgent,
+      pluginManager: new PluginManager(),
+    });
+    for await (const _event of asyncAgent.runAsync(asyncCtx)) {
+      // drain
+    }
+    expect(asyncToolsDictProto).toBeNull();
+
+    let liveToolsDictProto: unknown = Object.prototype;
+    class LiveInspectLlm extends BaseLlm {
+      constructor() {
+        super({model: 'live-inspect-llm'});
+      }
+      override async *generateContentAsync(): AsyncGenerator<
+        LlmResponse,
+        void,
+        void
+      > {
+        yield* [];
+      }
+      override async connect(
+        llmRequest: LlmRequest,
+      ): Promise<BaseLlmConnection> {
+        liveToolsDictProto = Object.getPrototypeOf(llmRequest.toolsDict);
+        return new MockLlmConnection();
+      }
+    }
+    const queue = new LiveRequestQueue();
+    queue.close();
+    const liveAgent = new LlmAgent({
+      name: 'liveToolsDictAgent',
+      model: new LiveInspectLlm(),
+    });
+    const liveCtx = new InvocationContext({
+      invocationId: 'inv-live-dict',
+      session: createSession({id: 'sess-live-dict', appName: 'test-app'}),
+      agent: liveAgent,
+      pluginManager: new PluginManager(),
+      liveRequestQueue: queue,
+    });
+    for await (const _event of liveAgent.runLive(liveCtx)) {
+      // drain
+    }
+    expect(liveToolsDictProto).toBeNull();
   });
 });

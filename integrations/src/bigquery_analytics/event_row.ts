@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type Context, type Event, logger} from '@google/adk';
+import {
+  type Context,
+  type Event,
+  logger,
+  publicMetadata,
+  publicState,
+} from '@google/adk';
 import {randomUUID} from 'node:crypto';
 import {type BigQueryLoggerConfig} from './config.js';
 import {type ContentKind, type HybridContentParser} from './content_parser.js';
@@ -379,9 +385,10 @@ function enrichAttributes({
         app_name: session.appName,
         user_id: session.userId,
       };
-      if (Object.keys(session.state).length > 0) {
+      const visibleState = publicState(session.state);
+      if (Object.keys(visibleState).length > 0) {
         sessionMeta.state = recursiveSmartTruncate({
-          value: {...session.state},
+          value: visibleState,
           maxLen: config.maxContentLength,
         }).value;
       }
@@ -417,9 +424,10 @@ function captureCustomMetadata({
   settings: RowSettings;
 }): boolean {
   const {exact, prefixes} = settings.customMetadata;
-  const meta =
+  const rawMeta =
     eventData.customMetadata ?? eventData.sourceEvent?.customMetadata ?? null;
-  if (meta === null) {
+  const meta = rawMeta === null ? undefined : publicMetadata(rawMeta);
+  if (meta === undefined || !isRecord(meta)) {
     return false;
   }
   const captured = Object.fromEntries(

@@ -628,5 +628,46 @@ describe('injectSessionState', () => {
         await injectSessionState('{tone}: <City.city from lookup> now', ctx),
       ).toBe('formal: Rome now');
     });
+
+    it('does not resolve inherited Object.prototype properties on workflow input or outputsByNode', async () => {
+      const ctx = makeContext({}, undefined, {
+        input: {city: 'Paris'},
+        outputsByNode: {node: {city: 'Rome'}},
+      });
+
+      expect(await injectSessionState('A {Class.toString} B', ctx)).toBe(
+        'A {Class.toString} B',
+      );
+      expect(
+        await injectSessionState('A <Class.toString from node> B', ctx),
+      ).toBe('A <Class.toString from node> B');
+      expect(
+        await injectSessionState('A <Class.name from constructor> B', ctx),
+      ).toBe('A <Class.name from constructor> B');
+    });
+  });
+
+  describe('internal state key isolation', () => {
+    it.each([
+      '{__adk_internal_secret}',
+      '{__adk_internal_secret?}',
+      '{app:__adk_internal_secret}',
+      '{user:__adk_internal_secret}',
+      '{temp:__adk_internal_secret}',
+    ])(
+      'leaves internal state placeholder %s untouched even when present in state',
+      async (placeholder) => {
+        const ctx = makeContext({
+          __adk_internal_secret: 'top-secret',
+          'app:__adk_internal_secret': 'top-secret',
+          'user:__adk_internal_secret': 'top-secret',
+          'temp:__adk_internal_secret': 'top-secret',
+        });
+
+        expect(await injectSessionState(`Value: ${placeholder}`, ctx)).toBe(
+          `Value: ${placeholder}`,
+        );
+      },
+    );
   });
 });
