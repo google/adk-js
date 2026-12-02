@@ -129,6 +129,42 @@ describe('GoogleApiToolset', () => {
     expect(toolset.scopes).toBeUndefined();
   });
 
+  it('stores toolNamePrefix and prefixes tools via getToolsWithPrefix without mutating getTools', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => MOCK_DISCOVERY_SPEC,
+    } as Response);
+
+    const toolset = new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      toolNamePrefix: 'work',
+      toolFilter: ['calendar_calendars_get'],
+    });
+
+    expect(toolset.toolNamePrefix).toBe('work');
+    expect(toolset.toolFilter).toEqual(['calendar_calendars_get']);
+
+    const coldPrefixedTools = await toolset.getToolsWithPrefix();
+    const repeatedPrefixedTools = await toolset.getToolsWithPrefix();
+    const tools = await toolset.getTools();
+
+    for (const prefixedTools of [coldPrefixedTools, repeatedPrefixedTools]) {
+      expect(prefixedTools.map((t) => t.name)).toEqual([
+        'work_calendar_calendars_get',
+      ]);
+      expect(prefixedTools.map((t) => t._getDeclaration()?.name)).toEqual([
+        'work_calendar_calendars_get',
+      ]);
+    }
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(tools.map((t) => t.name)).toEqual(['calendar_calendars_get']);
+    expect(tools.map((t) => t._getDeclaration()?.name)).toEqual([
+      'calendar_calendars_get',
+    ]);
+  });
+
   it('throws when apiName or apiVersion is missing', async () => {
     await expect(new GoogleApiToolset().getTools()).rejects.toThrow(
       'Both apiName and apiVersion are required to load a GoogleApiToolset.',

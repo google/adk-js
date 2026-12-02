@@ -20,6 +20,8 @@ import {
   getBooleanEnvVar,
   getEnvVar,
   isBase64Encoded,
+  isEnvEnabled,
+  isExperimentalWarningSuppressed,
   randomUUID,
 } from '../../src/utils/env_aware_utils.js';
 import type {Logger} from '../../src/utils/logger.js';
@@ -121,6 +123,117 @@ describe('env_aware_utils', () => {
     it('should return false without a process global', () => {
       process.env = {...originalEnv, 'TEST_VAR': 'true'};
       expect(withoutProcess(() => getBooleanEnvVar('TEST_VAR'))).toBe(false);
+    });
+  });
+
+  describe('isEnvEnabled', () => {
+    const originalEnv = process.env;
+
+    beforeEach(() => {
+      process.env = {...originalEnv};
+      delete process.env['ADK_TEST_FLAG'];
+    });
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it.each([
+      '1',
+      'true',
+      'TRUE',
+      'True',
+      'yes',
+      'YES',
+      'on',
+      'On',
+      ' true ',
+      '\tyes\n',
+      ' 1 ',
+    ])('returns true for %j', (value) => {
+      process.env['ADK_TEST_FLAG'] = value;
+
+      expect(isEnvEnabled('ADK_TEST_FLAG')).toBe(true);
+    });
+
+    it.each(['0', 'false', 'no', 'off', '', '   ', '2', 'enabled'])(
+      'returns false for %j',
+      (value) => {
+        process.env['ADK_TEST_FLAG'] = value;
+
+        expect(isEnvEnabled('ADK_TEST_FLAG')).toBe(false);
+      },
+    );
+
+    it('returns false for an unset variable when no default is given', () => {
+      expect(isEnvEnabled('ADK_TEST_FLAG')).toBe(false);
+    });
+
+    it('parses defaultValue when the variable is unset', () => {
+      expect(isEnvEnabled('ADK_TEST_FLAG', '1')).toBe(true);
+      expect(isEnvEnabled('ADK_TEST_FLAG', ' Yes ')).toBe(true);
+      expect(isEnvEnabled('ADK_TEST_FLAG', 'no')).toBe(false);
+    });
+
+    it.each(['', 'off'])(
+      'ignores defaultValue when the variable is set to %j',
+      (value) => {
+        process.env['ADK_TEST_FLAG'] = value;
+
+        expect(isEnvEnabled('ADK_TEST_FLAG', '1')).toBe(false);
+      },
+    );
+
+    it('falls back to defaultValue without a process global', () => {
+      process.env['ADK_TEST_FLAG'] = 'true';
+
+      expect(withoutProcess(() => isEnvEnabled('ADK_TEST_FLAG'))).toBe(false);
+      expect(withoutProcess(() => isEnvEnabled('ADK_TEST_FLAG', '1'))).toBe(
+        true,
+      );
+    });
+  });
+
+  describe('isExperimentalWarningSuppressed', () => {
+    const originalEnv = process.env;
+
+    beforeEach(() => {
+      process.env = {...originalEnv};
+      delete process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'];
+    });
+
+    afterEach(() => {
+      process.env = originalEnv;
+    });
+
+    it('returns false when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is unset', () => {
+      expect(isExperimentalWarningSuppressed()).toBe(false);
+    });
+
+    it.each(['1', 'true', 'yes', ' ON '])(
+      'returns true when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is %j',
+      (value) => {
+        process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'] = value;
+
+        expect(isExperimentalWarningSuppressed()).toBe(true);
+      },
+    );
+
+    it.each(['0', 'false', '', 'off'])(
+      'returns false when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is %j',
+      (value) => {
+        process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'] = value;
+
+        expect(isExperimentalWarningSuppressed()).toBe(false);
+      },
+    );
+
+    it('returns false without a process global', () => {
+      process.env['ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS'] = 'true';
+
+      expect(withoutProcess(() => isExperimentalWarningSuppressed())).toBe(
+        false,
+      );
     });
   });
 

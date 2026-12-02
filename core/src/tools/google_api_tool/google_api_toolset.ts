@@ -35,6 +35,11 @@ export interface GoogleApiToolsetOptions {
   clientId?: string;
   clientSecret?: string;
   toolFilter?: ToolPredicate | string[];
+  /**
+   * Prefix that {@link BaseToolset.getToolsWithPrefix} prepends to each tool
+   * name as `${toolNamePrefix}_`.
+   */
+  toolNamePrefix?: string;
   scopes?: string[];
   serviceAccount?: ServiceAccount;
 }
@@ -73,7 +78,7 @@ export class GoogleApiToolset extends BaseToolset {
 
   constructor(options: GoogleApiToolsetOptions = {}) {
     const toolFilter = options.toolFilter ?? [];
-    super(toolFilter);
+    super({toolFilter, toolNamePrefix: options.toolNamePrefix});
     this.toolFilter = toolFilter;
     this.apiName = options.apiName;
     this.apiVersion = options.apiVersion;

@@ -1557,6 +1557,100 @@ describe('mergeParallelFunctionResponseEvents', () => {
     const merged = mergeParallelFunctionResponseEvents([event]);
     expect(merged).toBe(event);
   });
+
+  it('preserves the base event invocationId when merging events with different invocationIds', () => {
+    const baseEvent = createEvent({
+      invocationId: 'inv-base-123',
+      author: 'testAgent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'firstTool',
+              response: {result: 'first'},
+              id: 'fc-123',
+            },
+          },
+        ],
+      },
+    });
+    const otherEvent = createEvent({
+      invocationId: 'inv-other-456',
+      author: 'testAgent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'secondTool',
+              response: {result: 'second'},
+              id: 'fc-456',
+            },
+          },
+        ],
+      },
+    });
+
+    const merged = mergeParallelFunctionResponseEvents([baseEvent, otherEvent]);
+
+    expect(merged.invocationId).toBe('inv-base-123');
+    expect(
+      merged.content?.parts?.map((part) => part.functionResponse?.id),
+    ).toEqual(['fc-123', 'fc-456']);
+  });
+
+  it('preserves author and branch from the base event when merging multiple events', () => {
+    const baseEvent = createEvent({
+      invocationId: 'inv-base-123',
+      author: 'baseAgent',
+      branch: 'main-branch',
+      timestamp: 1000,
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'firstTool',
+              response: {result: 'first'},
+              id: 'fc-123',
+            },
+          },
+        ],
+      },
+    });
+    const otherEvent = createEvent({
+      invocationId: 'inv-other-456',
+      author: 'otherAgent',
+      branch: 'other-branch',
+      timestamp: 2000,
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'secondTool',
+              response: {result: 'second'},
+              id: 'fc-456',
+            },
+          },
+        ],
+      },
+    });
+
+    const merged = mergeParallelFunctionResponseEvents([baseEvent, otherEvent]);
+
+    expect(merged).toEqual(
+      expect.objectContaining({
+        invocationId: 'inv-base-123',
+        author: 'baseAgent',
+        branch: 'main-branch',
+        timestamp: 1000,
+      }),
+    );
+    expect(merged.content?.role).toBe('user');
+    expect(merged.content?.parts).toHaveLength(2);
+  });
 });
 
 describe('findEventByFunctionCallId', () => {

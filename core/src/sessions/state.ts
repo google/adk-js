@@ -143,6 +143,29 @@ export class State {
   }
 
   /**
+   * Returns the value of the given key when the state holds it, and otherwise
+   * stores `defaultValue` under the key and returns it.
+   *
+   * A key that {@link has} reports is never overwritten, even when its value is
+   * `undefined`, and reading it records no delta. A missing key is written
+   * through {@link set}, so the default is validated against {@link schema}.
+   *
+   * An omitted `defaultValue` stores `undefined`. JSON serialization drops
+   * `undefined`, so pass `null` when a persisted session must keep the key.
+   *
+   * @param key The key to read or initialize.
+   * @param defaultValue The value to store when the key is missing.
+   * @return The existing value, or `defaultValue` when the key was missing.
+   */
+  setDefault<T = unknown>(key: string, defaultValue?: T): T | undefined {
+    if (this.has(key)) {
+      return this.get<T>(key);
+    }
+    this.set(key, defaultValue);
+    return defaultValue;
+  }
+
+  /**
    * Whether the state has pending delta.
    */
   hasDelta(): boolean {
