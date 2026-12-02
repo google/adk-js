@@ -471,6 +471,36 @@ describe('OAuth2DiscoveryManager', () => {
     it('blocks non-https scheme', async () => {
       expect(await isBlocked('http://example.com/')).toBe(true);
     });
+    it('blocks localhost with trailing dot', async () => {
+      expect(await isBlocked('https://localhost./')).toBe(true);
+    });
+    it('blocks *.localhost subdomains', async () => {
+      expect(await isBlocked('https://sub.localhost/')).toBe(true);
+    });
+    it('blocks cloud metadata hostnames with trailing dots or subdomains', async () => {
+      expect(await isBlocked('https://metadata.google.internal./')).toBe(true);
+      expect(await isBlocked('https://metadata.goog./')).toBe(true);
+      expect(await isBlocked('https://sub.metadata.goog/')).toBe(true);
+    });
+    it('blocks 0.0.0.0/8 and IPv4-mapped 0.0.0.1', async () => {
+      expect(await isBlocked('https://0.0.0.1/')).toBe(true);
+      expect(await isBlocked('https://[::ffff:0:1]/')).toBe(true);
+    });
+    it('blocks NAT64 and local NAT64 IPv6 addresses', async () => {
+      expect(await isBlocked('https://[64:ff9b::169.254.169.254]/')).toBe(true);
+      expect(await isBlocked('https://[64:ff9b:1::1]/')).toBe(true);
+    });
+    it('blocks 6to4 embedded internal IPv4 addresses', async () => {
+      expect(await isBlocked('https://[2002:a9fe:a9fe::]/')).toBe(true);
+    });
+    it('blocks IPv4-compatible embedded internal IPv4 addresses', async () => {
+      expect(await isBlocked('https://[::169.254.169.254]/')).toBe(true);
+    });
+    it('blocks multicast and reserved IP ranges', async () => {
+      expect(await isBlocked('https://224.0.0.1/')).toBe(true);
+      expect(await isBlocked('https://[ff02::1]/')).toBe(true);
+      expect(await isBlocked('https://240.0.0.1/')).toBe(true);
+    });
   });
 
   describe('discovery requests do not follow redirects', () => {

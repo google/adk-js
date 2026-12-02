@@ -6,6 +6,12 @@
 
 import {z} from 'zod';
 import {logger} from '../../utils/logger.js';
+import {
+  isIpAddress,
+  isLocalhostHostname,
+  isNonGlobalAddress,
+  normalizeHost,
+} from '../../utils/ssrf_guard.js';
 
 /**
  * Represents the OAuth2 authorization server metadata per RFC8414.
@@ -207,49 +213,29 @@ export function validateDiscoveryUrl(urlStr: string): boolean {
       return false;
     }
 
-    const host = normaliseHostname(url.hostname.toLowerCase());
+    const bareHost = normalizeHost(url.hostname)
+      .replace(/\.+$/, '')
+      .toLowerCase();
 
-    // Block localhost, cloud metadata, and common private IP ranges
     if (
-      host === 'localhost' ||
-      host === 'metadata.google.internal' ||
-      host === 'metadata.goog' ||
-      host.startsWith('127.') ||
-      host === '[::1]' ||
-      host === '[::]' ||
-      host === '0.0.0.0' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.')
+      !bareHost ||
+      isLocalhostHostname(bareHost) ||
+      bareHost === 'metadata.google.internal' ||
+      bareHost === 'metadata.goog' ||
+      bareHost.endsWith('.metadata.goog')
     ) {
-      logger.warn(`Unsafe host for discovery URL: ${host}`);
+      logger.warn(`Unsafe host for discovery URL: ${bareHost}`);
       return false;
     }
 
-    // Check for 172.16.x.x - 172.31.x.x
-    const match = host.match(/^172\.(\d+)\./);
-    if (match) {
-      const secondOctet = parseInt(match[1], 10);
-      if (secondOctet >= 16 && secondOctet <= 31) {
-        logger.warn(`Unsafe host for discovery URL: ${host}`);
-        return false;
-      }
-    }
-
-    // RFC 6598: CGNAT shared space 100.64.0.0/10
-    const cgnatMatch = host.match(/^100\.(\d+)\./);
-    if (cgnatMatch) {
-      const secondOctet = parseInt(cgnatMatch[1], 10);
-      if (secondOctet >= 64 && secondOctet <= 127) {
-        logger.warn(`Unsafe host for discovery URL: ${host}`);
-        return false;
-      }
-    }
-    // Block IPv6 ULA (fc00::/7) and link-local (fe80::/10).
-    if (/^\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/i.test(url.hostname)) {
-      logger.warn(`Unsafe host for discovery URL: ${url.hostname}`);
+    if (
+      (isIpAddress(bareHost) || url.hostname.startsWith('[')) &&
+      isNonGlobalAddress(bareHost)
+    ) {
+      logger.warn(`Unsafe host for discovery URL: ${bareHost}`);
       return false;
     }
+
     return true;
   } catch (e) {
     logger.warn(`Failed to parse URL for validation ${urlStr}: ${e}`);
