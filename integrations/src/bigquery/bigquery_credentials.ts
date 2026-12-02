@@ -13,7 +13,9 @@ import {
 } from '@google/adk';
 
 /**
- * State key used to cache serialized BigQuery OAuth credentials in session state.
+ * ADK-internal state key used to cache serialized BigQuery OAuth credentials in
+ * session state. Prefixed with `__adk_internal_` so caller session ingress
+ * cannot pre-seed it and `publicSession`/`publicEvent` redact it on egress.
  */
 export const BIGQUERY_TOKEN_CACHE_KEY = internalStateKey(
   'bigquery_token_cache',
@@ -576,6 +578,9 @@ export interface BigQueryCredentialsConfigOptions {
   /**
    * Session state key holding an external OAuth2 access token. Mutually
    * exclusive with `credentials`, `clientId`, `clientSecret`, and `scopes`.
+   *
+   * Security: Applications accepting untrusted `stateDelta` or initial session
+   * state must populate this key server-side rather than from caller input.
    */
   externalAccessTokenKey?: string;
 
@@ -630,6 +635,9 @@ export class BigQueryCredentialsConfig {
 
   /**
    * Session state key from which to read an external access token.
+   *
+   * Security: Applications accepting untrusted `stateDelta` or initial session
+   * state must populate this key server-side rather than from caller input.
    */
   externalAccessTokenKey?: string;
 

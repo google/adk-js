@@ -28,6 +28,7 @@ import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {z} from 'zod/v4';
+import {deriveChildAppName} from '../../src/tools/agent_tool.js';
 
 vi.mock('../../src/runner/runner.js', async (importOriginal) => {
   const actual =
@@ -57,7 +58,7 @@ describe('AgentTool', () => {
 
     const session = createSession({
       id: 'parent-session',
-      appName: 'sub-agent',
+      appName: 'parent-app',
       userId: 'parent-user',
     });
 
@@ -103,7 +104,7 @@ describe('AgentTool', () => {
 
     expect(mockSessionService.getOrCreateSession).toHaveBeenCalledWith(
       expect.objectContaining({
-        appName: 'sub-agent',
+        appName: deriveChildAppName('parent-app', 'sub-agent'),
         userId: 'parent-user',
         sessionId: 'parent-session',
       }),
@@ -469,7 +470,7 @@ describe('AgentTool', () => {
 
     const session = createSession({
       id: 'parent-session',
-      appName: 'sub-agent',
+      appName: 'parent-app',
       userId: 'parent-user',
       state: {
         normalKey: 'parentValue',
@@ -510,7 +511,7 @@ describe('AgentTool', () => {
     });
 
     const subAgentSession = await mockSessionService.getSession({
-      appName: 'sub-agent',
+      appName: deriveChildAppName('parent-app', 'sub-agent'),
       userId: 'parent-user',
       sessionId: 'parent-session',
     });
@@ -758,7 +759,7 @@ describe('AgentTool', () => {
       const sessionService = new InMemorySessionService();
       const session = createSession({
         id: 'parent-session',
-        appName: 'tool_agent',
+        appName: 'parent-app',
         userId: 'parent-user',
         state: {state_1: 'state1_value'},
       });
@@ -773,7 +774,7 @@ describe('AgentTool', () => {
 
       const mockRunAsync = async function* () {
         const subSession = await sessionService.getSession({
-          appName: 'tool_agent',
+          appName: deriveChildAppName('parent-app', 'tool_agent'),
           userId: 'parent-user',
           sessionId: 'parent-session',
         });

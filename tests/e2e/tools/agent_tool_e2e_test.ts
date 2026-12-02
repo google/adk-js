@@ -31,11 +31,16 @@ describe('E2E AgentTool State Filtering', () => {
   it.skipIf(!hasAKey)(
     'should not propagate temp state keys from parent to sub-agent session',
     async () => {
+      let capturedChildAppName: string | undefined;
       const subAgent = new LlmAgent({
         name: 'sub_agent',
         description: 'A sub-agent helper.',
         instruction: 'You are a helpful assistant. Just say hello.',
         model: 'gemini-2.5-flash',
+        beforeAgentCallback: (context) => {
+          capturedChildAppName = context.invocationContext.session.appName;
+          return undefined;
+        },
       });
 
       const parentAgent = new LlmAgent({
@@ -69,8 +74,14 @@ describe('E2E AgentTool State Filtering', () => {
         // Let it run
       }
 
+      if (!capturedChildAppName) {
+        throw new Error('Expected capturedChildAppName to be set');
+      }
+      expect(capturedChildAppName).not.toBe('e2e_agent_tool_test');
+      expect(capturedChildAppName).not.toBe('sub_agent');
+
       const subAgentSession = await runner.sessionService.getSession({
-        appName: 'sub_agent',
+        appName: capturedChildAppName,
         userId: 'test_user',
         sessionId: session.id,
       });

@@ -673,6 +673,60 @@ describe('DebugLoggingPlugin', () => {
       expect(state['key1']).toBe('value1');
     });
 
+    it('redacts __adk_internal_* keys in serialized payloads including JSON-encoded token caches', async () => {
+      const bqTokenCache = JSON.stringify({
+        token: SENTINEL_ACCESS_TOKEN,
+        refresh_token: SENTINEL_REFRESH_TOKEN,
+        client_secret: SENTINEL_CLIENT_SECRET,
+      });
+      const payload = {
+        publicKey: 'visible',
+        __adk_internal_bigquery_token_cache: bqTokenCache,
+        'user:__adk_internal_cred_oauth': createOAuthCredential(),
+        'app:__adk_internal_flag': 'internal-secret',
+      };
+
+      const plugin = new DebugLoggingPlugin({outputPath: debugOutputFile});
+      const serialized = plugin.safeSerialize(payload) as Record<
+        string,
+        unknown
+      >;
+      expect(serialized).toEqual({
+        publicKey: 'visible',
+        __adk_internal_bigquery_token_cache: '[REDACTED]',
+        'user:__adk_internal_cred_oauth': '[REDACTED]',
+        'app:__adk_internal_flag': '[REDACTED]',
+      });
+
+      await plugin.beforeRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+      const mockTool = {name: 'probeTool'} as unknown as BaseTool;
+      await plugin.beforeToolCallback({
+        tool: mockTool,
+        toolArgs: payload,
+        toolContext: mockToolContext,
+      });
+      await plugin.afterToolCallback({
+        tool: mockTool,
+        toolArgs: {ok: true},
+        toolContext: mockToolContext,
+        result: {
+          __adk_internal_bigquery_token_cache: bqTokenCache,
+          publicCounter: 1,
+        },
+      });
+      await plugin.afterRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+
+      const raw = fs.readFileSync(debugOutputFile, 'utf-8');
+      expect(raw).not.toContain(SENTINEL_ACCESS_TOKEN);
+      expect(raw).not.toContain(SENTINEL_REFRESH_TOKEN);
+      expect(raw).not.toContain(SENTINEL_CLIENT_SECRET);
+      expect(raw).not.toContain('internal-secret');
+    });
+
     it('redacts credential objects nested under arbitrary keys or containers', () => {
       const plugin = new DebugLoggingPlugin();
       const result = plugin.safeSerialize({
@@ -696,6 +750,10 @@ describe('DebugLoggingPlugin', () => {
           'X-Api-Key': SENTINEL_CLIENT_SECRET,
           'Proxy-Authorization': SENTINEL_ACCESS_TOKEN,
           'Content-Type': 'application/json',
+        },
+        httpAuth: {
+          additionalHeaders: {'X-Api-Key': SENTINEL_CLIENT_SECRET},
+          additional_headers: {'X-Api-Key': SENTINEL_ACCESS_TOKEN},
         },
         oauth2: {
           auth_code: SENTINEL_AUTH_CODE,
@@ -723,6 +781,10 @@ describe('DebugLoggingPlugin', () => {
         'X-Api-Key': '[REDACTED]',
         'Proxy-Authorization': '[REDACTED]',
         'Content-Type': 'application/json',
+      });
+      expect(result['httpAuth']).toEqual({
+        additionalHeaders: '[REDACTED]',
+        additional_headers: '[REDACTED]',
       });
       expect(result['oauth2']).toEqual({
         auth_code: '[REDACTED]',
@@ -774,6 +836,43 @@ describe('DebugLoggingPlugin', () => {
       const serialized = JSON.stringify(plugin.safeSerialize(deep));
       expect(serialized).toContain('<dict ...>');
       expect(serialized).not.toContain(SENTINEL_CLIENT_SECRET);
+    });
+
+    it('preserves own __proto__ keys in objects and Maps without re-parenting the serialized output', () => {
+      const plugin = new DebugLoggingPlugin();
+      const objInput = JSON.parse(
+        '{"__proto__":{"polluted":true,"access_token":"secret-tok"},"ok":1}',
+      ) as Record<string, unknown>;
+      const serializedObj = plugin.safeSerialize(objInput) as Record<
+        string,
+        unknown
+      >;
+
+      expect(Object.getPrototypeOf(serializedObj)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedObj, '__proto__')).toBe(true);
+      expect(serializedObj['polluted']).toBeUndefined();
+      expect(serializedObj['__proto__']).toEqual({
+        polluted: true,
+        access_token: '[REDACTED]',
+      });
+      expect(serializedObj['ok']).toBe(1);
+
+      const mapInput = new Map<string, unknown>([
+        ['__proto__', {polluted: true, api_key: 'map-secret'}],
+        ['ok', 2],
+      ]);
+      const serializedMap = plugin.safeSerialize(mapInput) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(serializedMap)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedMap, '__proto__')).toBe(true);
+      expect(serializedMap['polluted']).toBeUndefined();
+      expect(serializedMap['__proto__']).toEqual({
+        polluted: true,
+        api_key: '[REDACTED]',
+      });
+      expect(serializedMap['ok']).toBe(2);
     });
 
     it.skipIf(process.platform === 'win32')(

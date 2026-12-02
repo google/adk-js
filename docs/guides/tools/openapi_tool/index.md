@@ -225,10 +225,10 @@ HTTP error responses (`status >= 400`) are returned to the model as error
 objects rather than thrown as exceptions, whereas `fetch` transport rejections
 (such as DNS or connection failures) propagate as errors:
 
-| Outcome                     | Behavior                                                                 |
-| :-------------------------- | :----------------------------------------------------------------------- |
-| HTTP status `>= 400`        | Returns `{error: 'Tool <name> execution failed. … <errorDetails>'}`      |
-| A `fetch` transport failure | Rejects and propagates the error to the caller                           |
+| Outcome                     | Behavior                                                            |
+| :-------------------------- | :------------------------------------------------------------------ |
+| HTTP status `>= 400`        | Returns `{error: 'Tool <name> execution failed. … <errorDetails>'}` |
+| A `fetch` transport failure | Rejects and propagates the error to the caller                      |
 
 Returning HTTP `>= 400` failures as objects is deliberate. The model is the
 caller, and it can act on a failure it can read: correct an argument, try
@@ -336,7 +336,7 @@ exchanged HTTP bearer credential instead. The cache key is derived from both
 the scheme and the credential:
 
 ```
-${scheme.type}_${hash(scheme)}_${credential.authType}_${hash(credential)}_existing_exchanged_credential
+__adk_internal_tool_cred_${scheme.type}_${hash(scheme)}_${credential.authType}_${hash(credential)}_existing_exchanged_credential
 ```
 
 Both operands are in it because either alone collides: two `apiKey` schemes

@@ -19,13 +19,35 @@ import {ToolConfirmation} from '../tools/tool_confirmation.js';
 import {InvocationContext} from './invocation_context.js';
 import {ReadonlyContext} from './readonly_context.js';
 
-function defineOwnProperty(target: object, key: string, value: unknown): void {
-  Object.defineProperty(target, key, {
+/**
+ * Defines `key` as an own enumerable data property on `record`, avoiding
+ * `Object.prototype` mutation when `key` is `'__proto__'`.
+ */
+function defineOwnProperty<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(record, key, {
     value,
     writable: true,
     enumerable: true,
     configurable: true,
   });
+}
+
+/**
+ * Normalizes a resume-inputs record onto a null-prototype object while
+ * preserving reference identity when it already has a null prototype.
+ */
+function toNullProtoRecord(record: ResumeInputs | undefined): ResumeInputs {
+  if (!record) {
+    return Object.create(null);
+  }
+  if (Object.getPrototypeOf(record) === null) {
+    return record;
+  }
+  return Object.assign(Object.create(null), record);
 }
 
 /**
@@ -78,7 +100,7 @@ export class Context extends ReadonlyContext {
     );
     this.functionCallId = options.functionCallId;
     this.toolConfirmation = options.toolConfirmation;
-    this.resumeInputs = options.resumeInputs ?? {};
+    this.resumeInputs = toNullProtoRecord(options.resumeInputs);
     this.abortSignal = options.invocationContext.abortSignal;
   }
 

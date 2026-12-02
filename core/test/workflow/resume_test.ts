@@ -763,7 +763,7 @@ describe('Phase 5b — HITL resume via the Runner', () => {
     }
 
     expect(runs).toBe(2);
-    expect(observedProtos).toEqual([Object.prototype, Object.prototype]);
+    expect(observedProtos).toEqual([null, null]);
     expect(events.some((e) => e.output === 'second')).toBe(true);
 
     runs = 0;
