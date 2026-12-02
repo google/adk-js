@@ -88,7 +88,6 @@ export interface AgentExecutorConfig {
  * AgentExecutor invokes an ADK agent and translates session events to A2A events.
  */
 export class A2AAgentExecutor implements AgentExecutor {
-  private agentPartialArtifactIdsMap: Record<string, string> = {};
   private runnerPromise?: Promise<Runner>;
   private warnedUnauthenticatedUserName = false;
 
@@ -168,6 +167,7 @@ export class A2AAgentExecutor implements AgentExecutor {
       );
 
       const adkEvents: AdkEvent[] = [];
+      const partialArtifactIds = new Map<string, string>();
       for await (const adkEvent of adkRunner.runAsync({
         userId,
         sessionId,
@@ -183,10 +183,11 @@ export class A2AAgentExecutor implements AgentExecutor {
       })) {
         adkEvents.push(adkEvent);
 
-        const a2aEvent = this.convertAdkEventToA2AEvent(
+        const a2aEvent = convertAdkEventToA2AEvent({
           adkEvent,
           executorContext,
-        );
+          partialArtifactIds,
+        });
         if (!a2aEvent) {
           continue;
         }
@@ -259,40 +260,6 @@ export class A2AAgentExecutor implements AgentExecutor {
     );
   }
 
-  private convertAdkEventToA2AEvent(
-    adkEvent: AdkEvent,
-    executorContext: ExecutorContext,
-  ): TaskArtifactUpdateEvent | undefined {
-    const a2aParts = toA2AParts(
-      adkEvent.content?.parts,
-      adkEvent.longRunningToolIds,
-    );
-    if (a2aParts.length === 0) {
-      return undefined;
-    }
-
-    const artifactId =
-      this.agentPartialArtifactIdsMap[adkEvent.author!] || randomUUID();
-
-    const a2aEvent = createTaskArtifactUpdateEvent({
-      taskId: executorContext.requestContext.taskId,
-      contextId: executorContext.requestContext.contextId,
-      artifactId,
-      parts: a2aParts,
-      metadata: getA2AEventMetadata(adkEvent, executorContext),
-      append: adkEvent.partial,
-      lastChunk: !adkEvent.partial,
-    });
-
-    if (adkEvent.partial) {
-      this.agentPartialArtifactIdsMap[adkEvent.author!] = artifactId;
-    } else {
-      delete this.agentPartialArtifactIdsMap[adkEvent.author!];
-    }
-
-    return a2aEvent;
-  }
-
   /**
    * Writes the final status event to the queue.
    */
@@ -315,6 +282,45 @@ export class A2AAgentExecutor implements AgentExecutor {
 
     eventBus.publish(event);
   }
+}
+
+function convertAdkEventToA2AEvent({
+  adkEvent,
+  executorContext,
+  partialArtifactIds,
+}: {
+  adkEvent: AdkEvent;
+  executorContext: ExecutorContext;
+  partialArtifactIds: Map<string, string>;
+}): TaskArtifactUpdateEvent | undefined {
+  const a2aParts = toA2AParts(
+    adkEvent.content?.parts,
+    adkEvent.longRunningToolIds,
+  );
+  if (a2aParts.length === 0) {
+    return undefined;
+  }
+
+  const author = adkEvent.author ?? '';
+  const artifactId = partialArtifactIds.get(author) ?? randomUUID();
+
+  const a2aEvent = createTaskArtifactUpdateEvent({
+    taskId: executorContext.requestContext.taskId,
+    contextId: executorContext.requestContext.contextId,
+    artifactId,
+    parts: a2aParts,
+    metadata: getA2AEventMetadata(adkEvent, executorContext),
+    append: adkEvent.partial,
+    lastChunk: !adkEvent.partial,
+  });
+
+  if (adkEvent.partial) {
+    partialArtifactIds.set(author, artifactId);
+  } else {
+    partialArtifactIds.delete(author);
+  }
+
+  return a2aEvent;
 }
 
 /**

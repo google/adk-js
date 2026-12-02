@@ -433,6 +433,16 @@ export type {
   ListSessionsResponse,
 } from './sessions/base_session_service.js';
 export {InMemorySessionService} from './sessions/in_memory_session_service.js';
+export {
+  INTERNAL_STATE_PREFIX,
+  assertCallerAllowedStateKeys,
+  internalStateKey,
+  isCallerAllowedStateKey,
+  isInternalStateKey,
+  publicState,
+  tempInternalStateKey,
+  withoutInternalState,
+} from './sessions/internal_state.js';
 export {createSession} from './sessions/session.js';
 export type {CompositeSessionKey, Session} from './sessions/session.js';
 export {
@@ -582,6 +592,7 @@ export type {
 export {AsyncQueue} from './utils/async_queue.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
+export {Aclosing, isAclosing} from './utils/context_utils.js';
 export {toGeminiSchema} from './utils/gemini_schema_util.js';
 export type {MCPToolSchema} from './utils/gemini_schema_util.js';
 export {genaiSchemaToJsonSchema} from './utils/genai_schema_to_json.js';

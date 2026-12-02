@@ -15,11 +15,13 @@ import {
   type Event,
   FunctionTool,
   InMemoryRunner,
+  internalStateKey,
   type InvocationContext,
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
   LongRunningFunctionTool,
+  tempInternalStateKey,
 } from '@google/adk';
 import {FinishReason} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -996,5 +998,59 @@ describe('workflow node observations', () => {
     expect(() => makePlugin({maxObservationSummariesPerSegment: 0})).toThrow(
       RangeError,
     );
+  });
+
+  it('omits ADK-internal state keys from STATE_DELTA and session_metadata rows', async () => {
+    const {plugin, invocationContext} = await primedPlugin({
+      logSessionMetadata: true,
+    });
+    invocationContext.session.state = {
+      publicKey: 'ok',
+      [internalStateKey('tokenCache')]: 'secret-session',
+      [`app:${internalStateKey('app')}`]: 'secret-app',
+    };
+
+    await plugin.beforeRunCallback({invocationContext});
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'weather_agent',
+        actions: {
+          stateDelta: {
+            [internalStateKey('only')]: 'secret-delta',
+            [`user:${internalStateKey('userOnly')}`]: 'secret-user',
+          },
+          artifactDelta: {},
+          requestedAuthConfigs: {},
+          requestedToolConfirmations: {},
+        },
+      }),
+    });
+    await plugin.onEventCallback({
+      invocationContext,
+      event: createEvent({
+        author: 'weather_agent',
+        actions: {
+          stateDelta: {
+            [tempInternalStateKey('mixedTemp')]: 'secret-temp',
+            city: 'Bergen',
+          },
+          artifactDelta: {},
+          requestedAuthConfigs: {},
+          requestedToolConfirmations: {},
+        },
+      }),
+    });
+    await plugin.flush();
+    await plugin.shutdown();
+
+    const stateDeltaRows = rowsOf('STATE_DELTA');
+    expect(stateDeltaRows).toHaveLength(1);
+    const attrs = json(stateDeltaRows[0], 'attributes') as {
+      state_delta: Record<string, unknown>;
+      session_metadata: {state?: Record<string, unknown>};
+    };
+    expect(attrs.state_delta).toEqual({city: 'Bergen'});
+    expect(attrs.session_metadata.state).toEqual({publicKey: 'ok'});
   });
 });

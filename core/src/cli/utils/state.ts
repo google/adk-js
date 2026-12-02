@@ -6,6 +6,7 @@
 
 import {BaseAgent, isBaseAgent} from '../../agents/base_agent.js';
 import {isLlmAgent} from '../../agents/llm_agent.js';
+import {isInternalStateKey} from '../../sessions/internal_state.js';
 import {BaseNode} from '../../workflow/base_node.js';
 import {isParallelWorker} from '../../workflow/nodes/parallel_worker.js';
 import {isWorkflow} from '../../workflow/workflow.js';
@@ -44,7 +45,7 @@ function populateEmptyState(
     const matches = node.instruction.matchAll(/\{([\w]+)\}/g);
     for (const match of matches) {
       const key = match[1];
-      if (key !== '__proto__') {
+      if (key !== '__proto__' && !isInternalStateKey(key)) {
         allState[key] = '';
       }
     }
@@ -69,7 +70,7 @@ export function createEmptyState(
   populateEmptyState(agent, allState, new Set());
   if (initializedStates) {
     for (const [key, value] of Object.entries(initializedStates)) {
-      if (key !== '__proto__') {
+      if (key !== '__proto__' && !isInternalStateKey(key)) {
         allState[key] = value;
       }
     }

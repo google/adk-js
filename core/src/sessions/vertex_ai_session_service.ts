@@ -44,6 +44,7 @@ import {
   ListSessionsResponse,
   trimTempState,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
@@ -223,7 +224,10 @@ export class VertexAiSessionService extends BaseSessionService {
     }
 
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const filteredState = state ? trimTempState(state) : undefined;
+    const cleanedState = withoutInternalState(state);
+    const filteredState = cleanedState
+      ? trimTempState(cleanedState)
+      : undefined;
     let apiResponse = await this.sessions.createInternal({
       name: `reasoningEngines/${reasoningEngineId}`,
       userId: userId,

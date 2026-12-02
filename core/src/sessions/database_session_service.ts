@@ -27,9 +27,11 @@ import {
   trimTempDeltaState,
   upsertSessionEvent,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 import {StaleSessionError} from './stale_session_error.js';
 import {State} from './state.js';
+import {carryDeltaStamps} from './state_write_order.js';
 
 type SchemaModule = typeof import('./db/schema.js');
 type OperationsModule = typeof import('./db/operations.js');
@@ -214,6 +216,103 @@ function formatDateTime(dateOrEpochMs: Date | number): string {
   return date.toISOString().replace('T', ' ').replace('Z', '');
 }
 
+function createEmptyStateMap(): Record<string, unknown> {
+  return Object.create(null);
+}
+
+function isPlainStateRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function asPlainStateRecord(value: unknown): Record<string, unknown> {
+  return isPlainStateRecord(value) ? value : createEmptyStateMap();
+}
+
+function isUnsafeStorageKey(key: string): boolean {
+  return (
+    key === '__proto__' ||
+    key === `${State.APP_PREFIX}__proto__` ||
+    key === `${State.USER_PREFIX}__proto__`
+  );
+}
+
+interface ExtractedStateDeltas {
+  appDelta: Record<string, unknown>;
+  userDelta: Record<string, unknown>;
+  sessionDelta: Record<string, unknown>;
+}
+
+function extractStateDeltas(state: unknown): ExtractedStateDeltas {
+  const appDelta = createEmptyStateMap();
+  const userDelta = createEmptyStateMap();
+  const sessionDelta = createEmptyStateMap();
+
+  if (!isPlainStateRecord(state)) {
+    return {appDelta, userDelta, sessionDelta};
+  }
+
+  for (const [key, value] of Object.entries(state)) {
+    if (key.startsWith(State.APP_PREFIX)) {
+      const stripped = key.slice(State.APP_PREFIX.length);
+      if (stripped !== '__proto__') {
+        appDelta[stripped] = value;
+      }
+    } else if (key.startsWith(State.USER_PREFIX)) {
+      const stripped = key.slice(State.USER_PREFIX.length);
+      if (stripped !== '__proto__') {
+        userDelta[stripped] = value;
+      }
+    } else if (!key.startsWith(State.TEMP_PREFIX) && key !== '__proto__') {
+      sessionDelta[key] = value;
+    }
+  }
+
+  return {appDelta, userDelta, sessionDelta};
+}
+
+function mergeStateMaps(
+  base: unknown,
+  delta: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = createEmptyStateMap();
+  if (isPlainStateRecord(base)) {
+    for (const [key, value] of Object.entries(base)) {
+      if (key !== '__proto__') {
+        merged[key] = value;
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(delta)) {
+    if (key !== '__proto__') {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+function stripUnsafeStorageDelta(event: Event): Event {
+  const stateDelta = event.actions?.stateDelta;
+  if (!isPlainStateRecord(stateDelta)) {
+    return event;
+  }
+  if (!Object.keys(stateDelta).some(isUnsafeStorageKey)) {
+    return event;
+  }
+  const cleanedDelta = createEmptyStateMap();
+  for (const [key, value] of Object.entries(stateDelta)) {
+    if (!isUnsafeStorageKey(key)) {
+      cleanedDelta[key] = value;
+    }
+  }
+  carryDeltaStamps(stateDelta, cleanedDelta);
+  event.actions.stateDelta = cleanedDelta;
+  return event;
+}
+
 /**
  * Options for configuring {@link DatabaseSessionService}.
  */
@@ -340,7 +439,7 @@ export class DatabaseSessionService extends BaseSessionService {
     if (!appStateModel) {
       appStateModel = em.create(StorageAppState, {
         appName,
-        state: {},
+        state: createEmptyStateMap(),
         updateTime: now,
       });
       em.persist(appStateModel);
@@ -351,32 +450,26 @@ export class DatabaseSessionService extends BaseSessionService {
       userStateModel = em.create(StorageUserState, {
         appName,
         userId,
-        state: {},
+        state: createEmptyStateMap(),
       });
       em.persist(userStateModel);
     }
 
-    const appStateDelta: Record<string, unknown> = {};
-    const userStateDelta: Record<string, unknown> = {};
-    const sessionState: Record<string, unknown> = {};
-
-    if (state) {
-      for (const [key, value] of Object.entries(state)) {
-        if (key.startsWith(State.APP_PREFIX)) {
-          appStateDelta[key.replace(State.APP_PREFIX, '')] = value;
-        } else if (key.startsWith(State.USER_PREFIX)) {
-          userStateDelta[key.replace(State.USER_PREFIX, '')] = value;
-        } else if (!key.startsWith(State.TEMP_PREFIX)) {
-          sessionState[key] = value;
-        }
-      }
-    }
+    const cleanedState = withoutInternalState(state);
+    const {
+      appDelta: appStateDelta,
+      userDelta: userStateDelta,
+      sessionDelta: sessionState,
+    } = extractStateDeltas(cleanedState);
 
     if (Object.keys(appStateDelta).length > 0) {
-      appStateModel.state = {...appStateModel.state, ...appStateDelta};
+      appStateModel.state = mergeStateMaps(appStateModel.state, appStateDelta);
     }
     if (Object.keys(userStateDelta).length > 0) {
-      userStateModel.state = {...userStateModel.state, ...userStateDelta};
+      userStateModel.state = mergeStateMaps(
+        userStateModel.state,
+        userStateDelta,
+      );
     }
 
     const storageSession = em.create(StorageSession, {
@@ -392,8 +485,8 @@ export class DatabaseSessionService extends BaseSessionService {
     await em.flush();
 
     const mergedState = mergeStates(
-      appStateModel.state,
-      userStateModel.state,
+      asPlainStateRecord(appStateModel.state),
+      asPlainStateRecord(userStateModel.state),
       sessionState,
     );
 
@@ -460,9 +553,9 @@ export class DatabaseSessionService extends BaseSessionService {
     });
 
     const mergedState = mergeStates(
-      appStateModel?.state || {},
-      userStateModel?.state || {},
-      storageSession.state,
+      asPlainStateRecord(appStateModel?.state),
+      asPlainStateRecord(userStateModel?.state),
+      asPlainStateRecord(storageSession.state),
     );
 
     const session = createSession({
@@ -564,22 +657,30 @@ export class DatabaseSessionService extends BaseSessionService {
     }
 
     const appStateModel = await em.findOne(StorageAppState, {appName});
-    const appState = appStateModel?.state || {};
-    const userStateMap: Record<string, Record<string, unknown>> = {};
+    const appState = asPlainStateRecord(appStateModel?.state);
+    const userStateMap = new Map<string, Record<string, unknown>>();
 
     if (userId !== undefined) {
       const u = await em.findOne(StorageUserState, {appName, userId});
-      if (u) userStateMap[userId] = u.state;
+      if (u && isPlainStateRecord(u.state)) {
+        userStateMap.set(userId, u.state);
+      }
     } else {
       const allUserStates = await em.find(StorageUserState, {appName});
       for (const u of allUserStates) {
-        userStateMap[u.userId] = u.state;
+        if (isPlainStateRecord(u.state)) {
+          userStateMap.set(u.userId, u.state);
+        }
       }
     }
 
     const sessions = storageSessions.map((ss) => {
-      const uState = userStateMap[ss.userId] || {};
-      const merged = mergeStates(appState, uState, ss.state);
+      const uState = userStateMap.get(ss.userId) ?? createEmptyStateMap();
+      const merged = mergeStates(
+        appState,
+        uState,
+        asPlainStateRecord(ss.state),
+      );
       const session = createSession({
         id: ss.id,
         appName: ss.appName,
@@ -623,8 +724,8 @@ export class DatabaseSessionService extends BaseSessionService {
       return event;
     }
 
-    const stateDelta = event.actions?.stateDelta ?? {};
-    const trimmedEvent = trimTempDeltaState(event);
+    const stateDelta = event.actions?.stateDelta;
+    const trimmedEvent = stripUnsafeStorageDelta(trimTempDeltaState(event));
     let sessionWasStale = false;
 
     await em.transactional(async (txEm) => {
@@ -695,7 +796,7 @@ export class DatabaseSessionService extends BaseSessionService {
       if (!appStateModel) {
         appStateModel = txEm.create(StorageAppState, {
           appName: session.appName,
-          state: {},
+          state: createEmptyStateMap(),
           updateTime: new Date(),
         });
         txEm.persist(appStateModel);
@@ -709,34 +810,30 @@ export class DatabaseSessionService extends BaseSessionService {
         userStateModel = txEm.create(StorageUserState, {
           appName: session.appName,
           userId: session.userId,
-          state: {},
+          state: createEmptyStateMap(),
         });
         txEm.persist(userStateModel);
       }
 
-      if (event.actions && event.actions.stateDelta) {
-        const appDelta: Record<string, unknown> = {};
-        const userDelta: Record<string, unknown> = {};
-        const sessionDelta: Record<string, unknown> = {};
-
-        for (const [key, value] of Object.entries(event.actions.stateDelta)) {
-          if (key.startsWith(State.APP_PREFIX)) {
-            appDelta[key.replace(State.APP_PREFIX, '')] = value;
-          } else if (key.startsWith(State.USER_PREFIX)) {
-            userDelta[key.replace(State.USER_PREFIX, '')] = value;
-          } else if (!key.startsWith(State.TEMP_PREFIX)) {
-            sessionDelta[key] = value;
-          }
-        }
+      if (trimmedEvent.actions?.stateDelta) {
+        const {appDelta, userDelta, sessionDelta} = extractStateDeltas(
+          trimmedEvent.actions.stateDelta,
+        );
 
         if (Object.keys(appDelta).length > 0) {
-          appStateModel.state = {...appStateModel.state, ...appDelta};
+          appStateModel.state = mergeStateMaps(appStateModel.state, appDelta);
         }
         if (Object.keys(userDelta).length > 0) {
-          userStateModel.state = {...userStateModel.state, ...userDelta};
+          userStateModel.state = mergeStateMaps(
+            userStateModel.state,
+            userDelta,
+          );
         }
         if (Object.keys(sessionDelta).length > 0) {
-          storageSession.state = {...storageSession.state, ...sessionDelta};
+          storageSession.state = mergeStateMaps(
+            storageSession.state,
+            sessionDelta,
+          );
         }
       }
 
@@ -773,13 +870,16 @@ export class DatabaseSessionService extends BaseSessionService {
       txEm.persist([appStateModel, userStateModel, storageSession]);
 
       const newMergedState = mergeStates(
-        appStateModel.state,
-        userStateModel.state,
-        storageSession.state,
+        asPlainStateRecord(appStateModel.state),
+        asPlainStateRecord(userStateModel.state),
+        asPlainStateRecord(storageSession.state),
       );
       // temp: keys are never stored, but stay in the in-memory session for the
       // rest of the invocation: carry over earlier ones, then this event's
       for (const source of [session.state, stateDelta]) {
+        if (!isPlainStateRecord(source)) {
+          continue;
+        }
         for (const [key, value] of Object.entries(source)) {
           if (key.startsWith(State.TEMP_PREFIX)) {
             newMergedState[key] = value;

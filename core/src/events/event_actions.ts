@@ -13,6 +13,8 @@ import {
 } from '../sessions/state_write_order.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
 
+// BEGIN_GENERATED_CODE: EventActions
+// Do not edit, code generation overwrites it.
 /**
  * Represents the actions attached to an event.
  */
@@ -62,6 +64,7 @@ export interface EventActions {
    * call id.
    */
   requestedToolConfirmations: {[key: string]: ToolConfirmation};
+  // END_GENERATED_CODE: EventActions
 
   /**
    * Workflow: a serialized node/agent state snapshot used for resumable
