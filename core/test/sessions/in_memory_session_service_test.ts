@@ -10,6 +10,7 @@ import {
   State,
   createEvent,
   createEventActions,
+  mergeStates,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {isInMemoryConnectionString} from '../../src/sessions/in_memory_session_service.js';
@@ -101,6 +102,98 @@ describe('InMemorySessionService', () => {
       expect(session.state).toHaveProperty('normalKey', 'value');
       expect(session.state).not.toHaveProperty(`${State.TEMP_PREFIX}tempKey`);
     });
+
+    it('strips bare and scoped ADK-internal state keys while appendEvent preserves them', async () => {
+      const appName = 'test-app';
+      const userId = 'test-user';
+      const session = await service.createSession({
+        appName,
+        userId,
+        state: {
+          normalKey: 'kept',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(session.state).toEqual({normalKey: 'kept'});
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              __adk_internal_bare: 'from-adk',
+              'app:__adk_internal_app': 'app-from-adk',
+              'user:__adk_internal_user': 'user-from-adk',
+            },
+          }),
+        }),
+      });
+
+      const reloaded = await service.getSession({
+        appName,
+        userId,
+        sessionId: session.id,
+      });
+      expect(reloaded?.state).toEqual({
+        normalKey: 'kept',
+        __adk_internal_bare: 'from-adk',
+        'app:__adk_internal_app': 'app-from-adk',
+        'user:__adk_internal_user': 'user-from-adk',
+      });
+    });
+
+    it('shares initial app: and user: state while stripping internal scoped keys across sessions', async () => {
+      const appName = 'shared-internal-app';
+      const userId = 'shared-internal-user';
+      const first = await service.createSession({
+        appName,
+        userId,
+        state: {
+          'app:theme': 'dark',
+          'user:lang': 'en',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:ephemeral': 'dropped',
+        },
+      });
+
+      expect(first.state).toEqual({
+        'app:theme': 'dark',
+        'user:lang': 'en',
+      });
+
+      const next = await service.createSession({appName, userId});
+      expect(next.state).toEqual({
+        'app:theme': 'dark',
+        'user:lang': 'en',
+      });
+    });
+
+    it('returns a null-prototype session.state via mergeStates even when __proto__ is present', async () => {
+      const initial = JSON.parse(
+        '{"__proto__":{"isAdmin":true},"safe":"ok"}',
+      ) as Record<string, unknown>;
+      const session = await service.createSession({
+        appName: 'null-proto-app',
+        userId: 'u1',
+        state: initial,
+      });
+
+      expect(Object.getPrototypeOf(session.state)).toBeNull();
+      expect(session.state['isAdmin']).toBeUndefined();
+      expect(session.state['safe']).toBe('ok');
+
+      const merged = mergeStates({flag: true}, {pref: 'dark'}, initial);
+      expect(Object.getPrototypeOf(merged)).toBeNull();
+      expect(merged['isAdmin']).toBeUndefined();
+      expect(merged['app:flag']).toBe(true);
+      expect(merged['user:pref']).toBe('dark');
+    });
   });
 
   describe('getSession', () => {
@@ -114,10 +207,15 @@ describe('InMemorySessionService', () => {
     });
 
     it('returns the session if it exists', async () => {
+      const beforeCreate = Date.now();
       const createdSession = await service.createSession({
         appName: 'app',
         userId: 'user',
       });
+      expect(createdSession.lastUpdateTime).toBeGreaterThanOrEqual(
+        beforeCreate,
+      );
+      expect(createdSession.lastUpdateTime).toBeLessThanOrEqual(Date.now());
       const session = await service.getSession({
         appName: 'app',
         userId: 'user',
@@ -126,6 +224,49 @@ describe('InMemorySessionService', () => {
 
       expect(session).toBeDefined();
       expect(session?.id).toBe(createdSession.id);
+      expect(session?.lastUpdateTime).toBeGreaterThanOrEqual(beforeCreate);
+      expect(session?.lastUpdateTime).toBeLessThanOrEqual(Date.now());
+    });
+
+    it('isolates session events across users sharing the same sessionId', async () => {
+      const appName = 'my_app';
+      const sessionId = 'session11';
+      const user1Session = await service.createSession({
+        appName,
+        userId: 'user1',
+        sessionId,
+        state: {key11: 'value11'},
+      });
+      await service.createSession({
+        appName,
+        userId: 'malicious',
+        sessionId,
+      });
+
+      await service.appendEvent({
+        session: user1Session,
+        event: createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          timestamp: Date.now(),
+          content: {role: 'user', parts: [{text: 'text'}]},
+        }),
+      });
+
+      const ownerSession = await service.getSession({
+        appName,
+        userId: 'user1',
+        sessionId,
+      });
+      expect(ownerSession?.events).toHaveLength(1);
+
+      const otherUserSession = await service.getSession({
+        appName,
+        userId: 'malicious',
+        sessionId,
+      });
+      expect(otherUserSession).toBeDefined();
+      expect(otherUserSession?.events).toHaveLength(0);
     });
 
     it('respects numRecentEvents config', async () => {
@@ -297,6 +438,57 @@ describe('InMemorySessionService', () => {
 
       expect(response.sessions).toHaveLength(2);
       expect(response.sessions[0].events).toEqual([]);
+      expect(response.sessions[1].events).toEqual([]);
+    });
+
+    it('returns merged session, user, and app state on listed sessions', async () => {
+      const appName = 'app';
+      const userId = 'user';
+      const s1 = await service.createSession({
+        appName,
+        userId,
+        sessionId: 'session0',
+        state: {key: 'valuesession0'},
+      });
+      await service.appendEvent({
+        session: s1,
+        event: createEvent({
+          timestamp: 1000,
+          actions: createEventActions({
+            stateDelta: {
+              [`${State.APP_PREFIX}shared`]: 'appVal',
+              [`${State.USER_PREFIX}pref`]: 'userVal',
+            },
+          }),
+        }),
+      });
+      await service.createSession({
+        appName,
+        userId,
+        sessionId: 'session1',
+        state: {key: 'valuesession1'},
+      });
+
+      const response = await service.listSessions({
+        appName,
+        userId,
+        order: 'asc',
+      });
+
+      expect(response.sessions).toHaveLength(2);
+      expect(response.sessions[0].id).toBe('session0');
+      expect(response.sessions[0].state).toEqual({
+        key: 'valuesession0',
+        [`${State.APP_PREFIX}shared`]: 'appVal',
+        [`${State.USER_PREFIX}pref`]: 'userVal',
+      });
+      expect(response.sessions[0].events).toEqual([]);
+      expect(response.sessions[1].id).toBe('session1');
+      expect(response.sessions[1].state).toEqual({
+        key: 'valuesession1',
+        [`${State.APP_PREFIX}shared`]: 'appVal',
+        [`${State.USER_PREFIX}pref`]: 'userVal',
+      });
       expect(response.sessions[1].events).toEqual([]);
     });
 
@@ -1195,5 +1387,175 @@ describe('InMemorySessionService createSession session id', () => {
       sessionId: session.id,
     });
     expect(found?.id).toBe(session.id);
+  });
+});
+
+const initial = {
+  'app:theme': 'dark',
+  'user:language': 'en',
+  local: 'first',
+};
+
+async function seededService() {
+  const service = new InMemorySessionService();
+  const first = await service.createSession({
+    appName: 'app',
+    userId: 'user',
+    sessionId: 'first',
+    state: initial,
+  });
+  return {service, first};
+}
+
+describe('InMemorySessionService initial scoped state', () => {
+  it('shares initial app and user state with the next session of the user', async () => {
+    const {service} = await seededService();
+    const next = await service.createSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'second',
+    });
+    expect(next.state).toEqual({'app:theme': 'dark', 'user:language': 'en'});
+  });
+
+  it('shares only initial app state with another user', async () => {
+    const {service} = await seededService();
+    const next = await service.createSession({
+      appName: 'app',
+      userId: 'another-user',
+      sessionId: 'second',
+    });
+    expect(next.state).toEqual({'app:theme': 'dark'});
+  });
+
+  it('does not share initial state across applications', async () => {
+    const {service} = await seededService();
+    const next = await service.createSession({
+      appName: 'another-app',
+      userId: 'user',
+      sessionId: 'second',
+    });
+    expect(next.state).toEqual({});
+  });
+
+  it('stores only session-scoped initial keys in the session record', async () => {
+    const {service, first} = await seededService();
+    const stored = (
+      service as unknown as {
+        sessions: Record<string, Record<string, Record<string, Session>>>;
+      }
+    ).sessions[first.appName][first.userId][first.id];
+    expect(stored.state).toEqual({local: 'first'});
+  });
+
+  it('returns all initial state to its owning session', async () => {
+    const {first} = await seededService();
+    expect(first.state).toEqual(initial);
+    expect(first.events).toEqual([]);
+  });
+
+  it('continues sharing state written through appendEvent', async () => {
+    const service = new InMemorySessionService();
+    const first = await service.createSession({appName: 'app', userId: 'user'});
+    await service.appendEvent({
+      session: first,
+      event: createEvent({actions: createEventActions({stateDelta: initial})}),
+    });
+    const next = await service.createSession({appName: 'app', userId: 'user'});
+    expect(next.state).toEqual({'app:theme': 'dark', 'user:language': 'en'});
+  });
+
+  it('makes newly initialized keys visible when an earlier empty session is read', async () => {
+    const service = new InMemorySessionService();
+    const key = {appName: 'app', userId: 'user', sessionId: 'earlier'};
+    await service.createSession(key);
+    await service.createSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'initialized',
+      state: initial,
+    });
+    expect((await service.getSession(key))?.state).toEqual({
+      'app:theme': 'dark',
+      'user:language': 'en',
+    });
+  });
+
+  it('overwrites existing shared values with new initial values', async () => {
+    const service = new InMemorySessionService();
+    const first = await service.createSession({appName: 'app', userId: 'user'});
+    const existing = Object.fromEntries(
+      ['app:', 'user:'].flatMap((prefix) =>
+        [undefined, null, false, 0, '', 'existing'].map((value, index) => [
+          `${prefix}key${index}`,
+          value,
+        ]),
+      ),
+    );
+    await service.appendEvent({
+      session: first,
+      event: createEvent({actions: createEventActions({stateDelta: existing})}),
+    });
+    const key = {appName: 'app', userId: 'user', sessionId: 'conflicting'};
+    const conflicting = await service.createSession({
+      ...key,
+      state: Object.fromEntries(
+        Object.keys(existing).map((name) => [name, 'replacement']),
+      ),
+    });
+    const reread = await service.getSession(key);
+    const earlier = await service.getSession({
+      appName: first.appName,
+      userId: first.userId,
+      sessionId: first.id,
+    });
+    const next = await service.createSession({appName: 'app', userId: 'user'});
+    for (const state of [
+      conflicting.state,
+      reread!.state,
+      earlier!.state,
+      next.state,
+    ]) {
+      for (const name of Object.keys(existing)) {
+        expect(Object.hasOwn(state, name)).toBe(true);
+        expect(state[name]).toBe('replacement');
+      }
+    }
+  });
+
+  it('keeps event updates authoritative after initialization', async () => {
+    const {service, first} = await seededService();
+    await service.appendEvent({
+      session: first,
+      event: createEvent({
+        actions: createEventActions({
+          stateDelta: {'app:theme': 'light', 'user:language': 'fr'},
+        }),
+      }),
+    });
+    const loaded = await service.getSession({
+      appName: first.appName,
+      userId: first.userId,
+      sessionId: first.id,
+    });
+    expect(loaded?.state).toEqual({
+      'app:theme': 'light',
+      'user:language': 'fr',
+      local: 'first',
+    });
+    const next = await service.createSession({appName: 'app', userId: 'user'});
+    expect(next.state).toEqual({'app:theme': 'light', 'user:language': 'fr'});
+  });
+
+  it('filters temporary state while keeping local state in the owning session', async () => {
+    const service = new InMemorySessionService();
+    const first = await service.createSession({
+      appName: 'app',
+      userId: 'user',
+      state: {'temp:note': 'temporary', local: 'private'},
+    });
+    expect(first.state).toEqual({local: 'private'});
+    const next = await service.createSession({appName: 'app', userId: 'user'});
+    expect(next.state).toEqual({});
   });
 });

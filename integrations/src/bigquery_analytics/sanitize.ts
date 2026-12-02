@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {INTERNAL_STATE_PREFIX, isInternalStateKey, State} from '@google/adk';
 import {
   PythonJsonDepthError,
   pythonJsonDumps,
@@ -23,8 +24,13 @@ const SENSITIVE_KEYS: ReadonlySet<string> = new Set([
   'refresh_token',
   'id_token',
   'api_key',
+  'additional_headers',
+  'auth_code',
+  'auth_response_uri',
+  'code_verifier',
   'password',
   'private_key',
+  'private_key_id',
   'proxy_authorization',
   'google_access_id',
   'sig',
@@ -45,7 +51,7 @@ function escapeRegExp(text: string): string {
 }
 
 const SENSITIVE_TEXT_KEY_ALTERNATION = [...SENSITIVE_KEYS]
-  .map((key) => escapeRegExp(key).replaceAll('_', '[-_]'))
+  .map((key) => escapeRegExp(key).replaceAll('_', '[-_]?'))
   .sort((a, b) => b.length - a.length)
   .join('|');
 
@@ -53,20 +59,68 @@ const SENSITIVE_TEXT_KEY_ALTERNATION = [...SENSITIVE_KEYS]
 const PY_SPACE_CHARS = String.raw`\s\x1c-\x1f\x85`;
 const PY_SPACE = `[${PY_SPACE_CHARS}]`;
 
+const ESCAPED_INTERNAL_STATE_PREFIX = escapeRegExp(INTERNAL_STATE_PREFIX);
+const QUOTED_INTERNAL_OR_TEMP_KEY_SOURCE =
+  `"(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX}[^"\\\\\\r\\n]*"|` +
+  `'(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX}[^'\\\\\\r\\n]*'|` +
+  String.raw`"temp:[^"\\\r\n]*"|'temp:[^'\\\r\n]*'`;
+const UNQUOTED_STATE_KEY_CHAR_CLASS = 'A-Za-z0-9_./-';
+const UNQUOTED_STATE_KEY_SUFFIX = `(?:[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+(?::[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)+(?=${PY_SPACE}*=(?!=)${PY_SPACE}*(?:["'][^"'\\r\\n]|[^${PY_SPACE_CHARS},;}"'=])|:${PY_SPACE}+)|[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)`;
+const INTERNAL_STATE_TEXT_KEY_SOURCE = `(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX}${UNQUOTED_STATE_KEY_SUFFIX}`;
+const TEMP_STATE_TEXT_KEY_SOURCE = `temp:${UNQUOTED_STATE_KEY_SUFFIX}`;
+
+const KEY_SEPARATOR_SOURCE = `${PY_SPACE}*[:=](?!${PY_SPACE}*["']${PY_SPACE}*[,}\\]])${PY_SPACE}*`;
+const QUOTED_VALUE_BRANCHES = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\\\r\\n])*|'(?:\\\\.|[^'\\\\\\r\\n])*`;
+
+function optionallyQuotedKeySource(
+  keyAlternatives: string,
+  boundaryCharClass: string,
+): string {
+  return `(?:(?<![${boundaryCharClass}])["']?|(?<=[${boundaryCharClass}])["'])(?:${keyAlternatives})["']?`;
+}
+
+function buildSensitiveTextKeySource(
+  keyClause: string,
+  unquotedValuePattern: string,
+): string {
+  return `(?<prefix>${keyClause}${KEY_SEPARATOR_SOURCE})(?<value>${QUOTED_VALUE_BRANCHES}|${unquotedValuePattern})`;
+}
+
+// Match `auth_response_uri` / `authResponseUri` before `SENSITIVE_TEXT_KEY_SOURCE`
+// so unquoted OAuth callback URLs redact across `&` query parameters rather than
+// leaking `code=...` after `&`.
+const AUTH_RESPONSE_URI_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
+  optionallyQuotedKeySource(
+    '(?:(?:app|user):)?auth[-_]?response[-_]?uri',
+    'A-Za-z0-9_-',
+  ),
+  `[^${PY_SPACE_CHARS},;}"']+`,
+);
+
 // Unlike adk-python's pattern: a quote may open the key right after a word
 // character (`-H'x-api-key: v'`, `b'api_key=v'`); a separator directly followed
 // by a closing quote is a JSON label (`"Token: ", ...`), not a key; a quoted
 // value missing its closing quote runs to the end of the line; and an unquoted
 // value stops at quotes, so it never eats a JSON string's closing quote.
-const SENSITIVE_TEXT_KEY_SOURCE =
-  `(?<prefix>(?:(?<![A-Za-z0-9_-])["']?|(?<=[A-Za-z0-9_-])["'])(?:temp:[A-Za-z0-9_.-]+|${SENSITIVE_TEXT_KEY_ALTERNATION})["']?${PY_SPACE}*[:=](?!${PY_SPACE}*["']${PY_SPACE}*[,}\\]])${PY_SPACE}*)` +
-  `(?<value>"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\\\r\\n])*|'(?:\\\\.|[^'\\\\\\r\\n])*|[^${PY_SPACE_CHARS},;&}"']+)`;
+// Unquoted internal/temp keys align their negative lookbehind with the full
+// allowed key character class (`A-Za-z0-9_./-`) to avoid quadratic backtracking.
+const SENSITIVE_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
+  `(?:${QUOTED_INTERNAL_OR_TEMP_KEY_SOURCE}|${optionallyQuotedKeySource(
+    `${TEMP_STATE_TEXT_KEY_SOURCE}|${INTERNAL_STATE_TEXT_KEY_SOURCE}`,
+    UNQUOTED_STATE_KEY_CHAR_CLASS,
+  )}|${optionallyQuotedKeySource(
+    `(?:(?:app|user):)?(?:${SENSITIVE_TEXT_KEY_ALTERNATION})`,
+    'A-Za-z0-9_-',
+  )})`,
+  `[^${PY_SPACE_CHARS},;&}"']+`,
+);
 
 const AUTH_HEADER_SOURCE = String.raw`(?<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key)[ \t]*:[ \t]*)[^\r\n]*`;
 const BEARER_TOKEN_SOURCE = String.raw`(?<prefix>\bbearer${PY_SPACE}+)(?!of(?:${PY_SPACE}|$))[^${PY_SPACE_CHARS},;"'}]+`;
 const BASIC_TOKEN_SOURCE = String.raw`(?<prefix>\bbasic${PY_SPACE}+)(?<value>[A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])`;
 
 const MAX_BASIC_AUTH_TOKEN_CHARS = 16 * 1024;
+const MIN_CONTAINER_LOOKAHEAD_CHARS = 4096;
 const ASCII_HEX = /^[0-9a-fA-F]+$/;
 
 // Bounds that keep one sanitizer call from pinning the event loop or recursing
@@ -107,8 +161,23 @@ function truncateText(text: string, maxLen: number): string {
 }
 
 export function isSensitiveKey(key: string): boolean {
-  const normalized = key.toLowerCase().replaceAll('-', '_');
-  return SENSITIVE_KEYS.has(normalized) || normalized.startsWith('temp:');
+  if (isInternalStateKey(key)) {
+    return true;
+  }
+  let normalized = key
+    .replaceAll(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replaceAll(/([A-Z])([A-Z][a-z])/g, '$1_$2')
+    .toLowerCase()
+    .replaceAll('-', '_');
+  if (normalized.startsWith(State.TEMP_PREFIX)) {
+    return true;
+  }
+  if (normalized.startsWith(State.APP_PREFIX)) {
+    normalized = normalized.slice(State.APP_PREFIX.length);
+  } else if (normalized.startsWith(State.USER_PREFIX)) {
+    normalized = normalized.slice(State.USER_PREFIX.length);
+  }
+  return SENSITIVE_KEYS.has(normalized);
 }
 
 function defineKey<T extends PythonJsonValue>(
@@ -317,8 +386,165 @@ interface PatternRedaction {
   changed: boolean;
 }
 
+/**
+ * Finds the end index of a balanced `{...}` or `[...]` container value
+ * starting at `start`, failing closed to end-of-line (or end-of-text when an
+ * incomplete multi-line container crosses a line break, a quoted string
+ * contains a raw line break, or `budget` runs out) if unbalanced.
+ */
+function scanBalancedContainerEnd(
+  text: string,
+  start: number,
+  budget: Budget,
+): number {
+  const stack: Array<'}' | ']'> = [];
+  let inQuote: '"' | "'" | null = null;
+  let escaped = false;
+  let firstNewline = -1;
+
+  for (let i = start; i < text.length; i += 1) {
+    if (budget.remaining <= 0) {
+      return text.length;
+    }
+    budget.remaining -= 1;
+    const ch = text.charAt(i);
+    if (ch === '\r' || ch === '\n') {
+      if (firstNewline === -1) {
+        firstNewline = i;
+      }
+      if (inQuote !== null) {
+        return text.length;
+      }
+      continue;
+    }
+    if (inQuote !== null) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+    } else if (ch === '{') {
+      stack.push('}');
+    } else if (ch === '[') {
+      stack.push(']');
+    } else if (ch === '}' || ch === ']') {
+      if (stack.pop() !== ch) {
+        break;
+      }
+      if (stack.length === 0) {
+        return i + 1;
+      }
+    }
+  }
+
+  if (firstNewline === -1) {
+    return text.length;
+  }
+  const firstLineTail = text.slice(start + 1, firstNewline).trimEnd();
+  if (
+    firstLineTail === '' ||
+    firstLineTail.endsWith('{') ||
+    firstLineTail.endsWith('[') ||
+    firstLineTail.endsWith(',') ||
+    firstLineTail.endsWith(':')
+  ) {
+    return text.length;
+  }
+  return firstNewline;
+}
+
+function redactKeyValueMatches(text: string, source: string): string {
+  const pattern = new RegExp(source, 'gi');
+  const lookaheadBudget: Budget = {
+    remaining: Math.max(MIN_CONTAINER_LOOKAHEAD_CHARS, text.length * 2),
+  };
+  let result = '';
+  let lastIndex = 0;
+  let match = pattern.exec(text);
+  while (match !== null) {
+    const groups = match.groups;
+    const prefix =
+      groups !== undefined && typeof groups['prefix'] === 'string'
+        ? groups['prefix']
+        : '';
+    const value =
+      groups !== undefined && typeof groups['value'] === 'string'
+        ? groups['value']
+        : '';
+    const valueStart = match.index + prefix.length;
+    const firstChar = text.charAt(valueStart);
+    if (
+      (firstChar === '{' || firstChar === '[') &&
+      !text.startsWith(REDACTED, valueStart)
+    ) {
+      const containerEnd = scanBalancedContainerEnd(
+        text,
+        valueStart,
+        lookaheadBudget,
+      );
+      result += text.slice(lastIndex, valueStart) + REDACTED;
+      lastIndex = containerEnd;
+      pattern.lastIndex = containerEnd;
+      match = pattern.exec(text);
+      continue;
+    }
+    if (text.startsWith(REDACTED, valueStart)) {
+      const afterRedacted = valueStart + REDACTED.length;
+      const trailingChar = text.charAt(afterRedacted);
+      if (trailingChar === '{' || trailingChar === '[') {
+        const containerEnd = scanBalancedContainerEnd(
+          text,
+          afterRedacted,
+          lookaheadBudget,
+        );
+        result += text.slice(lastIndex, valueStart) + REDACTED;
+        lastIndex = containerEnd;
+        pattern.lastIndex = containerEnd;
+        match = pattern.exec(text);
+        continue;
+      }
+      if (trailingChar === '"' || trailingChar === "'") {
+        const charAfterQuote = text.charAt(afterRedacted + 1);
+        if (
+          charAfterQuote !== '' &&
+          !isPythonSpaceOrBom(charAfterQuote) &&
+          !'},];:)'.includes(charAfterQuote)
+        ) {
+          const quotedTail = new RegExp(QUOTED_VALUE_BRANCHES, 'y');
+          quotedTail.lastIndex = afterRedacted;
+          const quotedMatch = quotedTail.exec(text);
+          if (quotedMatch !== null) {
+            const tailEnd = afterRedacted + quotedMatch[0].length;
+            result += text.slice(lastIndex, valueStart) + REDACTED;
+            lastIndex = tailEnd;
+            pattern.lastIndex = tailEnd;
+            match = pattern.exec(text);
+            continue;
+          }
+        }
+      }
+      if (value === REDACTED) {
+        match = pattern.exec(text);
+        continue;
+      }
+    }
+    const quote =
+      value.startsWith('"') || value.startsWith("'") ? value.charAt(0) : '';
+    result += text.slice(lastIndex, valueStart) + `${quote}${REDACTED}${quote}`;
+    lastIndex = match.index + match[0].length;
+    match = pattern.exec(text);
+  }
+  return lastIndex === 0 ? text : result + text.slice(lastIndex);
+}
+
 function redactSensitivePatterns(text: string): PatternRedaction {
-  const sanitized = text
+  let sanitized = text
     .replaceAll(
       new RegExp(AUTH_HEADER_SOURCE, 'gim'),
       (...args: Array<unknown>) => `${groupsOf(args).prefix}${REDACTED}`,
@@ -345,19 +571,12 @@ function redactSensitivePatterns(text: string): PatternRedaction {
         }
         return `${prefix}${REDACTED}`;
       },
-    )
-    .replaceAll(
-      new RegExp(SENSITIVE_TEXT_KEY_SOURCE, 'gi'),
-      (match: string, ...args: Array<unknown>) => {
-        const {prefix, value} = groupsOf(args);
-        if (value === REDACTED) {
-          return match;
-        }
-        const quote =
-          value.startsWith('"') || value.startsWith("'") ? value.charAt(0) : '';
-        return `${prefix}${quote}${REDACTED}${quote}`;
-      },
     );
+  sanitized = redactKeyValueMatches(
+    sanitized,
+    AUTH_RESPONSE_URI_TEXT_KEY_SOURCE,
+  );
+  sanitized = redactKeyValueMatches(sanitized, SENSITIVE_TEXT_KEY_SOURCE);
   return {text: sanitized, changed: sanitized !== text};
 }
 

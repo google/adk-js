@@ -36,7 +36,8 @@ export type ClaudeMessageBlockParam =
   | Anthropic.ThinkingBlockParam
   | Anthropic.RedactedThinkingBlockParam
   | Anthropic.ToolUseBlockParam
-  | Anthropic.ToolResultBlockParam;
+  | Anthropic.ToolResultBlockParam
+  | Anthropic.ImageBlockParam;
 
 const PART_CONTENT_PAYLOAD_FIELDS = [
   'audioTranscription',
@@ -66,6 +67,36 @@ function isContentFreeSignature(part: Part): boolean {
     return false;
   }
   return !hasPartContentPayload(part);
+}
+
+type ImageMediaType = Anthropic.Base64ImageSource['media_type'];
+
+const SUPPORTED_IMAGE_MEDIA_TYPES: ReadonlySet<string> =
+  new Set<ImageMediaType>([
+    'image/jpeg',
+    'image/png',
+    'image/gif',
+    'image/webp',
+  ]);
+
+function isImagePart(part: Part): boolean {
+  return Boolean(
+    part.inlineData?.mimeType?.trimStart().toLowerCase().startsWith('image/'),
+  );
+}
+
+function isSupportedImageMediaType(
+  mediaType: string,
+): mediaType is ImageMediaType {
+  return SUPPORTED_IMAGE_MEDIA_TYPES.has(mediaType);
+}
+
+function normalizeImageMediaType(mimeType: string): ImageMediaType {
+  const mediaType = mimeType.split(';', 1)[0].trim().toLowerCase();
+  if (!isSupportedImageMediaType(mediaType)) {
+    throw new Error(`Unsupported Anthropic image MIME type: ${mimeType}`);
+  }
+  return mediaType;
 }
 
 function isEmptyOrWhitespaceTextBlock(block: Anthropic.ContentBlock): boolean {
@@ -126,12 +157,6 @@ function describeUnsupportedPartKind(part: Part): string {
   if (part.fileData) {
     return 'fileData';
   }
-  if (part.executableCode) {
-    return 'executableCode';
-  }
-  if (part.codeExecutionResult) {
-    return 'codeExecutionResult';
-  }
   if (part.videoMetadata) {
     return 'videoMetadata';
   }
@@ -178,7 +203,7 @@ function isErrorFunctionResponse(
     return false;
   }
   return Boolean(
-    response['is_error'] ?? response['isError'] ?? response['error'],
+    response['is_error'] || response['isError'] || response['error'],
   );
 }
 
@@ -380,6 +405,14 @@ export class ToolUseIdSanitizer {
   }
 }
 
+function formatExecutableCodeLanguage(language?: string): string {
+  const normalized = language?.trim().toLowerCase();
+  if (!normalized || normalized === 'language_unspecified') {
+    return 'python';
+  }
+  return normalized;
+}
+
 /**
  * Converts an ADK `Part` into an Anthropic content block parameter.
  *
@@ -387,12 +420,20 @@ export class ToolUseIdSanitizer {
  * A `thoughtSignature` on a non-thought text, function call or function
  * response part is dropped, because other models (such as Gemini) attach
  * signatures to those parts and Claude cannot verify them.
+ *
+ * An `inlineData` part with a JPEG, PNG, GIF or WebP MIME type becomes a
+ * base64 `image` block. `executableCode` and `codeExecutionResult` parts become
+ * fenced `text` blocks. Other `inlineData` and `fileData` parts throw.
  */
 export function partToMessageBlock(
   part: Part,
   sanitizer: ToolUseIdSanitizer = new ToolUseIdSanitizer(),
 ): ClaudeMessageBlockParam {
-  if (part.thought && part.text) {
+  if (
+    part.thought &&
+    typeof part.text === 'string' &&
+    (Boolean(part.text) || Boolean(part.thoughtSignature))
+  ) {
     return {
       type: 'thinking',
       thinking: part.text,
@@ -441,6 +482,35 @@ export function partToMessageBlock(
       is_error: isErrorFunctionResponse(part.functionResponse.response),
     };
   }
+  if (isImagePart(part)) {
+    if (!part.inlineData?.mimeType || !part.inlineData.data) {
+      throw new Error('Anthropic image parts require MIME type and data');
+    }
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: normalizeImageMediaType(part.inlineData.mimeType),
+        data: part.inlineData.data,
+      },
+    };
+  }
+  if (part.executableCode) {
+    const language = formatExecutableCodeLanguage(part.executableCode.language);
+    return {
+      type: 'text',
+      text: `Code:\`\`\`${language}\n${part.executableCode.code ?? ''}\n\`\`\``,
+    };
+  }
+  if (part.codeExecutionResult) {
+    return {
+      type: 'text',
+      text:
+        'Execution Result:```code_output\n' +
+        (part.codeExecutionResult.output ?? '') +
+        '\n```',
+    };
+  }
   if (isEmptyTextPart(part)) {
     return {
       type: 'text',
@@ -461,15 +531,24 @@ export function partToMessageBlock(
 
 /**
  * Converts an ADK `Content` object into an Anthropic `MessageParam`.
+ *
+ * Claude accepts an image on a user turn only, so an image part on an
+ * assistant turn (`role` `'model'` or `'assistant'`) is dropped with a warning.
  */
 export function contentToMessageParam(
   content: Content,
   sanitizer: ToolUseIdSanitizer = new ToolUseIdSanitizer(),
 ): Anthropic.MessageParam {
+  const role = toClaudeRole(content.role);
   const messageBlocks: ClaudeMessageBlockParam[] = [];
   let hadEmptyText = false;
 
   for (const part of content.parts ?? []) {
+    if (role !== ClaudeRole.USER && isImagePart(part)) {
+      logger.warn('Image data is not supported in Claude for assistant turns.');
+      continue;
+    }
+
     if (isContentFreeSignature(part)) {
       logger.warn('Dropping a thought signature from another model.');
       continue;
@@ -484,7 +563,6 @@ export function contentToMessageParam(
     messageBlocks.push(partToMessageBlock(part, sanitizer));
   }
 
-  const role = toClaudeRole(content.role);
   if (messageBlocks.length === 0 && hadEmptyText && role === ClaudeRole.USER) {
     messageBlocks.push({type: 'text', text: '.'});
   }
@@ -632,6 +710,13 @@ const MISSING_ANTHROPIC_CREDENTIAL_ERROR_MESSAGE =
   'Set ANTHROPIC_API_KEY (for example, `export ANTHROPIC_API_KEY=<your-key>`), ' +
   'or use Claude to call Claude models on Vertex AI.';
 
+interface AnthropicClientWithAuthState {
+  _authState?: {
+    resolution?: Promise<unknown> | null;
+    error?: unknown;
+  };
+}
+
 /**
  * Dynamically imports `@anthropic-ai/sdk` and constructs an `Anthropic` client
  * configured from `ANTHROPIC_API_KEY` or other credentials resolved by the SDK.
@@ -652,11 +737,20 @@ export async function createDirectAnthropicClient(): Promise<Anthropic> {
     );
   }
 
-  let client: Anthropic;
-  try {
-    client = new AnthropicClass();
-  } catch (cause: unknown) {
-    throw new Error(MISSING_ANTHROPIC_CREDENTIAL_ERROR_MESSAGE, {cause});
+  const client = new AnthropicClass();
+
+  // Anthropic.authHeaders() is `protected`, and `@anthropic-ai/sdk` v1.x stores
+  // async `defaultChain` credential resolution on `_authState.resolution` /
+  // `_authState.error` (never rejecting `resolution`). If a future SDK renames
+  // `_authState`, optional chaining safely falls through to the
+  // `apiKey`/`authToken`/`credentials` check below.
+  const authState = (client as unknown as AnthropicClientWithAuthState)
+    ._authState;
+  if (authState?.resolution) {
+    await authState.resolution;
+  }
+  if (authState?.error) {
+    throw authState.error;
   }
 
   if (!client.apiKey && !client.authToken && !client.credentials) {

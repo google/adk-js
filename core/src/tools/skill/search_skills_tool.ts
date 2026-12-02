@@ -8,7 +8,8 @@ import {FunctionDeclaration, Type} from '@google/genai';
 import {experimental} from '../../utils/experimental.js';
 import {logger} from '../../utils/logger.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
-import {SkillToolset} from './skill_toolset.js';
+import {safeFormatError, sanitizeForLog} from './log_utils.js';
+import type {SkillToolset} from './skill_toolset.js';
 
 @experimental
 export class SearchSkillsTool extends BaseTool {
@@ -42,8 +43,8 @@ export class SearchSkillsTool extends BaseTool {
   }
 
   override async runAsync({args}: RunAsyncToolRequest): Promise<unknown> {
-    const query = args['query'] as string;
-    if (!query) {
+    const query = args['query'];
+    if (typeof query !== 'string' || !query) {
       return {
         error: "Argument 'query' is required.",
         error_code: 'INVALID_ARGUMENTS',
@@ -53,9 +54,15 @@ export class SearchSkillsTool extends BaseTool {
     try {
       const results = await this.toolset.registry!.searchSkills(query);
       return results.filter((r) => {
-        if (Object.hasOwn(this.toolset.skills, r.name)) {
+        if (
+          typeof r.name === 'string' &&
+          typeof this.toolset.skills === 'object' &&
+          this.toolset.skills !== null &&
+          Object.hasOwn(this.toolset.skills, r.name) &&
+          this.toolset.skills[r.name]
+        ) {
           logger.warn(
-            `Skill naming conflict: skill '${r.name}' already exists locally. Registry skill is filtered.`,
+            `Skill naming conflict: skill ${sanitizeForLog(r.name)} already exists locally. Registry skill is filtered.`,
           );
           return false;
         }
@@ -63,7 +70,7 @@ export class SearchSkillsTool extends BaseTool {
       });
     } catch (e: unknown) {
       return {
-        error: `Failed to search skills from registry: ${(e as Error).message || e}`,
+        error: `Failed to search skills from registry: ${safeFormatError(e)}`,
         error_code: 'REGISTRY_ERROR',
       };
     }

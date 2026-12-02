@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import esbuild from 'esbuild';
+import {watch, WatchListener} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -37,6 +38,11 @@ vi.mock('../../src/utils/file_utils.js', () => ({
   isFolderExists: vi.fn(),
   removeFolder: vi.fn(),
   tryToFindFileRecursively: vi.fn(),
+}));
+
+vi.mock('node:fs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:fs')>()),
+  watch: vi.fn(() => ({on: vi.fn(), close: vi.fn()})),
 }));
 
 vi.mock('esbuild', async (importOriginal) => {
@@ -137,6 +143,19 @@ class FakeAgent3 extends BaseAgent {
   }
 }
 exports.rootAgent = new FakeAgent3('agent3');`;
+
+/** Source of a CommonJS agent file whose root agent has the given name. */
+function namedAgentJsContent(agentName: string): string {
+  return `
+const {BaseAgent} = require('@google/adk');
+
+class NamedFakeAgent extends BaseAgent {
+  constructor(name) {
+    super({ name });
+  }
+}
+exports.rootAgent = new NamedFakeAgent('${agentName}');`;
+}
 
 const agentDefaultExportContent = `;
 import {BaseAgent} from '@google/adk';
@@ -759,6 +778,466 @@ describe('AgentLoader', () => {
         `Agent file ${agentPath} does not exists`,
       );
     });
+
+    it('returns undefined from getResetFunc before loading and when no reset hook is exported', async () => {
+      const agentPath = path.join(tempAgentsDir, 'agentNoReset.js');
+      await fs.writeFile(agentPath, agent1JsContent);
+
+      const agentFile = new AgentFile(agentPath, {
+        compile: false,
+        bundle: false,
+      });
+      expect(agentFile.getResetFunc()).toBeUndefined();
+
+      await agentFile.load();
+      expect(agentFile.getResetFunc()).toBeUndefined();
+      await agentFile.dispose();
+    });
+
+    it('exposes top-level resetData and reset_data hooks via getResetFunc', async () => {
+      const appWithResetPath = path.join(tempAgentsDir, 'appWithResetData.mjs');
+      await fs.writeFile(
+        appWithResetPath,
+        [
+          `import {App, BaseAgent} from '@google/adk';`,
+          `class ResettableAgent extends BaseAgent {`,
+          `  count = 1;`,
+          `  constructor() { super({name: 'resettableAgent'}); }`,
+          `}`,
+          `const instance = new ResettableAgent();`,
+          `export const app = new App({name: 'resettableApp', rootAgent: instance});`,
+          `export function resetData() { instance.count = 0; }`,
+        ].join('\n'),
+      );
+
+      const appFile = new AgentFile(appWithResetPath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedApp = await appFile.load();
+      expect(isApp(loadedApp)).toBe(true);
+      const appReset = appFile.getResetFunc();
+      expect(appReset).toBeTypeOf('function');
+      await appReset?.();
+      if (isApp(loadedApp)) {
+        expect(loadedApp.rootAgent).toMatchObject({count: 0});
+      }
+      await appFile.dispose();
+
+      const cjsResetPath = path.join(tempAgentsDir, 'agentWithSnakeReset.ts');
+      const cjsResetCompiled = [
+        `"use strict";`,
+        `const {BaseAgent} = require('@google/adk');`,
+        `class SnakeResetAgent extends BaseAgent {`,
+        `  constructor() { super({name: 'snakeResetAgent'}); this.count = 3; }`,
+        `}`,
+        `const root = new SnakeResetAgent();`,
+        `exports.rootAgent = root;`,
+        `exports.reset_data = async () => { root.count = 0; };`,
+      ].join('\n');
+      await fs.writeFile(cjsResetPath, agent2TsContent);
+      mockCompiledOutput(cjsResetCompiled);
+
+      const cjsFile = new AgentFile(cjsResetPath);
+      const loadedAgent = await cjsFile.load();
+      const snakeReset = cjsFile.getResetFunc();
+      expect(snakeReset).toBeTypeOf('function');
+      await snakeReset?.();
+      expect(loadedAgent).toMatchObject({count: 0});
+      await cjsFile.dispose();
+    });
+
+    it('extracts reset hooks and fallback root agents from default exports', async () => {
+      const defaultCamelPath = path.join(
+        tempAgentsDir,
+        'agentDefaultCamelReset.mjs',
+      );
+      await fs.writeFile(
+        defaultCamelPath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class DefaultCamelAgent extends BaseAgent {`,
+          `  count = 2;`,
+          `  constructor() { super({name: 'defaultCamelAgent'}); }`,
+          `}`,
+          `const root = new DefaultCamelAgent();`,
+          `export default Object.assign(root, {resetData() { root.count = 0; }});`,
+        ].join('\n'),
+      );
+
+      const defaultCamelFile = new AgentFile(defaultCamelPath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedCamel = await defaultCamelFile.load();
+      await defaultCamelFile.getResetFunc()?.();
+      expect(loadedCamel).toMatchObject({name: 'defaultCamelAgent', count: 0});
+      await defaultCamelFile.dispose();
+
+      const defaultSnakePath = path.join(
+        tempAgentsDir,
+        'agentDefaultSnakeReset.mjs',
+      );
+      await fs.writeFile(
+        defaultSnakePath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class DefaultSnakeAgent extends BaseAgent {`,
+          `  count = 4;`,
+          `  constructor() { super({name: 'defaultSnakeAgent'}); }`,
+          `}`,
+          `const root = new DefaultSnakeAgent();`,
+          `export default {root_agent: root, reset_data() { root.count = 0; }};`,
+        ].join('\n'),
+      );
+
+      const defaultSnakeFile = new AgentFile(defaultSnakePath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedSnake = await defaultSnakeFile.load();
+      await defaultSnakeFile.getResetFunc()?.();
+      expect(loadedSnake).toMatchObject({name: 'defaultSnakeAgent', count: 0});
+      await defaultSnakeFile.dispose();
+    });
+
+    it('loads nested agent objects and extracts nested reset hooks', async () => {
+      const nestedCamelPath = path.join(tempAgentsDir, 'nestedCamelAgent.mjs');
+      await fs.writeFile(
+        nestedCamelPath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class NestedCamelAgent extends BaseAgent {`,
+          `  count = 5;`,
+          `  constructor() { super({name: 'nestedCamelAgent'}); }`,
+          `}`,
+          `const root = new NestedCamelAgent();`,
+          `export const agent = {rootAgent: root, resetData() { root.count = 0; }};`,
+        ].join('\n'),
+      );
+
+      const nestedCamelFile = new AgentFile(nestedCamelPath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedNestedCamel = await nestedCamelFile.load();
+      await nestedCamelFile.getResetFunc()?.();
+      expect(loadedNestedCamel).toMatchObject({
+        name: 'nestedCamelAgent',
+        count: 0,
+      });
+      await nestedCamelFile.dispose();
+
+      const nestedDefaultPath = path.join(
+        tempAgentsDir,
+        'nestedDefaultSnakeAgent.mjs',
+      );
+      await fs.writeFile(
+        nestedDefaultPath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class NestedDefaultAgent extends BaseAgent {`,
+          `  count = 6;`,
+          `  constructor() { super({name: 'nestedDefaultAgent'}); }`,
+          `}`,
+          `const root = new NestedDefaultAgent();`,
+          `export default {agent: {root_agent: root, reset_data() { root.count = 0; }}};`,
+        ].join('\n'),
+      );
+
+      const nestedDefaultFile = new AgentFile(nestedDefaultPath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedNestedDefault = await nestedDefaultFile.load();
+      await nestedDefaultFile.getResetFunc()?.();
+      expect(loadedNestedDefault).toMatchObject({
+        name: 'nestedDefaultAgent',
+        count: 0,
+      });
+      await nestedDefaultFile.dispose();
+    });
+
+    it('clears getResetFunc when loading fails without a runnable root', async () => {
+      const badResetPath = path.join(tempAgentsDir, 'onlyResetHook.mjs');
+      await fs.writeFile(badResetPath, 'export function resetData() {}');
+
+      const agentFile = new AgentFile(badResetPath, {
+        compile: false,
+        bundle: false,
+      });
+      await expect(agentFile.load()).rejects.toThrow(
+        'No @google/adk BaseAgent or Workflow instance found',
+      );
+      expect(agentFile.getResetFunc()).toBeUndefined();
+    });
+
+    it('extracts reset hooks and root agents from CJS-compiled ESM default exports', async () => {
+      const compileEsmToCjs = async (esmSource: string): Promise<string> =>
+        (await esbuild.transform(esmSource, {loader: 'ts', format: 'cjs'}))
+          .code;
+
+      const wrappedAgentPath = path.join(
+        tempAgentsDir,
+        'cjsWrappedDefaultAgent.ts',
+      );
+      await fs.writeFile(wrappedAgentPath, agent2TsContent);
+      mockCompiledOutput(
+        await compileEsmToCjs(
+          [
+            `import {BaseAgent} from '@google/adk';`,
+            `class WrappedDefaultAgent extends BaseAgent {`,
+            `  count = 7;`,
+            `  constructor() { super({name: 'wrappedDefaultAgent'}); }`,
+            `}`,
+            `const root = new WrappedDefaultAgent();`,
+            `export default Object.assign(root, {resetData() { root.count = 0; }});`,
+          ].join('\n'),
+        ),
+      );
+
+      const wrappedAgentFile = new AgentFile(wrappedAgentPath);
+      const loadedWrappedAgent = await wrappedAgentFile.load();
+      await wrappedAgentFile.getResetFunc()?.();
+      expect(loadedWrappedAgent).toMatchObject({
+        name: 'wrappedDefaultAgent',
+        count: 0,
+      });
+      await wrappedAgentFile.dispose();
+
+      const wrappedObjectPath = path.join(
+        tempAgentsDir,
+        'cjsWrappedDefaultObject.ts',
+      );
+      await fs.writeFile(wrappedObjectPath, agent2TsContent);
+      mockCompiledOutput(
+        await compileEsmToCjs(
+          [
+            `import {BaseAgent} from '@google/adk';`,
+            `class WrappedObjectAgent extends BaseAgent {`,
+            `  count = 8;`,
+            `  constructor() { super({name: 'wrappedObjectAgent'}); }`,
+            `}`,
+            `const root = new WrappedObjectAgent();`,
+            `export default {rootAgent: root, resetData() { root.count = 0; }};`,
+          ].join('\n'),
+        ),
+      );
+
+      const wrappedObjectFile = new AgentFile(wrappedObjectPath);
+      const loadedWrappedObject = await wrappedObjectFile.load();
+      await wrappedObjectFile.getResetFunc()?.();
+      expect(loadedWrappedObject).toMatchObject({
+        name: 'wrappedObjectAgent',
+        count: 0,
+      });
+      await wrappedObjectFile.dispose();
+
+      const wrappedNestedPath = path.join(
+        tempAgentsDir,
+        'cjsWrappedNestedDefault.ts',
+      );
+      await fs.writeFile(wrappedNestedPath, agent2TsContent);
+      mockCompiledOutput(
+        await compileEsmToCjs(
+          [
+            `import {BaseAgent} from '@google/adk';`,
+            `class WrappedNestedAgent extends BaseAgent {`,
+            `  count = 9;`,
+            `  constructor() { super({name: 'wrappedNestedAgent'}); }`,
+            `}`,
+            `const root = new WrappedNestedAgent();`,
+            `export default {agent: {rootAgent: root, resetData() { root.count = 0; }}};`,
+          ].join('\n'),
+        ),
+      );
+
+      const wrappedNestedFile = new AgentFile(wrappedNestedPath);
+      const loadedWrappedNested = await wrappedNestedFile.load();
+      await wrappedNestedFile.getResetFunc()?.();
+      expect(loadedWrappedNested).toMatchObject({
+        name: 'wrappedNestedAgent',
+        count: 0,
+      });
+      await wrappedNestedFile.dispose();
+    });
+
+    it('prefers camelCase resetData over legacy reset hooks and skips non-function properties', async () => {
+      const topLevelPrecedencePath = path.join(
+        tempAgentsDir,
+        'precedenceTopLevel.mjs',
+      );
+      await fs.writeFile(
+        topLevelPrecedencePath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class PrecedenceAgent extends BaseAgent {`,
+          `  selected = 'none';`,
+          `  constructor() { super({name: 'precedenceAgent'}); }`,
+          `}`,
+          `export const rootAgent = new PrecedenceAgent();`,
+          `export function reset_data() { rootAgent.selected = 'legacy'; }`,
+          `export function resetData() { rootAgent.selected = 'camel'; }`,
+        ].join('\n'),
+      );
+
+      const topLevelFile = new AgentFile(topLevelPrecedencePath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedTopLevel = await topLevelFile.load();
+      await topLevelFile.getResetFunc()?.();
+      expect(loadedTopLevel).toMatchObject({selected: 'camel'});
+      await topLevelFile.dispose();
+
+      const nestedPrecedencePath = path.join(
+        tempAgentsDir,
+        'precedenceNested.mjs',
+      );
+      await fs.writeFile(
+        nestedPrecedencePath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class NestedPrecedenceAgent extends BaseAgent {`,
+          `  selected = 'none';`,
+          `  constructor() { super({name: 'nestedPrecedenceAgent'}); }`,
+          `}`,
+          `const root = new NestedPrecedenceAgent();`,
+          `export const agent = {`,
+          `  rootAgent: root,`,
+          `  reset_data() { root.selected = 'legacy'; },`,
+          `  resetData() { root.selected = 'camel'; },`,
+          `};`,
+        ].join('\n'),
+      );
+
+      const nestedFile = new AgentFile(nestedPrecedencePath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedNested = await nestedFile.load();
+      await nestedFile.getResetFunc()?.();
+      expect(loadedNested).toMatchObject({selected: 'camel'});
+      await nestedFile.dispose();
+
+      const nonFunctionCandidatePath = path.join(
+        tempAgentsDir,
+        'nonFunctionResetCandidate.mjs',
+      );
+      await fs.writeFile(
+        nonFunctionCandidatePath,
+        [
+          `import {BaseAgent} from '@google/adk';`,
+          `class NonFunctionCandidateAgent extends BaseAgent {`,
+          `  count = 10;`,
+          `  constructor() { super({name: 'nonFunctionCandidateAgent'}); }`,
+          `}`,
+          `const root = new NonFunctionCandidateAgent();`,
+          `export const resetData = 'not-a-function';`,
+          `export const reset_data = 42;`,
+          `export default {`,
+          `  rootAgent: root,`,
+          `  resetData: {notCallable: true},`,
+          `  reset_data() { root.count = 0; },`,
+          `};`,
+        ].join('\n'),
+      );
+
+      const nonFunctionFile = new AgentFile(nonFunctionCandidatePath, {
+        compile: false,
+        bundle: false,
+      });
+      const loadedNonFunction = await nonFunctionFile.load();
+      expect(nonFunctionFile.getResetFunc()).toBeTypeOf('function');
+      await nonFunctionFile.getResetFunc()?.();
+      expect(loadedNonFunction).toMatchObject({count: 0});
+      await nonFunctionFile.dispose();
+    });
+
+    it('prefers explicit root candidates over helper sub-agents exported in the same module', async () => {
+      const warnSpy = vi
+        .spyOn(AdkLogger.prototype, 'warn')
+        .mockImplementation(() => {});
+
+      try {
+        const nestedRootWithHelperPath = path.join(
+          tempAgentsDir,
+          'nestedRootWithHelper.mjs',
+        );
+        await fs.writeFile(
+          nestedRootWithHelperPath,
+          [
+            `import {BaseAgent} from '@google/adk';`,
+            `class CandidateAgent extends BaseAgent {`,
+            `  constructor(name) { super({name}); }`,
+            `}`,
+            `export const helperAgent = new CandidateAgent('helperAgent');`,
+            `const declaredRoot = new CandidateAgent('declaredNestedRoot');`,
+            `export const agent = {rootAgent: declaredRoot};`,
+          ].join('\n'),
+        );
+
+        const nestedFile = new AgentFile(nestedRootWithHelperPath, {
+          compile: false,
+          bundle: false,
+        });
+        const loadedNested = await nestedFile.load();
+        expect(loadedNested.name).toBe('declaredNestedRoot');
+        await nestedFile.dispose();
+
+        const legacyRootWithHelperPath = path.join(
+          tempAgentsDir,
+          'legacyRootWithHelper.mjs',
+        );
+        await fs.writeFile(
+          legacyRootWithHelperPath,
+          [
+            `import {BaseAgent} from '@google/adk';`,
+            `class CandidateAgent extends BaseAgent {`,
+            `  constructor(name) { super({name}); }`,
+            `}`,
+            `export const helperAgent = new CandidateAgent('helperAgent');`,
+            `export const root_agent = new CandidateAgent('declaredLegacyRoot');`,
+          ].join('\n'),
+        );
+
+        const legacyFile = new AgentFile(legacyRootWithHelperPath, {
+          compile: false,
+          bundle: false,
+        });
+        const loadedLegacy = await legacyFile.load();
+        expect(loadedLegacy.name).toBe('declaredLegacyRoot');
+        await legacyFile.dispose();
+
+        const defaultObjectWithHelperPath = path.join(
+          tempAgentsDir,
+          'defaultObjectWithHelper.mjs',
+        );
+        await fs.writeFile(
+          defaultObjectWithHelperPath,
+          [
+            `import {BaseAgent} from '@google/adk';`,
+            `class CandidateAgent extends BaseAgent {`,
+            `  constructor(name) { super({name}); }`,
+            `}`,
+            `export const helperAgent = new CandidateAgent('helperAgent');`,
+            `export default {rootAgent: new CandidateAgent('declaredDefaultRoot')};`,
+          ].join('\n'),
+        );
+
+        const defaultObjectFile = new AgentFile(defaultObjectWithHelperPath, {
+          compile: false,
+          bundle: false,
+        });
+        const loadedDefaultObject = await defaultObjectFile.load();
+        expect(loadedDefaultObject.name).toBe('declaredDefaultRoot');
+        await defaultObjectFile.dispose();
+
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
   });
 
   describe('replaceDirnamePlugin', () => {
@@ -1031,6 +1510,81 @@ describe('AgentLoader', () => {
         );
         await loader.disposeAll();
       });
+
+      it.each(['constructor', 'toString', 'hasOwnProperty', 'valueOf'])(
+        'rejects %s instead of returning an Object.prototype member',
+        async (agentName) => {
+          const loader = new AgentLoader(tempAgentsDir);
+
+          await expect(loader.getAgentFile(agentName)).rejects.toThrow(
+            `Agent '${agentName}' not found`,
+          );
+          await loader.disposeAll();
+        },
+      );
+    });
+
+    describe('when an agent is named __proto__', () => {
+      it('lists, loads, removes, and disposes a healthy __proto__.js agent file', async () => {
+        const protoFilePath = path.join(tempAgentsDir, '__proto__.js');
+        await fs.writeFile(protoFilePath, namedAgentJsContent('protoAgent'));
+
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          const agents = await loader.listAgents();
+          expect(agents).toContain('__proto__');
+
+          const agentFile = await loader.getAgentFile('__proto__');
+          const loaded = await agentFile.load();
+          expect(loaded.name).toBe('protoAgent');
+
+          const compiledProtoPath = agentFile.getFilePath();
+          await fs.access(compiledProtoPath);
+
+          loader.removeAgentFromCache('__proto__');
+          await fs.rm(protoFilePath, {force: true});
+          expect(await loader.listAgents()).not.toContain('__proto__');
+
+          await loader.disposeAll();
+          await expect(fs.access(compiledProtoPath)).rejects.toThrow();
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+
+      it('records and rethrows load failures for a broken __proto__/agent.js directory', async () => {
+        const protoDir = path.join(tempAgentsDir, '__proto__');
+        await fs.mkdir(protoDir, {recursive: true});
+        await fs.writeFile(
+          path.join(protoDir, 'agent.js'),
+          `throw new Error('boom from proto dir');`,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          const failures = await loader.listLoadFailures();
+          expect(failures).toHaveLength(1);
+          expect(failures[0].name).toBe('__proto__');
+          expect(failures[0].error.message).toContain('boom from proto dir');
+
+          await expect(loader.getAgentFile('__proto__')).rejects.toThrow(
+            /Agent '__proto__' failed to load[\s\S]*boom from proto dir/,
+          );
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+
+      it('rejects absent __proto__ as not found', async () => {
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          await expect(loader.getAgentFile('__proto__')).rejects.toThrow(
+            "Agent '__proto__' not found",
+          );
+        } finally {
+          await loader.disposeAll();
+        }
+      });
     });
 
     it('disposes all agent files', async () => {
@@ -1201,6 +1755,426 @@ describe('AgentLoader', () => {
       expect(agents).not.toContain('.hidden');
 
       await loader.disposeAll();
+    });
+
+    describe('reloading one agent', () => {
+      interface BuildOptions {
+        entryPoints: string[];
+        outfile: string;
+      }
+
+      /**
+       * Compiles a JavaScript agent by copying its current source, so a test
+       * that rewrites the file sees the new agent after a reload.
+       */
+      async function compileFromSource(options: BuildOptions): Promise<void> {
+        claimCompiledFixture(options.outfile);
+        const entryPoint = options.entryPoints[0];
+        await fs.writeFile(
+          options.outfile,
+          entryPoint.endsWith('.ts')
+            ? agent2CjsContentMocked
+            : await fs.readFile(entryPoint, 'utf8'),
+        );
+      }
+
+      function buildCount(entryFileName?: string): number {
+        const calls = (esbuild.build as Mock).mock.calls as [BuildOptions][];
+        return entryFileName === undefined
+          ? calls.length
+          : calls.filter(([options]) =>
+              options.entryPoints[0].endsWith(entryFileName),
+            ).length;
+      }
+
+      async function getFixtureAgentFiles(loader: AgentLoader) {
+        return {
+          agent1: await loader.getAgentFile('agent1'),
+          agent2: await loader.getAgentFile('agent2'),
+          agent3: await loader.getAgentFile('agent3'),
+        };
+      }
+
+      beforeEach(() => {
+        (esbuild.build as Mock).mockImplementation(compileFromSource);
+      });
+
+      describe('removeAgentFromCache', () => {
+        it('reloads only the removed agent from its changed source', async () => {
+          const loader = new AgentLoader(tempAgentsDir);
+          const cached = await getFixtureAgentFiles(loader);
+          const buildsBeforeRemoval = buildCount();
+          await fs.writeFile(
+            path.join(tempAgentsDir, 'agent1.js'),
+            namedAgentJsContent('agent1_edited'),
+          );
+
+          loader.removeAgentFromCache('agent1');
+
+          const reloaded = await loader.getAgentFile('agent1');
+          expect(reloaded).not.toBe(cached.agent1);
+          expect((await reloaded.load()).name).toBe('agent1_edited');
+          expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+          expect(await loader.getAgentFile('agent3')).toBe(cached.agent3);
+          expect(buildCount()).toBe(buildsBeforeRemoval + 1);
+          await loader.disposeAll();
+        });
+
+        it('keeps the bundles of top-level file agents when a directory agent is removed', async () => {
+          const loader = new AgentLoader(tempAgentsDir);
+          const cached = await getFixtureAgentFiles(loader);
+          const agent1BundlePath = cached.agent1.getFilePath();
+          const agent2BundlePath = cached.agent2.getFilePath();
+
+          loader.removeAgentFromCache('agent3');
+
+          expect(await loader.getAgentFile('agent3')).not.toBe(cached.agent3);
+          expect(await loader.getAgentFile('agent1')).toBe(cached.agent1);
+          expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+          await expect(fs.access(agent1BundlePath)).resolves.toBeUndefined();
+          await expect(fs.access(agent2BundlePath)).resolves.toBeUndefined();
+          expect(buildCount('agent1.js')).toBe(1);
+          expect(buildCount('agent2.ts')).toBe(1);
+          await loader.disposeAll();
+        });
+
+        it('keeps a leased bundle on disk until the lease is released', async () => {
+          const loader = new AgentLoader(tempAgentsDir);
+          const leasedFile = await loader.getAgentFile('agent2');
+          const leasedBundlePath = leasedFile.getFilePath();
+          const lease = leasedFile.retain();
+
+          loader.removeAgentFromCache('agent2');
+
+          await expect(fs.access(leasedBundlePath)).resolves.toBeUndefined();
+          const reloadedBundlePath = (
+            await loader.getAgentFile('agent2')
+          ).getFilePath();
+          expect(reloadedBundlePath).not.toBe(leasedBundlePath);
+
+          await lease[Symbol.asyncDispose]();
+
+          await expect(fs.access(leasedBundlePath)).rejects.toThrow();
+          await expect(fs.access(reloadedBundlePath)).resolves.toBeUndefined();
+          await loader.disposeAll();
+        });
+
+        it('clears a recorded load failure so the repaired agent loads', async () => {
+          const brokenAgentPath = path.join(
+            tempAgentsDir,
+            'broken',
+            'agent.js',
+          );
+          await fs.mkdir(path.dirname(brokenAgentPath));
+          await fs.writeFile(brokenAgentPath, `throw new Error('boom');`);
+          const loader = new AgentLoader(tempAgentsDir);
+          expect(
+            (await loader.listLoadFailures()).map((failure) => failure.name),
+          ).toEqual(['broken']);
+          await fs.writeFile(brokenAgentPath, namedAgentJsContent('repaired'));
+
+          await expect(loader.getAgentFile('broken')).rejects.toThrow(
+            /Agent 'broken' failed to load/,
+          );
+
+          loader.removeAgentFromCache('broken');
+
+          const repaired = await loader.getAgentFile('broken');
+          expect((await repaired.load()).name).toBe('repaired');
+          expect(await loader.listLoadFailures()).toEqual([]);
+          await loader.disposeAll();
+        });
+
+        it.each(['unknown', 'constructor'])(
+          'ignores the name %s, which is not cached',
+          async (agentName) => {
+            await fs.writeFile(
+              path.join(tempAgentsDir, 'helper.js'),
+              'exports.value = 1;',
+            );
+            const loader = new AgentLoader(tempAgentsDir);
+            const cached = await getFixtureAgentFiles(loader);
+            const buildsBeforeRemoval = buildCount();
+
+            loader.removeAgentFromCache(agentName);
+
+            expect(await loader.listAgents()).toEqual([
+              'agent1',
+              'agent2',
+              'agent3',
+            ]);
+            expect(await loader.getAgentFile('agent1')).toBe(cached.agent1);
+            expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+            expect(await loader.getAgentFile('agent3')).toBe(cached.agent3);
+            expect(buildCount()).toBe(buildsBeforeRemoval);
+            await loader.disposeAll();
+          },
+        );
+
+        it('loads the agent again when it is removed while a preload pass is in flight', async () => {
+          let reportAgent3BuildStarted = () => {};
+          const agent3BuildStarted = new Promise<void>((resolve) => {
+            reportAgent3BuildStarted = resolve;
+          });
+          let releaseAgent3Build = () => {};
+          const agent3BuildReleased = new Promise<void>((resolve) => {
+            releaseAgent3Build = resolve;
+          });
+          (esbuild.build as Mock).mockImplementation(
+            async (options: BuildOptions) => {
+              if (options.entryPoints[0].includes('agent3')) {
+                reportAgent3BuildStarted();
+                await agent3BuildReleased;
+              }
+              await compileFromSource(options);
+            },
+          );
+          const loader = new AgentLoader(tempAgentsDir);
+
+          // Directories load after top-level files, so agent1 is cached by the
+          // time the pass waits on agent3.
+          const listing = loader.listAgents();
+          await agent3BuildStarted;
+          loader.removeAgentFromCache('agent1');
+          releaseAgent3Build();
+
+          expect(await listing).toEqual(['agent1', 'agent2', 'agent3']);
+          expect(buildCount('agent1.js')).toBe(2);
+          await loader.disposeAll();
+        });
+      });
+
+      describe('when a watched file changes', () => {
+        let notifyFileChanged: WatchListener<string>;
+
+        beforeEach(() => {
+          (watch as Mock).mockImplementation(
+            (
+              _dir: string,
+              _options: object,
+              listener: WatchListener<string>,
+            ) => {
+              notifyFileChanged = listener;
+              return {on: vi.fn(), close: vi.fn()};
+            },
+          );
+        });
+
+        it('reloads only the directory agent that owns the changed file', async () => {
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          const buildsBeforeChange = buildCount();
+          await fs.writeFile(
+            path.join(tempAgentsDir, 'agent3', 'agent.js'),
+            namedAgentJsContent('agent3_edited'),
+          );
+
+          notifyFileChanged('change', path.join('agent3', 'agent.js'));
+
+          const reloaded = await loader.getAgentFile('agent3');
+          expect((await reloaded.load()).name).toBe('agent3_edited');
+          expect(await loader.getAgentFile('agent1')).toBe(cached.agent1);
+          expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+          expect(buildCount()).toBe(buildsBeforeChange + 1);
+          await loader.disposeAll();
+        });
+
+        it('reloads only the agent defined by the changed top-level file', async () => {
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          const buildsBeforeChange = buildCount();
+
+          notifyFileChanged('change', 'agent2.ts');
+
+          expect(await loader.getAgentFile('agent2')).not.toBe(cached.agent2);
+          expect(await loader.getAgentFile('agent1')).toBe(cached.agent1);
+          expect(await loader.getAgentFile('agent3')).toBe(cached.agent3);
+          expect(buildCount()).toBe(buildsBeforeChange + 1);
+          await loader.disposeAll();
+        });
+
+        it.each<{
+          agentName: 'agent1' | 'agent3';
+          filename: string;
+          events: Array<'change' | 'rename'>;
+        }>([
+          {
+            agentName: 'agent3',
+            filename: path.join('agent3', 'agent.js'),
+            events: ['change', 'change'],
+          },
+          {
+            agentName: 'agent3',
+            filename: path.join('agent3', 'agent.js'),
+            events: ['rename', 'change'],
+          },
+          {
+            agentName: 'agent1',
+            filename: 'agent1.js',
+            events: ['change', 'change'],
+          },
+          {
+            agentName: 'agent1',
+            filename: 'agent1.js',
+            events: ['rename', 'change'],
+          },
+        ])(
+          'reloads only $agentName when one save of $filename reports $events',
+          async ({agentName, filename, events}) => {
+            const loader = new AgentLoader(tempAgentsDir, undefined, true);
+            const cached = await getFixtureAgentFiles(loader);
+            const buildsBeforeChange = buildCount();
+
+            for (const event of events) {
+              notifyFileChanged(event, filename);
+            }
+
+            const reloaded = await getFixtureAgentFiles(loader);
+            for (const name of ['agent1', 'agent2', 'agent3'] as const) {
+              if (name === agentName) {
+                expect(reloaded[name]).not.toBe(cached[name]);
+              } else {
+                expect(reloaded[name]).toBe(cached[name]);
+              }
+            }
+            expect(buildCount()).toBe(buildsBeforeChange + 1);
+            await loader.disposeAll();
+          },
+        );
+
+        it('reloads only the changed agent when a second event arrives while it loads again', async () => {
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          const buildsBeforeChange = buildCount();
+          let reportReloadStarted = () => {};
+          const reloadStarted = new Promise<void>((resolve) => {
+            reportReloadStarted = resolve;
+          });
+          let releaseReload = () => {};
+          const reloadReleased = new Promise<void>((resolve) => {
+            releaseReload = resolve;
+          });
+          (esbuild.build as Mock).mockImplementationOnce(
+            async (options: BuildOptions) => {
+              reportReloadStarted();
+              await reloadReleased;
+              await compileFromSource(options);
+            },
+          );
+
+          notifyFileChanged('change', 'agent1.js');
+          const listing = loader.listAgents();
+          await reloadStarted;
+          notifyFileChanged('change', 'agent1.js');
+          releaseReload();
+
+          expect(await listing).toEqual(['agent1', 'agent2', 'agent3']);
+          expect(await loader.getAgentFile('agent1')).not.toBe(cached.agent1);
+          expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+          expect(await loader.getAgentFile('agent3')).toBe(cached.agent3);
+          expect(buildCount('agent1.js')).toBe(3);
+          expect(buildCount()).toBe(buildsBeforeChange + 2);
+          await loader.disposeAll();
+        });
+
+        it('reloads every agent when the changed file belonged to an agent that was deleted', async () => {
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          notifyFileChanged('change', 'agent1.js');
+          await loader.listAgents();
+          await fs.rm(path.join(tempAgentsDir, 'agent1.js'));
+          notifyFileChanged('rename', 'agent1.js');
+          await loader.listAgents();
+
+          // agent1 is gone, so a later event for its path maps to no known
+          // agent.
+          notifyFileChanged('rename', 'agent1.js');
+
+          expect(await loader.listAgents()).toEqual(['agent2', 'agent3']);
+          expect(await loader.getAgentFile('agent2')).not.toBe(cached.agent2);
+          expect(await loader.getAgentFile('agent3')).not.toBe(cached.agent3);
+          await loader.disposeAll();
+        });
+
+        it('retries only the agent that failed to load when its file changes', async () => {
+          const brokenAgentPath = path.join(
+            tempAgentsDir,
+            'broken',
+            'agent.js',
+          );
+          await fs.mkdir(path.dirname(brokenAgentPath));
+          await fs.writeFile(brokenAgentPath, `throw new Error('boom');`);
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          const buildsBeforeChange = buildCount();
+          await fs.writeFile(brokenAgentPath, namedAgentJsContent('repaired'));
+
+          notifyFileChanged('change', path.join('broken', 'agent.js'));
+
+          const repaired = await loader.getAgentFile('broken');
+          expect((await repaired.load()).name).toBe('repaired');
+          expect(await loader.getAgentFile('agent1')).toBe(cached.agent1);
+          expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+          expect(await loader.getAgentFile('agent3')).toBe(cached.agent3);
+          expect(buildCount()).toBe(buildsBeforeChange + 1);
+          await loader.disposeAll();
+        });
+
+        it('reloads every agent and lists the new one when a new agent file appears', async () => {
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          await fs.writeFile(
+            path.join(tempAgentsDir, 'agent4.js'),
+            namedAgentJsContent('agent4'),
+          );
+
+          notifyFileChanged('rename', 'agent4.js');
+
+          expect(await loader.listAgents()).toEqual([
+            'agent1',
+            'agent2',
+            'agent3',
+            'agent4',
+          ]);
+          const reloaded = await getFixtureAgentFiles(loader);
+          expect(reloaded.agent1).not.toBe(cached.agent1);
+          expect(reloaded.agent2).not.toBe(cached.agent2);
+          expect(reloaded.agent3).not.toBe(cached.agent3);
+          await loader.disposeAll();
+        });
+
+        it('reloads every agent when a file in a shared helper directory changes', async () => {
+          const loader = new AgentLoader(tempAgentsDir, undefined, true);
+          const cached = await getFixtureAgentFiles(loader);
+          const buildsBeforeChange = buildCount();
+
+          notifyFileChanged('change', path.join('shared', 'util.ts'));
+
+          const reloaded = await getFixtureAgentFiles(loader);
+          expect(reloaded.agent1).not.toBe(cached.agent1);
+          expect(reloaded.agent2).not.toBe(cached.agent2);
+          expect(reloaded.agent3).not.toBe(cached.agent3);
+          expect(buildCount()).toBe(buildsBeforeChange + 3);
+          await loader.disposeAll();
+        });
+
+        it.each([path.join('agent3', 'README.md'), null])(
+          'keeps every agent when the changed file name is %s',
+          async (filename) => {
+            const loader = new AgentLoader(tempAgentsDir, undefined, true);
+            const cached = await getFixtureAgentFiles(loader);
+            const buildsBeforeChange = buildCount();
+
+            notifyFileChanged('change', filename);
+
+            expect(await loader.getAgentFile('agent1')).toBe(cached.agent1);
+            expect(await loader.getAgentFile('agent2')).toBe(cached.agent2);
+            expect(await loader.getAgentFile('agent3')).toBe(cached.agent3);
+            expect(buildCount()).toBe(buildsBeforeChange);
+            await loader.disposeAll();
+          },
+        );
+      });
     });
 
     describe('package and module discovery', () => {
@@ -1499,6 +2473,167 @@ describe('AgentLoader', () => {
         const loader = new AgentLoader(tempAgentsDir);
         await expect(loader.getAgentFile('no_root_agent')).rejects.toThrow(
           /Agent 'no_root_agent' not found/,
+        );
+        await loader.disposeAll();
+      });
+
+      it('prefers a top-level module file over a subdirectory with the same name', async () => {
+        const agentName = 'order_test_agent';
+        const moduleCode = `
+          const {BaseAgent} = require('@google/adk');
+          class ModuleAgent extends BaseAgent {
+            constructor() {
+              super({name: '${agentName}_module_version'});
+            }
+          }
+          exports.rootAgent = new ModuleAgent();
+        `;
+        const submoduleCode = `
+          const {BaseAgent} = require('@google/adk');
+          class SubmoduleAgent extends BaseAgent {
+            constructor() {
+              super({name: '${agentName}_submodule_version'});
+            }
+          }
+          exports.rootAgent = new SubmoduleAgent();
+        `;
+
+        const subDir = path.join(tempAgentsDir, agentName);
+        await fs.mkdir(subDir, {recursive: true});
+        await fs.writeFile(path.join(subDir, 'agent.js'), submoduleCode);
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          moduleCode,
+        );
+        mockCompiledPackageFixture(
+          subDir,
+          'order_test_agent_submodule_file.cjs',
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        const agentFile = await loader.getAgentFile(agentName);
+        await using _lease = agentFile.retain();
+        const agent = await agentFile.load();
+
+        expect(agent.name).toBe(`${agentName}_module_version`);
+        await loader.disposeAll();
+      });
+
+      it('falls back to the subdirectory when a same-named top-level file exports no root agent', async () => {
+        const agentName = 'fallback_order_agent';
+        const helperFileCode = `exports.helperValue = 123;`;
+        const submoduleCode = `
+          const {BaseAgent} = require('@google/adk');
+          class FallbackSubmoduleAgent extends BaseAgent {
+            constructor() {
+              super({name: '${agentName}_from_subdir'});
+            }
+          }
+          exports.rootAgent = new FallbackSubmoduleAgent();
+        `;
+
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          helperFileCode,
+        );
+        const subDir = path.join(tempAgentsDir, agentName);
+        await fs.mkdir(subDir, {recursive: true});
+        await fs.writeFile(path.join(subDir, 'agent.js'), submoduleCode);
+        mockCompiledPackageFixture(subDir, 'fallback_order_agent_subdir.cjs');
+
+        const loader = new AgentLoader(tempAgentsDir);
+        const agentFile = await loader.getAgentFile(agentName);
+        await using _lease = agentFile.retain();
+        const agent = await agentFile.load();
+
+        expect(agent.name).toBe(`${agentName}_from_subdir`);
+        await loader.disposeAll();
+      });
+
+      it('surfaces an internal module not found error when an agent imports a missing dependency', async () => {
+        const agentName = 'importer_agent';
+        const importerCode = `
+          require('non_existent_internal_module_xyz');
+        `;
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          importerCode,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        await expect(loader.getAgentFile(agentName)).rejects.toThrow(
+          /Agent 'importer_agent' failed to load[\s\S]*Cannot find module 'non_existent_internal_module_xyz'/,
+        );
+        await loader.disposeAll();
+      });
+
+      it('surfaces a syntax error thrown while evaluating an agent module', async () => {
+        const agentName = 'syntax_error_agent';
+        const badSyntaxCode = `
+          this is not valid javascript syntax {{{
+        `;
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          badSyntaxCode,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        await expect(loader.getAgentFile(agentName)).rejects.toThrow(
+          /Agent 'syntax_error_agent' failed to load/,
+        );
+        await loader.disposeAll();
+      });
+
+      // reference: test_agent_internal_name_error
+      it('surfaces a runtime reference error thrown while evaluating an agent module', async () => {
+        const agentName = 'name_error_agent';
+        const badReferenceCode = `
+          export const rootAgent = non_existing_variable_name;
+        `;
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          badReferenceCode,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        await expect(loader.getAgentFile(agentName)).rejects.toThrow(
+          /Agent 'name_error_agent' failed to load[\s\S]*non_existing_variable_name is not defined/,
+        );
+        await loader.disposeAll();
+      });
+
+      it('surfaces descriptive error message when evaluating an agent throws a non-Error object', async () => {
+        const agentName = 'custom_thrown_agent';
+        const throwObjectCode = `
+          throw {code: 'CUSTOM_FAIL', reason: 'failed initialization'};
+        `;
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          throwObjectCode,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        await expect(loader.getAgentFile(agentName)).rejects.toThrow(
+          /Agent 'custom_thrown_agent' failed to load[\s\S]*CUSTOM_FAIL/,
+        );
+        await loader.disposeAll();
+      });
+
+      it('surfaces error message when evaluating an agent throws a circular non-serializable object', async () => {
+        const agentName = 'circular_thrown_agent';
+        const throwCircularCode = `
+          const circular = {name: 'circular'};
+          circular.self = circular;
+          throw circular;
+        `;
+        await fs.writeFile(
+          path.join(tempAgentsDir, `${agentName}.js`),
+          throwCircularCode,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        await expect(loader.getAgentFile(agentName)).rejects.toThrow(
+          /Agent 'circular_thrown_agent' failed to load/,
         );
         await loader.disposeAll();
       });

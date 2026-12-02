@@ -266,6 +266,7 @@ describe('deployToAgentEngine', () => {
         displayName: 'test-agent',
         description: undefined,
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
@@ -381,6 +382,7 @@ describe('deployToAgentEngine', () => {
         displayName: 'custom-display-name',
         description: 'custom-description',
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/custom-repo/agent-engine-agent:latest',
@@ -694,22 +696,14 @@ describe('deployToAgentEngine', () => {
         displayName: 'test-agent',
         description: undefined,
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
           },
-          deploymentSpec: {
-            containerConcurrency: 9,
-            minInstances: 1,
-            maxInstances: 10,
-            resourceLimits: {
-              cpu: '1',
-              memory: '2Gi',
-            },
-          },
+          deploymentSpec: {},
         },
-        updateMask:
-          'display_name,spec.container_spec,spec.deployment_spec.container_concurrency,spec.deployment_spec.min_instances,spec.deployment_spec.max_instances,spec.deployment_spec.resource_limits',
+        updateMask: 'display_name,spec.agent_framework,spec.container_spec',
       },
     });
     expect(mockCreateInternal).not.toHaveBeenCalled();
@@ -742,22 +736,14 @@ describe('deployToAgentEngine', () => {
         displayName: 'test-agent',
         description: undefined,
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
           },
-          deploymentSpec: {
-            containerConcurrency: 9,
-            minInstances: 1,
-            maxInstances: 10,
-            resourceLimits: {
-              cpu: '1',
-              memory: '2Gi',
-            },
-          },
+          deploymentSpec: {},
         },
-        updateMask:
-          'display_name,spec.container_spec,spec.deployment_spec.container_concurrency,spec.deployment_spec.min_instances,spec.deployment_spec.max_instances,spec.deployment_spec.resource_limits',
+        updateMask: 'display_name,spec.agent_framework,spec.container_spec',
       },
     });
     expect(mockCreateInternal).not.toHaveBeenCalled();
@@ -775,8 +761,129 @@ describe('deployToAgentEngine', () => {
       config: expect.objectContaining({
         description: 'new-description',
         updateMask:
-          'display_name,description,spec.container_spec,spec.deployment_spec.container_concurrency,spec.deployment_spec.min_instances,spec.deployment_spec.max_instances,spec.deployment_spec.resource_limits',
+          'display_name,description,spec.agent_framework,spec.container_spec',
       }),
+    });
+  });
+
+  it('should keep the display name on update when none is provided', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+      displayName: undefined,
+    });
+
+    const {config} = mockUpdateInternal.mock.calls[0][0];
+    expect(config).not.toHaveProperty('displayName');
+    expect(config.updateMask).toBe('spec.agent_framework,spec.container_spec');
+  });
+
+  it('should send the display name on create when none is provided', async () => {
+    await deployToAgentEngine({...defaultOptions, displayName: undefined});
+
+    expect(mockCreateInternal.mock.calls[0][0].config.displayName).toBe(
+      'agent',
+    );
+  });
+
+  it('should update minInstances when it is 0', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+      minInstances: 0,
+    });
+
+    const {config} = mockUpdateInternal.mock.calls[0][0];
+    expect(config.spec.deploymentSpec).toEqual({minInstances: 0});
+    expect(config.updateMask).toBe(
+      'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances',
+    );
+  });
+
+  it('should update only minInstances when it is the only scaling option', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+      minInstances: 3,
+    });
+
+    const {config} = mockUpdateInternal.mock.calls[0][0];
+    expect(config.spec.deploymentSpec).toEqual({minInstances: 3});
+    expect(config.updateMask).toBe(
+      'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances',
+    );
+  });
+
+  it('should update only maxInstances when it is the only scaling option', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+      maxInstances: 8,
+    });
+
+    const {config} = mockUpdateInternal.mock.calls[0][0];
+    expect(config.spec.deploymentSpec).toEqual({maxInstances: 8});
+    expect(config.updateMask).toBe(
+      'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.max_instances',
+    );
+  });
+
+  it('should mask description, minInstances and maxInstances together on update', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+      description: 'new-description',
+      minInstances: 2,
+      maxInstances: 5,
+    });
+
+    const {config} = mockUpdateInternal.mock.calls[0][0];
+    expect(config.spec.deploymentSpec).toEqual({
+      minInstances: 2,
+      maxInstances: 5,
+    });
+    expect(config.updateMask).toBe(
+      'display_name,description,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances,spec.deployment_spec.max_instances',
+    );
+  });
+
+  it('sets spec.agentFramework to google-adk when creating a Reasoning Engine', async () => {
+    await deployToAgentEngine(defaultOptions);
+
+    const callArg = mockCreateInternal.mock.calls[0]?.[0];
+    expect(callArg?.config?.spec?.agentFramework).toBe('google-adk');
+    expect(callArg?.config).not.toHaveProperty('agentFramework');
+  });
+
+  it('sets spec.agentFramework to google-adk and includes spec.agent_framework in updateMask when updating a Reasoning Engine', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+    });
+
+    const callArg = mockUpdateInternal.mock.calls[0]?.[0];
+    expect(callArg?.config?.spec?.agentFramework).toBe('google-adk');
+    expect(callArg?.config).not.toHaveProperty('agentFramework');
+    const maskFields: string[] =
+      typeof callArg?.config?.updateMask === 'string'
+        ? callArg.config.updateMask.split(',')
+        : [];
+    expect(maskFields).toContain('spec.agent_framework');
+    expect(maskFields.indexOf('spec.agent_framework')).toBeLessThan(
+      maskFields.indexOf('spec.container_spec'),
+    );
+  });
+
+  it('should send default scaling and resource limits on create', async () => {
+    await deployToAgentEngine(defaultOptions);
+
+    expect(
+      mockCreateInternal.mock.calls[0][0].config.spec.deploymentSpec,
+    ).toEqual({
+      containerConcurrency: 9,
+      minInstances: 1,
+      maxInstances: 10,
+      resourceLimits: {cpu: '1', memory: '2Gi'},
     });
   });
 
@@ -1022,6 +1129,78 @@ describe('deployToAgentEngine', () => {
       expect(getDockerfileContent()).not.toContain('--otel_to_cloud');
     });
 
+    it('populates project and region from .env when options are omitted', async () => {
+      await writeDotenv(
+        'GOOGLE_CLOUD_PROJECT=env-project-123\nGOOGLE_CLOUD_LOCATION=europe-west1\n',
+      );
+
+      const optionsWithoutProjectOrRegion = {
+        ...defaultOptions,
+        project: undefined,
+        region: undefined,
+      };
+
+      await deployToAgentEngine(optionsWithoutProjectOrRegion);
+
+      expect(spawnMock).toHaveBeenCalledWith(
+        'gcloud',
+        expect.arrayContaining([
+          'builds',
+          'submit',
+          '--tag',
+          expect.stringContaining(
+            'europe-west1-docker.pkg.dev/env-project-123/agent-engine-repo/agent-engine-',
+          ),
+          '--project',
+          'env-project-123',
+        ]),
+        expect.anything(),
+      );
+      expect(console.info).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '`--project` is set by GOOGLE_CLOUD_PROJECT in',
+        ),
+      );
+      expect(console.info).toHaveBeenCalledWith(
+        expect.stringContaining(
+          '`--region` is set by GOOGLE_CLOUD_LOCATION in',
+        ),
+      );
+    });
+
+    it('warns and prefers CLI options when project and region are passed and .env defines them', async () => {
+      await writeDotenv(
+        'GOOGLE_CLOUD_PROJECT=env-project\nGOOGLE_CLOUD_LOCATION=env-location\n',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        project: 'cli-project',
+        region: 'us-east4',
+      });
+
+      expect(console.warn).toHaveBeenCalledWith(
+        'Ignoring GOOGLE_CLOUD_PROJECT in .env as `--project` was explicitly passed and takes precedence',
+      );
+      expect(console.warn).toHaveBeenCalledWith(
+        'Ignoring GOOGLE_CLOUD_LOCATION in .env as `--region` was explicitly passed and takes precedence',
+      );
+      expect(spawnMock).toHaveBeenCalledWith(
+        'gcloud',
+        expect.arrayContaining([
+          'builds',
+          'submit',
+          '--tag',
+          expect.stringContaining(
+            'us-east4-docker.pkg.dev/cli-project/agent-engine-repo/agent-engine-',
+          ),
+          '--project',
+          'cli-project',
+        ]),
+        expect.anything(),
+      );
+    });
+
     it('should rethrow .env read errors other than a missing file', async () => {
       await fs.mkdir(path.join(agentDir, '.env'));
 
@@ -1029,6 +1208,29 @@ describe('deployToAgentEngine', () => {
         /EISDIR/,
       );
       expect(spawnMock).not.toHaveBeenCalled();
+    });
+
+    it('does not log runtime-injection warning when .env has empty GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION', async () => {
+      await writeDotenv(
+        'GOOGLE_CLOUD_PROJECT=\nGOOGLE_CLOUD_LOCATION=\nMY_VAR=hello\n',
+      );
+
+      await deployToAgentEngine(defaultOptions);
+
+      expect(console.warn).not.toHaveBeenCalledWith(
+        expect.stringContaining('Agent Engine runtime sets it'),
+      );
+    });
+
+    it('forwards memoryServiceUri into the generated Dockerfile CMD', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        memoryServiceUri: 'rag://test-corpus',
+      });
+
+      expect(getDockerfileContent()).toContain(
+        "--memory_service_uri='rag://test-corpus'",
+      );
     });
 
     it('should accept caller env as a name-to-value map', async () => {
@@ -1087,6 +1289,13 @@ describe('deployToAgentEngine', () => {
           }),
         }),
       });
+      const {config} = mockUpdateInternal.mock.calls[0][0];
+      expect(config.updateMask.split(',')).toContain(
+        'spec.deployment_spec.env',
+      );
+      expect(config.updateMask.split(',')).not.toContain(
+        'spec.deployment_spec.secret_env',
+      );
       expect(getDockerfileContent()).toContain('--otel_to_cloud');
     });
   });

@@ -52,7 +52,7 @@ const NODE_BASE_IMAGE = 'node:24-alpine';
 
 export interface CreateDockerFileContentOptions {
   appName?: string;
-  project: string;
+  project?: string;
   region?: string;
   port: number;
   withUi: boolean;
@@ -60,6 +60,7 @@ export interface CreateDockerFileContentOptions {
   allowOrigins?: string;
   sessionServiceUri?: string;
   artifactServiceUri?: string;
+  memoryServiceUri?: string;
   otelToCloud?: boolean;
   a2a?: boolean;
   agentFileLoadOptions?: AgentFileOptions;
@@ -90,7 +91,11 @@ export interface BaseDeployOptions extends CreateDockerFileContentOptions {
 // anything outside this set.
 const SAFE_DOCKERFILE_TOKEN_RE = /^[A-Za-z0-9_.-]{1,128}$/;
 
-function assertSafeDockerfileToken(value: string, label: string): void {
+/**
+ * Validates that `value` is a safe plain-identifier token for embedding in
+ * generated deployment files.
+ */
+export function assertSafeDockerfileToken(value: string, label: string): void {
   if (!SAFE_DOCKERFILE_TOKEN_RE.test(value)) {
     throw new Error(
       `Invalid ${label} ${JSON.stringify(value)}: must match ${SAFE_DOCKERFILE_TOKEN_RE} to be safely embedded in the generated Dockerfile.`,
@@ -124,6 +129,17 @@ function assertNoDockerfileNewline(value: string, label: string): void {
 // metacharacters (including the `<`/`>` of comparator ranges) are rejected.
 const SAFE_NPM_VERSION_RE = /^[A-Za-z0-9_.+~^-]{1,128}$/;
 
+/**
+ * Validates that `value` is a safe npm version, range, or dist-tag.
+ */
+export function assertSafeNpmVersion(value: string): void {
+  if (!SAFE_NPM_VERSION_RE.test(value)) {
+    throw new Error(
+      `Invalid adkVersion ${JSON.stringify(value)}: must match ${SAFE_NPM_VERSION_RE} to be safely embedded in the generated Dockerfile.`,
+    );
+  }
+}
+
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -131,7 +147,9 @@ function shellQuote(value: string): string {
 export function createDockerFileContent(
   options: CreateDockerFileContentOptions,
 ): string {
-  assertSafeDockerfileToken(options.project, 'project');
+  if (options.project) {
+    assertSafeDockerfileToken(options.project, 'project');
+  }
   if (options.region) {
     assertSafeDockerfileToken(options.region, 'region');
   }
@@ -139,17 +157,14 @@ export function createDockerFileContent(
     assertSafeDockerfileToken(options.appName, 'appName');
   }
   const adkVersion = options.adkVersion || version;
-  if (!SAFE_NPM_VERSION_RE.test(adkVersion)) {
-    throw new Error(
-      `Invalid adkVersion ${JSON.stringify(adkVersion)}: must match ${SAFE_NPM_VERSION_RE} to be safely embedded in the generated Dockerfile.`,
-    );
-  }
+  assertSafeNpmVersion(adkVersion);
 
   const adkCommand = options.withUi ? 'web' : 'api_server';
   const adkServerOptions = [`--port=${options.port}`, '--host=0.0.0.0'];
 
-  // Only skip the container's own compile/bundle when the agent file was
-  // already compiled/bundled before being copied into the image.
+  // Skip the container's own compile and bundle when the staged agent file
+  // was already compiled or bundled. The host build injects the shim banner,
+  // and a second esbuild pass in the container declares it again.
   const stagedFileIsBundleOutput = options.agentFileLoadOptions
     ? Boolean(options.agentFileLoadOptions.compile) ||
       Boolean(options.agentFileLoadOptions.bundle)
@@ -184,12 +199,30 @@ export function createDockerFileContent(
     );
   }
 
+  if (options.memoryServiceUri) {
+    assertNoDockerfileNewline(options.memoryServiceUri, 'memoryServiceUri');
+    adkServerOptions.push(
+      `--memory_service_uri=${shellQuote(options.memoryServiceUri)}`,
+    );
+  }
+
   if (options.otelToCloud) {
     adkServerOptions.push('--otel_to_cloud');
   }
 
   if (options.a2a) {
     adkServerOptions.push('--a2a');
+  }
+
+  const envLines = [
+    'ENV PATH="/home/myuser/.local/bin:$PATH"',
+    'ENV GOOGLE_GENAI_USE_ENTERPRISE=1',
+  ];
+  if (options.project) {
+    envLines.push(`ENV GOOGLE_CLOUD_PROJECT=${options.project}`);
+  }
+  if (options.region) {
+    envLines.push(`ENV GOOGLE_CLOUD_LOCATION=${options.region}`);
   }
 
   return `
@@ -204,10 +237,7 @@ RUN adduser --disabled-password --gecos "" myuser && chown myuser:myuser /app
 USER myuser
 
 # Set up environment variables - Start
-ENV PATH="/home/myuser/.local/bin:$PATH"
-ENV GOOGLE_GENAI_USE_ENTERPRISE=1
-ENV GOOGLE_CLOUD_PROJECT=${options.project}
-ENV GOOGLE_CLOUD_LOCATION=${options.region}
+${envLines.join('\n')}
 # Set up environment variables - End
 
 # Copy application files
@@ -239,17 +269,46 @@ export async function createDockerFile(
   console.info('Creating Dockerfile complete:', dockerFilePath);
 }
 
+const AGENT_ENTRY_FILE_NAMES = ['app', 'agent', 'index'];
+
+/**
+ * Copies the agent files into `targetPath`.
+ *
+ * A single agent is copied to `<targetPath>/<fileName>`. With more than one
+ * agent, each one is copied to `<targetPath>/<agentName>/<entry>`, where
+ * `<entry>` is an `app`, `agent` or `index` file name. This is the layout that
+ * `AgentLoader` scans for, and it keeps agents with the same file name from
+ * overwriting each other.
+ */
 export async function copyAgentFiles(
   agentLoader: AgentLoader,
   targetPath: string,
 ): Promise<void> {
   const agentNames = await agentLoader.listAgents();
 
+  if (agentNames.length <= 1) {
+    for (const agentName of agentNames) {
+      const agentFile = await agentLoader.getAgentFile(agentName);
+      const fileName = path.parse(agentFile.getFilePath()).base;
+
+      await fs.cp(agentFile.getFilePath(), path.join(targetPath, fileName));
+    }
+    return;
+  }
+
   for (const agentName of agentNames) {
     const agentFile = await agentLoader.getAgentFile(agentName);
-    const fileName = path.parse(agentFile.getFilePath()).base;
+    const parsed = path.parse(agentFile.getFilePath());
+    const entryFileName = AGENT_ENTRY_FILE_NAMES.includes(parsed.name)
+      ? parsed.base
+      : `agent${parsed.ext}`;
+    const agentTargetDir = path.join(targetPath, agentName);
 
-    await fs.cp(agentFile.getFilePath(), path.join(targetPath, fileName));
+    await fs.mkdir(agentTargetDir, {recursive: true});
+    await fs.cp(
+      agentFile.getFilePath(),
+      path.join(agentTargetDir, entryFileName),
+    );
   }
 }
 

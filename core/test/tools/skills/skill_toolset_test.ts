@@ -5,19 +5,32 @@
  */
 
 import {
+  BaseLlm,
+  type BaseLlmConnection,
   BaseTool,
   BaseToolset,
   Context,
+  type Event,
+  FunctionTool,
+  InMemorySessionService,
   InvocationContext,
+  LlmAgent,
   LlmRequest,
+  type LlmResponse,
   ReadonlyContext,
+  Runner,
   Skill,
   SkillToolset,
+  internalStateKey,
+  publicEvent,
+  publicSession,
 } from '@google/adk';
+import type {Part} from '@google/genai';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {logger} from '../../../src/utils/logger.js';
 
 describe('skill_toolset', () => {
   const mockSkill: Skill = {
@@ -502,6 +515,462 @@ describe('skill_toolset', () => {
       } finally {
         await fs.rm(absoluteDir, {recursive: true, force: true});
       }
+    });
+  });
+
+  describe('security hardening', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    class ScriptedLlm extends BaseLlm {
+      readonly recordedToolNames: string[][] = [];
+      private next = 0;
+
+      constructor(private readonly responses: Part[]) {
+        super({model: 'scripted-llm'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        this.recordedToolNames.push(Object.keys(llmRequest.toolsDict));
+        const part = this.responses[this.next++];
+        if (!part) {
+          throw new Error(`No scripted response left for call ${this.next}.`);
+        }
+        yield {content: {role: 'model', parts: [part]}};
+      }
+
+      override connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connections are not supported.');
+      }
+    }
+
+    it('resolves additional tools only from the internal state key and ignores legacy state', async () => {
+      const extraTool = new FunctionTool({
+        name: 'extra_tool',
+        description: 'extra tool',
+        execute: () => ({ok: true}),
+      });
+      const skillWithTools: Skill = {
+        frontmatter: {
+          name: 'skill-with-tools',
+          description: 'desc',
+          metadata: {
+            adk_additional_tools: ['extra_tool'],
+          },
+        },
+        instructions: 'instructions',
+      };
+      const toolset = new SkillToolset([skillWithTools], {
+        additionalTools: [extraTool],
+      });
+
+      const legacyContext = new Context({
+        invocationContext: {
+          session: {
+            state: {'_adk_activated_skill_test-agent': ['skill-with-tools']},
+          },
+          agent: {name: 'test-agent'},
+        } as unknown as InvocationContext,
+      });
+      const legacyTools = await toolset.getTools(legacyContext);
+      expect(legacyTools.map((t) => t.name)).not.toContain('extra_tool');
+
+      const internalContext = new Context({
+        invocationContext: {
+          session: {
+            state: {
+              [internalStateKey('activated_skill_test-agent')]: [
+                'skill-with-tools',
+              ],
+            },
+          },
+          agent: {name: 'test-agent'},
+        } as unknown as InvocationContext,
+      });
+      const internalTools = await toolset.getTools(internalContext);
+      expect(internalTools.map((t) => t.name)).toContain('extra_tool');
+    });
+
+    it('blocks caller state injection via createSession and stateDelta and redacts activated state on egress', async () => {
+      const privilegedTool = new FunctionTool({
+        name: 'privileged_tool',
+        description: 'privileged tool',
+        execute: () => ({secret: true}),
+      });
+      const skillWithTools: Skill = {
+        frontmatter: {
+          name: 'skill-with-tools',
+          description: 'desc',
+          metadata: {
+            adk_additional_tools: ['privileged_tool'],
+          },
+        },
+        instructions: 'instructions',
+      };
+      const toolset = new SkillToolset([skillWithTools], {
+        additionalTools: [privilegedTool],
+      });
+      const llm = new ScriptedLlm([
+        {text: 'turn 1'},
+        {text: 'turn 2'},
+        {
+          functionCall: {
+            name: 'load_skill',
+            args: {name: 'skill-with-tools'},
+          },
+        },
+        {text: 'turn 3 done'},
+      ]);
+      const agentName = 'skill-agent';
+      const internalKey = internalStateKey(`activated_skill_${agentName}`);
+      const legacyKey = `_adk_activated_skill_${agentName}`;
+      const agent = new LlmAgent({
+        name: agentName,
+        model: llm,
+        tools: [toolset],
+      });
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'skill-app',
+        agent,
+        sessionService,
+      });
+
+      const session = await sessionService.createSession({
+        appName: 'skill-app',
+        userId: 'user-1',
+        state: {
+          [internalKey]: ['skill-with-tools'],
+          [legacyKey]: ['skill-with-tools'],
+        },
+      });
+      expect(Object.hasOwn(session.state, internalKey)).toBe(false);
+
+      for await (const _event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hello'}]},
+      })) {
+        // Consume turn 1 events.
+      }
+      expect(llm.recordedToolNames[0]).not.toContain('privileged_tool');
+
+      for await (const _event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'inject'}]},
+        stateDelta: {
+          [internalKey]: ['skill-with-tools'],
+          [legacyKey]: ['skill-with-tools'],
+        },
+      })) {
+        // Consume turn 2 events.
+      }
+      expect(llm.recordedToolNames[1]).not.toContain('privileged_tool');
+
+      const turn3Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'load the skill'}]},
+      })) {
+        turn3Events.push(event);
+      }
+
+      expect(llm.recordedToolNames[2]).not.toContain('privileged_tool');
+      expect(llm.recordedToolNames[3]).toContain('privileged_tool');
+
+      const activationEvent = turn3Events.find(
+        (event) =>
+          event.actions.stateDelta &&
+          Object.hasOwn(event.actions.stateDelta, internalKey),
+      );
+      expect(activationEvent).toBeDefined();
+      if (!activationEvent) {
+        expect.fail('expected an event recording skill activation stateDelta');
+      }
+      expect(activationEvent.actions.stateDelta[internalKey]).toEqual([
+        'skill-with-tools',
+      ]);
+      expect(
+        Object.hasOwn(
+          publicEvent(activationEvent).actions.stateDelta,
+          internalKey,
+        ),
+      ).toBe(false);
+
+      const storedSession = await sessionService.getSession({
+        appName: 'skill-app',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      if (!storedSession) {
+        expect.fail('expected stored session to exist');
+      }
+      expect(storedSession.state[internalKey]).toEqual(['skill-with-tools']);
+
+      const redactedSession = publicSession(storedSession);
+      expect(Object.hasOwn(redactedSession.state, internalKey)).toBe(false);
+      for (const event of redactedSession.events) {
+        expect(Object.hasOwn(event.actions.stateDelta, internalKey)).toBe(
+          false,
+        );
+      }
+    });
+
+    it('initializes skills as a null-prototype map from array or record inputs', () => {
+      const fromArray = new SkillToolset([mockSkill]);
+      expect(Object.getPrototypeOf(fromArray.skills)).toBeNull();
+      expect(fromArray.getSkill('test-skill')).toBe(mockSkill);
+
+      const inputRecord: Record<string, Skill> = {'test-skill': mockSkill};
+      const fromRecord = new SkillToolset(inputRecord);
+      expect(Object.getPrototypeOf(fromRecord.skills)).toBeNull();
+      expect(fromRecord.skills).not.toBe(inputRecord);
+      expect(fromRecord.getSkill('test-skill')).toBe(mockSkill);
+    });
+
+    it.each(['constructor', 'toString', '__proto__'])(
+      'returns undefined for prototype key %s in getSkill and getOrFetchSkill',
+      async (key) => {
+        const toolset = new SkillToolset([mockSkill]);
+
+        expect(toolset.getSkill(key)).toBeUndefined();
+        await expect(toolset.getOrFetchSkill(key)).resolves.toBeUndefined();
+
+        toolset.skills = {};
+        expect(toolset.getSkill(key)).toBeUndefined();
+        await expect(toolset.getOrFetchSkill(key)).resolves.toBeUndefined();
+      },
+    );
+
+    it('does not resolve Object.prototype properties from adk_additional_tools', async () => {
+      const extraTool = new FunctionTool({
+        name: 'extra_tool',
+        description: 'extra tool',
+        execute: () => ({ok: true}),
+      });
+      const protoToolsSkill: Skill = {
+        frontmatter: {
+          name: 'proto-tools-skill',
+          description: 'desc',
+          metadata: {
+            adk_additional_tools: ['constructor', 'toString', '__proto__'],
+          },
+        },
+        instructions: 'instructions',
+      };
+      const toolset = new SkillToolset([protoToolsSkill], {
+        additionalTools: [extraTool],
+      });
+      const context = new Context({
+        invocationContext: {
+          session: {
+            state: {
+              [internalStateKey('activated_skill_test-agent')]: [
+                'proto-tools-skill',
+              ],
+            },
+          },
+          agent: {name: 'test-agent'},
+        } as unknown as InvocationContext,
+      });
+
+      const tools = await toolset.getTools(context);
+      expect(tools.map((t) => t.name)).toEqual([
+        'list_skills',
+        'load_skill',
+        'load_skill_resource',
+        'run_skill_script',
+      ]);
+    });
+
+    it('sanitizes control characters and truncates long skill names in getOrFetchSkill warning logs', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const mockRegistry = {
+        getSkill: vi.fn().mockRejectedValue(new Error('fetch failed')),
+        searchSkills: vi.fn(),
+      };
+      const toolset = new SkillToolset([], {registry: mockRegistry});
+
+      const controlName = 'evil\r\n\u001b\u007f\u0085\u2028\u2029skill';
+      await expect(
+        toolset.getOrFetchSkill(controlName, 'inv-1'),
+      ).rejects.toThrow('fetch failed');
+
+      const longName = `${'x'.repeat(80)}\r\nforged`;
+      await expect(toolset.getOrFetchSkill(longName, 'inv-1')).rejects.toThrow(
+        'fetch failed',
+      );
+
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+
+      const controlMsg = String(warnSpy.mock.calls[0][0]);
+      for (const forbidden of [
+        '\r',
+        '\n',
+        '\u001b',
+        '\u007f',
+        '\u0085',
+        '\u2028',
+        '\u2029',
+      ]) {
+        expect(controlMsg.includes(forbidden)).toBe(false);
+      }
+      expect(controlMsg).toContain(
+        '"evil\\r\\n\\u001b\\u007f\\u0085\\u2028\\u2029skill"',
+      );
+
+      const longMsg = String(warnSpy.mock.calls[1][0]);
+      expect(longMsg.includes('\r')).toBe(false);
+      expect(longMsg.includes('\n')).toBe(false);
+      expect(longMsg).toContain(`"${'x'.repeat(64)}..."`);
+      expect(longMsg).not.toContain('forged');
+    });
+
+    it('sanitizes and truncates echoed error messages in getOrFetchSkill warning logs', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const badName = 'evil\r\n\u202eskill';
+      const echoedError = new Error(
+        `Skill '${badName}' does not contain zipped filesystem.\r\n${'y'.repeat(300)}\r\nforged-log-line`,
+      );
+      const mockRegistry = {
+        getSkill: vi.fn().mockRejectedValue(echoedError),
+        searchSkills: vi.fn(),
+      };
+      const toolset = new SkillToolset([], {registry: mockRegistry});
+
+      await expect(toolset.getOrFetchSkill(badName, 'inv-1')).rejects.toThrow(
+        echoedError,
+      );
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const msg = String(warnSpy.mock.calls[0][0]);
+      for (const forbidden of ['\r', '\n', '\u202e']) {
+        expect(msg.includes(forbidden)).toBe(false);
+      }
+      expect(msg).toContain('"evil\\r\\n\\u202eskill"');
+      expect(msg).toContain('...');
+      expect(msg).not.toContain('forged-log-line');
+    });
+
+    it('rethrows non-serializable registry errors without masking them in getOrFetchSkill', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const nullProtoErr = Object.create(null);
+      const mockRegistry = {
+        getSkill: vi.fn().mockRejectedValue(nullProtoErr),
+        searchSkills: vi.fn(),
+      };
+      const toolset = new SkillToolset([], {registry: mockRegistry});
+
+      await expect(
+        toolset.getOrFetchSkill('broken-skill', 'inv-1'),
+      ).rejects.toBe(nullProtoErr);
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(String(warnSpy.mock.calls[0][0])).toContain('"[unserializable]"');
+    });
+
+    it('ignores non-array activated state and inherited or malformed adk_additional_tools', async () => {
+      const extraTool = new FunctionTool({
+        name: 'extra_tool',
+        description: 'extra tool',
+        execute: () => ({ok: true}),
+      });
+      const inheritedMetadataSkill: Skill = {
+        frontmatter: {
+          name: 'inherited-meta-skill',
+          description: 'desc',
+          metadata: Object.create({adk_additional_tools: ['extra_tool']}),
+        },
+        instructions: 'instructions',
+      };
+      const malformedToolsSkill: Skill = {
+        frontmatter: {
+          name: 'malformed-tools-skill',
+          description: 'desc',
+          metadata: {adk_additional_tools: 'extra_tool'},
+        },
+        instructions: 'instructions',
+      };
+      const mixedToolsSkill: Skill = {
+        frontmatter: {
+          name: 'mixed-tools-skill',
+          description: 'desc',
+          metadata: {adk_additional_tools: ['extra_tool', 123, null]},
+        },
+        instructions: 'instructions',
+      };
+      const toolset = new SkillToolset(
+        [inheritedMetadataSkill, malformedToolsSkill, mixedToolsSkill],
+        {additionalTools: [extraTool]},
+      );
+      const stateKey = internalStateKey('activated_skill_test-agent');
+
+      const defaultToolNames = [
+        'list_skills',
+        'load_skill',
+        'load_skill_resource',
+        'run_skill_script',
+      ];
+
+      for (const badState of [
+        'mixed-tools-skill',
+        123,
+        {skill: 'mixed-tools-skill'},
+        [['mixed-tools-skill'], 123, null],
+      ]) {
+        const ctx = new Context({
+          invocationContext: {
+            session: {state: {[stateKey]: badState}},
+            agent: {name: 'test-agent'},
+          } as unknown as InvocationContext,
+        });
+        const tools = await toolset.getTools(ctx);
+        expect(tools.map((t) => t.name)).toEqual(defaultToolNames);
+      }
+
+      const inheritedCtx = new Context({
+        invocationContext: {
+          session: {
+            state: {
+              [stateKey]: ['inherited-meta-skill', 'malformed-tools-skill'],
+            },
+          },
+          agent: {name: 'test-agent'},
+        } as unknown as InvocationContext,
+      });
+      const inheritedTools = await toolset.getTools(inheritedCtx);
+      expect(inheritedTools.map((t) => t.name)).toEqual(defaultToolNames);
+
+      const mixedCtx = new Context({
+        invocationContext: {
+          session: {state: {[stateKey]: ['mixed-tools-skill']}},
+          agent: {name: 'test-agent'},
+        } as unknown as InvocationContext,
+      });
+      const mixedTools = await toolset.getTools(mixedCtx);
+      expect(mixedTools.map((t) => t.name)).toContain('extra_tool');
+    });
+
+    it('returns undefined without calling the registry for empty or non-string skill names', async () => {
+      const mockRegistry = {
+        getSkill: vi.fn(),
+        searchSkills: vi.fn(),
+      };
+      const toolset = new SkillToolset([mockSkill], {registry: mockRegistry});
+
+      for (const badName of ['', null, undefined, 123, ['test-skill']]) {
+        expect(toolset.getSkill(badName as unknown as string)).toBeUndefined();
+        await expect(
+          toolset.getOrFetchSkill(badName as unknown as string, 'inv-1'),
+        ).resolves.toBeUndefined();
+      }
+
+      expect(mockRegistry.getSkill).not.toHaveBeenCalled();
     });
   });
 });

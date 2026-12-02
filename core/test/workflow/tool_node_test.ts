@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import * as functions from '../../src/agents/functions.js';
 import {getFunctionResponses} from '../../src/events/event.js';
 import {BasePlugin} from '../../src/plugins/base_plugin.js';
 import {BaseTool, RunAsyncToolRequest} from '../../src/tools/base_tool.js';
@@ -35,6 +36,10 @@ class StateWritingTool extends BaseTool {
 }
 
 describe('ToolNode execution', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('invokes the tool with coerced args and surfaces the response', async () => {
     const tool = new EchoTool();
     const {events, output} = await driveNode(new ToolNode(tool), {city: 'ams'});
@@ -82,6 +87,28 @@ describe('ToolNode execution', () => {
       }
     }
     expect(() => new ToolNode(new LongTool())).toThrow(/long-running/i);
+  });
+
+  it('registers the tool in a null-prototype toolsDict even when named __proto__', async () => {
+    class ProtoNamedTool extends BaseTool {
+      constructor() {
+        super({name: '__proto__', description: 'proto-named tool'});
+      }
+      async runAsync(): Promise<unknown> {
+        return {ok: true};
+      }
+    }
+
+    const spy = vi.spyOn(functions, 'handleFunctionCallList');
+    const tool = new ProtoNamedTool();
+    const {output} = await driveNode(new ToolNode(tool), {});
+
+    expect(output).toEqual({ok: true});
+    const passedDict = spy.mock.calls[0]?.[0].toolsDict;
+    expect(passedDict).toBeDefined();
+    expect(Object.getPrototypeOf(passedDict)).toBeNull();
+    expect(Object.hasOwn(passedDict!, '__proto__')).toBe(true);
+    expect(passedDict!['__proto__']).toBe(tool);
   });
 });
 
