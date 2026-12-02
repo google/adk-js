@@ -15,6 +15,81 @@ import {BaseEnvironment, ExecutionResult} from './base_environment.js';
 /** Prefix for the temporary workspace created when no `workingDir` is given. */
 const TEMP_WORKSPACE_PREFIX = 'adk_workspace_';
 
+/** Maximum symlink hops followed while resolving non-existent paths. */
+const MAX_SYMLINK_DEPTH = 40;
+
+function isMissingOrNotDirError(e: unknown): boolean {
+  return (
+    typeof e === 'object' &&
+    e !== null &&
+    'code' in e &&
+    (e.code === 'ENOENT' || e.code === 'ENOTDIR')
+  );
+}
+
+/**
+ * Resolves `targetPath` through symlinks, including dangling symlinks and
+ * uncreated trailing segments, by walking up to the nearest existing ancestor.
+ */
+async function resolveWithNearestExistingAncestor(
+  targetPath: string,
+  displayPath: string,
+): Promise<string> {
+  let current = targetPath;
+  const trailingParts: string[] = [];
+  let symlinkDepth = 0;
+
+  while (true) {
+    try {
+      const resolved = await fs.realpath(current);
+      return trailingParts.length === 0
+        ? resolved
+        : path.join(resolved, ...trailingParts);
+    } catch (e: unknown) {
+      if (!isMissingOrNotDirError(e)) {
+        throw e;
+      }
+    }
+
+    let isSymlink = false;
+    try {
+      const stat = await fs.lstat(current);
+      isSymlink = stat.isSymbolicLink();
+    } catch (e: unknown) {
+      if (!isMissingOrNotDirError(e)) {
+        throw e;
+      }
+    }
+
+    if (isSymlink) {
+      symlinkDepth++;
+      if (symlinkDepth > MAX_SYMLINK_DEPTH) {
+        throw new Error(
+          `Too many levels of symbolic links while resolving path: ${displayPath}`,
+        );
+      }
+      const linkTarget = await fs.readlink(current);
+      const realParent = await fs.realpath(path.dirname(current));
+      const resolvedLinkTarget = path.resolve(realParent, linkTarget);
+      current =
+        trailingParts.length === 0
+          ? resolvedLinkTarget
+          : path.join(resolvedLinkTarget, ...trailingParts);
+      trailingParts.length = 0;
+      continue;
+    }
+
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return trailingParts.length === 0
+        ? current
+        : path.join(current, ...trailingParts);
+    }
+    trailingParts.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
 /** Options for {@link LocalEnvironment}. */
 export interface LocalEnvironmentOptions {
   /**
@@ -29,18 +104,26 @@ export interface LocalEnvironmentOptions {
 }
 
 /**
- * Resolves `filePath` against `workingDir` and rejects anything outside it.
+ * Resolves `filePath` against `realpath(workingDir)`, following symlinks
+ * (including dangling symlinks and uncreated descendants), and rejects any
+ * target outside `realpath(workingDir)`.
  *
- * This is a **lexical** containment check on the resolved path strings, not a
- * sandbox: it does not survive symlinks, hardlinks, bind mounts, or TOCTOU
- * races. It is a guard against accidental traversal, not a security boundary.
+ * This is not a sandbox: it does not defend against TOCTOU races, hardlinks,
+ * bind mounts, or arbitrary shell commands.
  *
- * @throws If the resolved path is not inside `workingDir`.
+ * @throws If the resolved path escapes `realpath(workingDir)`.
  */
-function resolvePathInWorkingDir(workingDir: string, filePath: string): string {
-  const base = path.resolve(workingDir);
-  const resolved = path.resolve(base, filePath);
-  const relative = path.relative(base, resolved);
+async function resolvePathInWorkingDir(
+  workingDir: string,
+  filePath: string,
+): Promise<string> {
+  const realBase = await fs.realpath(workingDir);
+  const candidate = path.resolve(realBase, filePath);
+  const resolved = await resolveWithNearestExistingAncestor(
+    candidate,
+    filePath,
+  );
+  const relative = path.relative(realBase, resolved);
   if (
     relative === '..' ||
     relative.startsWith(`..${path.sep}`) ||
@@ -72,8 +155,10 @@ function resolvePathInWorkingDir(workingDir: string, filePath: string): string {
  *   may survive, and anything they write after the kill is not captured. On
  *   Windows such a survivor also keeps the working directory locked, so a
  *   {@link close} following a timeout can fail to remove a temporary workspace.
- * - File paths are confined to the working directory by a lexical check only
- *   (see {@link readFile} and {@link writeFile}).
+ * - File paths are resolved through symlinks via `realpath` against
+ *   `realpath(workingDir)`, which is still not a sandbox: TOCTOU races,
+ *   hardlinks, bind mounts, and arbitrary {@link execute} commands are not
+ *   contained (see {@link readFile} and {@link writeFile}).
  */
 @experimental
 export class LocalEnvironment extends BaseEnvironment {
@@ -177,23 +262,27 @@ export class LocalEnvironment extends BaseEnvironment {
   /**
    * Reads a file from the working directory.
    *
-   * `filePath` is confined to the working directory by a lexical check on the
-   * resolved path, which is not a sandbox.
+   * `filePath` is resolved through symlinks via `realpath` against
+   * `realpath(workingDir)`. This is not a sandbox: TOCTOU races, hardlinks,
+   * bind mounts, and arbitrary {@link execute} commands are not contained.
    *
    * @throws If the environment is not initialized, if the path escapes the
    *   working directory, or — as `ENOENT` — if the file does not exist.
    */
   override async readFile(filePath: string): Promise<Uint8Array> {
     this.assertInitialized();
-    return fs.readFile(resolvePathInWorkingDir(this.workingDir, filePath));
+    return fs.readFile(
+      await resolvePathInWorkingDir(this.workingDir, filePath),
+    );
   }
 
   /**
    * Writes a file in the working directory, creating parent directories.
    *
-   * `filePath` is confined to the working directory by a lexical check on the
-   * resolved path, which is not a sandbox. No newline translation is applied,
-   * so explicit CRLF sequences are preserved.
+   * `filePath` is resolved through symlinks via `realpath` against
+   * `realpath(workingDir)`. This is not a sandbox: TOCTOU races, hardlinks,
+   * bind mounts, and arbitrary {@link execute} commands are not contained. No
+   * newline translation is applied, so explicit CRLF sequences are preserved.
    *
    * @throws If the environment is not initialized or the path escapes the
    *   working directory.
@@ -203,7 +292,7 @@ export class LocalEnvironment extends BaseEnvironment {
     content: string | Uint8Array,
   ): Promise<void> {
     this.assertInitialized();
-    const resolved = resolvePathInWorkingDir(this.workingDir, filePath);
+    const resolved = await resolvePathInWorkingDir(this.workingDir, filePath);
     await fs.mkdir(path.dirname(resolved), {recursive: true});
     await fs.writeFile(resolved, content);
   }

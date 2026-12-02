@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GcsArtifactService} from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {GcsArtifactService, InputValidationError} from '@google/adk';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
 const {StorageMock, storageMock} = vi.hoisted(() => {
@@ -590,6 +590,178 @@ describe('GcsArtifactService', () => {
         filename: 'doc/nested',
       });
       expect(nested?.text).toBe('nested v0');
+    });
+  });
+
+  describe('input validation', () => {
+    const validRequest = {
+      appName: 'test-app',
+      userId: 'test-user',
+      sessionId: 'test-session',
+      filename: 'report.txt',
+    };
+    const invalidInputs = [
+      '../',
+      'user/..',
+      '/etc/passwd',
+      'a\x00b',
+      '..',
+      'user:../secret',
+    ];
+    let service: GcsArtifactService;
+
+    beforeEach(() => {
+      storageMock.buckets.clear();
+      StorageMock.mockClear();
+      service = new GcsArtifactService(bucketName);
+    });
+
+    const keyFieldCases: Array<
+      [field: 'appName' | 'userId' | 'sessionId' | 'filename', value: string]
+    > = (['appName', 'userId', 'sessionId', 'filename'] as const).flatMap(
+      (field) =>
+        invalidInputs.map((value): [typeof field, string] => [field, value]),
+    );
+
+    it.each(keyFieldCases)(
+      'rejects invalid %s (%j) across artifact operations before contacting GCS',
+      async (field, invalidValue) => {
+        const request = {...validRequest, [field]: invalidValue};
+
+        await expect(
+          service.saveArtifact({...request, artifact: {text: 'payload'}}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(service.loadArtifact(request)).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        await expect(service.deleteArtifact(request)).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        await expect(service.listVersions(request)).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        await expect(
+          service.listArtifactVersions(request),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          service.getArtifactVersion(request),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    const listKeysFieldCases: Array<
+      [field: 'appName' | 'userId' | 'sessionId', value: string]
+    > = (['appName', 'userId', 'sessionId'] as const).flatMap((field) =>
+      invalidInputs.map((value): [typeof field, string] => [field, value]),
+    );
+
+    it.each(listKeysFieldCases)(
+      'rejects invalid %s (%j) in listArtifactKeys before contacting GCS',
+      async (field, invalidValue) => {
+        await expect(
+          service.listArtifactKeys({
+            appName: validRequest.appName,
+            userId: validRequest.userId,
+            sessionId: validRequest.sessionId,
+            [field]: invalidValue,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects reserved sessionId user across session-scoped operations and listArtifactKeys before contacting GCS', async () => {
+      const reservedRequest = {...validRequest, sessionId: 'user'};
+
+      await expect(
+        service.saveArtifact({...reservedRequest, artifact: {text: 'payload'}}),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.loadArtifact(reservedRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.deleteArtifact(reservedRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listVersions(reservedRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listArtifactVersions(reservedRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.getArtifactVersion(reservedRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+          sessionId: 'user',
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it.each([-1, 1.5])(
+      'rejects invalid version %s on loadArtifact and getArtifactVersion before contacting GCS',
+      async (invalidVersion) => {
+        await expect(
+          service.loadArtifact({...validRequest, version: invalidVersion}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          service.getArtifactVersion({
+            ...validRequest,
+            version: invalidVersion,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows valid user-scoped and nested artifact paths', async () => {
+      const userFilename = 'user:prefs/theme.json';
+      const nestedFilename = 'reports/2026/summary.txt';
+
+      const userVersion = await service.saveArtifact({
+        ...validRequest,
+        filename: userFilename,
+        artifact: {text: '{"theme":"dark"}'},
+      });
+      const nestedVersion = await service.saveArtifact({
+        ...validRequest,
+        filename: nestedFilename,
+        artifact: {text: 'quarterly summary'},
+      });
+
+      expect(userVersion).toBe(0);
+      expect(nestedVersion).toBe(0);
+      expect(
+        (
+          await service.loadArtifact({
+            ...validRequest,
+            filename: userFilename,
+          })
+        )?.text,
+      ).toBe('{"theme":"dark"}');
+      expect(
+        (
+          await service.loadArtifact({
+            ...validRequest,
+            filename: nestedFilename,
+          })
+        )?.text,
+      ).toBe('quarterly summary');
+      expect(
+        await service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+          sessionId: validRequest.sessionId,
+        }),
+      ).toEqual([nestedFilename, userFilename]);
     });
   });
 });
