@@ -17,6 +17,7 @@ import {
   LlmResponse,
 } from '@google/adk';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {CONTEXT_KEY} from '../../src/code_executors/code_executor_context.js';
 
 describe('AgentEngineSandboxCodeExecutor', () => {
   let executor: AgentEngineSandboxCodeExecutor;
@@ -516,7 +517,7 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       expect(contextWithoutState.session?.state).toEqual({
         sandbox_name_language_python:
           'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
-        _code_execution_context: {
+        [CONTEXT_KEY]: {
           sandbox_name_language_python:
             'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
         },
@@ -667,15 +668,15 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       expect(invocationContext.session?.state).toEqual({
         sandbox_name_language_javascript:
           'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
-        _code_execution_context: {
+        [CONTEXT_KEY]: {
           sandbox_name_language_javascript:
             'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
         },
       });
     });
 
-    it('reuses existing sandbox from _code_execution_context in session state', async () => {
-      invocationContext.session!.state!['_code_execution_context'] = {
+    it('reuses existing sandbox from CONTEXT_KEY in session state', async () => {
+      invocationContext.session!.state![CONTEXT_KEY] = {
         sandbox_name_language_python:
           'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
       };
@@ -778,9 +779,9 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       expect(created).toBe(1);
       const names = storedStates.map(
         (s) =>
-          (
-            s['_code_execution_context'] as Record<string, unknown> | undefined
-          )?.['sandbox_name_language_python'],
+          (s[CONTEXT_KEY] as Record<string, unknown> | undefined)?.[
+            'sandbox_name_language_python'
+          ],
       );
       expect(names).toEqual(['sandbox-1', 'sandbox-1', 'sandbox-1']);
     });

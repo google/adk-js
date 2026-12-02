@@ -85,13 +85,13 @@ export class BashToolPolicy {
         const prefixArgv = tokenizeCommand(prefix);
         if (prefixArgv.length === 0) {
           logger.warn(
-            `Ignoring empty allowedCommandPrefixes entry ${JSON.stringify(prefix)}`,
+            `[BashToolPolicy] Ignoring empty allowedCommandPrefixes entry ${JSON.stringify(prefix)}`,
           );
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         logger.warn(
-          `Ignoring unparsable allowedCommandPrefixes entry ${JSON.stringify(prefix)}: ${message}`,
+          `[BashToolPolicy] Ignoring unparsable allowedCommandPrefixes entry ${JSON.stringify(prefix)}: ${message}`,
         );
       }
     }
@@ -433,6 +433,10 @@ export class ExecuteBashTool extends BaseTool {
     };
   }
 
+  override async checkRequireConfirmation(): Promise<boolean> {
+    return this.requireConfirmation;
+  }
+
   override async runAsync(req: RunAsyncToolRequest): Promise<BashToolResult> {
     const rawCommand = req.args?.command;
     const command = typeof rawCommand === 'string' ? rawCommand : '';
@@ -493,17 +497,28 @@ export class ExecuteBashTool extends BaseTool {
     }
 
     // Execute subprocess.
-    return this.executeProcess(argv);
+    return this.executeProcess(argv, req.toolContext?.abortSignal);
   }
 
-  private executeProcess(argv: string[]): Promise<BashToolResult> {
+  private executeProcess(
+    argv: string[],
+    abortSignal?: AbortSignal,
+  ): Promise<BashToolResult> {
+    if (abortSignal?.aborted) {
+      return Promise.resolve({
+        error: 'Command execution was aborted.',
+        stdout: '<no stdout captured>',
+        stderr: '<no stderr captured>',
+      });
+    }
+
     return new Promise((resolve) => {
       let child: ChildProcess;
       try {
         child = spawn(argv[0], argv.slice(1), {
           cwd: this.workspace,
-          // Its own process group, so a timeout can signal the whole tree.
-          // Equivalent to upstream's `start_new_session=True`.
+          // Its own process group, so a timeout or abort can signal the whole
+          // tree. Equivalent to upstream's `start_new_session=True`.
           detached: true,
           // The command never inherits the agent's stdin: anything that reads
           // it sees EOF instead of blocking until the timeout.
@@ -525,7 +540,22 @@ export class ExecuteBashTool extends BaseTool {
       let stderrBytes = 0;
       let outputLimitExceeded = false;
       let timedOut = false;
+      let aborted = false;
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      const onAbort = () => {
+        aborted = true;
+        killProcessGroup(child);
+      };
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        abortSignal?.removeEventListener('abort', onAbort);
+      };
 
       const decodeChunks = (chunks: Buffer[], fallback: string): string => {
         if (chunks.length === 0) {
@@ -538,6 +568,7 @@ export class ExecuteBashTool extends BaseTool {
       const settle = (result: BashToolResult) => {
         if (settled) return;
         settled = true;
+        cleanup();
         resolve(result);
       };
 
@@ -577,12 +608,15 @@ export class ExecuteBashTool extends BaseTool {
         }
       });
 
-      let timer: ReturnType<typeof setTimeout> | undefined;
       if (this.policy.timeoutSeconds > 0) {
         timer = setTimeout(() => {
           timedOut = true;
           killProcessGroup(child);
         }, this.policy.timeoutSeconds * 1000);
+      }
+
+      if (abortSignal) {
+        abortSignal.addEventListener('abort', onAbort, {once: true});
       }
 
       // Upstream kills the group in a `finally` as well, so a command that
@@ -594,7 +628,6 @@ export class ExecuteBashTool extends BaseTool {
       });
 
       child.on('error', (err) => {
-        if (timer) clearTimeout(timer);
         settle({
           error: `Execution failed: ${err.message}`,
           stdout: decodeChunks(stdoutChunks, '<no stdout captured>'),
@@ -603,9 +636,18 @@ export class ExecuteBashTool extends BaseTool {
       });
 
       child.on('close', (exitCode) => {
-        if (timer) clearTimeout(timer);
         const stdout = decodeChunks(stdoutChunks, '<no stdout captured>');
         const stderr = decodeChunks(stderrChunks, '<no stderr captured>');
+
+        if (aborted) {
+          settle({
+            error: 'Command execution was aborted.',
+            stdout,
+            stderr,
+            returncode: exitCode,
+          });
+          return;
+        }
 
         if (timedOut) {
           settle({

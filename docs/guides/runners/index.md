@@ -84,9 +84,10 @@ an event or as a thrown error.
    them. A message with no parts throws `No parts in the newMessage.`
 5. The runner picks the agent that continues the conversation, described in
    [Which agent answers](#which-agent-answers).
-6. Plugins get `beforeRunCallback`. A plugin that returns content there ends
-   the invocation: the runner stores that content as an event authored by
-   `model`, yields it, and never starts the agent.
+6. Plugins get `beforeRunCallback`. When a plugin returns content there, the
+   runner wraps it in an event authored by `model` and passes that event
+   through `onEventCallback`. The runner stores the resulting event unless it
+   is partial, yields it, and never starts the agent.
 7. The agent runs. Each event it produces goes through `onEventCallback`, is
    appended to the session unless it is partial, and is then yielded.
 8. Plugins receive `afterRunCallback` when the started run finishes normally,
@@ -164,10 +165,15 @@ back after the generator finishes.
 A conversation with sub-agents does not always restart at the root. Before the
 agent runs, the runner reads the session and picks, in order:
 
-1. With `resumabilityConfig.isResumable` set, and the last event answering a
-   function call, the agent that made that call. When the answers resolve to
-   calls from more than one agent, the run throws, because no single agent can
-   be resumed.
+1. When the last event answers a function call, the agent that made that call.
+   A function response the user sends always routes there, so a sub-agent that
+   asked for a credential or a long-running result gets the answer even without
+   resumability. A function response written by an agent routes there only with
+   `resumabilityConfig.isResumable` set. A call that an abort closed is not
+   resumed: when the last event, or the newest event not from the user, is an
+   abort event, this step is skipped. When the answers resolve to calls from
+   more than one agent, the run throws with `isResumable` set, because no single
+   agent can be resumed; without it, this step is skipped.
 2. Otherwise, walking back from the newest event, the author of the most recent
    non-user event, when it is the root, or when it is an `LlmAgent` whose
    ancestors are all `LlmAgent`s with `disallowTransferToParent` unset. An

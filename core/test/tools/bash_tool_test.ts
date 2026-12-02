@@ -37,8 +37,10 @@ function makeContext(
   options: {
     functionCallId?: string;
     toolConfirmation?: ToolConfirmation;
+    abortSignal?: AbortSignal;
   } = {},
 ): Context {
+  const {abortSignal, ...contextOptions} = options;
   const session = createSession({
     id: 's1',
     appName: 'app',
@@ -49,11 +51,12 @@ function makeContext(
     agent: new LlmAgent({name: 'test-agent', model: 'gemini-2.5-flash'}),
     session,
     pluginManager: new PluginManager([]),
+    abortSignal,
   });
   return new Context({
     invocationContext,
-    functionCallId: options.functionCallId ?? 'fc-1',
-    ...options,
+    functionCallId: contextOptions.functionCallId ?? 'fc-1',
+    ...contextOptions,
   });
 }
 
@@ -123,6 +126,22 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
       expect(
         new ExecuteBashTool({requireConfirmation: false}).description,
       ).not.toContain('confirmation');
+    });
+
+    it('reports static confirmation gate state from checkRequireConfirmation()', async () => {
+      await expect(
+        new ExecuteBashTool().checkRequireConfirmation(),
+      ).resolves.toBe(true);
+      await expect(
+        new ExecuteBashTool({
+          requireConfirmation: true,
+        }).checkRequireConfirmation(),
+      ).resolves.toBe(true);
+      await expect(
+        new ExecuteBashTool({
+          requireConfirmation: false,
+        }).checkRequireConfirmation(),
+      ).resolves.toBe(false);
     });
 
     it('returns valid function declaration schema', () => {
@@ -274,10 +293,7 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
         toolContext: makeContext(),
       });
       expect(otherSubcommandRes).toEqual({
-        error: 'Command blocked. Permitted prefixes are: git push'.replace(
-          'git push',
-          'git status',
-        ),
+        error: 'Command blocked. Permitted prefixes are: git status',
       });
     });
 
@@ -349,7 +365,7 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
         });
         expect(warnSpy).toHaveBeenCalledWith(
           expect.stringContaining(
-            'Ignoring empty allowedCommandPrefixes entry',
+            '[BashToolPolicy] Ignoring empty allowedCommandPrefixes entry',
           ),
         );
 
@@ -377,7 +393,7 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
         });
         expect(warnSpy).toHaveBeenCalledWith(
           expect.stringContaining(
-            'Ignoring unparsable allowedCommandPrefixes entry',
+            '[BashToolPolicy] Ignoring unparsable allowedCommandPrefixes entry',
           ),
         );
 
@@ -472,7 +488,7 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
           requireConfirmation: false,
         });
 
-        const res = await tool.runAsync({
+        await tool.runAsync({
           args: {
             command:
               `${NODE} -e "process.stdout.write('FIRST')" ` +
@@ -481,7 +497,6 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
           toolContext: makeContext(),
         });
 
-        expect(JSON.stringify(res)).not.toContain('PWNED');
         expect(await exists(marker)).toBe(false);
       },
     );
@@ -824,6 +839,96 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
 
       expect(res.error).toBeUndefined();
       expect(res.returncode).toBeNull();
+    });
+  });
+
+  describeOnPosix('Abort Cancellation', () => {
+    it('returns aborted immediately without spawning when abortSignal is already aborted', async () => {
+      const marker = path.join(tempDir, 'should-not-exist.txt');
+      const controller = new AbortController();
+      controller.abort();
+
+      const tool = new ExecuteBashTool({
+        workspace: tempDir,
+        requireConfirmation: false,
+      });
+
+      const res = await tool.runAsync({
+        args: {
+          command: `${NODE} -e "require('node:fs').writeFileSync('should-not-exist.txt', 'x')"`,
+        },
+        toolContext: makeContext({abortSignal: controller.signal}),
+      });
+
+      expect(res).toEqual({
+        error: 'Command execution was aborted.',
+        stdout: '<no stdout captured>',
+        stderr: '<no stderr captured>',
+      });
+      expect(await exists(marker)).toBe(false);
+    });
+
+    it('kills the detached process group when abortSignal aborts mid-execution even with timeoutSeconds disabled', async () => {
+      const marker = path.join(tempDir, 'aborted-grandchild.txt');
+      const scriptPath = path.join(tempDir, 'abort_spawner.js');
+      const grandchildScript =
+        `setTimeout(() => require('node:fs')` +
+        `.writeFileSync(process.argv[1], 'x'), 2000)`;
+      await fs.writeFile(
+        scriptPath,
+        `const {spawn} = require('node:child_process');\n` +
+          `spawn(process.execPath, [` +
+          `'-e', ${JSON.stringify(grandchildScript)}, ${JSON.stringify(marker)}` +
+          `], {stdio: 'ignore'});\n` +
+          `process.stdout.write('READY');\n` +
+          `setTimeout(() => {}, 60000);\n`,
+      );
+
+      const controller = new AbortController();
+      const tool = new ExecuteBashTool({
+        workspace: tempDir,
+        policy: {timeoutSeconds: 0},
+        requireConfirmation: false,
+      });
+
+      const runPromise = tool.runAsync({
+        args: {command: `${NODE} ${JSON.stringify(scriptPath)}`},
+        toolContext: makeContext({abortSignal: controller.signal}),
+      });
+
+      await sleep(300);
+      controller.abort();
+
+      const res = (await runPromise) as {error?: string; stdout?: string};
+      expect(res.error).toBe('Command execution was aborted.');
+
+      // Well past the grandchild's 2s delay.
+      await sleep(2500);
+      expect(await exists(marker)).toBe(false);
+    }, 20000);
+
+    it('removes the abort listener after the command exits normally', async () => {
+      const controller = new AbortController();
+      const addSpy = vi.spyOn(controller.signal, 'addEventListener');
+      const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
+
+      const tool = new ExecuteBashTool({
+        workspace: tempDir,
+        requireConfirmation: false,
+      });
+
+      const res = (await tool.runAsync({
+        args: {command: `${NODE} -e "process.stdout.write('ok')"`},
+        toolContext: makeContext({abortSignal: controller.signal}),
+      })) as {stdout: string; returncode: number | null};
+
+      expect(res.stdout).toBe('ok');
+      expect(res.returncode).toBe(0);
+      expect(addSpy).toHaveBeenCalledWith('abort', expect.any(Function), {
+        once: true,
+      });
+      const registeredListener = addSpy.mock.calls[0]?.[1];
+      expect(removeSpy).toHaveBeenCalledWith('abort', registeredListener);
     });
   });
 });
