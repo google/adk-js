@@ -17,6 +17,7 @@ import {
   SecurityPlugin,
   createEvent,
   createSession,
+  internalStateKey,
   node,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
@@ -234,30 +235,44 @@ describe('RequestInputLlmRequestProcessor resume inputs', () => {
 
   it('leaves a confirmation gate closed on the resumed call', async () => {
     const {tool, runs} = makeNodeTool();
+    const events = [
+      ...pausedNodeToolEvents(AGENT_NAME),
+      structuredAnswerEvent(),
+    ];
     const policyEngine = {
       evaluate: async () => ({outcome: PolicyOutcome.CONFIRM}),
     };
+    const digest = await globalThis.crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode('{"topic":"kelp"}'),
+    );
+    const argsHash = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, '0'),
+    ).join('');
 
-    await run(
-      tool,
-      [...pausedNodeToolEvents(AGENT_NAME), structuredAnswerEvent()],
-      {
-        plugins: [new SecurityPlugin({policyEngine})],
-        // An armed gate: the policy engine ruled CONFIRM on this call and no
-        // approval has answered it yet.
-        //
-        // Seeded rather than played out, because SecurityPlugin's own state
-        // machine cannot currently reach this combination — a node tool it
-        // blocks never runs, so it never pauses for input, and once a real
-        // approval releases it the recorded state is the ToolConfirmation
-        // rather than 'CONFIRM'. That is the coincidence #773 is about: the
-        // fabrication is harmless only for as long as no gate is armed on a
-        // resumable call. This pins the behavior for when one is.
-        state: {
-          'orcas_tool_call_security_check_states': {'node-call-1': 'CONFIRM'},
+    await run(tool, events, {
+      plugins: [new SecurityPlugin({policyEngine})],
+      // An armed gate: the policy engine ruled CONFIRM on this call and no
+      // approval has answered it yet.
+      //
+      // Seeded rather than played out, because SecurityPlugin's own state
+      // machine cannot currently reach this combination — a node tool it
+      // blocks never runs, so it never pauses for input, and once a real
+      // approval releases it the recorded state is the ToolConfirmation
+      // rather than 'CONFIRM'. That is the coincidence #773 is about: the
+      // fabrication is harmless only for as long as no gate is armed on a
+      // resumable call. This pins the behavior for when one is.
+      state: {
+        [internalStateKey('orcas_tool_call_security_check_states')]: {
+          'fc:node-call-1': {
+            toolName: 'research',
+            argsHash,
+            state: PolicyOutcome.CONFIRM,
+            callToken: 'inv:1:inv-1',
+          },
         },
       },
-    );
+    });
 
     // Answering the node's question is not approving the action: the gate holds
     // and the node does not run.
