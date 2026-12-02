@@ -98,6 +98,7 @@ import {
 } from './dns_rebinding_guard.js';
 import {
   createOriginCheckMiddleware,
+  isRequestOriginAllowed,
   parseAllowedOrigins,
 } from './origin_check.js';
 import {
@@ -259,6 +260,7 @@ export class AdkApiServer {
   private readonly serveDebugUI: boolean;
   private readonly allowedOrigins: string[];
   private readonly allowedHosts?: string[];
+  private readonly allowedRequestHosts: Set<string> | null;
   private readonly otelToCloud: boolean;
   private readonly registerProcessors?: (
     tracerProvider: TracerProvider,
@@ -313,6 +315,10 @@ export class AdkApiServer {
       parseAllowedOrigins(options.allowOrigins);
     this.allowedOrigins = allowedOrigins;
     this.allowedHosts = options.allowedHosts;
+    this.allowedRequestHosts = getAllowedRequestHosts(
+      this.allowedOrigins,
+      this.allowedHosts,
+    );
     const envTraceToCloud = process.env['ADK_TRACE_TO_CLOUD']?.toLowerCase();
     this.otelToCloud =
       options.otelToCloud ??
@@ -433,6 +439,21 @@ export class AdkApiServer {
     }
   }
 
+  private rejectIfDnsRebinding(hostHeader: string | undefined): string | null {
+    if (
+      isDnsRebindingRequest(hostHeader, this.host, this.allowedRequestHosts)
+    ) {
+      this.logger.warn(
+        `Rejected request with Host ${formatHeaderForLog(hostHeader)}: the server is bound to ` +
+          `${this.host} and only loopback hosts are accepted. Set the ` +
+          `allowedHosts server option (or --allowed_hosts on the CLI) to ` +
+          `the host you are reaching this server through.`,
+      );
+      return 'Forbidden: possible DNS-rebinding request';
+    }
+    return null;
+  }
+
   private async init() {
     this.startAgentChangeWatcher();
     const app = this.app;
@@ -457,24 +478,10 @@ export class AdkApiServer {
     // DNS-rebound page's requests look same-origin to the browser, which
     // omits Origin for them, so safe methods (GET/HEAD/OPTIONS) get the
     // same check as everything else.
-    const allowedRequestHosts = getAllowedRequestHosts(
-      this.allowedOrigins,
-      this.allowedHosts,
-    );
     app.use((req: Request, res: Response, next: express.NextFunction) => {
-      if (
-        isDnsRebindingRequest(req.headers.host, this.host, allowedRequestHosts)
-      ) {
-        this.logger.warn(
-          `Rejected request with Host ${formatHeaderForLog(req.headers.host)}: the server is bound to ` +
-            `${this.host} and only loopback hosts are accepted. Set the ` +
-            `allowedHosts server option (or --allowed_hosts on the CLI) to ` +
-            `the host you are reaching this server through.`,
-        );
-        res
-          .status(403)
-          .type('text/plain')
-          .send('Forbidden: possible DNS-rebinding request');
+      const reason = this.rejectIfDnsRebinding(req.headers.host);
+      if (reason) {
+        res.status(403).type('text/plain').send(reason);
         return;
       }
       next();
@@ -2304,22 +2311,58 @@ export class AdkApiServer {
       });
     }
 
-    const reqUrl = new URL(
-      req.url ?? '/',
-      `http://${req.headers.host ?? 'localhost'}`,
-    );
-    if (reqUrl.pathname !== '/run_live') {
-      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+    const rejectUpgrade = async (
+      statusLine: string,
+      body?: string,
+    ): Promise<void> => {
+      const headers = body
+        ? `Content-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+        : 'Connection: close\r\n\r\n';
+      socket.write(`HTTP/1.1 ${statusLine}\r\n${headers}`);
       await endRequest();
       socket.destroy();
+    };
+
+    const rebindingReason = this.rejectIfDnsRebinding(req.headers.host);
+    if (rebindingReason) {
+      await rejectUpgrade('403 Forbidden', rebindingReason);
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (
+      origin !== undefined &&
+      (typeof origin !== 'string' ||
+        !isRequestOriginAllowed(origin, req.headers, this.allowedOrigins))
+    ) {
+      const reason = 'Forbidden: origin not allowed';
+      this.logger.warn(
+        `${reason}: UPGRADE ${formatHeaderForLog(req.url)} ` +
+          `(host: ${formatHeaderForLog(req.headers.host)}, origin: ` +
+          `${formatHeaderForLog(origin)})`,
+      );
+      await rejectUpgrade('403 Forbidden', reason);
+      return;
+    }
+
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(
+        req.url ?? '/',
+        `http://${req.headers.host ?? 'localhost'}`,
+      );
+    } catch {
+      await rejectUpgrade('400 Bad Request');
+      return;
+    }
+    if (reqUrl.pathname !== '/run_live') {
+      await rejectUpgrade('404 Not Found');
       return;
     }
 
     const wsKey = req.headers['sec-websocket-key'];
     if (typeof wsKey !== 'string' || !wsKey) {
-      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-      await endRequest();
-      socket.destroy();
+      await rejectUpgrade('400 Bad Request');
       return;
     }
 
