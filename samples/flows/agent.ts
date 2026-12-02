@@ -5,10 +5,10 @@
  */
 
 /**
- * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, and `supportCfc`)
+ * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, and `Aclosing`)
  * ../../docs/guides/flows/index.md
  *
- * Demonstrates four core parts of the ADK LLM flow subsystem without requiring
+ * Demonstrates five core parts of the ADK LLM flow subsystem without requiring
  * an API key:
  * 1. An `LlmAgent` (`rootAgent`) configured with a custom
  *    `BaseLlmRequestProcessor` (`RequestAuditProcessor`),
@@ -25,6 +25,9 @@
  *    without replaying history.
  * 4. Compositional Function Calling (`runConfig.supportCfc: true`), routing
  *    `LlmAgent.runAsync` through `runLiveFlow` with `StreamingMode.NONE`.
+ * 5. `outputSchema` combined with tools (`SetModelResponseTool`),
+ *    `isAgentTransferLlmRequestProcessor`, and deterministic `Aclosing` stream
+ *    consumption.
  *
  * Run (offline, no API key):
  *   npm run build
@@ -33,6 +36,7 @@
  */
 
 import {
+  Aclosing,
   AsyncQueue,
   BaseLlm,
   BaseLlmConnection,
@@ -50,6 +54,7 @@ import {
   LlmResponse,
   PluginManager,
   Runner,
+  SET_MODEL_RESPONSE_TOOL_NAME,
   StreamingMode,
   appendInstructions,
   createEvent,
@@ -59,6 +64,7 @@ import {
   getFunctionCalls,
   getFunctionResponses,
   handleFunctionCallsLive,
+  isAgentTransferLlmRequestProcessor,
   stringifyContent,
 } from '@google/adk';
 import {
@@ -593,11 +599,155 @@ async function runSupportCfcDemo(): Promise<void> {
   }
 }
 
+async function runStructuredToolsDemo(): Promise<void> {
+  process.stdout.write(
+    '\n=== 5. Structured Output with Tools (SetModelResponseTool & Aclosing) ===\n',
+  );
+
+  class StructuredToolsDemoLlm extends BaseLlm {
+    constructor() {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      const lastContent = llmRequest.contents[llmRequest.contents.length - 1];
+      const functionResponses =
+        lastContent?.parts
+          ?.map((part) => part.functionResponse)
+          .filter((response) => response !== undefined) ?? [];
+
+      const rawResponse = new GenerateContentResponse();
+      if (functionResponses.length === 0) {
+        rawResponse.candidates = [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'call-quota-1',
+                    name: 'lookupRegionQuota',
+                    args: {region: 'us-central1'},
+                  },
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ];
+      } else if (
+        Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
+      ) {
+        rawResponse.candidates = [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'call-smr-1',
+                    name: SET_MODEL_RESPONSE_TOOL_NAME,
+                    args: {
+                      region: 'us-central1',
+                      quotaAvailable: true,
+                      summary: 'Capacity available in us-central1.',
+                    },
+                  },
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ];
+      } else {
+        rawResponse.candidates = [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  text: JSON.stringify({
+                    region: 'us-central1',
+                    quotaAvailable: true,
+                    summary: 'Capacity available in us-central1.',
+                  }),
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ];
+      }
+      yield createLlmResponse(rawResponse);
+    }
+
+    override async connect(
+      _llmRequest: LlmRequest,
+    ): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used by StructuredToolsDemoLlm.');
+    }
+  }
+
+  const lookupRegionQuota = new FunctionTool({
+    name: 'lookupRegionQuota',
+    description: 'Returns region capacity quota status.',
+    parameters: z.object({region: z.string()}),
+    execute: async ({region}) => ({region, availableUnits: 64}),
+  });
+
+  const quotaSchema = z.object({
+    region: z.string(),
+    quotaAvailable: z.boolean(),
+    summary: z.string(),
+  });
+
+  const structuredAgent = new LlmAgent({
+    name: 'structuredQuotaAgent',
+    model: new StructuredToolsDemoLlm(),
+    tools: [lookupRegionQuota],
+    outputSchema: quotaSchema,
+    outputKey: 'quotaReport',
+  });
+
+  const hasTransferProcessor = structuredAgent.requestProcessors.some(
+    isAgentTransferLlmRequestProcessor,
+  );
+  process.stdout.write(
+    `Has AgentTransferLlmRequestProcessor: ${hasTransferProcessor}\n`,
+  );
+
+  const appName = 'flows-sample-app';
+  const userId = 'user-1';
+  const runner = new InMemoryRunner({agent: structuredAgent, appName});
+  const session = await runner.sessionService.createSession({appName, userId});
+
+  for await (const event of new Aclosing(
+    runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [{text: 'Check quota for us-central1.'}],
+      },
+    }),
+  )) {
+    const quotaReport = event.actions.stateDelta['quotaReport'];
+    if (quotaReport !== undefined) {
+      process.stdout.write(
+        `[${event.author}] quotaReport: ${JSON.stringify(quotaReport)}\n`,
+      );
+    }
+  }
+}
+
 async function main(): Promise<void> {
   await runProcessorAndParallelToolsDemo();
   await runLiveStreamingToolsDemo();
   await runLiveSessionResumptionDemo();
   await runSupportCfcDemo();
+  await runStructuredToolsDemo();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
