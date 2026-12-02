@@ -22,7 +22,10 @@ import {
 } from '@google/adk';
 import {Schema, Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/instructions_llm_request_processor.js';
+import {
+  INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+  SET_MODEL_RESPONSE_INSTRUCTION,
+} from '../../../src/agents/processors/instructions_llm_request_processor.js';
 
 const VERTEX_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';
 
@@ -30,9 +33,6 @@ const OUTPUT_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {answer: {type: Type.STRING}},
 };
-
-const SET_MODEL_RESPONSE_INSTRUCTION =
-  'To output the final result, you must call the "set_model_response" function with the appropriate values. Do not output anything else.';
 
 class MockRootAgent extends BaseAgent {
   constructor(name: string, subAgents: BaseAgent[] = []) {
@@ -375,6 +375,124 @@ describe('InstructionsLlmRequestProcessor', () => {
       expect(llmRequest.config?.systemInstruction).toContain(
         SET_MODEL_RESPONSE_INSTRUCTION,
       );
+    });
+
+    it('appends set_model_response instruction when toolsDict already has tools outside Vertex AI', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const dynamicTool = new FunctionTool({
+        name: 'dynamicTool',
+        description: 'Added by a prior processor',
+        execute: () => 'ok',
+      });
+      const agent = new LlmAgent({
+        name: 'toolsDictAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        instruction: 'Base instruction',
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {dynamicTool},
+        liveConnectConfig: {},
+      };
+
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        llmRequest,
+      )) {
+        // intentionally empty
+      }
+
+      expect(llmRequest.config?.systemInstruction).toContain(
+        SET_MODEL_RESPONSE_INSTRUCTION,
+      );
+    });
+
+    it('skips appending set_model_response instruction a second time when already present', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const agent = new LlmAgent({
+        name: 'dedupeAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        instruction: 'Base instruction',
+        outputSchema: OUTPUT_SCHEMA,
+        tools: [
+          new FunctionTool({
+            name: 'helperTool',
+            description: 'Helper',
+            execute: () => 'ok',
+          }),
+        ],
+      });
+
+      const stringRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: SET_MODEL_RESPONSE_INSTRUCTION,
+        },
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        stringRequest,
+      )) {
+        // intentionally empty
+      }
+      expect(stringRequest.config?.systemInstruction).toBe(
+        `${SET_MODEL_RESPONSE_INSTRUCTION}\n\nBase instruction`,
+      );
+
+      const arrayRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: [{text: SET_MODEL_RESPONSE_INSTRUCTION}],
+        },
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        arrayRequest,
+      )) {
+        // intentionally empty
+      }
+      expect(arrayRequest.config?.systemInstruction).toEqual([
+        {text: SET_MODEL_RESPONSE_INSTRUCTION},
+        {text: 'Base instruction'},
+      ]);
+
+      const contentRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: {
+            role: 'system',
+            parts: [{text: SET_MODEL_RESPONSE_INSTRUCTION}],
+          },
+        },
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        contentRequest,
+      )) {
+        // intentionally empty
+      }
+      expect(contentRequest.config?.systemInstruction).toEqual({
+        role: 'system',
+        parts: [
+          {text: SET_MODEL_RESPONSE_INSTRUCTION},
+          {text: 'Base instruction'},
+        ],
+      });
     });
   });
 

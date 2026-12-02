@@ -510,5 +510,52 @@ describe('BasicLlmRequestProcessor', () => {
       );
       expect(withoutTransferReq.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
     });
+
+    it('skips setOutputSchema when toolsDict already has tools outside Vertex AI and sets it on Vertex AI Gemini 2.0+', async () => {
+      const dynamicTool = new FunctionTool({
+        name: 'dynamicTool',
+        description: 'Registered by an earlier request processor',
+        execute: () => 'ok',
+      });
+
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const nonVertexAgent = new LlmAgent({
+        name: 'toolsDictNonVertexAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const nonVertexRequest = makeLlmRequest();
+      nonVertexRequest.toolsDict['dynamicTool'] = dynamicTool;
+      await runProcessor(
+        createMockInvocationContext(nonVertexAgent),
+        nonVertexRequest,
+      );
+      expect(nonVertexRequest.config?.responseSchema).toBeUndefined();
+      expect(nonVertexRequest.config?.responseMimeType).toBeUndefined();
+
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+      const vertexAgent = new LlmAgent({
+        name: 'toolsDictVertexAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: true,
+          project: 'test-project',
+          location: 'us-central1',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const vertexRequest = makeLlmRequest();
+      vertexRequest.toolsDict['dynamicTool'] = dynamicTool;
+      await runProcessor(
+        createMockInvocationContext(vertexAgent),
+        vertexRequest,
+      );
+      expect(vertexRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+      expect(vertexRequest.config?.responseMimeType).toBe('application/json');
+    });
   });
 });

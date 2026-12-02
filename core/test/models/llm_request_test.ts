@@ -22,6 +22,7 @@ import {
   appendTools,
   registerToolDeclaration,
   setOutputSchema,
+  systemInstructionIncludes,
 } from '../../src/models/llm_request.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -481,5 +482,73 @@ describe('setOutputSchema', () => {
     setOutputSchema(request, schema);
     expect(request.config?.responseSchema).toBe(schema);
     expect(request.config?.responseMimeType).toBe('application/json');
+  });
+});
+
+describe('systemInstructionIncludes', () => {
+  it('returns false for nullish systemInstruction values', () => {
+    expect(systemInstructionIncludes(undefined, 'needle')).toBe(false);
+    expect(systemInstructionIncludes(null, 'needle')).toBe(false);
+  });
+
+  it('matches string systemInstruction values', () => {
+    expect(systemInstructionIncludes('first\n\nneedle here', 'needle')).toBe(
+      true,
+    );
+    expect(systemInstructionIncludes('something else', 'needle')).toBe(false);
+  });
+
+  it('matches PartUnion arrays containing strings and Part objects', () => {
+    expect(
+      systemInstructionIncludes(
+        ['prefix', {text: 'contains needle'}],
+        'needle',
+      ),
+    ).toBe(true);
+    expect(
+      systemInstructionIncludes(
+        [
+          'needle in string entry',
+          {inlineData: {data: 'AA==', mimeType: 'text/plain'}},
+        ],
+        'needle',
+      ),
+    ).toBe(true);
+    expect(
+      systemInstructionIncludes(
+        [
+          'prefix',
+          {text: 'other'},
+          {inlineData: {data: 'AA==', mimeType: 'text/plain'}},
+        ],
+        'needle',
+      ),
+    ).toBe(false);
+  });
+
+  it('matches Content objects with parts and handles omitted parts', () => {
+    expect(
+      systemInstructionIncludes(
+        {role: 'system', parts: [{text: 'prefix'}, {text: 'with needle'}]},
+        'needle',
+      ),
+    ).toBe(true);
+    expect(
+      systemInstructionIncludes(
+        {role: 'system', parts: [{text: 'other'}]},
+        'needle',
+      ),
+    ).toBe(false);
+    expect(systemInstructionIncludes({role: 'system'}, 'needle')).toBe(false);
+  });
+
+  it('matches single Part objects and ignores non-text parts', () => {
+    expect(
+      systemInstructionIncludes({text: 'single part needle'}, 'needle'),
+    ).toBe(true);
+    expect(systemInstructionIncludes({text: 'other'}, 'needle')).toBe(false);
+    expect(
+      systemInstructionIncludes({thoughtSignature: 'needle'}, 'needle'),
+    ).toBe(false);
   });
 });

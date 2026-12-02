@@ -67,7 +67,8 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
       agent.mode !== 'task' &&
       !invocationContext.liveRequestQueue &&
       !invocationContext.runConfig?.supportCfc &&
-      (!hasFunctionTools(agent) ||
+      ((!hasFunctionTools(agent) &&
+        Object.keys(llmRequest.toolsDict).length === 0) ||
         canUseOutputSchemaWithTools(agent.canonicalModel))
     ) {
       setOutputSchema(llmRequest, agent.outputSchema);

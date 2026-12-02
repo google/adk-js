@@ -6,10 +6,12 @@
 
 import type {
   Content,
+  ContentUnion,
   FunctionDeclaration,
   GenerateContentConfig,
   LiveConnectConfig,
   Part,
+  PartUnion,
   SchemaUnion,
   Tool,
 } from '@google/genai';
@@ -67,6 +69,39 @@ export function isContentObject(value: Content | Part): value is Content {
     value !== null &&
     ('parts' in value || 'role' in value)
   );
+}
+
+function partUnionIncludes(part: PartUnion, needle: string): boolean {
+  if (typeof part === 'string') {
+    return part.includes(needle);
+  }
+  return typeof part.text === 'string' && part.text.includes(needle);
+}
+
+/**
+ * Returns whether any text in `systemInstruction` contains `needle`.
+ */
+export function systemInstructionIncludes(
+  systemInstruction: ContentUnion | null | undefined,
+  needle: string,
+): boolean {
+  if (systemInstruction == null) {
+    return false;
+  }
+  if (typeof systemInstruction === 'string') {
+    return systemInstruction.includes(needle);
+  }
+  if (Array.isArray(systemInstruction)) {
+    return systemInstruction.some((part) => partUnionIncludes(part, needle));
+  }
+  if (isContentObject(systemInstruction)) {
+    return (
+      systemInstruction.parts?.some((part) =>
+        partUnionIncludes(part, needle),
+      ) ?? false
+    );
+  }
+  return partUnionIncludes(systemInstruction, needle);
 }
 
 /**
