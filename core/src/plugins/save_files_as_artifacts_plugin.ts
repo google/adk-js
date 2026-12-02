@@ -86,7 +86,7 @@ export class SaveFilesAsArtifactsPlugin extends BasePlugin {
       logger.warn(
         'Artifact service is not set. SaveFilesAsArtifactsPlugin will not be enabled.',
       );
-      return userMessage;
+      return undefined;
     }
 
     if (!userMessage.parts || userMessage.parts.length === 0) {
@@ -112,7 +112,7 @@ export class SaveFilesAsArtifactsPlugin extends BasePlugin {
         if (!fileName) {
           fileName = `artifact_${invocationContext.invocationId}_${i}`;
           logger.debug(
-            `No display_name found, using generated filename: ${fileName}`,
+            `No displayName found, using generated filename: ${fileName}`,
           );
         }
 
@@ -163,12 +163,14 @@ export class SaveFilesAsArtifactsPlugin extends BasePlugin {
     }
 
     if (modified) {
-      // Store pending delta in state until it can be written to event actions.
-      const state = invocationContext.session.state;
-      const deltaKey = `${this.name}:pending_delta`;
-      const existingDelta =
-        (state[deltaKey] as Record<string, number> | undefined) ?? {};
-      state[deltaKey] = {...existingDelta, ...pendingDelta};
+      if (Object.keys(pendingDelta).length > 0) {
+        // Store pending delta in state until it can be written to event actions.
+        const state = invocationContext.session.state;
+        const deltaKey = `${this.name}:pending_delta`;
+        const existingDelta =
+          (state[deltaKey] as Record<string, number> | undefined) ?? {};
+        state[deltaKey] = {...existingDelta, ...pendingDelta};
+      }
       return {
         role: userMessage.role,
         parts: newParts,
@@ -259,13 +261,9 @@ function getInlineDataSizeBytes(data?: string): number {
 }
 
 function isModelAccessibleUri(uri: string): boolean {
-  try {
-    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
-    if (!match) {
-      return false;
-    }
-    return MODEL_ACCESSIBLE_URI_SCHEMES.has(match[1].toLowerCase());
-  } catch {
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+  if (!match) {
     return false;
   }
+  return MODEL_ACCESSIBLE_URI_SCHEMES.has(match[1].toLowerCase());
 }
