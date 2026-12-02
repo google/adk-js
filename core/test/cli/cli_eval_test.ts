@@ -22,19 +22,25 @@ import {
   EvalStatus,
   Event,
   getEvaluationCriteriaOrDefault,
+  getRegisteredEvalMetrics,
   getRootAgent,
   getSessionServiceFromUri,
   InMemorySessionService,
   InputValidationError,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListMetricsInfoResponse,
   LlmAgent,
   loadEvalSetFromFile,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
+  type MetricInfo,
+  type MetricInterval,
+  type MetricValueInfo,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
   NotFoundError,
   parseAndGetEvalsToRun,
+  RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
   runEvals,
   TOOL_TRAJECTORY_SCORE_KEY,
@@ -135,6 +141,62 @@ describe('cli/cli_eval', () => {
     expect(EvalStatus.NOT_EVALUATED).toBe(3);
   });
 
+  describe('getRegisteredEvalMetrics', () => {
+    it('returns descriptors for the three registered evaluation metrics', () => {
+      const metrics: MetricInfo[] = getRegisteredEvalMetrics();
+      const closedUnitInterval: MetricInterval = {
+        minValue: 0,
+        openAtMin: false,
+        maxValue: 1,
+        openAtMax: false,
+      };
+      const expectedValueInfo: MetricValueInfo = {
+        interval: closedUnitInterval,
+      };
+      const responsePayload: ListMetricsInfoResponse = {metricsInfo: metrics};
+
+      expect(responsePayload.metricsInfo).toHaveLength(3);
+      expect(metrics.map((m) => m.metricName)).toEqual([
+        TOOL_TRAJECTORY_SCORE_KEY,
+        RESPONSE_MATCH_SCORE_KEY,
+        RESPONSE_EVALUATION_SCORE_KEY,
+      ]);
+
+      for (const metric of metrics) {
+        expect(metric.description).toEqual(expect.any(String));
+        expect((metric.description ?? '').length).toBeGreaterThan(0);
+        expect(metric.requiresThreshold).toBe(true);
+        expect(metric.metricValueInfo).toEqual(expectedValueInfo);
+      }
+    });
+
+    it('returns fresh copies so mutating a returned descriptor does not affect subsequent calls', () => {
+      const first = getRegisteredEvalMetrics();
+      const firstMetric = first[0];
+      expect(firstMetric).toBeDefined();
+      if (firstMetric) {
+        firstMetric.metricName = 'mutated-metric';
+        firstMetric.requiresThreshold = false;
+        if (firstMetric.metricValueInfo.interval) {
+          firstMetric.metricValueInfo.interval.minValue = -10;
+          firstMetric.metricValueInfo.interval.maxValue = 999;
+        }
+      }
+      first.pop();
+
+      const second = getRegisteredEvalMetrics();
+      expect(second).toHaveLength(3);
+      expect(second[0]?.metricName).toBe(TOOL_TRAJECTORY_SCORE_KEY);
+      expect(second[0]?.requiresThreshold).toBe(true);
+      expect(second[0]?.metricValueInfo.interval).toEqual({
+        minValue: 0,
+        openAtMin: false,
+        maxValue: 1,
+        openAtMax: false,
+      });
+    });
+  });
+
   describe('getEvaluationCriteriaOrDefault', () => {
     it('returns DEFAULT_CRITERIA when no config file is provided', () => {
       expect(getEvaluationCriteriaOrDefault()).toEqual(DEFAULT_CRITERIA);
@@ -159,12 +221,12 @@ describe('cli/cli_eval', () => {
       });
     });
 
-    it('throws when the config file does not contain a criteria dictionary', () => {
+    it('throws when the config file does not contain a criteria object', () => {
       const configPath = path.join(tempDir, 'bad_config.json');
       fs.writeFileSync(configPath, JSON.stringify({wrong: 123}));
 
       expect(() => getEvaluationCriteriaOrDefault(configPath)).toThrow(
-        /Expected a 'criteria' dictionary/,
+        /Expected a 'criteria' object/,
       );
     });
   });
@@ -292,6 +354,21 @@ describe('cli/cli_eval', () => {
 
       const resetFn = await tryGetResetFunc(tempDir);
       expect(typeof resetFn).toBe('function');
+    });
+
+    it('prefers resetData over reset_data when both are exported', async () => {
+      const agentFile = path.join(tempDir, 'precedence_agent.js');
+      fs.writeFileSync(
+        agentFile,
+        [
+          `export function resetData() { return 'camel-reset'; }`,
+          `export function reset_data() { return 'snake-reset'; }`,
+        ].join('\n'),
+      );
+
+      const resetFn = await tryGetResetFunc(agentFile);
+      expect(typeof resetFn).toBe('function');
+      expect(await resetFn?.()).toBe('camel-reset');
     });
 
     it('throws when module does not export a BaseAgent', async () => {

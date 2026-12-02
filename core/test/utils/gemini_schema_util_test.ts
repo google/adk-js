@@ -781,6 +781,52 @@ describe('toGeminiSchema', () => {
       anyOf: [{type: Type.OBJECT, properties: {}}, {type: Type.STRING}],
     });
   });
+
+  it('defines __proto__, constructor, and toString properties without mutating prototypes', () => {
+    const input: MCPToolSchema = JSON.parse(
+      '{"type": "object", "properties": {"__proto__": {"type": "object", "properties": {"polluted": {"type": "boolean"}}}, "constructor": {"type": "string"}, "toString": {"type": "number"}}}',
+    );
+
+    const schema = toGeminiSchema(input);
+    const properties = schema?.properties;
+    if (!properties) {
+      throw new Error('Expected converted schema to include properties');
+    }
+
+    expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+    expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(properties, '__proto__')).toEqual({
+      value: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    expect('polluted' in properties).toBe(false);
+    expect(Object.hasOwn(properties, 'constructor')).toBe(true);
+    expect(properties['constructor']).toEqual({type: Type.STRING});
+    expect(Object.hasOwn(properties, 'toString')).toBe(true);
+    expect(properties['toString']).toEqual({type: Type.NUMBER});
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+
+  it('ignores inherited enumerable keys on properties', () => {
+    const inheritedProto = {inheritedProp: {type: 'string'}};
+    const properties: Record<string, unknown> = Object.create(inheritedProto);
+    properties['ownProp'] = {type: 'number'};
+
+    const schema = toGeminiSchema({type: 'object', properties});
+    const convertedProperties = schema?.properties;
+    if (!convertedProperties) {
+      throw new Error('Expected converted schema to include properties');
+    }
+
+    expect(Object.keys(convertedProperties)).toEqual(['ownProp']);
+    expect(Object.hasOwn(convertedProperties, 'inheritedProp')).toBe(false);
+    expect(convertedProperties['ownProp']).toEqual({type: Type.NUMBER});
+  });
 });
 
 describe('toGeminiSchema constraint preservation', () => {
@@ -1115,10 +1161,123 @@ describe('openApiSchemaToGeminiSchema', () => {
       },
     });
 
-    expect(schema?.minProperties).toBe(1);
-    expect(schema?.maxProperties).toBe(10);
-    expect(schema?.properties?.['firstName']?.minLength).toBe(1);
-    expect(schema?.properties?.['firstName']?.maxLength).toBe(50);
+    expect(schema?.minProperties).toBe('1');
+    expect(schema?.maxProperties).toBe('10');
+    expect(schema?.properties?.['firstName']?.minLength).toBe('1');
+    expect(schema?.properties?.['firstName']?.maxLength).toBe('50');
+  });
+
+  it('stringifies count/length constraints while keeping minimum and maximum numeric', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      minProperties: 1,
+      maxProperties: 5,
+      properties: {
+        tags: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 8,
+          items: {type: 'string', minLength: 3, maxLength: 20},
+        },
+        score: {
+          type: 'number',
+          minimum: 0,
+          maximum: 100,
+        },
+        snake_case_arr: {
+          type: 'array',
+          min_items: 1,
+          max_items: '4',
+          items: {type: 'string'},
+        },
+      },
+    });
+
+    expect(schema?.minProperties).toBe('1');
+    expect(schema?.maxProperties).toBe('5');
+    expect(schema?.properties?.['tags']?.minItems).toBe('2');
+    expect(schema?.properties?.['tags']?.maxItems).toBe('8');
+    expect(schema?.properties?.['tags']?.items?.minLength).toBe('3');
+    expect(schema?.properties?.['tags']?.items?.maxLength).toBe('20');
+    expect(schema?.properties?.['score']?.minimum).toBe(0);
+    expect(schema?.properties?.['score']?.maximum).toBe(100);
+    expect(schema?.properties?.['snake_case_arr']?.minItems).toBe('1');
+    expect(schema?.properties?.['snake_case_arr']?.maxItems).toBe('4');
+  });
+
+  it('does not stringify non-finite numbers in stringified constraint fields', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'array',
+      minItems: Infinity,
+      maxItems: Number.NaN,
+      items: {type: 'string'},
+    });
+
+    expect(typeof schema?.minItems).not.toBe('string');
+    expect(typeof schema?.maxItems).not.toBe('string');
+  });
+
+  it('marks enum nullable when null is present and omits enum when only nullish entries exist', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['ACTIVE', 'PAUSED', null],
+        },
+        mixed: {
+          type: 'string',
+          enum: ['a', null, 42, undefined, true],
+        },
+        allNull: {
+          type: 'string',
+          enum: [null],
+        },
+        allNullish: {
+          type: 'string',
+          enum: [null, undefined],
+        },
+      },
+    });
+
+    expect(schema?.properties?.['status']).toEqual({
+      type: Type.STRING,
+      enum: ['ACTIVE', 'PAUSED'],
+      nullable: true,
+    });
+    expect(schema?.properties?.['mixed']).toEqual({
+      type: Type.STRING,
+      enum: ['a', '42', 'true'],
+      nullable: true,
+    });
+    expect(schema?.properties?.['allNull']).toEqual({
+      type: Type.STRING,
+      nullable: true,
+    });
+    expect(schema?.properties?.['allNullish']).toEqual({
+      type: Type.STRING,
+      nullable: true,
+    });
+  });
+
+  it('converts items: true to object items and items: false to maxItems: "0"', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        allowAny: {type: 'array', items: true},
+        allowNone: {type: 'array', items: false},
+      },
+    });
+
+    expect(schema?.properties?.['allowAny']).toEqual({
+      type: Type.ARRAY,
+      items: {type: Type.OBJECT},
+    });
+    expect(schema?.properties?.['allowNone']).toEqual({
+      type: Type.ARRAY,
+      maxItems: '0',
+    });
+    expect(schema?.properties?.['allowNone']).not.toHaveProperty('items');
   });
 
   it('drops format on untyped schemas and keeps it on nullable type arrays', () => {
@@ -1288,6 +1447,39 @@ describe('openApiSchemaToGeminiSchema', () => {
     const schema = openApiSchemaToGeminiSchema({anyOf: [{type: 'null'}]});
 
     expect(schema).toEqual({type: Type.OBJECT, nullable: true});
+  });
+
+  it('omits null-valued properties on top-level and nested object schemas', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: null,
+    });
+
+    expect(schema).toEqual({type: Type.OBJECT});
+    expect(schema?.properties).toBeUndefined();
+    expect(schema !== undefined && 'properties' in schema).toBe(false);
+
+    const nestedSchema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        nested: {
+          type: 'object',
+          properties: null,
+        },
+      },
+    });
+
+    expect(nestedSchema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        nested: {type: Type.OBJECT},
+      },
+    });
+    const nestedProperty = nestedSchema?.properties?.['nested'];
+    expect(nestedProperty?.properties).toBeUndefined();
+    expect(nestedProperty !== undefined && 'properties' in nestedProperty).toBe(
+      false,
+    );
   });
 
   it('throws a TypeError when the schema is not a plain object', () => {

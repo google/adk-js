@@ -45,7 +45,7 @@ export function parseUserAgent(userAgent: string): string {
   return 'Browser';
 }
 
-function _getDefaultLabels(): string[] {
+function getDefaultLabels(): string[] {
   let frameworkLabel = `${ADK_LABEL}/${version}`;
 
   if (!isBrowser() && process.env[AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME]) {
@@ -59,6 +59,16 @@ function _getDefaultLabels(): string[] {
 
   const languageLabel = `${LANGUAGE_LABEL}/${languageLabelDetail}`;
   return [frameworkLabel, languageLabel];
+}
+
+/**
+ * Returns the client label for calls made by a classifier, such as `'llm'`.
+ *
+ * @param kind Identifier for the classifier implementation.
+ * @return The formatted classifier client label token.
+ */
+export function classifierClientLabel(kind: string): string {
+  return `google-adk-classifier/${version}+${kind}`;
 }
 
 /**
@@ -81,10 +91,28 @@ export function runWithClientLabel<R>(
 }
 
 /**
+ * Runs `callback` with `clientLabel` unless an outer client label is already
+ * active in the current async context.
+ *
+ * @param clientLabel The fallback client label to apply when none is active.
+ * @param callback The callback function to execute.
+ * @return The result of the callback.
+ */
+export function runWithDefaultClientLabel<R>(
+  clientLabel: string,
+  callback: () => R,
+): R {
+  if (clientLabelLocalStorage.getStore() !== undefined) {
+    return callback();
+  }
+  return runWithClientLabel(clientLabel, callback);
+}
+
+/**
  * Returns the current list of client labels that can be added to HTTP Headers.
  */
 export function getClientLabels(): string[] {
-  const labels = _getDefaultLabels();
+  const labels = getDefaultLabels();
   const contextLabel = clientLabelLocalStorage.getStore();
   if (contextLabel) {
     labels.push(contextLabel);
