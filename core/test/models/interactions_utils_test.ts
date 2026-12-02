@@ -13,10 +13,14 @@ import {
   FunctionCall,
   FunctionResponse,
   GenerateContentConfig,
+  GoogleGenAI,
   Interactions,
   Language,
   Outcome,
   Part,
+  SafetyPolicy,
+  Schema,
+  Type,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
 import {Gemini} from '../../src/models/google_llm.js';
@@ -30,6 +34,7 @@ import {
   generateContentViaInteractions,
   getLatestUserContents,
 } from '../../src/models/interactions_utils.js';
+import {LlmRequest} from '../../src/models/llm_request.js';
 import {ServiceTier} from '../../src/models/service_tier.js';
 
 describe('interactions_utils', () => {
@@ -718,9 +723,153 @@ describe('interactions_utils', () => {
       };
 
       expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+        {type: 'computer_use', environment: 'browser'},
+      ]);
+    });
+
+    it('forwards all supported computerUse fields to interactions format', () => {
+      const config: GenerateContentConfig = {
+        tools: [
+          {
+            computerUse: {
+              environment: Environment.ENVIRONMENT_MOBILE,
+              excludedPredefinedFunctions: ['drag_and_drop', 'wait'],
+              enablePromptInjectionDetection: true,
+              disabledSafetyPolicies: [
+                SafetyPolicy.FINANCIAL_TRANSACTIONS,
+                SafetyPolicy.DATA_MODIFICATION,
+                SafetyPolicy.SAFETY_POLICY_UNSPECIFIED,
+              ],
+            },
+          },
+        ],
+      };
+
+      expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+        {
+          type: 'computer_use',
+          environment: 'mobile',
+          excluded_predefined_functions: ['drag_and_drop', 'wait'],
+          enable_prompt_injection_detection: true,
+          disabled_safety_policies: [
+            'financial_transactions',
+            'data_modification',
+          ],
+        },
+      ]);
+    });
+
+    it('omits ENVIRONMENT_UNSPECIFIED when converting computerUse tool', () => {
+      const config: GenerateContentConfig = {
+        tools: [
+          {computerUse: {environment: Environment.ENVIRONMENT_UNSPECIFIED}},
+        ],
+      };
+
+      expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
         {type: 'computer_use'},
       ]);
     });
+
+    it.each([
+      {name: 'empty array', policies: []},
+      {
+        name: 'only SAFETY_POLICY_UNSPECIFIED',
+        policies: [SafetyPolicy.SAFETY_POLICY_UNSPECIFIED],
+      },
+    ])(
+      'preserves empty disabled_safety_policies when input is $name',
+      ({policies}) => {
+        const config: GenerateContentConfig = {
+          tools: [{computerUse: {disabledSafetyPolicies: policies}}],
+        };
+
+        expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+          {type: 'computer_use', disabled_safety_policies: []},
+        ]);
+      },
+    );
+
+    it('defines prototype-named schema properties as own properties without mutating prototypes', () => {
+      const inputProperties: Record<string, Schema> = {};
+      Object.defineProperty(inputProperties, '__proto__', {
+        value: {type: Type.STRING},
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      inputProperties['constructor'] = {type: Type.INTEGER};
+      inputProperties['toString'] = {type: Type.BOOLEAN};
+
+      const config: GenerateContentConfig = {
+        tools: [
+          {
+            functionDeclarations: [
+              {
+                name: 'schemaTool',
+                description: 'Tool with prototype-named properties.',
+                parameters: {
+                  type: Type.OBJECT,
+                  properties: inputProperties,
+                },
+              },
+            ],
+          },
+        ],
+      };
+
+      const result = convertToolsConfigToInteractionsFormat(config);
+      expect(result).toHaveLength(1);
+      const funcTool = result[0];
+      if (funcTool.type !== 'function') {
+        expect.unreachable('Expected converted tool to be a function tool');
+      }
+      const params: unknown = funcTool.parameters;
+      if (typeof params !== 'object' || params === null) {
+        expect.unreachable('Expected function tool parameters to be an object');
+      }
+      const properties: unknown = Reflect.get(params, 'properties');
+      if (typeof properties !== 'object' || properties === null) {
+        expect.unreachable('Expected parameters.properties to be an object');
+      }
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(Object.hasOwn(properties, 'constructor')).toBe(true);
+      expect(Object.hasOwn(properties, 'toString')).toBe(true);
+      expect(Reflect.get(properties, 'type')).toBeUndefined();
+      expect(Reflect.get(properties, '__proto__')).toEqual({type: 'STRING'});
+      expect(Reflect.get(properties, 'constructor')).toEqual({type: 'INTEGER'});
+      expect(Reflect.get(properties, 'toString')).toEqual({type: 'BOOLEAN'});
+    });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'ignores prototype key %s in computerUse environment and disabledSafetyPolicies',
+      (prototypeKey) => {
+        const config: GenerateContentConfig = JSON.parse(
+          JSON.stringify({
+            tools: [
+              {
+                computerUse: {
+                  environment: prototypeKey,
+                  disabledSafetyPolicies: [
+                    prototypeKey,
+                    SafetyPolicy.FINANCIAL_TRANSACTIONS,
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+
+        expect(convertToolsConfigToInteractionsFormat(config)).toEqual([
+          {
+            type: 'computer_use',
+            disabled_safety_policies: ['financial_transactions'],
+          },
+        ]);
+      },
+    );
   });
 
   describe('convertInteractionToLlmResponse', () => {
@@ -2207,6 +2356,13 @@ describe('interactions_utils', () => {
       expect(responses[0].interactionId).toBe('int-camel-case');
     });
 
+    function createMockApiClient(interactions: {
+      create: ReturnType<typeof vi.fn>;
+      get?: ReturnType<typeof vi.fn>;
+    }): GoogleGenAI {
+      return {interactions} as unknown as GoogleGenAI;
+    }
+
     it('should forward service_tier and set background=true for deferred tier', async () => {
       const mockCreate = vi.fn().mockResolvedValue({
         id: 'int-deferred-1',
@@ -2218,21 +2374,21 @@ describe('interactions_utils', () => {
           },
         ],
       });
-      const mockApiClient = {
-        interactions: {
-          create: mockCreate,
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: 'deferred',
       };
 
       const responses = [];
       for await (const res of generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
+        mockApiClient,
+        llmRequest,
         false,
       )) {
         responses.push(res);
@@ -2249,20 +2405,20 @@ describe('interactions_utils', () => {
     });
 
     it('should reject serviceTier=deferred when stream=true', async () => {
-      const mockApiClient = {
-        interactions: {
-          create: vi.fn(),
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: vi.fn(),
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: 'deferred',
       };
 
       const gen = generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
+        mockApiClient,
+        llmRequest,
         true,
       );
       await expect(gen.next()).rejects.toThrow(
@@ -2292,23 +2448,23 @@ describe('interactions_utils', () => {
             },
           ],
         });
-      const mockApiClient = {
-        interactions: {
-          create: mockCreate,
-          get: mockGet,
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+        get: mockGet,
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: 'deferred',
       };
       const recordedDelays: number[] = [];
 
       const responses = [];
       for await (const res of generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
+        mockApiClient,
+        llmRequest,
         false,
         {
           sleepFn: async (ms) => {
@@ -2338,21 +2494,21 @@ describe('interactions_utils', () => {
           },
         ],
       });
-      const mockApiClient = {
-        interactions: {
-          create: mockCreate,
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: ServiceTier.PRIORITY,
       };
 
       const responses = [];
       for await (const res of generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
+        mockApiClient,
+        llmRequest,
         false,
       )) {
         responses.push(res);
@@ -2370,20 +2526,20 @@ describe('interactions_utils', () => {
       const mockCreate = vi.fn().mockResolvedValue({
         status: 'queued',
       });
-      const mockApiClient = {
-        interactions: {
-          create: mockCreate,
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: ServiceTier.DEFERRED,
       };
 
       const gen = generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
+        mockApiClient,
+        llmRequest,
         false,
       );
       await expect(gen.next()).rejects.toThrow(
@@ -2399,21 +2555,21 @@ describe('interactions_utils', () => {
       const mockGet = vi
         .fn()
         .mockRejectedValue(new Error('persistent read error'));
-      const mockApiClient = {
-        interactions: {
-          create: mockCreate,
-          get: mockGet,
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+        get: mockGet,
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: ServiceTier.DEFERRED,
       };
 
       const gen = generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
+        mockApiClient,
+        llmRequest,
         false,
         {
           sleepFn: async () => {},
@@ -2430,33 +2586,40 @@ describe('interactions_utils', () => {
         status: 'queued',
       });
       const mockGet = vi.fn();
-      const mockApiClient = {
-        interactions: {
-          create: mockCreate,
-          get: mockGet,
-        },
-      };
-      const llmRequest = {
+      const mockApiClient = createMockApiClient({
+        create: mockCreate,
+        get: mockGet,
+      });
+      const llmRequest: LlmRequest = {
         model: 'gemini-2.5-flash',
         contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        toolsDict: {},
+        liveConnectConfig: {},
         serviceTier: ServiceTier.DEFERRED,
       };
 
-      const gen = generateContentViaInteractions(
-        mockApiClient as any,
-        llmRequest as any,
-        false,
-        {
-          abortSignal: abortController.signal,
-        },
-      );
-      const nextPromise = gen.next();
-      setTimeout(() => {
+      vi.useFakeTimers();
+      try {
+        const gen = generateContentViaInteractions(
+          mockApiClient,
+          llmRequest,
+          false,
+          {
+            abortSignal: abortController.signal,
+          },
+        );
+        const nextPromise = gen.next();
+        const assertion = expect(nextPromise).rejects.toThrow(
+          'Aborted during poll sleep',
+        );
+        await vi.advanceTimersByTimeAsync(10);
         abortController.abort(new Error('Aborted during poll sleep'));
-      }, 10);
 
-      await expect(nextPromise).rejects.toThrow('Aborted during poll sleep');
-      expect(mockGet).not.toHaveBeenCalled();
+        await assertion;
+        expect(mockGet).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('should forward serviceTier and abortSignal from Gemini.generateContentAsync to interactions API', async () => {
@@ -2481,23 +2644,24 @@ describe('interactions_utils', () => {
         apiKey: 'test-key',
         useInteractionsApi: true,
       });
-      vi.spyOn(gemini, 'apiClient', 'get').mockReturnValue({
-        interactions: {
+      vi.spyOn(gemini, 'apiClient', 'get').mockReturnValue(
+        createMockApiClient({
           create: mockCreate,
           get: mockGet,
-        },
-      } as any);
+        }),
+      );
 
       vi.useFakeTimers();
       try {
+        const llmRequest: LlmRequest = {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          toolsDict: {},
+          liveConnectConfig: {},
+          serviceTier: ServiceTier.DEFERRED,
+        };
         const gen = gemini.generateContentAsync(
-          {
-            model: 'gemini-2.5-flash',
-            contents: [{role: 'user', parts: [{text: 'Hello'}]}],
-            toolsDict: {},
-            liveConnectConfig: {},
-            serviceTier: ServiceTier.DEFERRED,
-          },
+          llmRequest,
           false,
           abortController.signal,
         );

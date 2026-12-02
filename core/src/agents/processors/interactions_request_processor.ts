@@ -12,14 +12,14 @@ import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
 
+const warnedServiceTierContexts = new WeakSet<InvocationContext>();
+
 /**
  * Request processor for Gemini Interactions API.
  * Resolves the previous interaction ID from the session history and copies
  * `RunConfig.serviceTier` onto the `LlmRequest`.
  */
 export class InteractionsRequestProcessor implements BaseLlmRequestProcessor {
-  private lastTierWarningInvocationId?: string;
-
   // eslint-disable-next-line require-yield
   async *runAsync(
     invocationContext: InvocationContext,
@@ -65,7 +65,8 @@ export class InteractionsRequestProcessor implements BaseLlmRequestProcessor {
    *
    * Only the interactions path carries a serving tier, so a tier set on the
    * run does nothing for an agent that does not use it. Fires once per
-   * invocation ID to avoid repeating on every model turn.
+   * invocation context to avoid repeating on every model turn while still
+   * warning independently for concurrent invocations and sub-agents.
    */
   private warnIfServiceTierUnusable(
     invocationContext: InvocationContext,
@@ -74,10 +75,10 @@ export class InteractionsRequestProcessor implements BaseLlmRequestProcessor {
     if (!runConfig?.serviceTier) {
       return;
     }
-    if (this.lastTierWarningInvocationId === invocationContext.invocationId) {
+    if (warnedServiceTierContexts.has(invocationContext)) {
       return;
     }
-    this.lastTierWarningInvocationId = invocationContext.invocationId;
+    warnedServiceTierContexts.add(invocationContext);
     logger.warn(
       `runConfig.serviceTier=${JSON.stringify(runConfig.serviceTier)} has no effect for agent ${invocationContext.agent?.name}: its model does not use the interactions API, which is the only path with a serving tier. Set useInteractionsApi=true on the model to apply the tier.`,
     );

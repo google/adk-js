@@ -73,7 +73,7 @@ export class LlmSummarizer implements BaseSummarizer {
 
     const request: LlmRequest = {
       contents: [{role: 'user', parts: [{text: fullPrompt}]}],
-      toolsDict: {},
+      toolsDict: Object.create(null),
       liveConnectConfig: {},
     };
 

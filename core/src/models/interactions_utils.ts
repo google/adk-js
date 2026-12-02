@@ -5,6 +5,7 @@
  */
 import {
   Content,
+  Environment,
   FinishReason,
   GenerateContentConfig,
   GoogleGenAI,
@@ -12,6 +13,7 @@ import {
   Language,
   Outcome,
   Part,
+  SafetyPolicy,
   Tool,
 } from '@google/genai';
 import {logger} from '../utils/logger.js';
@@ -55,12 +57,12 @@ export interface ExtendedInteractionSSEEvent extends Omit<
     text?: string;
     name?: string;
     id?: string;
-    arguments?: Record<string, unknown>;
+    arguments?: string | Record<string, unknown>;
     thought_signature?: string;
     signature?: string;
     data?: string;
     uri?: string;
-    mime_type: string;
+    mime_type?: string;
   };
   status?: string;
   error?: {
@@ -209,7 +211,7 @@ export function convertContentToSteps(content: Content): Interactions.Step[] {
               Outcome.OUTCOME_DEADLINE_EXCEEDED;
           steps.push({
             type: 'code_execution_result',
-            call_id: '',
+            call_id: part.codeExecutionResult.id ?? '',
             result: part.codeExecutionResult.output || '',
             is_error: isError,
           } as Interactions.CodeExecutionResultStep);
@@ -246,7 +248,7 @@ export function convertContentToSteps(content: Content): Interactions.Step[] {
         } else if (part.executableCode) {
           steps.push({
             type: 'code_execution_call',
-            id: '',
+            id: part.executableCode.id ?? '',
             arguments: {
               code: part.executableCode.code || '',
               language: 'python',
@@ -423,6 +425,37 @@ export function convertStepToParts(step: Interactions.Step): Part[] {
   }
 }
 
+type InteractionsComputerUseEnvironment = NonNullable<
+  Interactions.Tool.ComputerUse['environment']
+>;
+type InteractionsDisabledSafetyPolicy = NonNullable<
+  Interactions.Tool.ComputerUse['disabled_safety_policies']
+>[number];
+
+const INTERACTIONS_COMPUTER_USE_ENVIRONMENT_MAP: Record<
+  Environment,
+  InteractionsComputerUseEnvironment | undefined
+> = {
+  [Environment.ENVIRONMENT_UNSPECIFIED]: undefined,
+  [Environment.ENVIRONMENT_BROWSER]: 'browser',
+  [Environment.ENVIRONMENT_MOBILE]: 'mobile',
+  [Environment.ENVIRONMENT_DESKTOP]: 'desktop',
+};
+
+const INTERACTIONS_SAFETY_POLICY_MAP: Record<
+  SafetyPolicy,
+  InteractionsDisabledSafetyPolicy | undefined
+> = {
+  [SafetyPolicy.SAFETY_POLICY_UNSPECIFIED]: undefined,
+  [SafetyPolicy.FINANCIAL_TRANSACTIONS]: 'financial_transactions',
+  [SafetyPolicy.SENSITIVE_DATA_MODIFICATION]: 'sensitive_data_modification',
+  [SafetyPolicy.COMMUNICATION_TOOL]: 'communication_tool',
+  [SafetyPolicy.ACCOUNT_CREATION]: 'account_creation',
+  [SafetyPolicy.DATA_MODIFICATION]: 'data_modification',
+  [SafetyPolicy.USER_CONSENT_MANAGEMENT]: 'user_consent_management',
+  [SafetyPolicy.LEGAL_TERMS_AND_AGREEMENTS]: 'legal_terms_and_agreements',
+};
+
 /**
  * Convert tools config to interactions format.
  */
@@ -456,7 +489,12 @@ export function convertToolsConfigToInteractionsFormat(
             for (const [k, v] of Object.entries(
               funcDecl.parameters.properties,
             )) {
-              props[k] = JSON.parse(JSON.stringify(v));
+              Object.defineProperty(props, k, {
+                value: JSON.parse(JSON.stringify(v)),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+              });
             }
             funcTool.parameters = {
               type: 'object',
@@ -486,7 +524,45 @@ export function convertToolsConfigToInteractionsFormat(
     }
 
     if (t.computerUse) {
-      interactionTools.push({type: 'computer_use'} as Interactions.Tool);
+      const computerUseTool: Interactions.Tool.ComputerUse = {
+        type: 'computer_use',
+      };
+      if (
+        t.computerUse.environment !== undefined &&
+        Object.hasOwn(
+          INTERACTIONS_COMPUTER_USE_ENVIRONMENT_MAP,
+          t.computerUse.environment,
+        )
+      ) {
+        const mappedEnv =
+          INTERACTIONS_COMPUTER_USE_ENVIRONMENT_MAP[t.computerUse.environment];
+        if (mappedEnv !== undefined) {
+          computerUseTool.environment = mappedEnv;
+        }
+      }
+      if (t.computerUse.excludedPredefinedFunctions !== undefined) {
+        computerUseTool.excluded_predefined_functions = [
+          ...t.computerUse.excludedPredefinedFunctions,
+        ];
+      }
+      if (t.computerUse.enablePromptInjectionDetection !== undefined) {
+        computerUseTool.enable_prompt_injection_detection =
+          t.computerUse.enablePromptInjectionDetection;
+      }
+      if (t.computerUse.disabledSafetyPolicies !== undefined) {
+        computerUseTool.disabled_safety_policies =
+          t.computerUse.disabledSafetyPolicies
+            .map((policy) =>
+              Object.hasOwn(INTERACTIONS_SAFETY_POLICY_MAP, policy)
+                ? INTERACTIONS_SAFETY_POLICY_MAP[policy]
+                : undefined,
+            )
+            .filter(
+              (policy): policy is InteractionsDisabledSafetyPolicy =>
+                policy !== undefined,
+            );
+      }
+      interactionTools.push(computerUseTool);
     }
   }
 
@@ -541,9 +617,10 @@ export function convertInteractionToLlmResponse(
   if (interaction.status === 'failed') {
     let errorMsg = 'Unknown error';
     let errorCode = 'UNKNOWN_ERROR';
-    if (interaction.error) {
-      errorMsg = interaction.error.message || errorMsg;
-      errorCode = interaction.error.code || errorCode;
+    const firstError = interaction.errors?.[0] ?? interaction.error;
+    if (firstError) {
+      errorMsg = firstError.message || errorMsg;
+      errorCode = firstError.code || errorCode;
     }
     return {
       errorCode: errorCode,
@@ -575,7 +652,7 @@ export function convertInteractionToLlmResponse(
     interaction.status === 'completed' ||
     interaction.status === 'requires_action'
   ) {
-    finishReason = 'STOP' as FinishReason;
+    finishReason = FinishReason.STOP;
   }
 
   return {
@@ -738,7 +815,7 @@ export function convertInteractionEventToLlmResponse(
           : undefined,
       partial: false,
       turnComplete: true,
-      finishReason: 'STOP' as FinishReason,
+      finishReason: FinishReason.STOP,
       interactionId: interactionId,
     };
   } else if (eventType === 'interaction.status_update') {
@@ -752,7 +829,7 @@ export function convertInteractionEventToLlmResponse(
             : undefined,
         partial: false,
         turnComplete: true,
-        finishReason: 'STOP' as FinishReason,
+        finishReason: FinishReason.STOP,
         interactionId: interactionId,
       };
     } else if (status === 'failed') {
@@ -958,8 +1035,9 @@ async function waitForInteraction(
         );
         throw e;
       }
+      const errorMessage = e instanceof Error ? e.message : String(e);
       logger.warn(
-        `Failed to read interaction ${interactionId} (${consecutiveErrors}/${POLL_MAX_CONSECUTIVE_ERRORS} consecutive); retrying: ${e}`,
+        `Failed to read interaction ${interactionId} (${consecutiveErrors}/${POLL_MAX_CONSECUTIVE_ERRORS} consecutive); retrying: ${errorMessage}`,
       );
       continue;
     }
@@ -1006,26 +1084,30 @@ export async function* generateContentViaInteractions(
   const systemInstruction = extractSystemInstruction(llmRequest.config || {});
   const generationConfig = buildGenerationConfig(llmRequest.config || {});
   const previousInteractionId = llmRequest.previousInteractionId;
+  // Interactions.Model enumerates known model literals while BaseLlm.model accepts arbitrary/custom endpoint model strings.
+  const resolvedModel = (llmRequest.model ||
+    'gemini-2.5-flash') as Interactions.Model;
 
   logger.info(
-    `Sending request via interactions API, model: ${llmRequest.model}, stream: ${stream}, previous_interaction_id: ${previousInteractionId}`,
+    `Sending request via interactions API, model: ${resolvedModel}, stream: ${stream}, previousInteractionId: ${previousInteractionId}`,
   );
 
   let currentInteractionId = previousInteractionId;
-  const serviceTierParams: Record<string, unknown> = {};
-  if (effectiveServiceTier) {
-    serviceTierParams['service_tier'] = effectiveServiceTier;
-    if (effectiveServiceTier === ServiceTier.DEFERRED) {
-      serviceTierParams['background'] = true;
-    }
-  }
+  const serviceTierParams = effectiveServiceTier
+    ? {
+        service_tier: effectiveServiceTier,
+        ...(effectiveServiceTier === ServiceTier.DEFERRED
+          ? {background: true}
+          : {}),
+      }
+    : {};
   const requestOptions = options?.abortSignal
     ? {signal: options.abortSignal}
     : undefined;
 
   if (stream) {
     const createStreamingParams = {
-      model: (llmRequest.model || 'gemini-2.5-flash') as 'gemini-2.5-flash',
+      model: resolvedModel,
       input: inputSteps,
       stream: true as const,
       system_instruction: systemInstruction,
@@ -1065,13 +1147,13 @@ export async function* generateContentViaInteractions(
         content: {role: 'model', parts: aggregatedParts},
         partial: false,
         turnComplete: true,
-        finishReason: 'STOP' as FinishReason,
+        finishReason: FinishReason.STOP,
         interactionId: currentInteractionId,
       };
     }
   } else {
     const createNonStreamingParams = {
-      model: (llmRequest.model || 'gemini-2.5-flash') as 'gemini-2.5-flash',
+      model: resolvedModel,
       input: inputSteps,
       stream: false as const,
       system_instruction: systemInstruction,

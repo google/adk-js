@@ -13,6 +13,11 @@ import {Event} from '../events/event.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
 import {Runner} from '../runner/runner.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
+import {
+  defineStateProperty,
+  isInternalStateKey,
+  publicState,
+} from '../sessions/internal_state.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 
 import {State} from '../sessions/state.js';
@@ -37,7 +42,7 @@ function excludeNone<T>(value: T): T {
     const result: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       if (val !== null && val !== undefined) {
-        result[key] = excludeNone(val);
+        defineStateProperty(result, key, excludeNone(val));
       }
     }
     return result as T;
@@ -118,7 +123,11 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
  * application. The agent's input schema is used to define the tool's input
  * parameters, and the agent's output is returned as the tool's result.
  *
- *  @param config: The configuration of the agent tool.
+ * Child invocations run under `appName: this.agent.name`, propagate non-internal
+ * `app:` updates across turns via `allowAppStateDelta: true`, and isolate
+ * ADK-internal (`__adk_internal_*`) and `temp:` keys in both directions.
+ *
+ * @param config The configuration of the agent tool.
  */
 export class AgentTool extends BaseTool {
   /** A unique symbol to identify ADK agent tool class. */
@@ -216,7 +225,14 @@ export class AgentTool extends BaseTool {
       credentialService: toolContext.invocationContext.credentialService,
     });
 
-    const parentState = toolContext.state.toRecord();
+    // Strip ADK-internal and temp: keys so internal control-plane state stays
+    // isolated to its owning session while non-internal app:/user:/session keys
+    // propagate across turns.
+    const parentState = Object.fromEntries(
+      Object.entries(publicState(toolContext.state.toRecord())).filter(
+        ([key]) => !key.startsWith(State.TEMP_PREFIX),
+      ),
+    );
     const session = await runner.sessionService.getOrCreateSession({
       appName: this.agent.name,
       userId: toolContext.invocationContext.userId,
@@ -225,12 +241,14 @@ export class AgentTool extends BaseTool {
     });
 
     // A reused session still holds the state from the previous call, so carry
-    // over whatever the parent changed since then.
+    // over whatever non-internal parent state changed since then.
     const stateDelta = Object.fromEntries(
       Object.entries(parentState).filter(
         ([key, value]) =>
-          !key.startsWith(State.TEMP_PREFIX) &&
-          !isEqual(session.state[key], value),
+          !isEqual(
+            Object.hasOwn(session.state, key) ? session.state[key] : undefined,
+            value,
+          ),
       ),
     );
 
@@ -244,6 +262,7 @@ export class AgentTool extends BaseTool {
       sessionId: session.id,
       newMessage: content,
       stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
+      allowAppStateDelta: true,
       abortSignal: toolContext.abortSignal,
     })) {
       if (toolContext.abortSignal?.aborted) {
@@ -253,7 +272,8 @@ export class AgentTool extends BaseTool {
       if (event.actions.stateDelta) {
         const filteredDelta = Object.fromEntries(
           Object.entries(event.actions.stateDelta).filter(
-            ([key]) => !key.startsWith(State.TEMP_PREFIX),
+            ([key]) =>
+              !key.startsWith(State.TEMP_PREFIX) && !isInternalStateKey(key),
           ),
         );
         if (Object.keys(filteredDelta).length > 0) {

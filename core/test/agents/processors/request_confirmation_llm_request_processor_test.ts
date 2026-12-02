@@ -1066,6 +1066,173 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       payload: {ticket: 'T-1'},
     });
   });
+
+  it.each(['null', 'true', '[]', '"yes"'])(
+    'treats a non-object JSON confirmation payload (%s) as not confirmed',
+    async (jsonPayload) => {
+      await run([
+        ...pausedCallEvents(),
+        createEvent({
+          invocationId: 'test-invocation',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'gate-1',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response: {response: jsonPayload},
+                },
+              },
+            ],
+          },
+        }),
+      ]);
+
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(false);
+      expect(decisions['call-1'].hint).toBe('');
+      expect(decisions['call-1'].payload).toBeUndefined();
+    },
+  );
+
+  it('ignores inherited confirmation fields on the response object', async () => {
+    const inheritedResponse: Record<string, unknown> = Object.create({
+      confirmed: true,
+      hint: 'inherited',
+      payload: {ticket: 'T-1'},
+    });
+
+    await run([
+      ...pausedCallEvents(),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'gate-1',
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: inheritedResponse,
+              },
+            },
+          ],
+        },
+      }),
+    ]);
+
+    expect(resumedCalls).toEqual([wireTransferCall]);
+    expect(decisions['call-1'].confirmed).toBe(false);
+    expect(decisions['call-1'].hint).toBe('');
+    expect(decisions['call-1'].payload).toBeUndefined();
+  });
+
+  it('ignores an inherited response JSON string on the response object', async () => {
+    const inheritedJsonResponse: Record<string, unknown> = Object.create({
+      response: JSON.stringify({
+        confirmed: true,
+        hint: 'inherited',
+        payload: {ticket: 'T-1'},
+      }),
+    });
+    inheritedJsonResponse['unrelated'] = 1;
+
+    await run([
+      ...pausedCallEvents(),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'gate-1',
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: inheritedJsonResponse,
+              },
+            },
+          ],
+        },
+      }),
+    ]);
+
+    expect(resumedCalls).toEqual([wireTransferCall]);
+    expect(decisions['call-1'].confirmed).toBe(false);
+    expect(decisions['call-1'].hint).toBe('');
+    expect(decisions['call-1'].payload).toBeUndefined();
+  });
+
+  it.each([
+    ['an object', {confirmed: true}],
+    ['an array', ['yes']],
+    ['null', null],
+  ])(
+    'does not parse a non-string response.response (%s) as JSON',
+    async (_label, responseValue) => {
+      await run([
+        ...pausedCallEvents(),
+        createEvent({
+          invocationId: 'test-invocation',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'gate-1',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response: {response: responseValue},
+                },
+              },
+            ],
+          },
+        }),
+      ]);
+
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(false);
+      expect(decisions['call-1'].hint).toBe('');
+      expect(decisions['call-1'].payload).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['a number', 123],
+    ['an object', {text: 'bad'}],
+    ['a boolean', true],
+  ])(
+    'ignores a non-string hint (%s) on a confirmation response',
+    async (_label, hint) => {
+      await run([
+        ...pausedCallEvents(),
+        createEvent({
+          invocationId: 'test-invocation',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'gate-1',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response: {confirmed: true, hint},
+                },
+              },
+            ],
+          },
+        }),
+      ]);
+
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(true);
+      expect(decisions['call-1'].hint).toBe('');
+    },
+  );
+
   it('resumes two gates from different turns approved together', async () => {
     const secondCall: FunctionCall = {
       id: 'call-2',
@@ -1411,6 +1578,57 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
         {tools: []},
       );
     });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'refuses an unregistered pinned call named %s without resolving Object.prototype',
+      async (toolName) => {
+        const prototypeCall: FunctionCall = {
+          id: 'call-proto',
+          name: toolName,
+          args: {},
+        };
+
+        await expectRefusal(
+          [
+            ...pausedCallEvents({call: prototypeCall, pinned: prototypeCall}),
+            approvalEvent(['gate-1']),
+          ],
+          'unregistered_tool',
+          {tools: []},
+        );
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'resumes a registered confirmation-gated tool named %s',
+      async (toolName) => {
+        const prototypeTool = new FunctionTool({
+          name: toolName,
+          description: `Gated tool named ${toolName}.`,
+          parameters: z.object({}),
+          requireConfirmation: true,
+          execute: () => 'ok',
+        });
+        const prototypeCall: FunctionCall = {
+          id: toolName,
+          name: toolName,
+          args: {},
+        };
+
+        await run(
+          [
+            ...pausedCallEvents({call: prototypeCall, pinned: prototypeCall}),
+            approvalEvent(['gate-1']),
+          ],
+          {tools: [prototypeTool]},
+        );
+
+        expect(resumedCalls).toEqual([prototypeCall]);
+        expect(Object.getPrototypeOf(decisions)).toBeNull();
+        expect(Object.hasOwn(decisions, toolName)).toBe(true);
+        expect(decisions[toolName].confirmed).toBe(true);
+      },
+    );
 
     it('refuses a gate for a tool that does not ask for approval', async () => {
       const ungated = new FunctionTool({

@@ -304,30 +304,29 @@ describe('InteractionsRequestProcessor', () => {
     expect(llmRequest.serviceTier).toBeUndefined();
   });
 
-  it('should not copy serviceTier and should warn once per invocationId when useInteractionsApi is false', async () => {
+  it('should not copy serviceTier and should warn once per InvocationContext across turns when useInteractionsApi is false', async () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     try {
-      const processor = new InteractionsRequestProcessor();
       const geminiModel = new Gemini({
         model: 'gemini-2.5-flash',
         apiKey: 'dummy',
         useInteractionsApi: false,
       });
+      const invocationContext = createMockInvocationContext(
+        [],
+        geminiModel,
+        'test_agent',
+        ServiceTier.DEFERRED,
+        'inv-same',
+      );
 
       for (let i = 0; i < 3; i++) {
-        const invocationContext = createMockInvocationContext(
-          [],
-          geminiModel,
-          'test_agent',
-          ServiceTier.DEFERRED,
-          'inv-same',
-        );
         const llmRequest: LlmRequest = {
           contents: [],
           toolsDict: {},
           liveConnectConfig: {},
         };
-        for await (const _ of processor.runAsync(
+        for await (const _ of INTERACTIONS_REQUEST_PROCESSOR.runAsync(
           invocationContext,
           llmRequest,
         )) {
@@ -338,24 +337,88 @@ describe('InteractionsRequestProcessor', () => {
 
       expect(warnSpy).toHaveBeenCalledTimes(1);
       expect(warnSpy.mock.calls[0][0]).toContain('runConfig.serviceTier');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 
-      // Different invocationId should warn again
-      const nextInvocationContext = createMockInvocationContext(
+  it('should warn once per invocation even when concurrent invocations interleave on the shared singleton', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const geminiModel = new Gemini({
+        model: 'gemini-2.5-flash',
+        apiKey: 'dummy',
+        useInteractionsApi: false,
+      });
+      const contextA = createMockInvocationContext(
         [],
         geminiModel,
-        'test_agent',
+        'agent_a',
         ServiceTier.DEFERRED,
-        'inv-different',
+        'inv-a',
       );
-      for await (const _ of processor.runAsync(nextInvocationContext, {
-        contents: [],
-        toolsDict: {},
-        liveConnectConfig: {},
-      })) {
-        // intentionally empty
+      const contextB = createMockInvocationContext(
+        [],
+        geminiModel,
+        'agent_b',
+        ServiceTier.DEFERRED,
+        'inv-b',
+      );
+
+      for (const ctx of [contextA, contextB, contextA, contextB]) {
+        for await (const _ of INTERACTIONS_REQUEST_PROCESSOR.runAsync(ctx, {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        })) {
+          // intentionally empty
+        }
       }
 
       expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy.mock.calls[0][0]).toContain('agent_a');
+      expect(warnSpy.mock.calls[1][0]).toContain('agent_b');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('should warn independently for sub-agents sharing the same invocationId', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const geminiModel = new Gemini({
+        model: 'gemini-2.5-flash',
+        apiKey: 'dummy',
+        useInteractionsApi: false,
+      });
+      const parentContext = createMockInvocationContext(
+        [],
+        geminiModel,
+        'parent_agent',
+        ServiceTier.PRIORITY,
+        'shared-inv-id',
+      );
+      const subAgentContext = createMockInvocationContext(
+        [],
+        geminiModel,
+        'sub_agent',
+        ServiceTier.PRIORITY,
+        'shared-inv-id',
+      );
+
+      for (const ctx of [parentContext, subAgentContext]) {
+        for await (const _ of INTERACTIONS_REQUEST_PROCESSOR.runAsync(ctx, {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        })) {
+          // intentionally empty
+        }
+      }
+
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy.mock.calls[0][0]).toContain('parent_agent');
+      expect(warnSpy.mock.calls[1][0]).toContain('sub_agent');
     } finally {
       warnSpy.mockRestore();
     }

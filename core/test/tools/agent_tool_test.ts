@@ -6,18 +6,26 @@
 
 import {
   AgentTool,
+  BaseLlm,
+  type BaseLlmConnection,
   Context,
   createEvent,
   createEventActions,
   createSession,
+  FunctionTool,
+  InMemoryCredentialService,
   InMemorySessionService,
+  internalStateKey,
   InvocationContext,
   LlmAgent,
+  type LlmResponse,
   PluginManager,
   Runner,
   State,
+  tempInternalStateKey,
 } from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {Type} from '@google/genai';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {z} from 'zod/v4';
 
@@ -514,6 +522,53 @@ describe('AgentTool', () => {
     );
   });
 
+  it('forwards credentialService from parent invocationContext to the child Runner', async () => {
+    const subAgent = new LlmAgent({name: 'sub-agent'});
+    const tool = new AgentTool({agent: subAgent});
+    const credentialService = new InMemoryCredentialService();
+
+    const session = createSession({
+      id: 'parent-session',
+      appName: 'sub-agent',
+      userId: 'parent-user',
+    });
+
+    const invocationContext = new InvocationContext({
+      invocationId: 'test-invocation',
+      agent: subAgent,
+      session,
+      pluginManager: new PluginManager([]),
+      credentialService,
+    });
+
+    const toolContext = new Context({invocationContext});
+
+    let capturedCredentialService: unknown;
+    const mockRunAsync = async function* () {
+      yield createEvent({
+        author: 'sub-agent',
+        content: {role: 'model', parts: [{text: 'done'}]},
+      });
+    };
+
+    vi.mocked(Runner).mockImplementation(function (config) {
+      capturedCredentialService = config?.credentialService;
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: mockRunAsync,
+      } as unknown as Runner;
+    });
+
+    const result = await tool.runAsync({
+      args: {request: 'hello'},
+      toolContext,
+    });
+
+    expect(result).toBe('done');
+    expect(capturedCredentialService).toBe(credentialService);
+  });
+
   describe('inputSchema and outputSchema validation', () => {
     it('sends input as JSON and parses the output against custom input and output schemas', async () => {
       const subAgent = new LlmAgent({
@@ -830,6 +885,375 @@ describe('AgentTool', () => {
         toolContext,
       });
       expect(schemaResult).toEqual({status: 'ok', count: 2});
+    });
+  });
+
+  describe('_getDeclaration response schema', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('sets a string response schema on Vertex AI when outputSchema is omitted', () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', 'true');
+      vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', undefined);
+      const toolAgent = new LlmAgent({
+        name: 'toolAgent',
+        description: 'Agent without output schema',
+      });
+      const agentTool = new AgentTool({agent: toolAgent});
+      const declaration = agentTool._getDeclaration();
+
+      expect(declaration.name).toBe('toolAgent');
+      expect(declaration.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          request: {
+            type: Type.STRING,
+          },
+        },
+        required: ['request'],
+      });
+      expect(declaration.response).toEqual({type: Type.STRING});
+    });
+
+    it('sets an object response schema on Vertex AI when outputSchema is configured', () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', 'true');
+      vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', undefined);
+      const toolAgent = new LlmAgent({
+        name: 'toolAgent',
+        outputSchema: z.object({
+          customOutput: z.string(),
+        }),
+      });
+      const agentTool = new AgentTool({agent: toolAgent});
+      const declaration = agentTool._getDeclaration();
+
+      expect(declaration.name).toBe('toolAgent');
+      expect(declaration.response).toEqual({type: Type.OBJECT});
+    });
+
+    it('omits the response schema on the Gemini API variant even when outputSchema is configured', () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', 'false');
+      vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', undefined);
+      const toolAgent = new LlmAgent({
+        name: 'toolAgent',
+        outputSchema: z.object({
+          customOutput: z.string(),
+        }),
+      });
+      const agentTool = new AgentTool({agent: toolAgent});
+      const declaration = agentTool._getDeclaration();
+
+      expect(declaration.name).toBe('toolAgent');
+      expect(declaration.response).toBeUndefined();
+    });
+
+    it('sets inputSchema parameters and an object response schema on Vertex AI when both schemas are configured', () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', 'true');
+      vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', undefined);
+      const toolAgent = new LlmAgent({
+        name: 'toolAgent',
+        inputSchema: z.object({
+          customInput: z.string(),
+        }),
+        outputSchema: z.object({
+          customOutput: z.string(),
+        }),
+      });
+      const agentTool = new AgentTool({agent: toolAgent});
+      const declaration = agentTool._getDeclaration();
+
+      expect(declaration.name).toBe('toolAgent');
+      expect(declaration.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          customInput: {type: Type.STRING},
+        },
+        required: ['customInput'],
+      });
+      expect(declaration.response).toEqual({type: Type.OBJECT});
+    });
+
+    it('sets inputSchema parameters and a string response schema on Vertex AI when only inputSchema is configured', () => {
+      vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', 'true');
+      vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', undefined);
+      const toolAgent = new LlmAgent({
+        name: 'toolAgent',
+        inputSchema: z.object({
+          customInput: z.string(),
+        }),
+      });
+      const agentTool = new AgentTool({agent: toolAgent});
+      const declaration = agentTool._getDeclaration();
+
+      expect(declaration.name).toBe('toolAgent');
+      expect(declaration.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          customInput: {type: Type.STRING},
+        },
+        required: ['customInput'],
+      });
+      expect(declaration.response).toEqual({type: Type.STRING});
+    });
+  });
+
+  describe('internal state isolation and prototype hardening', () => {
+    it('syncs non-internal app: updates across multi-turn real Runner calls while isolating ADK-internal and temp: keys', async () => {
+      const actualRunnerModule = await vi.importActual<
+        typeof import('../../src/runner/runner.js')
+      >('../../src/runner/runner.js');
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      vi.mocked(Runner).mockImplementation(function (config) {
+        return new actualRunnerModule.Runner(config);
+      });
+
+      try {
+        const childObservedStates: Array<Record<string, unknown>> = [];
+        let childTurn = 0;
+
+        class ChildStateTool extends FunctionTool {
+          constructor() {
+            super({
+              name: 'record_child_state',
+              description: 'Captures child state and writes child deltas.',
+              execute: async (_args, toolContext) => {
+                childTurn += 1;
+                childObservedStates.push(toolContext?.state.toRecord() ?? {});
+                toolContext?.state.set('app:fromChild', `child-${childTurn}`);
+                toolContext?.state.set(
+                  internalStateKey('childSecret'),
+                  `c-secret-${childTurn}`,
+                );
+                toolContext?.state.set(
+                  `app:${internalStateKey('childAppSecret')}`,
+                  `ca-secret-${childTurn}`,
+                );
+                toolContext?.state.set(
+                  tempInternalStateKey('childTempInternal'),
+                  `ct-${childTurn}`,
+                );
+                toolContext?.state.set('temp:childTemp', `t-${childTurn}`);
+                return {turn: childTurn};
+              },
+            });
+          }
+        }
+
+        class ScriptedChildLlm extends BaseLlm {
+          private step = 0;
+          constructor() {
+            super({model: 'scripted-child-llm'});
+          }
+          override async *generateContentAsync(): AsyncGenerator<
+            LlmResponse,
+            void,
+            void
+          > {
+            this.step += 1;
+            if (this.step % 2 === 1) {
+              yield {
+                content: {
+                  role: 'model',
+                  parts: [
+                    {
+                      functionCall: {
+                        id: `call-${this.step}`,
+                        name: 'record_child_state',
+                        args: {},
+                      },
+                    },
+                  ],
+                },
+              };
+            } else {
+              yield {
+                content: {
+                  role: 'model',
+                  parts: [{text: `child done ${this.step / 2}`}],
+                },
+              };
+            }
+          }
+          override async connect(): Promise<BaseLlmConnection> {
+            throw new Error('Live not used');
+          }
+        }
+
+        const childAgent = new LlmAgent({
+          name: 'isolatedChildAgent',
+          model: new ScriptedChildLlm(),
+          tools: [new ChildStateTool()],
+        });
+        const agentTool = new AgentTool({agent: childAgent});
+        const sessionService = new InMemorySessionService();
+
+        const parentSession = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'u1',
+          sessionId: 'shared-sess',
+          state: {
+            'app:mode': 'v1',
+            'user:pref': 'dark',
+          },
+        });
+        await sessionService.appendEvent({
+          session: parentSession,
+          event: createEvent({
+            author: 'parentAgent',
+            actions: createEventActions({
+              stateDelta: {
+                [internalStateKey('parentSecret')]: 'p-secret-1',
+                [`app:${internalStateKey('parentAppSecret')}`]: 'pa-secret-1',
+                [`user:${internalStateKey('parentUserSecret')}`]: 'pu-secret-1',
+                [tempInternalStateKey('parentTempInternal')]: 'pti-1',
+                'temp:parentTemp': 'pt-1',
+              },
+            }),
+          }),
+        });
+
+        const parentContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'parent-inv-1',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session: parentSession,
+            sessionService,
+            pluginManager: new PluginManager([]),
+          }),
+        });
+
+        const reply1 = await agentTool.runAsync({
+          args: {request: 'turn 1'},
+          toolContext: parentContext,
+        });
+        expect(reply1).toBe('child done 1');
+
+        expect(childObservedStates[0]).toEqual({
+          'app:mode': 'v1',
+          'user:pref': 'dark',
+        });
+        expect(parentContext.state.get('app:fromChild')).toBe('child-1');
+        expect(
+          parentContext.state.get(internalStateKey('childSecret')),
+        ).toBeUndefined();
+        expect(
+          parentContext.state.get(`app:${internalStateKey('childAppSecret')}`),
+        ).toBeUndefined();
+        expect(
+          parentContext.state.get(tempInternalStateKey('childTempInternal')),
+        ).toBeUndefined();
+        expect(parentContext.state.get('temp:childTemp')).toBeUndefined();
+
+        // Update app:mode and parent internal keys before turn 2 on the reused session.
+        parentContext.state.set('app:mode', 'v2');
+        parentContext.state.set(internalStateKey('parentSecret'), 'p-secret-2');
+        parentContext.state.set('temp:parentTemp', 'pt-2');
+
+        const reply2 = await agentTool.runAsync({
+          args: {request: 'turn 2'},
+          toolContext: parentContext,
+        });
+        expect(reply2).toBe('child done 2');
+
+        expect(childObservedStates[1]['app:mode']).toBe('v2');
+        expect(
+          childObservedStates[1][internalStateKey('parentSecret')],
+        ).toBeUndefined();
+        expect(
+          childObservedStates[1][`app:${internalStateKey('parentAppSecret')}`],
+        ).toBeUndefined();
+        expect(childObservedStates[1]['temp:parentTemp']).toBeUndefined();
+        // Child's own non-temp internal key persisted inside its own session.
+        expect(childObservedStates[1][internalStateKey('childSecret')]).toBe(
+          'c-secret-1',
+        );
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
+    });
+
+    it('excludeNone preserves JSON-parsed __proto__ as an own property without mutating prototypes', async () => {
+      const schemaAgent = new LlmAgent({
+        name: 'protoExcludeNoneAgent',
+        inputSchema: z.object({nested: z.unknown()}),
+        outputSchema: z.object({nested: z.unknown()}),
+      });
+      const tool = new AgentTool({agent: schemaAgent});
+      const session = createSession({
+        id: 'proto-sess',
+        appName: 'protoExcludeNoneAgent',
+        userId: 'u1',
+      });
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-proto',
+          agent: schemaAgent,
+          session,
+          pluginManager: new PluginManager([]),
+        }),
+      });
+
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      let capturedInputText = '';
+      const mockRunAsync = vi.fn().mockImplementation(async function* (params: {
+        newMessage?: {parts?: Array<{text?: string}>};
+      }) {
+        capturedInputText = params.newMessage?.parts?.[0]?.text ?? '';
+        yield createEvent({
+          author: 'protoExcludeNoneAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                text: '{"nested":{"__proto__":{"polluted":true},"keep":"ok","drop":null}}',
+              },
+            ],
+          },
+        });
+      });
+
+      vi.mocked(Runner).mockImplementation(function (config) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: mockRunAsync,
+        } as unknown as Runner;
+      });
+
+      try {
+        const inputArgs = JSON.parse(
+          '{"nested":{"__proto__":{"polluted":true},"valid":"yes","ignored":null}}',
+        ) as Record<string, unknown>;
+        const output = (await tool.runAsync({
+          args: inputArgs,
+          toolContext,
+        })) as {nested: Record<string, unknown>};
+
+        const forwardedInput = JSON.parse(capturedInputText) as {
+          nested: Record<string, unknown>;
+        };
+        expect(Object.getPrototypeOf(forwardedInput.nested)).toBe(
+          Object.prototype,
+        );
+        expect(Object.hasOwn(forwardedInput.nested, '__proto__')).toBe(true);
+        expect(forwardedInput.nested['valid']).toBe('yes');
+        expect(Object.hasOwn(forwardedInput.nested, 'ignored')).toBe(false);
+
+        expect(Object.getPrototypeOf(output.nested)).toBe(Object.prototype);
+        expect('polluted' in output.nested).toBe(false);
+        expect(Object.hasOwn(output.nested, '__proto__')).toBe(true);
+        expect(output.nested['__proto__']).toEqual({polluted: true});
+        expect(output.nested['keep']).toBe('ok');
+        expect(Object.hasOwn(output.nested, 'drop')).toBe(false);
+        expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
     });
   });
 });
