@@ -5,6 +5,7 @@
  */
 
 import {
+  Aclosing,
   AddSessionToEvalSetRequest,
   type AgentRuntimeRequestHooks,
   App,
@@ -33,6 +34,7 @@ import {
   InputValidationError,
   isApp,
   isCallerAllowedStateKey,
+  isStrictlyInside,
   LiveRequest,
   LiveRequestQueue,
   loadDotenvForAgent,
@@ -372,29 +374,59 @@ export class AdkApiServer {
       : undefined;
 
     for (const appName of appNames) {
-      const agentFile = await this.agentLoader.getAgentFile(appName);
-      const loaded = await agentFile.load();
-      const agent = isApp(loaded) ? loaded.rootAgent : loaded;
-      const adkApp = isApp(loaded) ? loaded : undefined;
-      const runner = await this.getRunner(adkApp ?? agent, appName);
+      const hadCachedRunner = appName in this.runnerCache;
+      let createdRunner: Runner | undefined;
+      try {
+        const agentCardPath = resolveAgentCardPath({
+          appName,
+          agentsDir: this.agentsDir,
+          ownsAgentLoader: this.ownsAgentLoader,
+        });
+        const agentFile = await this.agentLoader.getAgentFile(appName);
+        await using _bundleLease = agentFile.retain();
+        const loaded = await agentFile.load();
+        const agent = isApp(loaded) ? loaded.rootAgent : loaded;
+        const adkApp = isApp(loaded) ? loaded : undefined;
+        const runner = await this.getRunner(adkApp ?? agent, appName);
+        if (!hadCachedRunner) {
+          createdRunner = runner;
+        }
 
-      await toA2a(agent, {
-        protocol: 'http',
-        host: this.host,
-        port: this.effectivePort,
-        basePath: `/a2a/${appName}`,
-        sessionService: this.sessionService,
-        memoryService: this.memoryService,
-        artifactService: this.artifactService,
-        runner,
-        app: this.app,
-        // `toA2a` fails closed by default. When the operator configured a
-        // shared bearer token the A2A surface is authenticated with it;
-        // otherwise this local development server explicitly opts out and a
-        // loud warning is logged at startup.
-        authentication,
-        allowUnauthenticated: authentication === undefined,
-      });
+        await toA2a(agent, {
+          protocol: 'http',
+          host: this.host,
+          port: this.effectivePort,
+          basePath: `/a2a/${appName}`,
+          ...(agentCardPath ? {agentCard: agentCardPath} : {}),
+          sessionService: this.sessionService,
+          memoryService: this.memoryService,
+          artifactService: this.artifactService,
+          runner,
+          app: this.app,
+          // `toA2a` fails closed by default. When the operator configured a
+          // shared bearer token the A2A surface is authenticated with it;
+          // otherwise this local development server explicitly opts out and a
+          // loud warning is logged at startup.
+          authentication,
+          allowUnauthenticated: authentication === undefined,
+        });
+      } catch (e: unknown) {
+        if (!hadCachedRunner && createdRunner) {
+          if (this.runnerCache[appName] === createdRunner) {
+            delete this.runnerCache[appName];
+          }
+          try {
+            await createdRunner.close();
+          } catch (closeError: unknown) {
+            this.logger.warn(
+              `Failed to close runner for A2A agent ${appName}: ${getErrorMessage(closeError)}`,
+            );
+          }
+        }
+        this.logger.error(
+          `Failed to setup A2A agent ${appName}: ${getErrorMessage(e)}`,
+        );
+      }
     }
   }
 
@@ -1484,14 +1516,16 @@ export class AdkApiServer {
 
           const runEvalResults: RunEvalResult[] = [];
           const evalCaseResults: EvalCaseResult[] = [];
-          for await (const evalResult of runEvals(
-            {[evalSetId]: evalCases},
-            rootAgent,
-            resetFunc,
-            evalMetrics.length > 0 ? evalMetrics : undefined,
-            /* printDetailedResults= */ false,
-            new InMemorySessionService(),
-            new InMemoryArtifactService(),
+          for await (const evalResult of new Aclosing(
+            runEvals(
+              {[evalSetId]: evalCases},
+              rootAgent,
+              resetFunc,
+              evalMetrics.length > 0 ? evalMetrics : undefined,
+              /* printDetailedResults= */ false,
+              new InMemorySessionService(),
+              new InMemoryArtifactService(),
+            ),
           )) {
             const sessionDetails =
               evalResult.session_details &&
@@ -1658,15 +1692,17 @@ export class AdkApiServer {
 
       const events: Event[] = [];
       try {
-        for await (const e of this.executeAgentRun({
-          appName,
-          userId,
-          sessionId,
-          newMessage,
-          stateDelta,
-          customMetadata,
-          abortSignal: abortController.signal,
-        })) {
+        for await (const e of new Aclosing(
+          this.executeAgentRun({
+            appName,
+            userId,
+            sessionId,
+            newMessage,
+            stateDelta,
+            customMetadata,
+            abortSignal: abortController.signal,
+          }),
+        )) {
           events.push(e);
         }
 
@@ -2040,18 +2076,20 @@ export class AdkApiServer {
         req.on('close', () => {
           abortController.abort();
         });
-        for await (const e of this.executeAgentRun({
-          appName,
-          userId,
-          sessionId: effectiveSessionId,
-          // `Runner.runAsync` accepts a run with no new message, which this
-          // route has always allowed.
-          newMessage: request.newMessage as Content,
-          stateDelta: request.stateDelta,
-          customMetadata: request.customMetadata,
-          runConfig: request.runConfig,
-          abortSignal: abortController.signal,
-        })) {
+        for await (const e of new Aclosing(
+          this.executeAgentRun({
+            appName,
+            userId,
+            sessionId: effectiveSessionId,
+            // `Runner.runAsync` accepts a run with no new message, which this
+            // route has always allowed.
+            newMessage: request.newMessage as Content,
+            stateDelta: request.stateDelta,
+            customMetadata: request.customMetadata,
+            runConfig: request.runConfig,
+            abortSignal: abortController.signal,
+          }),
+        )) {
           events.push(e);
         }
         res.json({output: events});
@@ -2108,17 +2146,19 @@ export class AdkApiServer {
               res.setHeader('Cache-Control', 'no-cache');
             }
           };
-          for await (const event of this.executeAgentRun({
-            appName,
-            userId,
-            sessionId: session.id,
-            // `Runner.runAsync` accepts a run with no new message.
-            newMessage: request.newMessage as Content,
-            stateDelta: request.stateDelta,
-            customMetadata: request.customMetadata,
-            runConfig: request.runConfig,
-            abortSignal: abortController.signal,
-          })) {
+          for await (const event of new Aclosing(
+            this.executeAgentRun({
+              appName,
+              userId,
+              sessionId: session.id,
+              // `Runner.runAsync` accepts a run with no new message.
+              newMessage: request.newMessage as Content,
+              stateDelta: request.stateDelta,
+              customMetadata: request.customMetadata,
+              runConfig: request.runConfig,
+              abortSignal: abortController.signal,
+            }),
+          )) {
             startStream();
             res.write(`${JSON.stringify(event)}\n`);
           }
@@ -2189,18 +2229,20 @@ export class AdkApiServer {
         res.setHeader('Connection', 'keep-alive');
         res.flushHeaders();
 
-        for await (const event of this.executeAgentRun({
-          appName,
-          userId,
-          sessionId,
-          newMessage,
-          stateDelta,
-          customMetadata,
-          runConfig: {
-            streamingMode: streaming ? StreamingMode.SSE : StreamingMode.NONE,
-          },
-          abortSignal: abortController.signal,
-        })) {
+        for await (const event of new Aclosing(
+          this.executeAgentRun({
+            appName,
+            userId,
+            sessionId,
+            newMessage,
+            stateDelta,
+            customMetadata,
+            runConfig: {
+              streamingMode: streaming ? StreamingMode.SSE : StreamingMode.NONE,
+            },
+            abortSignal: abortController.signal,
+          }),
+        )) {
           res.write(`data: ${JSON.stringify(event)}\n\n`);
         }
 
@@ -2509,12 +2551,14 @@ export class AdkApiServer {
 
       this.beginRunnerRun(runner);
       try {
-        for await (const event of runner.runLive({
-          userId: session.userId,
-          sessionId: session.id,
-          liveRequestQueue,
-          runConfig,
-        })) {
+        for await (const event of new Aclosing(
+          runner.runLive({
+            userId: session.userId,
+            sessionId: session.id,
+            liveRequestQueue,
+            runConfig,
+          }),
+        )) {
           sendWsText(JSON.stringify(publicEvent(event)));
         }
       } finally {
@@ -2703,21 +2747,76 @@ export class AdkApiServer {
     try {
       // Every run endpoint streams through here, so events leave without
       // ADK-internal customMetadata.
-      for await (const event of runner.runAsync({
-        userId: options.userId,
-        sessionId: options.sessionId,
-        newMessage: options.newMessage,
-        runConfig: options.runConfig,
-        stateDelta: options.stateDelta,
-        customMetadata: options.customMetadata,
-        abortSignal: options.abortSignal,
-      })) {
+      for await (const event of new Aclosing(
+        runner.runAsync({
+          userId: options.userId,
+          sessionId: options.sessionId,
+          newMessage: options.newMessage,
+          runConfig: options.runConfig,
+          stateDelta: options.stateDelta,
+          customMetadata: options.customMetadata,
+          abortSignal: options.abortSignal,
+        }),
+      )) {
         yield publicEvent(event);
       }
     } finally {
       await this.endRunnerRun(runner);
     }
   }
+}
+
+/**
+ * Resolves the optional `agent.json` card file path for an A2A app, or returns
+ * `undefined` when no custom card applies.
+ *
+ * When `ownsAgentLoader` is `true`, `appName` is validated as a single path
+ * segment before any filesystem check; when `ownsAgentLoader` is `false`, a
+ * non-segment `appName` skips custom card lookup and returns `undefined`. This
+ * path check is lexical (`path.resolve` and `isStrictlyInside`), does not
+ * resolve symlinks, and does not form a sandbox.
+ */
+function resolveAgentCardPath({
+  appName,
+  agentsDir,
+  ownsAgentLoader,
+}: {
+  appName: string;
+  agentsDir?: string;
+  ownsAgentLoader: boolean;
+}): string | undefined {
+  const baseDir = agentsDir ?? (ownsAgentLoader ? process.cwd() : undefined);
+  if (!baseDir) {
+    return undefined;
+  }
+
+  if (ownsAgentLoader) {
+    validatePathSegment(appName, 'appName');
+  } else if (getAppNameError(appName)) {
+    return undefined;
+  }
+
+  const resolvedBase = path.resolve(baseDir);
+  if (!fs.existsSync(resolvedBase)) {
+    return undefined;
+  }
+
+  if (fs.statSync(resolvedBase).isFile()) {
+    const siblingCardPath = path.join(path.dirname(resolvedBase), 'agent.json');
+    return fs.existsSync(siblingCardPath) &&
+      fs.statSync(siblingCardPath).isFile()
+      ? siblingCardPath
+      : undefined;
+  }
+
+  const candidatePath = path.resolve(resolvedBase, appName, 'agent.json');
+  if (!isStrictlyInside(resolvedBase, candidatePath)) {
+    return undefined;
+  }
+
+  return fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()
+    ? candidatePath
+    : undefined;
 }
 
 /**

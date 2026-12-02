@@ -4,14 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {InputValidationError} from '@google/adk';
-import * as path from 'node:path';
-import {describe, expect, it} from 'vitest';
-
 import {
+  InputValidationError,
   isStrictlyInside,
   validatePathSegment,
-} from '../../../src/cli/utils/path_validation.js';
+} from '@google/adk';
+import * as path from 'node:path';
+import {describe, expect, it} from 'vitest';
 
 describe('validatePathSegment', () => {
   it.each([undefined, null, 123, {}])(

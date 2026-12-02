@@ -2453,6 +2453,519 @@ describe('AdkWebServer', () => {
       expect(response.status).toBe(200);
       expect(response.body.result).toBeDefined();
     });
+
+    const writeMjsReplyAgentFile = (
+      filePath: string,
+      agentName: string,
+      replyText: string,
+    ): void => {
+      fs.mkdirSync(path.dirname(filePath), {recursive: true});
+      fs.writeFileSync(
+        filePath,
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class StaticReplyAgent extends BaseAgent {`,
+          `  constructor() { super({name: ${JSON.stringify(agentName)}}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    yield createEvent({`,
+          `      invocationId: ctx.invocationId,`,
+          `      author: this.name,`,
+          `      content: {role: 'model', parts: [{text: ${JSON.stringify(replyText)}}]},`,
+          `    });`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new StaticReplyAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+    };
+
+    const sendA2aMessageToApp = async (
+      baseUrl: string,
+      appName: string,
+    ): Promise<{status: number; body: JsonRpcResponse}> => {
+      const response = await fetch(`${baseUrl}/a2a/${appName}/jsonrpc`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'a2a-custom-request',
+          method: 'message/send',
+          params: {
+            message: {
+              kind: 'message',
+              messageId: 'a2a-custom-message',
+              role: 'user',
+              parts: [{kind: 'text', text: 'Hello'}],
+            },
+          },
+        }),
+      });
+      return {
+        status: response.status,
+        body: (await response.json()) as JsonRpcResponse,
+      };
+    };
+
+    it('preserves the custom agent.json card URL when serving a directory of agents', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-dir-card-'),
+      );
+      const customUrl = 'https://public.example.com/a2a/customApp/jsonrpc';
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'customApp', 'agent.mjs'),
+          'customAgent',
+          'custom directory reply',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'customApp', 'agent.json'),
+          JSON.stringify({
+            name: 'customCardName',
+            description: 'Custom A2A card',
+            url: customUrl,
+            version: '2.3.4',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        await customServer.start();
+        const a2aClient = new HttpClient(customServer.url);
+
+        const cardRes = await a2aClient.get<AgentCard>(
+          `/a2a/customApp/${AGENT_CARD_PATH}`,
+        );
+        expect(cardRes.status).toBe(200);
+        expect(cardRes.data?.url).toBe(customUrl);
+        expect(cardRes.data?.version).toBe('2.3.4');
+        expect(cardRes.data?.name).toBe('customCardName');
+
+        const rpcRes = await sendA2aMessageToApp(customServer.url, 'customApp');
+        expect(rpcRes.status).toBe(200);
+        expect(rpcRes.body.error).toBeUndefined();
+        expect(rpcRes.body.result).toBeDefined();
+      } finally {
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('preserves a sibling agent.json card URL when agentsDir points to a single agent file', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-single-card-'),
+      );
+      const agentFilePath = path.join(tempDir, 'singleApp.mjs');
+      const customUrl = 'https://single.example.com/a2a/singleApp/jsonrpc';
+      writeMjsReplyAgentFile(agentFilePath, 'singleAgent', 'single file reply');
+      fs.writeFileSync(
+        path.join(tempDir, 'agent.json'),
+        JSON.stringify({
+          name: 'singleFileCard',
+          description: 'Single file A2A card',
+          url: customUrl,
+          version: '3.0.0',
+          capabilities: {},
+          defaultInputModes: ['text'],
+          defaultOutputModes: ['text'],
+          skills: [],
+        }),
+        'utf-8',
+      );
+      const customServer = new AdkApiServer({
+        agentsDir: agentFilePath,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        await customServer.start();
+        const a2aClient = new HttpClient(customServer.url);
+
+        const cardRes = await a2aClient.get<AgentCard>(
+          `/a2a/singleApp/${AGENT_CARD_PATH}`,
+        );
+        expect(cardRes.status).toBe(200);
+        expect(cardRes.data?.url).toBe(customUrl);
+        expect(cardRes.data?.version).toBe('3.0.0');
+
+        const rpcRes = await sendA2aMessageToApp(customServer.url, 'singleApp');
+        expect(rpcRes.status).toBe(200);
+        expect(rpcRes.body.error).toBeUndefined();
+        expect(rpcRes.body.result).toBeDefined();
+      } finally {
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('logs a setup error for a malformed agent.json and still mounts healthy A2A agents', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-malformed-card-'),
+      );
+      const loggedErrors: string[] = [];
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args.map(String).join(' '));
+        });
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'brokenApp', 'agent.mjs'),
+          'brokenAgent',
+          'broken reply',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'brokenApp', 'agent.json'),
+          '{not valid json',
+          'utf-8',
+        );
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'healthyApp', 'agent.mjs'),
+          'healthyAgent',
+          'healthy reply',
+        );
+
+        await customServer.start();
+
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent brokenApp:'),
+          ),
+        ).toBe(true);
+
+        const brokenRes = await fetch(
+          `${customServer.url}/a2a/brokenApp/${AGENT_CARD_PATH}`,
+        );
+        expect(brokenRes.status).toBe(404);
+
+        const healthyRes = await fetch(
+          `${customServer.url}/a2a/healthyApp/${AGENT_CARD_PATH}`,
+        );
+        expect(healthyRes.status).toBe(200);
+        const healthyCard = (await healthyRes.json()) as AgentCard;
+        expect(healthyCard.url).toBe(
+          `${customServer.url}/a2a/healthyApp/jsonrpc`,
+        );
+      } finally {
+        errorSpy.mockRestore();
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('logs setup errors for agent.json cards with a missing or relative url and still mounts healthy A2A agents', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-invalid-url-card-'),
+      );
+      const loggedErrors: string[] = [];
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args.map(String).join(' '));
+        });
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'missingUrlApp', 'agent.mjs'),
+          'missingUrlAgent',
+          'missing url',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'missingUrlApp', 'agent.json'),
+          JSON.stringify({
+            name: 'missingUrlCard',
+            description: 'Missing URL card',
+            version: '1.0.0',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'relativeUrlApp', 'agent.mjs'),
+          'relativeUrlAgent',
+          'relative url',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'relativeUrlApp', 'agent.json'),
+          JSON.stringify({
+            name: 'relativeUrlCard',
+            description: 'Relative URL card',
+            url: '/a2a/relativeUrlApp/jsonrpc',
+            version: '1.0.0',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'healthyApp', 'agent.mjs'),
+          'healthyAgent',
+          'healthy reply',
+        );
+
+        await customServer.start();
+
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent missingUrlApp:'),
+          ),
+        ).toBe(true);
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent relativeUrlApp:'),
+          ),
+        ).toBe(true);
+
+        const missingRes = await fetch(
+          `${customServer.url}/a2a/missingUrlApp/${AGENT_CARD_PATH}`,
+        );
+        expect(missingRes.status).toBe(404);
+
+        const relativeRes = await fetch(
+          `${customServer.url}/a2a/relativeUrlApp/${AGENT_CARD_PATH}`,
+        );
+        expect(relativeRes.status).toBe(404);
+
+        const healthyRes = await fetch(
+          `${customServer.url}/a2a/healthyApp/${AGENT_CARD_PATH}`,
+        );
+        expect(healthyRes.status).toBe(200);
+      } finally {
+        errorSpy.mockRestore();
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('ignores cwd agent.json files and mounts non-segment app names for a custom agentLoader without agentsDir', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-custom-no-dir-'),
+      );
+      const originalCwd = process.cwd();
+      const customLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['plainApp', new ReplyAgent('plainAgent', 'plain reply')],
+          [
+            'team/nonSegmentApp',
+            new ReplyAgent('nonSegmentAgent', 'nested reply'),
+          ],
+        ]),
+      );
+      const customServer = new AdkApiServer({
+        agentLoader: customLoader,
+        a2a: true,
+      });
+
+      try {
+        for (const relDir of ['.', 'plainApp', 'team/nonSegmentApp']) {
+          const cardDir = path.join(tempDir, relDir);
+          fs.mkdirSync(cardDir, {recursive: true});
+          fs.writeFileSync(
+            path.join(cardDir, 'agent.json'),
+            JSON.stringify({
+              name: 'cwdCardShouldIgnore',
+              description: 'Should not load from cwd',
+              url: 'https://cwd.example.com/should-not-load',
+              version: '9.9.9',
+              capabilities: {},
+              defaultInputModes: ['text'],
+              defaultOutputModes: ['text'],
+              skills: [],
+            }),
+            'utf-8',
+          );
+        }
+
+        process.chdir(tempDir);
+        await customServer.start();
+
+        const plainCardRes = await fetch(
+          `${customServer.url}/a2a/plainApp/${AGENT_CARD_PATH}`,
+        );
+        expect(plainCardRes.status).toBe(200);
+        const plainCard = (await plainCardRes.json()) as AgentCard;
+        expect(plainCard.url).toBe(`${customServer.url}/a2a/plainApp/jsonrpc`);
+
+        const nestedCardRes = await fetch(
+          `${customServer.url}/a2a/team/nonSegmentApp/${AGENT_CARD_PATH}`,
+        );
+        expect(nestedCardRes.status).toBe(200);
+        const nestedCard = (await nestedCardRes.json()) as AgentCard;
+        expect(nestedCard.url).toBe(
+          `${customServer.url}/a2a/team/nonSegmentApp/jsonrpc`,
+        );
+      } finally {
+        process.chdir(originalCwd);
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('uses agentsDir agent.json overrides and mounts non-segment app names for a custom agentLoader with agentsDir', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-custom-with-dir-'),
+      );
+      const customLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['customApp', new ReplyAgent('customAgent', 'custom reply')],
+          ['team/nestedApp', new ReplyAgent('nestedAgent', 'nested reply')],
+        ]),
+      );
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentLoader: customLoader,
+        a2a: true,
+      });
+
+      try {
+        fs.mkdirSync(path.join(tempDir, 'customApp'), {recursive: true});
+        fs.writeFileSync(
+          path.join(tempDir, 'customApp', 'agent.json'),
+          JSON.stringify({
+            name: 'dirCardName',
+            description: 'Custom directory override',
+            url: 'https://custom-dir.example.com/a2a/customApp/jsonrpc',
+            version: '1.2.3',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+        fs.mkdirSync(path.join(tempDir, 'team', 'nestedApp'), {
+          recursive: true,
+        });
+        fs.writeFileSync(
+          path.join(tempDir, 'team', 'nestedApp', 'agent.json'),
+          JSON.stringify({
+            name: 'nestedCardIgnored',
+            description: 'Non-segment custom app should ignore agent.json',
+            url: 'https://ignored-nested.example.com/a2a/team/nestedApp/jsonrpc',
+            version: '4.5.6',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        await customServer.start();
+
+        const customCardRes = await fetch(
+          `${customServer.url}/a2a/customApp/${AGENT_CARD_PATH}`,
+        );
+        expect(customCardRes.status).toBe(200);
+        const customCard = (await customCardRes.json()) as AgentCard;
+        expect(customCard.name).toBe('dirCardName');
+        expect(customCard.url).toBe(
+          'https://custom-dir.example.com/a2a/customApp/jsonrpc',
+        );
+
+        const nestedCardRes = await fetch(
+          `${customServer.url}/a2a/team/nestedApp/${AGENT_CARD_PATH}`,
+        );
+        expect(nestedCardRes.status).toBe(200);
+        const nestedCard = (await nestedCardRes.json()) as AgentCard;
+        expect(nestedCard.url).toBe(
+          `${customServer.url}/a2a/team/nestedApp/jsonrpc`,
+        );
+      } finally {
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('validates appName before loading and closes and evicts newly created runners when A2A setup fails', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-evict-runner-'),
+      );
+      const loggedErrors: string[] = [];
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args.map(String).join(' '));
+        });
+      const listAgentsSpy = vi
+        .spyOn(AgentLoader.prototype, 'listAgents')
+        .mockResolvedValue(['../invalidApp', 'failingApp']);
+      const getAgentFileSpy = vi.spyOn(AgentLoader.prototype, 'getAgentFile');
+      const closeSpy = vi.spyOn(Runner.prototype, 'close');
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'failingApp', 'agent.mjs'),
+          'failingAgent',
+          'failing reply',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'failingApp', 'agent.json'),
+          '{not valid json',
+          'utf-8',
+        );
+
+        await customServer.start();
+
+        expect(getAgentFileSpy).not.toHaveBeenCalledWith('../invalidApp');
+        expect(getAgentFileSpy).toHaveBeenCalledWith('failingApp');
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent ../invalidApp:'),
+          ),
+        ).toBe(true);
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent failingApp:'),
+          ),
+        ).toBe(true);
+
+        await customServer.stop();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        listAgentsSpy.mockRestore();
+        getAgentFileSpy.mockRestore();
+        closeSpy.mockRestore();
+        errorSpy.mockRestore();
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
   });
 
   describe('Reasoning Engine', () => {
@@ -4620,6 +5133,136 @@ describe('AdkWebServer', () => {
 
       expect(receivedEvent.author).toBe('testAgent');
       expect(receivedEvent.content?.parts?.[0].text).toBe('test live content');
+    });
+
+    it.each([
+      {
+        endpoint: '/run',
+        buildBody: () => ({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'streamFailureSession',
+          newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        }),
+      },
+      {
+        endpoint: '/run_sse',
+        buildBody: () => ({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'streamFailureSession',
+          newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        }),
+      },
+      {
+        endpoint: '/api/reasoning_engine',
+        buildBody: () => ({
+          input: {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'streamFailureSession',
+            newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+          },
+        }),
+      },
+      {
+        endpoint: '/api/stream_reasoning_engine',
+        buildBody: () => ({
+          class_method: 'async_stream_query',
+          input: {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'streamFailureSession',
+            message: 'Hello',
+          },
+        }),
+      },
+    ])(
+      'closes the runner async generator via return when $endpoint rejects',
+      async ({endpoint, buildBody}) => {
+        await sessionService.createSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'streamFailureSession',
+        });
+
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<Event, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<Event, void, undefined> = {
+          next: async () => {
+            throw new Error('runner stream failure');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        const runAsyncSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockReturnValue(customGenerator);
+
+        try {
+          const response = await fetch(`${server.url}${endpoint}`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(buildBody()),
+          });
+          await response.text();
+          expect(returnSpy).toHaveBeenCalledTimes(1);
+          expect(returnSpy).toHaveBeenCalledWith(undefined);
+        } finally {
+          runAsyncSpy.mockRestore();
+        }
+      },
+    );
+
+    it('closes the runner live generator via return when /run_live rejects', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'liveFailureSession',
+      });
+
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, undefined> = {
+        next: async () => {
+          throw new Error('live stream failure');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const runLiveSpy = vi
+        .spyOn(Runner.prototype, 'runLive')
+        .mockReturnValue(customGenerator);
+
+      try {
+        const closeCode = await getRunLiveCloseCode(
+          server.url,
+          'app_name=testApp&user_id=testUser&session_id=liveFailureSession',
+        );
+        expect(closeCode).toBe(1011);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      } finally {
+        runLiveSpy.mockRestore();
+      }
     });
 
     it('creates, lists, populates, and runs eval sets through the eval_sets endpoints', async () => {
