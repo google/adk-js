@@ -99,11 +99,100 @@ function validateArtifactVersion(version: number): string {
   return encodeURIComponent(String(version));
 }
 
+const HEADER_TOKEN_VALUE_RE = /^[\x21-\x7e]+$/;
+
+function validateAuthToken(authToken: unknown): string | undefined {
+  if (authToken === undefined) {
+    return undefined;
+  }
+  if (typeof authToken !== 'string') {
+    throw new InputValidationError('authToken must be a non-empty string.');
+  }
+  const trimmed = authToken.trim();
+  if (trimmed.length === 0) {
+    throw new InputValidationError('authToken must be a non-empty string.');
+  }
+  if (!HEADER_TOKEN_VALUE_RE.test(trimmed)) {
+    throw new InputValidationError(
+      'authToken must contain only printable non-whitespace ASCII characters.',
+    );
+  }
+  return trimmed;
+}
+
+function isHeadersInstance(
+  headers: globalThis.HeadersInit,
+): headers is Headers {
+  return (
+    typeof headers === 'object' &&
+    headers !== null &&
+    !Array.isArray(headers) &&
+    'forEach' in headers &&
+    typeof headers.forEach === 'function'
+  );
+}
+
+function headerEntries(
+  headers: globalThis.HeadersInit | undefined,
+): Array<[string, string]> {
+  if (!headers) {
+    return [];
+  }
+  if (Array.isArray(headers)) {
+    return headers.map(([name, value]) => [name, value]);
+  }
+  if (isHeadersInstance(headers)) {
+    const entries: Array<[string, string]> = [];
+    headers.forEach((value, name) => {
+      entries.push([name, value]);
+    });
+    return entries;
+  }
+  return Object.entries(headers);
+}
+
+/**
+ * Returns a plain header object combining `headers` with an
+ * `Authorization: Bearer` credential, removing any existing `Authorization`
+ * entry case-insensitively without mutating the input.
+ */
+export function mergeAuthHeaders(
+  headers: globalThis.HeadersInit | undefined,
+  authToken: string,
+): Record<string, string> {
+  const otherHeaders = new Headers();
+  const originalNames = new Map<string, string>();
+
+  for (const [name, value] of headerEntries(headers)) {
+    const lowerName = name.toLowerCase();
+    if (lowerName === 'authorization') {
+      continue;
+    }
+    if (!originalNames.has(lowerName)) {
+      originalNames.set(lowerName, name);
+    }
+    otherHeaders.append(name, value);
+  }
+
+  const mergedEntries = new Map<string, string>();
+  otherHeaders.forEach((value, lowerName) => {
+    mergedEntries.set(originalNames.get(lowerName) ?? lowerName, value);
+  });
+  mergedEntries.set('Authorization', `Bearer ${authToken}`);
+
+  return Object.fromEntries(mergedEntries);
+}
+
 /**
  * ADK web client config interface.
  */
 export interface AdkApiClientConfig {
   backendUrl: string;
+  /**
+   * Optional bearer token attached as `Authorization: Bearer <token>` on all
+   * HTTP and SSE requests sent by {@link AdkApiClient}.
+   */
+  authToken?: string;
 }
 
 /**
@@ -132,9 +221,11 @@ export interface RunAgentRequest {
  */
 export class AdkApiClient {
   private readonly backendUrl: string;
+  private readonly authToken?: string;
 
   constructor(config: AdkApiClientConfig) {
     this.backendUrl = validateBackendUrl(config?.backendUrl);
+    this.authToken = validateAuthToken(config?.authToken);
   }
 
   async listApps(): Promise<string[]> {
@@ -244,11 +335,15 @@ export class AdkApiClient {
     validateRequestPathSegment(params.appName, 'appName');
     validateRequestPathSegment(params.userId, 'userId');
     validateRequestPathSegment(params.sessionId, 'sessionId');
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
     const response = await fetch(`${this.backendUrl}/run_sse`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers:
+        this.authToken !== undefined
+          ? mergeAuthHeaders(baseHeaders, this.authToken)
+          : baseHeaders,
       body: JSON.stringify({
         appName: params.appName,
         userId: params.userId,
@@ -263,9 +358,14 @@ export class AdkApiClient {
     });
 
     if (!response.ok) {
-      const error = await response.json();
+      let error: {error?: string} | undefined;
+      try {
+        error = (await response.json()) as {error?: string};
+      } catch (_e: unknown) {
+        // Body is not json or empty
+      }
       throw new Error(
-        error.error || `Request failed with status ${response.status}`,
+        error?.error || `Request failed with status ${response.status}`,
       );
     }
 
@@ -386,7 +486,14 @@ export class AdkApiClient {
     // eslint-disable-next-line no-undef
     options?: RequestInit,
   ): Promise<T> {
-    const response = await fetch(url, options);
+    const requestOptions =
+      this.authToken !== undefined
+        ? {
+            ...options,
+            headers: mergeAuthHeaders(options?.headers, this.authToken),
+          }
+        : options;
+    const response = await fetch(url, requestOptions);
 
     if (!response.ok) {
       let error;
@@ -398,6 +505,10 @@ export class AdkApiClient {
       throw new Error(
         error?.error ?? `Request failed with status ${response.status}`,
       );
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
     }
 
     return response.json();

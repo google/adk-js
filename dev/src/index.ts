@@ -4,8 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+export {
+  bearerTokenAuthenticator,
+  googleIapAuthenticator,
+  googleIdTokenAuthenticator,
+  isUserAuthorizedForTarget,
+  toA2aUserBuilder,
+} from '@google/adk';
+export type {
+  AdkRequestAuthenticator,
+  AuthRequestLike,
+  AuthenticatedCaller,
+  BearerTokenAuthenticatorOptions,
+  GoogleIapAuthenticatorOptions,
+  GoogleIdTokenAuthenticatorOptions,
+} from '@google/adk';
 export {AdkApiClient} from './server/adk_api_client.js';
-export {AdkApiServer} from './server/adk_api_server.js';
+export type {
+  AdkApiClientConfig,
+  RunAgentRequest,
+} from './server/adk_api_client.js';
+export {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+  AdkApiServer,
+} from './server/adk_api_server.js';
 export type {ServerOptions} from './server/adk_api_server.js';
 export {AgentChangeEventHandler} from './utils/agent_change_handler.js';
 export type {

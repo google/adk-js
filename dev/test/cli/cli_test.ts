@@ -3378,8 +3378,10 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allow_unauthenticated_api',
         'allowed_hosts',
         'artifact_service_uri',
+        'auth_token',
         'bundle',
         'compile',
         'eval_storage_uri',
@@ -3443,6 +3445,9 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'web-token',
+        '--auth_token',
+        'web-auth-token',
+        '--allow_unauthenticated_api',
         '--reload_agents',
       ]);
 
@@ -3472,6 +3477,8 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'web-token',
+        authToken: 'web-auth-token',
+        allowUnauthenticated: true,
         reloadAgents: true,
       });
     });
@@ -3484,10 +3491,13 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allow_unauthenticated_api',
         'allowed_hosts',
         'artifact_service_uri',
+        'auth_token',
         'bundle',
         'compile',
+        'enable_dev_routes',
         'eval_storage_uri',
         'file_type',
         'host',
@@ -3549,6 +3559,10 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'api-token',
+        '--auth_token',
+        'api-auth-token',
+        '--allow_unauthenticated_api',
+        '--enable_dev_routes',
         '--reload_agents',
       ]);
 
@@ -3578,8 +3592,48 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'api-token',
+        authToken: 'api-auth-token',
+        allowUnauthenticated: true,
+        enableDevRoutes: true,
         reloadAgents: true,
       });
+    });
+
+    it('parses kebab-case auth and dev-route flags without consuming positional agents_dir', async () => {
+      await parse([
+        'api_server',
+        '--allow-unauthenticated-api',
+        '--enable-dev-routes',
+        '--auth-token=kebab-api-token',
+        './my-api-agents',
+      ]);
+
+      expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentsDir: path.resolve('my-api-agents'),
+          authToken: 'kebab-api-token',
+          allowUnauthenticated: true,
+          enableDevRoutes: true,
+        }),
+      );
+
+      vi.mocked(AdkApiServer).mockClear();
+
+      await parse([
+        'web',
+        '--allow-unauthenticated-api',
+        '--auth-token',
+        'kebab-web-token',
+        './my-web-agents',
+      ]);
+
+      expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentsDir: path.resolve('my-web-agents'),
+          authToken: 'kebab-web-token',
+          allowUnauthenticated: true,
+        }),
+      );
     });
 
     it('aligns registered options and forwarded parameters for deploy cloud_run', async () => {
