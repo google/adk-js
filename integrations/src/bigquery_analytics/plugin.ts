@@ -1247,23 +1247,15 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     });
   }
 
-  /**
-   * adk-python `on_agent_error_callback`. `BasePlugin` has no agent-error
-   * hook, so the runner never calls this; it is public so hosts that catch
-   * agent failures can report them.
-   *
-   * @experimental  (Experimental, subject to change) The signature follows
-   * the agent-error hook once `BasePlugin` defines one.
-   */
-  async onAgentErrorCallback({
+  override async onAgentErrorCallback({
     callbackContext,
     error,
   }: {
     agent: BaseAgent;
     callbackContext: Context;
     error: unknown;
-  }): Promise<undefined> {
-    return this.safely('onAgentErrorCallback', async () => {
+  }): Promise<void> {
+    await this.safely('onAgentErrorCallback', async () => {
       await this.logEvent({
         eventType: 'AGENT_ERROR',
         context: callbackContext,
@@ -1277,22 +1269,14 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
     });
   }
 
-  /**
-   * adk-python `on_run_error_callback`. `BasePlugin` has no run-error hook,
-   * so the runner never calls this; hosts that catch a failed run can call it
-   * to record the error and clean up.
-   *
-   * @experimental  (Experimental, subject to change) The signature follows
-   * the run-error hook once `BasePlugin` defines one.
-   */
-  async onRunErrorCallback({
+  override async onRunErrorCallback({
     invocationContext,
     error,
   }: {
     invocationContext: InvocationContext;
     error: unknown;
-  }): Promise<undefined> {
-    return this.safely('onRunErrorCallback', async () => {
+  }): Promise<void> {
+    await this.safely('onRunErrorCallback', async () => {
       const context = contextOf(invocationContext);
       try {
         await this.drainWorkflowObservations(context, 'on_run_error');
