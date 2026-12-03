@@ -435,7 +435,7 @@ export class AgentTool extends BaseTool {
       return '';
     }
 
-    let lastEvent: Event | undefined;
+    let lastContent: Content | undefined;
     for await (const event of new Aclosing(
       runner.runAsync({
         userId: session.userId,
@@ -462,16 +462,18 @@ export class AgentTool extends BaseTool {
         }
       }
 
-      lastEvent = event;
+      if (event.content?.parts?.length) {
+        lastContent = event.content;
+      }
     }
 
-    if (!lastEvent?.content?.parts?.length) {
+    if (!lastContent?.parts?.length) {
       return '';
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
     // Exclude thoughts from the merged text.
-    const mergedText = lastEvent.content.parts
+    const mergedText = lastContent.parts
       .filter((part) => !part.thought)
       .map((part) => part.text)
       .filter((text) => text)

@@ -13,6 +13,7 @@ import {
   LlmCallsLimitExceededError,
   LoopAgent,
   PluginManager,
+  type RealtimeCacheEntry,
   Session,
   createEvent,
   isLlmCallsLimitExceededError,
@@ -237,5 +238,92 @@ describe('InvocationContext services', () => {
     });
 
     expect(context.credentialService).toBe(credentialService);
+  });
+});
+
+describe('InvocationContext realtime caches', () => {
+  it('defaults inputRealtimeCache and outputRealtimeCache to undefined', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-default',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+
+    expect(context.inputRealtimeCache).toBeUndefined();
+    expect(context.outputRealtimeCache).toBeUndefined();
+  });
+
+  it('stores and propagates realtime caches across clone and child agent contexts', async () => {
+    const inputEntry: RealtimeCacheEntry = {
+      role: 'user',
+      data: {mimeType: 'audio/pcm', data: 'AQID'},
+      timestamp: 1000,
+    };
+    const outputEntry: RealtimeCacheEntry = {
+      role: 'model',
+      data: {mimeType: 'audio/pcm', data: 'BAUG'},
+      timestamp: 2000,
+    };
+    const inputRealtimeCache: RealtimeCacheEntry[] = [inputEntry];
+    const outputRealtimeCache: RealtimeCacheEntry[] = [outputEntry];
+
+    let capturedChildInputCache: RealtimeCacheEntry[] | undefined;
+    let capturedChildOutputCache: RealtimeCacheEntry[] | undefined;
+
+    class CacheInspectingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedChildInputCache = ctx.inputRealtimeCache;
+        capturedChildOutputCache = ctx.outputRealtimeCache;
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'inspected'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const agent = new CacheInspectingAgent({name: 'cacheInspectingAgent'});
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-caches',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      inputRealtimeCache,
+      outputRealtimeCache,
+    });
+
+    expect(context.inputRealtimeCache).toBe(inputRealtimeCache);
+    expect(context.outputRealtimeCache).toBe(outputRealtimeCache);
+
+    const cloned = context.clone();
+    expect(cloned.inputRealtimeCache).toBe(inputRealtimeCache);
+    expect(cloned.outputRealtimeCache).toBe(outputRealtimeCache);
+
+    const updatedEntry: RealtimeCacheEntry = {
+      role: 'user',
+      data: {mimeType: 'audio/pcm', data: 'BwgJ'},
+      timestamp: 3000,
+    };
+    const overridden = context.clone({inputRealtimeCache: [updatedEntry]});
+    expect(overridden.inputRealtimeCache).toEqual([updatedEntry]);
+    expect(overridden.outputRealtimeCache).toBe(outputRealtimeCache);
+
+    for await (const _ of agent.runAsync(context)) {
+      // Consumes the single event emitted by CacheInspectingAgent.
+    }
+
+    expect(capturedChildInputCache).toBe(inputRealtimeCache);
+    expect(capturedChildOutputCache).toBe(outputRealtimeCache);
   });
 });

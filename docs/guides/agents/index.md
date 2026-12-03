@@ -7,7 +7,7 @@ The `agents` subsystem defines the executable agent hierarchy, orchestration she
 - `SequentialAgent`, `ParallelAgent`, and `LoopAgent` - Deterministic orchestration agents that run `subAgents` in sequence, concurrently on isolated branches, or repeatedly until escalation.
 - `LangGraphAgent`, `isLangGraphAgent`, `getLastHumanMessages`, `LangGraphHumanMessage`, `LangGraphAIMessage`, and `LangGraphSystemMessage` - Adapter agent that wraps a compiled LangGraph state graph (`CompiledGraphLike`) for single-turn and multi-turn execution.
 - `InvocationContext`, `ReadonlyContext`, `Context`, `CallbackContext`, `injectSessionState`, `LlmCallsLimitExceededError`, and `isLlmCallsLimitExceededError` - Per-invocation state containers, callback and tool context wrappers, instruction template interpolation, and shared LLM call budget enforcement.
-- `RunConfig`, `createRunConfig`, `StreamingMode`, `LiveRequestQueue`, `ActiveStreamingTool`, and `TranscriptionEntry` - Runtime configuration, bidirectional request queueing, live streaming tool tracking, and audio transcription buffering.
+- `RunConfig`, `createRunConfig`, `StreamingMode`, `LiveRequestQueue`, `ActiveStreamingTool`, `TranscriptionEntry`, and `RealtimeCacheEntry` - Runtime configuration, bidirectional request queueing, live streaming tool tracking, and audio transcription and realtime audio buffering.
 
 ## Introduction
 
@@ -118,7 +118,7 @@ flowchart LR
 4. **Live streaming and transcription helpers**:
    - `LiveRequestQueue` is an async FIFO queue of `LiveRequest` items (`content`, `blob`, `activityStart`, `activityEnd`, `close`) that feeds bidirectional `runLive` sessions and Compositional Function Calling (`runConfig.supportCfc`).
    - `ActiveStreamingTool` pairs a background `Task<void>` and an optional input `LiveRequestQueue` for live streaming tools stored in `invocationContext.activeStreamingTools`.
-   - `TranscriptionEntry` records `{role, data}` entries (`Blob` or `Content`) in `invocationContext.transcriptionCache` for speech transcription.
+   - `TranscriptionEntry` records `{role, data}` entries (`Blob` or `Content`) in `invocationContext.transcriptionCache` for speech transcription, while `RealtimeCacheEntry` stores `{role, data, timestamp}` audio chunks (`Blob`, with `timestamp` in Unix epoch milliseconds matching `Event.timestamp`) on `invocationContext.inputRealtimeCache` and `invocationContext.outputRealtimeCache`. Both realtime cache fields are propagated across `clone()` and child agent contexts, and are currently unconsumed by built-in flows until a live audio cache manager is wired.
 5. **Cancellation and deterministic stream cleanup**:
    - `BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, and `LoopAgent` wrap inner sub-agent and flow generator loops in `Aclosing` so early consumer `break` or `next()` rejections await `return(undefined)` and close active telemetry spans deterministically. `LlmAgent.runAsync` also checks `context.abortSignal?.aborted` at the top of its turn loop before starting a new step.
    - `ParallelAgent` chains a branch-scoped `AbortController` to `context.abortSignal` (detaching the listener when the run completes normally), aborts sibling branch signals before closing all child generators concurrently with `Promise.allSettled` on early exit or sibling failure, suppresses `onAgentErrorCallback` on cancelled branches via `isInvocationCancellation`, and avoids `unhandledRejection` when pending branch steps reject while the merger yields or closes finished branches.
