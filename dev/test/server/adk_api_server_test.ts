@@ -74,6 +74,7 @@ import {z} from 'zod';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
 } from '../../src/server/adk_api_server.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
@@ -405,6 +406,7 @@ describe('AdkWebServer', () => {
   let client: HttpClient;
 
   beforeEach(async () => {
+    vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
     agentLoader = {
       listAgents: () => Promise.resolve(['testApp']),
       getAgentFile: () =>
@@ -430,6 +432,7 @@ describe('AdkWebServer', () => {
       sessionService,
       memoryService,
       artifactService,
+      enableDevRoutes: true,
     });
     await server.start();
 
@@ -438,6 +441,7 @@ describe('AdkWebServer', () => {
 
   afterEach(async () => {
     await server.stop();
+    vi.unstubAllEnvs();
   });
 
   describe('Version', () => {
@@ -1841,10 +1845,15 @@ describe('AdkWebServer', () => {
         expect(devUiSlashRes.status).toBe(200);
       } finally {
         await debugServer.stop();
-        if (createdBrowserDir) {
-          fs.rmSync(browserDir, {recursive: true, force: true});
-        } else if (createdIndexFile) {
+        if (createdIndexFile) {
           fs.rmSync(indexFile, {force: true});
+        }
+        if (createdBrowserDir) {
+          try {
+            fs.rmdirSync(browserDir);
+          } catch {
+            // Keep directory if a parallel test file holds its own fixture.
+          }
         }
       }
     });
@@ -4883,6 +4892,7 @@ describe('AdkWebServer', () => {
         artifactService,
         evalSetsManager,
         evalSetResultsManager,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       evalClient = new HttpClient(evalServer.url);
@@ -5276,6 +5286,7 @@ describe('AdkWebServer', () => {
         sessionService,
         memoryService,
         artifactService,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       const evalClient = new HttpClient(evalServer.url);
@@ -5538,6 +5549,7 @@ describe('AdkWebServer', () => {
         sessionService,
         memoryService,
         artifactService,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       const evalClient = new HttpClient(evalServer.url);
@@ -5694,6 +5706,7 @@ describe('AdkWebServer', () => {
         sessionService,
         memoryService,
         artifactService,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       const evalClient = new HttpClient(evalServer.url);
@@ -5710,6 +5723,41 @@ describe('AdkWebServer', () => {
       } finally {
         listSpy.mockRestore();
         await evalServer.stop();
+      }
+    });
+    it('returns 404 for debug, dev, and eval routes when enableDevRoutes is false', async () => {
+      const prodServer = new AdkApiServer({
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: false,
+      });
+      await prodServer.start();
+      try {
+        const disabledRoutes: Array<{method: 'GET' | 'POST'; path: string}> = [
+          {method: 'GET', path: '/debug/trace/event1'},
+          {method: 'GET', path: '/debug/trace/session/sess1'},
+          {method: 'GET', path: '/dev/apps/testApp/build_graph'},
+          {method: 'GET', path: '/dev/apps/testApp/build_graph_image'},
+          {
+            method: 'GET',
+            path: '/apps/testApp/users/u1/sessions/s1/events/e1/graph',
+          },
+          {method: 'GET', path: '/apps/testApp/eval_sets'},
+          {method: 'POST', path: '/apps/testApp/eval_sets/set_one'},
+          {method: 'GET', path: '/apps/testApp/eval_results'},
+          {method: 'GET', path: '/apps/testApp/eval_metrics'},
+          {method: 'GET', path: '/dev/apps/testApp/metrics-info'},
+        ];
+        for (const route of disabledRoutes) {
+          const res = await fetch(`${prodServer.url}${route.path}`, {
+            method: route.method,
+          });
+          expect(res.status, `${route.method} ${route.path}`).toBe(404);
+        }
+      } finally {
+        await prodServer.stop();
       }
     });
   });
@@ -5847,11 +5895,13 @@ describe('AdkApiServer path validation', () => {
       sessionService,
       memoryService: new InMemoryMemoryService(),
       artifactService: new InMemoryArtifactService(),
+      enableDevRoutes: true,
     });
     await server.start();
   }
 
   beforeEach(async () => {
+    vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
     delete process.env[AGENT_SECRET_KEY];
     delete process.env[OUTSIDE_SECRET_KEY];
     rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-path-validation-'));
@@ -5880,6 +5930,7 @@ describe('AdkApiServer path validation', () => {
     fs.rmSync(rootDir, {recursive: true, force: true});
     delete process.env[AGENT_SECRET_KEY];
     delete process.env[OUTSIDE_SECRET_KEY];
+    vi.unstubAllEnvs();
   });
 
   describe('eval set routes', () => {
@@ -6253,6 +6304,7 @@ describe('AdkApiServer path validation', () => {
           sessionService,
           memoryService: new InMemoryMemoryService(),
           artifactService: new InMemoryArtifactService(),
+          enableDevRoutes: true,
         });
         await server.start();
       });
@@ -6431,6 +6483,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
     const serverOptions: ServerOptions = {
       agentLoader: customLoader,
       sessionService,
+      enableDevRoutes: true,
     };
     const apiServer = new AdkApiServer(serverOptions);
     await apiServer.start();
@@ -6769,6 +6822,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
       agentsDir: tempDir,
       agentLoader: customLoader,
       sessionService,
+      enableDevRoutes: true,
     });
     await apiServer.start();
     const client = new HttpClient(apiServer.url);
@@ -6918,6 +6972,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
         bundle: false,
         minify: false,
       },
+      enableDevRoutes: true,
     });
     await apiServer.start();
     const client = new HttpClient(apiServer.url);
@@ -6956,6 +7011,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
   let tempDir: string;
 
   beforeEach(async () => {
+    vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
     tempDir = fs.mkdtempSync(
       path.join(os.tmpdir(), 'adk-path-validation-test-'),
     );
@@ -6975,6 +7031,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
       artifactService,
       evalSetsManager,
       evalSetResultsManager,
+      enableDevRoutes: true,
     });
     await server.start();
   });
@@ -6983,6 +7040,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
     vi.restoreAllMocks();
     await server.stop();
     fs.rmSync(tempDir, {recursive: true, force: true});
+    vi.unstubAllEnvs();
   });
 
   describe('session CRUD', () => {

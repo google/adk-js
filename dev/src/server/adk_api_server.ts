@@ -7,13 +7,16 @@
 import {
   Aclosing,
   AddSessionToEvalSetRequest,
+  type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
   App,
+  type AuthenticatedCaller,
+  type AuthRequestLike,
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
   BaseSessionService,
-  bearerTokenUserBuilder,
+  bearerTokenAuthenticator,
   closeRunners,
   convertSessionToEvalInvocations,
   createEmptyState,
@@ -35,6 +38,7 @@ import {
   isApp,
   isCallerAllowedStateKey,
   isStrictlyInside,
+  isUserAuthorizedForTarget,
   LiveRequest,
   LiveRequestQueue,
   loadDotenvForAgent,
@@ -58,6 +62,7 @@ import {
   type Session,
   StreamingMode,
   toA2a,
+  toA2aUserBuilder,
   validatePathSegment,
 } from '@google/adk';
 import {Content} from '@google/genai';
@@ -98,6 +103,7 @@ import {
 import {
   getAllowedRequestHosts,
   isDnsRebindingRequest,
+  isLoopbackAddress,
 } from './dns_rebinding_guard.js';
 import {
   createOriginCheckMiddleware,
@@ -108,10 +114,25 @@ import {
   validateRequestPathSegment,
 } from './path_validation_utils.js';
 import {
+  createServiceOnlyMiddleware,
+  isA2aRequestPath,
+  isPublicServerRoute,
+  isValidAuthenticatedCaller,
+  sendForbidden,
+  sendUnauthorized,
+} from './server_auth_middleware.js';
+import {
   assertCallerAllowedStateKeys,
   parseCreateSessionBody,
 } from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
+
+/**
+ * Environment variable holding the shared bearer token used to authenticate
+ * HTTP API (and fallback A2A) requests, for operators who prefer not to put
+ * the secret on the command line.
+ */
+export const AUTH_TOKEN_ENV_VAR = 'ADK_AUTH_TOKEN';
 
 /**
  * Environment variable holding the shared bearer token used to authenticate
@@ -145,6 +166,33 @@ export interface ServerOptions {
   agentFileLoadOptions?: AgentFileOptions;
   serveDebugUI?: boolean;
   /**
+   * Whether to expose development, debug trace, graph, and evaluation routes
+   * and register in-memory OpenTelemetry span exporters. Defaults to
+   * `serveDebugUI ?? false`.
+   */
+  enableDevRoutes?: boolean;
+  /**
+   * Custom request authenticator used to verify incoming HTTP API requests
+   * (and A2A requests when `a2aAuthToken` / `ADK_A2A_AUTH_TOKEN` is unset).
+   * Mutually exclusive with `authToken`.
+   */
+  authentication?: AdkRequestAuthenticator;
+  /**
+   * Shared bearer token used to authenticate incoming HTTP API requests (and
+   * A2A requests when `a2aAuthToken` / `ADK_A2A_AUTH_TOKEN` is unset). Falls
+   * back to the `ADK_AUTH_TOKEN` environment variable when `authentication` is
+   * omitted. Mutually exclusive with `authentication`. Passing an explicit
+   * empty or whitespace-only string throws, whereas an empty `ADK_AUTH_TOKEN`
+   * environment variable is treated as unset.
+   */
+  authToken?: string;
+  /**
+   * Explicit escape hatch allowing the server to bind to a non-loopback host
+   * without request authentication configured. Logs a security warning on
+   * startup when enabled. Defaults to `false`.
+   */
+  allowUnauthenticated?: boolean;
+  /**
    * Comma-separated list of origins allowed to send cross-origin requests.
    * More than a CORS header: an entry both allows that origin at the request
    * gate and adds its host to the DNS-rebinding allowlist. Each entry must be
@@ -167,8 +215,10 @@ export interface ServerOptions {
   a2a?: boolean;
   /**
    * Shared bearer token used to authenticate the A2A surface. Falls back to
-   * the `ADK_A2A_AUTH_TOKEN` environment variable. When neither is set and
-   * `a2a` is enabled, the A2A surface is mounted WITHOUT authentication.
+   * the `ADK_A2A_AUTH_TOKEN` environment variable, and then to the server's
+   * primary `authToken` / `ADK_AUTH_TOKEN` or `authentication` when omitted.
+   * Passing an explicit empty or whitespace-only string throws, whereas an
+   * empty `ADK_A2A_AUTH_TOKEN` environment variable is treated as unset.
    */
   a2aAuthToken?: string;
   reloadAgents?: boolean;
@@ -264,6 +314,14 @@ export class AdkApiServer {
   private readonly evalSetsManager: EvalSetsManager;
   private readonly evalSetResultsManager: EvalSetResultsManager;
   private readonly serveDebugUI: boolean;
+  private readonly enableDevRoutes: boolean;
+  private readonly allowUnauthenticated: boolean;
+  private readonly authenticator?: AdkRequestAuthenticator;
+  private readonly a2aAuthenticator?: AdkRequestAuthenticator;
+  private readonly authenticatedCallers = new WeakMap<
+    AuthRequestLike,
+    AuthenticatedCaller
+  >();
   private readonly allowedOrigins: string[];
   private readonly allowedHosts?: string[];
   private readonly otelToCloud: boolean;
@@ -278,7 +336,6 @@ export class AdkApiServer {
   private memoryExporter: InMemoryExporter;
   private readonly logger: Logger;
   private readonly a2a: boolean;
-  private readonly a2aAuthToken?: string;
   private requestHooks?: AgentRuntimeRequestHooks;
 
   constructor(options: ServerOptions) {
@@ -313,6 +370,8 @@ export class AdkApiServer {
         this.reloadAgents,
       );
     this.serveDebugUI = options.serveDebugUI ?? false;
+    this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
+    this.allowUnauthenticated = options.allowUnauthenticated === true;
     // A browser sends one Origin per request, so a comma-separated
     // `--allow_origins` must become a list: `cors` never matches the joined
     // string, and the DNS-rebinding guard reads only its first host from it.
@@ -344,20 +403,76 @@ export class AdkApiServer {
       );
     }
     this.a2a = options.a2a ?? false;
-    // An exported-but-empty value means "no token"; anything else is handed
-    // to the authenticator, which rejects a token that is not usable.
-    this.a2aAuthToken =
-      options.a2aAuthToken || process.env[A2A_AUTH_TOKEN_ENV_VAR] || undefined;
+
+    if (
+      options.authentication !== undefined &&
+      typeof options.authentication !== 'function'
+    ) {
+      throw new TypeError('AdkApiServer: authentication must be a function.');
+    }
+    if (
+      options.authentication !== undefined &&
+      options.authToken !== undefined
+    ) {
+      throw new Error(
+        'AdkApiServer: cannot specify both authentication and authToken.',
+      );
+    }
+    if (options.authentication !== undefined) {
+      this.authenticator = options.authentication;
+    } else if (options.authToken !== undefined) {
+      this.authenticator = bearerTokenAuthenticator(options.authToken);
+    } else {
+      const envAuthToken = process.env[AUTH_TOKEN_ENV_VAR];
+      if (envAuthToken !== undefined && envAuthToken !== '') {
+        this.authenticator = bearerTokenAuthenticator(envAuthToken);
+      }
+    }
+
+    if (options.a2aAuthToken !== undefined) {
+      this.a2aAuthenticator = bearerTokenAuthenticator(options.a2aAuthToken, {
+        userId: 'a2a-bearer-token',
+      });
+    } else {
+      const envA2aAuthToken = process.env[A2A_AUTH_TOKEN_ENV_VAR];
+      if (envA2aAuthToken !== undefined && envA2aAuthToken !== '') {
+        this.a2aAuthenticator = bearerTokenAuthenticator(envA2aAuthToken, {
+          userId: 'a2a-bearer-token',
+        });
+      }
+    }
+
+    if (!isLoopbackAddress(this.host) && this.authenticator === undefined) {
+      if (this.allowUnauthenticated) {
+        this.logger.warn(
+          `SECURITY WARNING: Starting AdkApiServer on non-loopback host "${this.host}" ` +
+            'WITHOUT authentication because `allowUnauthenticated: true` was set. ' +
+            'All API endpoints (and A2A when enabled) are exposed to network-reachable ' +
+            'callers. Configure `authentication`, `authToken`, or the ' +
+            `${AUTH_TOKEN_ENV_VAR} environment variable for non-loopback deployments.`,
+        );
+      } else {
+        throw new Error(
+          `AdkApiServer: refusing to bind to non-loopback host "${this.host}" ` +
+            'without authentication. Configure `authentication`, `authToken`, or ' +
+            `the ${AUTH_TOKEN_ENV_VAR} environment variable, or explicitly pass ` +
+            '`allowUnauthenticated: true` to opt out.',
+        );
+      }
+    }
+
     this.app = express();
   }
 
   private async setupTelemetry(): Promise<
     AgentRuntimeRequestHooks | undefined
   > {
-    const internalExporters = [
-      new SimpleSpanProcessor(new ApiServerSpanExporter(this.traceDict)),
-      new SimpleSpanProcessor(this.memoryExporter),
-    ];
+    const internalExporters = this.enableDevRoutes
+      ? [
+          new SimpleSpanProcessor(new ApiServerSpanExporter(this.traceDict)),
+          new SimpleSpanProcessor(this.memoryExporter),
+        ]
+      : [];
 
     const requestHooks = await setupTelemetry(
       this.otelToCloud,
@@ -372,11 +487,66 @@ export class AdkApiServer {
     return requestHooks;
   }
 
+  /**
+   * Authenticates an incoming `http.IncomingMessage` using `authenticator`,
+   * caching a valid {@link AuthenticatedCaller} per request instance.
+   */
+  private async authenticateRequest(
+    req: http.IncomingMessage,
+    authenticator: AdkRequestAuthenticator | undefined = this.authenticator,
+  ): Promise<AuthenticatedCaller | null> {
+    const cached = this.authenticatedCallers.get(req);
+    if (cached !== undefined) {
+      return cached;
+    }
+    if (authenticator === undefined) {
+      return null;
+    }
+    let caller: AuthenticatedCaller | null | undefined;
+    try {
+      caller = await authenticator(req);
+    } catch {
+      this.logger.debug('Request authenticator rejected with an error.');
+      return null;
+    }
+    if (!isValidAuthenticatedCaller(caller)) {
+      return null;
+    }
+    this.authenticatedCallers.set(req, caller);
+    return caller;
+  }
+
+  /**
+   * Checks whether the authenticated caller for `req` is authorized to access
+   * resources owned by `targetUserId`, sending `403 Forbidden` on mismatch.
+   */
+  private authorizeTargetUser(
+    req: Request,
+    res: Response,
+    targetUserId: string,
+  ): boolean {
+    const caller = this.authenticatedCallers.get(req);
+    if (
+      caller !== undefined &&
+      !isUserAuthorizedForTarget(caller, targetUserId)
+    ) {
+      sendForbidden(res);
+      return false;
+    }
+    return true;
+  }
+
   private async initA2A() {
     const appNames = await this.agentLoader.listAgents();
-    const authentication = this.a2aAuthToken
-      ? bearerTokenUserBuilder(this.a2aAuthToken)
+    const effectiveA2aAuth = this.a2aAuthenticator ?? this.authenticator;
+    const authentication = effectiveA2aAuth
+      ? toA2aUserBuilder(
+          (req) => this.authenticatedCallers.get(req) ?? effectiveA2aAuth(req),
+        )
       : undefined;
+    const allowUnauthenticatedA2a =
+      authentication === undefined &&
+      (isLoopbackAddress(this.host) || this.allowUnauthenticated);
 
     for (const appName of appNames) {
       const hadCachedRunner = appName in this.runnerCache;
@@ -408,12 +578,8 @@ export class AdkApiServer {
           artifactService: this.artifactService,
           runner,
           app: this.app,
-          // `toA2a` fails closed by default. When the operator configured a
-          // shared bearer token the A2A surface is authenticated with it;
-          // otherwise this local development server explicitly opts out and a
-          // loud warning is logged at startup.
           authentication,
-          allowUnauthenticated: authentication === undefined,
+          allowUnauthenticated: allowUnauthenticatedA2a,
         });
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
@@ -534,6 +700,52 @@ export class AdkApiServer {
       );
     }
 
+    // Registered immediately after CORS and before body parsing or routes so
+    // public routes still succeed and unauthenticated callers receive 401 (with
+    // CORS headers when `allowOrigins` is configured). CORS preflight requests
+    // skip authentication only when `allowOrigins` is configured, because
+    // `cors()` answers them first.
+    app.use(async (req: Request, res: Response, next: express.NextFunction) => {
+      try {
+        if (
+          isPublicServerRoute(req, {
+            serveDebugUI: this.serveDebugUI,
+            a2a: this.a2a,
+          })
+        ) {
+          next();
+          return;
+        }
+
+        const effectiveAuthenticator =
+          this.a2a &&
+          isA2aRequestPath(req.path) &&
+          this.a2aAuthenticator !== undefined
+            ? this.a2aAuthenticator
+            : this.authenticator;
+        if (effectiveAuthenticator === undefined) {
+          next();
+          return;
+        }
+
+        const caller = await this.authenticateRequest(
+          req,
+          effectiveAuthenticator,
+        );
+        if (caller === null) {
+          sendUnauthorized(res);
+          return;
+        }
+        next();
+      } catch (e: unknown) {
+        next(e);
+      }
+    });
+
+    app.get('/health', (_req: Request, res: Response) => {
+      res.status(200).send('OK');
+    });
+
     if (this.serveDebugUI) {
       app.get('/', (req: Request, res: Response) => {
         res.redirect('/dev-ui/');
@@ -549,9 +761,6 @@ export class AdkApiServer {
         }),
       );
     } else {
-      app.get('/health', (req: Request, res: Response) => {
-        res.status(200).send('OK');
-      });
       app.get('/', (req: Request, res: Response) => {
         res.status(200).send('OK');
       });
@@ -591,21 +800,28 @@ export class AdkApiServer {
       app.param(
         paramName,
         (
-          _req: Request,
+          req: Request,
           res: Response,
           next: express.NextFunction,
           value: string,
         ) => {
           try {
             validateRequestPathSegment(value, paramName);
-            next();
           } catch (e: unknown) {
             if (e instanceof InputValidationError) {
               res.status(400).json({error: e.message});
               return;
             }
             next(e);
+            return;
           }
+          if (
+            paramName === 'userId' &&
+            !this.authorizeTargetUser(req, res, value)
+          ) {
+            return;
+          }
+          next();
         },
       );
     }
@@ -666,259 +882,275 @@ export class AdkApiServer {
       }
     });
 
-    // Both prefixes resolve to the same trace store: the dev UI asks under
-    // `/dev/apps/<app>/`, while `adk api_server` clients use the bare path.
-    // Traces are keyed by event and session id alone, so the app name in the
-    // UI's path is not needed to answer.
-    app.get(
-      ['/debug/trace/:eventId', '/dev/apps/:appName/debug/trace/:eventId'],
-      (req: Request, res: Response) => {
-        try {
-          const eventId = req.params['eventId'];
-          const eventDict = this.traceDict[eventId];
-
-          if (!eventDict) {
-            return res.status(404).json({error: 'Trace not found'});
-          }
-
-          return res.json(eventDict);
-        } catch (e) {
-          const error = `Failed to get trace: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
-
-          return;
-        }
-      },
+    const requireServiceCaller = createServiceOnlyMiddleware((req) =>
+      this.authenticatedCallers.get(req),
     );
 
-    app.get(
-      [
-        '/debug/trace/session/:sessionId',
-        '/dev/apps/:appName/debug/trace/session/:sessionId',
-      ],
-      (req: Request, res: Response) => {
-        try {
-          const sessionId = req.params['sessionId'];
-          const spans = this.memoryExporter.getFinishedSpans(sessionId);
-          if (spans.length === 0) {
-            return res.json([]);
-          }
-          const spanData = spans.map((span) => ({
-            name: span.name,
-            span_id: span.spanContext().spanId,
-            trace_id: span.spanContext().traceId,
-            start_time: hrTimeToNanoseconds(span.startTime),
-            end_time: hrTimeToNanoseconds(span.endTime),
-            attributes: {...span.attributes},
-            parent_span_id: span.parentSpanContext?.spanId || null,
-          }));
+    if (this.enableDevRoutes) {
+      // Both prefixes resolve to the same trace store: the dev UI asks under
+      // `/dev/apps/<app>/`, while `adk api_server` clients use the bare path.
+      // Traces are keyed by event and session id alone, so the app name in the
+      // UI's path is not needed to answer.
+      app.get(
+        ['/debug/trace/:eventId', '/dev/apps/:appName/debug/trace/:eventId'],
+        requireServiceCaller,
+        (req: Request, res: Response) => {
+          try {
+            const eventId = req.params['eventId'];
+            const eventDict = this.traceDict[eventId];
 
-          return res.json(spanData);
-        } catch (e) {
-          const error = `Failed to get trace: ${e}`;
-
-          res.status(500).json({error});
-          this.logger.error(error);
-
-          return;
-        }
-      },
-    );
-
-    app.get(
-      '/apps/:appName/users/:userId/sessions/:sessionId/events/:eventId/graph',
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const userId = req.params['userId'];
-          const sessionId = req.params['sessionId'];
-          const eventId = req.params['eventId'];
-
-          const session = await this.sessionService.getSession({
-            appName,
-            userId,
-            sessionId,
-          });
-
-          if (!session) {
-            res.status(404).json({error: `Session not found: ${sessionId}`});
-            return;
-          }
-
-          const sessionEvents = session.events || [];
-          const event = sessionEvents.find((e) => e.id === eventId);
-
-          if (!event) {
-            res.status(404).json({error: `Event not found: ${eventId}`});
-            return;
-          }
-
-          const functionCalls = getFunctionCalls(event);
-          const functionResponses = getFunctionResponses(event);
-          const agentFile = await this.agentLoader.getAgentFile(appName);
-          await using _bundleLease = agentFile.retain();
-          const loaded = await agentFile.load();
-          const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
-
-          const workflowHighlights = getWorkflowHighlights(
-            sessionEvents,
-            event,
-          );
-          if (workflowHighlights) {
-            return res.send({
-              dotSrc: await getAgentGraphAsDot(rootAgent, workflowHighlights),
-            });
-          }
-
-          if (functionCalls.length > 0) {
-            const functionCallHighlights: Array<[string, string]> = [];
-            for (const functionCall of functionCalls) {
-              functionCallHighlights.push([event.author!, functionCall.name!]);
+            if (!eventDict) {
+              return res.status(404).json({error: 'Trace not found'});
             }
 
-            return res.send({
-              dotSrc: await getAgentGraphAsDot(
-                rootAgent,
-                functionCallHighlights,
-              ),
-            });
-          }
+            return res.json(eventDict);
+          } catch (e) {
+            const error = `Failed to get trace: ${e}`;
 
-          if (functionResponses.length > 0) {
-            const functionCallHighlights: Array<[string, string]> = [];
+            res.status(500).json({error});
+            this.logger.error(error);
 
-            for (const functionResponse of functionResponses) {
-              functionCallHighlights.push([
-                functionResponse.name!,
-                event.author!,
-              ]);
-            }
-
-            return res.send({
-              dotSrc: await getAgentGraphAsDot(
-                rootAgent!,
-                functionCallHighlights,
-              ),
-            });
-          }
-
-          return res.send({
-            dotSrc: await getAgentGraphAsDot(rootAgent!, [[event.author!, '']]),
-          });
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
             return;
           }
-          const error = `Failed to get agent graph: ${e}`;
+        },
+      );
 
-          res.status(500).json({error});
-          this.logger.error(error);
-          return;
-        }
-      },
-    );
+      app.get(
+        [
+          '/debug/trace/session/:sessionId',
+          '/dev/apps/:appName/debug/trace/session/:sessionId',
+        ],
+        requireServiceCaller,
+        (req: Request, res: Response) => {
+          try {
+            const sessionId = req.params['sessionId'];
+            const spans = this.memoryExporter.getFinishedSpans(sessionId);
+            if (spans.length === 0) {
+              return res.json([]);
+            }
+            const spanData = spans.map((span) => ({
+              name: span.name,
+              span_id: span.spanContext().spanId,
+              trace_id: span.spanContext().traceId,
+              start_time: hrTimeToNanoseconds(span.startTime),
+              end_time: hrTimeToNanoseconds(span.endTime),
+              attributes: {...span.attributes},
+              parent_span_id: span.parentSpanContext?.spanId || null,
+            }));
 
-    // ---------------------- Agent structure graph endpoints ------------------
-    // The dev UI's graph tab reads the app's structure from these two, under a
-    // `/dev` prefix that marks them as debug-UI-only (adk-python registers the
-    // same pair in `dev_server.py`).
-    app.get(
-      '/dev/apps/:appName/build_graph',
-      async (req: Request, res: Response) => {
-        const appName = req.params['appName'];
-        try {
-          const rootAgent = await this.loadRootTarget(appName);
-          if (!rootAgent) {
-            return res.status(404).json({error: `App not found: ${appName}`});
+            return res.json(spanData);
+          } catch (e) {
+            const error = `Failed to get trace: ${e}`;
+
+            res.status(500).json({error});
+            this.logger.error(error);
+
+            return;
           }
+        },
+      );
 
-          const agentFile = await this.agentLoader.getAgentFile(appName);
-          return res.json(
-            serializeAppInfo(
+      app.get(
+        '/apps/:appName/users/:userId/sessions/:sessionId/events/:eventId/graph',
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const userId = req.params['userId'];
+            const sessionId = req.params['sessionId'];
+            const eventId = req.params['eventId'];
+
+            const session = await this.sessionService.getSession({
               appName,
-              rootAgent,
-              await agentFile.readReadme?.(),
-            ),
-          );
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
+              userId,
+              sessionId,
+            });
+
+            if (!session) {
+              res.status(404).json({error: `Session not found: ${sessionId}`});
+              return;
+            }
+
+            const sessionEvents = session.events || [];
+            const event = sessionEvents.find((e) => e.id === eventId);
+
+            if (!event) {
+              res.status(404).json({error: `Event not found: ${eventId}`});
+              return;
+            }
+
+            const functionCalls = getFunctionCalls(event);
+            const functionResponses = getFunctionResponses(event);
+            const agentFile = await this.agentLoader.getAgentFile(appName);
+            await using _bundleLease = agentFile.retain();
+            const loaded = await agentFile.load();
+            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+
+            const workflowHighlights = getWorkflowHighlights(
+              sessionEvents,
+              event,
+            );
+            if (workflowHighlights) {
+              return res.send({
+                dotSrc: await getAgentGraphAsDot(rootAgent, workflowHighlights),
+              });
+            }
+
+            if (functionCalls.length > 0) {
+              const functionCallHighlights: Array<[string, string]> = [];
+              for (const functionCall of functionCalls) {
+                functionCallHighlights.push([
+                  event.author!,
+                  functionCall.name!,
+                ]);
+              }
+
+              return res.send({
+                dotSrc: await getAgentGraphAsDot(
+                  rootAgent,
+                  functionCallHighlights,
+                ),
+              });
+            }
+
+            if (functionResponses.length > 0) {
+              const functionCallHighlights: Array<[string, string]> = [];
+
+              for (const functionResponse of functionResponses) {
+                functionCallHighlights.push([
+                  functionResponse.name!,
+                  event.author!,
+                ]);
+              }
+
+              return res.send({
+                dotSrc: await getAgentGraphAsDot(
+                  rootAgent!,
+                  functionCallHighlights,
+                ),
+              });
+            }
+
+            return res.send({
+              dotSrc: await getAgentGraphAsDot(rootAgent!, [
+                [event.author!, ''],
+              ]),
+            });
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              res.status(400).json({error: e.message});
+              return;
+            }
+            const error = `Failed to get agent graph: ${e}`;
+
+            res.status(500).json({error});
+            this.logger.error(error);
             return;
           }
-          const error = `Failed to get app info: ${e}`;
+        },
+      );
 
-          res.status(500).json({error});
-          this.logger.error(error);
-          return;
-        }
-      },
-    );
+      // ---------------------- Agent structure graph endpoints ------------------
+      // The dev UI's graph tab reads the app's structure from these two, under a
+      // `/dev` prefix that marks them as debug-UI-only.
+      app.get(
+        '/dev/apps/:appName/build_graph',
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          const appName = req.params['appName'];
+          try {
+            const rootAgent = await this.loadRootTarget(appName);
+            if (!rootAgent) {
+              return res.status(404).json({error: `App not found: ${appName}`});
+            }
 
-    app.get(
-      '/dev/apps/:appName/build_graph_image',
-      async (req: Request, res: Response) => {
-        const appName = req.params['appName'];
-        try {
-          const rootAgent = await this.loadRootTarget(appName);
-          if (!rootAgent) {
-            return res.status(404).json({error: `App not found: ${appName}`});
-          }
-
-          const darkMode = String(req.query['dark_mode']) === 'true';
-          const nodePath =
-            typeof req.query['node'] === 'string' ? req.query['node'] : '';
-
-          const target = nodePath
-            ? navigateToNode(rootAgent, nodePath)
-            : rootAgent;
-          if (!target) {
-            return res.status(404).json({error: `Node not found: ${nodePath}`});
-          }
-
-          // One DOT per level, keyed by path, so the UI can preload the whole
-          // app in a single request and re-render instantly as the user
-          // navigates. A level that owns no workflow graph — a plain agent tree
-          // — is drawn whole at its own path, which is why the requested level
-          // is always present.
-          const levels = collectSubWorkflows(target, nodePath);
-          if (!levels.has(nodePath)) {
-            levels.set(nodePath, target);
-          }
-
-          const results: Record<string, {dotSrc: string}> = {};
-          for (const [path, level] of levels) {
-            results[path] = {
-              dotSrc: renderStructureGraphAsDot(
-                serializeAgent(level),
-                darkMode,
+            const agentFile = await this.agentLoader.getAgentFile(appName);
+            return res.json(
+              serializeAppInfo(
+                appName,
+                rootAgent,
+                await agentFile.readReadme?.(),
               ),
-            };
-          }
+            );
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              res.status(400).json({error: e.message});
+              return;
+            }
+            const error = `Failed to get app info: ${e}`;
 
-          // `dotSrc` for the requested level alongside the map: the UI reads
-          // the map when it preloads every level, but reads `o.dotSrc` on the
-          // single-level fetch it falls back to when a level is missing from
-          // that preload. Returning only the map leaves that fallback blank.
-          return res.json({
-            ...results,
-            dotSrc: results[nodePath]?.dotSrc,
-          });
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            res.status(400).json({error: e.message});
+            res.status(500).json({error});
+            this.logger.error(error);
             return;
           }
-          const error = `Failed to get app graph image: ${e}`;
+        },
+      );
 
-          res.status(500).json({error});
-          this.logger.error(error);
-          return;
-        }
-      },
-    );
+      app.get(
+        '/dev/apps/:appName/build_graph_image',
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          const appName = req.params['appName'];
+          try {
+            const rootAgent = await this.loadRootTarget(appName);
+            if (!rootAgent) {
+              return res.status(404).json({error: `App not found: ${appName}`});
+            }
+
+            const darkMode = String(req.query['dark_mode']) === 'true';
+            const nodePath =
+              typeof req.query['node'] === 'string' ? req.query['node'] : '';
+
+            const target = nodePath
+              ? navigateToNode(rootAgent, nodePath)
+              : rootAgent;
+            if (!target) {
+              return res
+                .status(404)
+                .json({error: `Node not found: ${nodePath}`});
+            }
+
+            // One DOT per level, keyed by path, so the UI can preload the whole
+            // app in a single request and re-render instantly as the user
+            // navigates. A level that owns no workflow graph — a plain agent tree
+            // — is drawn whole at its own path, which is why the requested level
+            // is always present.
+            const levels = collectSubWorkflows(target, nodePath);
+            if (!levels.has(nodePath)) {
+              levels.set(nodePath, target);
+            }
+
+            const results: Record<string, {dotSrc: string}> = {};
+            for (const [path, level] of levels) {
+              results[path] = {
+                dotSrc: renderStructureGraphAsDot(
+                  serializeAgent(level),
+                  darkMode,
+                ),
+              };
+            }
+
+            // `dotSrc` for the requested level alongside the map: the UI reads
+            // the map when it preloads every level, but reads `o.dotSrc` on the
+            // single-level fetch it falls back to when a level is missing from
+            // that preload. Returning only the map leaves that fallback blank.
+            return res.json({
+              ...results,
+              dotSrc: results[nodePath]?.dotSrc,
+            });
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              res.status(400).json({error: e.message});
+              return;
+            }
+            const error = `Failed to get app graph image: ${e}`;
+
+            res.status(500).json({error});
+            this.logger.error(error);
+            return;
+          }
+        },
+      );
+    }
 
     // ------------------------- Session related endpoints ---------------------
     app.get(
@@ -1306,498 +1538,522 @@ export class AdkApiServer {
     );
 
     // --------------------- Eval Sets related endpoints -----------------------
-    app.post(
-      [
-        '/apps/:appName/eval_sets/:evalSetId',
-        '/dev/apps/:appName/eval_sets/:evalSetId',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          await this.evalSetsManager.createEvalSet(appName, evalSetId);
-          return res.status(200).json({});
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
+    if (this.enableDevRoutes) {
+      app.post(
+        [
+          '/apps/:appName/eval_sets/:evalSetId',
+          '/dev/apps/:appName/eval_sets/:evalSetId',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            await this.evalSetsManager.createEvalSet(appName, evalSetId);
+            return res.status(200).json({});
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to create eval set: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
           }
-          const error = `Failed to create eval set: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
+        },
+      );
 
-    app.get(
-      ['/apps/:appName/eval_sets', '/dev/apps/:appName/eval_sets'],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          return res.json(await this.evalSetsManager.listEvalSets(appName));
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
+      app.get(
+        ['/apps/:appName/eval_sets', '/dev/apps/:appName/eval_sets'],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            return res.json(await this.evalSetsManager.listEvalSets(appName));
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            if (e instanceof NotFoundError) {
+              // A missing storage location means the app has no eval sets yet.
+              this.logger.warn(`Listing eval sets: ${e.message}`);
+              return res.json([]);
+            }
+            const error = `Failed to list eval sets: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
           }
-          if (e instanceof NotFoundError) {
-            // A missing storage location means the app has no eval sets yet.
-            this.logger.warn(`Listing eval sets: ${e.message}`);
-            return res.json([]);
-          }
-          const error = `Failed to list eval sets: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
+        },
+      );
 
-    app.post(
-      [
-        '/apps/:appName/eval_sets/:evalSetId/add_session',
-        '/dev/apps/:appName/eval_sets/:evalSetId/add_session',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          const rawBody: unknown = req.body ?? {};
-          if (
-            typeof rawBody !== 'object' ||
-            rawBody === null ||
-            Array.isArray(rawBody)
-          ) {
-            return res.status(400).json({
-              error: 'Invalid add session request: expected a JSON object.',
-            });
-          }
-          const body = rawBody as Record<string, unknown>;
-          const evalId = assertPathSegmentParam(
-            body['evalId'] ?? body['eval_id'],
-            'evalId',
-          );
-          const sessionId = assertPathSegmentParam(
-            body['sessionId'] ?? body['session_id'],
-            'sessionId',
-          );
-          const userId = assertPathSegmentParam(
-            body['userId'] ?? body['user_id'],
-            'userId',
-          );
+      app.post(
+        [
+          '/apps/:appName/eval_sets/:evalSetId/add_session',
+          '/dev/apps/:appName/eval_sets/:evalSetId/add_session',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            const rawBody: unknown = req.body ?? {};
+            if (
+              typeof rawBody !== 'object' ||
+              rawBody === null ||
+              Array.isArray(rawBody)
+            ) {
+              return res.status(400).json({
+                error: 'Invalid add session request: expected a JSON object.',
+              });
+            }
+            const body = rawBody as Record<string, unknown>;
+            const evalId = assertPathSegmentParam(
+              body['evalId'] ?? body['eval_id'],
+              'evalId',
+            );
+            const sessionId = assertPathSegmentParam(
+              body['sessionId'] ?? body['session_id'],
+              'sessionId',
+            );
+            const userId = assertPathSegmentParam(
+              body['userId'] ?? body['user_id'],
+              'userId',
+            );
+            if (!this.authorizeTargetUser(req, res, userId)) {
+              return;
+            }
 
-          // `addEvalCase` validates the eval ID format below.
-          const existingEvalSet = await this.evalSetsManager.getEvalSet(
-            appName,
-            evalSetId,
-          );
-          if (!existingEvalSet) {
-            return res.status(400).json({
-              error: `Eval set ${evalSetId} not found.`,
-            });
-          }
+            // `addEvalCase` validates the eval ID format below.
+            const existingEvalSet = await this.evalSetsManager.getEvalSet(
+              appName,
+              evalSetId,
+            );
+            if (!existingEvalSet) {
+              return res.status(400).json({
+                error: `Eval set ${evalSetId} not found.`,
+              });
+            }
 
-          if (existingEvalSet.evalCases.some((x) => x.evalId === evalId)) {
-            return res.status(400).json({
-              error: `Eval id ${evalId} already exists in ${evalSetId} eval set.`,
-            });
-          }
+            if (existingEvalSet.evalCases.some((x) => x.evalId === evalId)) {
+              return res.status(400).json({
+                error: `Eval id ${evalId} already exists in ${evalSetId} eval set.`,
+              });
+            }
 
-          const session = await this.sessionService.getSession({
-            appName,
-            userId,
-            sessionId,
-          });
-          if (!session) {
-            return res
-              .status(404)
-              .json({error: `Session not found: ${sessionId}`});
-          }
-
-          const invocations = convertSessionToEvalInvocations(session);
-          const agentFile = await this.agentLoader.getAgentFile(appName);
-          await using _bundleLease = agentFile.retain();
-          const loaded = await agentFile.load();
-          const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
-          const initialSessionState = createEmptyState(
-            rootAgent,
-            filterCallerAllowedState(session.state),
-          );
-
-          const newEvalCase: EvalCase = {
-            evalId,
-            conversation: invocations,
-            sessionInput: {
+            const session = await this.sessionService.getSession({
               appName,
               userId,
-              state: initialSessionState,
-            },
-            creationTimestamp: Date.now() / 1000,
-          };
-
-          await this.evalSetsManager.addEvalCase(
-            appName,
-            evalSetId,
-            newEvalCase,
-          );
-          return res.status(200).json({});
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError || e instanceof NotFoundError) {
-            return res.status(400).json({error: e.message});
-          }
-          const error = `Failed to add session to eval set: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
-
-    app.get(
-      [
-        '/apps/:appName/eval_sets/:evalSetId/evals',
-        '/dev/apps/:appName/eval_sets/:evalSetId/evals',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          const evalSetData = await this.evalSetsManager.getEvalSet(
-            appName,
-            evalSetId,
-          );
-          if (!evalSetData) {
-            return res.status(400).json({
-              error: `Eval set ${evalSetId} not found.`,
+              sessionId,
             });
-          }
+            if (!session) {
+              return res
+                .status(404)
+                .json({error: `Session not found: ${sessionId}`});
+            }
 
-          return res.json(evalSetData.evalCases.map((x) => x.evalId).sort());
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          const error = `Failed to list evals: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
-
-    app.get(
-      [
-        '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
-        '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          const evalCaseId = req.params['evalCaseId'];
-          const evalCaseToFind = await this.evalSetsManager.getEvalCase(
-            appName,
-            evalSetId,
-            evalCaseId,
-          );
-          if (evalCaseToFind) {
-            return res.status(200).json(evalCaseToFind);
-          }
-          return res.status(404).json({
-            error: `Eval set \`${evalSetId}\` or Eval \`${evalCaseId}\` not found.`,
-          });
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          if (e instanceof NotFoundError) {
-            return res.status(404).json({error: e.message});
-          }
-          const error = `Failed to get eval case: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
-
-    app.put(
-      [
-        '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
-        '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          const evalCaseId = req.params['evalCaseId'];
-          const rawBody: unknown = req.body ?? {};
-          if (
-            typeof rawBody !== 'object' ||
-            rawBody === null ||
-            Array.isArray(rawBody)
-          ) {
-            return res.status(400).json({
-              error: 'Invalid EvalCase: expected a JSON object.',
-            });
-          }
-          const body = rawBody as Record<string, unknown>;
-          const rawBodyEvalId = body['evalId'] ?? body['eval_id'];
-          if (
-            rawBodyEvalId !== undefined &&
-            typeof rawBodyEvalId !== 'string'
-          ) {
-            return res.status(400).json({
-              error: 'Invalid EvalCase: evalId must be a string.',
-            });
-          }
-          if (
-            rawBodyEvalId !== undefined &&
-            rawBodyEvalId.length > 0 &&
-            rawBodyEvalId !== evalCaseId
-          ) {
-            return res.status(400).json({
-              error:
-                'Eval id in EvalCase should match the eval id in the API route.',
-            });
-          }
-
-          const updatedEvalCase = normalizeEvalCase({
-            ...body,
-            evalId: evalCaseId,
-          });
-          if (updatedEvalCase.sessionInput?.state !== undefined) {
-            assertCallerAllowedStateKeys(
-              updatedEvalCase.sessionInput.state,
-              'sessionInput.state',
-            );
-          }
-          await this.evalSetsManager.updateEvalCase(
-            appName,
-            evalSetId,
-            updatedEvalCase,
-          );
-          return res.status(200).json({});
-        } catch (e: unknown) {
-          if (e instanceof NotFoundError) {
-            return res.status(404).json({error: e.message});
-          }
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          const error = `Failed to update eval case: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
-
-    app.delete(
-      [
-        '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
-        '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          const evalCaseId = req.params['evalCaseId'];
-          await this.evalSetsManager.deleteEvalCase(
-            appName,
-            evalSetId,
-            evalCaseId,
-          );
-          return res.status(200).json({});
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          if (e instanceof NotFoundError) {
-            return res.status(404).json({error: e.message});
-          }
-          const error = `Failed to delete eval case: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
-
-    app.post(
-      [
-        '/apps/:appName/eval_sets/:evalSetId/run_eval',
-        '/dev/apps/:appName/eval_sets/:evalSetId/run_eval',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalSetId = req.params['evalSetId'];
-          const evalSet = await this.evalSetsManager.getEvalSet(
-            appName,
-            evalSetId,
-          );
-          if (!evalSet) {
-            return res.status(400).json({
-              error: `Eval set ${evalSetId} not found.`,
-            });
-          }
-
-          const body = (req.body ?? {}) as Record<string, unknown>;
-          const evalIds = Array.isArray(body['evalIds'] ?? body['eval_ids'])
-            ? ((body['evalIds'] ?? body['eval_ids']) as string[])
-            : [];
-          const evalMetrics = Array.isArray(
-            body['evalMetrics'] ?? body['eval_metrics'],
-          )
-            ? ((body['evalMetrics'] ?? body['eval_metrics']) as EvalMetric[])
-            : [];
-
-          const evalCases =
-            evalIds.length > 0
-              ? evalSet.evalCases.filter((e) => evalIds.includes(e.evalId))
-              : evalSet.evalCases;
-
-          const agentFile = await this.agentLoader.getAgentFile(appName);
-          this.loadAgentDotenv(appName);
-          await using _bundleLease = agentFile.retain();
-          const loaded = await agentFile.load();
-          const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
-          if (!('subAgents' in rootAgent)) {
-            return res.status(400).json({
-              error: 'Evaluation requires a BaseAgent rootAgent.',
-            });
-          }
-
-          const resetFunc = agentFile.getResetFunc?.();
-
-          const runEvalResults: RunEvalResult[] = [];
-          const evalCaseResults: EvalCaseResult[] = [];
-          for await (const evalResult of new Aclosing(
-            runEvals(
-              {[evalSetId]: evalCases},
+            const invocations = convertSessionToEvalInvocations(session);
+            const agentFile = await this.agentLoader.getAgentFile(appName);
+            await using _bundleLease = agentFile.retain();
+            const loaded = await agentFile.load();
+            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            const initialSessionState = createEmptyState(
               rootAgent,
-              resetFunc,
-              evalMetrics.length > 0 ? evalMetrics : undefined,
-              /* printDetailedResults= */ false,
-              new InMemorySessionService(),
-              new InMemoryArtifactService(),
-            ),
-          )) {
-            const sessionDetails =
-              evalResult.session_details &&
-              publicSession(evalResult.session_details);
-            runEvalResults.push({
-              ...(evalResult.eval_set_file !== undefined
-                ? {evalSetFile: evalResult.eval_set_file}
-                : {}),
-              evalSetId,
-              evalId: evalResult.eval_id,
-              finalEvalStatus: evalResult.final_eval_status,
-              ...(evalResult.eval_metric_results !== undefined
-                ? {evalMetricResults: evalResult.eval_metric_results}
-                : {}),
-              overallEvalMetricResults: evalResult.overall_eval_metric_results,
-              evalMetricResultPerInvocation:
-                evalResult.eval_metric_result_per_invocation,
-              ...(evalResult.user_id !== undefined
-                ? {userId: evalResult.user_id}
-                : {}),
-              sessionId: evalResult.session_id,
-              ...(sessionDetails !== undefined ? {sessionDetails} : {}),
-            });
-            evalCaseResults.push(evalResult);
-          }
-
-          await this.evalSetResultsManager.saveEvalSetResult({
-            appName,
-            evalSetId,
-            evalCaseResults,
-          });
-
-          return res.json(runEvalResults);
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          const error = `Failed to run eval: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
-
-    // ----------------------- Eval Results related endpoints ------------------
-    app.get(
-      [
-        '/apps/:appName/eval_results/:evalResultId',
-        '/dev/apps/:appName/eval_results/:evalResultId',
-      ],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          const evalResultId = req.params['evalResultId'];
-          const evalSetResult =
-            await this.evalSetResultsManager.getEvalSetResult(
-              appName,
-              evalResultId,
+              filterCallerAllowedState(session.state),
             );
-          return res.json(evalSetResult);
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          if (e instanceof NotFoundError) {
-            return res.status(404).json({error: e.message});
-          }
-          const error = `Failed to get eval result: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
 
-    app.get(
-      ['/apps/:appName/eval_results', '/dev/apps/:appName/eval_results'],
-      async (req: Request, res: Response) => {
-        try {
-          const appName = req.params['appName'];
-          return res.json(
-            await this.evalSetResultsManager.listEvalSetResults(appName),
-          );
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
-          }
-          const error = `Failed to list eval results: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
+            const newEvalCase: EvalCase = {
+              evalId,
+              conversation: invocations,
+              sessionInput: {
+                appName,
+                userId,
+                state: initialSessionState,
+              },
+              creationTimestamp: Date.now() / 1000,
+            };
 
-    app.get('/apps/:appName/eval_metrics', (req: Request, res: Response) => {
-      try {
-        validateRequestPathSegment(req.params['appName'], 'appName');
-        return res.json(getRegisteredEvalMetrics());
-      } catch (e: unknown) {
-        if (e instanceof InputValidationError) {
-          return res.status(400).json({error: e.message});
-        }
-        const error = `Failed to list eval metrics: ${getErrorMessage(e)}`;
-        this.logger.error(error);
-        return res.status(500).json({error});
-      }
-    });
-
-    app.get(
-      '/dev/apps/:appName/metrics-info',
-      (req: Request, res: Response) => {
-        try {
-          validateRequestPathSegment(req.params['appName'], 'appName');
-          return res.json({metricsInfo: getRegisteredEvalMetrics()});
-        } catch (e: unknown) {
-          if (e instanceof InputValidationError) {
-            return res.status(400).json({error: e.message});
+            await this.evalSetsManager.addEvalCase(
+              appName,
+              evalSetId,
+              newEvalCase,
+            );
+            return res.status(200).json({});
+          } catch (e: unknown) {
+            if (
+              e instanceof InputValidationError ||
+              e instanceof NotFoundError
+            ) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to add session to eval set: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
           }
-          const error = `Failed to list metrics info: ${getErrorMessage(e)}`;
-          this.logger.error(error);
-          return res.status(500).json({error});
-        }
-      },
-    );
+        },
+      );
+
+      app.get(
+        [
+          '/apps/:appName/eval_sets/:evalSetId/evals',
+          '/dev/apps/:appName/eval_sets/:evalSetId/evals',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            const evalSetData = await this.evalSetsManager.getEvalSet(
+              appName,
+              evalSetId,
+            );
+            if (!evalSetData) {
+              return res.status(400).json({
+                error: `Eval set ${evalSetId} not found.`,
+              });
+            }
+
+            return res.json(evalSetData.evalCases.map((x) => x.evalId).sort());
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to list evals: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.get(
+        [
+          '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
+          '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            const evalCaseId = req.params['evalCaseId'];
+            const evalCaseToFind = await this.evalSetsManager.getEvalCase(
+              appName,
+              evalSetId,
+              evalCaseId,
+            );
+            if (evalCaseToFind) {
+              return res.status(200).json(evalCaseToFind);
+            }
+            return res.status(404).json({
+              error: `Eval set \`${evalSetId}\` or Eval \`${evalCaseId}\` not found.`,
+            });
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            if (e instanceof NotFoundError) {
+              return res.status(404).json({error: e.message});
+            }
+            const error = `Failed to get eval case: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.put(
+        [
+          '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
+          '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            const evalCaseId = req.params['evalCaseId'];
+            const rawBody: unknown = req.body ?? {};
+            if (
+              typeof rawBody !== 'object' ||
+              rawBody === null ||
+              Array.isArray(rawBody)
+            ) {
+              return res.status(400).json({
+                error: 'Invalid EvalCase: expected a JSON object.',
+              });
+            }
+            const body = rawBody as Record<string, unknown>;
+            const rawBodyEvalId = body['evalId'] ?? body['eval_id'];
+            if (
+              rawBodyEvalId !== undefined &&
+              typeof rawBodyEvalId !== 'string'
+            ) {
+              return res.status(400).json({
+                error: 'Invalid EvalCase: evalId must be a string.',
+              });
+            }
+            if (
+              rawBodyEvalId !== undefined &&
+              rawBodyEvalId.length > 0 &&
+              rawBodyEvalId !== evalCaseId
+            ) {
+              return res.status(400).json({
+                error:
+                  'Eval id in EvalCase should match the eval id in the API route.',
+              });
+            }
+
+            const updatedEvalCase = normalizeEvalCase({
+              ...body,
+              evalId: evalCaseId,
+            });
+            if (updatedEvalCase.sessionInput?.state !== undefined) {
+              assertCallerAllowedStateKeys(
+                updatedEvalCase.sessionInput.state,
+                'sessionInput.state',
+              );
+            }
+            await this.evalSetsManager.updateEvalCase(
+              appName,
+              evalSetId,
+              updatedEvalCase,
+            );
+            return res.status(200).json({});
+          } catch (e: unknown) {
+            if (e instanceof NotFoundError) {
+              return res.status(404).json({error: e.message});
+            }
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to update eval case: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.delete(
+        [
+          '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
+          '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            const evalCaseId = req.params['evalCaseId'];
+            await this.evalSetsManager.deleteEvalCase(
+              appName,
+              evalSetId,
+              evalCaseId,
+            );
+            return res.status(200).json({});
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            if (e instanceof NotFoundError) {
+              return res.status(404).json({error: e.message});
+            }
+            const error = `Failed to delete eval case: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.post(
+        [
+          '/apps/:appName/eval_sets/:evalSetId/run_eval',
+          '/dev/apps/:appName/eval_sets/:evalSetId/run_eval',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = req.params['evalSetId'];
+            const evalSet = await this.evalSetsManager.getEvalSet(
+              appName,
+              evalSetId,
+            );
+            if (!evalSet) {
+              return res.status(400).json({
+                error: `Eval set ${evalSetId} not found.`,
+              });
+            }
+
+            const body = (req.body ?? {}) as Record<string, unknown>;
+            const evalIds = Array.isArray(body['evalIds'] ?? body['eval_ids'])
+              ? ((body['evalIds'] ?? body['eval_ids']) as string[])
+              : [];
+            const evalMetrics = Array.isArray(
+              body['evalMetrics'] ?? body['eval_metrics'],
+            )
+              ? ((body['evalMetrics'] ?? body['eval_metrics']) as EvalMetric[])
+              : [];
+
+            const evalCases =
+              evalIds.length > 0
+                ? evalSet.evalCases.filter((e) => evalIds.includes(e.evalId))
+                : evalSet.evalCases;
+
+            const agentFile = await this.agentLoader.getAgentFile(appName);
+            this.loadAgentDotenv(appName);
+            await using _bundleLease = agentFile.retain();
+            const loaded = await agentFile.load();
+            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+            if (!('subAgents' in rootAgent)) {
+              return res.status(400).json({
+                error: 'Evaluation requires a BaseAgent rootAgent.',
+              });
+            }
+
+            const resetFunc = agentFile.getResetFunc?.();
+
+            const runEvalResults: RunEvalResult[] = [];
+            const evalCaseResults: EvalCaseResult[] = [];
+            for await (const evalResult of new Aclosing(
+              runEvals(
+                {[evalSetId]: evalCases},
+                rootAgent,
+                resetFunc,
+                evalMetrics.length > 0 ? evalMetrics : undefined,
+                /* printDetailedResults= */ false,
+                new InMemorySessionService(),
+                new InMemoryArtifactService(),
+              ),
+            )) {
+              const sessionDetails =
+                evalResult.session_details &&
+                publicSession(evalResult.session_details);
+              runEvalResults.push({
+                ...(evalResult.eval_set_file !== undefined
+                  ? {evalSetFile: evalResult.eval_set_file}
+                  : {}),
+                evalSetId,
+                evalId: evalResult.eval_id,
+                finalEvalStatus: evalResult.final_eval_status,
+                ...(evalResult.eval_metric_results !== undefined
+                  ? {evalMetricResults: evalResult.eval_metric_results}
+                  : {}),
+                overallEvalMetricResults:
+                  evalResult.overall_eval_metric_results,
+                evalMetricResultPerInvocation:
+                  evalResult.eval_metric_result_per_invocation,
+                ...(evalResult.user_id !== undefined
+                  ? {userId: evalResult.user_id}
+                  : {}),
+                sessionId: evalResult.session_id,
+                ...(sessionDetails !== undefined ? {sessionDetails} : {}),
+              });
+              evalCaseResults.push(evalResult);
+            }
+
+            await this.evalSetResultsManager.saveEvalSetResult({
+              appName,
+              evalSetId,
+              evalCaseResults,
+            });
+
+            return res.json(runEvalResults);
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to run eval: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      // ----------------------- Eval Results related endpoints ----------------
+      app.get(
+        [
+          '/apps/:appName/eval_results/:evalResultId',
+          '/dev/apps/:appName/eval_results/:evalResultId',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalResultId = req.params['evalResultId'];
+            const evalSetResult =
+              await this.evalSetResultsManager.getEvalSetResult(
+                appName,
+                evalResultId,
+              );
+            return res.json(evalSetResult);
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            if (e instanceof NotFoundError) {
+              return res.status(404).json({error: e.message});
+            }
+            const error = `Failed to get eval result: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.get(
+        ['/apps/:appName/eval_results', '/dev/apps/:appName/eval_results'],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            return res.json(
+              await this.evalSetResultsManager.listEvalSetResults(appName),
+            );
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to list eval results: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.get(
+        '/apps/:appName/eval_metrics',
+        requireServiceCaller,
+        (req: Request, res: Response) => {
+          try {
+            validateRequestPathSegment(req.params['appName'], 'appName');
+            return res.json(getRegisteredEvalMetrics());
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to list eval metrics: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.get(
+        '/dev/apps/:appName/metrics-info',
+        requireServiceCaller,
+        (req: Request, res: Response) => {
+          try {
+            validateRequestPathSegment(req.params['appName'], 'appName');
+            return res.json({metricsInfo: getRegisteredEvalMetrics()});
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to list metrics info: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+    }
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
@@ -1816,6 +2072,13 @@ export class AdkApiServer {
         getCallerStateError(stateDelta, 'stateDelta');
       if (validationError) {
         res.status(400).json({error: validationError});
+        return;
+      }
+      if (typeof userId !== 'string') {
+        res.status(400).json({error: 'userId must be a string.'});
+        return;
+      }
+      if (!this.authorizeTargetUser(req, res, userId)) {
         return;
       }
       let session: Session | undefined;
@@ -2072,6 +2335,7 @@ export class AdkApiServer {
 
     const resolveReasoningEngineRequest = async (
       body: Record<string, unknown>,
+      caller?: AuthenticatedCaller,
     ): Promise<ReasoningEngineRequest> => {
       const input = isJsonRecord(body['input']) ? body['input'] : {};
       const sources = [input, body];
@@ -2106,10 +2370,13 @@ export class AdkApiServer {
         }
 
         const rawUserId = pickField(sources, ['user_id', 'userId']);
-        userId =
-          rawUserId !== undefined
-            ? assertPathSegmentParam(rawUserId, 'userId')
-            : 'default-user';
+        if (rawUserId !== undefined) {
+          userId = assertPathSegmentParam(rawUserId, 'userId');
+        } else if (caller?.kind === 'user') {
+          userId = assertPathSegmentParam(caller.userId, 'userId');
+        } else {
+          userId = 'default-user';
+        }
 
         const rawSessionId = pickField(sources, ['session_id', 'sessionId']);
         sessionId =
@@ -2121,6 +2388,10 @@ export class AdkApiServer {
           return {status: 400, error: e.message};
         }
         throw e;
+      }
+
+      if (caller !== undefined && !isUserAuthorizedForTarget(caller, userId)) {
+        return {status: 403, error: 'Forbidden'};
       }
 
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
@@ -2167,7 +2438,10 @@ export class AdkApiServer {
       const events: Event[] = [];
       let runStarted = false;
       try {
-        const request = await resolveReasoningEngineRequest(body);
+        const request = await resolveReasoningEngineRequest(
+          body,
+          this.authenticatedCallers.get(req),
+        );
         if (request.status !== undefined) {
           res.status(request.status).json({error: request.error});
           return;
@@ -2295,7 +2569,10 @@ export class AdkApiServer {
         let streaming = false;
         let runStarted = false;
         try {
-          const request = await resolveReasoningEngineRequest(body);
+          const request = await resolveReasoningEngineRequest(
+            body,
+            this.authenticatedCallers.get(req),
+          );
           if (request.status !== undefined) {
             res.status(request.status).json({error: request.error});
             return;
@@ -2384,6 +2661,13 @@ export class AdkApiServer {
         getCallerStateError(stateDelta, 'stateDelta');
       if (validationError) {
         res.status(400).json({error: validationError});
+        return;
+      }
+      if (typeof userId !== 'string') {
+        res.status(400).json({error: 'userId must be a string.'});
+        return;
+      }
+      if (!this.authorizeTargetUser(req, res, userId)) {
         return;
       }
 

@@ -527,8 +527,20 @@ const A2A_OPTION = new Option(
 ).default(false);
 const A2A_AUTH_TOKEN_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the A2A surface. Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_A2A_AUTH_TOKEN environment variable. If unset, the A2A surface is served WITHOUT authentication.',
+  'Optional. Shared bearer token used to authenticate the A2A surface. Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_A2A_AUTH_TOKEN environment variable. If unset, falls back to --auth_token / ADK_AUTH_TOKEN when configured.',
 );
+const AUTH_TOKEN_OPTION = new Option(
+  '--auth-token, --auth_token <string>',
+  'Optional. Shared bearer token used to authenticate incoming HTTP API requests (and A2A requests when --a2a_auth_token is unset). Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_AUTH_TOKEN environment variable. Note: the bundled dev UI does not send bearer tokens, so adk web --auth_token is meant for API clients only.',
+);
+const ALLOW_UNAUTHENTICATED_API_OPTION = new Option(
+  '--allow-unauthenticated-api, --allow_unauthenticated_api',
+  'Optional. Explicit escape hatch allowing the server to bind to a non-loopback host without authentication configured. Default: false',
+).default(false);
+const ENABLE_DEV_ROUTES_OPTION = new Option(
+  '--enable-dev-routes, --enable_dev_routes',
+  'Optional. Expose development, debug trace, graph, and evaluation routes on the API server. Default: false',
+).default(false);
 const A2A_AUTH_TOKEN_DEPLOY_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
   'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". It is sent to Cloud Run as the ADK_A2A_AUTH_TOKEN environment variable and is never written into the image. If unset, the deployed A2A surface is served WITHOUT authentication.',
@@ -638,6 +650,8 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
+    .addOption(AUTH_TOKEN_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .action(
       async (
@@ -674,6 +688,10 @@ export function createProgram(): Command {
             agentFileLoadOptions: getAgentFileOptions(options),
             a2a: getBoolean(options['a2a']),
             a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
             reloadAgents: getBoolean(options['reload_agents']),
           });
 
@@ -704,6 +722,9 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
+    .addOption(AUTH_TOKEN_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
+    .addOption(ENABLE_DEV_ROUTES_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .action(
       async (
@@ -740,6 +761,11 @@ export function createProgram(): Command {
             agentFileLoadOptions: getAgentFileOptions(options),
             a2a: getBoolean(options['a2a']),
             a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
+            enableDevRoutes: getBoolean(options['enable_dev_routes']),
             reloadAgents: getBoolean(options['reload_agents']),
           });
           await server.start();
