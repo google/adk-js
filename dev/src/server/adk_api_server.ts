@@ -39,8 +39,6 @@ import {
   isCallerAllowedStateKey,
   isStrictlyInside,
   isUserAuthorizedForTarget,
-  LiveRequest,
-  LiveRequestQueue,
   loadDotenvForAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
@@ -65,12 +63,11 @@ import {
   toA2aUserBuilder,
   validatePathSegment,
 } from '@google/adk';
-import {Content} from '@google/genai';
+import {Content, type Modality} from '@google/genai';
 import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';
 import cors from 'cors';
 import express, {Request, Response} from 'express';
-import {createHash} from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
@@ -107,6 +104,7 @@ import {
 } from './dns_rebinding_guard.js';
 import {
   createOriginCheckMiddleware,
+  isRequestOriginAllowed,
   parseAllowedOrigins,
 } from './origin_check.js';
 import {
@@ -120,12 +118,27 @@ import {
   isValidAuthenticatedCaller,
   sendForbidden,
   sendUnauthorized,
+  WWW_AUTHENTICATE_BEARER_HEADER,
 } from './server_auth_middleware.js';
 import {
   assertCallerAllowedStateKeys,
   parseCreateSessionBody,
 } from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
+import {
+  BoundedLiveRequestQueue,
+  computeWebSocketAcceptKey,
+  encodeWsCloseFrame,
+  endSocketWithTimeout,
+  isAllowedLiveModality,
+  isLiveRequestObject,
+  parseUpgradeRequestUrl,
+  rejectUpgrade,
+  tryWriteWsPong,
+  tryWriteWsText,
+  validateWebSocketHandshakeHeaders,
+  WebSocketFrameParser,
+} from './websocket_utils.js';
 
 /**
  * Environment variable holding the shared bearer token used to authenticate
@@ -324,6 +337,7 @@ export class AdkApiServer {
   >();
   private readonly allowedOrigins: string[];
   private readonly allowedHosts?: string[];
+  private readonly allowedRequestHosts: Set<string> | null;
   private readonly otelToCloud: boolean;
   private readonly registerProcessors?: (
     tracerProvider: TracerProvider,
@@ -379,6 +393,10 @@ export class AdkApiServer {
       parseAllowedOrigins(options.allowOrigins);
     this.allowedOrigins = allowedOrigins;
     this.allowedHosts = options.allowedHosts;
+    this.allowedRequestHosts = getAllowedRequestHosts(
+      this.allowedOrigins,
+      this.allowedHosts,
+    );
     const envTraceToCloud = process.env['ADK_TRACE_TO_CLOUD']?.toLowerCase();
     this.otelToCloud =
       options.otelToCloud ??
@@ -660,13 +678,13 @@ export class AdkApiServer {
     // DNS-rebound page's requests look same-origin to the browser, which
     // omits Origin for them, so safe methods (GET/HEAD/OPTIONS) get the
     // same check as everything else.
-    const allowedRequestHosts = getAllowedRequestHosts(
-      this.allowedOrigins,
-      this.allowedHosts,
-    );
     app.use((req: Request, res: Response, next: express.NextFunction) => {
       if (
-        isDnsRebindingRequest(req.headers.host, this.host, allowedRequestHosts)
+        isDnsRebindingRequest(
+          req.headers.host,
+          this.host,
+          this.allowedRequestHosts,
+        )
       ) {
         this.logger.warn(
           `Rejected request with Host ${formatHeaderForLog(req.headers.host)}: the server is bound to ` +
@@ -2784,7 +2802,14 @@ export class AdkApiServer {
         (req: http.IncomingMessage, socket: Duplex, head: Buffer) => {
           void runWithAgentEngineContext(req.headers, () =>
             this.handleWebSocketUpgrade(req, socket, head),
-          );
+          ).catch((error: unknown) => {
+            this.logger.error(
+              `Unhandled error in WebSocket upgrade handler: ${getErrorMessage(error)}`,
+            );
+            if (!socket.destroyed) {
+              socket.destroy();
+            }
+          });
         },
       );
 
@@ -2806,6 +2831,14 @@ export class AdkApiServer {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
+    // Attach an error listener immediately so socket resets during async
+    // pre-upgrade checks never surface as uncaught 'error' events.
+    socket.on('error', (error: unknown) => {
+      this.logger.debug(
+        `WebSocket upgrade socket error: ${getErrorMessage(error)}`,
+      );
+    });
+
     const requestHooks = this.requestHooks;
     let endRequestPromise: Promise<void> | undefined;
     const endRequest = (): Promise<void> => {
@@ -2832,72 +2865,102 @@ export class AdkApiServer {
       });
     }
 
-    const reqUrl = new URL(
-      req.url ?? '/',
-      `http://${req.headers.host ?? 'localhost'}`,
-    );
+    const reqUrl = parseUpgradeRequestUrl(req);
+    if (reqUrl === null) {
+      await rejectUpgrade({
+        socket,
+        statusLine: '400 Bad Request',
+        endRequest,
+      });
+      return;
+    }
+
     if (reqUrl.pathname !== '/run_live') {
-      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-      await endRequest();
-      socket.destroy();
+      await rejectUpgrade({
+        socket,
+        statusLine: '404 Not Found',
+        endRequest,
+      });
       return;
     }
 
-    const wsKey = req.headers['sec-websocket-key'];
-    if (typeof wsKey !== 'string' || !wsKey) {
-      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
-      await endRequest();
-      socket.destroy();
+    if (
+      isDnsRebindingRequest(
+        req.headers.host,
+        this.host,
+        this.allowedRequestHosts,
+      )
+    ) {
+      this.logger.warn(
+        `Rejected WebSocket upgrade with Host ${formatHeaderForLog(req.headers.host)}: ` +
+          `the server is bound to ${this.host} and only loopback hosts are accepted. ` +
+          'Set the allowedHosts server option (or --allowed_hosts on the CLI) to ' +
+          'the host you are reaching this server through.',
+      );
+      await rejectUpgrade({
+        socket,
+        statusLine: '403 Forbidden',
+        endRequest,
+      });
       return;
     }
 
-    const acceptKey = createHash('sha1')
-      .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
-      .digest('base64');
+    if (
+      req.headers.origin !== undefined &&
+      !isRequestOriginAllowed(
+        req.headers.origin,
+        req.headers,
+        this.allowedOrigins,
+      )
+    ) {
+      this.logger.warn(
+        `Forbidden WebSocket upgrade: origin not allowed ` +
+          `(host: ${formatHeaderForLog(req.headers.host)}, origin: ` +
+          `${formatHeaderForLog(req.headers.origin)})`,
+      );
+      await rejectUpgrade({
+        socket,
+        statusLine: '403 Forbidden',
+        endRequest,
+      });
+      return;
+    }
 
-    socket.write(
-      'HTTP/1.1 101 Switching Protocols\r\n' +
-        'Upgrade: websocket\r\n' +
-        'Connection: Upgrade\r\n' +
-        `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
-    );
-
-    const sendWsText = (text: string) => {
-      if (socket.destroyed || !socket.writable) {
+    let caller: AuthenticatedCaller | null = null;
+    if (this.authenticator !== undefined) {
+      caller = await this.authenticateRequest(req);
+      if (caller === null) {
+        await rejectUpgrade({
+          socket,
+          statusLine: '401 Unauthorized',
+          extraHeaders: {
+            'WWW-Authenticate': WWW_AUTHENTICATE_BEARER_HEADER,
+          },
+          endRequest,
+        });
         return;
       }
-      const payload = Buffer.from(text, 'utf-8');
-      const len = payload.length;
-      let header: Buffer;
-      if (len < 126) {
-        header = Buffer.from([0x81, len]);
-      } else if (len < 65536) {
-        header = Buffer.alloc(4);
-        header[0] = 0x81;
-        header[1] = 126;
-        header.writeUInt16BE(len, 2);
-      } else {
-        header = Buffer.alloc(10);
-        header[0] = 0x81;
-        header[1] = 127;
-        header.writeBigUInt64BE(BigInt(len), 2);
-      }
-      socket.write(Buffer.concat([header, payload]));
-    };
+    }
 
-    const sendWsClose = (code = 1000, reason = '') => {
-      if (socket.destroyed || !socket.writable) {
-        return;
-      }
-      const reasonBuf = Buffer.from(reason, 'utf-8');
-      const payload = Buffer.alloc(2 + reasonBuf.length);
-      payload.writeUInt16BE(code, 0);
-      reasonBuf.copy(payload, 2);
-      const header = Buffer.from([0x88, payload.length]);
-      socket.write(Buffer.concat([header, payload]));
-      // Destroy the socket only once the close frame has been flushed.
-      socket.end(() => socket.destroy());
-    };
+    if (req.method !== 'GET') {
+      await rejectUpgrade({
+        socket,
+        statusLine: '405 Method Not Allowed',
+        extraHeaders: {Allow: 'GET'},
+        endRequest,
+      });
+      return;
+    }
+
+    const wsKey = validateWebSocketHandshakeHeaders(req.headers);
+    if (wsKey === null) {
+      await rejectUpgrade({
+        socket,
+        statusLine: '400 Bad Request',
+        endRequest,
+      });
+      return;
+    }
 
     const appName =
       reqUrl.searchParams.get('app_name') ??
@@ -2913,108 +2976,273 @@ export class AdkApiServer {
       '';
     const modalitiesParam = reqUrl.searchParams.getAll('modalities');
 
-    if (getAppNameError(appName)) {
-      // The close frame has a one-byte length, so never echo appName here.
-      sendWsClose(1008, 'Invalid appName');
+    if (
+      getPathSegmentError(appName, 'appName') !== undefined ||
+      getPathSegmentError(userId, 'userId') !== undefined ||
+      getPathSegmentError(sessionId, 'sessionId') !== undefined
+    ) {
+      await rejectUpgrade({
+        socket,
+        statusLine: '400 Bad Request',
+        endRequest,
+      });
       return;
     }
 
-    const session = await this.sessionService.getSession({
-      appName,
-      userId,
-      sessionId,
-    });
+    // Authorize caller against userId before loading the session so an
+    // authenticated user cannot probe another user's session IDs via 404 vs 403.
+    if (caller !== null && !isUserAuthorizedForTarget(caller, userId)) {
+      await rejectUpgrade({
+        socket,
+        statusLine: '403 Forbidden',
+        endRequest,
+      });
+      return;
+    }
+
+    const responseModalities: Modality[] = [];
+    for (const modality of modalitiesParam) {
+      if (!isAllowedLiveModality(modality)) {
+        await rejectUpgrade({
+          socket,
+          statusLine: '400 Bad Request',
+          endRequest,
+        });
+        return;
+      }
+      responseModalities.push(modality);
+    }
+
+    let session: Session | undefined;
+    try {
+      session = await this.sessionService.getSession({
+        appName,
+        userId,
+        sessionId,
+      });
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        await rejectUpgrade({
+          socket,
+          statusLine: '400 Bad Request',
+          endRequest,
+        });
+        return;
+      }
+      this.logger.error(
+        `Failed to load session for run_live WebSocket: ${getErrorMessage(e)}`,
+      );
+      await rejectUpgrade({
+        socket,
+        statusLine: '500 Internal Server Error',
+        endRequest,
+      });
+      return;
+    }
     if (!session) {
-      await endRequest();
-      sendWsClose(1002, 'Session not found');
+      await rejectUpgrade({
+        socket,
+        statusLine: '404 Not Found',
+        endRequest,
+      });
       return;
     }
 
-    const liveRequestQueue = new LiveRequestQueue();
+    if (socket.destroyed || !socket.writable || socket.readableEnded) {
+      await endRequest();
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
+      return;
+    }
+
+    const acceptKey = computeWebSocketAcceptKey(wsKey);
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${acceptKey}\r\n\r\n`,
+    );
+
+    const abortController = new AbortController();
+    const frameParser = new WebSocketFrameParser();
     let clientRequestedClose = false;
-    let buffer = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
-
-    const parseIncomingFrames = () => {
-      while (buffer.length >= 2) {
-        const firstByte = buffer[0];
-        const secondByte = buffer[1];
-        const opcode = firstByte & 0x0f;
-        const isMasked = (secondByte & 0x80) !== 0;
-        let payloadLength = secondByte & 0x7f;
-        let offset = 2;
-
-        if (payloadLength === 126) {
-          if (buffer.length < 4) {
-            return;
-          }
-          payloadLength = buffer.readUInt16BE(2);
-          offset = 4;
-        } else if (payloadLength === 127) {
-          if (buffer.length < 10) {
-            return;
-          }
-          payloadLength = Number(buffer.readBigUInt64BE(2));
-          offset = 10;
+    let protocolClosed = false;
+    const liveRequestQueue = new BoundedLiveRequestQueue({
+      onPause: () => {
+        if (!socket.destroyed) {
+          socket.pause();
         }
-
-        const maskLength = isMasked ? 4 : 0;
-        if (buffer.length < offset + maskLength + payloadLength) {
-          return;
+      },
+      onResume: () => {
+        if (!protocolClosed && !clientRequestedClose && !socket.destroyed) {
+          socket.resume();
         }
+      },
+    });
 
-        const mask = isMasked
-          ? buffer.subarray(offset, offset + 4)
-          : Buffer.alloc(0);
-        offset += maskLength;
-        const payload = Buffer.from(
-          buffer.subarray(offset, offset + payloadLength),
+    let closeFrameSent = false;
+    const sendWsText = (text: string): boolean => {
+      if (
+        closeFrameSent ||
+        clientRequestedClose ||
+        protocolClosed ||
+        socket.destroyed ||
+        !socket.writable
+      ) {
+        return false;
+      }
+      if (!tryWriteWsText({socket, text})) {
+        this.logger.warn(
+          'Closing run_live WebSocket: outbound buffer limit exceeded.',
         );
-        buffer = buffer.subarray(offset + payloadLength);
+        protocolClosed = true;
+        socket.pause();
+        frameParser.close();
+        liveRequestQueue.clearAndClose();
+        abortController.abort();
+        socket.destroy();
+        return false;
+      }
+      return true;
+    };
 
-        if (isMasked) {
-          for (let i = 0; i < payload.length; i++) {
-            payload[i] ^= mask[i % 4];
-          }
-        }
+    const sendWsClose = (code = 1000, reason = '') => {
+      if (closeFrameSent) {
+        return;
+      }
+      closeFrameSent = true;
+      endSocketWithTimeout({
+        socket,
+        payload: encodeWsCloseFrame(code, reason),
+      });
+    };
 
-        if (opcode === 0x08) {
-          liveRequestQueue.close();
-          // The close frame is answered in the `finally` block below, after
-          // the request-end hook finishes, so telemetry is flushed while the
-          // connection still holds the CPU.
-          clientRequestedClose = true;
-          return;
-        } else if (opcode === 0x09) {
-          if (!socket.destroyed && socket.writable) {
-            socket.write(
-              Buffer.concat([Buffer.from([0x8a, payload.length]), payload]),
+    let pendingProtocolClose: Promise<void> | null = null;
+    const flushAndSendWsClose = (
+      code: number,
+      reason: string,
+    ): Promise<void> => {
+      pendingProtocolClose ??= (async () => {
+        await endRequest();
+        sendWsClose(code, reason);
+      })();
+      return pendingProtocolClose;
+    };
+
+    const processIncomingChunk = (chunk: Buffer) => {
+      if (protocolClosed || clientRequestedClose) {
+        return;
+      }
+      const events = frameParser.push(chunk);
+      for (const event of events) {
+        switch (event.type) {
+          case 'close':
+            liveRequestQueue.close();
+            abortController.abort();
+            // The close frame is answered in the `finally` block below, after
+            // the request-end hook finishes, so telemetry is flushed while the
+            // connection still holds the CPU.
+            clientRequestedClose = true;
+            return;
+          case 'ping':
+            if (!closeFrameSent && !clientRequestedClose && !protocolClosed) {
+              tryWriteWsPong({socket, payload: event.payload});
+            }
+            break;
+          case 'pong':
+            break;
+          case 'error':
+            protocolClosed = true;
+            socket.pause();
+            frameParser.close();
+            liveRequestQueue.clearAndClose();
+            abortController.abort();
+            void flushAndSendWsClose(event.code, event.reason);
+            return;
+          case 'message': {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(event.payload.toString('utf-8'));
+            } catch (e: unknown) {
+              this.logger.error(
+                `Invalid WebSocket LiveRequest payload: ${getErrorMessage(e)}`,
+              );
+              break;
+            }
+            if (!isLiveRequestObject(parsed)) {
+              this.logger.warn(
+                'Ignoring non-object WebSocket LiveRequest payload.',
+              );
+              break;
+            }
+            const enqueueResult = liveRequestQueue.tryEnqueue(
+              parsed,
+              event.payload.length,
             );
+            if (enqueueResult === 'overflow') {
+              this.logger.warn(
+                'Closing run_live WebSocket: inbound message queue limit exceeded.',
+              );
+              protocolClosed = true;
+              socket.pause();
+              frameParser.close();
+              liveRequestQueue.clearAndClose();
+              abortController.abort();
+              void flushAndSendWsClose(
+                1009,
+                'Inbound message queue limit exceeded',
+              );
+              return;
+            }
+            break;
           }
-        } else if (opcode === 0x01 || opcode === 0x02) {
-          try {
-            const text = payload.toString('utf-8');
-            const parsed = JSON.parse(text) as LiveRequest;
-            liveRequestQueue.send(parsed);
-          } catch (e: unknown) {
-            this.logger.error(`Invalid WebSocket LiveRequest payload: ${e}`);
+          default: {
+            const exhaustive: never = event;
+            throw new Error(
+              `Unknown WebSocket event: ${JSON.stringify(exhaustive)}`,
+            );
           }
         }
       }
     };
 
     socket.on('data', (chunk: Buffer) => {
-      buffer = Buffer.concat([buffer, Buffer.from(chunk)]);
-      parseIncomingFrames();
+      processIncomingChunk(chunk);
+    });
+    socket.on('end', () => {
+      liveRequestQueue.close();
+      abortController.abort();
     });
     socket.on('close', () => {
-      liveRequestQueue.close();
+      frameParser.close();
+      liveRequestQueue.clearAndClose();
+      abortController.abort();
     });
     socket.on('error', () => {
-      liveRequestQueue.close();
+      frameParser.close();
+      liveRequestQueue.clearAndClose();
+      abortController.abort();
     });
 
-    if (buffer.length > 0) {
-      parseIncomingFrames();
+    if (head.length > 0) {
+      processIncomingChunk(head);
+    }
+    if (protocolClosed) {
+      if (pendingProtocolClose !== null) {
+        await pendingProtocolClose;
+      } else {
+        await endRequest();
+        if (!socket.destroyed && !socket.writableEnded) {
+          socket.destroy();
+        }
+      }
+      return;
+    }
+    if (clientRequestedClose) {
+      await endRequest();
+      sendWsClose(1000);
+      return;
     }
 
     try {
@@ -3026,14 +3254,15 @@ export class AdkApiServer {
       await using _bundleLease = agentFile.retain();
       const loaded = await agentFile.load();
       const runner = await this.getRunner(loaded, appName);
+      if (
+        protocolClosed ||
+        clientRequestedClose ||
+        abortController.signal.aborted
+      ) {
+        return;
+      }
       const runConfig: RunConfig =
-        modalitiesParam.length > 0
-          ? {
-              responseModalities: modalitiesParam as NonNullable<
-                RunConfig['responseModalities']
-              >,
-            }
-          : {};
+        responseModalities.length > 0 ? {responseModalities} : {};
 
       this.beginRunnerRun(runner);
       try {
@@ -3043,23 +3272,36 @@ export class AdkApiServer {
             sessionId: session.id,
             liveRequestQueue,
             runConfig,
+            abortSignal: abortController.signal,
           }),
         )) {
-          sendWsText(JSON.stringify(publicEvent(event)));
+          if (protocolClosed || clientRequestedClose) {
+            break;
+          }
+          if (!sendWsText(JSON.stringify(publicEvent(event)))) {
+            break;
+          }
         }
       } finally {
         await this.endRunnerRun(runner);
       }
     } catch (e: unknown) {
-      this.logger.error(`Error in run_live WebSocket: ${e}`);
-      await endRequest();
-      sendWsClose(1011, String((e as Error)?.message ?? e).slice(0, 120));
+      if (!protocolClosed && !clientRequestedClose) {
+        this.logger.error(`Error in run_live WebSocket: ${getErrorMessage(e)}`);
+        await endRequest();
+        sendWsClose(1011, 'Internal server error');
+      }
     } finally {
-      liveRequestQueue.close();
-      await endRequest();
-      if (clientRequestedClose) {
+      liveRequestQueue.clearAndClose();
+      if (pendingProtocolClose !== null) {
+        await pendingProtocolClose;
+      } else {
+        await endRequest();
+      }
+      if (clientRequestedClose && !protocolClosed) {
         sendWsClose(1000);
       }
+      frameParser.close();
       if (!socket.destroyed && !socket.writableEnded) {
         socket.destroy();
       }
