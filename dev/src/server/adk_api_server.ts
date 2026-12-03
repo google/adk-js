@@ -39,6 +39,9 @@ import {
   isCallerAllowedStateKey,
   isStrictlyInside,
   isUserAuthorizedForTarget,
+  type ListEvalResultsResponse,
+  type ListEvalSetsResponse,
+  type ListMetricsInfoResponse,
   loadDotenvForAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
@@ -52,6 +55,7 @@ import {
   publicState,
   RunConfig,
   RunEvalRequest,
+  type RunEvalResponse,
   RunEvalResult,
   runEvals,
   RunnableRoot,
@@ -1558,6 +1562,29 @@ export class AdkApiServer {
     // --------------------- Eval Sets related endpoints -----------------------
     if (this.enableDevRoutes) {
       app.post(
+        ['/apps/:appName/eval-sets', '/dev/apps/:appName/eval-sets'],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const appName = req.params['appName'];
+            const evalSetId = parseEvalSetIdFromCreateBody(req.body);
+            const created = await this.evalSetsManager.createEvalSet(
+              appName,
+              evalSetId,
+            );
+            return res.status(200).json(created);
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to create eval set: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.post(
         [
           '/apps/:appName/eval_sets/:evalSetId',
           '/dev/apps/:appName/eval_sets/:evalSetId',
@@ -1581,20 +1608,33 @@ export class AdkApiServer {
       );
 
       app.get(
-        ['/apps/:appName/eval_sets', '/dev/apps/:appName/eval_sets'],
+        ['/apps/:appName/eval-sets', '/dev/apps/:appName/eval-sets'],
         requireServiceCaller,
         async (req: Request, res: Response) => {
           try {
-            const appName = req.params['appName'];
-            return res.json(await this.evalSetsManager.listEvalSets(appName));
+            const evalSetIds = await this.listEvalSetIds(req.params['appName']);
+            const response: ListEvalSetsResponse = {evalSetIds};
+            return res.json(response);
           } catch (e: unknown) {
             if (e instanceof InputValidationError) {
               return res.status(400).json({error: e.message});
             }
-            if (e instanceof NotFoundError) {
-              // A missing storage location means the app has no eval sets yet.
-              this.logger.warn(`Listing eval sets: ${e.message}`);
-              return res.json([]);
+            const error = `Failed to list eval sets: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.get(
+        ['/apps/:appName/eval_sets', '/dev/apps/:appName/eval_sets'],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            return res.json(await this.listEvalSetIds(req.params['appName']));
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
             }
             const error = `Failed to list eval sets: ${getErrorMessage(e)}`;
             this.logger.error(error);
@@ -1605,6 +1645,8 @@ export class AdkApiServer {
 
       app.post(
         [
+          '/apps/:appName/eval-sets/:evalSetId/add-session',
+          '/dev/apps/:appName/eval-sets/:evalSetId/add-session',
           '/apps/:appName/eval_sets/:evalSetId/add_session',
           '/dev/apps/:appName/eval_sets/:evalSetId/add_session',
         ],
@@ -1614,26 +1656,21 @@ export class AdkApiServer {
             const appName = req.params['appName'];
             const evalSetId = req.params['evalSetId'];
             const rawBody: unknown = req.body ?? {};
-            if (
-              typeof rawBody !== 'object' ||
-              rawBody === null ||
-              Array.isArray(rawBody)
-            ) {
+            if (!isJsonRecord(rawBody)) {
               return res.status(400).json({
                 error: 'Invalid add session request: expected a JSON object.',
               });
             }
-            const body = rawBody as Record<string, unknown>;
             const evalId = assertPathSegmentParam(
-              body['evalId'] ?? body['eval_id'],
+              rawBody['evalId'] ?? rawBody['eval_id'],
               'evalId',
             );
             const sessionId = assertPathSegmentParam(
-              body['sessionId'] ?? body['session_id'],
+              rawBody['sessionId'] ?? rawBody['session_id'],
               'sessionId',
             );
             const userId = assertPathSegmentParam(
-              body['userId'] ?? body['user_id'],
+              rawBody['userId'] ?? rawBody['user_id'],
               'userId',
             );
             if (!this.authorizeTargetUser(req, res, userId)) {
@@ -1743,6 +1780,8 @@ export class AdkApiServer {
 
       app.get(
         [
+          '/apps/:appName/eval-sets/:evalSetId/eval-cases/:evalCaseId',
+          '/dev/apps/:appName/eval-sets/:evalSetId/eval-cases/:evalCaseId',
           '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
           '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
         ],
@@ -1779,6 +1818,8 @@ export class AdkApiServer {
 
       app.put(
         [
+          '/apps/:appName/eval-sets/:evalSetId/eval-cases/:evalCaseId',
+          '/dev/apps/:appName/eval-sets/:evalSetId/eval-cases/:evalCaseId',
           '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
           '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
         ],
@@ -1789,19 +1830,15 @@ export class AdkApiServer {
             const evalSetId = req.params['evalSetId'];
             const evalCaseId = req.params['evalCaseId'];
             const rawBody: unknown = req.body ?? {};
-            if (
-              typeof rawBody !== 'object' ||
-              rawBody === null ||
-              Array.isArray(rawBody)
-            ) {
+            if (!isJsonRecord(rawBody)) {
               return res.status(400).json({
                 error: 'Invalid EvalCase: expected a JSON object.',
               });
             }
-            const body = rawBody as Record<string, unknown>;
-            const rawBodyEvalId = body['evalId'] ?? body['eval_id'];
+            const rawBodyEvalId = rawBody['evalId'] ?? rawBody['eval_id'];
             if (
               rawBodyEvalId !== undefined &&
+              rawBodyEvalId !== null &&
               typeof rawBodyEvalId !== 'string'
             ) {
               return res.status(400).json({
@@ -1810,6 +1847,7 @@ export class AdkApiServer {
             }
             if (
               rawBodyEvalId !== undefined &&
+              rawBodyEvalId !== null &&
               rawBodyEvalId.length > 0 &&
               rawBodyEvalId !== evalCaseId
             ) {
@@ -1820,7 +1858,7 @@ export class AdkApiServer {
             }
 
             const updatedEvalCase = normalizeEvalCase({
-              ...body,
+              ...rawBody,
               evalId: evalCaseId,
             });
             if (updatedEvalCase.sessionInput?.state !== undefined) {
@@ -1851,6 +1889,8 @@ export class AdkApiServer {
 
       app.delete(
         [
+          '/apps/:appName/eval-sets/:evalSetId/eval-cases/:evalCaseId',
+          '/dev/apps/:appName/eval-sets/:evalSetId/eval-cases/:evalCaseId',
           '/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
           '/dev/apps/:appName/eval_sets/:evalSetId/evals/:evalCaseId',
         ],
@@ -1882,112 +1922,40 @@ export class AdkApiServer {
 
       app.post(
         [
+          '/apps/:appName/eval-sets/:evalSetId/run',
+          '/dev/apps/:appName/eval-sets/:evalSetId/run',
+        ],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          const runEvalResults = await this.executeRunEval(req, res);
+          if (runEvalResults !== undefined) {
+            const response: RunEvalResponse = {runEvalResults};
+            return res.json(response);
+          }
+          return undefined;
+        },
+      );
+
+      app.post(
+        [
           '/apps/:appName/eval_sets/:evalSetId/run_eval',
           '/dev/apps/:appName/eval_sets/:evalSetId/run_eval',
         ],
         requireServiceCaller,
         async (req: Request, res: Response) => {
-          try {
-            const appName = req.params['appName'];
-            const evalSetId = req.params['evalSetId'];
-            const evalSet = await this.evalSetsManager.getEvalSet(
-              appName,
-              evalSetId,
-            );
-            if (!evalSet) {
-              return res.status(400).json({
-                error: `Eval set ${evalSetId} not found.`,
-              });
-            }
-
-            const body = (req.body ?? {}) as Record<string, unknown>;
-            const evalIds = Array.isArray(body['evalIds'] ?? body['eval_ids'])
-              ? ((body['evalIds'] ?? body['eval_ids']) as string[])
-              : [];
-            const evalMetrics = Array.isArray(
-              body['evalMetrics'] ?? body['eval_metrics'],
-            )
-              ? ((body['evalMetrics'] ?? body['eval_metrics']) as EvalMetric[])
-              : [];
-
-            const evalCases =
-              evalIds.length > 0
-                ? evalSet.evalCases.filter((e) => evalIds.includes(e.evalId))
-                : evalSet.evalCases;
-
-            const agentFile = await this.agentLoader.getAgentFile(appName);
-            this.loadAgentDotenv(appName);
-            await using _bundleLease = agentFile.retain();
-            const loaded = await agentFile.load();
-            const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
-            if (!('subAgents' in rootAgent)) {
-              return res.status(400).json({
-                error: 'Evaluation requires a BaseAgent rootAgent.',
-              });
-            }
-
-            const resetFunc = agentFile.getResetFunc?.();
-
-            const runEvalResults: RunEvalResult[] = [];
-            const evalCaseResults: EvalCaseResult[] = [];
-            for await (const evalResult of new Aclosing(
-              runEvals(
-                {[evalSetId]: evalCases},
-                rootAgent,
-                resetFunc,
-                evalMetrics.length > 0 ? evalMetrics : undefined,
-                /* printDetailedResults= */ false,
-                new InMemorySessionService(),
-                new InMemoryArtifactService(),
-              ),
-            )) {
-              const sessionDetails =
-                evalResult.session_details &&
-                publicSession(evalResult.session_details);
-              runEvalResults.push({
-                ...(evalResult.eval_set_file !== undefined
-                  ? {evalSetFile: evalResult.eval_set_file}
-                  : {}),
-                evalSetId,
-                evalId: evalResult.eval_id,
-                finalEvalStatus: evalResult.final_eval_status,
-                ...(evalResult.eval_metric_results !== undefined
-                  ? {evalMetricResults: evalResult.eval_metric_results}
-                  : {}),
-                overallEvalMetricResults:
-                  evalResult.overall_eval_metric_results,
-                evalMetricResultPerInvocation:
-                  evalResult.eval_metric_result_per_invocation,
-                ...(evalResult.user_id !== undefined
-                  ? {userId: evalResult.user_id}
-                  : {}),
-                sessionId: evalResult.session_id,
-                ...(sessionDetails !== undefined ? {sessionDetails} : {}),
-              });
-              evalCaseResults.push(evalResult);
-            }
-
-            await this.evalSetResultsManager.saveEvalSetResult({
-              appName,
-              evalSetId,
-              evalCaseResults,
-            });
-
+          const runEvalResults = await this.executeRunEval(req, res);
+          if (runEvalResults !== undefined) {
             return res.json(runEvalResults);
-          } catch (e: unknown) {
-            if (e instanceof InputValidationError) {
-              return res.status(400).json({error: e.message});
-            }
-            const error = `Failed to run eval: ${getErrorMessage(e)}`;
-            this.logger.error(error);
-            return res.status(500).json({error});
           }
+          return undefined;
         },
       );
 
       // ----------------------- Eval Results related endpoints ----------------
       app.get(
         [
+          '/apps/:appName/eval-results/:evalResultId',
+          '/dev/apps/:appName/eval-results/:evalResultId',
           '/apps/:appName/eval_results/:evalResultId',
           '/dev/apps/:appName/eval_results/:evalResultId',
         ],
@@ -2017,13 +1985,33 @@ export class AdkApiServer {
       );
 
       app.get(
+        ['/apps/:appName/eval-results', '/dev/apps/:appName/eval-results'],
+        requireServiceCaller,
+        async (req: Request, res: Response) => {
+          try {
+            const evalResultIds = await this.listEvalResultIds(
+              req.params['appName'],
+            );
+            const response: ListEvalResultsResponse = {evalResultIds};
+            return res.json(response);
+          } catch (e: unknown) {
+            if (e instanceof InputValidationError) {
+              return res.status(400).json({error: e.message});
+            }
+            const error = `Failed to list eval results: ${getErrorMessage(e)}`;
+            this.logger.error(error);
+            return res.status(500).json({error});
+          }
+        },
+      );
+
+      app.get(
         ['/apps/:appName/eval_results', '/dev/apps/:appName/eval_results'],
         requireServiceCaller,
         async (req: Request, res: Response) => {
           try {
-            const appName = req.params['appName'];
             return res.json(
-              await this.evalSetResultsManager.listEvalSetResults(appName),
+              await this.listEvalResultIds(req.params['appName']),
             );
           } catch (e: unknown) {
             if (e instanceof InputValidationError) {
@@ -2055,12 +2043,15 @@ export class AdkApiServer {
       );
 
       app.get(
-        '/dev/apps/:appName/metrics-info',
+        ['/apps/:appName/metrics-info', '/dev/apps/:appName/metrics-info'],
         requireServiceCaller,
         (req: Request, res: Response) => {
           try {
             validateRequestPathSegment(req.params['appName'], 'appName');
-            return res.json({metricsInfo: getRegisteredEvalMetrics()});
+            const response: ListMetricsInfoResponse = {
+              metricsInfo: getRegisteredEvalMetrics(),
+            };
+            return res.json(response);
           } catch (e: unknown) {
             if (e instanceof InputValidationError) {
               return res.status(400).json({error: e.message});
@@ -2163,9 +2154,6 @@ export class AdkApiServer {
     // Agent Engine callers send the remote method in `class_method`, use
     // snake_case field names, and omit `appName` when the server hosts a single
     // app. The reasoning engine routes accept both spellings of every field.
-    const isJsonRecord = (value: unknown): value is Record<string, unknown> =>
-      typeof value === 'object' && value !== null && !Array.isArray(value);
-
     const readReasoningEngineBody = (
       req: Request,
       res: Response,
@@ -3452,6 +3440,118 @@ export class AdkApiServer {
     return this.runnerCache[appName];
   }
 
+  private async listEvalSetIds(appName: string): Promise<string[]> {
+    try {
+      return await this.evalSetsManager.listEvalSets(appName);
+    } catch (e: unknown) {
+      if (e instanceof NotFoundError) {
+        // A missing storage location means the app has no eval sets yet.
+        this.logger.warn(`Listing eval sets: ${e.message}`);
+        return [];
+      }
+      throw e;
+    }
+  }
+
+  private async listEvalResultIds(appName: string): Promise<string[]> {
+    return this.evalSetResultsManager.listEvalSetResults(appName);
+  }
+
+  private async executeRunEval(
+    req: Request,
+    res: Response,
+  ): Promise<RunEvalResult[] | undefined> {
+    try {
+      const appName = req.params['appName'];
+      const evalSetId = req.params['evalSetId'];
+      const rawBody: unknown = req.body === undefined ? {} : req.body;
+      const {evalIds: targetCaseIds, evalMetrics} =
+        parseRunEvalRequest(rawBody);
+
+      const evalSet = await this.evalSetsManager.getEvalSet(appName, evalSetId);
+      if (!evalSet) {
+        res.status(400).json({
+          error: `Eval set ${evalSetId} not found.`,
+        });
+        return undefined;
+      }
+
+      const evalCases =
+        targetCaseIds.length > 0
+          ? evalSet.evalCases.filter((e) => targetCaseIds.includes(e.evalId))
+          : evalSet.evalCases;
+
+      const agentFile = await this.agentLoader.getAgentFile(appName);
+      this.loadAgentDotenv(appName);
+      await using _bundleLease = agentFile.retain();
+      const loaded = await agentFile.load();
+      const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
+      if (!('subAgents' in rootAgent)) {
+        res.status(400).json({
+          error: 'Evaluation requires a BaseAgent rootAgent.',
+        });
+        return undefined;
+      }
+
+      const resetFunc = agentFile.getResetFunc?.();
+
+      const runEvalResults: RunEvalResult[] = [];
+      const evalCaseResults: EvalCaseResult[] = [];
+      for await (const evalResult of new Aclosing(
+        runEvals(
+          {[evalSetId]: evalCases},
+          rootAgent,
+          resetFunc,
+          evalMetrics.length > 0 ? evalMetrics : undefined,
+          /* printDetailedResults= */ false,
+          new InMemorySessionService(),
+          new InMemoryArtifactService(),
+        ),
+      )) {
+        const sessionDetails =
+          evalResult.session_details &&
+          publicSession(evalResult.session_details);
+        runEvalResults.push({
+          ...(evalResult.eval_set_file !== undefined
+            ? {evalSetFile: evalResult.eval_set_file}
+            : {}),
+          evalSetId,
+          evalId: evalResult.eval_id,
+          finalEvalStatus: evalResult.final_eval_status,
+          ...(evalResult.eval_metric_results !== undefined
+            ? {evalMetricResults: evalResult.eval_metric_results}
+            : {}),
+          overallEvalMetricResults: evalResult.overall_eval_metric_results,
+          evalMetricResultPerInvocation:
+            evalResult.eval_metric_result_per_invocation,
+          ...(evalResult.user_id !== undefined
+            ? {userId: evalResult.user_id}
+            : {}),
+          sessionId: evalResult.session_id,
+          ...(sessionDetails !== undefined ? {sessionDetails} : {}),
+        });
+        evalCaseResults.push(evalResult);
+      }
+
+      await this.evalSetResultsManager.saveEvalSetResult({
+        appName,
+        evalSetId,
+        evalCaseResults,
+      });
+
+      return runEvalResults;
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        res.status(400).json({error: e.message});
+        return undefined;
+      }
+      const error = `Failed to run eval: ${getErrorMessage(e)}`;
+      this.logger.error(error);
+      res.status(500).json({error});
+      return undefined;
+    }
+  }
+
   private async *executeAgentRun(options: {
     appName: string;
     userId: string;
@@ -3492,6 +3592,125 @@ export class AdkApiServer {
       await this.endRunnerRun(runner);
     }
   }
+}
+
+/**
+ * Narrows a value to a non-null, non-array JSON object record.
+ */
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Extracts and validates `evalSetId` from a `POST .../eval-sets`
+ * `CreateEvalSetRequest` JSON body, accepting both `camelCase` and `snake_case`
+ * field names.
+ */
+function parseEvalSetIdFromCreateBody(rawBody: unknown): string {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError(
+      'Invalid create eval set request: expected a JSON object.',
+    );
+  }
+  const rawEvalSet = rawBody['evalSet'] ?? rawBody['eval_set'];
+  if (!isJsonRecord(rawEvalSet)) {
+    throw new InputValidationError(
+      'Invalid create eval set request: evalSet must be an object.',
+    );
+  }
+  const rawEvalSetId = rawEvalSet['evalSetId'] ?? rawEvalSet['eval_set_id'];
+  return assertPathSegmentParam(rawEvalSetId, 'evalSetId');
+}
+
+/**
+ * Raw JSON body accepted by the `run` and `run_eval` endpoints, allowing
+ * optional `camelCase` or `snake_case` fields and deprecated `evalIds`.
+ */
+interface RawRunEvalRequestBody {
+  evalIds?: unknown;
+  eval_ids?: unknown;
+  evalCaseIds?: unknown;
+  eval_case_ids?: unknown;
+  evalMetrics?: unknown;
+  eval_metrics?: unknown;
+}
+
+/**
+ * Validates and normalizes an incoming `run` / `run_eval` request body into a
+ * {@link RunEvalRequest}, preferring non-empty `evalCaseIds` over `evalIds` and
+ * treating explicit `null` on optional fields as omitted.
+ */
+function parseRunEvalRequest(rawBody: unknown): RunEvalRequest {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError(
+      'Invalid run eval request: expected a JSON object.',
+    );
+  }
+  const body: RawRunEvalRequestBody = rawBody;
+  const evalCaseIds = extractStringArray(
+    body.evalCaseIds ?? body.eval_case_ids,
+    'evalCaseIds',
+  );
+  const evalIds = extractStringArray(body.evalIds ?? body.eval_ids, 'evalIds');
+  const evalMetrics = extractEvalMetrics(body.evalMetrics ?? body.eval_metrics);
+  const resolvedIds = evalCaseIds.length > 0 ? evalCaseIds : evalIds;
+  return {
+    evalIds: resolvedIds,
+    evalCaseIds: resolvedIds,
+    evalMetrics,
+  };
+}
+
+/**
+ * Validates that an optional request field is omitted (`undefined` or `null`)
+ * or an array of strings.
+ */
+function extractStringArray(raw: unknown, fieldName: string): string[] {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  if (!Array.isArray(raw) || raw.some((item) => typeof item !== 'string')) {
+    throw new InputValidationError(
+      `Invalid ${fieldName}: expected an array of strings.`,
+    );
+  }
+  return [...raw];
+}
+
+/**
+ * Validates that an optional `evalMetrics` request field is omitted
+ * (`undefined` or `null`) or an array of metric threshold definitions,
+ * accepting both `metric_name` and `metricName`.
+ */
+function extractEvalMetrics(raw: unknown): EvalMetric[] {
+  if (raw === undefined || raw === null) {
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new InputValidationError('Invalid evalMetrics: expected an array.');
+  }
+  return raw.map((item) => {
+    if (!isJsonRecord(item)) {
+      throw new InputValidationError(
+        'Invalid evalMetrics: each entry must define metricName and threshold.',
+      );
+    }
+    const metricName = item['metric_name'] ?? item['metricName'];
+    const threshold = item['threshold'];
+    if (
+      typeof metricName !== 'string' ||
+      typeof threshold !== 'number' ||
+      !Number.isFinite(threshold)
+    ) {
+      throw new InputValidationError(
+        'Invalid evalMetrics: each entry must define metricName and threshold.',
+      );
+    }
+    return {
+      metric_name: metricName,
+      threshold,
+    };
+  });
 }
 
 /**

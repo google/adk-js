@@ -32,6 +32,8 @@ import {
   InputValidationError,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListEvalResultsResponse,
+  type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
   LlmAgent,
   LocalEvalSetResultsManager,
@@ -40,6 +42,7 @@ import {
   node,
   NotFoundError,
   RESTORED_EVENT_KEY,
+  type RunEvalResponse,
   Runner,
   Session,
   StreamingMode,
@@ -54,6 +57,7 @@ import {
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
 import {emptyResource} from '@opentelemetry/resources';
 import {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace-base';
+import express from 'express';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -5649,6 +5653,497 @@ describe('AdkWebServer', () => {
       );
       expect(devMetricsInfoRes.status).toBe(200);
       expect(devMetricsInfoRes.data).toEqual({metricsInfo: expectedMetrics});
+
+      const appMetricsInfoRes = await client.get<ListMetricsInfoResponse>(
+        '/apps/testApp/metrics-info',
+      );
+      expect(appMetricsInfoRes.status).toBe(200);
+      expect(appMetricsInfoRes.data).toEqual({metricsInfo: expectedMetrics});
+    });
+
+    it.each(['/apps/testApp', '/dev/apps/testApp'])(
+      'creates, lists, updates, runs, and fetches eval sets and results via hyphenated routes under %s',
+      async (prefix) => {
+        const tempAgentsDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'adk-eval-hyphenated-test-'),
+        );
+        const evalServer = new AdkApiServer({
+          agentsDir: tempAgentsDir,
+          agentLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+          enableDevRoutes: true,
+        });
+        await evalServer.start();
+        const evalClient = new HttpClient(evalServer.url);
+
+        try {
+          const createCamel = await evalClient.post<EvalSet>(
+            `${prefix}/eval-sets`,
+            {evalSet: {evalSetId: 'setOne', evalCases: []}},
+          );
+          expect(createCamel.status).toBe(200);
+          expect(createCamel.data).toMatchObject({
+            evalSetId: 'setOne',
+            evalCases: [],
+          });
+
+          const createSnake = await evalClient.post<EvalSet>(
+            `${prefix}/eval-sets`,
+            {eval_set: {eval_set_id: 'setTwo', eval_cases: []}},
+          );
+          expect(createSnake.status).toBe(200);
+          expect(createSnake.data).toMatchObject({
+            evalSetId: 'setTwo',
+            evalCases: [],
+          });
+
+          await expect(
+            evalClient.post(`${prefix}/eval-sets`, {
+              evalSet: {evalSetId: 'setOne', evalCases: []},
+            }),
+          ).rejects.toMatchObject({response: {status: 400}});
+
+          for (const badBody of [
+            ['not-an-object'],
+            {},
+            {evalSet: {}},
+            {evalSet: {evalSetId: ''}},
+            {evalSet: {evalSetId: 123}},
+            {evalSet: {evalSetId: '../evil'}},
+            {evalSet: {evalSetId: 'invalid-id!'}},
+          ]) {
+            const badRes = await sendRawRequest(evalServer.url, {
+              method: 'POST',
+              rawPath: `${prefix}/eval-sets`,
+              body: badBody,
+            });
+            expect(badRes.status, JSON.stringify(badBody)).toBe(400);
+          }
+
+          const listSets = await evalClient.get<ListEvalSetsResponse>(
+            `${prefix}/eval-sets`,
+          );
+          expect(listSets.status).toBe(200);
+          expect(listSets.data).toEqual({evalSetIds: ['setOne', 'setTwo']});
+
+          for (const [sessId, evalId] of [
+            ['sessHyphen1', 'caseOne'],
+            ['sessHyphen2', 'caseTwo'],
+          ]) {
+            const sess = await sessionService.createSession({
+              appName: 'testApp',
+              userId: 'testUser',
+              sessionId: sessId,
+            });
+            await sessionService.appendEvent({
+              session: sess,
+              event: createEvent({
+                author: 'user',
+                content: {role: 'user', parts: [{text: 'Hi'}]},
+              }),
+            });
+            await sessionService.appendEvent({
+              session: sess,
+              event: createEvent({
+                author: 'testAgent',
+                content: {role: 'model', parts: [{text: 'Event 2'}]},
+              }),
+            });
+
+            const addRes = await evalClient.post(
+              `${prefix}/eval-sets/setOne/add-session`,
+              {
+                evalId,
+                sessionId: sessId,
+                userId: 'testUser',
+              },
+            );
+            expect(addRes.status).toBe(200);
+          }
+
+          const fetchedCase = await evalClient.get<EvalCase>(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+          );
+          expect(fetchedCase.status).toBe(200);
+          expect(fetchedCase.data?.evalId).toBe('caseOne');
+
+          const putRes = await evalClient.put(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+            {
+              evalId: 'caseOne',
+              conversation: fetchedCase.data?.conversation ?? [],
+              creationTimestamp: 42,
+            },
+          );
+          expect(putRes.status).toBe(200);
+
+          const updatedCase = await evalClient.get<EvalCase>(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+          );
+          expect(updatedCase.data?.creationTimestamp).toBe(42);
+
+          const putCamelNullId = await evalClient.put(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+            {
+              evalId: null,
+              conversation: fetchedCase.data?.conversation ?? [],
+              creationTimestamp: 43,
+            },
+          );
+          expect(putCamelNullId.status).toBe(200);
+
+          const putSnakeNullId = await evalClient.put(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+            {
+              eval_id: null,
+              conversation: fetchedCase.data?.conversation ?? [],
+              creationTimestamp: 44,
+            },
+          );
+          expect(putSnakeNullId.status).toBe(200);
+
+          const runPrimary = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              evalCaseIds: ['caseOne'],
+              evalMetrics: [
+                {metric_name: 'tool_trajectory_avg_score', threshold: 1.0},
+                {metric_name: 'response_match_score', threshold: 0.8},
+              ],
+            },
+          );
+          expect(runPrimary.status).toBe(200);
+          expect(runPrimary.data?.runEvalResults).toHaveLength(1);
+          expect(runPrimary.data?.runEvalResults[0]?.evalId).toBe('caseOne');
+          expect(runPrimary.data?.runEvalResults[0]?.finalEvalStatus).toBe(
+            EvalStatus.PASSED,
+          );
+
+          const runPrecedence = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              evalCaseIds: ['caseTwo'],
+              evalIds: ['caseOne'],
+              evalMetrics: [],
+            },
+          );
+          expect(runPrecedence.status).toBe(200);
+          expect(
+            runPrecedence.data?.runEvalResults.map((r) => r.evalId),
+          ).toEqual(['caseTwo']);
+
+          const runFallback = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              evalCaseIds: [],
+              evalIds: ['caseOne'],
+              evalMetrics: [],
+            },
+          );
+          expect(runFallback.status).toBe(200);
+          expect(runFallback.data?.runEvalResults.map((r) => r.evalId)).toEqual(
+            ['caseOne'],
+          );
+
+          for (const nullOptionalBody of [
+            {evalCaseIds: ['caseOne'], evalIds: null, evalMetrics: null},
+            {eval_case_ids: ['caseOne'], eval_ids: null, eval_metrics: null},
+            {evalCaseIds: null, evalIds: ['caseOne'], evalMetrics: null},
+            {eval_case_ids: null, eval_ids: ['caseOne'], eval_metrics: null},
+          ]) {
+            const nullFieldRes = await evalClient.post<RunEvalResponse>(
+              `${prefix}/eval-sets/setOne/run`,
+              nullOptionalBody,
+            );
+            expect(nullFieldRes.status).toBe(200);
+            expect(
+              nullFieldRes.data?.runEvalResults.map((r) => r.evalId),
+            ).toEqual(['caseOne']);
+          }
+
+          for (const badRunBody of [
+            ['not-an-object'],
+            {evalCaseIds: 'caseOne'},
+            {evalCaseIds: [123]},
+            {evalIds: 'caseOne'},
+            {evalMetrics: 'bad'},
+          ]) {
+            const badRunRes = await sendRawRequest(evalServer.url, {
+              method: 'POST',
+              rawPath: `${prefix}/eval-sets/setOne/run`,
+              body: badRunBody,
+            });
+            expect(badRunRes.status, JSON.stringify(badRunBody)).toBe(400);
+          }
+
+          const listResults = await evalClient.get<ListEvalResultsResponse>(
+            `${prefix}/eval-results`,
+          );
+          expect(listResults.status).toBe(200);
+          expect(listResults.data?.evalResultIds).toHaveLength(7);
+
+          const firstResultId = listResults.data?.evalResultIds[0];
+          expect(firstResultId).toBeDefined();
+          if (firstResultId) {
+            const fetchedResult = await evalClient.get<EvalSetResult>(
+              `${prefix}/eval-results/${firstResultId}`,
+            );
+            expect(fetchedResult.status).toBe(200);
+            expect(fetchedResult.data?.evalSetResultId).toBe(firstResultId);
+            expect(fetchedResult.data?.evalSetId).toBe('setOne');
+          }
+
+          const deleteRes = await evalClient.delete(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+          );
+          expect(deleteRes.status).toBe(200);
+          await expect(
+            evalClient.get(`${prefix}/eval-sets/setOne/eval-cases/caseOne`),
+          ).rejects.toMatchObject({response: {status: 404}});
+        } finally {
+          await evalServer.stop();
+          fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it.each(['/apps/testApp', '/dev/apps/testApp'])(
+      'evaluates bundled web UI run payload with snake_case keys and camelCase metricName at %s/eval-sets/setOne/run',
+      async (prefix) => {
+        const tempAgentsDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'adk-eval-webui-payload-test-'),
+        );
+        const evalServer = new AdkApiServer({
+          agentsDir: tempAgentsDir,
+          agentLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+          enableDevRoutes: true,
+        });
+        await evalServer.start();
+        const evalClient = new HttpClient(evalServer.url);
+
+        try {
+          const createRes = await evalClient.post<EvalSet>(
+            `${prefix}/eval-sets`,
+            {eval_set: {eval_set_id: 'setOne', eval_cases: []}},
+          );
+          expect(createRes.status).toBe(200);
+
+          const sess = await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'sessWebUi',
+          });
+          await sessionService.appendEvent({
+            session: sess,
+            event: createEvent({
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'Hi'}]},
+            }),
+          });
+          await sessionService.appendEvent({
+            session: sess,
+            event: createEvent({
+              author: 'testAgent',
+              content: {role: 'model', parts: [{text: 'Event 2'}]},
+            }),
+          });
+
+          const addRes = await evalClient.post(
+            `${prefix}/eval-sets/setOne/add-session`,
+            {
+              evalId: 'caseOne',
+              sessionId: 'sessWebUi',
+              userId: 'testUser',
+            },
+          );
+          expect(addRes.status).toBe(200);
+
+          const runRes = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              eval_case_ids: ['caseOne'],
+              eval_metrics: [
+                {metricName: 'response_match_score', threshold: 0.8},
+              ],
+            },
+          );
+          expect(runRes.status).toBe(200);
+          expect(runRes.data?.runEvalResults).toHaveLength(1);
+          expect(runRes.data?.runEvalResults[0]?.evalId).toBe('caseOne');
+          expect(runRes.data?.runEvalResults[0]?.finalEvalStatus).toBe(
+            EvalStatus.PASSED,
+          );
+          expect(
+            runRes.data?.runEvalResults[0]?.overallEvalMetricResults,
+          ).toEqual([
+            expect.objectContaining({
+              metric_name: 'response_match_score',
+              threshold: 0.8,
+              score: 1,
+              eval_status: EvalStatus.PASSED,
+            }),
+          ]);
+        } finally {
+          await evalServer.stop();
+          fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it('rejects malformed evalMetrics entries and non-finite thresholds from direct callers with 400', async () => {
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-eval-metrics-validation-test-'),
+      );
+      const evalServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+      });
+      await evalServer.start();
+      let injectedBody: unknown;
+      const parentApp = express();
+      parentApp.use((req, _res, next) => {
+        req.body = injectedBody;
+        next();
+      });
+      parentApp.use(evalServer.app);
+      const wrapperServer = http.createServer(parentApp);
+      await new Promise<void>((resolve) => {
+        wrapperServer.listen(0, '127.0.0.1', resolve);
+      });
+      const address = wrapperServer.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Expected ephemeral TCP port for test wrapper.');
+      }
+      const wrapperUrl = `http://127.0.0.1:${address.port}`;
+
+      try {
+        const evalSetsManager = new LocalEvalSetsManager(tempAgentsDir);
+        evalSetsManager.createEvalSet('testApp', 'setOne');
+        evalSetsManager.addEvalCase('testApp', 'setOne', {
+          evalId: 'caseOne',
+          conversation: [
+            {
+              userContent: {role: 'user', parts: [{text: 'Hi'}]},
+              finalResponse: {role: 'model', parts: [{text: 'Event 2'}]},
+            },
+          ],
+        });
+
+        for (const invalidBody of [
+          {evalMetrics: ['not-an-object']},
+          {evalMetrics: [{metricName: 123, threshold: 0.8}]},
+          {
+            evalMetrics: [
+              {
+                metric_name: 123,
+                metricName: 'response_match_score',
+                threshold: 0.8,
+              },
+            ],
+          },
+          {
+            evalMetrics: [
+              {metricName: 'response_match_score', threshold: '0.8'},
+            ],
+          },
+          {
+            eval_case_ids: ['caseOne'],
+            eval_metrics: [
+              {metricName: 'response_match_score', threshold: Number.NaN},
+            ],
+          },
+          {
+            eval_case_ids: ['caseOne'],
+            eval_metrics: [
+              {
+                metricName: 'response_match_score',
+                threshold: Number.POSITIVE_INFINITY,
+              },
+            ],
+          },
+          {
+            eval_case_ids: ['caseOne'],
+            eval_metrics: [
+              {
+                metricName: 'response_match_score',
+                threshold: Number.NEGATIVE_INFINITY,
+              },
+            ],
+          },
+        ]) {
+          injectedBody = invalidBody;
+          const res = await sendRawRequest(wrapperUrl, {
+            method: 'POST',
+            rawPath: '/apps/testApp/eval-sets/setOne/run',
+          });
+          expect(res.status).toBe(400);
+          expect(JSON.parse(res.body).error).toContain('Invalid evalMetrics');
+        }
+
+        injectedBody = {
+          eval_case_ids: ['caseOne'],
+          eval_metrics: [{metricName: 'response_match_score', threshold: 0.8}],
+        };
+        const okRes = await sendRawRequest(wrapperUrl, {
+          method: 'POST',
+          rawPath: '/apps/testApp/eval-sets/setOne/run',
+        });
+        expect(okRes.status).toBe(200);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          wrapperServer.close((err) => (err ? reject(err) : resolve()));
+        });
+        await evalServer.stop();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
+
+    it('returns empty evalSetIds on GET /apps/:appName/eval-sets when storage raises NotFoundError', async () => {
+      const listSpy = vi
+        .spyOn(LocalEvalSetsManager.prototype, 'listEvalSets')
+        .mockImplementation(() => {
+          throw new NotFoundError('No eval sets directory.');
+        });
+      try {
+        const res = await client.get<ListEvalSetsResponse>(
+          '/apps/testApp/eval-sets',
+        );
+        expect(res.status).toBe(200);
+        expect(res.data).toEqual({evalSetIds: []});
+      } finally {
+        listSpy.mockRestore();
+      }
+    });
+
+    it('returns 400 when listing hyphenated eval results fails with InputValidationError', async () => {
+      const listSpy = vi
+        .spyOn(LocalEvalSetResultsManager.prototype, 'listEvalSetResults')
+        .mockImplementation(() => {
+          throw new InputValidationError('Invalid appName');
+        });
+      try {
+        await expect(
+          client.get('/apps/testApp/eval-results'),
+        ).rejects.toMatchObject({
+          response: {status: 400, data: {error: 'Invalid appName'}},
+        });
+        await expect(
+          client.get('/dev/apps/testApp/eval-results'),
+        ).rejects.toMatchObject({
+          response: {status: 400, data: {error: 'Invalid appName'}},
+        });
+      } finally {
+        listSpy.mockRestore();
+      }
     });
 
     it('does not load the .env file of an app that the loader does not know', async () => {
@@ -6048,6 +6543,38 @@ describe('AdkApiServer path validation', () => {
       },
     );
 
+    it.each(invalidAppNames)(
+      'returns 400 from GET /apps/:appName/metrics-info for appName %s',
+      async (appName) => {
+        const response = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/${appName}/metrics-info`,
+        });
+
+        expect(response.status).toBe(400);
+        expect(JSON.parse(response.body).error).toMatch(/appName/);
+      },
+    );
+
+    it.each(invalidAppNames)(
+      'returns 400 from hyphenated eval-sets routes for appName %s',
+      async (appName) => {
+        for (const req of [
+          {method: 'GET', rawPath: `/apps/${appName}/eval-sets`},
+          {method: 'GET', rawPath: `/dev/apps/${appName}/eval-sets`},
+          {
+            method: 'POST',
+            rawPath: `/apps/${appName}/eval-sets`,
+            body: {evalSet: {evalSetId: 'set_one', evalCases: []}},
+          },
+        ]) {
+          const response = await sendRawRequest(server.url, req);
+          expect(response.status, `${req.method} ${req.rawPath}`).toBe(400);
+          expect(JSON.parse(response.body).error).toMatch(/appName/);
+        }
+      },
+    );
+
     it('does not create an eval set outside agentsDir', async () => {
       const response = await sendRawRequest(server.url, {
         method: 'POST',
@@ -6249,6 +6776,22 @@ describe('AdkApiServer path validation', () => {
       expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
     });
 
+    it('hyphenated eval run returns 400 for a traversal appName and loads no .env', async () => {
+      fs.writeFileSync(
+        path.join(rootDir, 'outside_secret', 'set_one.evalset.json'),
+        '[]',
+      );
+
+      const response = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/apps/..%2Foutside_secret/eval-sets/set_one/run',
+        body: {},
+      });
+
+      expect(response.status).toBe(400);
+      expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
+    });
+
     it('run_eval returns 500 for an unknown appName and loads no .env', async () => {
       fs.mkdirSync(path.join(agentsDir, 'ghost'));
       fs.writeFileSync(
@@ -6259,6 +6802,23 @@ describe('AdkApiServer path validation', () => {
       const response = await sendRawRequest(server.url, {
         method: 'POST',
         rawPath: '/apps/ghost/eval_sets/set_one/run_eval',
+        body: {},
+      });
+
+      expect(response.status).toBe(500);
+      expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
+    });
+
+    it('hyphenated eval run returns 500 for an unknown appName and loads no .env', async () => {
+      fs.mkdirSync(path.join(agentsDir, 'ghost'));
+      fs.writeFileSync(
+        path.join(agentsDir, 'ghost', 'set_one.evalset.json'),
+        '[]',
+      );
+
+      const response = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/apps/ghost/eval-sets/set_one/run',
         body: {},
       });
 
@@ -7415,6 +7975,59 @@ describe('AdkApiServer HTTP path-segment validation', () => {
           {
             method: 'GET',
             rawPath: '/apps/..%2Fevil/eval_results',
+          },
+        ];
+
+      for (const req of requests) {
+        const res = await sendRawRequest(server.url, req);
+        expect(res.status, `${req.method} ${req.rawPath}`).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      expect(getEvalCaseSpy).not.toHaveBeenCalled();
+      expect(updateEvalCaseSpy).not.toHaveBeenCalled();
+      expect(deleteEvalCaseSpy).not.toHaveBeenCalled();
+      expect(getEvalResultSpy).not.toHaveBeenCalled();
+      expect(listEvalResultsSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects traversal params on hyphenated eval routes before managers', async () => {
+      const getEvalCaseSpy = vi.spyOn(evalSetsManager, 'getEvalCase');
+      const updateEvalCaseSpy = vi.spyOn(evalSetsManager, 'updateEvalCase');
+      const deleteEvalCaseSpy = vi.spyOn(evalSetsManager, 'deleteEvalCase');
+      const getEvalResultSpy = vi.spyOn(
+        evalSetResultsManager,
+        'getEvalSetResult',
+      );
+      const listEvalResultsSpy = vi.spyOn(
+        evalSetResultsManager,
+        'listEvalSetResults',
+      );
+
+      const requests: Array<{method: string; rawPath: string; body?: unknown}> =
+        [
+          {
+            method: 'GET',
+            rawPath: '/apps/validApp/eval-sets/setOne/eval-cases/..%2Fevil',
+          },
+          {
+            method: 'PUT',
+            rawPath: '/apps/validApp/eval-sets/setOne/eval-cases/..%2Fevil',
+            body: {conversation: []},
+          },
+          {
+            method: 'DELETE',
+            rawPath: '/apps/validApp/eval-sets/setOne/eval-cases/..%2Fevil',
+          },
+          {
+            method: 'GET',
+            rawPath: '/apps/validApp/eval-results/..%2Fevil',
+          },
+          {
+            method: 'GET',
+            rawPath: '/apps/..%2Fevil/eval-results',
           },
         ];
 

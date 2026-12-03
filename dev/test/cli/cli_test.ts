@@ -769,6 +769,214 @@ describe('CLI Entrypoint', () => {
         });
       },
     );
+
+    it('forwards extra gcloud arguments passed after -- separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+        '--labels=test-label=test',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        project: 'test-project',
+        region: 'us-central1',
+        extraGcloudArgs: [
+          '--labels=test-label=test',
+          '--memory=1Gi',
+          '--cpu=1',
+        ],
+      });
+    });
+
+    it('forwards empty extraGcloudArgs when -- has no trailing arguments', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        extraGcloudArgs: [],
+      });
+    });
+
+    it('defaults agentPath to cwd when agents_dir is omitted before --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=test-project',
+        '--',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: 'test-project',
+        extraGcloudArgs: ['--memory=1Gi', '--cpu=1'],
+      });
+    });
+
+    it('keeps conflicting flags after -- in extraGcloudArgs without overriding CLI options', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+        '--project=conflict-project',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        project: 'test-project',
+        region: 'us-central1',
+        extraGcloudArgs: ['--project=conflict-project'],
+      });
+    });
+
+    it('resolves positional agents_dir when unknown gcloud flags precede it', async () => {
+      await parse(['deploy', 'cloud_run', '--min-instances=2', './agent']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        extraGcloudArgs: ['--min-instances=2'],
+      });
+    });
+
+    it('resolves positional agents_dir when unknown flags precede it and forwards args after --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--min-instances=2',
+        './agent',
+        '--',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        extraGcloudArgs: ['--min-instances=2', '--memory=1Gi', '--cpu=1'],
+      });
+    });
+
+    it('defaults agentPath to cwd when space-separated gcloud flags follow --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=test-project',
+        '--',
+        '--labels',
+        'env=prod',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: 'test-project',
+        extraGcloudArgs: ['--labels', 'env=prod'],
+      });
+    });
+
+    it('preserves a second -- inside extra gcloud arguments after the ADK separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        './my-agent',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent'),
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('defaults agentPath to cwd when a second -- follows the ADK separator without agents_dir', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('preserves a second -- when unknown options precede the first separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--min-instances=2',
+        './my-agent',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent'),
+        extraGcloudArgs: [
+          '--min-instances=2',
+          '--labels',
+          'a=b',
+          '--',
+          '--foo',
+        ],
+      });
+    });
+
+    it('preserves -- separator after an unknown short-option cluster ending in a known short flag', async () => {
+      await parse(['deploy', 'cloud_run', '-xp', '--', '--labels', 'a=b']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        extraGcloudArgs: ['-xp', '--labels', 'a=b'],
+      });
+    });
+
+    it('rejects multiple positional arguments before -- on deploy cloud_run', async () => {
+      const originalExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await parse(['deploy', 'cloud_run', '--min-instances', '2', './agent']);
+
+        expect(deployToCloudRun).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = originalExitCode;
+      }
+    });
   });
 
   describe('command: deploy agent_engine', () => {
@@ -859,6 +1067,52 @@ describe('CLI Entrypoint', () => {
         maxInstances: undefined,
       });
     });
+
+    it.each([
+      {flag: '--min_instances', field: 'minInstances', raw: '1.5'},
+      {flag: '--min_instances', field: 'minInstances', raw: '2abc'},
+      {flag: '--min_instances', field: 'minInstances', raw: '0x5'},
+      {flag: '--min_instances', field: 'minInstances', raw: '1e1'},
+      {flag: '--min_instances', field: 'minInstances', raw: ''},
+      {flag: '--max_instances', field: 'maxInstances', raw: '2.5'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '3xyz'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '0x10'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '1e2'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '   '},
+    ])(
+      'rejects non-decimal $flag=$raw as NaN without parseInt truncation',
+      async ({flag, field, raw}) => {
+        await parse(['deploy', 'agent_engine', flag, raw]);
+
+        const actual = (deployToAgentEngine as Mock).mock.calls[0]?.[0]?.[
+          field
+        ] as number | undefined;
+        expect(Number.isNaN(actual)).toBe(true);
+      },
+    );
+
+    it.each([
+      {flag: '--min_instances', field: 'minInstances'},
+      {flag: '--max_instances', field: 'maxInstances'},
+    ])(
+      'forwards NaN to deployToAgentEngine without crashing when bare $flag has no value',
+      async ({flag, field}) => {
+        const originalExitCode = process.exitCode;
+        process.exitCode = undefined;
+        try {
+          await parse(['deploy', 'agent_engine', flag]);
+
+          expect(process.exitCode).toBeUndefined();
+          expect(deployToAgentEngine).toHaveBeenCalledTimes(1);
+          const actual = (deployToAgentEngine as Mock).mock.calls[0]?.[0]?.[
+            field
+          ] as number | undefined;
+          expect(Number.isNaN(actual)).toBe(true);
+        } finally {
+          process.exitCode = originalExitCode;
+        }
+      },
+    );
 
     it('should pass staging_bucket to deployToAgentEngine when --staging_bucket is set', async () => {
       await parse(['deploy', 'agent_engine', '--staging_bucket', 'my-bucket']);
@@ -1018,6 +1272,40 @@ describe('CLI Entrypoint', () => {
           process.exitCode = originalExitCode;
           errorSpy.mockRestore();
         }
+      },
+    );
+
+    it.each([
+      {
+        subcommand: 'agent_engine',
+        flag: '--agent_engine_config_file',
+      },
+      {
+        subcommand: 'agent_engine',
+        flag: '--agent-engine-config-file',
+      },
+      {
+        subcommand: 'reasoning_engine',
+        flag: '--agent_engine_config_file',
+      },
+      {
+        subcommand: 'reasoning_engine',
+        flag: '--agent-engine-config-file',
+      },
+    ])(
+      'forwards $flag to deployToAgentEngine on deploy $subcommand',
+      async ({subcommand, flag}) => {
+        await parse([
+          'deploy',
+          subcommand,
+          './my-agent-path',
+          flag,
+          './custom-config.json',
+        ]);
+
+        expect((deployToAgentEngine as Mock).mock.calls[0]?.[0]).toMatchObject({
+          agentEngineConfigFile: './custom-config.json',
+        });
       },
     );
   });
@@ -3872,6 +4160,7 @@ describe('CLI Entrypoint', () => {
       const expectedOptions = [
         'a2a',
         'adk_version',
+        'agent_engine_config_file',
         'agent_engine_id',
         'allow_origins',
         'artifact_service_uri',
@@ -3937,6 +4226,8 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--agent_engine_id',
         '98765',
+        '--agent_engine_config_file',
+        './agent_engine_config.json',
         '--min_instances',
         '2',
         '--max_instances',
@@ -3969,6 +4260,7 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         agentEngineId: '98765',
+        agentEngineConfigFile: './agent_engine_config.json',
         minInstances: 2,
         maxInstances: 6,
       });

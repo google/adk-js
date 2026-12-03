@@ -3,7 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import {validatePathSegment} from '@google/adk';
+import {InputValidationError, validatePathSegment} from '@google/adk';
 import fs from 'node:fs/promises';
 import * as path from 'node:path';
 
@@ -552,14 +552,15 @@ function prepareGCloudArguments(
       }
     } else if (arg === '--labels') {
       const nextArg = extraGcloudArgs[i + 1];
-      if (nextArg !== undefined && !nextArg.startsWith('-')) {
-        for (const entry of splitGcloudDelimitedList(nextArg)) {
-          if (entry.length > 0) {
-            userLabels.push(entry);
-          }
-        }
-        i++;
+      if (nextArg === undefined || nextArg.startsWith('-')) {
+        throw new InputValidationError('Missing value for --labels flag.');
       }
+      for (const entry of splitGcloudDelimitedList(nextArg)) {
+        if (entry.length > 0) {
+          userLabels.push(entry);
+        }
+      }
+      i++;
     } else {
       extraArgsWithoutLabels.push(arg);
     }

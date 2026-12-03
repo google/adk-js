@@ -1698,6 +1698,207 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       expect(res.status).toBe(200);
     });
 
+    it('gates hyphenated eval routes behind enableDevRoutes, authentication, and requireServiceCaller', async () => {
+      const hyphenatedRoutes: Array<{
+        method: string;
+        path: string;
+        body?: unknown;
+      }> = [
+        {
+          method: 'POST',
+          path: '/apps/testApp/eval-sets',
+          body: {evalSet: {evalSetId: 'setTwo', evalCases: []}},
+        },
+        {
+          method: 'POST',
+          path: '/dev/apps/testApp/eval-sets',
+          body: {evalSet: {evalSetId: 'setTwo', evalCases: []}},
+        },
+        {method: 'GET', path: '/apps/testApp/eval-sets'},
+        {method: 'GET', path: '/dev/apps/testApp/eval-sets'},
+        {
+          method: 'POST',
+          path: '/apps/testApp/eval-sets/setOne/add-session',
+          body: {evalId: 'case1', sessionId: 's1', userId: 'alice'},
+        },
+        {
+          method: 'POST',
+          path: '/dev/apps/testApp/eval-sets/setOne/add-session',
+          body: {evalId: 'case1', sessionId: 'bob-s1', userId: 'bob'},
+        },
+        {method: 'GET', path: '/apps/testApp/eval-sets/setOne/eval-cases/c1'},
+        {
+          method: 'GET',
+          path: '/dev/apps/testApp/eval-sets/setOne/eval-cases/c1',
+        },
+        {
+          method: 'PUT',
+          path: '/apps/testApp/eval-sets/setOne/eval-cases/c1',
+          body: {evalId: 'c1', conversation: []},
+        },
+        {
+          method: 'PUT',
+          path: '/dev/apps/testApp/eval-sets/setOne/eval-cases/c1',
+          body: {evalId: 'c1', conversation: []},
+        },
+        {
+          method: 'DELETE',
+          path: '/apps/testApp/eval-sets/setOne/eval-cases/c1',
+        },
+        {
+          method: 'DELETE',
+          path: '/dev/apps/testApp/eval-sets/setOne/eval-cases/c1',
+        },
+        {
+          method: 'POST',
+          path: '/apps/testApp/eval-sets/setOne/run',
+          body: {},
+        },
+        {
+          method: 'POST',
+          path: '/dev/apps/testApp/eval-sets/setOne/run',
+          body: {},
+        },
+        {method: 'GET', path: '/apps/testApp/eval-results'},
+        {method: 'GET', path: '/dev/apps/testApp/eval-results'},
+        {method: 'GET', path: '/apps/testApp/eval-results/r1'},
+        {method: 'GET', path: '/dev/apps/testApp/eval-results/r1'},
+        {method: 'GET', path: '/apps/testApp/metrics-info'},
+        {method: 'GET', path: '/dev/apps/testApp/metrics-info'},
+      ];
+
+      for (const opts of [
+        {},
+        {serveDebugUI: true, enableDevRoutes: false},
+      ] satisfies Array<Partial<ServerOptions>>) {
+        const {server: disabledServer} = await startServer({
+          authToken: 'dev-route-secret',
+          ...opts,
+        });
+        for (const route of hyphenatedRoutes) {
+          const res = await fetch(`${disabledServer.url}${route.path}`, {
+            method: route.method,
+            headers: {
+              Authorization: 'Bearer dev-route-secret',
+              ...(route.body !== undefined
+                ? {'Content-Type': 'application/json'}
+                : {}),
+            },
+            body:
+              route.body !== undefined ? JSON.stringify(route.body) : undefined,
+          });
+          expect(res.status, `disabled ${route.method} ${route.path}`).toBe(
+            404,
+          );
+        }
+      }
+
+      const agentsDir = makeTempDir('adk-auth-hyphenated-eval-');
+      const evalSetsManager = new LocalEvalSetsManager(agentsDir);
+      const evalSetResultsManager = new LocalEvalSetResultsManager(agentsDir);
+      await evalSetsManager.createEvalSet('testApp', 'setOne');
+      const userToken = 'user-tok';
+      const serviceToken = 'svc-tok';
+      const {server: authServer, sessionService} = await startServer({
+        agentsDir,
+        enableDevRoutes: true,
+        evalSetsManager,
+        evalSetResultsManager,
+        authentication: (req) => {
+          if (req.headers.authorization === `Bearer ${userToken}`) {
+            return {authenticated: true, kind: 'user', userId: 'alice'};
+          }
+          if (req.headers.authorization === `Bearer ${serviceToken}`) {
+            return {authenticated: true, kind: 'service', userId: 'ops-svc'};
+          }
+          return null;
+        },
+      });
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'bob',
+        sessionId: 'bob-s1',
+      });
+
+      for (const route of hyphenatedRoutes) {
+        const unauthRes = await fetch(`${authServer.url}${route.path}`, {
+          method: route.method,
+          headers:
+            route.body !== undefined
+              ? {'Content-Type': 'application/json'}
+              : undefined,
+          body:
+            route.body !== undefined ? JSON.stringify(route.body) : undefined,
+        });
+        expect(unauthRes.status, `unauth ${route.method} ${route.path}`).toBe(
+          401,
+        );
+        expect(unauthRes.headers.get('www-authenticate')).toBe(
+          WWW_AUTHENTICATE_BEARER_HEADER,
+        );
+        expect(await unauthRes.json()).toEqual({error: 'Unauthorized'});
+
+        const userRes = await fetch(`${authServer.url}${route.path}`, {
+          method: route.method,
+          headers: {
+            Authorization: `Bearer ${userToken}`,
+            ...(route.body !== undefined
+              ? {'Content-Type': 'application/json'}
+              : {}),
+          },
+          body:
+            route.body !== undefined ? JSON.stringify(route.body) : undefined,
+        });
+        expect(userRes.status, `user ${route.method} ${route.path}`).toBe(403);
+        expect(await userRes.json()).toEqual({error: 'Forbidden'});
+      }
+
+      const serviceHeaders = {Authorization: `Bearer ${serviceToken}`};
+      const createRes = await fetch(
+        `${authServer.url}/apps/testApp/eval-sets`,
+        {
+          method: 'POST',
+          headers: {...serviceHeaders, 'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            evalSet: {evalSetId: 'serviceCreatedSet', evalCases: []},
+          }),
+        },
+      );
+      expect(createRes.status).toBe(200);
+
+      const listSetsRes = await fetch(
+        `${authServer.url}/apps/testApp/eval-sets`,
+        {headers: serviceHeaders},
+      );
+      expect(listSetsRes.status).toBe(200);
+
+      const addSessionRes = await fetch(
+        `${authServer.url}/apps/testApp/eval-sets/setOne/add-session`,
+        {
+          method: 'POST',
+          headers: {...serviceHeaders, 'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            evalId: 'bobCase1',
+            sessionId: 'bob-s1',
+            userId: 'bob',
+          }),
+        },
+      );
+      expect(addSessionRes.status).toBe(200);
+
+      const listResultsRes = await fetch(
+        `${authServer.url}/apps/testApp/eval-results`,
+        {headers: serviceHeaders},
+      );
+      expect(listResultsRes.status).toBe(200);
+
+      const svcMetricsRes = await fetch(
+        `${authServer.url}/apps/testApp/metrics-info`,
+        {headers: serviceHeaders},
+      );
+      expect(svcMetricsRes.status).toBe(200);
+    });
+
     it('registers in-memory span exporters in setupTelemetry only when enableDevRoutes is true', async () => {
       vi.stubEnv('OTEL_EXPORTER_OTLP_ENDPOINT', undefined);
       vi.stubEnv('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', undefined);
