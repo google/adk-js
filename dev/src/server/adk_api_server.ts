@@ -120,6 +120,28 @@ import {renderStructureGraphAsDot} from './structure_graph.js';
  */
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
 
+const MS_PER_SECOND = 1000;
+
+/**
+ * Formats a {@link Session} for HTTP REST API responses: strips ADK-internal
+ * state and event metadata via {@link publicSession} and converts
+ * `lastUpdateTime` from internal Unix milliseconds to Unix seconds to match
+ * the cross-SDK ADK API contract (`adk-python`, `adk-go`, `adk-java`, and
+ * `adk-web`).
+ */
+function toApiSession(session: Session): Session {
+  const redacted = publicSession(session);
+  const rawLastUpdateTime = redacted.lastUpdateTime;
+  return {
+    ...redacted,
+    lastUpdateTime:
+      typeof rawLastUpdateTime === 'number' &&
+      Number.isFinite(rawLastUpdateTime)
+        ? rawLastUpdateTime / MS_PER_SECOND
+        : 0,
+  };
+}
+
 /**
  * Configuration options for {@link AdkApiServer}.
  */
@@ -940,7 +962,7 @@ export class AdkApiServer {
             return;
           }
 
-          res.json(publicSession(session));
+          res.json(toApiSession(session));
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
             res.status(400).json({error: e.message});
@@ -966,12 +988,11 @@ export class AdkApiServer {
             userId,
           });
 
-          res.json({
-            ...sessions,
-            sessions: sessions.sessions
+          res.json(
+            sessions.sessions
               .filter((s) => !s.id.startsWith(EVAL_SESSION_ID_PREFIX))
-              .map((s) => publicSession(s)),
-          });
+              .map((s) => toApiSession(s)),
+          );
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
             res.status(400).json({error: e.message});
@@ -1027,7 +1048,7 @@ export class AdkApiServer {
             });
           }
 
-          res.json(publicSession(createdSession));
+          res.json(toApiSession(createdSession));
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
             res.status(400).json({error: e.message});
@@ -1078,7 +1099,7 @@ export class AdkApiServer {
             });
           }
 
-          res.json(publicSession(createdSession));
+          res.json(toApiSession(createdSession));
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
             res.status(400).json({error: e.message});
