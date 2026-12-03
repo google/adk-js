@@ -164,4 +164,121 @@ describe('AdkApiServer origin validation', () => {
       'http://localhost:4200',
     );
   });
+
+  function upgradeRequest(
+    port: number,
+    path: string,
+    extraHeaders: http.OutgoingHttpHeaders = {},
+  ): Promise<TestResponse> {
+    return new Promise((resolve, reject) => {
+      const req = http.request({
+        host: 'localhost',
+        port,
+        path,
+        method: 'GET',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Key':
+            Buffer.from('1234567890123456').toString('base64'),
+          'Sec-WebSocket-Version': '13',
+          ...extraHeaders,
+        },
+      });
+      req.on('upgrade', (res, socket) => {
+        socket.once('close', () =>
+          resolve({
+            status: res.statusCode ?? 101,
+            headers: res.headers,
+            body: '',
+          }),
+        );
+        socket.resume();
+      });
+      req.on('response', (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (body += chunk));
+        res.on('end', () =>
+          resolve({status: res.statusCode ?? 0, headers: res.headers, body}),
+        );
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  it('rejects a /run_live WebSocket upgrade from a foreign origin', async () => {
+    const port = await startServer();
+
+    const response = await upgradeRequest(
+      port,
+      '/run_live?app_name=testApp&user_id=u&session_id=missing',
+      {origin: 'http://evil.com'},
+    );
+
+    expect(response.status).toBe(403);
+    expect(response.body).toBe('Forbidden: origin not allowed');
+  });
+
+  it('rejects a /run_live WebSocket upgrade with an opaque Origin: null', async () => {
+    const port = await startServer({allowOrigins: 'localhost:4200'});
+
+    const response = await upgradeRequest(
+      port,
+      '/run_live?app_name=testApp&user_id=u&session_id=missing',
+      {origin: 'null'},
+    );
+
+    expect(response.status).toBe(403);
+    expect(response.body).toBe('Forbidden: origin not allowed');
+  });
+
+  it('rejects a /run_live WebSocket upgrade with a DNS-rebinding Host header', async () => {
+    const port = await startServer();
+
+    const response = await upgradeRequest(
+      port,
+      '/run_live?app_name=testApp&user_id=u&session_id=missing',
+      {host: `evil.com:${port}`},
+    );
+
+    expect(response.status).toBe(403);
+    expect(response.body).toBe('Forbidden: possible DNS-rebinding request');
+  });
+
+  it('allows a /run_live WebSocket upgrade from its own origin', async () => {
+    const port = await startServer();
+
+    const response = await upgradeRequest(
+      port,
+      '/run_live?app_name=testApp&user_id=u&session_id=missing',
+      {origin: `http://localhost:${port}`},
+    );
+
+    expect(response.status).toBe(101);
+  });
+
+  it('allows a /run_live WebSocket upgrade from a configured allowOrigins entry', async () => {
+    const port = await startServer({allowOrigins: 'http://evil.com'});
+
+    const response = await upgradeRequest(
+      port,
+      '/run_live?app_name=testApp&user_id=u&session_id=missing',
+      {origin: 'http://evil.com'},
+    );
+
+    expect(response.status).toBe(101);
+  });
+
+  it('allows a /run_live WebSocket upgrade with no Origin on a loopback Host', async () => {
+    const port = await startServer();
+
+    const response = await upgradeRequest(
+      port,
+      '/run_live?app_name=testApp&user_id=u&session_id=missing',
+    );
+
+    expect(response.status).toBe(101);
+  });
 });
