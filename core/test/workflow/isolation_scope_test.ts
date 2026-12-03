@@ -62,6 +62,137 @@ describe('isolation scope — content filtering', () => {
     const turn = getCurrentTurnContents(events, 'agent', undefined, 'scope-a');
     expect(textsOf(turn)).toEqual(['mine']);
   });
+
+  it('prevents an unscoped foreign event from hijacking a scoped current turn', () => {
+    const concurrentEvents = [
+      userEvent('shared'),
+      userEvent('child prompt', 'scope-a'),
+      createEvent({
+        author: 'orchestrator',
+        invocationId: 'inv-1',
+        content: {role: 'model', parts: [{text: 'Checking status...'}]},
+      }),
+    ];
+
+    const turn = getCurrentTurnContents(
+      concurrentEvents,
+      'child',
+      'child@1',
+      'scope-a',
+    );
+    expect(textsOf(turn)).toEqual(['child prompt']);
+  });
+
+  it('filters ancestor and sibling node paths out of current-turn contents', () => {
+    const concurrentEvents = [
+      userEvent('root prompt'),
+      createEvent({
+        author: 'user',
+        invocationId: 'inv-1',
+        nodeInfo: {path: 'wf.orchestrator.child@1'},
+        content: {role: 'user', parts: [{text: 'child prompt'}]},
+      }),
+      createEvent({
+        author: 'user',
+        invocationId: 'inv-1',
+        nodeInfo: {path: 'wf.orchestrator.sibling@1'},
+        content: {role: 'user', parts: [{text: 'sibling prompt'}]},
+      }),
+      createEvent({
+        author: 'orchestrator',
+        invocationId: 'inv-1',
+        nodeInfo: {path: 'wf.orchestrator'},
+        content: {role: 'model', parts: [{text: 'Checking status...'}]},
+      }),
+    ];
+
+    const turn = getCurrentTurnContents(
+      concurrentEvents,
+      'child',
+      undefined,
+      undefined,
+      false,
+      'wf.orchestrator.child@1',
+    );
+    expect(textsOf(turn)).toEqual(['child prompt']);
+  });
+
+  it('still falls back to predecessor node events when currentNodePath has no own turn start', () => {
+    const predecessorEvents = [
+      userEvent('who are you'),
+      createEvent({
+        author: 'classify_input',
+        invocationId: 'inv-1',
+        nodeInfo: {path: 'root_agent.classify_input'},
+        content: {
+          role: 'model',
+          parts: [{text: '{"category": "question"}'}],
+        },
+      }),
+    ];
+
+    const turn = getCurrentTurnContents(
+      predecessorEvents,
+      'answer_question',
+      undefined,
+      undefined,
+      false,
+      'root_agent.answer_question',
+    );
+    expect(textsOf(turn)).toEqual([
+      'For context:',
+      '[classify_input] said: {"category": "question"}',
+    ]);
+  });
+
+  it('keeps injected nodeInput user events private to their owning node path', () => {
+    const nodeEvents = [
+      userEvent('root prompt'),
+      createEvent({
+        author: 'user',
+        invocationId: 'inv-1',
+        nodeInfo: {path: 'wf.orchestrator.child@1'},
+        content: {role: 'user', parts: [{text: 'child prompt'}]},
+      }),
+    ];
+
+    expect(
+      textsOf(
+        getContents(
+          nodeEvents,
+          'orchestrator',
+          undefined,
+          undefined,
+          false,
+          'wf.orchestrator',
+        ),
+      ),
+    ).toEqual(['root prompt']);
+    expect(
+      textsOf(
+        getContents(
+          nodeEvents,
+          'sibling',
+          undefined,
+          undefined,
+          false,
+          'wf.orchestrator.sibling@1',
+        ),
+      ),
+    ).toEqual(['root prompt']);
+    expect(
+      textsOf(
+        getContents(
+          nodeEvents,
+          'child',
+          undefined,
+          undefined,
+          false,
+          'wf.orchestrator.child@1',
+        ),
+      ),
+    ).toEqual(['root prompt', 'child prompt']);
+  });
 });
 
 describe('isolation scope — node plumbing', () => {

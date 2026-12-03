@@ -113,6 +113,7 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
         invocationContext.branch,
         invocationContext.isolationScope,
         preserveFunctionCallIds,
+        invocationContext.nodePath,
       );
     } else {
       // Include current turn context only (no conversation history).
@@ -122,6 +123,7 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
         invocationContext.branch,
         invocationContext.isolationScope,
         preserveFunctionCallIds,
+        invocationContext.nodePath,
       );
     }
 

@@ -62,10 +62,14 @@ export async function* runLlmAgentAsNode(
     ? undefined
     : pushNodeInputAsUserTurn(ctx, nodeInput);
 
-  const agentIc = withWorkflowInstructionScope(ctx.getInvocationContext(), {
-    input: nodeInput,
-    outputsByNode: collectPredecessorOutputs(ctx),
-  });
+  const agentIc = withWorkflowInstructionScope(
+    ctx.getInvocationContext(),
+    {
+      input: nodeInput,
+      outputsByNode: collectPredecessorOutputs(ctx),
+    },
+    ctx.nodePath || undefined,
+  );
 
   if (isTaskMode) {
     yield* runTaskMode(ctx, agentIc, agent);
@@ -94,6 +98,7 @@ function pushNodeInputAsUserTurn(
     invocationId: ctx.invocationId,
     branch: ctx.branch,
     content: toUserContent(nodeInput),
+    ...(ctx.nodePath ? {nodeInfo: {path: ctx.nodePath}} : {}),
   });
   if (ctx.isolationScope !== undefined) {
     userEvent.isolationScope = ctx.isolationScope;
@@ -211,14 +216,20 @@ function maybeSetOutput(agent: LlmAgent, event: Event): void {
 }
 
 /**
- * Creates a child InvocationContext carrying a workflow instruction scope,
- * preserving the shared session/services/cost manager (like `withBranch`).
+ * Creates a child InvocationContext carrying a workflow instruction scope and,
+ * when provided, the executing node's `nodePath` for current-turn content
+ * scoping, preserving the shared session/services/cost manager (like
+ * `withBranch`).
  */
 function withWorkflowInstructionScope(
   ic: InvocationContext,
   scope: WorkflowInstructionScope,
+  nodePath?: string,
 ): InvocationContext {
-  return ic.clone({workflowInstructionScope: scope});
+  return ic.clone({
+    workflowInstructionScope: scope,
+    ...(nodePath !== undefined ? {nodePath} : {}),
+  });
 }
 
 /**

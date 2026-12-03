@@ -255,6 +255,9 @@ export class NodeContext {
 
   /** Streams a single event out through the workflow's event channel. */
   emit(event: Event): void {
+    if (this.nodePath && !event.nodeInfo?.path) {
+      event.nodeInfo = {...(event.nodeInfo ?? {}), path: this.nodePath};
+    }
     this.channel.push(event);
   }
 
