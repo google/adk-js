@@ -25,6 +25,8 @@ import {
   onTestFinished,
   vi,
 } from 'vitest';
+import {getActiveEvents} from '../../src/context/compaction_utils.js';
+import {createCompactedEvent} from '../../src/events/compacted_event.js';
 import {
   isFastForwardable,
   reconstructNodeStates,
@@ -1952,6 +1954,220 @@ describe('VertexAiSessionService', () => {
       expect(isFastForwardable(states.get('fetch')!)).toBe(true);
       expect([...states.get('gate')!.interruptIds]).toEqual(['gate-1']);
       expect(states.get('gate')?.input).toBe('A(x)');
+    });
+  });
+
+  describe('compaction boundary round-trip', () => {
+    const overTheWire = <T>(value: T): T =>
+      JSON.parse(JSON.stringify(value)) as T;
+
+    it('preserves original client event IDs on rawEvent readback so same-ms retained events survive getActiveEvents', async () => {
+      const sameTimestamp = 1_700_000_000_000;
+      const session = createSession({
+        id: 'compact-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: sameTimestamp,
+      });
+
+      const boundary = createEvent({
+        id: 'local-boundary',
+        invocationId: 'inv-1',
+        author: 'user',
+        timestamp: sameTimestamp,
+        content: {role: 'user', parts: [{text: 'turn 1'}]},
+      });
+      const retained = createEvent({
+        id: 'local-retained',
+        invocationId: 'inv-1',
+        author: 'model',
+        timestamp: sameTimestamp,
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'call-1', name: 'read', args: {}}}],
+        },
+      });
+      const summary = createCompactedEvent({
+        id: 'local-summary',
+        invocationId: 'inv-1',
+        author: 'system',
+        timestamp: sameTimestamp,
+        startTime: sameTimestamp,
+        endTime: sameTimestamp,
+        endEventId: 'local-boundary',
+        compactedContent: 'summary of turn 1',
+      });
+
+      const apiEvents = [];
+      for (const event of [boundary, retained, summary]) {
+        mockClient.events.append.mockClear();
+        await service.appendEvent({session, event});
+        const sent = mockClient.events.append.mock.calls.at(-1)![0];
+        apiEvents.push(
+          overTheWire({
+            name: `reasoningEngines/12345/sessions/compact-session/events/server-${apiEvents.length + 1}`,
+            author: sent.author,
+            invocationId: sent.invocationId,
+            timestamp: sent.timestamp,
+            content: sent.config.content,
+            actions: sent.config.actions,
+            eventMetadata: sent.config.eventMetadata,
+            rawEvent: sent.config.rawEvent,
+          }),
+        );
+      }
+
+      // In-memory history before reload keeps [summary, retained].
+      expect(getActiveEvents(session.events).map((e) => e.id)).toEqual([
+        'local-summary',
+        'local-retained',
+      ]);
+
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: apiEvents,
+      });
+      const reloaded = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'compact-session',
+      });
+
+      expect(reloaded?.events.map((e) => e.id)).toEqual([
+        'local-boundary',
+        'local-retained',
+        'local-summary',
+      ]);
+      expect(getActiveEvents(reloaded!.events).map((e) => e.id)).toEqual([
+        'local-summary',
+        'local-retained',
+      ]);
+    });
+
+    it('falls back to server-assigned event ID when rawEvent lacks an id', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'reasoningEngines/12345/sessions/compact-session/events/server-only-1',
+            author: 'user',
+            invocationId: 'inv-1',
+            timestamp: '2026-04-09T13:00:00Z',
+            rawEvent: {
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'legacy raw event'}]},
+            },
+          },
+          {
+            name: 'reasoningEngines/12345/sessions/compact-session/events/server-only-2',
+            author: 'user',
+            invocationId: 'inv-1',
+            timestamp: '2026-04-09T13:00:01Z',
+            rawEvent: {
+              id: '',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'empty id raw event'}]},
+            },
+          },
+        ],
+      });
+
+      const reloaded = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'compact-session',
+      });
+
+      expect(reloaded?.events.map((e) => e.id)).toEqual([
+        'server-only-1',
+        'server-only-2',
+      ]);
+    });
+
+    it('preserves client event IDs across rawEvent 400 retry fallback without leaking _event_id', async () => {
+      const loggerSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      onTestFinished(() => loggerSpy.mockRestore());
+
+      const sameTimestamp = 1_700_000_000_000;
+      const session = createSession({
+        id: 'compact-fallback-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: sameTimestamp,
+      });
+
+      const boundary = createEvent({
+        id: 'local-boundary',
+        invocationId: 'inv-1',
+        author: 'user',
+        timestamp: sameTimestamp,
+        content: {role: 'user', parts: [{text: 'turn 1'}]},
+        customMetadata: {tenant: 'acme'},
+      });
+      const retained = createEvent({
+        id: 'local-retained',
+        invocationId: 'inv-1',
+        author: 'model',
+        timestamp: sameTimestamp,
+        content: {role: 'model', parts: [{text: 'retained turn'}]},
+      });
+      const summary = createCompactedEvent({
+        id: 'local-summary',
+        invocationId: 'inv-1',
+        author: 'system',
+        timestamp: sameTimestamp,
+        startTime: sameTimestamp,
+        endTime: sameTimestamp,
+        endEventId: 'local-boundary',
+        compactedContent: 'summary of turn 1',
+      });
+
+      const apiEvents: Record<string, unknown>[] = [];
+      mockClient.events.append.mockImplementation(async (params) => {
+        if (params.config?.rawEvent !== undefined) {
+          throw new ApiError({
+            message: 'Unknown name "raw_event"',
+            status: 400,
+          });
+        }
+        apiEvents.push(
+          overTheWire({
+            name: `reasoningEngines/12345/sessions/compact-fallback-session/events/server-${apiEvents.length + 1}`,
+            author: params.author,
+            invocationId: params.invocationId,
+            timestamp: params.timestamp,
+            content: params.config.content,
+            actions: params.config.actions,
+            eventMetadata: params.config.eventMetadata,
+          }),
+        );
+        return {};
+      });
+
+      for (const event of [boundary, retained, summary]) {
+        await service.appendEvent({session, event});
+      }
+
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: apiEvents,
+      });
+      const reloaded = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'compact-fallback-session',
+      });
+
+      expect(reloaded?.events.map((e) => e.id)).toEqual([
+        'local-boundary',
+        'local-retained',
+        'local-summary',
+      ]);
+      expect(reloaded?.events[0].customMetadata).toEqual({tenant: 'acme'});
+      expect(reloaded?.events[1].customMetadata).toBeUndefined();
+      expect(getActiveEvents(reloaded!.events).map((e) => e.id)).toEqual([
+        'local-summary',
+        'local-retained',
+      ]);
     });
   });
 

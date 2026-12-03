@@ -1097,8 +1097,9 @@ describe('AgentControlledContextCompactor', () => {
     }
 
     const context = createMockInvocationContext([e1, e2, toolCall, toolResp], {
-      'temp:consolidate_context': true,
-      'temp:consolidate_context_detail': 'focus on decisions',
+      [CONSOLIDATE_CONTEXT_KEY]: true,
+      [CONSOLIDATE_CONTEXT_DETAIL_KEY]: 'focus on decisions',
+      [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
     });
 
     await compactor.compact(context);
@@ -1128,8 +1129,9 @@ describe('AgentControlledContextCompactor', () => {
     }
 
     const context = createMockInvocationContext([e1, toolCall, priorSummary], {
-      'temp:consolidate_context': true,
-      'temp:consolidate_context_detail': 'refresh',
+      [CONSOLIDATE_CONTEXT_KEY]: true,
+      [CONSOLIDATE_CONTEXT_DETAIL_KEY]: 'refresh',
+      [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
     });
 
     await compactor.compact(context);

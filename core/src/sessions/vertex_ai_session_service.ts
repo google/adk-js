@@ -175,6 +175,14 @@ function validateScopedOperationName(
 const WORKFLOW_CUSTOM_METADATA_KEY = '_workflow';
 
 /**
+ * `eventMetadata.customMetadata` key carrying the original client event ID
+ * when `appendEvent` retries without `rawEvent`. Preserving the client ID
+ * lets reloaded events match compaction `endEventId` boundaries even when
+ * the server assigns its own resource ID on readback.
+ */
+const EVENT_ID_CUSTOM_METADATA_KEY = '_event_id';
+
+/**
  * Checks if the given URI is a Vertex AI session service URI.
  */
 export function isVertexAiConnectionString(uri?: string): boolean {
@@ -784,6 +792,13 @@ export class VertexAiSessionService extends BaseSessionService {
         error,
       );
       delete config.rawEvent;
+      if (event.id) {
+        customMetadata[EVENT_ID_CUSTOM_METADATA_KEY] = event.id;
+        config.eventMetadata = {
+          ...config.eventMetadata,
+          customMetadata,
+        };
+      }
       await this.sessions.events.append(params);
     }
 
@@ -926,7 +941,16 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
   const rawEvent = apiEventObj.rawEvent;
   if (rawEvent) {
     const event = JSON.parse(JSON.stringify(rawEvent)) as Event;
-    event.id = apiEventObj.name?.split('/').pop() || '';
+    // Callers and compaction `endEventId` boundaries correlate an event with
+    // its reloaded form by id, so keep the original client id when present and
+    // fall back to the server-assigned resource id otherwise.
+    if (
+      !Object.hasOwn(event, 'id') ||
+      typeof event.id !== 'string' ||
+      !event.id
+    ) {
+      event.id = apiEventObj.name?.split('/').pop() || '';
+    }
     event.invocationId = apiEventObj.invocationId || '';
     event.author = apiEventObj.author;
     if (apiEventObj.timestamp) {
@@ -943,9 +967,17 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
   let compactionData: CompactionMetadata | null = null;
   let usageMetadataData = null;
   let workflowData: WorkflowEventMetadata | undefined;
+  let originalEventId: string | undefined;
 
   if (customMetadata) {
     customMetadata = {...customMetadata};
+    if (Object.hasOwn(customMetadata, EVENT_ID_CUSTOM_METADATA_KEY)) {
+      const rawEventId = customMetadata[EVENT_ID_CUSTOM_METADATA_KEY];
+      if (typeof rawEventId === 'string' && rawEventId.length > 0) {
+        originalEventId = rawEventId;
+      }
+      delete customMetadata[EVENT_ID_CUSTOM_METADATA_KEY];
+    }
     if (customMetadata._compaction) {
       compactionData = customMetadata._compaction as CompactionMetadata;
       delete customMetadata._compaction;
@@ -987,7 +1019,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
   };
 
   const event: ExtendedEvent = {
-    id: apiEventObj.name?.split('/').pop() || '',
+    id: originalEventId ?? (apiEventObj.name?.split('/').pop() || ''),
     invocationId: apiEventObj.invocationId || '',
     author: apiEventObj.author,
     actions: eventActions,
@@ -1014,7 +1046,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     event.isCompacted = true;
     event.startTime = compactionData.startTime;
     event.endTime = compactionData.endTime;
-    if (compactionData.endEventId !== undefined) {
+    if (typeof compactionData.endEventId === 'string') {
       event.endEventId = compactionData.endEventId;
     }
     event.compactedContent = compactionData.compactedContent;
