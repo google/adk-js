@@ -5,10 +5,12 @@
  */
 
 import {InputValidationError} from '@google/adk';
+import {createHash} from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {
+  buildK8sSecretName,
   createGkeDeploymentManifest,
   type CreateGkeDeploymentManifestOptions,
   deployToGke,
@@ -16,6 +18,11 @@ import {
   GKE_SERVICE_TYPES,
   type GkeServiceType,
 } from '../../src/cli/deploy/cli_deploy_gke.js';
+import {WITH_UI_WARNING_MESSAGE} from '../../src/cli/deploy/deploy_utils.js';
+import {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+} from '../../src/server/adk_api_server.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
 import {
   createTempDir,
@@ -43,6 +50,7 @@ vi.mock('node:child_process', () => ({
 
 vi.mock('node:fs/promises', () => {
   const mockFs = {
+    chmod: vi.fn().mockResolvedValue(undefined),
     cp: vi.fn().mockResolvedValue(undefined),
     mkdir: vi.fn().mockResolvedValue(undefined),
     rm: vi.fn().mockResolvedValue(undefined),
@@ -78,6 +86,70 @@ describe('GKE_SERVICE_TYPES', () => {
   it('lists the supported Kubernetes Service types in order', () => {
     const types: readonly GkeServiceType[] = GKE_SERVICE_TYPES;
     expect(types).toEqual(['ClusterIP', 'NodePort', 'LoadBalancer']);
+  });
+});
+
+describe('buildK8sSecretName', () => {
+  const k8sDnsLabelRe = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+  it('appends the suffix directly when the combined length is at most 63 characters', () => {
+    expect(buildK8sSecretName('gke-svc')).toBe('gke-svc-auth');
+    const maxDirect = 'a'.repeat(58);
+    expect(buildK8sSecretName(maxDirect)).toBe(`${maxDirect}-auth`);
+    expect(buildK8sSecretName(maxDirect)).toHaveLength(63);
+  });
+
+  it.each([59, 63])(
+    'truncates and appends a deterministic 8-char hash for %i-character service names',
+    (length) => {
+      const serviceName = 's'.repeat(length);
+      const first = buildK8sSecretName(serviceName);
+      const second = buildK8sSecretName(serviceName);
+
+      expect(first).toBe(second);
+      expect(first.length).toBeLessThanOrEqual(63);
+      expect(first).toMatch(k8sDnsLabelRe);
+      expect(first).toMatch(/-auth-[0-9a-f]{8}$/);
+    },
+  );
+
+  it('strips trailing hyphens from the truncated prefix before appending the suffix and hash', () => {
+    const serviceName = `${'a'.repeat(48)}-${'b'.repeat(14)}`;
+    expect(serviceName).toHaveLength(63);
+
+    const secretName = buildK8sSecretName(serviceName);
+    expect(secretName.length).toBeLessThanOrEqual(63);
+    expect(secretName).toMatch(k8sDnsLabelRe);
+    expect(secretName).not.toContain('--auth');
+  });
+
+  it('produces distinct Secret names for 63-character service names sharing a long prefix', () => {
+    const sharedPrefix = 'a'.repeat(62);
+    const first = buildK8sSecretName(`${sharedPrefix}1`);
+    const second = buildK8sSecretName(`${sharedPrefix}2`);
+
+    expect(first).not.toBe(second);
+    expect(first).toMatch(k8sDnsLabelRe);
+    expect(second).toMatch(k8sDnsLabelRe);
+  });
+
+  it('keeps -auth-a2a disjoint from -auth across sibling service names', () => {
+    expect(buildK8sSecretName('foo', '-auth-a2a')).not.toBe(
+      buildK8sSecretName('foo-a2a', '-auth'),
+    );
+  });
+
+  it.each([
+    '',
+    'no-hyphen',
+    '-UPPER',
+    '-trailing-',
+    '-bad_char',
+    `-${'a'.repeat(55)}`,
+  ])('rejects invalid suffix %j', (suffix) => {
+    expect(() => buildK8sSecretName('gke-svc', suffix)).toThrow(
+      /Invalid secret suffix/,
+    );
   });
 });
 
@@ -331,6 +403,242 @@ describe('createGkeDeploymentManifest', () => {
       ).toThrow(/Invalid imageName/);
     },
   );
+
+  it('emits an Opaque Secret and secretKeyRef env entries without plaintext tokens or token-derived annotations in Deployment', () => {
+    const apiToken = 'gke-api-secret-value';
+    const a2aToken = 'gke-a2a-secret-value';
+    const manifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      authToken: apiToken,
+      a2aAuthToken: a2aToken,
+    });
+
+    expect(manifest).toContain('apiVersion: v1\nkind: Secret');
+    expect(manifest).toContain('name: "gke-svc-auth"');
+    expect(manifest).toContain('type: Opaque');
+    expect(manifest).toContain(
+      `  ${AUTH_TOKEN_ENV_VAR}: ${JSON.stringify(Buffer.from(apiToken, 'utf-8').toString('base64'))}`,
+    );
+    expect(manifest).toContain(
+      `  ${A2A_AUTH_TOKEN_ENV_VAR}: ${JSON.stringify(Buffer.from(a2aToken, 'utf-8').toString('base64'))}`,
+    );
+
+    const deploymentDoc = manifest.split('---\n')[1] ?? '';
+    expect(deploymentDoc).toContain('kind: Deployment');
+    expect(deploymentDoc).not.toContain(apiToken);
+    expect(deploymentDoc).not.toContain(a2aToken);
+    expect(deploymentDoc).not.toContain('adk.google.com/auth-secret-sha256');
+    expect(deploymentDoc).not.toContain('annotations:');
+    expect(deploymentDoc).toContain(
+      `- name: ${AUTH_TOKEN_ENV_VAR}\n` +
+        '          valueFrom:\n' +
+        '            secretKeyRef:\n' +
+        '              name: "gke-svc-auth"\n' +
+        `              key: ${AUTH_TOKEN_ENV_VAR}`,
+    );
+    expect(deploymentDoc).toContain(
+      `- name: ${A2A_AUTH_TOKEN_ENV_VAR}\n` +
+        '          valueFrom:\n' +
+        '            secretKeyRef:\n' +
+        '              name: "gke-svc-auth"\n' +
+        `              key: ${A2A_AUTH_TOKEN_ENV_VAR}`,
+    );
+  });
+
+  it('does not expose any token-derived SHA-256 digest in Deployment or Pod metadata', () => {
+    const token = 'token-v1';
+    const manifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      authToken: token,
+    });
+
+    const deploymentDoc = manifest.split('---\n')[1] ?? '';
+    const tokenDigest = createHash('sha256').update(token).digest('hex');
+    const encodedEntriesDigest = createHash('sha256')
+      .update(
+        JSON.stringify([
+          [AUTH_TOKEN_ENV_VAR, Buffer.from(token, 'utf-8').toString('base64')],
+        ]),
+      )
+      .digest('hex');
+
+    expect(deploymentDoc).toContain('kind: Deployment');
+    expect(deploymentDoc).not.toContain('adk.google.com/auth-secret-sha256');
+    expect(deploymentDoc).not.toContain(tokenDigest);
+    expect(deploymentDoc).not.toContain(encodedEntriesDigest);
+  });
+
+  it('references authTokenSecretName without generating a Secret', () => {
+    const manifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      authTokenSecretName: 'operator-managed-secret',
+    });
+
+    expect(manifest).not.toContain('kind: Secret');
+    expect(manifest).not.toContain('adk.google.com/auth-secret-sha256');
+    expect(manifest).toContain(
+      `- name: ${AUTH_TOKEN_ENV_VAR}\n` +
+        '          valueFrom:\n' +
+        '            secretKeyRef:\n' +
+        '              name: "operator-managed-secret"\n' +
+        `              key: ${AUTH_TOKEN_ENV_VAR}`,
+    );
+  });
+
+  it('uses a separate -auth-a2a Secret when authTokenSecretName and a2aAuthToken are combined', () => {
+    const manifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      authTokenSecretName: 'operator-managed-secret',
+      a2aAuthToken: 'a2a-only-token',
+    });
+
+    expect(manifest).toContain('kind: Secret');
+    expect(manifest).toContain('name: "gke-svc-auth-a2a"');
+    expect(manifest).toContain(
+      'secretKeyRef:\n              name: "operator-managed-secret"\n              key: ADK_AUTH_TOKEN',
+    );
+    expect(manifest).toContain(
+      'secretKeyRef:\n              name: "gke-svc-auth-a2a"\n              key: ADK_A2A_AUTH_TOKEN',
+    );
+  });
+
+  it('rejects authTokenSecretName colliding with the generated -auth-a2a Secret name', () => {
+    expect(() =>
+      createGkeDeploymentManifest({
+        ...defaultManifestOptions,
+        authTokenSecretName: 'gke-svc-auth-a2a',
+        a2aAuthToken: 'a2a-only-token',
+      }),
+    ).toThrow(/collides with authTokenSecretName/);
+  });
+
+  it('emits a -auth Secret when only a2aAuthToken is provided', () => {
+    const manifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      a2aAuthToken: 'solo-a2a-token',
+    });
+
+    expect(manifest).toContain('kind: Secret');
+    expect(manifest).toContain('name: "gke-svc-auth"');
+    expect(manifest).toContain(
+      `  ${A2A_AUTH_TOKEN_ENV_VAR}: ${JSON.stringify(Buffer.from('solo-a2a-token', 'utf-8').toString('base64'))}`,
+    );
+    expect(manifest).not.toContain(AUTH_TOKEN_ENV_VAR);
+    expect(manifest).toContain(
+      'secretKeyRef:\n              name: "gke-svc-auth"\n              key: ADK_A2A_AUTH_TOKEN',
+    );
+  });
+
+  it.each([
+    {
+      label: 'authToken with internal whitespace',
+      overrides: {authToken: 'gke-secret with spaces'},
+      expectedFlag: '--auth_token',
+    },
+    {
+      label: 'authToken with newline',
+      overrides: {authToken: 'gke-secret\nbar'},
+      expectedFlag: '--auth_token',
+    },
+    {
+      label: 'authToken with null byte',
+      overrides: {authToken: 'gke-secret\x00bar'},
+      expectedFlag: '--auth_token',
+    },
+    {
+      label: 'authToken with non-ASCII character',
+      overrides: {authToken: 'gke-secret-café'},
+      expectedFlag: '--auth_token',
+    },
+    {
+      label: 'a2aAuthToken with internal whitespace',
+      overrides: {a2aAuthToken: 'gke-secret with spaces'},
+      expectedFlag: '--a2a_auth_token',
+    },
+    {
+      label: 'a2aAuthToken with control character',
+      overrides: {a2aAuthToken: 'gke-secret\x7fbar'},
+      expectedFlag: '--a2a_auth_token',
+    },
+    {
+      label: 'a2aAuthToken with non-ASCII character',
+      overrides: {a2aAuthToken: 'gke-secret-café'},
+      expectedFlag: '--a2a_auth_token',
+    },
+  ])(
+    'rejects $label without echoing the raw token',
+    ({overrides, expectedFlag}) => {
+      let errorMessage = '';
+      try {
+        createGkeDeploymentManifest({
+          ...defaultManifestOptions,
+          ...overrides,
+        });
+      } catch (error: unknown) {
+        if (error instanceof Error) {
+          errorMessage = error.message;
+        }
+      }
+
+      expect(errorMessage).toContain(`Invalid ${expectedFlag}`);
+      expect(errorMessage).not.toContain('gke-secret');
+    },
+  );
+
+  it('emits /health readinessProbe and livenessProbe when withUi is false and omits them when withUi is true', () => {
+    const apiManifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      withUi: false,
+    });
+    expect(apiManifest).toContain(
+      '        readinessProbe:\n          httpGet:\n            path: /health\n            port: 9090',
+    );
+    expect(apiManifest).toContain(
+      '        livenessProbe:\n          httpGet:\n            path: /health\n            port: 9090',
+    );
+
+    const webManifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      withUi: true,
+    });
+    expect(webManifest).not.toContain('readinessProbe');
+    expect(webManifest).not.toContain('livenessProbe');
+  });
+  it('emits /health startupProbe with generous cold-start budget when withUi is false and omits it when withUi is true', () => {
+    const apiManifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      withUi: false,
+    });
+    expect(apiManifest).toContain(
+      '        startupProbe:\n' +
+        '          httpGet:\n' +
+        '            path: /health\n' +
+        '            port: 9090\n' +
+        '          periodSeconds: 5\n' +
+        '          failureThreshold: 24',
+    );
+
+    const webManifest = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      withUi: true,
+    });
+    expect(webManifest).not.toContain('startupProbe');
+  });
+
+  it('trims surrounding whitespace from authToken and a2aAuthToken before base64-encoding Secret data', () => {
+    const trimmed = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      authToken: 'gke-trimmed-api',
+      a2aAuthToken: 'gke-trimmed-a2a',
+    });
+    const padded = createGkeDeploymentManifest({
+      ...defaultManifestOptions,
+      authToken: '  gke-trimmed-api  ',
+      a2aAuthToken: '  gke-trimmed-a2a  ',
+    });
+
+    expect(padded).toBe(trimmed);
+  });
 });
 
 describe('deployToGke', () => {
@@ -350,6 +658,7 @@ describe('deployToGke', () => {
     sessionServiceUri: 'memory://',
     artifactServiceUri: 'gs://gke-bucket',
     memoryServiceUri: 'rag://corpus-1',
+    allowUnauthenticated: true,
   };
 
   beforeEach(() => {
@@ -928,4 +1237,262 @@ describe('deployToGke', () => {
       expect(spawnMock).not.toHaveBeenCalled();
     },
   );
+
+  it('fails fast before gcloud config, staging, or building when no auth or allowUnauthenticated is configured', async () => {
+    await expect(
+      deployToGke({
+        ...defaultDeployOptions,
+        project: undefined,
+        tempFolder: undefined,
+        allowUnauthenticated: undefined,
+      }),
+    ).rejects.toThrow(/Refusing to deploy to GKE without API authentication/);
+
+    expect(execMock).not.toHaveBeenCalled();
+    expect(AgentLoader).not.toHaveBeenCalled();
+    expect(createTempDir).not.toHaveBeenCalled();
+    expect(fs.mkdir).not.toHaveBeenCalled();
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: 'empty authToken',
+      overrides: {authToken: ''},
+      expectedFlag: '--auth_token',
+      expectedReason: /token must not be empty or whitespace-only/,
+    },
+    {
+      label: 'whitespace-only authToken',
+      overrides: {authToken: '  \t '},
+      expectedFlag: '--auth_token',
+      expectedReason: /token must not be empty or whitespace-only/,
+    },
+    {
+      label: 'authToken with internal whitespace',
+      overrides: {authToken: 'gke-tok with spaces'},
+      expectedFlag: '--auth_token',
+      expectedReason: /printable non-whitespace ASCII/,
+    },
+    {
+      label: 'authToken with newline',
+      overrides: {authToken: 'gke-tok\nbar'},
+      expectedFlag: '--auth_token',
+      expectedReason: /newlines or control characters/,
+    },
+    {
+      label: 'authToken with null byte',
+      overrides: {authToken: 'gke-tok\x00bar'},
+      expectedFlag: '--auth_token',
+      expectedReason: /newlines or control characters/,
+    },
+    {
+      label: 'authToken with non-ASCII character',
+      overrides: {authToken: 'gke-tok-café'},
+      expectedFlag: '--auth_token',
+      expectedReason: /printable non-whitespace ASCII/,
+    },
+    {
+      label: 'empty a2aAuthToken',
+      overrides: {a2aAuthToken: ''},
+      expectedFlag: '--a2a_auth_token',
+      expectedReason: /token must not be empty or whitespace-only/,
+    },
+    {
+      label: 'whitespace-only a2aAuthToken',
+      overrides: {a2aAuthToken: '   '},
+      expectedFlag: '--a2a_auth_token',
+      expectedReason: /token must not be empty or whitespace-only/,
+    },
+    {
+      label: 'a2aAuthToken with internal whitespace',
+      overrides: {a2aAuthToken: 'gke-tok with spaces'},
+      expectedFlag: '--a2a_auth_token',
+      expectedReason: /printable non-whitespace ASCII/,
+    },
+    {
+      label: 'a2aAuthToken with control character',
+      overrides: {a2aAuthToken: 'gke-tok\x00bar'},
+      expectedFlag: '--a2a_auth_token',
+      expectedReason: /newlines or control characters/,
+    },
+    {
+      label: 'a2aAuthToken with non-ASCII character',
+      overrides: {a2aAuthToken: 'gke-tok-café'},
+      expectedFlag: '--a2a_auth_token',
+      expectedReason: /printable non-whitespace ASCII/,
+    },
+  ])(
+    'rejects $label immediately without echoing the raw token even when allowUnauthenticated is true',
+    async ({overrides, expectedFlag, expectedReason}) => {
+      let errorMessage = '';
+      try {
+        await deployToGke({
+          ...defaultDeployOptions,
+          tempFolder: undefined,
+          allowUnauthenticated: true,
+          ...overrides,
+        });
+      } catch (error: unknown) {
+        if (error instanceof Error) {
+          errorMessage = error.message;
+        }
+      }
+
+      expect(errorMessage).toContain(`Invalid ${expectedFlag}`);
+      expect(errorMessage).toMatch(expectedReason);
+      expect(errorMessage).not.toContain('gke-tok');
+
+      expect(execMock).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects specifying both authToken and authTokenSecretName before staging', async () => {
+    await expect(
+      deployToGke({
+        ...defaultDeployOptions,
+        tempFolder: undefined,
+        allowUnauthenticated: undefined,
+        authToken: 'tok-1',
+        authTokenSecretName: 'existing-secret',
+      }),
+    ).rejects.toThrow(
+      /Cannot specify both --auth_token and --auth_token_secret_name/,
+    );
+
+    expect(createTempDir).not.toHaveBeenCalled();
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['', 'UPPER_SECRET', '-bad', 'bad..secret', 'a'.repeat(254)])(
+    'rejects invalid authTokenSecretName %j before staging',
+    async (authTokenSecretName) => {
+      await expect(
+        deployToGke({
+          ...defaultDeployOptions,
+          tempFolder: undefined,
+          allowUnauthenticated: undefined,
+          authTokenSecretName,
+        }),
+      ).rejects.toThrow(/Invalid authTokenSecretName/);
+
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('writes deployment.yaml with mode 0o600 and embeds authToken only in a Secret, never the Dockerfile', async () => {
+    const warnSpy = vi.spyOn(AdkLogger.prototype, 'warn');
+    const apiToken = 'gke-deploy-token';
+
+    await deployToGke({
+      ...defaultDeployOptions,
+      allowUnauthenticated: undefined,
+      a2a: true,
+      authToken: apiToken,
+      enableDevRoutes: true,
+    });
+
+    const dockerfileSaveCall = (saveToFile as Mock).mock.calls.find(
+      (call) => call[0] === path.join('/tmp/gke-deploy-test', 'Dockerfile'),
+    );
+    const dockerfile = String(dockerfileSaveCall?.[1] ?? '');
+    expect(dockerfile).not.toContain(apiToken);
+    expect(dockerfile).not.toContain('--allow_unauthenticated_api');
+    expect(dockerfile).toContain('--enable_dev_routes');
+
+    const deploymentYamlPath = path.join(
+      '/tmp/gke-deploy-test',
+      'deployment.yaml',
+    );
+    expect(saveToFile).toHaveBeenCalledWith(
+      deploymentYamlPath,
+      expect.stringContaining('kind: Secret'),
+      {mode: 0o600},
+    );
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining('WITHOUT authentication'),
+    );
+  });
+
+  it('deploys with authTokenSecretName without emitting a Secret or A2A warning', async () => {
+    const warnSpy = vi.spyOn(AdkLogger.prototype, 'warn');
+
+    await deployToGke({
+      ...defaultDeployOptions,
+      allowUnauthenticated: undefined,
+      a2a: true,
+      authTokenSecretName: 'existing-k8s-secret',
+    });
+
+    const deploymentYamlPath = path.join(
+      '/tmp/gke-deploy-test',
+      'deployment.yaml',
+    );
+    const manifestCall = (saveToFile as Mock).mock.calls.find(
+      (call) => call[0] === deploymentYamlPath,
+    );
+    const manifest = String(manifestCall?.[1] ?? '');
+    expect(manifest).not.toContain('kind: Secret');
+    expect(manifest).toContain('name: "existing-k8s-secret"');
+    expect(manifestCall?.[2]).toEqual({mode: 0o600});
+    expect(warnSpy).not.toHaveBeenCalledWith(
+      expect.stringContaining('WITHOUT authentication'),
+    );
+  });
+
+  it('emits the shared Web UI warning via logger when withUi is true', async () => {
+    const warnSpy = vi.spyOn(AdkLogger.prototype, 'warn');
+
+    await deployToGke({...defaultDeployOptions, withUi: true});
+
+    expect(warnSpy).toHaveBeenCalledWith(WITH_UI_WARNING_MESSAGE);
+  });
+
+  it.each([
+    {label: 'authToken', overrides: {authToken: 'gke-api-token'}},
+    {
+      label: 'authTokenSecretName',
+      overrides: {authTokenSecretName: 'existing-k8s-secret'},
+    },
+  ])(
+    'rejects combining --allow_unauthenticated_api with $label before staging',
+    async ({overrides}) => {
+      await expect(
+        deployToGke({
+          ...defaultDeployOptions,
+          tempFolder: undefined,
+          allowUnauthenticated: true,
+          ...overrides,
+        }),
+      ).rejects.toThrow(
+        /Cannot combine --allow_unauthenticated_api with --auth_token or --auth_token_secret_name/,
+      );
+
+      expect(execMock).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('creates tempFolder with 0o700 permissions and logs rollout restart guidance when auth Secrets are configured', async () => {
+    const infoSpy = vi.spyOn(AdkLogger.prototype, 'info');
+
+    await deployToGke({
+      ...defaultDeployOptions,
+      allowUnauthenticated: undefined,
+      authToken: 'gke-api-token',
+    });
+
+    expect(fs.mkdir).toHaveBeenCalledWith('/tmp/gke-deploy-test', {
+      recursive: true,
+      mode: 0o700,
+    });
+    expect(fs.chmod).toHaveBeenCalledWith('/tmp/gke-deploy-test', 0o700);
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('kubectl rollout restart deployment/gke-svc'),
+    );
+  });
 });

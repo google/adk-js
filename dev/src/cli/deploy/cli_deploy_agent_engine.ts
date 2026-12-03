@@ -18,16 +18,22 @@ import {
 } from '@google/adk';
 import dotenv from 'dotenv';
 
+import {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+} from '../../server/adk_api_server.js';
 import {AgentLoader} from '../../utils/agent_loader.js';
 import {createTempDir, isFile, isFolderExists} from '../../utils/file_utils.js';
 import {
   assertSafeDockerfileToken,
+  assertValidDeployAuthToken,
   BaseDeployOptions,
   copyAgentFiles,
   createDockerFile,
   createPackageJson,
   resolveDefaultFromGcloudConfig,
   spawnAsync,
+  warnIfWithUi,
 } from './deploy_utils.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
@@ -129,27 +135,35 @@ async function readAgentDotenv(
   try {
     const content = await fs.readFile(envFilePath, 'utf-8');
     console.info(`Reading environment variables from ${envFilePath}`);
-    return dotenv.parse(content);
+    const parsed = dotenv.parse(content);
+    const result: Record<string, string> = Object.create(null);
+    for (const [key, value] of Object.entries(parsed)) {
+      result[key] = value;
+    }
+    return result;
   } catch (e: unknown) {
     if ((e as {code?: string}).code === 'ENOENT') {
-      return {};
+      return Object.create(null);
     }
     throw e;
   }
 }
 
 function normalizeEnvMap(env?: DeploymentEnv): Record<string, string> {
+  const result: Record<string, string> = Object.create(null);
   if (!env) {
-    return {};
+    return result;
   }
   if (Array.isArray(env)) {
-    const result: Record<string, string> = {};
     for (const entry of env) {
       result[entry.name] = entry.value;
     }
     return result;
   }
-  return {...env};
+  for (const [key, value] of Object.entries(env)) {
+    result[key] = value;
+  }
+  return result;
 }
 
 interface ResolveDeploymentEnvParams {
@@ -184,10 +198,15 @@ interface ResolvedDeploymentEnv {
 function resolveDeploymentEnv(
   params: ResolveDeploymentEnvParams,
 ): ResolvedDeploymentEnv {
-  const envVars = {
-    ...params.dotenvVars,
-    ...normalizeEnvMap(params.callerEnv),
-  };
+  const envVars: Record<string, string> = Object.create(null);
+  for (const [key, value] of Object.entries(params.dotenvVars)) {
+    envVars[key] = value;
+  }
+  for (const [key, value] of Object.entries(
+    normalizeEnvMap(params.callerEnv),
+  )) {
+    envVars[key] = value;
+  }
 
   for (const name of Object.keys(envVars)) {
     if (PLATFORM_INJECTED_ENV_VARS.has(name)) {
@@ -331,17 +350,40 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       : undefined;
   const isUpdate = reasoningEngineName !== undefined;
 
-  const agentLoader = new AgentLoader(
-    options.agentPath,
-    options.agentFileLoadOptions,
-  );
-
   const {env, otelToCloud} = resolveDeploymentEnv({
     dotenvVars,
     callerEnv: options.env,
     otelToCloud: Boolean(options.otelToCloud),
     envFilePath,
   });
+
+  // AdkApiServer passes any non-empty ADK_AUTH_TOKEN / ADK_A2A_AUTH_TOKEN env
+  // value to bearerTokenAuthenticator at startup, so fail fast before building.
+  const authTokenEntry = env.find((entry) => entry.name === AUTH_TOKEN_ENV_VAR);
+  if (authTokenEntry && authTokenEntry.value !== '') {
+    assertValidDeployAuthToken(authTokenEntry.value, AUTH_TOKEN_ENV_VAR);
+  }
+  const a2aAuthTokenEntry = env.find(
+    (entry) => entry.name === A2A_AUTH_TOKEN_ENV_VAR,
+  );
+  if (a2aAuthTokenEntry && a2aAuthTokenEntry.value !== '') {
+    assertValidDeployAuthToken(a2aAuthTokenEntry.value, A2A_AUTH_TOKEN_ENV_VAR);
+  }
+
+  const hasConfiguredAuthToken =
+    authTokenEntry !== undefined && authTokenEntry.value !== '';
+  if (hasConfiguredAuthToken && options.allowUnauthenticated === true) {
+    throw new Error(
+      `Cannot combine --allow_unauthenticated_api with ${AUTH_TOKEN_ENV_VAR}.`,
+    );
+  }
+
+  const agentLoader = new AgentLoader(
+    options.agentPath,
+    options.agentFileLoadOptions,
+  );
+
+  warnIfWithUi(options.withUi);
 
   console.info('Starting deployment to Agent Engine...');
 
@@ -377,6 +419,9 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       a2a: options.a2a,
       agentFileLoadOptions: options.agentFileLoadOptions,
       adkVersion: options.adkVersion,
+      allowUnauthenticated:
+        !hasConfiguredAuthToken && (options.allowUnauthenticated ?? true),
+      enableDevRoutes: options.enableDevRoutes,
     });
 
     const imageTag = `${options.region}-docker.pkg.dev/${options.project}/${options.repository}/agent-engine-${appName}:latest`;

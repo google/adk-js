@@ -307,6 +307,14 @@ describe('CLI Entrypoint', () => {
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.INFO);
     });
 
+    it.each(['constructor', '__proto__', 'toString'])(
+      'falls back to INFO for Object.prototype property --log_level %s',
+      async (levelName) => {
+        await parse(['web', '--log_level', levelName]);
+        expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.INFO);
+      },
+    );
+
     it('should pass options to AdkApiServer', async () => {
       await parse([
         'web',
@@ -738,6 +746,29 @@ describe('CLI Entrypoint', () => {
         memoryServiceUri: 'rag://my-corpus',
       });
     });
+
+    it.each(['--allow-unauthenticated', '--no-allow-unauthenticated'])(
+      'passes %s through to extraGcloudArgs while consuming ADK auth flags',
+      async (gcloudIamFlag) => {
+        await parse([
+          'deploy',
+          'cloud_run',
+          './my-agent-path',
+          '--auth_token=api-tok',
+          '--auth_token_secret=my-sec:1',
+          '--allow_unauthenticated_api',
+          gcloudIamFlag,
+        ]);
+
+        const args = (deployToCloudRun as Mock).mock.calls[0][0];
+        expect(args).toMatchObject({
+          authToken: 'api-tok',
+          authTokenSecret: 'my-sec:1',
+          allowUnauthenticated: true,
+          extraGcloudArgs: [gcloudIamFlag],
+        });
+      },
+    );
   });
 
   describe('command: deploy agent_engine', () => {
@@ -903,6 +934,92 @@ describe('CLI Entrypoint', () => {
         memoryServiceUri: 'rag://my-corpus',
       });
     });
+
+    it.each([
+      {
+        label: 'agent_engine with --auth_token=<secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth_token=super-secret-ae-token',
+        ],
+        expectedFlag: '--auth_token',
+      },
+      {
+        label: 'agent_engine with --auth-token <secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth-token',
+          'super-secret-ae-token',
+        ],
+        expectedFlag: '--auth-token',
+      },
+      {
+        label: 'agent_engine with --a2a_auth_token=<secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--a2a_auth_token=super-secret-ae-token',
+        ],
+        expectedFlag: '--a2a_auth_token',
+      },
+      {
+        label: 'agent_engine with --auth_token_secret',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth_token_secret=my-secret:1',
+        ],
+        expectedFlag: '--auth_token_secret',
+      },
+      {
+        label: 'agent_engine with --allow_unauthenticated_api',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--allow_unauthenticated_api',
+        ],
+        expectedFlag: '--allow_unauthenticated_api',
+      },
+      {
+        label: 'reasoning_engine with --auth_token=<secret>',
+        args: [
+          'deploy',
+          'reasoning_engine',
+          './my-agent-path',
+          '--auth_token=super-secret-ae-token',
+        ],
+        expectedFlag: '--auth_token',
+      },
+    ])(
+      'rejects unsupported auth option on $label without calling deployToAgentEngine or echoing the token',
+      async ({args, expectedFlag}) => {
+        const errorSpy = vi
+          .spyOn(AdkLogger.prototype, 'error')
+          .mockImplementation(() => {});
+        const originalExitCode = process.exitCode;
+        try {
+          await parse(args);
+
+          expect(deployToAgentEngine).not.toHaveBeenCalled();
+          expect(process.exitCode).toBe(1);
+          const errorText = errorSpy.mock.calls.flat().join(' ');
+          expect(errorText).toContain(`Unsupported option ${expectedFlag}`);
+          expect(errorText).toContain('ADK_AUTH_TOKEN');
+          expect(errorText).toContain('.env');
+          expect(errorText).not.toContain('super-secret-ae-token');
+        } finally {
+          process.exitCode = originalExitCode;
+          errorSpy.mockRestore();
+        }
+      },
+    );
   });
 
   describe('command: deploy gke', () => {
@@ -3646,8 +3763,11 @@ describe('CLI Entrypoint', () => {
         'a2a_auth_token',
         'adk_version',
         'allow_origins',
+        'allow_unauthenticated_api',
         'app_name',
         'artifact_service_uri',
+        'auth_token',
+        'auth_token_secret',
         'bundle',
         'compile',
         'file_type',
@@ -3703,6 +3823,11 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'cr-token',
+        '--auth_token',
+        'cr-api-token',
+        '--auth_token_secret',
+        'cr-secret:1',
+        '--allow_unauthenticated_api',
       ]);
 
       expect(vi.mocked(deployToCloudRun)).toHaveBeenCalledWith({
@@ -3729,6 +3854,9 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'cr-token',
+        authToken: 'cr-api-token',
+        authTokenSecret: 'cr-secret:1',
+        allowUnauthenticated: true,
         extraGcloudArgs: [],
       });
     });
@@ -3851,10 +3979,14 @@ describe('CLI Entrypoint', () => {
       const gkeCmd = deployCmd?.commands.find((c) => c.name() === 'gke');
       expect(getOptionAttributes(gkeCmd)).toEqual([
         'a2a',
+        'a2a_auth_token',
         'adk_version',
         'allow_origins',
+        'allow_unauthenticated_api',
         'app_name',
         'artifact_service_uri',
+        'auth_token',
+        'auth_token_secret_name',
         'bundle',
         'cluster_name',
         'compile',
@@ -3914,6 +4046,13 @@ describe('CLI Entrypoint', () => {
         '--file_type',
         'cjs',
         '--a2a',
+        '--a2a_auth_token',
+        'gke-a2a-token',
+        '--auth_token',
+        'gke-api-token',
+        '--auth_token_secret_name',
+        'gke-existing-secret',
+        '--allow_unauthenticated_api',
       ]);
 
       expect(vi.mocked(deployToGke)).toHaveBeenCalledWith({
@@ -3941,7 +4080,91 @@ describe('CLI Entrypoint', () => {
           moduleType: 'cjs',
         },
         a2a: true,
+        a2aAuthToken: 'gke-a2a-token',
+        authToken: 'gke-api-token',
+        authTokenSecretName: 'gke-existing-secret',
+        allowUnauthenticated: true,
       });
+    });
+
+    it('keeps evalCasesByEvalSetId null-prototype when an eval set has evalSetId __proto__', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-cli-eval-proto-'),
+      );
+      const agentDir = path.join(tempDir, 'evalApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, 'agent.js'),
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class EvalAgent extends BaseAgent {`,
+          `  constructor() { super({name: 'evalAgent'}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    yield createEvent({invocationId: ctx.invocationId, author: this.name, content: {role: 'model', parts: [{text: 'pong'}]}});`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new EvalAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+
+      const evalSetsManager = {
+        getEvalSet: vi.fn().mockResolvedValue({
+          evalSetId: '__proto__',
+          evalCases: [
+            {
+              evalId: 'case1',
+              conversation: [
+                {
+                  invocationId: 'inv-1',
+                  userContent: {role: 'user', parts: [{text: 'ping'}]},
+                  finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+                  creationTimestamp: 1,
+                },
+              ],
+            },
+          ],
+        }),
+        createEvalSet: vi.fn(),
+        listEvalSets: vi.fn(),
+        getEvalCase: vi.fn(),
+        addEvalCase: vi.fn(),
+        updateEvalCase: vi.fn(),
+        deleteEvalCase: vi.fn(),
+      };
+      const evalSetResultsManager = {
+        saveEvalSetResult: vi.fn(),
+        getEvalSetResult: vi.fn(),
+        listEvalSetResults: vi.fn(),
+      };
+      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+        evalSetsManager,
+        evalSetResultsManager,
+      });
+
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation(() => true);
+
+      try {
+        await parse([
+          'eval',
+          agentDir,
+          'protoSet',
+          '--eval_storage_uri',
+          'gs://eval-proto-bucket',
+        ]);
+
+        expect(process.exitCode).toBeUndefined();
+        expect(runEvalsCalls).toHaveBeenCalledTimes(1);
+        const passedMap = runEvalsCalls.mock.calls[0]?.[0];
+        expect(Object.getPrototypeOf(passedMap)).toBeNull();
+        expect(Object.hasOwn(passedMap, '__proto__')).toBe(true);
+      } finally {
+        stdoutSpy.mockRestore();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
     });
   });
 });

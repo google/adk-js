@@ -13,6 +13,11 @@ import {
   deployToAgentEngine,
   DeployToAgentEngineOptions,
 } from '../../src/cli/deploy/cli_deploy_agent_engine.js';
+import {WITH_UI_WARNING_MESSAGE} from '../../src/cli/deploy/deploy_utils.js';
+import {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+} from '../../src/server/adk_api_server.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
 import {
   createTempDir,
@@ -1298,6 +1303,181 @@ describe('deployToAgentEngine', () => {
         'spec.deployment_spec.secret_env',
       );
       expect(getDockerfileContent()).toContain('--otel_to_cloud');
+    });
+
+    it('includes --allow_unauthenticated_api in the Dockerfile by default', async () => {
+      await deployToAgentEngine(defaultOptions);
+
+      expect(getDockerfileContent()).toContain('--allow_unauthenticated_api');
+    });
+
+    it('omits --allow_unauthenticated_api when ADK_AUTH_TOKEN is set in .env', async () => {
+      await writeDotenv(`${AUTH_TOKEN_ENV_VAR}=agent-engine-token\n`);
+
+      await deployToAgentEngine(defaultOptions);
+
+      expect(getDockerfileContent()).not.toContain(
+        '--allow_unauthenticated_api',
+      );
+      expect(getCreatedEnv()).toEqual([
+        {name: AUTH_TOKEN_ENV_VAR, value: 'agent-engine-token'},
+      ]);
+    });
+
+    it('omits --allow_unauthenticated_api when ADK_AUTH_TOKEN is set in options.env', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: {[AUTH_TOKEN_ENV_VAR]: 'caller-auth-token'},
+      });
+
+      expect(getDockerfileContent()).not.toContain(
+        '--allow_unauthenticated_api',
+      );
+      expect(getCreatedEnv()).toEqual([
+        {name: AUTH_TOKEN_ENV_VAR, value: 'caller-auth-token'},
+      ]);
+    });
+
+    it('keeps --allow_unauthenticated_api when ADK_AUTH_TOKEN in .env is empty', async () => {
+      await writeDotenv(`${AUTH_TOKEN_ENV_VAR}=\n`);
+
+      await deployToAgentEngine(defaultOptions);
+
+      expect(getDockerfileContent()).toContain('--allow_unauthenticated_api');
+    });
+
+    it.each([
+      {
+        label: 'whitespace-only ADK_AUTH_TOKEN',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: '   ',
+      },
+      {
+        label: 'ADK_AUTH_TOKEN with internal space',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok with spaces',
+      },
+      {
+        label: 'ADK_AUTH_TOKEN with newline',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok\nEXTRA=1',
+      },
+      {
+        label: 'ADK_AUTH_TOKEN with non-ASCII character',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok-café',
+      },
+      {
+        label: 'whitespace-only ADK_A2A_AUTH_TOKEN',
+        envVar: A2A_AUTH_TOKEN_ENV_VAR,
+        value: ' \t ',
+      },
+      {
+        label: 'ADK_A2A_AUTH_TOKEN with control character',
+        envVar: A2A_AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok\x00tail',
+      },
+    ])(
+      'rejects invalid $label in options.env before staging without echoing the raw token',
+      async ({envVar, value}) => {
+        let errorMessage = '';
+        try {
+          await deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: undefined,
+            env: {[envVar]: value},
+          });
+        } catch (error: unknown) {
+          if (error instanceof Error) {
+            errorMessage = error.message;
+          }
+        }
+
+        expect(errorMessage).toContain(`Invalid ${envVar}`);
+        expect(errorMessage).not.toContain('ae-tok');
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects whitespace-only ADK_AUTH_TOKEN in .env before staging', async () => {
+      await writeDotenv(`${AUTH_TOKEN_ENV_VAR}="   "\n`);
+
+      await expect(
+        deployToAgentEngine({...defaultOptions, tempFolder: undefined}),
+      ).rejects.toThrow(`Invalid ${AUTH_TOKEN_ENV_VAR}`);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(mockCreateInternal).not.toHaveBeenCalled();
+    });
+
+    it('honors an explicit allowUnauthenticated override even without ADK_AUTH_TOKEN', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        allowUnauthenticated: false,
+        enableDevRoutes: true,
+      });
+
+      const dockerfile = getDockerfileContent();
+      expect(dockerfile).not.toContain('--allow_unauthenticated_api');
+      expect(dockerfile).toContain('--enable_dev_routes');
+    });
+
+    it('rejects combining allowUnauthenticated with ADK_AUTH_TOKEN before staging', async () => {
+      await expect(
+        deployToAgentEngine({
+          ...defaultOptions,
+          tempFolder: undefined,
+          allowUnauthenticated: true,
+          env: {[AUTH_TOKEN_ENV_VAR]: 'caller-auth-token'},
+        }),
+      ).rejects.toThrow(
+        /Cannot combine --allow_unauthenticated_api with ADK_AUTH_TOKEN/,
+      );
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(mockCreateInternal).not.toHaveBeenCalled();
+    });
+
+    it('warns when deploying with the Web UI enabled', async () => {
+      await deployToAgentEngine({...defaultOptions, withUi: true});
+
+      expect(console.warn).toHaveBeenCalledWith(WITH_UI_WARNING_MESSAGE);
+    });
+
+    it('preserves __proto__ as an ordinary env entry without dropping it for array and record env inputs', async () => {
+      const recordWithProto: Record<string, string> = JSON.parse(
+        '{"__proto__":"from-record","SAFE_VAR":"ok"}',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: recordWithProto,
+      });
+      expect(getCreatedEnv()).toEqual([
+        {name: '__proto__', value: 'from-record'},
+        {name: 'SAFE_VAR', value: 'ok'},
+      ]);
+
+      mockCreateInternal.mockClear();
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: [
+          {name: '__proto__', value: 'from-array'},
+          {name: 'ARRAY_VAR', value: 'yes'},
+        ],
+      });
+      expect(getCreatedEnv()).toEqual([
+        {name: '__proto__', value: 'from-array'},
+        {name: 'ARRAY_VAR', value: 'yes'},
+      ]);
     });
   });
 
