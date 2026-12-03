@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Content} from '@google/genai';
+import type {Blob, Content} from '@google/genai';
 
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
@@ -36,6 +36,25 @@ export interface WorkflowInstructionScope {
 }
 
 /**
+ * Stores an audio chunk cached for live streaming.
+ *
+ * Currently unconsumed by built-in flows until a live audio cache manager is
+ * wired; callers may attach entries to {@link InvocationContext.inputRealtimeCache}
+ * or {@link InvocationContext.outputRealtimeCache}.
+ */
+export interface RealtimeCacheEntry {
+  /** The role that created this audio chunk, typically `'user'` or `'model'`. */
+  role: string;
+  /** The audio data chunk. */
+  data: Blob;
+  /**
+   * Timestamp when the audio chunk was received, in Unix epoch milliseconds
+   * (matching {@link Event.timestamp}).
+   */
+  timestamp: number;
+}
+
+/**
  * The parameters for creating an invocation context.
  */
 export interface InvocationContextParams {
@@ -50,6 +69,16 @@ export interface InvocationContextParams {
   session: Session;
   endInvocation?: boolean;
   transcriptionCache?: TranscriptionEntry[];
+  /**
+   * Optional buffer for incoming live audio chunks; currently unconsumed by
+   * built-in flows until a live audio cache manager is wired.
+   */
+  inputRealtimeCache?: RealtimeCacheEntry[];
+  /**
+   * Optional buffer for outgoing live audio chunks; currently unconsumed by
+   * built-in flows until a live audio cache manager is wired.
+   */
+  outputRealtimeCache?: RealtimeCacheEntry[];
   runConfig?: RunConfig;
   activeStreamingTools?: Record<string, ActiveStreamingTool>;
   pluginManager: PluginManager;
@@ -232,6 +261,24 @@ export class InvocationContext {
   transcriptionCache?: TranscriptionEntry[];
 
   /**
+   * Optional buffer for incoming live audio chunks.
+   *
+   * Currently unconsumed by built-in flows until a live audio cache manager is
+   * wired; propagated across {@link InvocationContext.clone} and child agent
+   * contexts.
+   */
+  inputRealtimeCache?: RealtimeCacheEntry[];
+
+  /**
+   * Optional buffer for outgoing live audio chunks.
+   *
+   * Currently unconsumed by built-in flows until a live audio cache manager is
+   * wired; propagated across {@link InvocationContext.clone} and child agent
+   * contexts.
+   */
+  outputRealtimeCache?: RealtimeCacheEntry[];
+
+  /**
    * Configurations for live agents under this invocation.
    */
   runConfig?: RunConfig;
@@ -319,6 +366,8 @@ export class InvocationContext {
     this.session = params.session;
     this.endInvocation = params.endInvocation || false;
     this.transcriptionCache = params.transcriptionCache;
+    this.inputRealtimeCache = params.inputRealtimeCache;
+    this.outputRealtimeCache = params.outputRealtimeCache;
     this.runConfig = params.runConfig;
     this.activeStreamingTools = params.activeStreamingTools;
     this.pluginManager = params.pluginManager;

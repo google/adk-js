@@ -11,7 +11,7 @@ import {
   ListSkillsTool,
   LoadSkillResourceTool,
   LoadSkillTool,
-  MCPTool,
+  McpTool,
   RemoteA2AAgent,
   RunSkillInlineScriptTool,
   RunSkillScriptTool,
@@ -105,7 +105,7 @@ export function getToolOrigin({
   toolArgs?: Record<string, unknown>;
   toolContext?: ToolOriginContext;
 }): string {
-  if (tool instanceof MCPTool || tool instanceof WebMCPTool) {
+  if (tool instanceof McpTool || tool instanceof WebMCPTool) {
     return 'MCP';
   }
   // ADK TS has no TransferToAgentTool class: transfers are a FunctionTool

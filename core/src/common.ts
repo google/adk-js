@@ -33,6 +33,7 @@ export {
 } from './agents/invocation_context.js';
 export type {
   InvocationContextParams,
+  RealtimeCacheEntry,
   WorkflowInstructionScope,
 } from './agents/invocation_context.js';
 export {

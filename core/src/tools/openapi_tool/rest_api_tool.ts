@@ -11,6 +11,11 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {experimental} from '../../utils/experimental.js';
 import {openApiSchemaToGeminiSchema} from '../../utils/gemini_schema_util.js';
+import {
+  sanitizeHeaderValue,
+  setHeaderCaseInsensitive,
+} from '../../utils/http_header_utils.js';
+import {version} from '../../version.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
 import {applyCredential} from './auth/auth_helpers.js';
 import {
@@ -189,6 +194,7 @@ export class RestApiTool extends BaseTool {
       this.endpoint,
       this.operationParser.getParameters(),
       args,
+      this.name,
     );
 
     // Handle body
@@ -213,7 +219,7 @@ export class RestApiTool extends BaseTool {
     if (this.headerProvider) {
       const providerHeaders = this.headerProvider(context);
       for (const [key, value] of Object.entries(providerHeaders ?? {})) {
-        setOwnProperty(headers, key, value);
+        setHeaderCaseInsensitive(headers, key, value);
       }
     }
 
@@ -221,7 +227,11 @@ export class RestApiTool extends BaseTool {
       (header) => header.toLowerCase() === 'cookie',
     );
     if (Object.keys(cookies).length > 0 && !hasCookieHeader) {
-      headers['Cookie'] = serializeCookieHeader(cookies);
+      setHeaderCaseInsensitive(
+        headers,
+        'Cookie',
+        serializeCookieHeader(cookies),
+      );
     }
 
     // The reference issues the request OUTSIDE its try (`rest_api_tool.py:465`),
@@ -375,12 +385,32 @@ function setOwnProperty<T>(
   });
 }
 
+/**
+ * Builds the URL, headers, body, and cookies for a REST API call.
+ *
+ * When `toolName` is supplied, a default `User-Agent` header
+ * (`google-adk/<version> (tool: <toolName>)`, or `google-adk/<version>` if
+ * `toolName` has no valid header characters after sanitization) is initialized
+ * before applying header parameters so explicit OpenAPI `User-Agent` headers
+ * override it.
+ *
+ * @throws {InputValidationError} If a header parameter name or value contains
+ *   invalid characters.
+ */
 export function prepareRequestParams(
   endpoint: OperationEndpoint,
   parameters: ApiParameter[],
   args: Record<string, unknown>,
+  toolName?: string,
 ): PreparedParams {
   const headers: Record<string, string> = {};
+  if (toolName !== undefined) {
+    const sanitizedToolName = sanitizeHeaderValue(toolName).trim();
+    const userAgent = sanitizedToolName
+      ? `google-adk/${version} (tool: ${sanitizedToolName})`
+      : `google-adk/${version}`;
+    setHeaderCaseInsensitive(headers, 'User-Agent', userAgent);
+  }
   const queryParams = new URLSearchParams();
   const cookies: Record<string, string> = {};
   let body: unknown = undefined;
@@ -413,7 +443,11 @@ export function prepareRequestParams(
       }
     } else if (location === 'header') {
       if (argValue !== undefined && argValue !== null) {
-        setOwnProperty(headers, originalName, toParamString(argValue));
+        setHeaderCaseInsensitive(
+          headers,
+          originalName,
+          toParamString(argValue),
+        );
       }
     } else if (location === 'cookie') {
       if (argValue !== undefined && argValue !== null) {
@@ -530,7 +564,7 @@ export function prepareRequestBody(
     const mimeType = Object.keys(content)[0];
     if (mimeType && finalData !== undefined) {
       if (mimeType === 'application/json' || mimeType.endsWith('+json')) {
-        headers['Content-Type'] = mimeType;
+        setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return typeof finalData === 'string'
           ? finalData
           : JSON.stringify(finalData);
@@ -548,16 +582,16 @@ export function prepareRequestBody(
         }
         return formData;
       } else if (mimeType === 'application/octet-stream') {
-        headers['Content-Type'] = mimeType;
+        setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return isRawBody(finalData) ? finalData : String(finalData);
       } else if (mimeType === 'text/plain') {
-        headers['Content-Type'] = mimeType;
+        setHeaderCaseInsensitive(headers, 'Content-Type', mimeType);
         return String(finalData);
       }
     }
   } else if (finalData !== undefined) {
     // Fallback to JSON if no requestBody content specified but data exists
-    headers['Content-Type'] = 'application/json';
+    setHeaderCaseInsensitive(headers, 'Content-Type', 'application/json');
     return typeof finalData === 'string'
       ? finalData
       : JSON.stringify(finalData);

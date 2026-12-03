@@ -16,9 +16,12 @@ import {
   AuthScheme,
   OpenIdConnectWithConfig,
 } from '../../../auth/auth_schemes.js';
-import {InputValidationError} from '../../../errors/input_validation_error.js';
 import {camelCaseKeys} from '../../../utils/case_utils.js';
 import {formatError} from '../../../utils/error_utils.js';
+import {
+  assertSafeHeaderName,
+  setHeaderCaseInsensitive,
+} from '../../../utils/http_header_utils.js';
 import {assertSafeOutboundUrl} from '../../../utils/resource_name_validation.js';
 import {ApiParameter} from '../openapi_spec_parser/operation_parser.js';
 
@@ -52,11 +55,6 @@ export interface OpenIdConfig {
 
 /** Locations an OpenAPI API key may travel in. */
 const API_KEY_LOCATIONS = ['header', 'query', 'cookie'] as const;
-
-/** RFC 9110 HTTP field-name token grammar. */
-const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-
-const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Deadline for the OpenID Connect discovery request, in milliseconds. */
 const OPENID_FETCH_TIMEOUT_MS = 10_000;
@@ -144,30 +142,21 @@ const OpenIdConnectConfigSchema = z.looseObject({
 
 const JsonObjectSchema = z.record(z.string(), z.unknown());
 
-function assertSafeHeaderName(name: string): void {
-  if (
-    typeof name !== 'string' ||
-    name.length === 0 ||
-    !HTTP_HEADER_NAME_RE.test(name) ||
-    PROTOTYPE_KEYS.has(name)
-  ) {
-    throw new InputValidationError('Invalid HTTP header name.');
-  }
-}
-
 /**
  * Applies the given credential to the request headers and URL.
  *
- * An HTTP credential that carries no usable token throws, so the caller never
- * sends an unauthenticated request in place of an authenticated one.
+ * Header names are matched case-insensitively so credential headers replace
+ * any differently cased header already present. An HTTP credential that carries
+ * no usable token throws, so the caller never sends an unauthenticated request
+ * in place of an authenticated one.
  *
  * @param url The target URL.
  * @param headers The request headers.
  * @param credential The auth credential.
  * @param authScheme The auth scheme from OpenAPI spec.
  * @returns The updated URL (if modified by query params).
- * @throws {InputValidationError} If an API key header name is invalid or uses a
- *   prototype key.
+ * @throws {InputValidationError} If a header name or value is invalid or uses
+ *   a prototype key.
  * @throws {Error} If an HTTP credential holds basic credentials, or holds no
  *   credentials at all.
  */
@@ -191,18 +180,13 @@ export function applyCredential(
 
     if (inLocation === 'header') {
       assertSafeHeaderName(name);
-      Object.defineProperty(headers, name, {
-        value: credential.apiKey,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      setHeaderCaseInsensitive(headers, name, credential.apiKey);
     } else if (inLocation === 'query') {
       const separator = url.includes('?') ? '&' : '?';
       url += `${separator}${encodeURIComponent(name)}=${encodeURIComponent(credential.apiKey)}`;
     } else {
       // Default to header Authorization if not specified or unknown location
-      headers['Authorization'] = credential.apiKey;
+      setHeaderCaseInsensitive(headers, 'Authorization', credential.apiKey);
     }
   } else if (
     credential.authType === AuthCredentialTypes.HTTP ||
@@ -214,7 +198,11 @@ export function applyCredential(
       // adk-python's credential_to_param. Every exchanger in this repo mints
       // scheme 'bearer', and any other scheme arrives without a token and
       // throws below, so no mislabelled header reaches the wire.
-      headers['Authorization'] = `Bearer ${httpCredentials.token}`;
+      setHeaderCaseInsensitive(
+        headers,
+        'Authorization',
+        `Bearer ${httpCredentials.token}`,
+      );
     } else if (httpCredentials?.username || httpCredentials?.password) {
       throw new Error('Basic Authentication is not supported.');
     } else {
