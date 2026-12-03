@@ -6,6 +6,7 @@
  */
 
 import {
+  Aclosing,
   BaseArtifactService,
   BaseMemoryService,
   BaseSessionService,
@@ -803,7 +804,7 @@ export function createProgram(): Command {
     )
     .option(
       '--replay <string>',
-      'The json file that contains the initial state of the session and user queries. A new session will be created using this state. And user queries are run against the newly created session. Users cannot continue to interact with the agent.',
+      'A trusted developer json file that contains the initial state of the session (seeded directly into createSession) and user queries. A new session will be created using this state, and user queries are run against it. Users cannot continue to interact with the agent.',
     )
     .option(
       '--resume <string>',
@@ -941,12 +942,14 @@ export function createProgram(): Command {
           });
 
           const evalResults: EvalResult[] = [];
-          for await (const result of runEvals(
-            evalCasesByEvalSetId,
-            rootAgent,
-            resetFunc,
-            evalMetrics,
-            getBoolean(options['print_detailed_results']),
+          for await (const result of new Aclosing(
+            runEvals(
+              evalCasesByEvalSetId,
+              rootAgent,
+              resetFunc,
+              evalMetrics,
+              getBoolean(options['print_detailed_results']),
+            ),
           )) {
             evalResults.push(result);
           }

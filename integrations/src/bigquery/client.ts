@@ -4,12 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  assertSafeGcpProjectId,
+  type GoogleAuthClient,
+  type GoogleOAuthCredentials,
+  InputValidationError,
+  isGoogleAuthClient,
+} from '@google/adk';
+
 import {version} from '../version.js';
 import {
-  type BigQueryAuthClient,
   type BigQueryCredentials,
-  type GoogleOAuthCredentials,
-  isBigQueryAuthClient,
   normalizeBigQueryCredentials,
 } from './bigquery_credentials.js';
 
@@ -19,6 +24,106 @@ import {
 export const BIGQUERY_USER_AGENT = `adk-bigquery-tool google-adk/${version}`;
 
 const BIGQUERY_MODULE_SPECIFIER = '@google-cloud/bigquery';
+const BIGQUERY_DATASET_ID_RE = /^[a-zA-Z0-9_]{1,1024}$/;
+const MAX_BIGQUERY_TABLE_ID_LENGTH = 1024;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validates a BigQuery dataset identifier.
+ *
+ * @throws {InputValidationError} If `value` is not 1 to 1024 ASCII letters,
+ *     digits, or underscores.
+ */
+export function assertSafeBigQueryDatasetId(
+  value: unknown,
+  label = 'datasetId',
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InputValidationError(`${label} must be a non-empty string.`);
+  }
+  if (!BIGQUERY_DATASET_ID_RE.test(value)) {
+    throw new InputValidationError(
+      `Invalid ${label}: must be 1 to 1024 alphanumeric or underscore characters.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validates a BigQuery table identifier.
+ *
+ * @throws {InputValidationError} If `value` is empty, exceeds 1024 characters,
+ *     or contains control characters (`0x00`-`0x1f`, `0x7f`-`0x9f`), path
+ *     separators, traversal segments, percent signs, colons, or URL
+ *     query/fragment delimiters.
+ */
+export function assertSafeBigQueryTableId(
+  value: unknown,
+  label = 'tableId',
+): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InputValidationError(`${label} must be a non-empty string.`);
+  }
+  if (value.length > MAX_BIGQUERY_TABLE_ID_LENGTH) {
+    throw new InputValidationError(
+      `${label} must not exceed ${MAX_BIGQUERY_TABLE_ID_LENGTH} characters.`,
+    );
+  }
+  if (
+    hasControlChar(value) ||
+    value === '.' ||
+    value.includes('..') ||
+    value.includes('/') ||
+    value.includes('\\') ||
+    value.includes('?') ||
+    value.includes('#') ||
+    value.includes(':') ||
+    value.includes('%')
+  ) {
+    throw new InputValidationError(
+      `Invalid ${label}: contains disallowed control, path, or URL delimiter characters.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Resolves and validates an optional Google Cloud project ID with an optional
+ * fallback, preserving `undefined` when both are omitted or empty so
+ * Application Default Credentials can supply the default project.
+ *
+ * @throws {InputValidationError} If a supplied `projectId` is not a string or
+ *     if the resolved project ID fails {@link assertSafeGcpProjectId}.
+ */
+export function resolveValidatedProjectId(
+  projectId: unknown,
+  fallbackProjectId?: string,
+  label = 'projectId',
+): string | undefined {
+  if (projectId !== undefined && typeof projectId !== 'string') {
+    return assertSafeGcpProjectId(projectId, label);
+  }
+  const primary =
+    projectId !== undefined && projectId.length > 0 ? projectId : undefined;
+  const fallback =
+    fallbackProjectId !== undefined && fallbackProjectId.length > 0
+      ? fallbackProjectId
+      : undefined;
+  const resolved = primary ?? fallback;
+  if (resolved === undefined) {
+    return undefined;
+  }
+  return assertSafeGcpProjectId(resolved, label);
+}
 
 /**
  * Reference identifying a BigQuery dataset within a Google Cloud project.
@@ -241,10 +346,10 @@ export interface GetBigQueryClientOptions {
 
   /**
    * Credentials to authenticate BigQuery requests. Objects implementing
-   * {@link BigQueryAuthClient} (such as `google-auth-library` clients) are
-   * passed directly as `authClient`; objects carrying an access `token` are
-   * wrapped in a bearer-token `authClient`. When `credentials` is omitted, the
-   * SDK uses Application Default Credentials; when `credentials` is provided
+   * `GoogleAuthClient` (such as `google-auth-library` clients) are passed
+   * directly as `authClient`; objects carrying an access `token` are wrapped
+   * in a bearer-token `authClient`. When `credentials` is omitted, the SDK
+   * uses Application Default Credentials; when `credentials` is provided
    * without a token or `getRequestHeaders`, client creation throws.
    */
   credentials?: BigQueryCredentials;
@@ -308,7 +413,7 @@ function buildUserAgent(
  */
 export class BigQueryClient {
   readonly projectId?: string;
-  readonly credentials?: GoogleOAuthCredentials | BigQueryAuthClient;
+  readonly credentials?: GoogleOAuthCredentials | GoogleAuthClient;
   readonly location?: string;
   readonly userAgent: string;
   private readonly sdkLoader: () => Promise<BigQuerySdkModule>;
@@ -318,8 +423,11 @@ export class BigQueryClient {
   >();
 
   constructor(options: GetBigQueryClientOptions = {}) {
-    this.projectId =
-      options.projectId || process.env['GOOGLE_CLOUD_PROJECT'] || undefined;
+    this.projectId = resolveValidatedProjectId(
+      options.projectId,
+      process.env['GOOGLE_CLOUD_PROJECT'],
+      'projectId',
+    );
     this.credentials =
       options.credentials !== undefined
         ? normalizeBigQueryCredentials(options.credentials)
@@ -335,9 +443,13 @@ export class BigQueryClient {
    * Lists the dataset references in the given Google Cloud project.
    */
   async listDatasets(projectId?: string): Promise<Array<{datasetId: string}>> {
+    const effectiveProjectId = resolveValidatedProjectId(
+      projectId,
+      this.projectId,
+    );
     const sdk = await this.getSdkClient();
     const response = await sdk.getDatasets({
-      projectId: projectId || this.projectId,
+      projectId: effectiveProjectId,
     });
     const datasets = response[0];
     return datasets.map((dataset) => ({datasetId: dataset.id ?? ''}));
@@ -349,9 +461,14 @@ export class BigQueryClient {
   async getDataset(
     datasetRef: BigQueryDatasetReference,
   ): Promise<Record<string, unknown>> {
+    const effectiveProjectId = resolveValidatedProjectId(
+      datasetRef.projectId,
+      this.projectId,
+    );
+    const datasetId = assertSafeBigQueryDatasetId(datasetRef.datasetId);
     const sdk = await this.getSdkClient();
-    const dataset = sdk.dataset(datasetRef.datasetId, {
-      projectId: datasetRef.projectId || this.projectId,
+    const dataset = sdk.dataset(datasetId, {
+      projectId: effectiveProjectId,
     });
     if (typeof dataset.get === 'function') {
       const response = await dataset.get();
@@ -368,9 +485,14 @@ export class BigQueryClient {
   async listTables(
     datasetRef: BigQueryDatasetReference,
   ): Promise<Array<{tableId: string}>> {
+    const effectiveProjectId = resolveValidatedProjectId(
+      datasetRef.projectId,
+      this.projectId,
+    );
+    const datasetId = assertSafeBigQueryDatasetId(datasetRef.datasetId);
     const sdk = await this.getSdkClient();
-    const dataset = sdk.dataset(datasetRef.datasetId, {
-      projectId: datasetRef.projectId || this.projectId,
+    const dataset = sdk.dataset(datasetId, {
+      projectId: effectiveProjectId,
     });
     if (typeof dataset.getTables !== 'function') {
       return [];
@@ -386,14 +508,20 @@ export class BigQueryClient {
   async getTable(
     tableRef: BigQueryTableReference,
   ): Promise<Record<string, unknown>> {
+    const effectiveProjectId = resolveValidatedProjectId(
+      tableRef.projectId,
+      this.projectId,
+    );
+    const datasetId = assertSafeBigQueryDatasetId(tableRef.datasetId);
+    const tableId = assertSafeBigQueryTableId(tableRef.tableId);
     const sdk = await this.getSdkClient();
-    const dataset = sdk.dataset(tableRef.datasetId, {
-      projectId: tableRef.projectId || this.projectId,
+    const dataset = sdk.dataset(datasetId, {
+      projectId: effectiveProjectId,
     });
     if (typeof dataset.table !== 'function') {
       return {};
     }
-    const table = dataset.table(tableRef.tableId);
+    const table = dataset.table(tableId);
     if (typeof table.get === 'function') {
       const response = await table.get();
       const resolved = response[0];
@@ -409,7 +537,10 @@ export class BigQueryClient {
   async query(
     options: BigQueryQueryOptions,
   ): Promise<Array<Record<string, unknown>>> {
-    const effectiveProjectId = options.projectId || this.projectId;
+    const effectiveProjectId = resolveValidatedProjectId(
+      options.projectId,
+      this.projectId,
+    );
     const sdk = await this.getSdkClient(effectiveProjectId);
     const queryOptions: BigQueryQueryOptions = {
       ...options,
@@ -441,7 +572,10 @@ export class BigQueryClient {
    * and destination table.
    */
   async dryRun(options: BigQueryQueryOptions): Promise<BigQueryDryRunResult> {
-    const effectiveProjectId = options.projectId || this.projectId;
+    const effectiveProjectId = resolveValidatedProjectId(
+      options.projectId,
+      this.projectId,
+    );
     const sdk = await this.getSdkClient(effectiveProjectId);
     const jobOptions: Record<string, unknown> = {
       query: options.query,
@@ -511,7 +645,7 @@ export class BigQueryClient {
     if (this.credentials !== undefined) {
       // `credentials` in the SDK options expects a service account or
       // authorized user key, so pre-configured credentials go on `authClient`.
-      if (isBigQueryAuthClient(this.credentials)) {
+      if (isGoogleAuthClient(this.credentials)) {
         clientOptions['authClient'] = this.credentials;
       } else if (
         typeof this.credentials.token === 'string' &&

@@ -781,6 +781,52 @@ describe('toGeminiSchema', () => {
       anyOf: [{type: Type.OBJECT, properties: {}}, {type: Type.STRING}],
     });
   });
+
+  it('defines __proto__, constructor, and toString properties without mutating prototypes', () => {
+    const input: MCPToolSchema = JSON.parse(
+      '{"type": "object", "properties": {"__proto__": {"type": "object", "properties": {"polluted": {"type": "boolean"}}}, "constructor": {"type": "string"}, "toString": {"type": "number"}}}',
+    );
+
+    const schema = toGeminiSchema(input);
+    const properties = schema?.properties;
+    if (!properties) {
+      throw new Error('Expected converted schema to include properties');
+    }
+
+    expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+    expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(properties, '__proto__')).toEqual({
+      value: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    expect('polluted' in properties).toBe(false);
+    expect(Object.hasOwn(properties, 'constructor')).toBe(true);
+    expect(properties['constructor']).toEqual({type: Type.STRING});
+    expect(Object.hasOwn(properties, 'toString')).toBe(true);
+    expect(properties['toString']).toEqual({type: Type.NUMBER});
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+
+  it('ignores inherited enumerable keys on properties', () => {
+    const inheritedProto = {inheritedProp: {type: 'string'}};
+    const properties: Record<string, unknown> = Object.create(inheritedProto);
+    properties['ownProp'] = {type: 'number'};
+
+    const schema = toGeminiSchema({type: 'object', properties});
+    const convertedProperties = schema?.properties;
+    if (!convertedProperties) {
+      throw new Error('Expected converted schema to include properties');
+    }
+
+    expect(Object.keys(convertedProperties)).toEqual(['ownProp']);
+    expect(Object.hasOwn(convertedProperties, 'inheritedProp')).toBe(false);
+    expect(convertedProperties['ownProp']).toEqual({type: Type.NUMBER});
+  });
 });
 
 describe('toGeminiSchema constraint preservation', () => {

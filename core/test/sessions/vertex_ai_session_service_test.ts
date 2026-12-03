@@ -8,7 +8,10 @@ import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
   createEvent,
   createSession,
+  InMemorySessionService,
+  InputValidationError,
   isCompactedEvent,
+  isVertexAiSessionService,
   State,
   VertexAiSessionService,
 } from '@google/adk';
@@ -52,6 +55,34 @@ import {
   quoteFilterLiteral,
 } from '@google/adk/sessions/vertex_ai_session_service.js';
 import {logger} from '@google/adk/utils/logger.js';
+
+describe('isVertexAiSessionService', () => {
+  it('returns true for VertexAiSessionService instances and symbol-branded copies', () => {
+    const vertexService = new VertexAiSessionService({
+      projectId: 'test-project',
+      location: 'us-central1',
+    });
+    const crossCopy = {
+      [Symbol.for('google.adk.vertexAiSessionService')]: true,
+    };
+
+    expect(isVertexAiSessionService(vertexService)).toBe(true);
+    expect(isVertexAiSessionService(crossCopy)).toBe(true);
+  });
+
+  it('returns false for other session services, non-matching symbols, and non-objects', () => {
+    expect(isVertexAiSessionService(new InMemorySessionService())).toBe(false);
+    expect(
+      isVertexAiSessionService({
+        [Symbol.for('google.adk.vertexAiSessionService')]: false,
+      }),
+    ).toBe(false);
+    expect(isVertexAiSessionService({})).toBe(false);
+    expect(isVertexAiSessionService(null)).toBe(false);
+    expect(isVertexAiSessionService(undefined)).toBe(false);
+    expect(isVertexAiSessionService('vertexai')).toBe(false);
+  });
+});
 
 describe('isVertexAiConnectionString', () => {
   it('returns true for vertexai://', () => {
@@ -288,6 +319,63 @@ describe('VertexAiSessionService', () => {
         userId: 'testUser',
         config: {sessionState: {foo: 'bar'}},
       });
+    });
+
+    it('strips bare and scoped ADK-internal keys in createSession while appendEvent preserves them', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        state: {
+          foo: 'bar',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {sessionState: {foo: 'bar'}},
+      });
+
+      const session = createSession({
+        id: 'session-internal',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-internal',
+          author: 'model',
+          actions: {
+            stateDelta: {
+              __adk_internal_checkpoint: 'saved',
+              'app:__adk_internal_flag': true,
+            },
+            artifactDelta: {},
+            requestedAuthConfigs: {},
+            requestedToolConfirmations: {},
+          },
+        }),
+      });
+
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            actions: expect.objectContaining({
+              stateDelta: {
+                __adk_internal_checkpoint: 'saved',
+                'app:__adk_internal_flag': true,
+              },
+            }),
+          }),
+        }),
+      );
+      expect(session.state['__adk_internal_checkpoint']).toBe('saved');
     });
 
     it('passes sessionId in config if provided', async () => {
@@ -2057,6 +2145,339 @@ describe('VertexAiSessionService', () => {
       expect(
         Object.getPrototypeOf(session!.events[0].actions.stateDelta),
       ).toBeNull();
+    });
+  });
+
+  describe('resource name and identifier validation', () => {
+    it.each([
+      'projects/p/locations/l/reasoningEngines/123',
+      '../other',
+      'id?x=1',
+      'id#frag',
+      'id:action',
+      'id.dot',
+      '',
+    ])('rejects invalid agentEngineId %j in constructor', (badEngineId) => {
+      expect(
+        () =>
+          new VertexAiSessionService({
+            sessions: mockClient as unknown as Sessions,
+            agentEngineId: badEngineId,
+          }),
+      ).toThrow(InputValidationError);
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid projectId and location in constructor before creating Client', () => {
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: '../bad-project',
+            location: 'us-central1',
+          }),
+      ).toThrow(InputValidationError);
+
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: 'valid-project',
+            location: 'evil.example#',
+          }),
+      ).toThrow(InputValidationError);
+
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'projects/a?b/locations/c\\d/reasoningEngines/123',
+      'projects/a[b/locations/us-central1/reasoningEngines/123',
+      'projects/../locations/us-central1/reasoningEngines/123',
+      '1'.repeat(129),
+    ])(
+      'rejects regex-range bypass or invalid appName %j with InputValidationError',
+      async (badAppName) => {
+        await expect(
+          service.createSession({appName: badAppName, userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+        expect(mockClient.createInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects non-string appName values including Symbol and null-prototype objects with InputValidationError', async () => {
+      const nullProto = Object.create(null);
+      for (const badAppName of [Symbol('app'), nullProto, null, 123]) {
+        await expect(
+          service.createSession({
+            appName: badAppName as unknown as string,
+            userId: 'testUser',
+          }),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.createInternal).not.toHaveBeenCalled();
+    });
+
+    it.each(['../other', 'foo?bar', 'foo#bar', 'foo:bar', '..', '.', ''])(
+      'rejects invalid sessionId %j in getSession, deleteSession, and appendEvent without API calls or state mutation',
+      async (badSessionId) => {
+        const loggerSpy = vi
+          .spyOn(logger, 'error')
+          .mockImplementation(() => {});
+        try {
+          await expect(
+            service.getSession({
+              appName: '12345',
+              userId: 'testUser',
+              sessionId: badSessionId,
+            }),
+          ).rejects.toThrow(InputValidationError);
+          expect(mockClient.get).not.toHaveBeenCalled();
+          expect(mockClient.events.listInternal).not.toHaveBeenCalled();
+          expect(loggerSpy).not.toHaveBeenCalled();
+
+          await expect(
+            service.deleteSession({
+              appName: '12345',
+              userId: 'testUser',
+              sessionId: badSessionId,
+            }),
+          ).rejects.toThrow(InputValidationError);
+          expect(mockClient.delete).not.toHaveBeenCalled();
+
+          const session = createSession({
+            id: badSessionId,
+            appName: '12345',
+            userId: 'testUser',
+            state: {},
+            events: [],
+            lastUpdateTime: 100,
+          });
+          const event = createEvent({
+            invocationId: 'inv-1',
+            author: 'user',
+            timestamp: 999,
+          });
+          await expect(service.appendEvent({session, event})).rejects.toThrow(
+            InputValidationError,
+          );
+          expect(mockClient.events.append).not.toHaveBeenCalled();
+          expect(session.events).toHaveLength(0);
+          expect(session.lastUpdateTime).toBe(100);
+        } finally {
+          loggerSpy.mockRestore();
+        }
+      },
+    );
+
+    it.each(['../operations/1', 'ops?x=1', 'ops#frag', 'ops:cancel', ''])(
+      'rejects malicious LRO operationName %j before polling getSessionOperationInternal',
+      async (badOperationName) => {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOperationName,
+          done: false,
+        });
+
+        await expect(
+          service.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+        expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('enforces configured projectId and location on full appName resource names', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      await expect(
+        scopedService.createSession({
+          appName:
+            'projects/my-project/locations/europe-west4/reasoningEngines/999',
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      await expect(
+        scopedService.createSession({
+          appName:
+            'projects/other-project/locations/us-central1/reasoningEngines/999',
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(mockClient.createInternal).not.toHaveBeenCalled();
+
+      // Numeric project number is permitted when configured projectId is a string ID.
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/op-1',
+        done: true,
+        response: {
+          name: 'projects/123456789/locations/us-central1/reasoningEngines/999/sessions/sess-1',
+          sessionState: {},
+        },
+      });
+      await scopedService.createSession({
+        appName:
+          'projects/123456789/locations/us-central1/reasoningEngines/999',
+        userId: 'testUser',
+      });
+      expect(mockClient.createInternal).toHaveBeenCalledWith(
+        expect.objectContaining({name: 'reasoningEngines/999'}),
+      );
+
+      // Numeric configured projectId rejects a non-matching string project ID.
+      const numericService = new VertexAiSessionService({
+        projectId: '123456789',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+      await expect(
+        numericService.createSession({
+          appName:
+            'projects/my-project/locations/us-central1/reasoningEngines/999',
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it('truncates, escapes control chars, and guards throwing getters when formatting invalid appName errors', async () => {
+      const longControlName = `bad\r\n\u001b[31m\u202e${'a'.repeat(100)}`;
+      let caught: unknown;
+      try {
+        await service.createSession({
+          appName: longControlName,
+          userId: 'testUser',
+        });
+      } catch (err: unknown) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(InputValidationError);
+      const msg = (caught as Error).message;
+      expect(msg).not.toContain('\r');
+      expect(msg).not.toContain('\n');
+      expect(msg).not.toContain('\u001b');
+      expect(msg).not.toContain('\u202e');
+      expect(msg).toContain('...');
+      expect(msg).not.toContain('a'.repeat(80));
+
+      const hostileObject = {};
+      Object.defineProperty(hostileObject, 'constructor', {
+        get() {
+          throw new Error('getter exploded');
+        },
+      });
+      await expect(
+        service.createSession({
+          appName: hostileObject as unknown as string,
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it.each(['../other', 'foo?bar', 'foo#bar', 'foo:bar', '..', '.', ''])(
+      'rejects invalid caller-supplied sessionId %j in createSession without calling createInternal',
+      async (badSessionId) => {
+        await expect(
+          service.createSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionId,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        expect(mockClient.createInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects createSession LRO error, missing response name, and invalid response session id', async () => {
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/err-op',
+        done: true,
+        error: {code: 7, message: 'session quota exceeded'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow('session quota exceeded');
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/missing-name',
+        done: true,
+        response: {},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/bad-response-name',
+        done: true,
+        response: {name: 'projects/p/locations/l/sessions/bad?x=1'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it('enforces project, location, and operations suffix when createSession LRO operationName starts with projects/', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      for (const badOp of [
+        'projects/other-project/locations/us-central1/operations/op-1',
+        'projects/my-project/locations/europe-west4/operations/op-1',
+        'projects/my-project/locations/us-central1/sessions/sess-1',
+        'projects/my-project/locations/us-central1/operations',
+      ]) {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOp,
+          done: false,
+        });
+        await expect(
+          scopedService.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: 'projects/123456789/locations/us-central1/reasoningEngines/12345/operations/op-1',
+          done: false,
+        });
+        const promise = scopedService.createSession({
+          appName: '12345',
+          userId: 'testUser',
+        });
+        await vi.runAllTimersAsync();
+        const created = await promise;
+        expect(created.id).toBe('test-id');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('rejects explicit empty projectId or location even when env vars are set', () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+
+      expect(
+        () =>
+          new VertexAiSessionService({projectId: '', location: 'us-central1'}),
+      ).toThrow(InputValidationError);
+      expect(
+        () =>
+          new VertexAiSessionService({projectId: 'my-project', location: ''}),
+      ).toThrow(InputValidationError);
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: '',
+            sessions: mockClient as unknown as Sessions,
+          }),
+      ).toThrow(InputValidationError);
+      expect(clientConstructor).not.toHaveBeenCalled();
     });
   });
 });

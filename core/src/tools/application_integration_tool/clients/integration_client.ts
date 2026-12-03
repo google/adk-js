@@ -7,6 +7,11 @@
 import {experimental} from '../../../utils/experimental.js';
 import {isJsonObject, JsonObject} from '../../../utils/json_utils.js';
 import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '../../../utils/resource_name_validation.js';
+import {
   CloudPlatformTokenSource,
   sendCloudRequest,
   unexpectedError,
@@ -91,11 +96,14 @@ export class IntegrationClient {
   private readonly tokenSource: CloudPlatformTokenSource;
 
   constructor(options: IntegrationClientOptions) {
-    this.project = options.project;
-    this.location = options.location;
+    this.project = assertSafeGcpProjectId(options.project, 'project');
+    this.location = assertSafeGcpLocation(options.location, 'location');
     this.integration = options.integration;
     this.triggers = options.triggers;
-    this.connection = options.connection;
+    this.connection =
+      options.connection !== undefined
+        ? assertSafeGcpResourceId(options.connection, 'connection')
+        : undefined;
     this.entityOperations = options.entityOperations ?? {};
     this.actions = options.actions ?? [];
     this.serviceAccountJson = options.serviceAccountJson;

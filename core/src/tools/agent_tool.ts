@@ -12,7 +12,21 @@ import {isLlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
 import {Runner} from '../runner/runner.js';
+import type {
+  AppendEventRequest,
+  BaseSessionService,
+  CreateSessionRequest,
+  DeleteSessionRequest,
+  GetSessionRequest,
+} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
+import {
+  defineStateProperty,
+  isInternalStateKey,
+  publicState,
+} from '../sessions/internal_state.js';
+import type {CompositeSessionKey, Session} from '../sessions/session.js';
+import {sha256Hex} from '../utils/hash_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 
 import {State} from '../sessions/state.js';
@@ -20,6 +34,7 @@ import {State} from '../sessions/state.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
 import {ForwardingArtifactService} from './forwarding_artifact_service.js';
 
+import {Aclosing} from '../utils/context_utils.js';
 import {parseWithSchema} from '../utils/schema.js';
 import {isZodSchema} from '../utils/simple_zod_to_json.js';
 
@@ -37,7 +52,7 @@ function excludeNone<T>(value: T): T {
     const result: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       if (val !== null && val !== undefined) {
-        result[key] = excludeNone(val);
+        defineStateProperty(result, key, excludeNone(val));
       }
     }
     return result as T;
@@ -111,12 +126,176 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
   );
 }
 
+/** Maximum readable prefix length kept in derived child `appName`s. */
+const MAX_CHILD_APP_PREFIX_LENGTH = 48;
+
+/** Maximum child sessions cached per isolated `VertexAiSessionService` store. */
+export const MAX_ISOLATED_CHILD_SESSIONS = 1024;
+
+const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.vertexAiSessionService',
+);
+
+function toSessionMapKey(key: CompositeSessionKey): string {
+  return JSON.stringify([key.appName, key.userId, key.sessionId]);
+}
+
+class BoundedChildSessionService extends InMemorySessionService {
+  private readonly lruKeys = new Map<string, CompositeSessionKey>();
+  private readonly deletingKeys = new Set<string>();
+
+  constructor(private readonly maxSessions = MAX_ISOLATED_CHILD_SESSIONS) {
+    super();
+  }
+
+  private touchSessionKey(key: CompositeSessionKey): void {
+    const mapKey = toSessionMapKey(key);
+    if (this.deletingKeys.has(mapKey)) {
+      return;
+    }
+    this.lruKeys.delete(mapKey);
+    this.lruKeys.set(mapKey, key);
+  }
+
+  override async createSession(
+    request: CreateSessionRequest,
+  ): Promise<Session> {
+    const session = await super.createSession(request);
+    this.touchSessionKey({
+      appName: session.appName,
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    while (this.lruKeys.size > this.maxSessions) {
+      const oldest = this.lruKeys.entries().next().value;
+      if (!oldest) {
+        break;
+      }
+      const [oldestMapKey, oldestSessionKey] = oldest;
+      this.lruKeys.delete(oldestMapKey);
+      await this.deleteSession(oldestSessionKey);
+    }
+    return session;
+  }
+
+  override async getSession(
+    request: GetSessionRequest,
+  ): Promise<Session | undefined> {
+    const session = await super.getSession(request);
+    if (session) {
+      this.touchSessionKey({
+        appName: request.appName,
+        userId: request.userId,
+        sessionId: request.sessionId,
+      });
+    }
+    return session;
+  }
+
+  override async deleteSession(request: DeleteSessionRequest): Promise<void> {
+    const mapKey = toSessionMapKey(request);
+    this.lruKeys.delete(mapKey);
+    this.deletingKeys.add(mapKey);
+    try {
+      await super.deleteSession(request);
+    } finally {
+      this.deletingKeys.delete(mapKey);
+    }
+  }
+
+  override async appendEvent(request: AppendEventRequest): Promise<Event> {
+    const event = await super.appendEvent(request);
+    const key: CompositeSessionKey = {
+      appName: request.session.appName,
+      userId: request.session.userId,
+      sessionId: request.session.id,
+    };
+    if (this.lruKeys.has(toSessionMapKey(key))) {
+      this.touchSessionKey(key);
+    }
+    return event;
+  }
+}
+
+/**
+ * Dedicated child session stores for parent session services that cannot
+ * partition by arbitrary `appName` (such as `VertexAiSessionService`, which
+ * ignores `appName` when `agentEngineId` is set or rejects derived names
+ * otherwise). Keyed weakly by parent service instance and LRU-bounded so
+ * repeated child calls reuse their child session without leaking memory or
+ * crossing parent services or callers.
+ */
+const isolatedChildSessionServices = new WeakMap<
+  BaseSessionService,
+  BoundedChildSessionService
+>();
+
+function isVertexAiSessionServiceCandidate(obj: unknown): boolean {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
+    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
+  );
+}
+
+/**
+ * Returns the child session service used by {@link AgentTool} for a parent
+ * session service, isolating `VertexAiSessionService` instances into a
+ * dedicated LRU-bounded in-memory store.
+ */
+export function resolveChildSessionService(
+  parentSessionService: BaseSessionService | undefined,
+): BaseSessionService {
+  if (!parentSessionService) {
+    return new InMemorySessionService();
+  }
+  if (!isVertexAiSessionServiceCandidate(parentSessionService)) {
+    return parentSessionService;
+  }
+  let childService = isolatedChildSessionServices.get(parentSessionService);
+  if (!childService) {
+    childService = new BoundedChildSessionService();
+    isolatedChildSessionServices.set(parentSessionService, childService);
+  }
+  return childService;
+}
+
+/**
+ * Derives a deterministic, monotonic, collision-free `appName` for an
+ * {@link AgentTool} child runner from `(parentAppName, childAgentName)`.
+ *
+ * Hashing the JSON tuple prevents delimiter ambiguity, isolates cross-app
+ * callers wrapping same-named helper agents, breaks multi-hop cycles such as
+ * `A -> B -> A` and `A -> A -> A`, and stays at most 125 characters so it fits
+ * inside `DatabaseSessionService`'s 191-character `app_name` column.
+ */
+export function deriveChildAppName(
+  parentAppName: string | undefined,
+  childAgentName: string,
+): string {
+  const safePrefix = childAgentName
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, MAX_CHILD_APP_PREFIX_LENGTH);
+  const digest = sha256Hex(
+    JSON.stringify([parentAppName ?? null, childAgentName]),
+  );
+  return `${safePrefix}__agent_tool_${digest}`;
+}
+
 /**
  * A tool that wraps an agent.
  *
  * This tool allows an agent to be called as a tool within a larger
  * application. The agent's input schema is used to define the tool's input
  * parameters, and the agent's output is returned as the tool's result.
+ *
+ * Child invocations run under an isolated per-parent `appName` derived via
+ * `deriveChildAppName` (using an LRU-bounded dedicated child
+ * `InMemorySessionService` when the parent uses `VertexAiSessionService`),
+ * propagate non-internal `app:` updates across turns via
+ * `allowAppStateDelta: true`, and isolate ADK-internal (`__adk_internal_*`)
+ * and `temp:` keys in both directions.
  *
  * @param config The configuration of the agent tool.
  */
@@ -203,34 +382,52 @@ export class AgentTool extends BaseTool {
       ],
     };
 
+    const parentAppName =
+      toolContext.invocationContext.appName ??
+      toolContext.invocationContext.session?.appName;
+    const childAppName = deriveChildAppName(parentAppName, this.agent.name);
+
+    const childSessionService = resolveChildSessionService(
+      toolContext.invocationContext.sessionService,
+    );
+
     const runner = new Runner({
-      appName: this.agent.name,
+      appName: childAppName,
       agent: this.agent,
       artifactService: new ForwardingArtifactService(toolContext),
-      sessionService:
-        toolContext.invocationContext.sessionService ??
-        new InMemorySessionService(),
+      sessionService: childSessionService,
       memoryService:
         toolContext.invocationContext.memoryService ??
         new InMemoryMemoryService(),
       credentialService: toolContext.invocationContext.credentialService,
     });
 
-    const parentState = toolContext.state.toRecord();
+    // Strip ADK-internal and temp: keys so internal control-plane state stays
+    // isolated to its owning session while non-internal app:/user:/session keys
+    // propagate across turns.
+    const parentState = Object.fromEntries(
+      Object.entries(publicState(toolContext.state.toRecord())).filter(
+        ([key]) => !key.startsWith(State.TEMP_PREFIX),
+      ),
+    );
     const session = await runner.sessionService.getOrCreateSession({
-      appName: this.agent.name,
+      appName: childAppName,
       userId: toolContext.invocationContext.userId,
       sessionId: toolContext.invocationContext.session.id,
       state: parentState,
     });
 
     // A reused session still holds the state from the previous call, so carry
-    // over whatever the parent changed since then.
+    // over whatever non-internal parent state changed since then. Internal state
+    // keys stay isolated per app boundary and are not shared across AgentTool
+    // calls unless backed by a custom cross-app BaseCredentialService.
     const stateDelta = Object.fromEntries(
       Object.entries(parentState).filter(
         ([key, value]) =>
-          !key.startsWith(State.TEMP_PREFIX) &&
-          !isEqual(session.state[key], value),
+          !isEqual(
+            Object.hasOwn(session.state, key) ? session.state[key] : undefined,
+            value,
+          ),
       ),
     );
 
@@ -239,13 +436,16 @@ export class AgentTool extends BaseTool {
     }
 
     let lastEvent: Event | undefined;
-    for await (const event of runner.runAsync({
-      userId: session.userId,
-      sessionId: session.id,
-      newMessage: content,
-      stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
-      abortSignal: toolContext.abortSignal,
-    })) {
+    for await (const event of new Aclosing(
+      runner.runAsync({
+        userId: session.userId,
+        sessionId: session.id,
+        newMessage: content,
+        stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
+        allowAppStateDelta: true,
+        abortSignal: toolContext.abortSignal,
+      }),
+    )) {
       if (toolContext.abortSignal?.aborted) {
         return;
       }
@@ -253,7 +453,8 @@ export class AgentTool extends BaseTool {
       if (event.actions.stateDelta) {
         const filteredDelta = Object.fromEntries(
           Object.entries(event.actions.stateDelta).filter(
-            ([key]) => !key.startsWith(State.TEMP_PREFIX),
+            ([key]) =>
+              !key.startsWith(State.TEMP_PREFIX) && !isInternalStateKey(key),
           ),
         );
         if (Object.keys(filteredDelta).length > 0) {

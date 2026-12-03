@@ -25,7 +25,10 @@ import {createEventActions} from '../../events/event_actions.js';
 import {LlmRequest} from '../../models/llm_request.js';
 import {LlmResponse} from '../../models/llm_response.js';
 import {State} from '../../sessions/state.js';
+import {Aclosing} from '../../utils/context_utils.js';
 import {base64Decode, base64Encode} from '../../utils/env_aware_utils.js';
+import {formatError} from '../../utils/error_utils.js';
+import {logger} from '../../utils/logger.js';
 import {InvocationContext, requireAgent} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {
@@ -49,7 +52,9 @@ export class CodeExecutionRequestProcessor extends BaseLlmRequestProcessor {
       return;
     }
 
-    for await (const event of runPreProcessor(invocationContext, llmRequest)) {
+    for await (const event of new Aclosing(
+      runPreProcessor(invocationContext, llmRequest),
+    )) {
       yield event;
     }
 
@@ -72,21 +77,64 @@ export class CodeExecutionRequestProcessor extends BaseLlmRequestProcessor {
   }
 }
 
+interface DataFileUtil {
+  extension: string;
+  loaderCodeTemplate: string;
+}
+
 /**
  * Map of MIME types to data file utilities
  */
-const DATA_FILE_UTIL_MAP: Record<
-  string,
-  {
-    extension: string;
-    loaderCodeTemplate: string;
-  }
-> = {
-  'text/csv': {
-    extension: '.csv',
-    loaderCodeTemplate: "pd.read_csv('{filename}')",
-  },
-};
+const DATA_FILE_UTIL_MAP: ReadonlyMap<string, DataFileUtil> = new Map([
+  [
+    'text/csv',
+    {
+      extension: '.csv',
+      loaderCodeTemplate: 'pd.read_csv({filename})',
+    },
+  ],
+]);
+
+/**
+ * Python keywords that cannot be used directly as dataframe variable names.
+ */
+const PYTHON_KEYWORDS: ReadonlySet<string> = new Set([
+  'False',
+  'None',
+  'True',
+  'and',
+  'as',
+  'assert',
+  'async',
+  'await',
+  'break',
+  'class',
+  'continue',
+  'def',
+  'del',
+  'elif',
+  'else',
+  'except',
+  'finally',
+  'for',
+  'from',
+  'global',
+  'if',
+  'import',
+  'in',
+  'is',
+  'lambda',
+  'nonlocal',
+  'not',
+  'or',
+  'pass',
+  'raise',
+  'return',
+  'try',
+  'while',
+  'with',
+  'yield',
+]);
 
 /**
  * Helper library for data file exploration
@@ -159,9 +207,8 @@ export class CodeExecutionResponseProcessor implements BaseLlmResponseProcessor 
     }
 
     // Run the post-processor with standard generator approach
-    for await (const event of runPostProcessor(
-      invocationContext,
-      llmResponse,
+    for await (const event of new Aclosing(
+      runPostProcessor(invocationContext, llmResponse),
     )) {
       yield event;
     }
@@ -262,10 +309,12 @@ async function* runPreProcessor(
       content: codeContent,
     });
 
-    const executionId = getOrSetExecutionId(
-      invocationContext,
-      codeExecutorContext,
+    // Re-bind after yielding because persistent session services replace
+    // `session.state` when committing the yielded event.
+    const activeContext = new CodeExecutorContext(
+      new State(invocationContext.session.state),
     );
+    const executionId = getOrSetExecutionId(invocationContext, activeContext);
     const codeExecutionResult = await codeExecutor.executeCode({
       invocationContext,
       codeExecutionInput: {
@@ -277,19 +326,19 @@ async function* runPreProcessor(
     });
 
     // Update the processing results to code executor context
-    codeExecutorContext.updateCodeExecutionResult({
+    activeContext.updateCodeExecutionResult({
       invocationId: invocationContext.invocationId,
       code: codeStr,
       resultStdout: codeExecutionResult.stdout,
       resultStderr: codeExecutionResult.stderr,
     });
 
-    codeExecutorContext.addProcessedFileNames([file.name]);
+    activeContext.addProcessedFileNames([file.name]);
 
     // Emit the execution result, and add it to the LLM request
     const executionResultEvent = await postProcessCodeExecutionResult(
       invocationContext,
-      codeExecutorContext,
+      activeContext,
       codeExecutionResult,
     );
 
@@ -363,21 +412,23 @@ async function* runPostProcessor(
     content: responseContent,
   });
 
-  const executionId = getOrSetExecutionId(
-    invocationContext,
-    codeExecutorContext,
+  // Re-bind after yielding because persistent session services replace
+  // `session.state` when committing the yielded event.
+  const activeContext = new CodeExecutorContext(
+    new State(invocationContext.session.state),
   );
+  const executionId = getOrSetExecutionId(invocationContext, activeContext);
   const codeExecutionResult = await codeExecutor.executeCode({
     invocationContext,
     codeExecutionInput: {
       code: codeStr,
       language,
-      inputFiles: codeExecutorContext.getInputFiles(),
+      inputFiles: activeContext.getInputFiles(),
       executionId,
     },
   });
 
-  codeExecutorContext.updateCodeExecutionResult({
+  activeContext.updateCodeExecutionResult({
     invocationId: invocationContext.invocationId,
     code: codeStr,
     resultStdout: codeExecutionResult.stdout,
@@ -386,7 +437,7 @@ async function* runPostProcessor(
 
   yield await postProcessCodeExecutionResult(
     invocationContext,
-    codeExecutorContext,
+    activeContext,
     codeExecutionResult,
   );
 
@@ -420,19 +471,38 @@ function extractAndReplaceInlineFiles(
 
     for (let j = 0; j < content.parts.length; j++) {
       const part = content.parts[j] as Part;
-      const mimeType = part.inlineData?.mimeType;
+      const inlineData = part.inlineData;
+      const mimeType = inlineData?.mimeType;
+      const dataFileUtil = mimeType
+        ? DATA_FILE_UTIL_MAP.get(mimeType)
+        : undefined;
 
-      // Skip if the inline data is not supported
-      if (!mimeType || !part.inlineData || !DATA_FILE_UTIL_MAP[mimeType]) {
+      // Skip if the inline data is missing, unsupported, or not a base64 string.
+      if (
+        !inlineData ||
+        !mimeType ||
+        !dataFileUtil ||
+        typeof inlineData.data !== 'string'
+      ) {
         continue;
       }
 
-      const fileName = `data_${i + 1}_${j + 1}${DATA_FILE_UTIL_MAP[mimeType].extension}`;
+      let decodedContent: string;
+      try {
+        decodedContent = base64Decode(inlineData.data);
+      } catch (error: unknown) {
+        logger.debug(
+          `Skipping inline data part with invalid base64 payload: ${formatError(error)}`,
+        );
+        continue;
+      }
+
+      const fileName = `data_${i + 1}_${j + 1}${dataFileUtil.extension}`;
 
       // Add the inline data as input file to the code executor context
       const file: File = {
         name: fileName,
-        content: base64Decode(part.inlineData.data!),
+        content: decodedContent,
         mimeType,
       };
 
@@ -491,10 +561,6 @@ async function postProcessCodeExecutionResult(
   codeExecutorContext: CodeExecutorContext,
   codeExecutionResult: CodeExecutionResult,
 ): Promise<Event> {
-  if (!invocationContext.artifactService) {
-    throw new Error('Artifact service is not initialized.');
-  }
-
   const resultContent: Content = {
     role: 'model',
     parts: [buildCodeExecutionResultPart(codeExecutionResult)],
@@ -513,6 +579,9 @@ async function postProcessCodeExecutionResult(
 
   // Handle output files
   for (const outputFile of codeExecutionResult.outputFiles) {
+    if (!invocationContext.artifactService) {
+      throw new Error('Artifact service is not initialized.');
+    }
     const version = await invocationContext.artifactService.saveArtifact({
       filename: outputFile.name,
       artifact: {
@@ -526,7 +595,12 @@ async function postProcessCodeExecutionResult(
       },
     });
 
-    eventActions.artifactDelta[outputFile.name] = version;
+    Object.defineProperty(eventActions.artifactDelta, outputFile.name, {
+      value: version,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
 
   return createEvent({
@@ -539,40 +613,46 @@ async function postProcessCodeExecutionResult(
 }
 
 /**
+ * Gets a normalized Python identifier for a data file name.
+ *
+ * @param fileName The file name to normalize
+ * @returns The normalized identifier
+ */
+function getNormalizedFileName(fileName: string): string {
+  const [varName] = fileName.split('.');
+
+  // Replace non-alphanumeric characters with underscores
+  let normalizedName = varName.replace(/[^a-zA-Z0-9_]/g, '_');
+
+  // Prepend an underscore when empty, starting with a digit, or a Python
+  // keyword so the normalized name is always a valid Python identifier.
+  if (
+    normalizedName.length === 0 ||
+    /^\d/.test(normalizedName) ||
+    PYTHON_KEYWORDS.has(normalizedName)
+  ) {
+    normalizedName = '_' + normalizedName;
+  }
+
+  return normalizedName;
+}
+
+/**
  * Returns the code to explore the data file.
  *
  * @param file The file to explore
  * @returns The code to explore the data file or undefined if not supported
  */
 function getDataFilePreprocessingCode(file: File): string | undefined {
-  /**
-   * Gets a normalized file name.
-   *
-   * @param fileName The file name to normalize
-   * @returns The normalized file name
-   */
-  function getNormalizedFileName(fileName: string): string {
-    const [varName] = fileName.split('.');
-
-    // Replace non-alphanumeric characters with underscores
-    let normalizedName = varName.replace(/[^a-zA-Z0-9_]/g, '_');
-
-    // If the filename starts with a digit, prepend an underscore
-    if (/^\d/.test(normalizedName)) {
-      normalizedName = '_' + normalizedName;
-    }
-
-    return normalizedName;
-  }
-
-  if (!DATA_FILE_UTIL_MAP[file.mimeType]) {
+  const dataFileUtil = DATA_FILE_UTIL_MAP.get(file.mimeType);
+  if (!dataFileUtil) {
     return undefined;
   }
 
   const varName = getNormalizedFileName(file.name);
-  const loaderCode = DATA_FILE_UTIL_MAP[
-    file.mimeType
-  ].loaderCodeTemplate.replace('{filename}', file.name);
+  const loaderCode = dataFileUtil.loaderCodeTemplate.replace('{filename}', () =>
+    JSON.stringify(file.name),
+  );
 
   return `
 ${DATA_FILE_HELPER_LIB}

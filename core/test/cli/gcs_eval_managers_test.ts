@@ -391,6 +391,25 @@ describe('GcsEvalSetsManager', () => {
       expect(fakeStorage.calls).toEqual([]);
     },
   );
+
+  it.each(['../', 'user/..', '/etc/passwd', 'a\x00b', '..'])(
+    'rejects invalid traversal and null-byte value %j across appName and evalSetId before calling storage',
+    async (invalidValue) => {
+      await expect(
+        manager.getEvalSet(invalidValue, EVAL_SET_ID),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(manager.listEvalSets(invalidValue)).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(
+        manager.getEvalSet(APP, invalidValue),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        manager.createEvalSet(APP, invalidValue),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      expect(fakeStorage.calls).toEqual([]);
+    },
+  );
 });
 
 describe('GcsEvalSetResultsManager', () => {
@@ -520,6 +539,36 @@ describe('GcsEvalSetResultsManager', () => {
       expect(fakeStorage.calls).toEqual([]);
     },
   );
+
+  it.each(['../', 'user/..', '/etc/passwd', 'a\x00b', '..'])(
+    'rejects invalid traversal and null-byte value %j across appName, evalSetId, and evalSetResultId before calling storage',
+    async (invalidValue) => {
+      await expect(
+        manager.saveEvalSetResult({
+          appName: invalidValue,
+          evalSetId: EVAL_SET_ID,
+          evalCaseResults: [],
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        manager.saveEvalSetResult({
+          appName: APP,
+          evalSetId: invalidValue,
+          evalCaseResults: [],
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        manager.getEvalSetResult(invalidValue, 'resultId'),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        manager.getEvalSetResult(APP, invalidValue),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        manager.listEvalSetResults(invalidValue),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      expect(fakeStorage.calls).toEqual([]);
+    },
+  );
 });
 
 describe('createGcsEvalManagersFromUri', () => {
@@ -593,6 +642,24 @@ describe('createGcsEvalManagersFromUri', () => {
         message:
           'The eval storage URI does not name a valid GCS bucket. Supported URIs: gs://<bucket name>.',
       });
+      expect(StorageMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'gs://test..bucket',
+    'gs://a..b',
+    'gs://..',
+    'gs://../escape',
+    'gs://a\x00b',
+  ])(
+    'rejects a gs:// URI with consecutive dots, traversal, or null byte (%j)',
+    async (uri) => {
+      const error = await createGcsEvalManagersFromUri(uri).catch(
+        (e: unknown) => e,
+      );
+
+      expect(error).toBeInstanceOf(InputValidationError);
       expect(StorageMock).not.toHaveBeenCalled();
     },
   );

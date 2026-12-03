@@ -26,6 +26,7 @@ import {BaseAgent, BaseAgentConfig} from '../agents/base_agent.js';
 import {InvocationContext} from '../agents/invocation_context.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
 import {fetchWithTimeout} from '../utils/fetch_utils.js';
@@ -377,11 +378,20 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
 
       logger.debug(buildA2ARequestLog(params));
 
+      const client = this.client;
+      if (!client) {
+        throw new Error(
+          `A2A client is not initialized for agent ${this.name}.`,
+        );
+      }
+
       const useStreaming = this.card
         ? this.card.capabilities?.streaming !== false
         : true;
       if (useStreaming) {
-        for await (const chunk of this.client!.sendMessageStream(params)) {
+        for await (const chunk of toClosableAsyncIterable(
+          client.sendMessageStream(params),
+        )) {
           logger.debug(buildA2AResponseLog(chunk));
 
           if (this.a2aConfig.afterRequestCallbacks) {
@@ -412,7 +422,7 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           }
         }
       } else {
-        const result = await this.client!.sendMessage(params);
+        const result = await client.sendMessage(params);
         logger.debug(buildA2AResponseLog(result));
 
         if (this.a2aConfig.afterRequestCallbacks) {

@@ -5,11 +5,13 @@
  */
 
 import {
+  Aclosing,
   App,
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
   BaseSessionService,
+  createEventActions,
   Event,
   getPendingUserInputRequests,
   getUserInputRequests,
@@ -25,6 +27,7 @@ import {
   RunnableRoot,
   Runner,
   Session,
+  type ToolConfirmation,
   UserInputKind,
   UserInputRequest,
 } from '@google/adk';
@@ -219,6 +222,35 @@ async function getUserInput(prompt: string): Promise<string> {
   return answer;
 }
 
+const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Strips state-mutating and other non-confirmation actions from a restored
+ * saved-session event while safely retaining non-prototype
+ * `requestedToolConfirmations` entries so paused dynamic confirmations still
+ * resume.
+ */
+function sanitizeRestoredEvent(event: Event): Event {
+  const rawConfirmations = event.actions?.requestedToolConfirmations;
+  const requestedToolConfirmations: Record<string, ToolConfirmation> = {};
+  if (isRecord(rawConfirmations)) {
+    for (const [key, value] of Object.entries(rawConfirmations)) {
+      if (!PROTOTYPE_KEYS.has(key)) {
+        Object.defineProperty(requestedToolConfirmations, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+  return {
+    ...event,
+    actions: createEventActions({requestedToolConfirmations}),
+  };
+}
+
 interface RunFromInputFileOptions {
   appName: string;
   userId: string;
@@ -229,6 +261,10 @@ interface RunFromInputFileOptions {
   credentialService?: BaseCredentialService;
   fileContent: InputFile | undefined;
 }
+/**
+ * Executes scripted queries from a trusted developer `--replay` JSON fixture,
+ * seeding `fileContent.state` directly into `createSession`.
+ */
 async function runFromInputFile(
   options: RunFromInputFileOptions,
 ): Promise<Session | undefined> {
@@ -261,7 +297,7 @@ async function runFromInputFile(
     };
 
     waitingOnUser = false;
-    for await (const event of runner.runAsync(runOptions)) {
+    for await (const event of new Aclosing(runner.runAsync(runOptions))) {
       printEvent(event);
       // A scripted run has no prompt to answer at: whatever the pause asked
       // for has to be the next query in the file.
@@ -351,14 +387,16 @@ async function runInteractively(
 
       turnInFlight = true;
       try {
-        for await (const event of runner.runAsync({
-          userId: options.session.userId,
-          sessionId: options.session.id,
-          newMessage: {role: 'user', parts: [{text: query}]},
-          // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
-          // confirmation (opt-in; off by default on non-interactive surfaces).
-          runConfig: {plainTextToolConfirmation: true},
-        })) {
+        for await (const event of new Aclosing(
+          runner.runAsync({
+            userId: options.session.userId,
+            sessionId: options.session.id,
+            newMessage: {role: 'user', parts: [{text: query}]},
+            // Interactive CLI: let a plain-text "yes"/"no" resolve a pending tool
+            // confirmation (opt-in; off by default on non-interactive surfaces).
+            runConfig: {plainTextToolConfirmation: true},
+          }),
+        )) {
           printEvent(event);
         }
       } catch (error) {
@@ -384,6 +422,10 @@ async function runInteractively(
  */
 export interface RunAgentOptions {
   agentPath: string;
+  /**
+   * Path to a trusted developer `--replay` JSON file whose `state` seeds
+   * `createSession` directly and whose `queries` run sequentially.
+   */
   inputFile?: string;
   savedSessionFile?: string;
   saveSession?: boolean;
@@ -477,19 +519,20 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
         options.savedSessionFile,
       );
       if (loadedSession) {
+        const sanitizedEvents: Event[] = [];
         for (const event of loadedSession.events) {
+          const sanitized = sanitizeRestoredEvent(event);
+          sanitizedEvents.push(sanitized);
           await sessionService.appendEvent({
             session,
-            event: markRestored(event),
+            event: markRestored(sanitized),
           });
-          printEvent(event, {announcePauses: false});
+          printEvent(sanitized, {announcePauses: false});
         }
 
         // Only the pauses the transcript never answered are still live, and
         // they are what the prompt below is waiting on.
-        for (const request of getPendingUserInputRequests(
-          loadedSession.events,
-        )) {
+        for (const request of getPendingUserInputRequests(sanitizedEvents)) {
           console.log(renderUserInputRequest(request));
         }
       }

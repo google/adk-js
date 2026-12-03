@@ -19,8 +19,13 @@ import {
   InMemoryCredentialService,
   InvocationContext,
   createSession,
+  tempInternalStateKey,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
 
 const AUTHORIZATION_CODE_SCHEME: AuthScheme = {
   type: 'oauth2',
@@ -237,7 +242,7 @@ describe('CredentialManager', () => {
     const saveSpy = vi.spyOn(credentialService, 'saveCredential');
     const context = createToolContext({
       credentialService,
-      state: {'temp:oauth2_cred': responseCredential},
+      state: {[tempInternalStateKey('auth_oauth2_cred')]: responseCredential},
     });
 
     const manager = new CredentialManager(authConfig);
@@ -376,7 +381,7 @@ describe('CredentialManager', () => {
     };
     const context = createToolContext({
       credentialService,
-      state: {'temp:oauth2_cred': responseCredential},
+      state: {[tempInternalStateKey('auth_oauth2_cred')]: responseCredential},
     });
 
     const manager = new CredentialManager(authConfig);
@@ -404,7 +409,7 @@ describe('CredentialManager', () => {
       rawAuthCredential: createOAuth2Credential(),
     };
     const context = createToolContext({
-      state: {'temp:oauth2_cred': responseCredential},
+      state: {[tempInternalStateKey('auth_oauth2_cred')]: responseCredential},
     });
 
     const manager = new CredentialManager(authConfig);
@@ -528,7 +533,7 @@ describe('CredentialManager', () => {
     const saveSpy = vi.spyOn(credentialService, 'saveCredential');
     const context = createToolContext({
       credentialService,
-      state: {'temp:sa_cred': bearerFromResponse},
+      state: {[tempInternalStateKey('auth_sa_cred')]: bearerFromResponse},
     });
 
     const manager = new CredentialManager(authConfig);
@@ -757,7 +762,7 @@ describe('CredentialManager', () => {
       authScheme: API_KEY_SCHEME,
     };
     const context = createToolContext({
-      state: {'temp:api_key_cred': apiKeyFromResponse},
+      state: {[tempInternalStateKey('auth_api_key_cred')]: apiKeyFromResponse},
     });
 
     const manager = new CredentialManager(authConfig);
@@ -780,7 +785,7 @@ describe('CredentialManager', () => {
       rawAuthCredential: createOAuth2Credential(),
     };
     const context = createToolContext({
-      state: {'temp:oauth2_cred': authResponse},
+      state: {[tempInternalStateKey('auth_oauth2_cred')]: authResponse},
     });
     const exchanger = new FakeExchanger(async () => ({
       credential: exchanged,
@@ -853,7 +858,7 @@ describe('CredentialManager', () => {
       const saveSpy = vi.spyOn(credentialService, 'saveCredential');
       const context = createToolContext({
         credentialService,
-        state: {'temp:code_cred': unexchanged},
+        state: {[tempInternalStateKey('auth_code_cred')]: unexchanged},
       });
 
       const manager = new CredentialManager(authConfig);
@@ -883,7 +888,7 @@ describe('CredentialManager', () => {
     const credentialService = new InMemoryCredentialService();
     const context = createToolContext({
       credentialService,
-      state: {'temp:oauth2_cred': freshAuthResponse},
+      state: {[tempInternalStateKey('auth_oauth2_cred')]: freshAuthResponse},
     });
     await credentialService.saveCredential(
       {...authConfig, exchangedAuthCredential: storedSpent},
@@ -1070,7 +1075,9 @@ describe('CredentialManager', () => {
       sessionId: 'session-a',
       functionCallId: 'call-a',
       credentialService,
-      state: {'temp:shared_oauth2_key': userACredential},
+      state: {
+        [tempInternalStateKey('auth_shared_oauth2_key')]: userACredential,
+      },
     });
     const contextB = createToolContext({
       userId: 'user-b',

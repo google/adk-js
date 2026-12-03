@@ -5,6 +5,7 @@
  */
 
 import {objectSchemaFields, SchemaLike} from '../utils/schema.js';
+import {defineStateProperty, isInternalStateKey} from './internal_state.js';
 import {recordStateWrite} from './state_write_order.js';
 
 /** Raised when a state mutation violates the declared state schema. */
@@ -37,7 +38,8 @@ export class State {
     private delta: Record<string, unknown> = {},
     /**
      * Declares the keys this state may hold and their types. When set, every
-     * mutation is checked against it; prefixed keys are exempt.
+     * mutation is checked against it; prefixed and ADK-internal keys are
+     * exempt.
      */
     readonly schema?: SchemaLike,
   ) {}
@@ -59,11 +61,16 @@ export class State {
    * match the declared type.
    *
    * Prefixed keys (`app:`, `user:`, `temp:`, or any other namespace) belong to
-   * a scope wider than this state and are never validated — the same carve-out
-   * adk-python makes.
+   * a scope wider than this state and are never validated. ADK-internal keys
+   * (`__adk_internal_*`) are also exempt so internal control-plane writes do
+   * not fail user-defined state schemas.
    */
   private validate(key: string, value: unknown): void {
-    if (this.schema === undefined || key.includes(':')) {
+    if (
+      this.schema === undefined ||
+      key.includes(':') ||
+      isInternalStateKey(key)
+    ) {
       return;
     }
     const fields = objectSchemaFields(this.schema);
@@ -120,8 +127,8 @@ export class State {
    */
   set(key: string, value: unknown) {
     this.validate(key, value);
-    this.value[key] = value;
-    this.delta[key] = value;
+    defineStateProperty(this.value, key, value);
+    defineStateProperty(this.delta, key, value);
     // Stamp the write so that committing this delta later cannot roll the key
     // back over a newer write. See `state_write_order.ts`.
     recordStateWrite(this.value, this.delta, key);
@@ -133,6 +140,29 @@ export class State {
    */
   has(key: string): boolean {
     return Object.hasOwn(this.value, key) || Object.hasOwn(this.delta, key);
+  }
+
+  /**
+   * Returns the value of the given key when the state holds it, and otherwise
+   * stores `defaultValue` under the key and returns it.
+   *
+   * A key that {@link has} reports is never overwritten, even when its value is
+   * `undefined`, and reading it records no delta. A missing key is written
+   * through {@link set}, so the default is validated against {@link schema}.
+   *
+   * An omitted `defaultValue` stores `undefined`. JSON serialization drops
+   * `undefined`, so pass `null` when a persisted session must keep the key.
+   *
+   * @param key The key to read or initialize.
+   * @param defaultValue The value to store when the key is missing.
+   * @return The existing value, or `defaultValue` when the key was missing.
+   */
+  setDefault<T = unknown>(key: string, defaultValue?: T): T | undefined {
+    if (this.has(key)) {
+      return this.get<T>(key);
+    }
+    this.set(key, defaultValue);
+    return defaultValue;
   }
 
   /**
@@ -150,9 +180,9 @@ export class State {
   update(delta: Record<string, unknown>) {
     this.validateDelta(delta);
     // This should be revised while working on the parallel tool execution.
-    Object.assign(this.delta, delta);
-    Object.assign(this.value, delta);
-    for (const key of Object.keys(delta)) {
+    for (const [key, value] of Object.entries(delta)) {
+      defineStateProperty(this.delta, key, value);
+      defineStateProperty(this.value, key, value);
       recordStateWrite(this.value, this.delta, key);
     }
   }

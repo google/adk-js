@@ -15,6 +15,7 @@ import {Event as AdkEvent} from '../events/event.js';
 import {isRunner, Runner, RunnerConfig} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 import {
@@ -88,7 +89,6 @@ export interface AgentExecutorConfig {
  * AgentExecutor invokes an ADK agent and translates session events to A2A events.
  */
 export class A2AAgentExecutor implements AgentExecutor {
-  private agentPartialArtifactIdsMap: Record<string, string> = {};
   private runnerPromise?: Promise<Runner>;
   private warnedUnauthenticatedUserName = false;
 
@@ -168,25 +168,29 @@ export class A2AAgentExecutor implements AgentExecutor {
       );
 
       const adkEvents: AdkEvent[] = [];
-      for await (const adkEvent of adkRunner.runAsync({
-        userId,
-        sessionId,
-        newMessage: genAIUserMessage,
-        // Marked remote so the run knows this message came from a peer rather
-        // than from the operator: a human-in-the-loop gate is not answerable
-        // over A2A unless the deployment opts in.
-        runConfig: {
-          ...this.config.runConfig,
-          remoteDelivered: true,
-          ...(a2aMetadata ? {a2aMetadata} : {}),
-        },
-      })) {
+      const partialArtifactIds = new Map<string, string>();
+      for await (const adkEvent of new Aclosing(
+        adkRunner.runAsync({
+          userId,
+          sessionId,
+          newMessage: genAIUserMessage,
+          // Marked remote so the run knows this message came from a peer rather
+          // than from the operator: a human-in-the-loop gate is not answerable
+          // over A2A unless the deployment opts in.
+          runConfig: {
+            ...this.config.runConfig,
+            remoteDelivered: true,
+            ...(a2aMetadata ? {a2aMetadata} : {}),
+          },
+        }),
+      )) {
         adkEvents.push(adkEvent);
 
-        const a2aEvent = this.convertAdkEventToA2AEvent(
+        const a2aEvent = convertAdkEventToA2AEvent({
           adkEvent,
           executorContext,
-        );
+          partialArtifactIds,
+        });
         if (!a2aEvent) {
           continue;
         }
@@ -259,40 +263,6 @@ export class A2AAgentExecutor implements AgentExecutor {
     );
   }
 
-  private convertAdkEventToA2AEvent(
-    adkEvent: AdkEvent,
-    executorContext: ExecutorContext,
-  ): TaskArtifactUpdateEvent | undefined {
-    const a2aParts = toA2AParts(
-      adkEvent.content?.parts,
-      adkEvent.longRunningToolIds,
-    );
-    if (a2aParts.length === 0) {
-      return undefined;
-    }
-
-    const artifactId =
-      this.agentPartialArtifactIdsMap[adkEvent.author!] || randomUUID();
-
-    const a2aEvent = createTaskArtifactUpdateEvent({
-      taskId: executorContext.requestContext.taskId,
-      contextId: executorContext.requestContext.contextId,
-      artifactId,
-      parts: a2aParts,
-      metadata: getA2AEventMetadata(adkEvent, executorContext),
-      append: adkEvent.partial,
-      lastChunk: !adkEvent.partial,
-    });
-
-    if (adkEvent.partial) {
-      this.agentPartialArtifactIdsMap[adkEvent.author!] = artifactId;
-    } else {
-      delete this.agentPartialArtifactIdsMap[adkEvent.author!];
-    }
-
-    return a2aEvent;
-  }
-
   /**
    * Writes the final status event to the queue.
    */
@@ -315,6 +285,45 @@ export class A2AAgentExecutor implements AgentExecutor {
 
     eventBus.publish(event);
   }
+}
+
+function convertAdkEventToA2AEvent({
+  adkEvent,
+  executorContext,
+  partialArtifactIds,
+}: {
+  adkEvent: AdkEvent;
+  executorContext: ExecutorContext;
+  partialArtifactIds: Map<string, string>;
+}): TaskArtifactUpdateEvent | undefined {
+  const a2aParts = toA2AParts(
+    adkEvent.content?.parts,
+    adkEvent.longRunningToolIds,
+  );
+  if (a2aParts.length === 0) {
+    return undefined;
+  }
+
+  const author = adkEvent.author ?? '';
+  const artifactId = partialArtifactIds.get(author) ?? randomUUID();
+
+  const a2aEvent = createTaskArtifactUpdateEvent({
+    taskId: executorContext.requestContext.taskId,
+    contextId: executorContext.requestContext.contextId,
+    artifactId,
+    parts: a2aParts,
+    metadata: getA2AEventMetadata(adkEvent, executorContext),
+    append: adkEvent.partial,
+    lastChunk: !adkEvent.partial,
+  });
+
+  if (adkEvent.partial) {
+    partialArtifactIds.set(author, artifactId);
+  } else {
+    partialArtifactIds.delete(author);
+  }
+
+  return a2aEvent;
 }
 
 /**

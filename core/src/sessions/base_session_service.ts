@@ -275,24 +275,27 @@ export function trimTempState(
 }
 
 /**
- * Merges app state, user state, and session state.
+ * Merges app state, user state, and session state into a null-prototype map.
  *
  * @param appState The application state.
  * @param userState The user state.
  * @param sessionState The session state.
- * @return The merged state.
+ * @return The merged null-prototype state map.
  */
 export function mergeStates(
   appState: Record<string, unknown> = {},
   userState: Record<string, unknown> = {},
   sessionState: Record<string, unknown> = {},
 ) {
-  const merged = cloneDeep(sessionState);
+  const merged: Record<string, unknown> = Object.create(null);
+  for (const [k, v] of Object.entries(sessionState)) {
+    merged[k] = cloneDeep(v);
+  }
   for (const [k, v] of Object.entries(appState)) {
-    merged[State.APP_PREFIX + k] = v;
+    merged[State.APP_PREFIX + k] = cloneDeep(v);
   }
   for (const [k, v] of Object.entries(userState)) {
-    merged[State.USER_PREFIX + k] = v;
+    merged[State.USER_PREFIX + k] = cloneDeep(v);
   }
   return merged;
 }

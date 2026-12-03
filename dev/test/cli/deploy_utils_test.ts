@@ -5,7 +5,10 @@
  */
 
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {spawnAsync} from '../../src/cli/deploy/deploy_utils.js';
+import {
+  assertSafeDockerfileToken,
+  spawnAsync,
+} from '../../src/cli/deploy/deploy_utils.js';
 
 const spawnMock = vi.fn();
 
@@ -62,5 +65,19 @@ describe('spawnAsync', () => {
       stdio: 'inherit',
       shell: false,
     });
+  });
+});
+
+describe('assertSafeDockerfileToken', () => {
+  it.each(['.', '..'])('rejects traversal segment %j', (token) => {
+    expect(() => assertSafeDockerfileToken(token, 'appName')).toThrow(
+      /Invalid appName/,
+    );
+  });
+
+  it('accepts valid identifiers with embedded dots', () => {
+    expect(() =>
+      assertSafeDockerfileToken('my-agent_v2.1', 'appName'),
+    ).not.toThrow();
   });
 });

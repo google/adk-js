@@ -1614,4 +1614,57 @@ describe('BaseAgent', () => {
       expect(parent.findSubAgent('nonExistentAgent')).toBeUndefined();
     });
   });
+
+  describe('generator cleanup on next() rejection', () => {
+    it.each(['runAsync', 'runLive'] as const)(
+      'calls return(undefined) once on custom %s implementation when next() rejects',
+      async (mode) => {
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<Event, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<Event, void, void> = {
+          next: async () => {
+            throw new Error(`custom ${mode} failure`);
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+
+        const agent = new (class extends BaseAgent {
+          protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+          protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+        })({name: 'rejectingAgent'});
+
+        const parentContext = new InvocationContext({
+          invocationId: 'inv-base-reject',
+          agent,
+          session: createSession({id: 'sess-base-reject', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        });
+
+        await expect(
+          (async () => {
+            for await (const _ of agent[mode](parentContext)) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow(`custom ${mode} failure`);
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      },
+    );
+  });
 });

@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Session, createEvent, createSession} from '@google/adk';
+import {
+  InputValidationError,
+  type Session,
+  createEvent,
+  createSession,
+} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {AdkApiClient} from '../../src/server/adk_api_client.js';
@@ -589,5 +594,360 @@ describe('AdkApiClient', () => {
         },
       );
     });
+  });
+
+  describe('backendUrl validation', () => {
+    it.each([
+      '',
+      '   ',
+      'localhost:3000',
+      'ftp://example.com',
+      'javascript:alert(1)',
+      'not a url',
+      'https://example.com/api?foo=1',
+      'https://example.com/api#frag',
+      'https://example.com/api?',
+      'https://example.com/api#',
+      'https://example.com/api\r\n',
+      'https://example.com\t/api',
+      'https://example.com/\x00api',
+      'https://example.com\\api',
+      'https://example.com/a\\b',
+    ])('rejects invalid backendUrl %j', (backendUrl) => {
+      expect(() => new AdkApiClient({backendUrl})).toThrow(
+        InputValidationError,
+      );
+    });
+
+    it.each([
+      {
+        label: 'https URL with username and password',
+        buildUrl: (pass: string) => `https://admin:${pass}` + '@example.com',
+      },
+      {
+        label: 'https URL with username only',
+        buildUrl: () => 'https://admin' + '@example.com',
+      },
+      {
+        label: 'https URL with password only',
+        buildUrl: (pass: string) => `https://:${pass}` + '@example.com',
+      },
+      {
+        label: 'disallowed protocol with userinfo',
+        buildUrl: (pass: string) => `ftp://admin:${pass}` + '@example.com',
+      },
+      {
+        label: 'malformed host with userinfo',
+        buildUrl: (pass: string) => `http://admin:${pass}` + '@invalid host',
+      },
+      {
+        label: 'query string with userinfo',
+        buildUrl: (pass: string) =>
+          `https://admin:${pass}` + '@example.com/api?token=1',
+      },
+      {
+        label: 'fragment with userinfo',
+        buildUrl: (pass: string) =>
+          `https://admin:${pass}` + '@example.com/api#frag',
+      },
+    ])(
+      'never echoes embedded credentials when rejecting $label',
+      ({buildUrl}) => {
+        const secret = 's3cr3t-pass';
+        let caught: unknown;
+        try {
+          new AdkApiClient({backendUrl: buildUrl(secret)});
+        } catch (err: unknown) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(InputValidationError);
+        const message = caught instanceof Error ? caught.message : '';
+        expect(message).not.toContain(secret);
+        expect(message).not.toContain('admin');
+      },
+    );
+
+    it('strips trailing slashes from valid backendUrl values', async () => {
+      const clientWithSlashes = new AdkApiClient({
+        backendUrl: `https://example.com/api${'/'.repeat(5000)}`,
+      });
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ['app1'],
+      });
+
+      await clientWithSlashes.listApps();
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://example.com/api/list-apps',
+        undefined,
+      );
+    });
+  });
+
+  describe('URL segment validation and percent-encoding', () => {
+    const invalidSegments = [
+      '../evil',
+      '..',
+      '.',
+      'a\\b',
+      'a/b',
+      '',
+      '   ',
+      ' .. ',
+      ' . ',
+      ' C:evil ',
+    ];
+    const invalidArtifactNames = [
+      '../evil',
+      '..',
+      '.',
+      'a\\b',
+      '',
+      '   ',
+      ' .. ',
+      ' . ',
+      ' C:evil ',
+      'a/../b',
+      'a/./b',
+      '/a/b',
+      'a/b/',
+      'a//b',
+      'a/ .. /b',
+      'a/C:evil',
+      'user:..',
+      'user:.',
+      'user:',
+      'user:   ',
+      'user: .. ',
+      'user: doc.txt',
+      ' user:..',
+      ' user:doc.txt',
+      'user:user:..',
+      'user:user:doc.txt',
+      'user:/a',
+      'user:\\a',
+      'user:C:evil',
+      'user:a\x00b',
+    ];
+
+    it.each(invalidSegments)(
+      'rejects invalid segment %j before calling fetch across session and artifact methods',
+      async (bad) => {
+        await expect(
+          client.getSession({appName: bad, userId: 'u1', sessionId: 's1'}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.getSession({appName: 'app1', userId: bad, sessionId: 's1'}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.getSession({appName: 'app1', userId: 'u1', sessionId: bad}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.createSession({appName: bad, userId: 'u1'}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.createSession({appName: 'app1', userId: 'u1', sessionId: bad}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.deleteSession({appName: 'app1', userId: 'u1', sessionId: bad}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.listSessions({appName: bad, userId: 'u1'}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.listAllSessions({userId: bad}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.listArtifacts({appName: 'app1', userId: bad, sessionId: 's1'}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client
+            .runAsync({
+              appName: bad,
+              userId: 'u1',
+              sessionId: 's1',
+              newMessage: 'hello',
+            })
+            .next(),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client
+            .runAsync({
+              appName: 'app1',
+              userId: bad,
+              sessionId: 's1',
+              newMessage: 'hello',
+            })
+            .next(),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client
+            .runAsync({
+              appName: 'app1',
+              userId: 'u1',
+              sessionId: bad,
+              newMessage: 'hello',
+            })
+            .next(),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(invalidArtifactNames)(
+      'rejects invalid artifactName %j before calling fetch',
+      async (artifactName) => {
+        await expect(
+          client.loadArtifact({
+            appName: 'app1',
+            userId: 'u1',
+            sessionId: 's1',
+            artifactName,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.listArtifactVersions({
+            appName: 'app1',
+            userId: 'u1',
+            sessionId: 's1',
+            artifactName,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          client.deleteArtifact({
+            appName: 'app1',
+            userId: 'u1',
+            sessionId: 's1',
+            artifactName,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('percent-encodes ? and # in path segments so query and hash stay empty', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () =>
+          createSession({
+            id: 'id#frag',
+            appName: 'app?admin=1',
+            userId: 'user#1',
+            state: {},
+          }),
+      });
+
+      await client.getSession({
+        appName: 'app?admin=1',
+        userId: 'user#1',
+        sessionId: 'id?admin=1#frag',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const calledUrl = String(fetchMock.mock.calls[0]?.[0]);
+      expect(calledUrl).toBe(
+        `${mockBackendUrl}/apps/app%3Fadmin%3D1/users/user%231/sessions/id%3Fadmin%3D1%23frag`,
+      );
+      const parsed = new URL(calledUrl);
+      expect(parsed.search).toBe('');
+      expect(parsed.hash).toBe('');
+    });
+
+    it('allows and percent-encodes user:-prefixed artifactName', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({text: 'ok'}),
+      });
+
+      await client.loadArtifact({
+        appName: 'app1',
+        userId: 'u1',
+        sessionId: 's1',
+        artifactName: 'user:file.txt',
+        version: 0,
+      });
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        `${mockBackendUrl}/apps/app1/users/u1/sessions/s1/artifacts/user%3Afile.txt/versions/0`,
+        {
+          method: 'GET',
+          headers: {'Content-Type': 'application/json'},
+        },
+      );
+    });
+
+    it.each([
+      {artifactName: 'reports/q1.txt', encoded: 'reports%2Fq1.txt'},
+      {artifactName: 'user:dir/file.txt', encoded: 'user%3Adir%2Ffile.txt'},
+    ])(
+      'allows and percent-encodes nested artifactName $artifactName across artifact methods',
+      async ({artifactName, encoded}) => {
+        fetchMock.mockResolvedValue({
+          ok: true,
+          json: async () => ({text: 'ok'}),
+        });
+
+        await client.loadArtifact({
+          appName: 'app1',
+          userId: 'u1',
+          sessionId: 's1',
+          artifactName,
+        });
+        await client.listArtifactVersions({
+          appName: 'app1',
+          userId: 'u1',
+          sessionId: 's1',
+          artifactName,
+        });
+        await client.deleteArtifact({
+          appName: 'app1',
+          userId: 'u1',
+          sessionId: 's1',
+          artifactName,
+        });
+
+        expect(fetchMock).toHaveBeenNthCalledWith(
+          1,
+          `${mockBackendUrl}/apps/app1/users/u1/sessions/s1/artifacts/${encoded}`,
+          {method: 'GET', headers: {'Content-Type': 'application/json'}},
+        );
+        expect(fetchMock).toHaveBeenNthCalledWith(
+          2,
+          `${mockBackendUrl}/apps/app1/users/u1/sessions/s1/artifacts/${encoded}/versions`,
+          {method: 'GET', headers: {'Content-Type': 'application/json'}},
+        );
+        expect(fetchMock).toHaveBeenNthCalledWith(
+          3,
+          `${mockBackendUrl}/apps/app1/users/u1/sessions/s1/artifacts/${encoded}`,
+          {method: 'DELETE', headers: {'Content-Type': 'application/json'}},
+        );
+      },
+    );
+
+    it.each([
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+    ])(
+      'rejects invalid artifact version %s before calling fetch',
+      async (version) => {
+        await expect(
+          client.loadArtifact({
+            appName: 'app1',
+            userId: 'u1',
+            sessionId: 's1',
+            artifactName: 'file.txt',
+            version,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
   });
 });

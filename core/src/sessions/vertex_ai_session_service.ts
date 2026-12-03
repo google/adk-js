@@ -23,11 +23,20 @@ import {isCompactedEvent} from '../events/compacted_event.js';
 import {experimental} from '../utils/experimental.js';
 
 import {AuthConfig} from '../auth/auth_tool.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {Event, NodeInfo, Route} from '../events/event.js';
 import {EventActions} from '../events/event_actions.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
-import {formatError} from '../utils/error_utils.js';
+import {describeValueType, formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  parseReasoningEngineResourceName,
+  validateGcpResourcePath,
+  type ReasoningEngineResourceName,
+} from '../utils/resource_name_validation.js';
 import {
   EXPRESS_MODE_UNSUPPORTED_MESSAGE,
   getExpressModeApiKey,
@@ -44,12 +53,112 @@ import {
   ListSessionsResponse,
   trimTempState,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
+const MAX_NUMERIC_REASONING_ENGINE_ID_LENGTH = 128;
+const MAX_APP_NAME_ERROR_PREVIEW_LENGTH = 64;
+const UNSAFE_ERROR_CHAR_PATTERN = /[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu;
+const NUMERIC_ID_RE = /^\d+$/;
 const GRPC_NOT_FOUND = 5;
 const HTTP_NOT_FOUND = 404;
 const HTTP_BAD_REQUEST = 400;
+
+function escapeCodePointForJson(ch: string): string {
+  let out = '';
+  for (let i = 0; i < ch.length; i++) {
+    out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
+  }
+  return out;
+}
+
+function safeDescribeValueType(value: unknown): string {
+  try {
+    return describeValueType(value);
+  } catch {
+    return 'object';
+  }
+}
+
+/**
+ * Formats an untrusted `appName` into a truncated, control-character-escaped
+ * preview safe for error messages without throwing on hostile objects.
+ */
+function formatAppNameForError(value: unknown): string {
+  const raw =
+    typeof value === 'string' ? value : `<${safeDescribeValueType(value)}>`;
+  const truncated =
+    raw.length > MAX_APP_NAME_ERROR_PREVIEW_LENGTH
+      ? `${raw.slice(0, MAX_APP_NAME_ERROR_PREVIEW_LENGTH)}...`
+      : raw;
+  return JSON.stringify(truncated)
+    .slice(1, -1)
+    .replace(UNSAFE_ERROR_CHAR_PATTERN, escapeCodePointForJson);
+}
+
+function formatOperationError(error: Record<string, unknown>): string {
+  const formatted = formatError(error);
+  if (formatted !== '[object Object]' && formatted !== 'Unknown error') {
+    return formatted;
+  }
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return formatted;
+  }
+}
+
+function matchesConfiguredProject(
+  candidateProjectId: string,
+  configuredProjectId: string,
+): boolean {
+  return (
+    candidateProjectId === configuredProjectId ||
+    (!NUMERIC_ID_RE.test(configuredProjectId) &&
+      NUMERIC_ID_RE.test(candidateProjectId))
+  );
+}
+
+function validateScopedOperationName(
+  rawName: unknown,
+  configuredProjectId?: string,
+  configuredLocation?: string,
+): string {
+  const operationName = validateGcpResourcePath(rawName);
+  if (operationName.startsWith('projects/')) {
+    const parts = operationName.split('/');
+    if (
+      parts.length < 6 ||
+      parts[0] !== 'projects' ||
+      parts[2] !== 'locations' ||
+      parts[parts.length - 2] !== 'operations'
+    ) {
+      throw new InputValidationError(
+        "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
+      );
+    }
+    const projectId = assertSafeGcpProjectId(parts[1], 'projectId');
+    const location = assertSafeGcpLocation(parts[3], 'location');
+    assertSafeGcpResourceId(parts[parts.length - 1], 'operationId', {
+      allowDot: true,
+    });
+    if (configuredLocation && location !== configuredLocation) {
+      throw new InputValidationError(
+        `Operation location '${location}' does not match configured location '${configuredLocation}'.`,
+      );
+    }
+    if (
+      configuredProjectId &&
+      !matchesConfiguredProject(projectId, configuredProjectId)
+    ) {
+      throw new InputValidationError(
+        `Operation project '${projectId}' does not match configured project '${configuredProjectId}'.`,
+      );
+    }
+  }
+  return operationName;
+}
 
 /**
  * `eventMetadata.customMetadata` key carrying the workflow fields of an
@@ -133,11 +242,30 @@ type EventsPage = {
   nextPageToken?: string;
 };
 
+const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.vertexAiSessionService',
+);
+
+/**
+ * Type guard to check if an object is an instance of {@link VertexAiSessionService}.
+ */
+export function isVertexAiSessionService(
+  obj: unknown,
+): obj is VertexAiSessionService {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
+    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
+  );
+}
+
 /**
  * A session service implementation that integrates with Vertex AI Agent Engine Sessions.
  */
 @experimental
 export class VertexAiSessionService extends BaseSessionService {
+  readonly [VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] = true;
   private sessions: Sessions;
   private agentEngineId?: string;
   private expressModeApiKey?: string;
@@ -146,24 +274,49 @@ export class VertexAiSessionService extends BaseSessionService {
 
   constructor(options: VertexAiSessionServiceOptions) {
     super();
-    this.agentEngineId = options.agentEngineId;
+    if (options.agentEngineId !== undefined) {
+      this.agentEngineId = assertSafeGcpResourceId(
+        options.agentEngineId,
+        'agentEngineId',
+      );
+    }
+    if (options.projectId !== undefined) {
+      this.projectId = assertSafeGcpProjectId(options.projectId, 'projectId');
+    }
+    if (options.location !== undefined) {
+      this.location = assertSafeGcpLocation(options.location, 'location');
+    }
     // Only the options the caller passed decide express mode. Resolving the
     // environment first would make an explicit `expressModeApiKey` clash with
     // an ambient GOOGLE_CLOUD_PROJECT.
     this.expressModeApiKey = getExpressModeApiKey(
-      options.projectId,
-      options.location,
+      this.projectId,
+      this.location,
       options.expressModeApiKey,
     );
     // A key the caller passed must never be dropped in favor of the
     // environment, so the fallback only applies when no key was passed.
     const useEnvironment = !options.expressModeApiKey;
-    this.projectId =
-      options.projectId ||
-      (useEnvironment ? process.env['GOOGLE_CLOUD_PROJECT'] : undefined);
-    this.location =
-      options.location ||
-      (useEnvironment ? process.env['GOOGLE_CLOUD_LOCATION'] : undefined);
+    if (
+      this.projectId === undefined &&
+      useEnvironment &&
+      process.env['GOOGLE_CLOUD_PROJECT']
+    ) {
+      this.projectId = assertSafeGcpProjectId(
+        process.env['GOOGLE_CLOUD_PROJECT'],
+        'projectId',
+      );
+    }
+    if (
+      this.location === undefined &&
+      useEnvironment &&
+      process.env['GOOGLE_CLOUD_LOCATION']
+    ) {
+      this.location = assertSafeGcpLocation(
+        process.env['GOOGLE_CLOUD_LOCATION'],
+        'location',
+      );
+    }
 
     // sessions is primarily for testing to inject a mock client.
     if (options.sessions) {
@@ -188,18 +341,36 @@ export class VertexAiSessionService extends BaseSessionService {
     if (this.agentEngineId) {
       return this.agentEngineId;
     }
-    if (/^\d+$/.test(appName)) {
+    if (
+      typeof appName === 'string' &&
+      appName.length <= MAX_NUMERIC_REASONING_ENGINE_ID_LENGTH &&
+      NUMERIC_ID_RE.test(appName)
+    ) {
       return appName;
     }
-    const pattern =
-      /^projects\/([a-zA-Z0-9-_]+)\/locations\/([a-zA-Z0-9-_]+)\/reasoningEngines\/(\d+)$/;
-    const match = appName.match(pattern);
-    if (!match) {
-      throw new Error(
-        `App name ${appName} is not valid. It should either be the full ReasoningEngine resource name, or the reasoning engine id.`,
+    let parsed: ReasoningEngineResourceName;
+    try {
+      parsed = parseReasoningEngineResourceName(appName);
+    } catch (err: unknown) {
+      throw new InputValidationError(
+        `App name ${formatAppNameForError(appName)} is not valid. It should either be the full ReasoningEngine resource name, or the reasoning engine id.`,
+        {cause: err},
       );
     }
-    return match[3];
+    if (this.location && parsed.location !== this.location) {
+      throw new InputValidationError(
+        `App name location '${parsed.location}' does not match configured location '${this.location}'.`,
+      );
+    }
+    if (
+      this.projectId &&
+      !matchesConfiguredProject(parsed.projectId, this.projectId)
+    ) {
+      throw new InputValidationError(
+        `App name project '${parsed.projectId}' does not match configured project '${this.projectId}'.`,
+      );
+    }
+    return parsed.reasoningEngineId;
   }
 
   /**
@@ -223,40 +394,72 @@ export class VertexAiSessionService extends BaseSessionService {
     }
 
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const filteredState = state ? trimTempState(state) : undefined;
+    const safeSessionId =
+      sessionId !== undefined
+        ? assertSafeGcpResourceId(sessionId, 'sessionId')
+        : undefined;
+    const cleanedState = withoutInternalState(state);
+    const filteredState = cleanedState
+      ? trimTempState(cleanedState)
+      : undefined;
     let apiResponse = await this.sessions.createInternal({
       name: `reasoningEngines/${reasoningEngineId}`,
       userId: userId,
       config: {
         ...(filteredState ? {sessionState: filteredState} : {}),
-        ...(sessionId ? {sessionId} : {}),
+        ...(safeSessionId ? {sessionId: safeSessionId} : {}),
         ...(ttl != null ? {ttl} : {}),
         ...(expireTime != null ? {expireTime} : {}),
       },
     });
 
-    const operationName = apiResponse.name!;
+    if (!apiResponse.done) {
+      const operationName = validateScopedOperationName(
+        apiResponse.name,
+        this.projectId,
+        this.location,
+      );
+      let attempts = 0;
+      while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
+        const [nextResponse] = await Promise.all([
+          this.sessions.getSessionOperationInternal({
+            operationName,
+          }),
+          new Promise((resolve) => setTimeout(resolve, 1000)),
+        ]);
+        apiResponse = nextResponse;
+        attempts++;
+      }
 
-    let attempts = 0;
-    while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
-      const [nextResponse] = await Promise.all([
-        this.sessions.getSessionOperationInternal({
-          operationName: operationName,
-        }),
-        new Promise((resolve) => setTimeout(resolve, 1000)),
-      ]);
-      apiResponse = nextResponse;
-      attempts++;
+      if (!apiResponse.done) {
+        throw new Error(
+          `Session creation operation ${operationName} did not complete in time.`,
+        );
+      }
     }
 
-    if (!apiResponse.done) {
+    if (apiResponse.error) {
       throw new Error(
-        `Session creation operation ${operationName} did not complete in time.`,
+        `Session creation failed: ${formatOperationError(apiResponse.error)}`,
       );
     }
 
-    const getSessionResponse = apiResponse.response as VertexAiSession;
-    const id = getSessionResponse.name?.split('/').pop() || '';
+    const getSessionResponse = apiResponse.response as
+      VertexAiSession | undefined;
+    if (
+      !getSessionResponse ||
+      typeof getSessionResponse.name !== 'string' ||
+      getSessionResponse.name.length === 0
+    ) {
+      throw new InputValidationError(
+        'Session creation response is missing a valid resource name.',
+      );
+    }
+    const sessionName = validateGcpResourcePath(getSessionResponse.name);
+    const id = assertSafeGcpResourceId(
+      sessionName.split('/').pop(),
+      'sessionId',
+    );
 
     return createSession({
       id,
@@ -277,7 +480,8 @@ export class VertexAiSessionService extends BaseSessionService {
     config,
   }: GetSessionRequest): Promise<Session | undefined> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const sessionResourceName = `reasoningEngines/${reasoningEngineId}/sessions/${sessionId}`;
+    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId');
+    const sessionResourceName = `reasoningEngines/${reasoningEngineId}/sessions/${safeSessionId}`;
 
     try {
       let getSessionResponse: VertexAiSession | undefined;
@@ -465,6 +669,7 @@ export class VertexAiSessionService extends BaseSessionService {
     sessionId,
   }: DeleteSessionRequest): Promise<void> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
+    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId');
 
     // A session may only be deleted by the user it belongs to. getSession
     // already enforces this and throws when the stored session's userId does
@@ -474,7 +679,7 @@ export class VertexAiSessionService extends BaseSessionService {
     const session = await this.getSession({
       appName,
       userId,
-      sessionId,
+      sessionId: safeSessionId,
       config: {numRecentEvents: 0},
     });
     if (!session) {
@@ -483,11 +688,11 @@ export class VertexAiSessionService extends BaseSessionService {
 
     try {
       await this.sessions.delete({
-        name: `reasoningEngines/${reasoningEngineId}/sessions/${sessionId}`,
+        name: `reasoningEngines/${reasoningEngineId}/sessions/${safeSessionId}`,
       });
     } catch (error: unknown) {
       logger.error(
-        `Error deleting session ${sessionId}: ${formatError(error)}`,
+        `Error deleting session ${safeSessionId}: ${formatError(error)}`,
       );
       throw error;
     }
@@ -497,10 +702,11 @@ export class VertexAiSessionService extends BaseSessionService {
     session,
     event,
   }: AppendEventRequest): Promise<Event> {
+    const reasoningEngineId = this.getReasoningEngineId(session.appName);
+    const safeSessionId = assertSafeGcpResourceId(session.id, 'sessionId');
+
     await super.appendEvent({session, event});
     session.lastUpdateTime = event.timestamp;
-
-    const reasoningEngineId = this.getReasoningEngineId(session.appName);
 
     const customMetadata: Record<string, unknown> = {...event.customMetadata};
     if (isCompactedEvent(event)) {
@@ -555,7 +761,7 @@ export class VertexAiSessionService extends BaseSessionService {
     >;
 
     const params: AppendAgentEngineSessionEventRequestParameters = {
-      name: `reasoningEngines/${reasoningEngineId}/sessions/${session.id}`,
+      name: `reasoningEngines/${reasoningEngineId}/sessions/${safeSessionId}`,
       author: event.author || 'user',
       invocationId: event.invocationId || `inv-${Date.now()}`,
       timestamp: new Date(event.timestamp).toISOString(),

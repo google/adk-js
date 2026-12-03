@@ -3,6 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {validatePathSegment} from '@google/adk';
 import fs from 'node:fs/promises';
 import * as path from 'node:path';
 
@@ -10,11 +11,12 @@ import {A2A_AUTH_TOKEN_ENV_VAR} from '../../server/adk_api_server.js';
 import {AgentLoader} from '../../utils/agent_loader.js';
 import {createTempDir, isFile, isFolderExists} from '../../utils/file_utils.js';
 import {
+  assertSafeDockerfileToken,
   BaseDeployOptions,
-  CreateDockerFileContentOptions,
   copyAgentFiles,
   createDockerFile,
   createDockerFileContent,
+  CreateDockerFileContentOptions,
   createPackageJson,
   resolveDefaultFromGcloudConfig,
   spawnAsync,
@@ -167,13 +169,6 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     );
   }
 
-  // Request to bundle any js or ts file into a single cjs file to be able to
-  // copy file with all it's dependencies correctly.
-  const agentLoader = new AgentLoader(
-    options.agentPath,
-    options.agentFileLoadOptions,
-  );
-
   const isFileProvided = await isFile(options.agentPath);
   const agentDir = isFileProvided
     ? path.dirname(options.agentPath)
@@ -183,6 +178,15 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     (isFileProvided
       ? path.parse(options.agentPath).name
       : path.basename(options.agentPath));
+  validatePathSegment(appName, 'appName');
+  assertSafeDockerfileToken(appName, 'appName');
+
+  // Request to bundle any js or ts file into a single cjs file to be able to
+  // copy file with all it's dependencies correctly.
+  const agentLoader = new AgentLoader(
+    options.agentPath,
+    options.agentFileLoadOptions,
+  );
 
   console.info('Starting deployment to Cloud Run...');
 

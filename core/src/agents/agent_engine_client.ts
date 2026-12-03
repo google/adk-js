@@ -5,8 +5,62 @@
  */
 
 import type {helpers, protos, v1} from '@google-cloud/aiplatform';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {getErrorMessage} from '../utils/error_utils.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  isCloudMetadataHostname,
+  stripTrailingDots,
+} from '../utils/resource_name_validation.js';
+import {
+  isIpAddress,
+  isLocalhostHostname,
+  isNonGlobalAddress,
+} from '../utils/ssrf_guard.js';
+
+const MAX_API_ENDPOINT_LENGTH = 253;
+const SAFE_API_ENDPOINT_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
+function assertSafeApiEndpoint(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InputValidationError('apiEndpoint must be a non-empty string.');
+  }
+  if (
+    value.length > MAX_API_ENDPOINT_LENGTH ||
+    !SAFE_API_ENDPOINT_RE.test(value)
+  ) {
+    throw new InputValidationError(
+      'Invalid apiEndpoint: must be a valid DNS hostname without scheme, path, port, or control characters.',
+    );
+  }
+  let parsedHostname: string;
+  try {
+    parsedHostname = new URL(`https://${value}`).hostname;
+  } catch {
+    throw new InputValidationError(
+      'Invalid apiEndpoint: must be a valid DNS hostname.',
+    );
+  }
+  const normalizedHost = stripTrailingDots(parsedHostname.toLowerCase());
+  if (
+    isLocalhostHostname(normalizedHost) ||
+    isCloudMetadataHostname(normalizedHost)
+  ) {
+    throw new InputValidationError(
+      `Invalid apiEndpoint: host '${normalizedHost}' is not allowed.`,
+    );
+  }
+  if (isIpAddress(normalizedHost) && isNonGlobalAddress(normalizedHost)) {
+    throw new InputValidationError(
+      `Invalid apiEndpoint: non-global IP address '${normalizedHost}' is not allowed.`,
+    );
+  }
+  return value;
+}
 
 /** Identifies the deployed Agent Engine that an {@link AgentEngineClient} calls. */
 export interface AgentEngineConfig {
@@ -388,12 +442,19 @@ export class AgentEngineClient {
   private clientPromise?: Promise<LoadedClient>;
 
   constructor(config: AgentEngineConfig) {
+    const project = assertSafeGcpProjectId(config.project, 'project');
+    const location = assertSafeGcpLocation(config.location, 'location');
+    const reasoningEngineId = assertSafeGcpResourceId(
+      config.reasoningEngineId,
+      'reasoningEngineId',
+    );
     this.apiEndpoint =
-      config.apiEndpoint ??
-      (config.location === 'global'
-        ? 'aiplatform.googleapis.com'
-        : `${config.location}-aiplatform.googleapis.com`);
-    this.reasoningEnginePath = `projects/${config.project}/locations/${config.location}/reasoningEngines/${config.reasoningEngineId}`;
+      config.apiEndpoint !== undefined
+        ? assertSafeApiEndpoint(config.apiEndpoint)
+        : location === 'global'
+          ? 'aiplatform.googleapis.com'
+          : `${location}-aiplatform.googleapis.com`;
+    this.reasoningEnginePath = `projects/${project}/locations/${location}/reasoningEngines/${reasoningEngineId}`;
   }
 
   /**
