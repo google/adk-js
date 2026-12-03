@@ -73,6 +73,21 @@ const LOG_LEVEL_MAP: Record<string, LogLevel> = {
   'critical': LogLevel.ERROR,
 };
 
+const UNSUPPORTED_AGENT_ENGINE_AUTH_FLAGS = new Set([
+  '--auth-token',
+  '--auth_token',
+  '--a2a-auth-token',
+  '--a2a_auth_token',
+  '--auth-token-secret',
+  '--auth_token_secret',
+  '--auth-token-secret-name',
+  '--auth_token_secret_name',
+  '--allow-unauthenticated-api',
+  '--allow_unauthenticated_api',
+  '--no-allow-unauthenticated-api',
+  '--no-allow_unauthenticated_api',
+]);
+
 function resolveLogLevelName(
   options: {verbose?: boolean | string; log_level?: string},
   command?: Command,
@@ -97,10 +112,10 @@ function getLogLevelFromOptions(
   },
   command?: Command,
 ): LogLevel {
-  const levelName = resolveLogLevelName(options, command);
-  // `??`, not `||`: LogLevel.DEBUG is 0, so `||` fell through to INFO and
-  // made `--log_level debug` a silent no-op.
-  return LOG_LEVEL_MAP[levelName.toLowerCase()] ?? LogLevel.INFO;
+  const normalizedLevel = resolveLogLevelName(options, command).toLowerCase();
+  return Object.hasOwn(LOG_LEVEL_MAP, normalizedLevel)
+    ? LOG_LEVEL_MAP[normalizedLevel]
+    : LogLevel.INFO;
 }
 
 const AGENT_ENGINE_URI_SCHEME = 'agentengine://';
@@ -370,7 +385,7 @@ async function loadEvalCasesToRun({
 }): Promise<Record<string, EvalCase[]>> {
   const keys = Object.keys(evalSetToEvals);
   if (keys.length === 0) {
-    return {};
+    return Object.create(null);
   }
   const existingFiles = keys.map((key) => isExistingFile(getAbsolutePath(key)));
   const hasExistingFile = existingFiles.some(Boolean);
@@ -389,7 +404,7 @@ async function loadEvalCasesToRun({
         : loadEvalSetFromFile(getAbsolutePath(key), key),
     ),
   );
-  const evalCasesByEvalSetId: Record<string, EvalCase[]> = {};
+  const evalCasesByEvalSetId: Record<string, EvalCase[]> = Object.create(null);
   evalSets.forEach((evalSet, i) => {
     const evalsToRun = evalSetToEvals[keys[i]];
     evalCasesByEvalSetId[evalSet.evalSetId] =
@@ -543,7 +558,19 @@ const ENABLE_DEV_ROUTES_OPTION = new Option(
 ).default(false);
 const A2A_AUTH_TOKEN_DEPLOY_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". It is sent to Cloud Run as the ADK_A2A_AUTH_TOKEN environment variable and is never written into the image. If unset, the deployed A2A surface is served WITHOUT authentication.',
+  'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". Sent as ADK_A2A_AUTH_TOKEN (via Cloud Run environment variables or a Kubernetes Secret on GKE) and never written into the image. If unset, falls back to --auth_token / ADK_AUTH_TOKEN when configured.',
+);
+const AUTH_TOKEN_DEPLOY_OPTION = new Option(
+  '--auth-token, --auth_token <string>',
+  'Optional. Shared bearer token used to authenticate the deployed HTTP API (and A2A when --a2a_auth_token is unset). Sent as ADK_AUTH_TOKEN via runtime configuration and never written into the image.',
+);
+const AUTH_TOKEN_SECRET_DEPLOY_OPTION = new Option(
+  '--auth-token-secret, --auth_token_secret <secret:version>',
+  'Optional. Secret Manager reference (<secret>:<version> or projects/<project>/secrets/<secret>:<version>) mounted as ADK_AUTH_TOKEN on Cloud Run via --update-secrets. If the service previously set ADK_AUTH_TOKEN via --auth_token, remove that environment variable first (gcloud run services update <service> --remove-env-vars=ADK_AUTH_TOKEN) before switching.',
+);
+const AUTH_TOKEN_SECRET_NAME_DEPLOY_OPTION = new Option(
+  '--auth-token-secret-name, --auth_token_secret_name <string>',
+  'Optional. Name of an existing Kubernetes Secret containing an ADK_AUTH_TOKEN key to mount on GKE instead of generating a new Secret.',
 );
 const RELOAD_AGENTS_OPTION = new Option(
   '--reload-agents, --reload_agents [boolean]',
@@ -574,7 +601,7 @@ export const REGION_AGENT_ENGINE_DEPLOY_OPTION = new Option(
 );
 export const ADK_VERSION_OPTION = new Option(
   '--adk-version, --adk_version [string]',
-  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image',
+  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image. Must support the server flags emitted by this CLI (such as --allow_unauthenticated_api, injected by default on agent_engine without ADK_AUTH_TOKEN).',
 ).default(version, `${version}, this CLI's version`);
 export const WITH_UI_OPTION = new Option(
   '--with-ui, --with_ui [boolean]',
@@ -1084,6 +1111,9 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_SECRET_DEPLOY_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
         agentPath: string,
@@ -1122,6 +1152,11 @@ export function createProgram(): Command {
             }),
             a2a: getBoolean(options['a2a']),
             a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            authTokenSecret: options['auth_token_secret'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
             extraGcloudArgs,
           });
         } catch (error) {
@@ -1168,6 +1203,14 @@ export function createProgram(): Command {
         ) => {
           const otelToCloud = getBoolean(options['otel_to_cloud']);
           try {
+            const unsupportedAuthFlag = command.args
+              .map((arg) => arg.split('=')[0])
+              .find((flag) => UNSUPPORTED_AGENT_ENGINE_AUTH_FLAGS.has(flag));
+            if (unsupportedAuthFlag !== undefined) {
+              throw new Error(
+                `Unsupported option ${unsupportedAuthFlag} for "adk deploy agent_engine". Agent Engine enforces GCP IAM at the Vertex AI frontend; to enable ADK bearer authentication inside the container, set ADK_AUTH_TOKEN (or ADK_A2A_AUTH_TOKEN) in the agent directory's .env file.`,
+              );
+            }
             await deployToAgentEngine({
               agentPath: getAbsolutePath(agentPath),
               project: options['project'],
@@ -1267,6 +1310,10 @@ export function createProgram(): Command {
     .addOption(BUNDLE_AGENT_FILE)
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
+    .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_SECRET_NAME_DEPLOY_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
         agentPath: string,
@@ -1300,6 +1347,12 @@ export function createProgram(): Command {
               minify: true,
             }),
             a2a: getBoolean(options['a2a']),
+            a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            authTokenSecretName: options['auth_token_secret_name'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
           });
         } catch (error) {
           logger.error('Error deploying agent:', (error as Error).message);
