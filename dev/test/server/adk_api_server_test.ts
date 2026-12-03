@@ -3902,7 +3902,7 @@ describe('AdkWebServer', () => {
         const target = new URL(
           `${telemetryServer.url}/run_live?app_name=testApp&user_id=testUser&session_id=missing`,
         );
-        await new Promise<void>((resolve, reject) => {
+        const statusCode = await new Promise<number>((resolve, reject) => {
           const req = http.request({
             host: target.hostname,
             port: target.port,
@@ -3917,12 +3917,17 @@ describe('AdkWebServer', () => {
             },
           });
           req.on('upgrade', (_res, socket) => {
-            socket.on('close', () => resolve());
-            socket.resume();
+            socket.destroy();
+            reject(new Error('Expected 404 rejection before 101 upgrade.'));
+          });
+          req.on('response', (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
           });
           req.on('error', reject);
           req.end();
         });
+        expect(statusCode).toBe(404);
       } finally {
         await telemetryServer.stop();
       }
@@ -6172,19 +6177,43 @@ describe('AdkApiServer path validation', () => {
       expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
     });
 
-    it('/run_live closes with 1008 for a traversal appName and loads no .env', async () => {
+    it('/run_live rejects a traversal appName with 400 before upgrade and loads no .env', async () => {
       await sessionService.createSession({
         appName: '../outside_secret',
         userId: 'user_1',
         sessionId: 'session_1',
       });
 
-      const code = await getRunLiveCloseCode(
-        server.url,
-        'app_name=../outside_secret&user_id=user_1&session_id=session_1',
+      const target = new URL(
+        `${server.url}/run_live?app_name=../outside_secret&user_id=user_1&session_id=session_1`,
       );
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = http.request({
+          host: target.hostname,
+          port: target.port,
+          path: `${target.pathname}${target.search}`,
+          method: 'GET',
+          headers: {
+            Connection: 'Upgrade',
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Key':
+              Buffer.from('1234567890123456').toString('base64'),
+            'Sec-WebSocket-Version': '13',
+          },
+        });
+        req.on('upgrade', (_res, socket) => {
+          socket.destroy();
+          reject(new Error('Expected 400 rejection before 101 upgrade.'));
+        });
+        req.on('response', (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        });
+        req.on('error', reject);
+        req.end();
+      });
 
-      expect(code).toBe(1008);
+      expect(status).toBe(400);
       expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
     });
 
