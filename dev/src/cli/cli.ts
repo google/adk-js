@@ -24,6 +24,7 @@ import {
   getEvaluationCriteriaOrDefault,
   getSessionServiceFromUri,
   InMemoryMemoryService,
+  InputValidationError,
   isApp,
   isBaseAgent,
   loadDotenvForAgent,
@@ -73,6 +74,21 @@ const LOG_LEVEL_MAP: Record<string, LogLevel> = {
   'critical': LogLevel.ERROR,
 };
 
+const UNSUPPORTED_AGENT_ENGINE_AUTH_FLAGS = new Set([
+  '--auth-token',
+  '--auth_token',
+  '--a2a-auth-token',
+  '--a2a_auth_token',
+  '--auth-token-secret',
+  '--auth_token_secret',
+  '--auth-token-secret-name',
+  '--auth_token_secret_name',
+  '--allow-unauthenticated-api',
+  '--allow_unauthenticated_api',
+  '--no-allow-unauthenticated-api',
+  '--no-allow_unauthenticated_api',
+]);
+
 function resolveLogLevelName(
   options: {verbose?: boolean | string; log_level?: string},
   command?: Command,
@@ -97,10 +113,10 @@ function getLogLevelFromOptions(
   },
   command?: Command,
 ): LogLevel {
-  const levelName = resolveLogLevelName(options, command);
-  // `??`, not `||`: LogLevel.DEBUG is 0, so `||` fell through to INFO and
-  // made `--log_level debug` a silent no-op.
-  return LOG_LEVEL_MAP[levelName.toLowerCase()] ?? LogLevel.INFO;
+  const normalizedLevel = resolveLogLevelName(options, command).toLowerCase();
+  return Object.hasOwn(LOG_LEVEL_MAP, normalizedLevel)
+    ? LOG_LEVEL_MAP[normalizedLevel]
+    : LogLevel.INFO;
 }
 
 const AGENT_ENGINE_URI_SCHEME = 'agentengine://';
@@ -370,7 +386,7 @@ async function loadEvalCasesToRun({
 }): Promise<Record<string, EvalCase[]>> {
   const keys = Object.keys(evalSetToEvals);
   if (keys.length === 0) {
-    return {};
+    return Object.create(null);
   }
   const existingFiles = keys.map((key) => isExistingFile(getAbsolutePath(key)));
   const hasExistingFile = existingFiles.some(Boolean);
@@ -389,7 +405,7 @@ async function loadEvalCasesToRun({
         : loadEvalSetFromFile(getAbsolutePath(key), key),
     ),
   );
-  const evalCasesByEvalSetId: Record<string, EvalCase[]> = {};
+  const evalCasesByEvalSetId: Record<string, EvalCase[]> = Object.create(null);
   evalSets.forEach((evalSet, i) => {
     const evalsToRun = evalSetToEvals[keys[i]];
     evalCasesByEvalSetId[evalSet.evalSetId] =
@@ -444,6 +460,159 @@ function getAllowedHosts(option?: string): string[] | undefined {
     .map((host) => host.trim())
     .filter(Boolean);
   return hosts.length > 0 ? hosts : undefined;
+}
+
+interface CommandWithRawArgs extends Command {
+  rawArgs?: readonly string[];
+}
+
+function getRootRawArgs(command: Command): readonly string[] {
+  let current: Command = command;
+  while (current.parent) {
+    current = current.parent;
+  }
+  const rootWithRawArgs: CommandWithRawArgs = current;
+  return Array.isArray(rootWithRawArgs.rawArgs) ? rootWithRawArgs.rawArgs : [];
+}
+
+function consumesNextToken(
+  command: Command,
+  token: string,
+  nextToken: string | undefined,
+): boolean {
+  if (!token.startsWith('-') || token.length <= 1 || token.includes('=')) {
+    return false;
+  }
+  let matched: Option | undefined;
+  if (token.startsWith('--') || token.length === 2) {
+    matched = command.options.find(
+      (opt) => opt.long === token || opt.short === token,
+    );
+  } else {
+    for (let idx = 1; idx < token.length; idx++) {
+      const candidate = command.options.find(
+        (opt) => opt.short === `-${token[idx]}`,
+      );
+      if (!candidate) {
+        return false;
+      }
+      if (candidate.required || candidate.optional) {
+        if (idx < token.length - 1) {
+          return false;
+        }
+        matched = candidate;
+        break;
+      }
+    }
+  }
+  if (!matched) {
+    return false;
+  }
+  if (matched.required) {
+    return true;
+  }
+  return Boolean(
+    matched.optional &&
+    nextToken !== undefined &&
+    (!nextToken.startsWith('-') || nextToken.length === 1),
+  );
+}
+
+function parseStrictOptionalNumber(value: unknown): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    return Number.NaN;
+  }
+  const trimmed = value.trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+}
+
+function findSeparatorIndexInCommandRawArgs(
+  command: Command,
+  rawArgs: readonly string[],
+): number | undefined {
+  if (rawArgs.length === 0) {
+    return undefined;
+  }
+  const cmdNames = new Set([command.name(), ...command.aliases()]);
+  const deployIdx = rawArgs.indexOf('deploy');
+  const cmdStartIndex = rawArgs.findIndex(
+    (arg, idx) => idx > deployIdx && cmdNames.has(arg),
+  );
+  if (cmdStartIndex === -1) {
+    return undefined;
+  }
+  for (let i = cmdStartIndex + 1; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (arg === '--') {
+      return i;
+    }
+    if (consumesNextToken(command, arg, rawArgs[i + 1])) {
+      i++;
+    }
+  }
+  return -1;
+}
+
+function resolveCloudRunCommandArgs(command: Command): {
+  agentPath: string;
+  extraGcloudArgs: string[];
+} {
+  const rawArgs = getRootRawArgs(command);
+  const rawSepIndex = findSeparatorIndexInCommandRawArgs(command, rawArgs);
+  let beforeSep: string[];
+  let afterSep: string[];
+
+  if (rawSepIndex !== undefined) {
+    if (rawSepIndex !== -1) {
+      const afterCount = rawArgs.length - rawSepIndex - 1;
+      const splitIndex = Math.max(0, command.args.length - afterCount);
+      const beforeEnd =
+        splitIndex > 0 && command.args[splitIndex - 1] === '--'
+          ? splitIndex - 1
+          : splitIndex;
+      beforeSep = command.args.slice(0, beforeEnd);
+      afterSep = command.args.slice(splitIndex);
+    } else {
+      beforeSep = [...command.args];
+      afterSep = [];
+    }
+  } else {
+    const cmdSepIndex = command.args.indexOf('--');
+    if (cmdSepIndex !== -1) {
+      beforeSep = command.args.slice(0, cmdSepIndex);
+      afterSep = command.args.slice(cmdSepIndex + 1);
+    } else {
+      beforeSep = [...command.args];
+      afterSep = [];
+    }
+  }
+
+  const positionalArgs: string[] = [];
+  const beforeFlags: string[] = [];
+  for (const arg of beforeSep) {
+    if (arg.startsWith('-')) {
+      beforeFlags.push(arg);
+    } else {
+      positionalArgs.push(arg);
+    }
+  }
+
+  if (positionalArgs.length > 1) {
+    throw new InputValidationError(
+      'Unexpected positional arguments before "--". Provide at most one [agents_dir] and pass extra gcloud flag values with "=" or after "--".',
+    );
+  }
+
+  return {
+    agentPath:
+      positionalArgs.length === 1
+        ? getAbsolutePath(positionalArgs[0])
+        : process.cwd(),
+    extraGcloudArgs: [...beforeFlags, ...afterSep],
+  };
 }
 
 const AGENT_DIR_ARGUMENT = new Argument(
@@ -527,11 +696,35 @@ const A2A_OPTION = new Option(
 ).default(false);
 const A2A_AUTH_TOKEN_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the A2A surface. Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_A2A_AUTH_TOKEN environment variable. If unset, the A2A surface is served WITHOUT authentication.',
+  'Optional. Shared bearer token used to authenticate the A2A surface. Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_A2A_AUTH_TOKEN environment variable. If unset, falls back to --auth_token / ADK_AUTH_TOKEN when configured.',
 );
+const AUTH_TOKEN_OPTION = new Option(
+  '--auth-token, --auth_token <string>',
+  'Optional. Shared bearer token used to authenticate incoming HTTP API requests (and A2A requests when --a2a_auth_token is unset). Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_AUTH_TOKEN environment variable. Note: the bundled dev UI does not send bearer tokens, so adk web --auth_token is meant for API clients only.',
+);
+const ALLOW_UNAUTHENTICATED_API_OPTION = new Option(
+  '--allow-unauthenticated-api, --allow_unauthenticated_api',
+  'Optional. Explicit escape hatch allowing the server to bind to a non-loopback host without authentication configured. Default: false',
+).default(false);
+const ENABLE_DEV_ROUTES_OPTION = new Option(
+  '--enable-dev-routes, --enable_dev_routes',
+  'Optional. Expose development, debug trace, graph, and evaluation routes on the API server. Default: false',
+).default(false);
 const A2A_AUTH_TOKEN_DEPLOY_OPTION = new Option(
   '--a2a-auth-token, --a2a_auth_token <string>',
-  'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". It is sent to Cloud Run as the ADK_A2A_AUTH_TOKEN environment variable and is never written into the image. If unset, the deployed A2A surface is served WITHOUT authentication.',
+  'Optional. Shared bearer token used to authenticate the deployed A2A surface. Callers must send "Authorization: Bearer <token>". Sent as ADK_A2A_AUTH_TOKEN (via Cloud Run environment variables or a Kubernetes Secret on GKE) and never written into the image. If unset, falls back to --auth_token / ADK_AUTH_TOKEN when configured.',
+);
+const AUTH_TOKEN_DEPLOY_OPTION = new Option(
+  '--auth-token, --auth_token <string>',
+  'Optional. Shared bearer token used to authenticate the deployed HTTP API (and A2A when --a2a_auth_token is unset). Sent as ADK_AUTH_TOKEN via runtime configuration and never written into the image.',
+);
+const AUTH_TOKEN_SECRET_DEPLOY_OPTION = new Option(
+  '--auth-token-secret, --auth_token_secret <secret:version>',
+  'Optional. Secret Manager reference (<secret>:<version> or projects/<project>/secrets/<secret>:<version>) mounted as ADK_AUTH_TOKEN on Cloud Run via --update-secrets. If the service previously set ADK_AUTH_TOKEN via --auth_token, remove that environment variable first (gcloud run services update <service> --remove-env-vars=ADK_AUTH_TOKEN) before switching.',
+);
+const AUTH_TOKEN_SECRET_NAME_DEPLOY_OPTION = new Option(
+  '--auth-token-secret-name, --auth_token_secret_name <string>',
+  'Optional. Name of an existing Kubernetes Secret containing an ADK_AUTH_TOKEN key to mount on GKE instead of generating a new Secret.',
 );
 const RELOAD_AGENTS_OPTION = new Option(
   '--reload-agents, --reload_agents [boolean]',
@@ -562,7 +755,7 @@ export const REGION_AGENT_ENGINE_DEPLOY_OPTION = new Option(
 );
 export const ADK_VERSION_OPTION = new Option(
   '--adk-version, --adk_version [string]',
-  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image',
+  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image. Must support the server flags emitted by this CLI (such as --allow_unauthenticated_api, injected by default on agent_engine without ADK_AUTH_TOKEN).',
 ).default(version, `${version}, this CLI's version`);
 export const WITH_UI_OPTION = new Option(
   '--with-ui, --with_ui [boolean]',
@@ -595,6 +788,10 @@ export const MIN_INSTANCES_OPTION = new Option(
 export const MAX_INSTANCES_OPTION = new Option(
   '--max-instances, --max_instances [number]',
   'Optional. The maximum number of application instances that can be launched to handle increased traffic. Default: 10.',
+);
+export const AGENT_ENGINE_CONFIG_FILE_OPTION = new Option(
+  '--agent-engine-config-file, --agent_engine_config_file <string>',
+  'Optional. The filepath to the `.agent_engine_config.json` file to use. The values in this file will be overridden by the values set by other flags. (default: the `.agent_engine_config.json` file in the `agent` directory, if any.)',
 );
 
 /**
@@ -638,6 +835,8 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
+    .addOption(AUTH_TOKEN_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .action(
       async (
@@ -674,6 +873,10 @@ export function createProgram(): Command {
             agentFileLoadOptions: getAgentFileOptions(options),
             a2a: getBoolean(options['a2a']),
             a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
             reloadAgents: getBoolean(options['reload_agents']),
           });
 
@@ -704,6 +907,9 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
+    .addOption(AUTH_TOKEN_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
+    .addOption(ENABLE_DEV_ROUTES_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .action(
       async (
@@ -740,6 +946,11 @@ export function createProgram(): Command {
             agentFileLoadOptions: getAgentFileOptions(options),
             a2a: getBoolean(options['a2a']),
             a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
+            enableDevRoutes: getBoolean(options['enable_dev_routes']),
             reloadAgents: getBoolean(options['reload_agents']),
           });
           await server.start();
@@ -1021,6 +1232,9 @@ export function createProgram(): Command {
 
   const deployCloudRunCommand = DEPLOY_COMMAND.command('cloud_run')
     .alias('cloud-run')
+    .description(
+      'Deploys an agent to Google Cloud Run. Pass extra gcloud arguments after "--".',
+    )
     .addArgument(AGENT_DIR_ARGUMENT)
     .allowUnknownOption()
     .allowExcessArguments()
@@ -1058,24 +1272,25 @@ export function createProgram(): Command {
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_SECRET_DEPLOY_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
-        agentPath: string,
+        _agentPath: string,
         options: Record<string, string>,
         command: Command,
       ) => {
-        const extraGcloudArgs =
-          command.args.length > 0 && !command.args[0].startsWith('-')
-            ? command.args.slice(1)
-            : [...command.args];
-
         const otelToCloud =
           getBoolean(options['otel_to_cloud']) ||
           getBoolean(options['with_cloud_trace']);
 
         try {
+          const {agentPath: resolvedAgentPath, extraGcloudArgs} =
+            resolveCloudRunCommandArgs(command);
+
           await deployToCloudRun({
-            agentPath: getAbsolutePath(agentPath),
+            agentPath: resolvedAgentPath,
             project: options['project'],
             region: options['region'],
             serviceName: options['service_name'],
@@ -1096,6 +1311,11 @@ export function createProgram(): Command {
             }),
             a2a: getBoolean(options['a2a']),
             a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            authTokenSecret: options['auth_token_secret'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
             extraGcloudArgs,
           });
         } catch (error) {
@@ -1134,6 +1354,7 @@ export function createProgram(): Command {
       .addOption(AGENT_ENGINE_ID_OPTION)
       .addOption(MIN_INSTANCES_OPTION)
       .addOption(MAX_INSTANCES_OPTION)
+      .addOption(AGENT_ENGINE_CONFIG_FILE_OPTION)
       .action(
         async (
           agentPath: string,
@@ -1142,6 +1363,14 @@ export function createProgram(): Command {
         ) => {
           const otelToCloud = getBoolean(options['otel_to_cloud']);
           try {
+            const unsupportedAuthFlag = command.args
+              .map((arg) => arg.split('=')[0])
+              .find((flag) => UNSUPPORTED_AGENT_ENGINE_AUTH_FLAGS.has(flag));
+            if (unsupportedAuthFlag !== undefined) {
+              throw new Error(
+                `Unsupported option ${unsupportedAuthFlag} for "adk deploy agent_engine". Agent Engine enforces GCP IAM at the Vertex AI frontend; to enable ADK bearer authentication inside the container, set ADK_AUTH_TOKEN (or ADK_A2A_AUTH_TOKEN) in the agent directory's .env file.`,
+              );
+            }
             await deployToAgentEngine({
               agentPath: getAbsolutePath(agentPath),
               project: options['project'],
@@ -1166,14 +1395,9 @@ export function createProgram(): Command {
               }),
               a2a: getBoolean(options['a2a']),
               agentEngineId: options['agent_engine_id'],
-              minInstances:
-                options['min_instances'] !== undefined
-                  ? parseInt(options['min_instances'], 10)
-                  : undefined,
-              maxInstances:
-                options['max_instances'] !== undefined
-                  ? parseInt(options['max_instances'], 10)
-                  : undefined,
+              minInstances: parseStrictOptionalNumber(options['min_instances']),
+              maxInstances: parseStrictOptionalNumber(options['max_instances']),
+              agentEngineConfigFile: options['agent_engine_config_file'],
             });
           } catch (error) {
             logger.error('Error deploying agent:', (error as Error).message);
@@ -1241,6 +1465,10 @@ export function createProgram(): Command {
     .addOption(BUNDLE_AGENT_FILE)
     .addOption(AGENT_FILE_MODULE_TYPE)
     .addOption(A2A_OPTION)
+    .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_DEPLOY_OPTION)
+    .addOption(AUTH_TOKEN_SECRET_NAME_DEPLOY_OPTION)
+    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
         agentPath: string,
@@ -1274,6 +1502,12 @@ export function createProgram(): Command {
               minify: true,
             }),
             a2a: getBoolean(options['a2a']),
+            a2aAuthToken: options['a2a_auth_token'],
+            authToken: options['auth_token'],
+            authTokenSecretName: options['auth_token_secret_name'],
+            allowUnauthenticated: getBoolean(
+              options['allow_unauthenticated_api'],
+            ),
           });
         } catch (error) {
           logger.error('Error deploying agent:', (error as Error).message);

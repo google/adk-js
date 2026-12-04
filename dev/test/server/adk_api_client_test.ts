@@ -12,7 +12,10 @@ import {
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
-import {AdkApiClient} from '../../src/server/adk_api_client.js';
+import {
+  AdkApiClient,
+  mergeAuthHeaders,
+} from '../../src/server/adk_api_client.js';
 
 /** Makes the mocked `fetch` resolve to an SSE response that yields no events. */
 function mockEmptyStream(fetchMock: ReturnType<typeof vi.fn>): void {
@@ -217,6 +220,24 @@ describe('AdkApiClient', () => {
           headers: {'Content-Type': 'application/json'},
         },
       );
+    });
+
+    it('should handle HTTP 204 No Content responses without parsing JSON', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        status: 204,
+        json: async () => {
+          throw new SyntaxError('Unexpected end of JSON input');
+        },
+      });
+
+      await expect(
+        client.deleteSession({
+          appName: 'app1',
+          userId: 'user1',
+          sessionId: 'session1',
+        }),
+      ).resolves.toBeUndefined();
     });
   });
 
@@ -949,5 +970,144 @@ describe('AdkApiClient', () => {
         expect(fetchMock).not.toHaveBeenCalled();
       },
     );
+  });
+
+  describe('authToken and mergeAuthHeaders', () => {
+    it.each(['', '   ', 'has space', 'bad\ntoken', 'café-token'])(
+      'rejects invalid authToken %j without echoing it',
+      (badToken) => {
+        expect(
+          () =>
+            new AdkApiClient({backendUrl: mockBackendUrl, authToken: badToken}),
+        ).toThrow(InputValidationError);
+        try {
+          new AdkApiClient({backendUrl: mockBackendUrl, authToken: badToken});
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : '';
+          if (badToken.trim().length > 0) {
+            expect(message).not.toContain(badToken.trim());
+          }
+        }
+      },
+    );
+
+    it('rejects non-string authToken values', () => {
+      expect(() =>
+        Reflect.construct(AdkApiClient, [
+          {backendUrl: mockBackendUrl, authToken: 123},
+        ]),
+      ).toThrow(InputValidationError);
+    });
+
+    it('attaches trimmed bearer token across HTTP methods and SSE runAsync', async () => {
+      const authedClient = new AdkApiClient({
+        backendUrl: mockBackendUrl,
+        authToken: '  client-secret-token  ',
+      });
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => [],
+      });
+
+      await authedClient.listApps();
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        `${mockBackendUrl}/list-apps`,
+        {
+          headers: {Authorization: 'Bearer client-secret-token'},
+        },
+      );
+
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () =>
+          createSession({
+            id: 's1',
+            appName: 'app1',
+            userId: 'u1',
+            state: {},
+          }),
+      });
+      await authedClient.getSession({
+        appName: 'app1',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        `${mockBackendUrl}/apps/app1/users/u1/sessions/s1`,
+        {
+          method: 'GET',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer client-secret-token',
+          },
+        },
+      );
+
+      mockEmptyStream(fetchMock);
+      await authedClient
+        .runAsync({
+          appName: 'app1',
+          userId: 'u1',
+          sessionId: 's1',
+          newMessage: 'hello',
+        })
+        .next();
+      expect(fetchMock).toHaveBeenLastCalledWith(`${mockBackendUrl}/run_sse`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer client-secret-token',
+        },
+        body: expect.any(String),
+      });
+    });
+
+    it('merges Headers instances, tuple arrays, and plain records without mutating inputs', () => {
+      expect(mergeAuthHeaders(undefined, 'tok-1')).toEqual({
+        Authorization: 'Bearer tok-1',
+      });
+
+      const plainInput = {
+        'Content-Type': 'application/json',
+        authorization: 'Bearer stale',
+        AUTHORIZATION: 'Bearer older',
+        'X-Custom': 'val',
+      };
+      const plainSnapshot = {...plainInput};
+      expect(mergeAuthHeaders(plainInput, 'tok-2')).toEqual({
+        'Content-Type': 'application/json',
+        'X-Custom': 'val',
+        Authorization: 'Bearer tok-2',
+      });
+      expect(plainInput).toEqual(plainSnapshot);
+
+      const headersInput = new Headers([
+        ['Content-Type', 'application/json'],
+        ['Authorization', 'Bearer stale'],
+        ['X-Trace', 'a'],
+        ['x-trace', 'b'],
+      ]);
+      expect(mergeAuthHeaders(headersInput, 'tok-3')).toEqual({
+        'content-type': 'application/json',
+        'x-trace': 'a, b',
+        Authorization: 'Bearer tok-3',
+      });
+      expect(headersInput.get('authorization')).toBe('Bearer stale');
+
+      const tupleInput: Array<[string, string]> = [
+        ['Authorization', 'Bearer stale'],
+        ['X-Tag', 'one'],
+        ['x-tag', 'two'],
+      ];
+      expect(mergeAuthHeaders(tupleInput, 'tok-4')).toEqual({
+        'X-Tag': 'one, two',
+        Authorization: 'Bearer tok-4',
+      });
+      expect(tupleInput).toEqual([
+        ['Authorization', 'Bearer stale'],
+        ['X-Tag', 'one'],
+        ['x-tag', 'two'],
+      ]);
+    });
   });
 });

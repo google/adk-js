@@ -1174,4 +1174,134 @@ describe('ParallelAgent cooperative cancellation and stream cleanup', () => {
       ]);
     });
   });
+
+  it('generates at most one event per sub-agent before the consumer processes it', async () => {
+    class MultiEventBackpressureAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        for (let i = 0; i < 3; i++) {
+          const event = createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            branch: ctx.branch,
+            content: {role: 'model', parts: [{text: `${this.name}-${i}`}]},
+          });
+          yield event;
+          expect(event.customMetadata?.['processed']).toBe(true);
+        }
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const parallelAgent = new ParallelAgent({
+      name: 'parallelBackpressure',
+      subAgents: [
+        new MultiEventBackpressureAgent({name: 'agentOne'}),
+        new MultiEventBackpressureAgent({name: 'agentTwo'}),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-backpressure',
+      agent: parallelAgent,
+      session: createSession({id: 'sess-backpressure', appName: 'test-app'}),
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of parallelAgent.runAsync(ctx)) {
+      event.customMetadata = {processed: true};
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(6);
+  });
+
+  it('stops an infinite sibling and propagates errors when a sub-agent throws', async () => {
+    let infiniteFinalized = false;
+
+    class ThrowingSubAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          branch: ctx.branch,
+          content: {role: 'model', parts: [{text: 'before-error'}]},
+        });
+        throw new Error('sub-agent failure');
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    class InfiniteSubAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        try {
+          while (true) {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              branch: ctx.branch,
+              content: {role: 'model', parts: [{text: 'infinite-tick'}]},
+            });
+          }
+        } finally {
+          infiniteFinalized = true;
+        }
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const parallelAgent = new ParallelAgent({
+      name: 'parallelInfiniteError',
+      subAgents: [
+        new ThrowingSubAgent({name: 'throwingAgent'}),
+        new InfiniteSubAgent({name: 'infiniteAgent'}),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-infinite-error',
+      agent: parallelAgent,
+      session: createSession({id: 'sess-infinite-error', appName: 'test-app'}),
+      pluginManager: new PluginManager(),
+    });
+
+    await withUnhandledRejectionTracking(async (unhandled) => {
+      await expect(
+        (async () => {
+          for await (const _ of parallelAgent.runAsync(ctx)) {
+            // Drain until the throwing sub-agent fails the parallel run.
+          }
+        })(),
+      ).rejects.toThrow('sub-agent failure');
+
+      await nextMacrotask();
+      expect(infiniteFinalized).toBe(true);
+      expect(unhandled).toEqual([]);
+    });
+  });
 });

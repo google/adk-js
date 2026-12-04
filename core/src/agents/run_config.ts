@@ -113,6 +113,12 @@ export interface RunConfig {
   sessionResumption?: SessionResumptionConfig;
 
   /**
+   * If true, a live session saves the audio of each turn to the artifact
+   * service and yields an event that references each saved file.
+   */
+  saveLiveBlob?: boolean;
+
+  /**
    * A limit on the total number of llm calls for a given run.
    *
    * Valid Values:
@@ -199,6 +205,7 @@ export interface RunConfig {
  * - `streamingMode` → {@link StreamingMode.NONE}
  * - `maxLlmCalls` → `500` (validated via `validateMaxLlmCalls`)
  * - `pauseOnToolCalls` → `false`
+ * - `saveLiveBlob` → `false`
  *
  * @param params - Optional partial {@link RunConfig} overriding defaults.
  * @returns A merged {@link RunConfig} object.
@@ -213,6 +220,7 @@ export function createRunConfig(params: Partial<RunConfig> = {}) {
     enableAffectiveDialog: false,
     streamingMode: StreamingMode.NONE,
     pauseOnToolCalls: false,
+    saveLiveBlob: false,
     ...params,
     maxLlmCalls: validateMaxLlmCalls(params.maxLlmCalls ?? 500),
   };

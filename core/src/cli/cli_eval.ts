@@ -165,11 +165,55 @@ export interface AddSessionToEvalSetRequest {
 }
 
 /**
- * Request payload for running evaluations on an eval set (`run_eval`).
+ * Request payload for running evaluations on an eval set (`run_eval` / `run`).
  */
 export interface RunEvalRequest {
+  /**
+   * Identifiers of evaluation cases to run.
+   *
+   * @deprecated Use {@link evalCaseIds} instead.
+   */
   evalIds: string[];
+  /**
+   * Identifiers of evaluation cases to run; when empty or omitted, all cases
+   * in the eval set are run.
+   */
+  evalCaseIds?: string[];
+  /** Metrics and thresholds to evaluate. */
   evalMetrics: EvalMetric[];
+}
+
+/**
+ * Response payload returned after running evaluations on an eval set.
+ */
+export interface RunEvalResponse {
+  /** Per-case evaluation results produced by the evaluation run. */
+  runEvalResults: RunEvalResult[];
+}
+
+/**
+ * Request payload for creating a new evaluation set.
+ */
+export interface CreateEvalSetRequest {
+  /** Evaluation set definition to create. */
+  evalSet: EvalSet;
+}
+
+/**
+ * Response payload listing evaluation set identifiers for an application.
+ */
+export interface ListEvalSetsResponse {
+  /** Sorted identifiers of the available evaluation sets. */
+  evalSetIds: string[];
+}
+
+/**
+ * Response payload listing persisted evaluation result identifiers for an
+ * application.
+ */
+export interface ListEvalResultsResponse {
+  /** Identifiers of the persisted evaluation set results. */
+  evalResultIds: string[];
 }
 
 /**

@@ -307,6 +307,14 @@ describe('CLI Entrypoint', () => {
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.INFO);
     });
 
+    it.each(['constructor', '__proto__', 'toString'])(
+      'falls back to INFO for Object.prototype property --log_level %s',
+      async (levelName) => {
+        await parse(['web', '--log_level', levelName]);
+        expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.INFO);
+      },
+    );
+
     it('should pass options to AdkApiServer', async () => {
       await parse([
         'web',
@@ -738,6 +746,237 @@ describe('CLI Entrypoint', () => {
         memoryServiceUri: 'rag://my-corpus',
       });
     });
+
+    it.each(['--allow-unauthenticated', '--no-allow-unauthenticated'])(
+      'passes %s through to extraGcloudArgs while consuming ADK auth flags',
+      async (gcloudIamFlag) => {
+        await parse([
+          'deploy',
+          'cloud_run',
+          './my-agent-path',
+          '--auth_token=api-tok',
+          '--auth_token_secret=my-sec:1',
+          '--allow_unauthenticated_api',
+          gcloudIamFlag,
+        ]);
+
+        const args = (deployToCloudRun as Mock).mock.calls[0][0];
+        expect(args).toMatchObject({
+          authToken: 'api-tok',
+          authTokenSecret: 'my-sec:1',
+          allowUnauthenticated: true,
+          extraGcloudArgs: [gcloudIamFlag],
+        });
+      },
+    );
+
+    it('forwards extra gcloud arguments passed after -- separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+        '--labels=test-label=test',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        project: 'test-project',
+        region: 'us-central1',
+        extraGcloudArgs: [
+          '--labels=test-label=test',
+          '--memory=1Gi',
+          '--cpu=1',
+        ],
+      });
+    });
+
+    it('forwards empty extraGcloudArgs when -- has no trailing arguments', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        extraGcloudArgs: [],
+      });
+    });
+
+    it('defaults agentPath to cwd when agents_dir is omitted before --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=test-project',
+        '--',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: 'test-project',
+        extraGcloudArgs: ['--memory=1Gi', '--cpu=1'],
+      });
+    });
+
+    it('keeps conflicting flags after -- in extraGcloudArgs without overriding CLI options', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project',
+        'test-project',
+        '--region',
+        'us-central1',
+        './my-agent-path',
+        '--',
+        '--project=conflict-project',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent-path'),
+        project: 'test-project',
+        region: 'us-central1',
+        extraGcloudArgs: ['--project=conflict-project'],
+      });
+    });
+
+    it('resolves positional agents_dir when unknown gcloud flags precede it', async () => {
+      await parse(['deploy', 'cloud_run', '--min-instances=2', './agent']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        extraGcloudArgs: ['--min-instances=2'],
+      });
+    });
+
+    it('resolves positional agents_dir when unknown flags precede it and forwards args after --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--min-instances=2',
+        './agent',
+        '--',
+        '--memory=1Gi',
+        '--cpu=1',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        extraGcloudArgs: ['--min-instances=2', '--memory=1Gi', '--cpu=1'],
+      });
+    });
+
+    it('defaults agentPath to cwd when space-separated gcloud flags follow --', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--project=test-project',
+        '--',
+        '--labels',
+        'env=prod',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: 'test-project',
+        extraGcloudArgs: ['--labels', 'env=prod'],
+      });
+    });
+
+    it('preserves a second -- inside extra gcloud arguments after the ADK separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        './my-agent',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent'),
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('defaults agentPath to cwd when a second -- follows the ADK separator without agents_dir', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
+      });
+    });
+
+    it('preserves a second -- when unknown options precede the first separator', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        '--min-instances=2',
+        './my-agent',
+        '--',
+        '--labels',
+        'a=b',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('my-agent'),
+        extraGcloudArgs: [
+          '--min-instances=2',
+          '--labels',
+          'a=b',
+          '--',
+          '--foo',
+        ],
+      });
+    });
+
+    it('preserves -- separator after an unknown short-option cluster ending in a known short flag', async () => {
+      await parse(['deploy', 'cloud_run', '-xp', '--', '--labels', 'a=b']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        extraGcloudArgs: ['-xp', '--labels', 'a=b'],
+      });
+    });
+
+    it('rejects multiple positional arguments before -- on deploy cloud_run', async () => {
+      const originalExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await parse(['deploy', 'cloud_run', '--min-instances', '2', './agent']);
+
+        expect(deployToCloudRun).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(1);
+      } finally {
+        process.exitCode = originalExitCode;
+      }
+    });
   });
 
   describe('command: deploy agent_engine', () => {
@@ -829,6 +1068,52 @@ describe('CLI Entrypoint', () => {
       });
     });
 
+    it.each([
+      {flag: '--min_instances', field: 'minInstances', raw: '1.5'},
+      {flag: '--min_instances', field: 'minInstances', raw: '2abc'},
+      {flag: '--min_instances', field: 'minInstances', raw: '0x5'},
+      {flag: '--min_instances', field: 'minInstances', raw: '1e1'},
+      {flag: '--min_instances', field: 'minInstances', raw: ''},
+      {flag: '--max_instances', field: 'maxInstances', raw: '2.5'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '3xyz'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '0x10'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '1e2'},
+      {flag: '--max_instances', field: 'maxInstances', raw: '   '},
+    ])(
+      'rejects non-decimal $flag=$raw as NaN without parseInt truncation',
+      async ({flag, field, raw}) => {
+        await parse(['deploy', 'agent_engine', flag, raw]);
+
+        const actual = (deployToAgentEngine as Mock).mock.calls[0]?.[0]?.[
+          field
+        ] as number | undefined;
+        expect(Number.isNaN(actual)).toBe(true);
+      },
+    );
+
+    it.each([
+      {flag: '--min_instances', field: 'minInstances'},
+      {flag: '--max_instances', field: 'maxInstances'},
+    ])(
+      'forwards NaN to deployToAgentEngine without crashing when bare $flag has no value',
+      async ({flag, field}) => {
+        const originalExitCode = process.exitCode;
+        process.exitCode = undefined;
+        try {
+          await parse(['deploy', 'agent_engine', flag]);
+
+          expect(process.exitCode).toBeUndefined();
+          expect(deployToAgentEngine).toHaveBeenCalledTimes(1);
+          const actual = (deployToAgentEngine as Mock).mock.calls[0]?.[0]?.[
+            field
+          ] as number | undefined;
+          expect(Number.isNaN(actual)).toBe(true);
+        } finally {
+          process.exitCode = originalExitCode;
+        }
+      },
+    );
+
     it('should pass staging_bucket to deployToAgentEngine when --staging_bucket is set', async () => {
       await parse(['deploy', 'agent_engine', '--staging_bucket', 'my-bucket']);
 
@@ -903,6 +1188,126 @@ describe('CLI Entrypoint', () => {
         memoryServiceUri: 'rag://my-corpus',
       });
     });
+
+    it.each([
+      {
+        label: 'agent_engine with --auth_token=<secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth_token=super-secret-ae-token',
+        ],
+        expectedFlag: '--auth_token',
+      },
+      {
+        label: 'agent_engine with --auth-token <secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth-token',
+          'super-secret-ae-token',
+        ],
+        expectedFlag: '--auth-token',
+      },
+      {
+        label: 'agent_engine with --a2a_auth_token=<secret>',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--a2a_auth_token=super-secret-ae-token',
+        ],
+        expectedFlag: '--a2a_auth_token',
+      },
+      {
+        label: 'agent_engine with --auth_token_secret',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--auth_token_secret=my-secret:1',
+        ],
+        expectedFlag: '--auth_token_secret',
+      },
+      {
+        label: 'agent_engine with --allow_unauthenticated_api',
+        args: [
+          'deploy',
+          'agent_engine',
+          './my-agent-path',
+          '--allow_unauthenticated_api',
+        ],
+        expectedFlag: '--allow_unauthenticated_api',
+      },
+      {
+        label: 'reasoning_engine with --auth_token=<secret>',
+        args: [
+          'deploy',
+          'reasoning_engine',
+          './my-agent-path',
+          '--auth_token=super-secret-ae-token',
+        ],
+        expectedFlag: '--auth_token',
+      },
+    ])(
+      'rejects unsupported auth option on $label without calling deployToAgentEngine or echoing the token',
+      async ({args, expectedFlag}) => {
+        const errorSpy = vi
+          .spyOn(AdkLogger.prototype, 'error')
+          .mockImplementation(() => {});
+        const originalExitCode = process.exitCode;
+        try {
+          await parse(args);
+
+          expect(deployToAgentEngine).not.toHaveBeenCalled();
+          expect(process.exitCode).toBe(1);
+          const errorText = errorSpy.mock.calls.flat().join(' ');
+          expect(errorText).toContain(`Unsupported option ${expectedFlag}`);
+          expect(errorText).toContain('ADK_AUTH_TOKEN');
+          expect(errorText).toContain('.env');
+          expect(errorText).not.toContain('super-secret-ae-token');
+        } finally {
+          process.exitCode = originalExitCode;
+          errorSpy.mockRestore();
+        }
+      },
+    );
+
+    it.each([
+      {
+        subcommand: 'agent_engine',
+        flag: '--agent_engine_config_file',
+      },
+      {
+        subcommand: 'agent_engine',
+        flag: '--agent-engine-config-file',
+      },
+      {
+        subcommand: 'reasoning_engine',
+        flag: '--agent_engine_config_file',
+      },
+      {
+        subcommand: 'reasoning_engine',
+        flag: '--agent-engine-config-file',
+      },
+    ])(
+      'forwards $flag to deployToAgentEngine on deploy $subcommand',
+      async ({subcommand, flag}) => {
+        await parse([
+          'deploy',
+          subcommand,
+          './my-agent-path',
+          flag,
+          './custom-config.json',
+        ]);
+
+        expect((deployToAgentEngine as Mock).mock.calls[0]?.[0]).toMatchObject({
+          agentEngineConfigFile: './custom-config.json',
+        });
+      },
+    );
   });
 
   describe('command: deploy gke', () => {
@@ -3378,8 +3783,10 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allow_unauthenticated_api',
         'allowed_hosts',
         'artifact_service_uri',
+        'auth_token',
         'bundle',
         'compile',
         'eval_storage_uri',
@@ -3443,6 +3850,9 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'web-token',
+        '--auth_token',
+        'web-auth-token',
+        '--allow_unauthenticated_api',
         '--reload_agents',
       ]);
 
@@ -3472,6 +3882,8 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'web-token',
+        authToken: 'web-auth-token',
+        allowUnauthenticated: true,
         reloadAgents: true,
       });
     });
@@ -3484,10 +3896,13 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allow_unauthenticated_api',
         'allowed_hosts',
         'artifact_service_uri',
+        'auth_token',
         'bundle',
         'compile',
+        'enable_dev_routes',
         'eval_storage_uri',
         'file_type',
         'host',
@@ -3549,6 +3964,10 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'api-token',
+        '--auth_token',
+        'api-auth-token',
+        '--allow_unauthenticated_api',
+        '--enable_dev_routes',
         '--reload_agents',
       ]);
 
@@ -3578,8 +3997,48 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'api-token',
+        authToken: 'api-auth-token',
+        allowUnauthenticated: true,
+        enableDevRoutes: true,
         reloadAgents: true,
       });
+    });
+
+    it('parses kebab-case auth and dev-route flags without consuming positional agents_dir', async () => {
+      await parse([
+        'api_server',
+        '--allow-unauthenticated-api',
+        '--enable-dev-routes',
+        '--auth-token=kebab-api-token',
+        './my-api-agents',
+      ]);
+
+      expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentsDir: path.resolve('my-api-agents'),
+          authToken: 'kebab-api-token',
+          allowUnauthenticated: true,
+          enableDevRoutes: true,
+        }),
+      );
+
+      vi.mocked(AdkApiServer).mockClear();
+
+      await parse([
+        'web',
+        '--allow-unauthenticated-api',
+        '--auth-token',
+        'kebab-web-token',
+        './my-web-agents',
+      ]);
+
+      expect(vi.mocked(AdkApiServer)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentsDir: path.resolve('my-web-agents'),
+          authToken: 'kebab-web-token',
+          allowUnauthenticated: true,
+        }),
+      );
     });
 
     it('aligns registered options and forwarded parameters for deploy cloud_run', async () => {
@@ -3592,8 +4051,11 @@ describe('CLI Entrypoint', () => {
         'a2a_auth_token',
         'adk_version',
         'allow_origins',
+        'allow_unauthenticated_api',
         'app_name',
         'artifact_service_uri',
+        'auth_token',
+        'auth_token_secret',
         'bundle',
         'compile',
         'file_type',
@@ -3649,6 +4111,11 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--a2a_auth_token',
         'cr-token',
+        '--auth_token',
+        'cr-api-token',
+        '--auth_token_secret',
+        'cr-secret:1',
+        '--allow_unauthenticated_api',
       ]);
 
       expect(vi.mocked(deployToCloudRun)).toHaveBeenCalledWith({
@@ -3675,6 +4142,9 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         a2aAuthToken: 'cr-token',
+        authToken: 'cr-api-token',
+        authTokenSecret: 'cr-secret:1',
+        allowUnauthenticated: true,
         extraGcloudArgs: [],
       });
     });
@@ -3690,6 +4160,7 @@ describe('CLI Entrypoint', () => {
       const expectedOptions = [
         'a2a',
         'adk_version',
+        'agent_engine_config_file',
         'agent_engine_id',
         'allow_origins',
         'artifact_service_uri',
@@ -3755,6 +4226,8 @@ describe('CLI Entrypoint', () => {
         '--a2a',
         '--agent_engine_id',
         '98765',
+        '--agent_engine_config_file',
+        './agent_engine_config.json',
         '--min_instances',
         '2',
         '--max_instances',
@@ -3787,6 +4260,7 @@ describe('CLI Entrypoint', () => {
         },
         a2a: true,
         agentEngineId: '98765',
+        agentEngineConfigFile: './agent_engine_config.json',
         minInstances: 2,
         maxInstances: 6,
       });
@@ -3797,10 +4271,14 @@ describe('CLI Entrypoint', () => {
       const gkeCmd = deployCmd?.commands.find((c) => c.name() === 'gke');
       expect(getOptionAttributes(gkeCmd)).toEqual([
         'a2a',
+        'a2a_auth_token',
         'adk_version',
         'allow_origins',
+        'allow_unauthenticated_api',
         'app_name',
         'artifact_service_uri',
+        'auth_token',
+        'auth_token_secret_name',
         'bundle',
         'cluster_name',
         'compile',
@@ -3860,6 +4338,13 @@ describe('CLI Entrypoint', () => {
         '--file_type',
         'cjs',
         '--a2a',
+        '--a2a_auth_token',
+        'gke-a2a-token',
+        '--auth_token',
+        'gke-api-token',
+        '--auth_token_secret_name',
+        'gke-existing-secret',
+        '--allow_unauthenticated_api',
       ]);
 
       expect(vi.mocked(deployToGke)).toHaveBeenCalledWith({
@@ -3887,7 +4372,91 @@ describe('CLI Entrypoint', () => {
           moduleType: 'cjs',
         },
         a2a: true,
+        a2aAuthToken: 'gke-a2a-token',
+        authToken: 'gke-api-token',
+        authTokenSecretName: 'gke-existing-secret',
+        allowUnauthenticated: true,
       });
+    });
+
+    it('keeps evalCasesByEvalSetId null-prototype when an eval set has evalSetId __proto__', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-cli-eval-proto-'),
+      );
+      const agentDir = path.join(tempDir, 'evalApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+      fs.writeFileSync(
+        path.join(agentDir, 'agent.js'),
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class EvalAgent extends BaseAgent {`,
+          `  constructor() { super({name: 'evalAgent'}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    yield createEvent({invocationId: ctx.invocationId, author: this.name, content: {role: 'model', parts: [{text: 'pong'}]}});`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new EvalAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+
+      const evalSetsManager = {
+        getEvalSet: vi.fn().mockResolvedValue({
+          evalSetId: '__proto__',
+          evalCases: [
+            {
+              evalId: 'case1',
+              conversation: [
+                {
+                  invocationId: 'inv-1',
+                  userContent: {role: 'user', parts: [{text: 'ping'}]},
+                  finalResponse: {role: 'model', parts: [{text: 'pong'}]},
+                  creationTimestamp: 1,
+                },
+              ],
+            },
+          ],
+        }),
+        createEvalSet: vi.fn(),
+        listEvalSets: vi.fn(),
+        getEvalCase: vi.fn(),
+        addEvalCase: vi.fn(),
+        updateEvalCase: vi.fn(),
+        deleteEvalCase: vi.fn(),
+      };
+      const evalSetResultsManager = {
+        saveEvalSetResult: vi.fn(),
+        getEvalSetResult: vi.fn(),
+        listEvalSetResults: vi.fn(),
+      };
+      createGcsEvalManagersFromUriMock.mockResolvedValueOnce({
+        evalSetsManager,
+        evalSetResultsManager,
+      });
+
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation(() => true);
+
+      try {
+        await parse([
+          'eval',
+          agentDir,
+          'protoSet',
+          '--eval_storage_uri',
+          'gs://eval-proto-bucket',
+        ]);
+
+        expect(process.exitCode).toBeUndefined();
+        expect(runEvalsCalls).toHaveBeenCalledTimes(1);
+        const passedMap = runEvalsCalls.mock.calls[0]?.[0];
+        expect(Object.getPrototypeOf(passedMap)).toBeNull();
+        expect(Object.hasOwn(passedMap, '__proto__')).toBe(true);
+      } finally {
+        stdoutSpy.mockRestore();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
     });
   });
 });

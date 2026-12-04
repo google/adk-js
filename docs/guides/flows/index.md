@@ -7,7 +7,7 @@ The LLM flow pipeline in the Agent Development Kit builds each `LlmRequest`, inv
 - `SetModelResponseTool`, `SET_MODEL_RESPONSE_TOOL_NAME`, and `isSetModelResponseTool` - Structured-output tool injected automatically when `outputSchema` is combined with tools or transfer targets on models that do not support both natively.
 - `Aclosing` and `isAclosing` - Deterministic `AsyncGenerator` wrapper ensuring `return(undefined)` runs on early exit, downstream failure, and `next()` rejection across flow, processor, and live streaming loops.
 - `handleFunctionCallsLive`, `findEventByFunctionCallId`, `findMatchingFunctionCall`, and `isToolNotFound` - Function-calling helpers for live sessions, event correlation, and unresolvable tool detection.
-- `createRunConfig` and `StreamingMode` - Runtime configuration helpers for `supportCfc`, `sessionResumption`, SSE streaming, and LLM call limits.
+- `createRunConfig` and `StreamingMode` - Runtime configuration helpers for `supportCfc`, `sessionResumption`, `saveLiveBlob`, SSE streaming, and LLM call limits.
 
 ## Introduction
 
@@ -83,7 +83,7 @@ export const agent = new LlmAgent({
    - `REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR`: Resumes tool calls gated by `adk_request_confirmation`.
    - `REQUEST_INPUT_LLM_REQUEST_PROCESSOR`: Resumes workflow and tool input interrupts for `adk_request_input`.
    - `ContextCompactorRequestProcessor`: Inserted immediately before `CONTENT_REQUEST_PROCESSOR` when `config.contextCompactors` is non-empty, compacting older session events.
-   - `CONTENT_REQUEST_PROCESSOR`: Builds `llmRequest.contents` from `session.events`, filtering incomplete or internal branches and re-attributing events authored by other agents as user-role context (`For context:`). When converting another agent's event, `CONTENT_REQUEST_PROCESSOR` excludes `thought: true` text parts and `thoughtSignature` metadata, drops foreign events that contain only thoughts or signatures, and summarizes foreign `functionCall` and `functionResponse` parts as plain text without leaking thought metadata.
+   - `CONTENT_REQUEST_PROCESSOR`: Builds `llmRequest.contents` from `session.events`, filtering incomplete or internal branches and re-attributing events authored by other agents as user-role context (`For context:`). When converting another agent's event, `CONTENT_REQUEST_PROCESSOR` excludes `thought: true` text parts and `thoughtSignature` metadata, drops foreign events that contain only thoughts or signatures, and summarizes foreign `functionCall` and `functionResponse` parts as plain text without leaking thought metadata. For the events of a live session, it turns each stored `inputTranscription` into `user` text and each stored `outputTranscription` into `model` text, joins consecutive transcription events of the same kind into one content, and leaves out the references to audio that `saveLiveBlob` saved.
    - `NL_PLANNING_REQUEST_PROCESSOR`: Applies `agent.planner` for `BuiltInPlanner` or `PlanReActPlanner` and strips `thought` flags from historical request parts.
    - `INTERACTIONS_REQUEST_PROCESSOR`: Populates interaction metadata when configured.
    - `CODE_EXECUTION_REQUEST_PROCESSOR`: Extracts inline data files, converts historical code blocks when using a client-side `BaseCodeExecutor`, or attaches `BuiltInCodeExecutor` to `llmRequest`.
@@ -103,6 +103,7 @@ export const agent = new LlmAgent({
    - When a resumption handle is active, `runLiveFlow` attaches `{handle, transparent: sessionResumption?.transparent ?? true}` to `llmRequest.liveConnectConfig.sessionResumption` and skips `connection.sendHistory(...)` because the server already holds the conversation state.
    - If the server sends `goAway` or the connection drops with a recoverable WebSocket/network error while a resumption handle is present, `runLiveFlow` tears down the current connection and reconnects up to 5 times; unrecoverable connection errors (such as close code `1007`) reject immediately without retrying.
    - When a live model turn invokes `transfer_to_agent`, `runLiveFlow` aborts the parent send loop, closes the parent connection, clears the parent's `liveSessionResumptionHandle` and `runConfig.sessionResumption.handle` so the target sub-agent opens a fresh live session (replaying history as needed), yields the sub-agent's live events, and restores the parent's context in `finally`.
+   - When `invocationContext.abortSignal` fires (`Runner.runLive({abortSignal})`), `runLiveFlow` stops the send loop and closes the live connection at once, so a `receive()` that waits on an idle connection ends. It does the same when the signal is already aborted after `llm.connect` returns, and removes its `abort` listener when the connection attempt ends.
 5. **Compositional Function Calling with `runConfig.supportCfc`**:
    - In `Runner.runAsync`, enabling `runConfig.supportCfc` verifies that the root `LlmAgent` model is Gemini 2.0 or newer and installs `BuiltInCodeExecutor` if not already set.
    - In `applyLiveRunConfig`, `supportCfc: true` forces `llmRequest.liveConnectConfig.responseModalities = [Modality.TEXT]`.
@@ -143,7 +144,7 @@ When `requestProcessors` or `responseProcessors` is omitted, `LlmAgent` construc
 
 ### `RunConfig` flow options
 
-The `RunConfig` interface controls streaming mode, Compositional Function Calling, live session resumption, output modalities, and LLM call limits for a single invocation.
+The `RunConfig` interface controls streaming mode, Compositional Function Calling, live session resumption, live audio storage, output modalities, and LLM call limits for a single invocation.
 
 | Option               | Type                      | Default              | Description                                                                                                                                         |
 | :------------------- | :------------------------ | :------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -151,6 +152,7 @@ The `RunConfig` interface controls streaming mode, Compositional Function Callin
 | `supportCfc`         | `boolean`                 | `false`              | Routes `callLlmAsync` through `runLiveFlow` with `Modality.TEXT` and `BuiltInCodeExecutor`.                                                         |
 | `responseModalities` | `Modality[]`              | `undefined`          | Output modalities copied onto `llmRequest.liveConnectConfig`, overridden to `[Modality.TEXT]` when `supportCfc` is enabled.                         |
 | `sessionResumption`  | `SessionResumptionConfig` | `undefined`          | Live session resumption settings shallow-cloned onto `llmRequest.liveConnectConfig.sessionResumption` (`transparent` defaults to `true` on resume). |
+| `saveLiveBlob`       | `boolean`                 | `false`              | Saves the audio of each live turn to the artifact service and yields an event with a `fileData` reference to each saved file.                       |
 | `maxLlmCalls`        | `number`                  | `500`                | Maximum number of LLM calls permitted in a single invocation; values `<= 0` disable enforcement.                                                    |
 | `pauseOnToolCalls`   | `boolean`                 | `false`              | Suspends the agent loop immediately after yielding a model event that contains function calls.                                                      |
 
@@ -175,7 +177,7 @@ When `handleFunctionCallsLive` executes an async-generator `FunctionTool`, it re
 
 ## Advanced applications
 
-The examples below show how to execute parallel tool calls that share `toolContext.state`, how to run streaming tools with `stop_streaming` in live mode, how to configure live session resumption, and how to run Compositional Function Calling (`supportCfc: true`) on `LlmAgent`.
+The examples below show how to execute parallel tool calls that share `toolContext.state`, how to run streaming tools with `stop_streaming` in live mode, how to configure live session resumption, how to save the audio of a live session, and how to run Compositional Function Calling (`supportCfc: true`) on `LlmAgent`.
 
 ### Concurrent parallel tool calls and `toolContext.state`
 
@@ -356,6 +358,61 @@ export async function runResumableLiveSession(
 }
 ```
 
+### Live audio storage (`runConfig.saveLiveBlob`)
+
+Set `saveLiveBlob: true` in `createRunConfig` and give the `Runner` an artifact service. `Runner.runLive` then saves the audio that the user sends and the audio that the model returns, and yields an event for each saved file:
+
+```ts
+import {
+  InMemoryArtifactService,
+  InMemorySessionService,
+  LiveRequestQueue,
+  LlmAgent,
+  Runner,
+  createRunConfig,
+} from '@google/adk';
+
+export async function runLiveSessionWithSavedAudio(
+  agent: LlmAgent,
+  liveRequestQueue: LiveRequestQueue,
+): Promise<string[]> {
+  const sessionService = new InMemorySessionService();
+  const session = await sessionService.createSession({
+    appName: 'live-app',
+    userId: 'u-1',
+  });
+  const runner = new Runner({
+    appName: 'live-app',
+    agent,
+    sessionService,
+    artifactService: new InMemoryArtifactService(),
+  });
+  const savedAudioUris: string[] = [];
+
+  for await (const event of runner.runLive({
+    userId: 'u-1',
+    sessionId: session.id,
+    liveRequestQueue,
+    runConfig: createRunConfig({saveLiveBlob: true}),
+  })) {
+    const fileUri = event.content?.parts?.[0]?.fileData?.fileUri;
+    if (fileUri?.includes('/_adk_live/')) {
+      savedAudioUris.push(fileUri);
+    }
+  }
+
+  return savedAudioUris;
+}
+```
+
+The flow caches each `audio/*` blob from `liveRequestQueue.sendRealtime` and each `audio/*` `inlineData` part of a model event, and saves each side as one artifact:
+
+- **When the turn completes** (`turnComplete`), the flow saves the user audio and the model audio. It yields the user-audio event, then the model-audio event, then the `turnComplete` event.
+- **When the user interrupts the model** (`interrupted`), the flow saves the model audio only. It yields the `interrupted` event first, so that a client can stop queued playback at once, and the model-audio event after it. The user audio stays cached until the next `turnComplete`.
+- **The artifact name** is `adk_live_audio_storage_input_audio_<ms>.<ext>` for user audio and `adk_live_audio_storage_output_audio_<ms>.<ext>` for model audio. `<ms>` is the time of the first cached chunk in milliseconds since the Unix epoch. `<ext>` is the MIME subtype without parameters (`audio/pcm;rate=24000` gives `pcm`), or `bin` when the subtype is not safe in a file name.
+- **The event** has `content.role` `'user'` or `'model'`, the author `'user'` or the agent name, the invocation id and branch of the invocation, and the timestamp of the first chunk. Its one part is `fileData` with the full MIME type and `fileUri` set to `artifact://<appName>/<userId>/<sessionId>/_adk_live/<filename>#<revision>`. `Runner.runLive` appends the event to the session, and does not append the events that carry the inline audio.
+- **Later model requests** do not get the saved-audio events. A model cannot resolve the `artifact://` reference, so `CONTENT_REQUEST_PROCESSOR` leaves out each `fileData` part whose `fileUri` starts with `artifact://` and contains `/_adk_live/`, in `runAsync` and in `runLive`. It sends the stored transcriptions of the session as text instead. The Gemini live connection also removes audio parts and these references from the history that it replays after an agent transfer or a new connection. It replays each content that still has a part, so inline image and video parts stay.
+
 ### Compositional Function Calling (`supportCfc: true`)
 
 Pass `createRunConfig({supportCfc: true, streamingMode: StreamingMode.SSE})` on `InvocationContext` or `Runner.runAsync` to route `callLlmAsync` through `runLiveFlow` with `[Modality.TEXT]` while executing tool calls in live mode:
@@ -469,11 +526,12 @@ export async function readFirstEventWithAclosing(
 - **Live session reconnects are bounded**: `runLiveFlow` retries recoverable live connection drops and `goAway` signals up to 5 times when a resumption handle is present, and throws once the cap is exceeded.
 - **`supportCfc` requires Gemini 2.0 or newer and forces text modality**: `Runner.runAsync` throws if `runConfig.supportCfc` is enabled on a model earlier than Gemini 2.0 (requiring a numeric major version `>= 2` such as `gemini-2.5-flash`), and `applyLiveRunConfig` overrides `liveConnectConfig.responseModalities` to `[Modality.TEXT]`.
 - **`stop_streaming` cancellation timeout is 1 second**: `stop_streaming` calls `task.cancel()` and waits up to 1000 ms for the background `Task` to settle. If a custom task ignores `AbortSignal` and stays pending past 1000 ms, `stop_streaming` logs a warning and returns `{status: 'The task is not cancelled yet for <name>.'}`.
+- **`saveLiveBlob` saves audio only, in a bounded cache**: Blobs with a MIME type other than `audio/*`, such as image or video frames, are not saved. Neither is a blob whose `data` or `mimeType` is not a string, which a `LiveRequest` from unvalidated JSON can carry. Each of the two caches holds at most 10 MiB of audio; when a new chunk exceeds the limit, the flow evicts the oldest chunks, so a turn longer than the limit loses its start. The flow drops the cached audio of a turn, and yields no event for it, when the `Runner` has no artifact service, a cached chunk is not valid base64, or the save fails. Audio that is still cached when the live session ends is not saved. When the agent transfers to another agent, that agent takes over the cached audio: its first save puts this audio at the start of its files and names the new agent as the author of the model audio. A saved-audio event stays in the session, but its `artifact://` reference is not sent to a model. A model gets what was said only as the text of the transcription events, so enable `inputAudioTranscription` and `outputAudioTranscription` when later turns need the spoken context.
 - **`AudioTranscriber` is internal**: `AudioTranscriber` (`core/src/flows/llm_flows/audio_transcriber.ts`) is an internal helper and is not re-exported from the top-level `@google/adk` barrel; live audio sessions emit native `inputTranscription` and `outputTranscription` events on `LlmAgent`.
 
 ## Related samples
 
-- [samples/flows/](../../../samples/flows/README.md) - Runnable offline sample demonstrating custom `BaseLlmRequestProcessor` and `BaseLlmResponseProcessor` stages with concurrent parallel tool execution and foreign-agent thought filtering, live streaming tool execution and `stop_streaming` via `handleFunctionCallsLive`, live session resumption on `goAway`, Compositional Function Calling (`supportCfc`), and `outputSchema` combined with tools (`SetModelResponseTool`), `isAgentTransferLlmRequestProcessor`, and `Aclosing`.
+- [samples/flows/](../../../samples/flows/README.md) - Runnable offline sample demonstrating custom `BaseLlmRequestProcessor` and `BaseLlmResponseProcessor` stages with concurrent parallel tool execution and foreign-agent thought filtering, live streaming tool execution and `stop_streaming` via `handleFunctionCallsLive`, live session resumption on `goAway`, Compositional Function Calling (`supportCfc`), `outputSchema` combined with tools (`SetModelResponseTool`), `isAgentTransferLlmRequestProcessor`, `Aclosing`, and live audio storage (`saveLiveBlob`).
 
 ## Related guides
 

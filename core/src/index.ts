@@ -220,6 +220,7 @@ export {
 } from './cli/cli_eval.js';
 export type {
   AddSessionToEvalSetRequest,
+  CreateEvalSetRequest,
   EvalCaseResult,
   EvalEntry,
   EvalInitialSession,
@@ -231,11 +232,14 @@ export type {
   EvalSetResultsManager,
   EvalSetsManager,
   InvocationEvalMetricResult,
+  ListEvalResultsResponse,
+  ListEvalSetsResponse,
   ListMetricsInfoResponse,
   MetricInfo,
   MetricInterval,
   MetricValueInfo,
   RunEvalRequest,
+  RunEvalResponse,
   RunEvalResult,
   RunEvalsOptions,
   SaveEvalSetResultParams,
