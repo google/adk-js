@@ -126,7 +126,7 @@ export function appendInstructions(
       ...existing,
       {text: newInstructions},
     ];
-  } else if (typeof existing === 'object' && isContentObject(existing)) {
+  } else if (isContentObject(existing)) {
     llmRequest.config.systemInstruction = {
       ...existing,
       parts: [...(existing.parts ?? []), {text: newInstructions}],
