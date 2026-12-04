@@ -5,6 +5,7 @@
  */
 
 import {GcsArtifactService, InputValidationError} from '@google/adk';
+import type {Part} from '@google/genai';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
@@ -341,6 +342,54 @@ describe('GcsArtifactService', () => {
         filename: 'note.txt',
       });
       expect(loaded?.text).toBe('hello world');
+    });
+
+    it('saves and loads an empty-string text artifact', async () => {
+      storageMock.buckets.clear();
+      const service = new GcsArtifactService(bucketName);
+
+      const version = await service.saveArtifact({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+        filename: 'empty.txt',
+        artifact: {text: ''},
+      });
+      expect(version).toBe(0);
+
+      const entry = storageMock
+        .bucket(bucketName)
+        .files.get('test-app/test-user/test-session/empty.txt/0');
+      expect(entry?.metadata['adkIsText']).toBe('true');
+
+      const loaded = await service.loadArtifact({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+        filename: 'empty.txt',
+      });
+      expect(loaded?.text).toBe('');
+    });
+
+    it('rejects a text artifact with null text from decoded JSON', async () => {
+      storageMock.buckets.clear();
+      StorageMock.mockClear();
+      const service = new GcsArtifactService(bucketName);
+      const nullTextArtifact: Part = JSON.parse('{"text":null}');
+
+      await expect(
+        service.saveArtifact({
+          appName: 'test-app',
+          userId: 'test-user',
+          sessionId: 'test-session',
+          filename: 'null.txt',
+          artifact: nullTextArtifact,
+        }),
+      ).rejects.toThrow(
+        'Artifact must have either inlineData or text content.',
+      );
+
+      expect(StorageMock).not.toHaveBeenCalled();
     });
 
     it('loads a pre-existing text artifact saved before adkIsText existed', async () => {

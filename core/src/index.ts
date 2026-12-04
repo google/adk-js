@@ -177,6 +177,7 @@ export {FilesRetrieval} from './tools/retrieval/files_retrieval.js';
 export type {
   FilesRetrievalConstructorParams,
   FilesRetrievalParams,
+  LlamaIndexEmbeddingModel,
 } from './tools/retrieval/files_retrieval.js';
 export {LoadSkillResourceTool} from './tools/skill/load_skill_resource_tool.js';
 export {

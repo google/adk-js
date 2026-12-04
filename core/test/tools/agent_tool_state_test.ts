@@ -12,6 +12,7 @@ import {
   BaseCodeExecutor,
   BaseLlm,
   type BaseLlmConnection,
+  BasePlugin,
   type CodeExecutionResult,
   Context,
   createEvent,
@@ -1470,5 +1471,108 @@ describe('AgentTool state', () => {
         sessionId: 'probe-filler-1',
       }),
     ).toBeDefined();
+  });
+
+  describe('plugin propagation', () => {
+    class ModelResponseCapturePlugin extends BasePlugin {
+      readonly modelResponses: Record<string, string[]> = {};
+
+      constructor() {
+        super('modelResponseCapture');
+      }
+
+      override async afterModelCallback({
+        callbackContext,
+        llmResponse,
+      }: {
+        callbackContext: Context;
+        llmResponse: LlmResponse;
+      }): Promise<LlmResponse | undefined> {
+        const text = (llmResponse.content?.parts ?? [])
+          .map((part) => part.text ?? '')
+          .join('');
+        if (text) {
+          this.modelResponses[callbackContext.agentName] ??= [];
+          this.modelResponses[callbackContext.agentName].push(text);
+        }
+        return undefined;
+      }
+    }
+
+    it('captures model responses from both the wrapped child agent and root agent by default', async () => {
+      const child = new LlmAgent({
+        name: 'child',
+        model: new ChildLlm(),
+      });
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model: new ParentLlm(),
+        tools: [new AgentTool({agent: child})],
+      });
+      const capturePlugin = new ModelResponseCapturePlugin();
+      const runner = new InMemoryRunner({
+        agent: rootAgent,
+        appName: 'plugin-app',
+        plugins: [capturePlugin],
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'plugin-app',
+        userId: 'user-1',
+      });
+
+      const finalTexts: string[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run child'}]},
+      })) {
+        const text = (event.content?.parts ?? [])
+          .map((part) => part.text ?? '')
+          .join('');
+        if (text) {
+          finalTexts.push(text);
+        }
+      }
+
+      expect(finalTexts).toEqual(['done']);
+      expect(capturePlugin.modelResponses).toEqual({
+        child: ['child answer'],
+        rootAgent: ['done'],
+      });
+    });
+
+    it('captures only root agent model responses when includePlugins is false', async () => {
+      const child = new LlmAgent({
+        name: 'child',
+        model: new ChildLlm(),
+      });
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model: new ParentLlm(),
+        tools: [new AgentTool({agent: child, includePlugins: false})],
+      });
+      const capturePlugin = new ModelResponseCapturePlugin();
+      const runner = new InMemoryRunner({
+        agent: rootAgent,
+        appName: 'plugin-isolated-app',
+        plugins: [capturePlugin],
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'plugin-isolated-app',
+        userId: 'user-1',
+      });
+
+      for await (const _ of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'run child'}]},
+      })) {
+        // drain
+      }
+
+      expect(capturePlugin.modelResponses).toEqual({
+        rootAgent: ['done'],
+      });
+    });
   });
 });

@@ -87,7 +87,7 @@ An OpenAPI tool resolves its credential through `ToolAuthHandler`, which calls `
 
 The copy matters because the client fills in the request. When the user finishes signing in, the client sets `exchangedAuthCredential.oauth2.authResponseUri` on the request it received. That write does not reach the tool's own config, so a second request for the same tool starts from the credential you configured.
 
-`generateAuthUri` reads the authorization endpoint from the scheme. For an `OpenIdConnectWithConfig` it uses `authorizationEndpoint` and `scopes`. For an `oauth2` scheme it uses the first flow among `implicit`, `authorizationCode`, `clientCredentials` and `password`, with that flow's `authorizationUrl`, or its `tokenUrl` when there is no `authorizationUrl`, and the keys of its `scopes`. The URI always carries `client_id`, `response_type=code`, a random `state`, `access_type=offline` and `prompt=consent`. It carries `redirect_uri` only when the credential sets `redirectUri`, and `scope` only when the scheme lists at least one scope. An empty `redirect_uri` would override the redirect you registered with the provider, which some providers reject, so leaving it out lets the provider use its registered value.
+`generateAuthUri` reads the authorization endpoint from the scheme. For an `OpenIdConnectWithConfig` it uses `authorizationEndpoint` and `scopes`. For an `oauth2` scheme it uses the first flow among `implicit`, `authorizationCode`, `clientCredentials` and `password`, with that flow's `authorizationUrl`, or its `tokenUrl` when there is no `authorizationUrl`, and the keys of its `scopes`. The URI always carries `client_id`, `response_type=code`, a random `state`, `access_type=offline`, and `prompt` (which defaults to `'consent'` when `oauth2.prompt` is unset or empty). It carries `redirect_uri` only when the credential sets `redirectUri`, and `scope` only when the scheme lists at least one scope. An empty `redirect_uri` would override the redirect you registered with the provider, which some providers reject, so leaving it out lets the provider use its registered value.
 
 ### Storing the response
 
@@ -158,15 +158,16 @@ For `OAUTH2` and `OPEN_ID_CONNECT`, the default exchanger passes through a crede
 
 An `AuthCredential` carries `authType`, one of the `AuthCredentialTypes` values, and the block that matches it: `apiKey`, `http`, `oauth2` or `serviceAccount`. In the `oauth2` block, these fields affect the auth request:
 
-| Field                 | Type     | Default | Description                                                            |
-| :-------------------- | :------- | :------ | :--------------------------------------------------------------------- |
-| `clientId`            | `string` | unset   | Sent as `client_id`. Required, with `clientSecret`, to build the URI.  |
-| `clientSecret`        | `string` | unset   | Required to build the URI. Never sent in it.                           |
-| `redirectUri`         | `string` | unset   | Sent as `redirect_uri`. Left out of the URI when unset.                |
-| `audience`            | `string` | unset   | Sent as `audience` when set.                                           |
-| `nonce`               | `string` | unset   | Sent as `nonce` when set.                                              |
-| `codeChallengeMethod` | `string` | unset   | Requests PKCE. Only `'S256'` is accepted.                              |
-| `codeVerifier`        | `string` | unset   | The PKCE verifier. Generated when PKCE is requested and this is unset. |
+| Field                 | Type     | Default     | Description                                                            |
+| :-------------------- | :------- | :---------- | :--------------------------------------------------------------------- |
+| `clientId`            | `string` | unset       | Sent as `client_id`. Required, with `clientSecret`, to build the URI.  |
+| `clientSecret`        | `string` | unset       | Required to build the URI. Never sent in it.                           |
+| `redirectUri`         | `string` | unset       | Sent as `redirect_uri`. Left out of the URI when unset.                |
+| `audience`            | `string` | unset       | Sent as `audience` when set.                                           |
+| `prompt`              | `string` | `'consent'` | Sent as `prompt`. Defaults to `'consent'` when unset or empty.         |
+| `nonce`               | `string` | unset       | Sent as `nonce` when set.                                              |
+| `codeChallengeMethod` | `string` | unset       | Requests PKCE. Only `'S256'` is accepted.                              |
+| `codeVerifier`        | `string` | unset       | The PKCE verifier. Generated when PKCE is requested and this is unset. |
 
 `AuthHandler` takes one constructor argument, `authConfig`, and exposes it as a public, writable `authConfig` property. Each method reads the current value, so assigning a new config changes what the next call does.
 

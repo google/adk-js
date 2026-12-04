@@ -141,9 +141,9 @@ The supported URI schemes and the driver package each one needs are below. The d
 | `mssql://`                     | `@mikro-orm/mssql`      |
 | `sqlite://`                    | `@mikro-orm/sqlite`     |
 
-For SQLite, `sqlite://:memory:` and `sqlite:///:memory:` both open a private in-memory database, so two services on that URI do not see each other's sessions. For any other SQLite URI, everything after `sqlite://` is the file path. `sqlite:///var/data/sessions.db` opens the absolute path `/var/data/sessions.db`, and `sqlite://sessions.db` opens `sessions.db` relative to the working directory.
+For SQLite, `sqlite://:memory:` and `sqlite:///:memory:` both open a private in-memory database, so two services on that URI do not see each other's sessions. For any other SQLite URI, everything after `sqlite://` is the file path. `sqlite:///var/data/sessions.db` opens the absolute path `/var/data/sessions.db`, and `sqlite://sessions.db` opens `sessions.db` relative to the working directory. `DatabaseSessionService` ensures `PRAGMA foreign_keys = ON` is active on SQLite connections.
 
-The service connects, creates missing tables and checks the schema version the first time a method runs. Call `init()` yourself to surface a connection error at startup instead of on the first request. `createSession` rejects an id that already exists.
+The service connects, creates missing tables and checks the schema version the first time a method runs. Newly created `events` tables include a composite foreign key `(session_id, app_name, user_id)` referencing `sessions(id, app_name, user_id)` with `ON DELETE CASCADE` and `ON UPDATE CASCADE`. Existing tables are left unaltered, so older databases keep their `events` table without a foreign key. Call `init()` yourself to surface a connection error at startup instead of on the first request. `createSession` rejects an id that already exists.
 
 ### VertexAiSessionService
 

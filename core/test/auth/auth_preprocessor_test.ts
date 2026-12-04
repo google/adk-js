@@ -100,6 +100,238 @@ describe('AuthPreprocessor', () => {
     expect(result.done).toBe(true);
   });
 
+  it('skips when every event has undefined content', async () => {
+    storeCredential.mockClear();
+    vi.mocked(handleFunctionCallsAsync).mockClear();
+
+    const agent = new LlmAgent({
+      name: 'agent',
+      model: 'gemini-flash-latest',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-no-content',
+      agent,
+      session: createSession({
+        id: 'sess-no-content',
+        appName: 'test-app',
+        userId: 'user-1',
+        events: [
+          createEvent({author: 'user', content: undefined}),
+          createEvent({author: 'agent', content: undefined}),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const events: Event[] = [];
+    for await (const event of AUTH_PREPROCESSOR.runAsync(invocationContext)) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([]);
+    expect(storeCredential).not.toHaveBeenCalled();
+    expect(handleFunctionCallsAsync).not.toHaveBeenCalled();
+  });
+
+  it('skips when the last event with content is authored by the agent even after an earlier user auth response or trailing empty user event', async () => {
+    storeCredential.mockClear();
+    vi.mocked(handleFunctionCallsAsync).mockClear();
+
+    const agent = new LlmAgent({
+      name: 'agent',
+      model: 'gemini-flash-latest',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-last-agent-content',
+      agent,
+      session: createSession({
+        id: 'sess-last-agent-content',
+        appName: 'test-app',
+        userId: 'user-1',
+        events: [
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: 'tool-fc-1',
+                    name: 'someTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [
+                {
+                  functionCall: {
+                    id: 'auth-fc-1',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    args: {
+                      authConfig: {
+                        credentialKey: 'testKey',
+                        authScheme: API_KEY_SCHEME,
+                      },
+                      functionCallId: 'tool-fc-1',
+                    },
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'user',
+            content: {
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'auth-fc-1',
+                    name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+                    response: CREDENTIAL_RESPONSE,
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            author: 'agent',
+            content: {
+              parts: [{text: 'already handled'}],
+            },
+          }),
+          createEvent({
+            author: 'user',
+            content: undefined,
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const events: Event[] = [];
+    for await (const event of AUTH_PREPROCESSOR.runAsync(invocationContext)) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([]);
+    expect(storeCredential).not.toHaveBeenCalled();
+    expect(handleFunctionCallsAsync).not.toHaveBeenCalled();
+  });
+
+  it('processes multiple credential responses in one user event and resumes all matching tools in a single call', async () => {
+    storeCredential.mockClear();
+    vi.mocked(handleFunctionCallsAsync).mockClear();
+
+    const toolOne = new FunctionTool({
+      name: 'firstTool',
+      description: 'First tool.',
+      execute: () => ({ok: true}),
+    });
+    const toolTwo = new FunctionTool({
+      name: 'secondTool',
+      description: 'Second tool.',
+      execute: () => ({ok: true}),
+    });
+    const agent = new LlmAgent({
+      name: 'agent',
+      model: 'gemini-flash-latest',
+      tools: [toolOne, toolTwo],
+    });
+    const originalCallEvent = createEvent({
+      id: 'orig-event-multi',
+      author: 'agent',
+      content: {
+        parts: [
+          {functionCall: {id: 'tool-fc-1', name: 'firstTool', args: {}}},
+          {functionCall: {id: 'tool-fc-2', name: 'secondTool', args: {}}},
+        ],
+      },
+    });
+    const authRequestEvent = createEvent({
+      id: 'auth-req-multi',
+      author: 'agent',
+      content: {
+        parts: [
+          {
+            functionCall: {
+              id: 'auth-fc-1',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              args: {
+                authConfig: {
+                  credentialKey: 'keyOne',
+                  authScheme: API_KEY_SCHEME,
+                },
+                functionCallId: 'tool-fc-1',
+              },
+            },
+          },
+          {
+            functionCall: {
+              id: 'auth-fc-2',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              args: {
+                authConfig: {
+                  credentialKey: 'keyTwo',
+                  authScheme: API_KEY_SCHEME,
+                },
+                functionCallId: 'tool-fc-2',
+              },
+            },
+          },
+        ],
+      },
+    });
+    const userAuthResponseEvent = createEvent({
+      id: 'user-auth-multi',
+      author: 'user',
+      content: {
+        parts: [
+          {
+            functionResponse: {
+              id: 'auth-fc-1',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              response: CREDENTIAL_RESPONSE,
+            },
+          },
+          {
+            functionResponse: {
+              id: 'auth-fc-2',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              response: CREDENTIAL_RESPONSE,
+            },
+          },
+        ],
+      },
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-multi-auth',
+      agent,
+      session: createSession({
+        id: 'sess-multi-auth',
+        appName: 'test-app',
+        userId: 'user-1',
+        events: [originalCallEvent, authRequestEvent, userAuthResponseEvent],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const yielded: Event[] = [];
+    for await (const event of AUTH_PREPROCESSOR.runAsync(invocationContext)) {
+      yielded.push(event);
+    }
+
+    expect(storeCredential).toHaveBeenCalledTimes(2);
+    expect(handleFunctionCallsAsync).toHaveBeenCalledTimes(1);
+    const callArgs = vi.mocked(handleFunctionCallsAsync).mock.calls[0]?.[0];
+    expect(callArgs?.functionCallEvent).toBe(originalCallEvent);
+    expect(callArgs?.filters).toEqual(new Set(['tool-fc-1', 'tool-fc-2']));
+    expect(yielded).toEqual([{id: 'mockResponseEvent', author: 'system'}]);
+  });
+
   it('skips if no function responses for request_credential are found', async () => {
     const invocationContext = {
       agent: {[LLM_AGENT_SYMBOL]: true},

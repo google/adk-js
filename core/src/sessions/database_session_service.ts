@@ -155,8 +155,13 @@ async function sessionMatchesStorageRevision(
     userId: session.userId,
     sessionId: session.id,
   };
+  // Keep StorageEvent reads out of txEm's identity map so em.transactional's
+  // commit flush never issues spurious UPDATEs against composite-key rows or
+  // overwrites nativeUpdate changes.
   const latestStorageEvent = await txEm.findOne(StorageEvent, sessionWhere, {
+    fields: ['id'],
     orderBy: {timestamp: 'DESC', id: 'DESC'},
+    disableIdentityMap: true,
   });
   if (session.events.length === 0) {
     if (latestStorageEvent !== null) {
@@ -197,6 +202,7 @@ async function sessionMatchesStorageRevision(
   }
   const storedEvents = await txEm.find(StorageEvent, filter, {
     fields: ['id'],
+    disableIdentityMap: true,
   });
   const knownSet = new Set(knownIds);
   for (const stored of storedEvents) {
@@ -230,6 +236,37 @@ function isPlainStateRecord(value: unknown): value is Record<string, unknown> {
 
 function asPlainStateRecord(value: unknown): Record<string, unknown> {
   return isPlainStateRecord(value) ? value : createEmptyStateMap();
+}
+
+/**
+ * Recursively clones plain objects and arrays while dropping own object
+ * properties whose value is `undefined`.
+ *
+ * `EntityManager.nativeUpdate` runs `QueryHelper.processObjectParams` on the
+ * update payload before custom JSON conversion, which otherwise converts own
+ * `undefined` fields (such as `author` and `branch` from `createEvent`) into
+ * explicit `null` entries in `event_data`.
+ */
+function omitUndefinedFields<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => omitUndefinedFields(item)) as T;
+  }
+  if (!isPlainStateRecord(value)) {
+    return value;
+  }
+  const result: Record<string, unknown> =
+    Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry !== undefined) {
+      Object.defineProperty(result, key, {
+        value: omitUndefinedFields(entry),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return result as T;
 }
 
 function isUnsafeStorageKey(key: string): boolean {
@@ -349,6 +386,114 @@ export function isDatabaseConnectionString(uri?: string): boolean {
   );
 }
 
+const SQLITE_FOREIGN_KEYS_PRAGMA = 'PRAGMA foreign_keys = ON';
+
+// Matches Kysely's CompiledQuery shape so SqliteConnection executes it directly.
+const SQLITE_COMPILED_FOREIGN_KEYS_QUERY = Object.freeze({
+  sql: SQLITE_FOREIGN_KEYS_PRAGMA,
+  parameters: Object.freeze([]),
+  query: Object.freeze({
+    kind: 'RawNode',
+    sqlFragments: Object.freeze([SQLITE_FOREIGN_KEYS_PRAGMA]),
+    parameters: Object.freeze([]),
+  }),
+  queryId: Object.freeze({queryId: 'adk-sqlite-foreign-keys'}),
+});
+
+function hasExecuteQuery(
+  connection: unknown,
+): connection is {executeQuery: (query: unknown) => Promise<unknown>} {
+  return (
+    typeof connection === 'object' &&
+    connection !== null &&
+    'executeQuery' in connection &&
+    typeof connection.executeQuery === 'function'
+  );
+}
+
+function hasExecute(
+  connection: unknown,
+): connection is {execute: (sql: string) => Promise<unknown>} {
+  return (
+    typeof connection === 'object' &&
+    connection !== null &&
+    'execute' in connection &&
+    typeof connection.execute === 'function'
+  );
+}
+
+function isSqliteOptions(
+  options: MikroDBOptions,
+  connectionString?: string,
+): boolean {
+  if (connectionString?.startsWith('sqlite://')) {
+    return true;
+  }
+  return (
+    typeof options.driver === 'function' &&
+    /sqlite|libsql/i.test(options.driver.name)
+  );
+}
+
+// MikroORM 7's BaseSqliteConnection already runs `pragma foreign_keys = on` on
+// connect and via getConnectionSetupSql(). These hooks stay as belt-and-braces
+// enforcement for custom SQLite or libSQL dialects.
+function withSqliteForeignKeysOnCreateConnection(
+  options: MikroDBOptions,
+  connectionString?: string,
+): MikroDBOptions {
+  if (!isSqliteOptions(options, connectionString)) {
+    return options;
+  }
+  const userOnCreateConnection = options.onCreateConnection;
+  return {
+    ...options,
+    onCreateConnection: async (connection: unknown) => {
+      if (hasExecuteQuery(connection)) {
+        await connection.executeQuery(SQLITE_COMPILED_FOREIGN_KEYS_QUERY);
+      } else if (hasExecute(connection)) {
+        await connection.execute(SQLITE_FOREIGN_KEYS_PRAGMA);
+      }
+      await userOnCreateConnection?.(connection);
+    },
+  };
+}
+
+function hasEnableForeignKeysSql(
+  helper: unknown,
+): helper is {enableForeignKeysSQL: () => string} {
+  return (
+    typeof helper === 'object' &&
+    helper !== null &&
+    'enableForeignKeysSQL' in helper &&
+    typeof helper.enableForeignKeysSQL === 'function'
+  );
+}
+
+/**
+ * Belt-and-braces pragma check on the active connection after schema
+ * initialization, complementing MikroORM's connect-time pragma for custom
+ * SQLite dialects.
+ */
+async function ensureSqliteForeignKeys(orm: MikroORMClass): Promise<void> {
+  if (
+    typeof orm.driver?.getPlatform !== 'function' ||
+    typeof orm.driver?.getConnection !== 'function'
+  ) {
+    return;
+  }
+  const schemaHelper = orm.driver.getPlatform()?.getSchemaHelper?.();
+  if (
+    hasEnableForeignKeysSql(schemaHelper) &&
+    schemaHelper
+      .enableForeignKeysSQL()
+      .toLowerCase()
+      .includes('pragma foreign_keys = on')
+  ) {
+    await orm.driver.getConnection().execute(SQLITE_FOREIGN_KEYS_PRAGMA);
+  }
+}
+
 /**
  * A session service that uses a SQL database for storage via MikroORM.
  */
@@ -400,18 +545,24 @@ export class DatabaseSessionService extends BaseSessionService {
 
     // ENTITIES overrides a caller-supplied `entities`, exactly as the
     // constructor did before the schema module became lazy.
-    const options: MikroDBOptions = this.connectionString
+    const baseOptions: MikroDBOptions = this.connectionString
       ? {
           ...(await getConnectionOptionsFromUri(this.connectionString)),
           ...this.options,
           entities: ENTITIES,
         }
       : {...this.options, entities: ENTITIES};
-    this.options = options;
+    this.options = baseOptions;
+    const initOptions = withSqliteForeignKeysOnCreateConnection(
+      baseOptions,
+      this.connectionString,
+    );
 
-    this.orm = await MikroORM.init(options);
-    await ensureDatabaseCreated(this.orm!);
-    await validateDatabaseSchemaVersion(this.orm!);
+    const orm = await MikroORM.init(initOptions);
+    this.orm = orm;
+    await ensureDatabaseCreated(orm);
+    await ensureSqliteForeignKeys(orm);
+    await validateDatabaseSchemaVersion(orm);
     this.initialized = true;
   }
 
@@ -709,8 +860,23 @@ export class DatabaseSessionService extends BaseSessionService {
     await this.init();
     const em = this.orm!.em.fork();
 
-    await em.nativeDelete(StorageSession, {appName, userId, id: sessionId});
-    await em.nativeDelete(StorageEvent, {appName, userId, sessionId});
+    await em.transactional(async (txEm) => {
+      // Lock the session row before deleting events so deleteSession and
+      // appendEvent acquire locks in the same sessions-then-events order.
+      // Disabling the identity map prevents the commit flush from issuing a
+      // redundant UPDATE against the row deleted below.
+      await txEm.findOne(
+        StorageSession,
+        {appName, userId, id: sessionId},
+        {
+          fields: ['id'],
+          lockMode: LockMode.PESSIMISTIC_WRITE,
+          disableIdentityMap: true,
+        },
+      );
+      await txEm.nativeDelete(StorageEvent, {appName, userId, sessionId});
+      await txEm.nativeDelete(StorageSession, {appName, userId, id: sessionId});
+    });
   }
 
   override async appendEvent({
@@ -837,23 +1003,27 @@ export class DatabaseSessionService extends BaseSessionService {
         }
       }
 
-      const existingStorageEvent = await txEm.findOne(StorageEvent, {
+      const eventWhere = {
         id: trimmedEvent.id,
         appName: session.appName,
         userId: session.userId,
         sessionId: session.id,
-      });
+      };
+      const existingEventCount = await txEm.count(StorageEvent, eventWhere);
 
-      if (existingStorageEvent) {
-        existingStorageEvent.eventData = trimmedEvent;
-        existingStorageEvent.timestamp = new Date(trimmedEvent.timestamp);
-        txEm.persist(existingStorageEvent);
+      if (existingEventCount > 0) {
+        // Update via scalar WHERE columns rather than mutating a managed
+        // StorageEvent in the UnitOfWork: on MsSqlDriver, flushing an entity
+        // whose composite primary key includes a m:1 relation emits an unbound
+        // `[s0].*` table alias in the UPDATE WHERE clause.
+        await txEm.nativeUpdate(StorageEvent, eventWhere, {
+          eventData: omitUndefinedFields(trimmedEvent),
+          timestamp: new Date(trimmedEvent.timestamp),
+        });
       } else {
         const newStorageEvent = txEm.create(StorageEvent, {
           id: trimmedEvent.id,
-          appName: session.appName,
-          userId: session.userId,
-          sessionId: session.id,
+          session: storageSession,
           invocationId: trimmedEvent.invocationId,
           timestamp: new Date(trimmedEvent.timestamp),
           eventData: trimmedEvent,
@@ -888,7 +1058,7 @@ export class DatabaseSessionService extends BaseSessionService {
       }
       session.state = newMergedState;
 
-      const isNewEvent = !existingStorageEvent;
+      const isNewEvent = existingEventCount === 0;
       upsertSessionEvent(session, event);
       session.lastUpdateTime = storageSession.updateTime.getTime();
 

@@ -131,12 +131,13 @@ When `authConfig?.authScheme` is present, `BaseAuthenticatedTool` and `Authentic
 
 The `AgentToolConfig` interface configures `new AgentTool(config)`.
 
-| Option              | Type        | Default  | Description                                                                                    |
-| :------------------ | :---------- | :------- | :--------------------------------------------------------------------------------------------- |
-| `agent`             | `BaseAgent` | Required | Child agent invoked when the model calls the tool, using `agent.name` and `agent.description`. |
-| `skipSummarization` | `boolean`   | `false`  | Configures whether summarization of the child agent output is skipped.                         |
+| Option              | Type        | Default  | Description                                                                                                       |
+| :------------------ | :---------- | :------- | :---------------------------------------------------------------------------------------------------------------- |
+| `agent`             | `BaseAgent` | Required | Child agent invoked when the model calls the tool, using `agent.name` and `agent.description`.                    |
+| `skipSummarization` | `boolean`   | `false`  | Configures whether summarization of the child agent output is skipped.                                            |
+| `includePlugins`    | `boolean`   | `true`   | Inherits plugins from the parent runner context on the child runner; set to `false` for an isolated child runner. |
 
-When `agent` is an `LlmAgent` with `inputSchema`, `AgentTool` uses that schema as its parameter declaration, validates tool arguments with `parseWithSchema`, and strips `null` and `undefined` fields before running the child agent. When `agent` also defines `outputSchema`, `AgentTool` parses the final text response as JSON, validates it against `outputSchema`, and strips `null` and `undefined` fields.
+When `agent` is an `LlmAgent` with `inputSchema`, `AgentTool` uses that schema as its parameter declaration, validates tool arguments with `parseWithSchema`, and strips `null` and `undefined` fields before running the child agent. When `agent` also defines `outputSchema`, `AgentTool` parses the final text response as JSON, validates it against `outputSchema`, and strips `null` and `undefined` fields. By default (`includePlugins: true`), the child `Runner` inherits plugins registered on the parent invocation context, so parent plugins observe and gate nested `AgentTool` runs (including persistent child-session checks such as `ToolCallIntegrityPlugin`). Set `includePlugins: false` to isolate the child runner and restore plugin-free nested execution.
 
 ### `BaseToolsetOptions` and Tool Name Prefixing
 

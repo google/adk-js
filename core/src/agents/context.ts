@@ -248,7 +248,10 @@ export class Context extends ReadonlyContext {
   /**
    * Requests confirmation for the current tool call.
    */
-  requestConfirmation({hint, payload}: {hint?: string; payload?: unknown}) {
+  requestConfirmation({
+    hint,
+    payload,
+  }: {hint?: string; payload?: unknown} = {}) {
     if (!this.functionCallId) {
       throw new Error('functionCallId is not set.');
     }

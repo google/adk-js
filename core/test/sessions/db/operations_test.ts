@@ -57,19 +57,32 @@ describe('operations', () => {
         entities: ENTITIES,
       });
 
-      const eventProperties = orm.getMetadata().get(StorageEvent)
-        .properties as Record<string, {length?: number}>;
-      const keyProperties = ['id', 'appName', 'userId', 'sessionId'];
+      const eventMeta = orm.getMetadata().get(StorageEvent);
+      expect(eventMeta.properties.session.joinColumns).toEqual([
+        'session_id',
+        'app_name',
+        'user_id',
+      ]);
 
-      for (const keyProperty of keyProperties) {
-        expect(eventProperties[keyProperty].length).toBe(
-          STORAGE_KEY_COLUMN_LENGTH,
-        );
+      const primaryKeyColumnLengths: number[] = [];
+      for (const prop of eventMeta.getPrimaryProps()) {
+        expect(prop.persist).not.toBe(false);
+        if (prop.targetMeta) {
+          for (const targetProp of prop.targetMeta.getPrimaryProps()) {
+            expect(targetProp.length).toBe(STORAGE_KEY_COLUMN_LENGTH);
+            primaryKeyColumnLengths.push(targetProp.length ?? 0);
+          }
+        } else {
+          expect(prop.length).toBe(STORAGE_KEY_COLUMN_LENGTH);
+          primaryKeyColumnLengths.push(prop.length ?? 0);
+        }
       }
 
-      const utf8mb4KeyBytes = keyProperties.reduce((total, keyProperty) => {
-        return total + eventProperties[keyProperty].length! * 4;
-      }, 0);
+      expect(primaryKeyColumnLengths).toHaveLength(4);
+      const utf8mb4KeyBytes = primaryKeyColumnLengths.reduce(
+        (total, length) => total + length * 4,
+        0,
+      );
       expect(utf8mb4KeyBytes).toBeLessThanOrEqual(3072);
     });
 

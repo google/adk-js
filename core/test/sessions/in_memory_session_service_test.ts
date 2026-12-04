@@ -1558,4 +1558,39 @@ describe('InMemorySessionService initial scoped state', () => {
     const next = await service.createSession({appName: 'app', userId: 'user'});
     expect(next.state).toEqual({});
   });
+
+  it('preserves customMetadata and full event fields across appendEvent and getSession', async () => {
+    const service = new InMemorySessionService();
+    const session = await service.createSession({
+      appName: 'metadata-app',
+      userId: 'user-1',
+    });
+
+    const event = createEvent({
+      invocationId: 'inv-full-fields',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'hello'}]},
+      longRunningToolIds: ['tool-1', 'tool-2'],
+      partial: false,
+      turnComplete: true,
+      errorCode: 'ERROR_CODE',
+      errorMessage: 'error message',
+      interrupted: true,
+      groundingMetadata: {webSearchQueries: ['query-1']},
+      customMetadata: {
+        customKey: 'customValue',
+        nested_key: {trace_id: 'trace-123'},
+      },
+    });
+    await service.appendEvent({session, event});
+
+    const retrieved = await service.getSession({
+      appName: 'metadata-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+
+    expect(retrieved?.events).toHaveLength(1);
+    expect(retrieved?.events[0]).toEqual(event);
+  });
 });

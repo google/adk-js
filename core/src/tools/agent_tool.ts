@@ -104,6 +104,15 @@ export interface AgentToolConfig {
    * Whether to skip summarization of the agent output.
    */
   skipSummarization?: boolean;
+
+  /**
+   * Whether to inherit plugins registered on the parent runner context.
+   * Defaults to `true`, so parent plugins observe and gate nested child runs
+   * (including persistent child session checks such as
+   * {@link ToolCallIntegrityPlugin}). Set to `false` to isolate the child
+   * runner and restore plugin-free nested execution.
+   */
+  includePlugins?: boolean;
 }
 
 /**
@@ -307,6 +316,8 @@ export class AgentTool extends BaseTool {
 
   private readonly skipSummarization: boolean;
 
+  private readonly includePlugins: boolean;
+
   constructor(config: AgentToolConfig) {
     super({
       name: config.agent.name,
@@ -314,6 +325,7 @@ export class AgentTool extends BaseTool {
     });
     this.agent = config.agent;
     this.skipSummarization = config.skipSummarization || false;
+    this.includePlugins = config.includePlugins ?? true;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -400,6 +412,9 @@ export class AgentTool extends BaseTool {
         toolContext.invocationContext.memoryService ??
         new InMemoryMemoryService(),
       credentialService: toolContext.invocationContext.credentialService,
+      plugins: this.includePlugins
+        ? [...(toolContext.invocationContext.pluginManager?.getPlugins() ?? [])]
+        : undefined,
     });
 
     // Strip ADK-internal and temp: keys so internal control-plane state stays

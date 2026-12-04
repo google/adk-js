@@ -79,7 +79,11 @@ async function resolveKey(
   // Step 3: Handle state variable injection.
   if (isValidStateName(key)) {
     if (Object.hasOwn(invocationContext.session.state, key)) {
-      return formatValue(invocationContext.session.state[key], false);
+      const value = invocationContext.session.state[key];
+      if (value == null) {
+        return '';
+      }
+      return formatValue(value, false);
     }
     if (isOptional) {
       return '';
