@@ -287,24 +287,6 @@ Instruction body`;
       expect(res[0].name).toBe('remote-only');
     });
 
-    it('runAsync keeps registry skills named like Object.prototype members', async () => {
-      const names = ['constructor', 'toString', '__proto__', 'hasOwnProperty'];
-      const mockRegistry = {
-        getSkill: vi.fn(),
-        searchSkills: vi
-          .fn()
-          .mockResolvedValue(names.map((name) => ({name, description: 'd'}))),
-      };
-      const toolset = new SkillToolset([], {registry: mockRegistry});
-      const tool = new SearchSkillsTool(toolset);
-      const res = (await tool.runAsync({
-        args: {query: 'skills'},
-        toolContext: createMockContext(),
-      })) as Array<Record<string, unknown>>;
-
-      expect(res.map((r) => r.name)).toEqual(names);
-    });
-
     it('runAsync returns error on registry exception', async () => {
       const mockRegistry = {
         getSkill: vi.fn(),
@@ -339,7 +321,7 @@ Instruction body`;
         vi.restoreAllMocks();
       });
 
-      it.each(['constructor', 'toString', '__proto__'])(
+      it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
         'does not filter registry result named %s as a local conflict',
         async (key) => {
           const mockRegistry = {

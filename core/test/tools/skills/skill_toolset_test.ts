@@ -172,13 +172,6 @@ describe('skill_toolset', () => {
       expect(tools.map((t) => t.name)).toContain('dummy_tool');
     });
 
-    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
-      'getSkill returns undefined for %s',
-      (name) => {
-        expect(new SkillToolset([]).getSkill(name)).toBeUndefined();
-      },
-    );
-
     it('resolves additional tools named like Object.prototype members', async () => {
       class DummyTool extends BaseTool {
         constructor(name: string) {
@@ -733,7 +726,7 @@ describe('skill_toolset', () => {
       expect(fromRecord.getSkill('test-skill')).toBe(mockSkill);
     });
 
-    it.each(['constructor', 'toString', '__proto__'])(
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
       'returns undefined for prototype key %s in getSkill and getOrFetchSkill',
       async (key) => {
         const toolset = new SkillToolset([mockSkill]);
