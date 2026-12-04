@@ -113,6 +113,13 @@ export class PluginManager {
   }
 
   /**
+   * Returns a shallow copy of all registered plugins in registration order.
+   */
+  getPlugins(): readonly BasePlugin[] {
+    return Array.from(this.plugins);
+  }
+
+  /**
    * Runs the same callback for all plugins. This is a utility method to reduce
    * duplication below.
    *

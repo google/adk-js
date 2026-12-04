@@ -44,8 +44,8 @@ export abstract class BaseLlm {
   /**
    * Creates an instance of BaseLLM.
    * @param params The parameters for creating a BaseLlm instance.
-   * @param params.model The name of the LLM, e.g. gemini-1.5-flash or
-   *     gemini-1.5-flash-001.
+   * @param params.model The name of the LLM, e.g. gemini-2.5-flash or
+   *     gemini-2.5-pro.
    */
   constructor({model}: {model: string}) {
     this.model = model;

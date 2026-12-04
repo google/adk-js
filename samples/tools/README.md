@@ -54,10 +54,11 @@ Every sample in this category calls a live model. Set `GEMINI_API_KEY`; a
 
 `samples/tools/retrieval` has one optional half. Set `ADK_SAMPLE_DOCS_DIR` to a
 directory of documents to add a `FilesRetrieval` tool over it, which needs the
-optional peer dependencies and a configured LlamaIndex embedding model:
+optional peer dependencies (including `@llamaindex/google` when using the
+default embedding model):
 
 ```bash
-npm install llamaindex @llamaindex/readers
+npm install llamaindex @llamaindex/readers @llamaindex/google
 export ADK_SAMPLE_DOCS_DIR=./my-docs
 ```
 

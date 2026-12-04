@@ -1081,6 +1081,46 @@ describe('VertexAiSessionService', () => {
       expect(result.totalPages).toBe(1);
     });
 
+    it('passes pageToken and preserves user_id filter across paginated listSessions requests in order', async () => {
+      mockClient.listInternal
+        .mockResolvedValueOnce({
+          sessions: [
+            {
+              name: 'projects/p/locations/l/sessions/page-1',
+              userId: 'pagedUser',
+            },
+          ],
+          nextPageToken: 'next-page-token',
+        })
+        .mockResolvedValueOnce({
+          sessions: [
+            {
+              name: 'projects/p/locations/l/sessions/page-2',
+              userId: 'pagedUser',
+            },
+          ],
+        });
+
+      const result = await service.listSessions({
+        appName: '12345',
+        userId: 'pagedUser',
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledTimes(2);
+      expect(mockClient.listInternal).toHaveBeenNthCalledWith(1, {
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id="pagedUser"'},
+      });
+      expect(mockClient.listInternal).toHaveBeenNthCalledWith(2, {
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id="pagedUser"', pageToken: 'next-page-token'},
+      });
+      expect(result.sessions.map((session) => session.id)).toEqual([
+        'page-1',
+        'page-2',
+      ]);
+    });
+
     it('order asc sorts sessions by lastUpdateTime ascending', async () => {
       mockClient.listInternal.mockResolvedValue({
         sessions: [

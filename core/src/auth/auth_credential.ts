@@ -64,6 +64,12 @@ export interface OAuth2Auth {
   expiresAt?: number;
   expiresIn?: number;
   audience?: string;
+  /**
+   * Optional OAuth2 authorization `prompt` parameter override (for example,
+   * `'none'` or `'select_account'`). Defaults to `'consent'` when omitted or
+   * empty.
+   */
+  prompt?: string;
   tokenEndpointAuthMethod?: string;
 }
 

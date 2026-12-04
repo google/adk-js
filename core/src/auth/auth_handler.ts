@@ -162,7 +162,8 @@ export class AuthHandler {
    *
    * The URI leaves out `redirect_uri` when the credential has no
    * `redirectUri`, so the provider uses the redirect registered for the
-   * client, and leaves out `scope` when the scheme lists no scopes.
+   * client, leaves out `scope` when the scheme lists no scopes, and sets
+   * `prompt` to `oauth2.prompt` or `'consent'` when omitted or empty.
    *
    * @return An AuthCredential object containing the auth URI and state.
    * @throws Error: If the authorization endpoint is not configured in the
@@ -231,7 +232,7 @@ export class AuthHandler {
     }
     url.searchParams.set('state', state);
     url.searchParams.set('access_type', 'offline');
-    url.searchParams.set('prompt', 'consent');
+    url.searchParams.set('prompt', oauth2.prompt || 'consent');
 
     if (oauth2.audience) {
       url.searchParams.set('audience', oauth2.audience);

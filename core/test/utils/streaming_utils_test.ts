@@ -1078,3 +1078,61 @@ describe('GeminiStreamingResponseAggregator with inline audio', () => {
     ]);
   });
 });
+
+describe('GeminiStreamingResponseAggregator close', () => {
+  async function drain(
+    aggregator: GeminiStreamingResponseAggregator,
+    responses: GenerateContentResponse[],
+  ) {
+    for (const response of responses) {
+      for await (const result of aggregator.processResponse(response)) {
+        void result;
+      }
+    }
+  }
+
+  it('returns undefined from close when no responses were processed', () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+
+    expect(aggregator.close()).toBeUndefined();
+  });
+
+  it('clears errorCode and errorMessage on close after FinishReason.STOP', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+    await drain(aggregator, [
+      createResponse({
+        content: {parts: [{text: 'Hello'}]},
+        finishReason: FinishReason.STOP,
+      }),
+    ]);
+
+    const closed = aggregator.close();
+    expect(closed).toBeDefined();
+    expect(closed?.content?.parts).toEqual([{text: 'Hello'}]);
+    expect(closed?.errorCode).toBeUndefined();
+    expect(closed?.errorMessage).toBeUndefined();
+  });
+
+  it('preserves aggregated text alongside errorCode and errorMessage on close after an error finish reason', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+    await drain(aggregator, [
+      createResponse({
+        content: {parts: [{text: 'Error'}]},
+        finishReason: FinishReason.RECITATION,
+        finishMessage: 'Recitation error',
+      }),
+    ]);
+
+    const closed = aggregator.close();
+    expect(closed).toBeDefined();
+    expect(closed?.content?.parts).toEqual([{text: 'Error'}]);
+    expect(closed?.errorCode).toBe(FinishReason.RECITATION);
+    expect(closed?.errorMessage).toBe('Recitation error');
+  });
+});

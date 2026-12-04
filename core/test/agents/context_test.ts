@@ -545,4 +545,55 @@ describe('Context', () => {
       expect(sharedContext.resumeInputs).toBe(defaultContext.resumeInputs);
     });
   });
+
+  describe('requestConfirmation', () => {
+    it('stores a pending ToolConfirmation with hint and payload under functionCallId', () => {
+      const context = new Context({
+        invocationContext: createTestInvocationContext(),
+        functionCallId: 'fc-confirm-1',
+      });
+
+      context.requestConfirmation({
+        hint: 'Approve transfer of $500?',
+        payload: {amount: 500, currency: 'USD'},
+      });
+
+      const confirmation =
+        context.eventActions.requestedToolConfirmations['fc-confirm-1'];
+      expect(confirmation).toBeInstanceOf(ToolConfirmation);
+      expect(confirmation).toEqual(
+        expect.objectContaining({
+          hint: 'Approve transfer of $500?',
+          confirmed: false,
+          payload: {amount: 500, currency: 'USD'},
+        }),
+      );
+    });
+
+    it('accepts zero arguments and stores a default unconfirmed ToolConfirmation', () => {
+      const toolContext = new ToolContext({
+        invocationContext: createTestInvocationContext(),
+        functionCallId: 'fc-confirm-empty',
+      });
+
+      toolContext.requestConfirmation();
+
+      const confirmation =
+        toolContext.eventActions.requestedToolConfirmations['fc-confirm-empty'];
+      expect(confirmation).toBeInstanceOf(ToolConfirmation);
+      expect(confirmation?.confirmed).toBe(false);
+      expect(confirmation?.hint).toBe('');
+      expect(confirmation?.payload).toBeUndefined();
+    });
+
+    it('throws when functionCallId is not set', () => {
+      const context = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+
+      expect(() => context.requestConfirmation({hint: 'Approve?'})).toThrow(
+        'functionCallId is not set.',
+      );
+    });
+  });
 });

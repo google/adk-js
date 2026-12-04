@@ -9,6 +9,7 @@ import {
   BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
+  BasePlugin,
   Context,
   createEvent,
   createEventActions,
@@ -1402,47 +1403,47 @@ describe('AgentTool', () => {
     });
   });
 
+  class ScriptedResponseLlm extends BaseLlm {
+    private step = 0;
+
+    constructor(private readonly responses: readonly LlmResponse[]) {
+      super({model: 'scripted-trailing-llm'});
+    }
+
+    override async *generateContentAsync(): AsyncGenerator<
+      LlmResponse,
+      void,
+      void
+    > {
+      const response =
+        this.responses[Math.min(this.step, this.responses.length - 1)];
+      this.step += 1;
+      yield response;
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used in ScriptedResponseLlm.');
+    }
+  }
+
+  async function runWithRealRunner<T>(fn: () => Promise<T>): Promise<T> {
+    const actualRunnerModule = await vi.importActual<
+      typeof import('../../src/runner/runner.js')
+    >('../../src/runner/runner.js');
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    vi.mocked(Runner).mockImplementation(function (config) {
+      return new actualRunnerModule.Runner(config);
+    });
+    try {
+      return await fn();
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
+  }
+
   describe('trailing content-less events', () => {
-    class ScriptedResponseLlm extends BaseLlm {
-      private step = 0;
-
-      constructor(private readonly responses: readonly LlmResponse[]) {
-        super({model: 'scripted-trailing-llm'});
-      }
-
-      override async *generateContentAsync(): AsyncGenerator<
-        LlmResponse,
-        void,
-        void
-      > {
-        const response =
-          this.responses[Math.min(this.step, this.responses.length - 1)];
-        this.step += 1;
-        yield response;
-      }
-
-      override async connect(): Promise<BaseLlmConnection> {
-        throw new Error('Live connection is not used in ScriptedResponseLlm.');
-      }
-    }
-
-    async function runWithRealRunner<T>(fn: () => Promise<T>): Promise<T> {
-      const actualRunnerModule = await vi.importActual<
-        typeof import('../../src/runner/runner.js')
-      >('../../src/runner/runner.js');
-      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
-      vi.mocked(Runner).mockImplementation(function (config) {
-        return new actualRunnerModule.Runner(config);
-      });
-      try {
-        return await fn();
-      } finally {
-        if (previousRunnerImpl) {
-          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
-        }
-      }
-    }
-
     async function createParentToolContext(
       invocationId: string,
     ): Promise<Context> {
@@ -1643,6 +1644,148 @@ describe('AgentTool', () => {
         });
 
         expect(result).toEqual({status: 'ok', count: 2});
+      });
+    });
+  });
+
+  describe('plugin inheritance', () => {
+    it('forwards parent plugins to the child runner by default and when includePlugins is true', async () => {
+      await runWithRealRunner(async () => {
+        class TrackingPlugin extends BasePlugin {
+          constructor(name: string) {
+            super(name);
+          }
+        }
+
+        const pluginOne = new TrackingPlugin('pluginOne');
+        const pluginTwo = new TrackingPlugin('pluginTwo');
+        const subAgent = new LlmAgent({
+          name: 'childAgent',
+          description: 'Child agent.',
+          model: new ScriptedResponseLlm([
+            {content: {role: 'model', parts: [{text: 'done'}]}},
+            {content: {role: 'model', parts: [{text: 'done again'}]}},
+          ]),
+        });
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-plugins-default',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([pluginOne, pluginTwo]),
+            sessionService,
+          }),
+        });
+
+        vi.mocked(Runner).mockClear();
+        await new AgentTool({agent: subAgent}).runAsync({
+          args: {request: 'hi'},
+          toolContext,
+        });
+        await new AgentTool({agent: subAgent, includePlugins: true}).runAsync({
+          args: {request: 'hi again'},
+          toolContext,
+        });
+
+        expect(vi.mocked(Runner).mock.calls).toHaveLength(2);
+        expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toEqual([
+          pluginOne,
+          pluginTwo,
+        ]);
+        expect(vi.mocked(Runner).mock.calls[1]?.[0]?.plugins).toEqual([
+          pluginOne,
+          pluginTwo,
+        ]);
+      });
+    });
+
+    it('omits parent plugins when includePlugins is false', async () => {
+      await runWithRealRunner(async () => {
+        class TrackingPlugin extends BasePlugin {
+          constructor(name: string) {
+            super(name);
+          }
+        }
+
+        const pluginOne = new TrackingPlugin('pluginOne');
+        const subAgent = new LlmAgent({
+          name: 'isolatedChildAgent',
+          description: 'Isolated child agent.',
+          model: new ScriptedResponseLlm([
+            {content: {role: 'model', parts: [{text: 'isolated'}]}},
+          ]),
+        });
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-plugins-isolated',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([pluginOne]),
+            sessionService,
+          }),
+        });
+
+        vi.mocked(Runner).mockClear();
+        const result = await new AgentTool({
+          agent: subAgent,
+          includePlugins: false,
+        }).runAsync({
+          args: {request: 'hi'},
+          toolContext,
+        });
+
+        expect(result).toBe('isolated');
+        expect(vi.mocked(Runner).mock.calls).toHaveLength(1);
+        expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toBeUndefined();
+      });
+    });
+
+    it('handles a missing pluginManager on invocationContext without throwing', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'noPluginManagerChild',
+          description: 'Child agent.',
+          model: new ScriptedResponseLlm([
+            {content: {role: 'model', parts: [{text: 'ok'}]}},
+          ]),
+        });
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const invocationContext = new InvocationContext({
+          invocationId: 'inv-no-plugin-manager',
+          agent: new LlmAgent({name: 'parentAgent'}),
+          session,
+          pluginManager: new PluginManager(),
+          sessionService,
+        });
+        Object.defineProperty(invocationContext, 'pluginManager', {
+          value: undefined,
+          configurable: true,
+        });
+        const toolContext = new Context({invocationContext});
+
+        vi.mocked(Runner).mockClear();
+        const result = await new AgentTool({agent: subAgent}).runAsync({
+          args: {request: 'hi'},
+          toolContext,
+        });
+
+        expect(result).toBe('ok');
+        expect(vi.mocked(Runner).mock.calls).toHaveLength(1);
+        expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toEqual([]);
       });
     });
   });

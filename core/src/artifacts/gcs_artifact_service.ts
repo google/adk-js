@@ -62,7 +62,7 @@ export class GcsArtifactService implements BaseArtifactService {
     });
     if (
       !request.artifact.inlineData &&
-      !request.artifact.text &&
+      request.artifact.text == null &&
       !request.artifact.fileData
     ) {
       throw new Error('Artifact must have either inlineData or text content.');
@@ -97,7 +97,7 @@ export class GcsArtifactService implements BaseArtifactService {
       );
 
       return version;
-    } else if (request.artifact.text !== undefined) {
+    } else if (request.artifact.text != null) {
       await file.save(request.artifact.text, {
         contentType: 'text/plain',
         metadata: {
