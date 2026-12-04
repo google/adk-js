@@ -211,6 +211,12 @@ function parseSessionId(rawSessionId: unknown): string | undefined {
  * restored. Events that carry long-running tool IDs, event actions, or ADK
  * protocol function calls are rejected, because only ADK may create them.
  *
+ * Caller-supplied `timestamp` values are expected in Unix milliseconds
+ * (matching `createEvent` and `BaseSessionService.appendEvent`) and default to
+ * `Date.now()` when omitted. Note that `AdkApiServer` converts only
+ * `Session.lastUpdateTime` to Unix seconds in REST responses while keeping
+ * `events[].timestamp` in Unix milliseconds.
+ *
  * @param rawEvents The `events` value from the request body.
  * @returns The events, in order. Empty when `rawEvents` is absent.
  * @throws InputValidationError if an event has the wrong shape or claims to be
@@ -269,6 +275,7 @@ function normalizeSessionEvent(rawEvent: unknown, eventIndex: number): Event {
       if (typeof value !== 'number' || !Number.isFinite(value)) {
         throw invalidEventError(eventIndex, 'timestamp must be a number');
       }
+      // Forwarded verbatim in Unix milliseconds (matching createEvent).
       params[key] = value;
     } else if (key === 'content') {
       params[key] = normalizeContent(value, eventIndex);

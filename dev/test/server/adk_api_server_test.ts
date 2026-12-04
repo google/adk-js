@@ -538,36 +538,87 @@ describe('AdkWebServer', () => {
 
   describe('Sessions', () => {
     it('should return an empty list of sessions', async () => {
-      const response = await client.get<{
-        sessions: Session[];
-      }>('/apps/testApp/users/testUser/sessions');
+      const response = await client.get<Session[]>(
+        '/apps/testApp/users/testUser/sessions',
+      );
 
       expect(response.status).toBe(200);
-      expect(response.data?.sessions).toEqual([]);
+      expect(response.data).toEqual([]);
+    });
+
+    it('returns a plain Session array with Unix-second lastUpdateTime without mutating stored ms timestamps', async () => {
+      const created = await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'session-sec-1',
+      });
+      const storedMs = created.lastUpdateTime;
+      expect(storedMs).toBeGreaterThan(1_000_000_000_000);
+
+      const listResponse = await client.get<Session[]>(
+        '/apps/testApp/users/testUser/sessions',
+      );
+      expect(listResponse.status).toBe(200);
+      expect(Array.isArray(listResponse.data)).toBe(true);
+      expect(listResponse.data).toHaveLength(1);
+      expect(listResponse.data?.[0].id).toBe('session-sec-1');
+      expect(listResponse.data?.[0].lastUpdateTime).toBeCloseTo(
+        storedMs / 1000,
+        3,
+      );
+      expect(
+        Math.round((listResponse.data?.[0].lastUpdateTime ?? 0) * 1000),
+      ).toBe(storedMs);
+
+      const getResponse = await client.get<Session>(
+        '/apps/testApp/users/testUser/sessions/session-sec-1',
+      );
+      expect(getResponse.status).toBe(200);
+      expect(getResponse.data?.lastUpdateTime).toBeCloseTo(storedMs / 1000, 3);
+
+      // Underlying session service keeps internal millisecond timestamps.
+      const storedAfter = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'session-sec-1',
+      });
+      expect(storedAfter?.lastUpdateTime).toBe(storedMs);
     });
 
     it('should create a session with a random id', async () => {
+      const beforeMs = Date.now();
       const response = await client.post<Session>(
         '/apps/testApp/users/testUser/sessions',
         {},
       );
+      const afterMs = Date.now();
 
       expect(response.status).toBe(200);
       expect(response.data?.id).toBeDefined();
       expect(response.data?.appName).toEqual('testApp');
       expect(response.data?.userId).toEqual('testUser');
+      expect(response.data?.lastUpdateTime).toBeGreaterThanOrEqual(
+        beforeMs / 1000,
+      );
+      expect(response.data?.lastUpdateTime).toBeLessThanOrEqual(afterMs / 1000);
     });
 
     it('should create a session with a given id', async () => {
+      const beforeMs = Date.now();
       const response = await client.post<Session>(
         '/apps/testApp/users/testUser/sessions/sessionId',
         {},
       );
+      const afterMs = Date.now();
 
       expect(response.status).toBe(200);
       expect(response.data?.id).toEqual('sessionId');
       expect(response.data?.appName).toEqual('testApp');
       expect(response.data?.userId).toEqual('testUser');
+      expect(response.data?.lastUpdateTime).toBeGreaterThanOrEqual(
+        beforeMs / 1000,
+      );
+      expect(response.data?.lastUpdateTime).toBeLessThanOrEqual(afterMs / 1000);
     });
 
     it('should create a session with a given id and state', async () => {
@@ -729,6 +780,107 @@ describe('AdkWebServer', () => {
       expect(storedEvents[1]?.content?.parts?.[0]?.functionResponse?.name).toBe(
         'write_files',
       );
+    });
+
+    it('returns Unix-second lastUpdateTime while keeping events[].timestamp in Unix ms when creating a session with initial events', async () => {
+      const eventTimestampMs = 1_700_000_000_123;
+      const response = await client.post<Session>(
+        '/apps/testApp/users/testUser/sessions',
+        {
+          events: [
+            {
+              author: 'user',
+              invocationId: 'init-invocation',
+              timestamp: eventTimestampMs,
+              content: {
+                role: 'user',
+                parts: [{text: 'hello'}],
+              },
+            },
+          ],
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.data?.lastUpdateTime).toBeCloseTo(
+        eventTimestampMs / 1000,
+        3,
+      );
+      expect(response.data?.events?.[0]?.timestamp).toBe(eventTimestampMs);
+
+      const sessionId = response.data?.id;
+      expect(sessionId).toBeTypeOf('string');
+      if (typeof sessionId !== 'string') {
+        return;
+      }
+
+      const fetched = await client.get<Session>(
+        `/apps/testApp/users/testUser/sessions/${sessionId}`,
+      );
+      expect(fetched.status).toBe(200);
+      expect(fetched.data?.lastUpdateTime).toBeCloseTo(
+        eventTimestampMs / 1000,
+        3,
+      );
+      expect(fetched.data?.events?.[0]?.timestamp).toBe(eventTimestampMs);
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId,
+      });
+      expect(stored?.lastUpdateTime).toBe(eventTimestampMs);
+      expect(stored?.events[0]?.timestamp).toBe(eventTimestampMs);
+    });
+
+    it('returns Unix-second lastUpdateTime while keeping events[].timestamp in Unix ms when creating a session by id with initial events', async () => {
+      const eventTimestampMs = 1_700_000_001_456;
+      const beforeMs = Date.now();
+      const response = await client.post<Session>(
+        '/apps/testApp/users/testUser/sessions/session-init-events-ts',
+        {
+          events: [
+            {
+              author: 'user',
+              invocationId: 'init-invocation-1',
+              timestamp: eventTimestampMs,
+              content: {
+                role: 'user',
+                parts: [{text: 'first'}],
+              },
+            },
+            {
+              author: 'agent',
+              invocationId: 'init-invocation-2',
+              content: {
+                role: 'model',
+                parts: [{text: 'second'}],
+              },
+            },
+          ],
+        },
+      );
+      const afterMs = Date.now();
+
+      expect(response.status).toBe(200);
+      expect(response.data?.events).toHaveLength(2);
+      expect(response.data?.events?.[0]?.timestamp).toBe(eventTimestampMs);
+      const secondEventMs = response.data?.events?.[1]?.timestamp ?? 0;
+      expect(secondEventMs).toBeGreaterThanOrEqual(beforeMs);
+      expect(secondEventMs).toBeLessThanOrEqual(afterMs);
+      expect(response.data?.lastUpdateTime).toBeCloseTo(
+        secondEventMs / 1000,
+        3,
+      );
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'session-init-events-ts',
+      });
+      expect(stored?.lastUpdateTime).toBe(secondEventMs);
+      expect(stored?.events[0]?.timestamp).toBe(eventTimestampMs);
+      expect(stored?.events[1]?.timestamp).toBe(secondEventMs);
     });
 
     it('strips internal metadata from initial events and marks stored events restored', async () => {
@@ -1560,14 +1712,12 @@ describe('AdkWebServer', () => {
       const fetched = await client.get<Session>(
         '/apps/testApp/users/testUser/sessions/sessionId',
       );
-      const listed = await client.get<{sessions: Session[]}>(
+      const listed = await client.get<Session[]>(
         '/apps/testApp/users/testUser/sessions',
       );
 
       expect(fetched.data?.events[0].customMetadata).toEqual({keep: 1});
-      const listedSession = listed.data?.sessions.find(
-        (s) => s.id === 'sessionId',
-      );
+      const listedSession = listed.data?.find((s) => s.id === 'sessionId');
       // The in-memory service lists sessions without events; others may not.
       for (const event of listedSession?.events ?? []) {
         expect(event.customMetadata).toEqual({keep: 1});
@@ -5023,14 +5173,12 @@ describe('AdkWebServer', () => {
         sessionId: `${EVAL_SESSION_ID_PREFIX}hidden_session`,
       });
 
-      const response = await client.get<{sessions: Session[]}>(
+      const response = await client.get<Session[]>(
         '/apps/testApp/users/testUser/sessions',
       );
 
       expect(response.status).toBe(200);
-      expect(response.data?.sessions.map((s) => s.id)).toEqual([
-        'normal_session',
-      ]);
+      expect(response.data?.map((s) => s.id)).toEqual(['normal_session']);
     });
 
     it('supports optional ?version query param on load_artifact endpoint', async () => {
