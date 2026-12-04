@@ -27,6 +27,12 @@ export interface CompactedEvent extends Event {
   endTime: number;
 
   /**
+   * The ID of the last event included in this compaction.
+   * Used to locate the compaction boundary without relying on timestamp order.
+   */
+  endEventId?: string;
+
+  /**
    * The summarized content of the compacted events.
    */
   compactedContent: string;
@@ -63,6 +69,7 @@ export function createCompactedEvent(
     isCompacted: params.isCompacted || true,
     startTime: params.startTime!,
     endTime: params.endTime!,
+    ...(params.endEventId !== undefined ? {endEventId: params.endEventId} : {}),
     compactedContent: params.compactedContent!,
     isScratchpad: params.isScratchpad,
   };
