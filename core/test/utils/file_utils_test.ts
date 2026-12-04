@@ -186,6 +186,21 @@ describe('file_utils', () => {
       expect(second.name).toBe('out/report_2.csv');
     });
 
+    it('renames a colliding nested file given with native separators to the name it returns', async () => {
+      const file = () => ({
+        name: ['a', 'b', 'report.csv'].join(path.sep),
+        content: 'a,b',
+        contentEncoding: FileContentEncoding.UTF8,
+        mimeType: 'text/csv',
+      });
+      await materializeFiles([file()], tempDir);
+      const second = file();
+
+      const [created] = await materializeFiles([second], tempDir);
+
+      expect(second.name).toBe(created.name);
+    });
+
     it('should append a numeric suffix to the filename if it already exists', async () => {
       const files = [
         {

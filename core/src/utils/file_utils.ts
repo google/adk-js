@@ -26,6 +26,11 @@ function isInsideDir(resolvedPath: string, resolvedBaseDir: string): boolean {
   );
 }
 
+/** Returns filePath relative to baseDir, with `/` separators. */
+function toRelativeName(baseDir: string, filePath: string): string {
+  return path.relative(baseDir, filePath).split(path.sep).join('/');
+}
+
 /**
  * Writes `files` into `dir`, refusing any entry that resolves outside of it.
  *
@@ -66,10 +71,9 @@ export async function materializeFiles(
         // File exists, try next name
         const newName = `${base}_${counter}${ext}`;
         finalPath = path.join(dirName, newName);
-        // Update file.name to reflect the actual relative path
-        const originalDir = path.dirname(file.name);
-        file.name =
-          originalDir === '.' ? newName : path.posix.join(originalDir, newName);
+        // Update file.name to the same `/`-separated relative path returned
+        // below, so it never mixes separators.
+        file.name = toRelativeName(resolvedBaseDir, finalPath);
         counter++;
       } catch {
         // File does not exist, safe to write
@@ -101,7 +105,7 @@ export async function materializeFiles(
 
     createdFiles.push({
       ...file,
-      name: path.relative(resolvedBaseDir, finalPath).split(path.sep).join('/'),
+      name: toRelativeName(resolvedBaseDir, finalPath),
     });
   }
 

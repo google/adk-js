@@ -447,6 +447,53 @@ describe('UnsafeLocalCodeExecutor', () => {
     expect(result.outputFiles!.map((f) => f.name)).toEqual(['out/report.txt']);
   });
 
+  it.each([
+    ['a backslash-separated path', 'references\\data.txt'],
+    ['a ./ prefixed path', './references/data.txt'],
+    ['a path with ..', 'sub/../references/data.txt'],
+  ])('excludes an input file given as %s', async (_label, inputName) => {
+    const params: ExecuteCodeParams = {
+      invocationContext,
+      codeExecutionInput: {
+        code: 'require("fs").writeFileSync("report.txt", "report");',
+        language: CodeExecutionLanguage.JAVASCRIPT,
+        inputFiles: [
+          {
+            name: inputName,
+            content: Buffer.from('reference data').toString('base64'),
+            contentEncoding: FileContentEncoding.BASE64,
+            mimeType: 'text/plain',
+          },
+        ],
+      },
+    };
+
+    const result = await executor.executeCode(params);
+
+    expect(result.outputFiles!.map((f) => f.name)).toEqual(['report.txt']);
+  });
+
+  it('excludes duplicate input files that were renamed on write', async () => {
+    const input = (content: string) => ({
+      name: './data.txt',
+      content: Buffer.from(content).toString('base64'),
+      contentEncoding: FileContentEncoding.BASE64,
+      mimeType: 'text/plain',
+    });
+    const params: ExecuteCodeParams = {
+      invocationContext,
+      codeExecutionInput: {
+        code: 'require("fs").writeFileSync("report.txt", "report");',
+        language: CodeExecutionLanguage.JAVASCRIPT,
+        inputFiles: [input('one'), input('two')],
+      },
+    };
+
+    const result = await executor.executeCode(params);
+
+    expect(result.outputFiles!.map((f) => f.name)).toEqual(['report.txt']);
+  });
+
   it('should infer correct mimeType for generated JSON files', async () => {
     const params: ExecuteCodeParams = {
       invocationContext,
