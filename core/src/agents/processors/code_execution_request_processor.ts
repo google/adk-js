@@ -137,6 +137,20 @@ const PYTHON_KEYWORDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Helper symbols defined by `DATA_FILE_HELPER_LIB` and Python builtins it
+ * calls, which dataframe variable names must not shadow.
+ */
+const RESERVED_DATA_FILE_SYMBOLS: ReadonlySet<string> = new Set([
+  'pd',
+  'crop',
+  'explore_df',
+  'len',
+  'str',
+  'list',
+  'print',
+]);
+
+/**
  * Helper library for data file exploration
  */
 const DATA_FILE_HELPER_LIB = `
@@ -624,12 +638,16 @@ function getNormalizedFileName(fileName: string): string {
   // Replace non-alphanumeric characters with underscores
   let normalizedName = varName.replace(/[^a-zA-Z0-9_]/g, '_');
 
-  // Prepend an underscore when empty, starting with a digit, or a Python
-  // keyword so the normalized name is always a valid Python identifier.
+  // Prepend an underscore when empty, starting with a digit or `__` (such as
+  // `__builtins__`), a Python keyword, or a helper or builtin symbol used by
+  // `DATA_FILE_HELPER_LIB` so the normalized name is always a valid Python
+  // identifier that does not shadow helpers or dunder globals.
   if (
     normalizedName.length === 0 ||
     /^\d/.test(normalizedName) ||
-    PYTHON_KEYWORDS.has(normalizedName)
+    normalizedName.startsWith('__') ||
+    PYTHON_KEYWORDS.has(normalizedName) ||
+    RESERVED_DATA_FILE_SYMBOLS.has(normalizedName)
   ) {
     normalizedName = '_' + normalizedName;
   }

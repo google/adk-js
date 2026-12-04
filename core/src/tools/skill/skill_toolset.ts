@@ -44,6 +44,25 @@ This is very important:
 `;
 
 const MAX_LOG_ERROR_LENGTH = 256;
+const MAX_TOOL_CACHE_ENTRIES = 256;
+
+function buildToolCacheKey({
+  context,
+  agentName,
+  activatedSkills,
+}: {
+  context: ReadonlyContext;
+  agentName: string;
+  activatedSkills: readonly string[];
+}): string {
+  return JSON.stringify([
+    context.invocationContext?.appName ?? null,
+    context.userId ?? null,
+    context.sessionId ?? null,
+    agentName,
+    activatedSkills,
+  ]);
+}
 
 @experimental
 export class SkillToolset extends BaseToolset {
@@ -128,6 +147,7 @@ export class SkillToolset extends BaseToolset {
   }
 
   override async close(): Promise<void> {
+    this.toolCache.clear();
     this.fetchedSkillCache.clear();
     await this.registry?.close?.();
   }
@@ -226,6 +246,28 @@ export class SkillToolset extends BaseToolset {
     appendInstructions(llmRequest, instructions);
   }
 
+  private getCachedTools(cacheKey: string): BaseTool[] | undefined {
+    const cached = this.toolCache.get(cacheKey);
+    if (cached === undefined) {
+      return undefined;
+    }
+    this.toolCache.delete(cacheKey);
+    this.toolCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  private setCachedTools(cacheKey: string, tools: BaseTool[]): void {
+    if (this.toolCache.has(cacheKey)) {
+      this.toolCache.delete(cacheKey);
+    } else if (this.toolCache.size >= MAX_TOOL_CACHE_ENTRIES) {
+      const oldestKey = this.toolCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.toolCache.delete(oldestKey);
+      }
+    }
+    this.toolCache.set(cacheKey, tools);
+  }
+
   private async resolveAdditionalTools(
     context?: ReadonlyContext,
   ): Promise<BaseTool[]> {
@@ -240,9 +282,10 @@ export class SkillToolset extends BaseToolset {
 
     if (activatedSkills.length === 0) return [];
 
-    const cacheKey = `${agentName}:${activatedSkills.join(',')}`;
-    if (this.toolCache.has(cacheKey)) {
-      return this.toolCache.get(cacheKey)!;
+    const cacheKey = buildToolCacheKey({context, agentName, activatedSkills});
+    const cachedTools = this.getCachedTools(cacheKey);
+    if (cachedTools !== undefined) {
+      return cachedTools;
     }
 
     const additionalToolNames = new Set<string>();
@@ -266,7 +309,7 @@ export class SkillToolset extends BaseToolset {
     }
 
     if (additionalToolNames.size === 0) {
-      this.toolCache.set(cacheKey, []);
+      this.setCachedTools(cacheKey, []);
       return [];
     }
 
@@ -305,7 +348,7 @@ export class SkillToolset extends BaseToolset {
       }
     }
 
-    this.toolCache.set(cacheKey, resolvedTools);
+    this.setCachedTools(cacheKey, resolvedTools);
     return resolvedTools;
   }
 }

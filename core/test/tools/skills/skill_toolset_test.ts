@@ -412,6 +412,439 @@ describe('skill_toolset', () => {
         await toolset.getOrFetchSkill('remote-skill', 'inv-1');
         expect(registry.getSkill).toHaveBeenCalledTimes(2);
       });
+
+      it('clears the tool cache on close', async () => {
+        const innerGetTools = vi.fn().mockResolvedValue([
+          new FunctionTool({
+            name: 'cachedTool',
+            description: 'cached tool',
+            execute: () => ({ok: true}),
+          }),
+        ]);
+        class SpyToolset extends BaseToolset {
+          constructor() {
+            super([]);
+          }
+          override getTools = innerGetTools;
+          override async close() {}
+        }
+
+        const skillWithTool: Skill = {
+          frontmatter: {
+            name: 'close-cache-skill',
+            description: 'desc',
+            metadata: {adk_additional_tools: ['cachedTool']},
+          },
+          instructions: 'instructions',
+        };
+        const toolset = new SkillToolset([skillWithTool], {
+          additionalTools: [new SpyToolset()],
+        });
+        const context = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-close-1',
+            agent: new LlmAgent({
+              name: 'closeCacheAgent',
+              model: 'gemini-flash-latest',
+            }),
+            session: createSession({
+              id: 'session-close-1',
+              appName: 'app-close',
+              userId: 'user-close',
+              state: {
+                [internalStateKey('activated_skill_closeCacheAgent')]: [
+                  'close-cache-skill',
+                ],
+              },
+            }),
+            pluginManager: new PluginManager([]),
+          }),
+        });
+
+        await toolset.getTools(context);
+        await toolset.getTools(context);
+        expect(innerGetTools).toHaveBeenCalledTimes(1);
+
+        await toolset.close();
+
+        await toolset.getTools(context);
+        expect(innerGetTools).toHaveBeenCalledTimes(2);
+      });
+
+      it('clears the tool cache even when the registry close rejects', async () => {
+        const innerGetTools = vi.fn().mockResolvedValue([
+          new FunctionTool({
+            name: 'cachedTool',
+            description: 'cached tool',
+            execute: () => ({ok: true}),
+          }),
+        ]);
+        class SpyToolset extends BaseToolset {
+          constructor() {
+            super([]);
+          }
+          override getTools = innerGetTools;
+          override async close() {}
+        }
+
+        const registry = {
+          getSkill: vi.fn(),
+          searchSkills: vi.fn(),
+          close: vi.fn().mockRejectedValue(new Error('close failed')),
+        };
+        const skillWithTool: Skill = {
+          frontmatter: {
+            name: 'close-reject-skill',
+            description: 'desc',
+            metadata: {adk_additional_tools: ['cachedTool']},
+          },
+          instructions: 'instructions',
+        };
+        const toolset = new SkillToolset([skillWithTool], {
+          additionalTools: [new SpyToolset()],
+          registry,
+        });
+        const context = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-close-reject',
+            agent: new LlmAgent({
+              name: 'closeRejectAgent',
+              model: 'gemini-flash-latest',
+            }),
+            session: createSession({
+              id: 'session-close-reject',
+              appName: 'app-close',
+              userId: 'user-close',
+              state: {
+                [internalStateKey('activated_skill_closeRejectAgent')]: [
+                  'close-reject-skill',
+                ],
+              },
+            }),
+            pluginManager: new PluginManager([]),
+          }),
+        });
+
+        await toolset.getTools(context);
+        expect(innerGetTools).toHaveBeenCalledTimes(1);
+
+        await expect(toolset.close()).rejects.toThrow('close failed');
+
+        await toolset.getTools(context);
+        expect(innerGetTools).toHaveBeenCalledTimes(2);
+      });
+    });
+
+    describe('tool cache scoping and eviction', () => {
+      function createSessionContext({
+        appName = 'app-a',
+        userId = 'user-a',
+        sessionId = 'session-a',
+        agentName = 'scopedAgent',
+        activatedSkills,
+      }: {
+        appName?: string;
+        userId?: string;
+        sessionId?: string;
+        agentName?: string;
+        activatedSkills: string[];
+      }): Context {
+        return new Context({
+          invocationContext: new InvocationContext({
+            invocationId: `inv-${appName}-${userId}-${sessionId}`,
+            agent: new LlmAgent({
+              name: agentName,
+              model: 'gemini-flash-latest',
+            }),
+            session: createSession({
+              id: sessionId,
+              appName,
+              userId,
+              state: {
+                [internalStateKey(`activated_skill_${agentName}`)]:
+                  activatedSkills,
+              },
+            }),
+            pluginManager: new PluginManager([]),
+          }),
+        });
+      }
+
+      it('scopes cached tools by sessionId, userId, and appName', async () => {
+        const seenContexts: ReadonlyContext[] = [];
+        const getToolsSpy = vi.fn(
+          async (context?: ReadonlyContext): Promise<BaseTool[]> => {
+            if (context) {
+              seenContexts.push(context);
+            }
+            const tag = context
+              ? `${context.invocationContext.appName}:${context.userId}:${context.sessionId}`
+              : 'none';
+            return [
+              new FunctionTool({
+                name: 'scopedTool',
+                description: `tool for ${tag}`,
+                execute: () => ({tag}),
+              }),
+            ];
+          },
+        );
+        class ScopedAdditionalToolset extends BaseToolset {
+          constructor() {
+            super([]);
+          }
+          override getTools = getToolsSpy;
+          override async close() {}
+        }
+
+        const skill: Skill = {
+          frontmatter: {
+            name: 'scoped-skill',
+            description: 'desc',
+            metadata: {adk_additional_tools: ['scopedTool']},
+          },
+          instructions: 'instructions',
+        };
+        const toolset = new SkillToolset([skill], {
+          additionalTools: [new ScopedAdditionalToolset()],
+        });
+
+        const baseCtx = createSessionContext({
+          appName: 'app-a',
+          userId: 'user-a',
+          sessionId: 'session-1',
+          activatedSkills: ['scoped-skill'],
+        });
+        const sameScopeCtx = createSessionContext({
+          appName: 'app-a',
+          userId: 'user-a',
+          sessionId: 'session-1',
+          activatedSkills: ['scoped-skill'],
+        });
+        const diffSessionCtx = createSessionContext({
+          appName: 'app-a',
+          userId: 'user-a',
+          sessionId: 'session-2',
+          activatedSkills: ['scoped-skill'],
+        });
+        const diffUserCtx = createSessionContext({
+          appName: 'app-a',
+          userId: 'user-b',
+          sessionId: 'session-1',
+          activatedSkills: ['scoped-skill'],
+        });
+        const diffAppCtx = createSessionContext({
+          appName: 'app-b',
+          userId: 'user-a',
+          sessionId: 'session-1',
+          activatedSkills: ['scoped-skill'],
+        });
+
+        const baseTools = await toolset.getTools(baseCtx);
+        const sameScopeTools = await toolset.getTools(sameScopeCtx);
+        const diffSessionTools = await toolset.getTools(diffSessionCtx);
+        const diffUserTools = await toolset.getTools(diffUserCtx);
+        const diffAppTools = await toolset.getTools(diffAppCtx);
+
+        const findScoped = (tools: BaseTool[]) =>
+          tools.find((tool) => tool.name === 'scopedTool');
+
+        expect(findScoped(baseTools)?.description).toBe(
+          'tool for app-a:user-a:session-1',
+        );
+        expect(findScoped(sameScopeTools)).toBe(findScoped(baseTools));
+        expect(findScoped(diffSessionTools)?.description).toBe(
+          'tool for app-a:user-a:session-2',
+        );
+        expect(findScoped(diffUserTools)?.description).toBe(
+          'tool for app-a:user-b:session-1',
+        );
+        expect(findScoped(diffAppTools)?.description).toBe(
+          'tool for app-b:user-a:session-1',
+        );
+        expect(getToolsSpy).toHaveBeenCalledTimes(4);
+        expect(seenContexts).toEqual([
+          baseCtx,
+          diffSessionCtx,
+          diffUserCtx,
+          diffAppCtx,
+        ]);
+      });
+
+      it('does not collide cache keys when scope fields or activated skills contain delimiters', async () => {
+        const commaTool = new FunctionTool({
+          name: 'commaTool',
+          description: 'comma',
+          execute: () => ({ok: true}),
+        });
+        const splitToolA = new FunctionTool({
+          name: 'splitToolA',
+          description: 'a',
+          execute: () => ({ok: true}),
+        });
+        const splitToolB = new FunctionTool({
+          name: 'splitToolB',
+          description: 'b',
+          execute: () => ({ok: true}),
+        });
+        const getToolsSpy = vi.fn(
+          async (context?: ReadonlyContext): Promise<BaseTool[]> => {
+            const tag = context
+              ? `${context.invocationContext.appName}|${context.userId}|${context.sessionId}`
+              : 'none';
+            return [
+              commaTool,
+              splitToolA,
+              splitToolB,
+              new FunctionTool({
+                name: 'colonScopedTool',
+                description: `tool for ${tag}`,
+                execute: () => ({tag}),
+              }),
+            ];
+          },
+        );
+        class DelimiterSpyToolset extends BaseToolset {
+          constructor() {
+            super([]);
+          }
+          override getTools = getToolsSpy;
+          override async close() {}
+        }
+
+        const skills: Skill[] = [
+          {
+            frontmatter: {
+              name: 'a,b',
+              description: 'comma skill',
+              metadata: {adk_additional_tools: ['commaTool']},
+            },
+            instructions: 'comma',
+          },
+          {
+            frontmatter: {
+              name: 'a',
+              description: 'skill a',
+              metadata: {adk_additional_tools: ['splitToolA']},
+            },
+            instructions: 'a',
+          },
+          {
+            frontmatter: {
+              name: 'b',
+              description: 'skill b',
+              metadata: {adk_additional_tools: ['splitToolB']},
+            },
+            instructions: 'b',
+          },
+          {
+            frontmatter: {
+              name: 'colon-skill',
+              description: 'colon skill',
+              metadata: {adk_additional_tools: ['colonScopedTool']},
+            },
+            instructions: 'colon',
+          },
+        ];
+        const toolset = new SkillToolset(skills, {
+          additionalTools: [new DelimiterSpyToolset()],
+        });
+
+        const commaTools = await toolset.getTools(
+          createSessionContext({activatedSkills: ['a,b']}),
+        );
+        const splitTools = await toolset.getTools(
+          createSessionContext({activatedSkills: ['a', 'b']}),
+        );
+
+        expect(commaTools.map((t) => t.name)).toContain('commaTool');
+        expect(splitTools.map((t) => t.name)).toContain('splitToolA');
+        expect(splitTools.map((t) => t.name)).toContain('splitToolB');
+        expect(splitTools.map((t) => t.name)).not.toContain('commaTool');
+
+        const colonToolsA = await toolset.getTools(
+          createSessionContext({
+            appName: 'app:one',
+            userId: 'two',
+            sessionId: 'sess',
+            activatedSkills: ['colon-skill'],
+          }),
+        );
+        const colonToolsB = await toolset.getTools(
+          createSessionContext({
+            appName: 'app',
+            userId: 'one:two',
+            sessionId: 'sess',
+            activatedSkills: ['colon-skill'],
+          }),
+        );
+
+        expect(
+          colonToolsA.find((t) => t.name === 'colonScopedTool')?.description,
+        ).toBe('tool for app:one|two|sess');
+        expect(
+          colonToolsB.find((t) => t.name === 'colonScopedTool')?.description,
+        ).toBe('tool for app|one:two|sess');
+        expect(getToolsSpy).toHaveBeenCalledTimes(4);
+      });
+
+      it('evicts the least recently used cache entry when exceeding capacity', async () => {
+        const getToolsSpy = vi.fn().mockResolvedValue([
+          new FunctionTool({
+            name: 'boundedTool',
+            description: 'bounded',
+            execute: () => ({ok: true}),
+          }),
+        ]);
+        class SpyToolset extends BaseToolset {
+          constructor() {
+            super([]);
+          }
+          override getTools = getToolsSpy;
+          override async close() {}
+        }
+
+        const skill: Skill = {
+          frontmatter: {
+            name: 'bounded-skill',
+            description: 'desc',
+            metadata: {adk_additional_tools: ['boundedTool']},
+          },
+          instructions: 'instructions',
+        };
+        const toolset = new SkillToolset([skill], {
+          additionalTools: [new SpyToolset()],
+        });
+
+        const contexts: Context[] = [];
+        for (let i = 0; i < 257; i++) {
+          contexts.push(
+            createSessionContext({
+              sessionId: `session-${i}`,
+              activatedSkills: ['bounded-skill'],
+            }),
+          );
+        }
+
+        for (let i = 0; i < 256; i++) {
+          await toolset.getTools(contexts[i]);
+        }
+        expect(getToolsSpy).toHaveBeenCalledTimes(256);
+
+        // Refresh session-0 so session-1 becomes the least recently used entry.
+        await toolset.getTools(contexts[0]);
+        expect(getToolsSpy).toHaveBeenCalledTimes(256);
+
+        // Inserting the 257th entry evicts session-1 while keeping session-0.
+        await toolset.getTools(contexts[256]);
+        expect(getToolsSpy).toHaveBeenCalledTimes(257);
+
+        await toolset.getTools(contexts[0]);
+        expect(getToolsSpy).toHaveBeenCalledTimes(257);
+
+        await toolset.getTools(contexts[1]);
+        expect(getToolsSpy).toHaveBeenCalledTimes(258);
+      });
     });
   });
 
