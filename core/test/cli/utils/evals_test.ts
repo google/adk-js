@@ -10,10 +10,16 @@ import {
   createEmptyState,
   createEvent,
   createSession,
+  getAllToolCalls,
   LlmAgent,
   SequentialAgent,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+
+import {
+  convertEvaluationItemToInvocation,
+  convertSessionToInvocations,
+} from '../../../src/cli/utils/evals.js';
 
 describe('cli/utils/evals', () => {
   describe('convertSessionToEvalFormat', () => {
@@ -760,6 +766,231 @@ describe('cli/utils/evals', () => {
         ),
       ).toEqual([]);
       expect(convertSessionToEvalInvocations(undefined)).toEqual([]);
+    });
+  });
+
+  describe('convertSessionToInvocations', () => {
+    it('returns an empty list when session is undefined', () => {
+      expect(convertSessionToInvocations(undefined)).toEqual([]);
+    });
+
+    it('keeps the full turn content, with the last final-response event as the final response', () => {
+      const appDetails = {agentDetails: {}};
+      const userEvent = createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        timestamp: 1_700_000_000_500,
+        content: {role: 'user', parts: [{text: 'Roll a die'}]},
+      });
+      const routing = createEvent({
+        invocationId: 'inv-1',
+        author: 'routerAgent',
+        content: {role: 'model', parts: [{text: 'Routing.'}]},
+      });
+      const call = createEvent({
+        invocationId: 'inv-1',
+        author: 'rollAgent',
+        content: {
+          role: 'model',
+          parts: [{functionCall: {name: 'rollDie', args: {sides: 6}}}],
+        },
+      });
+      const toolResponse = createEvent({
+        invocationId: 'inv-1',
+        author: 'rollAgent',
+        content: {
+          role: 'user',
+          parts: [{functionResponse: {name: 'rollDie', response: {r: 4}}}],
+        },
+      });
+      const answer = createEvent({
+        invocationId: 'inv-1',
+        author: 'rollAgent',
+        content: {role: 'model', parts: [{text: 'You rolled 4.'}]},
+      });
+      const secondUser = createEvent({
+        invocationId: 'inv-2',
+        author: 'user',
+        timestamp: 1_700_000_001_250,
+        content: {role: 'user', parts: [{text: 'Again'}]},
+      });
+      const session = createSession({
+        id: 's1',
+        appName: 'app',
+        userId: 'u1',
+        events: [
+          userEvent,
+          routing,
+          call,
+          createEvent({invocationId: 'inv-1', author: 'rollAgent'}),
+          toolResponse,
+          answer,
+          secondUser,
+        ],
+      });
+
+      expect(convertSessionToInvocations(session, appDetails)).toEqual([
+        {
+          invocationId: 'inv-1',
+          userContent: userEvent.content,
+          finalResponse: answer.content,
+          intermediateData: {
+            invocationEvents: [
+              {author: 'routerAgent', content: routing.content},
+              {author: 'rollAgent', content: call.content},
+              {author: 'rollAgent', content: toolResponse.content},
+            ],
+          },
+          creationTimestamp: 1_700_000_000.5,
+          appDetails,
+        },
+        {
+          invocationId: 'inv-2',
+          userContent: secondUser.content,
+          finalResponse: undefined,
+          intermediateData: {invocationEvents: []},
+          creationTimestamp: 1_700_000_001.25,
+          appDetails,
+        },
+      ]);
+    });
+
+    it('keeps a final-response event in invocationEvents when it carries function calls', () => {
+      const longRunningCall = {
+        id: 'call-lr',
+        name: 'startJob',
+        args: {jobId: '42'},
+      };
+      const authRequestCall = {
+        id: 'call-auth',
+        name: 'requestAuth',
+        args: {},
+      };
+      const session = createSession({
+        id: 's1',
+        appName: 'app',
+        userId: 'u1',
+        events: [
+          createEvent({
+            invocationId: 'inv-lr',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'Start job'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-lr',
+            author: 'workerAgent',
+            longRunningToolIds: ['call-lr'],
+            content: {
+              role: 'model',
+              parts: [{functionCall: longRunningCall}],
+            },
+          }),
+          createEvent({
+            invocationId: 'inv-auth',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'Sign in'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-auth',
+            author: 'authAgent',
+            actions: {
+              stateDelta: {},
+              artifactDelta: {},
+              requestedAuthConfigs: {
+                'call-auth': {
+                  authScheme: {type: 'apiKey', name: 'X-Api-Key', in: 'header'},
+                  credentialKey: 'authKey',
+                },
+              },
+              requestedToolConfirmations: {},
+            },
+            content: {
+              role: 'model',
+              parts: [{functionCall: authRequestCall}],
+            },
+          }),
+        ],
+      });
+
+      const invocations = convertSessionToInvocations(session);
+
+      expect(invocations).toHaveLength(2);
+      expect(invocations[0].finalResponse).toEqual({
+        role: 'model',
+        parts: [{functionCall: longRunningCall}],
+      });
+      expect(getAllToolCalls(invocations[0].intermediateData)).toEqual([
+        longRunningCall,
+      ]);
+      expect(invocations[1].finalResponse).toEqual({
+        role: 'model',
+        parts: [{functionCall: authRequestCall}],
+      });
+      expect(getAllToolCalls(invocations[1].intermediateData)).toEqual([
+        authRequestCall,
+      ]);
+    });
+  });
+
+  describe('convertSessionToInvocations grouping', () => {
+    it('groups events by invocation id, not by user event', () => {
+      const firstUser = createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Hello'}]},
+      });
+      const secondUser = createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        timestamp: 1_700_000_002_000,
+        content: {role: 'user', parts: [{text: 'Roll a die'}]},
+      });
+      const answer = createEvent({
+        invocationId: 'inv-1',
+        author: 'rollAgent',
+        content: {role: 'model', parts: [{text: 'You rolled 4.'}]},
+      });
+      const session = createSession({
+        id: 's1',
+        appName: 'app',
+        userId: 'u1',
+        events: [firstUser, secondUser, answer],
+      });
+
+      expect(convertSessionToInvocations(session)).toEqual([
+        {
+          invocationId: 'inv-1',
+          userContent: secondUser.content,
+          finalResponse: answer.content,
+          intermediateData: {invocationEvents: []},
+          creationTimestamp: 1_700_000_002,
+          appDetails: undefined,
+        },
+      ]);
+    });
+  });
+
+  describe('convertEvaluationItemToInvocation', () => {
+    it('maps the query, reference, expected tools and intermediate responses', () => {
+      expect(
+        convertEvaluationItemToInvocation({
+          query: 'Roll a die',
+          reference: 'You rolled 4.',
+          expected_tool_use: [{tool_name: 'rollDie', tool_input: {sides: 6}}],
+          expected_intermediate_agent_responses: [
+            ['routerAgent', [{text: 'Routing.'}]],
+          ],
+        }),
+      ).toEqual({
+        userContent: {role: 'user', parts: [{text: 'Roll a die'}]},
+        finalResponse: {role: 'model', parts: [{text: 'You rolled 4.'}]},
+        intermediateData: {
+          toolUses: [{name: 'rollDie', args: {sides: 6}}],
+          toolResponses: [],
+          intermediateResponses: [['routerAgent', [{text: 'Routing.'}]]],
+        },
+        appDetails: undefined,
+      });
     });
   });
 });
