@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type GoogleAuthClient, isGoogleAuthClient, logger} from '@google/adk';
+import {
+  type GoogleAuthClient,
+  InputValidationError,
+  isGoogleAuthClient,
+  logger,
+} from '@google/adk';
 import {
   type GetSpannerClientOptions,
   SPANNER_USER_AGENT,
@@ -1615,5 +1620,157 @@ describe('getSpannerClient and SpannerClient', () => {
       ),
     ).rejects.toBe(preAbortReason);
     expect(preAbortSdkSpy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '../evil',
+    'proj/other',
+    '   ',
+    'proj:bad',
+    'example.com:my-project',
+    'proj..bad',
+    'a'.repeat(129),
+  ])(
+    'rejects malformed explicit projectId %j with InputValidationError',
+    (invalidProjectId) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-gcp-project');
+
+      expect(() => getSpannerClient({projectId: invalidProjectId})).toThrow(
+        InputValidationError,
+      );
+    },
+  );
+
+  it.each([
+    '{"projectId":123}',
+    '{"projectId":null}',
+    '{"projectId":{"id":"proj"}}',
+  ])(
+    'rejects non-string defined projectId %s without falling back to GOOGLE_CLOUD_PROJECT',
+    (rawOptionsJson) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-gcp-project');
+      const parsedOptions = JSON.parse(
+        rawOptionsJson,
+      ) as GetSpannerClientOptions;
+
+      expect(() => getSpannerClient(parsedOptions)).toThrow(
+        InputValidationError,
+      );
+    },
+  );
+
+  it.each([
+    '../evil',
+    'proj/other',
+    '   ',
+    'proj:bad',
+    'example.com:my-project',
+  ])(
+    'rejects malformed GOOGLE_CLOUD_PROJECT %j when projectId is omitted or empty',
+    (invalidEnvProjectId) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', invalidEnvProjectId);
+
+      expect(() => getSpannerClient()).toThrow(InputValidationError);
+      expect(() => getSpannerClient({projectId: ''})).toThrow(
+        InputValidationError,
+      );
+    },
+  );
+
+  it('lets a valid explicit projectId override a malformed GOOGLE_CLOUD_PROJECT and keeps ADC fallback for empty projectId', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '../evil');
+    expect(getSpannerClient({projectId: 'valid-gcp-project'}).projectId).toBe(
+      'valid-gcp-project',
+    );
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+    expect(getSpannerClient().projectId).toBeUndefined();
+    expect(getSpannerClient({projectId: ''}).projectId).toBeUndefined();
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    expect(getSpannerClient().projectId).toBeUndefined();
+    expect(getSpannerClient({projectId: ''}).projectId).toBeUndefined();
+  });
+
+  it.each([
+    '',
+    '../other',
+    'projects/p/instances/i',
+    'inst.dot',
+    '-bad',
+    'a'.repeat(129),
+  ])(
+    'rejects malformed instanceId and databaseId %j before loading @google-cloud/spanner',
+    async (invalidResourceId) => {
+      const sdkLoader = vi.fn(async () => createFakeSpannerModule().fakeModule);
+      const client = createClientWithSdk({projectId: 'valid-proj'}, sdkLoader);
+
+      await expect(
+        client.withDatabase(
+          {instanceId: invalidResourceId, databaseId: 'valid-db'},
+          async () => 'never',
+        ),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.withDatabase(
+          {instanceId: 'valid-inst', databaseId: invalidResourceId},
+          async () => 'never',
+        ),
+      ).rejects.toThrow(InputValidationError);
+
+      await expect(
+        client.getDatabaseDialect({
+          instanceId: invalidResourceId,
+          databaseId: 'valid-db',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.getDatabaseDialect({
+          instanceId: 'valid-inst',
+          databaseId: invalidResourceId,
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      await expect(
+        client.runReadOnlyQuery({
+          instanceId: invalidResourceId,
+          databaseId: 'valid-db',
+          sql: 'SELECT 1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.runReadOnlyQuery({
+          instanceId: 'valid-inst',
+          databaseId: invalidResourceId,
+          sql: 'SELECT 1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps pre-aborted AbortSignal precedence over resource ID validation in getDatabaseDialect and runReadOnlyQuery', async () => {
+    const controller = new AbortController();
+    const abortReason = new DOMException('Cancelled early', 'AbortError');
+    controller.abort(abortReason);
+    const sdkLoader = vi.fn(async () => createFakeSpannerModule().fakeModule);
+    const client = createClientWithSdk({projectId: 'valid-proj'}, sdkLoader);
+
+    await expect(
+      client.getDatabaseDialect(
+        {instanceId: '../bad', databaseId: '../bad'},
+        {abortSignal: controller.signal},
+      ),
+    ).rejects.toBe(abortReason);
+    await expect(
+      client.runReadOnlyQuery({
+        instanceId: '../bad',
+        databaseId: '../bad',
+        sql: 'SELECT 1',
+        abortSignal: controller.signal,
+      }),
+    ).rejects.toBe(abortReason);
+    expect(sdkLoader).not.toHaveBeenCalled();
   });
 });

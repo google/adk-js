@@ -69,7 +69,7 @@ const UNQUOTED_STATE_KEY_SUFFIX = `(?:[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+(?::[${
 const INTERNAL_STATE_TEXT_KEY_SOURCE = `(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX}${UNQUOTED_STATE_KEY_SUFFIX}`;
 const TEMP_STATE_TEXT_KEY_SOURCE = `temp:${UNQUOTED_STATE_KEY_SUFFIX}`;
 
-const KEY_SEPARATOR_SOURCE = `${PY_SPACE}*[:=](?!${PY_SPACE}*["']${PY_SPACE}*[,}\\]])${PY_SPACE}*`;
+const KEY_SEPARATOR_SOURCE = `${PY_SPACE}*[:=](?!${PY_SPACE}*(?:["']|'${PY_SPACE}*"|"${PY_SPACE}*')${PY_SPACE}*[,}\\]])${PY_SPACE}*`;
 const QUOTED_VALUE_BRANCHES = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\\\r\\n])*|'(?:\\\\.|[^'\\\\\\r\\n])*`;
 
 function optionallyQuotedKeySource(
@@ -79,22 +79,41 @@ function optionallyQuotedKeySource(
   return `(?:(?<![${boundaryCharClass}])["']?|(?<=[${boundaryCharClass}])["'])(?:${keyAlternatives})["']?`;
 }
 
-function buildSensitiveTextKeySource(
+const SENSITIVE_TEXT_BRANCH_IDS = [
+  'auth_response_uri',
+  'internal_or_temp',
+  'sensitive',
+] as const;
+
+type SensitiveTextBranchId = (typeof SENSITIVE_TEXT_BRANCH_IDS)[number];
+
+function buildSensitiveTextKeyBranch(
+  branchId: SensitiveTextBranchId,
   keyClause: string,
   unquotedValuePattern: string,
 ): string {
-  return `(?<prefix>${keyClause}${KEY_SEPARATOR_SOURCE})(?<value>${QUOTED_VALUE_BRANCHES}|${unquotedValuePattern})`;
+  return `(?<prefix_${branchId}>${keyClause}${KEY_SEPARATOR_SOURCE})(?<value_${branchId}>${QUOTED_VALUE_BRANCHES}|${unquotedValuePattern})`;
 }
 
-// Match `auth_response_uri` / `authResponseUri` before `SENSITIVE_TEXT_KEY_SOURCE`
-// so unquoted OAuth callback URLs redact across `&` query parameters rather than
-// leaking `code=...` after `&`.
-const AUTH_RESPONSE_URI_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
-  optionallyQuotedKeySource(
-    '(?:(?:app|user):)?auth[-_]?response[-_]?uri',
-    'A-Za-z0-9_-',
-  ),
-  `[^${PY_SPACE_CHARS},;}"']+`,
+const UNQUOTED_VALUE_ALLOW_AMP = `[^${PY_SPACE_CHARS},;}"']+`;
+const UNQUOTED_VALUE_NO_AMP = `[^${PY_SPACE_CHARS},;&}"']+`;
+const AUTH_RESPONSE_URI_KEY_NAMES =
+  '(?:(?:app|user|temp):)?auth[-_]?response[-_]?uri';
+const AUTH_RESPONSE_URI_TERMINAL_KEY_LOOKBEHIND = `(?<=(?<![A-Za-z0-9_-])auth[-_]?response[-_]?uri["']?${KEY_SEPARATOR_SOURCE})`;
+// Allow an unquoted outer sensitive/temp/internal value that contains an
+// embedded `auth_response_uri` key-value pair to redact across `&` query
+// parameters and quotes without widening ordinary `k=v&safe=1` pairs.
+const UNQUOTED_AUTH_RESPONSE_URI_VALUE =
+  `[^${PY_SPACE_CHARS},;&}"']*?(?<![A-Za-z0-9_-])${AUTH_RESPONSE_URI_KEY_NAMES}` +
+  `${KEY_SEPARATOR_SOURCE}(?:${QUOTED_VALUE_BRANCHES}|${UNQUOTED_VALUE_ALLOW_AMP})`;
+
+// Listed first in `COMBINED_SENSITIVE_TEXT_KEY_SOURCE` so unquoted OAuth
+// callback URLs on `auth_response_uri` / `authResponseUri` redact across `&`
+// query parameters rather than leaking `code=...` after `&`.
+const AUTH_RESPONSE_URI_TEXT_KEY_SOURCE = buildSensitiveTextKeyBranch(
+  'auth_response_uri',
+  optionallyQuotedKeySource(AUTH_RESPONSE_URI_KEY_NAMES, 'A-Za-z0-9_-'),
+  UNQUOTED_VALUE_ALLOW_AMP,
 );
 
 // Unlike adk-python's pattern: a quote may open the key right after a word
@@ -104,16 +123,33 @@ const AUTH_RESPONSE_URI_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
 // value stops at quotes, so it never eats a JSON string's closing quote.
 // Unquoted internal/temp keys align their negative lookbehind with the full
 // allowed key character class (`A-Za-z0-9_./-`) to avoid quadratic backtracking.
-const SENSITIVE_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
+// Allow `&` inside unquoted `http(s)://` values for `temp:` and
+// `__adk_internal_` keys so query params redact without widening `k=v&safe=1`.
+const INTERNAL_OR_TEMP_TEXT_KEY_SOURCE = buildSensitiveTextKeyBranch(
+  'internal_or_temp',
   `(?:${QUOTED_INTERNAL_OR_TEMP_KEY_SOURCE}|${optionallyQuotedKeySource(
     `${TEMP_STATE_TEXT_KEY_SOURCE}|${INTERNAL_STATE_TEXT_KEY_SOURCE}`,
     UNQUOTED_STATE_KEY_CHAR_CLASS,
-  )}|${optionallyQuotedKeySource(
+  )})`,
+  `https?://${UNQUOTED_VALUE_ALLOW_AMP}|${AUTH_RESPONSE_URI_TERMINAL_KEY_LOOKBEHIND}${UNQUOTED_VALUE_ALLOW_AMP}|${UNQUOTED_AUTH_RESPONSE_URI_VALUE}|${UNQUOTED_VALUE_NO_AMP}`,
+);
+
+const SENSITIVE_TEXT_KEY_SOURCE = buildSensitiveTextKeyBranch(
+  'sensitive',
+  optionallyQuotedKeySource(
     `(?:(?:app|user):)?(?:${SENSITIVE_TEXT_KEY_ALTERNATION})`,
     'A-Za-z0-9_-',
-  )})`,
-  `[^${PY_SPACE_CHARS},;&}"']+`,
+  ),
+  `${UNQUOTED_AUTH_RESPONSE_URI_VALUE}|${UNQUOTED_VALUE_NO_AMP}`,
 );
+
+// Combine into one left-to-right alternation so an outer sensitive key
+// consumes its full quoted or container value before inner text is scanned.
+const COMBINED_SENSITIVE_TEXT_KEY_SOURCE = [
+  AUTH_RESPONSE_URI_TEXT_KEY_SOURCE,
+  INTERNAL_OR_TEMP_TEXT_KEY_SOURCE,
+  SENSITIVE_TEXT_KEY_SOURCE,
+].join('|');
 
 const AUTH_HEADER_SOURCE = String.raw`(?<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key)[ \t]*:[ \t]*)[^\r\n]*`;
 const BEARER_TOKEN_SOURCE = String.raw`(?<prefix>\bbearer${PY_SPACE}+)(?!of(?:${PY_SPACE}|$))[^${PY_SPACE_CHARS},;"'}]+`;
@@ -456,10 +492,262 @@ function scanBalancedContainerEnd(
   ) {
     return text.length;
   }
+  // Only inspect the immediately following line for a structural continuation
+  // delimiter (`,`, `:`, `}`, or `]`); stopping at a blank line avoids
+  // scanning across paragraph breaks into unrelated subsequent text.
+  let cursor =
+    text.charAt(firstNewline) === '\r' && text.charAt(firstNewline + 1) === '\n'
+      ? firstNewline + 2
+      : firstNewline + 1;
+  while (
+    cursor < text.length &&
+    (text.charAt(cursor) === ' ' || text.charAt(cursor) === '\t')
+  ) {
+    cursor += 1;
+  }
+  const nextLineChar = text.charAt(cursor);
+  if (
+    nextLineChar === ',' ||
+    nextLineChar === ':' ||
+    ((nextLineChar === '}' || nextLineChar === ']') && stack.length > 0)
+  ) {
+    return text.length;
+  }
   return firstNewline;
 }
 
-function redactKeyValueMatches(text: string, source: string): string {
+interface KeyValueMatchGroups extends RedactionGroups {
+  branchId: SensitiveTextBranchId | null;
+}
+
+function extractKeyValueGroups(
+  groups: Record<string, string> | undefined,
+): KeyValueMatchGroups {
+  if (groups === undefined) {
+    return {branchId: null, prefix: '', value: ''};
+  }
+  for (const branchId of SENSITIVE_TEXT_BRANCH_IDS) {
+    const prefix = groups[`prefix_${branchId}`];
+    if (prefix !== undefined) {
+      return {
+        branchId,
+        prefix,
+        value: groups[`value_${branchId}`] ?? '',
+      };
+    }
+  }
+  return {branchId: null, prefix: '', value: ''};
+}
+
+function sanitizeQuotedInternalPrefix(
+  prefix: string,
+  branchId: SensitiveTextBranchId | null,
+): string {
+  if (branchId !== 'internal_or_temp') {
+    return prefix;
+  }
+  const openQuote = prefix.charAt(0);
+  if (openQuote !== '"' && openQuote !== "'") {
+    return prefix;
+  }
+  const closeQuoteIndex = prefix.indexOf(openQuote, 1);
+  if (closeQuoteIndex === -1) {
+    return prefix;
+  }
+  const innerKey = prefix.slice(1, closeQuoteIndex);
+  // Only run `AUTH_RESPONSE_URI_TEXT_KEY_SOURCE` on the quoted key body so
+  // embedded `auth_response_uri=...` values redact without mutating benign
+  // quoted key names such as `"temp:a=b"`.
+  const sanitizedInner = redactKeyValueMatches(
+    innerKey,
+    AUTH_RESPONSE_URI_TEXT_KEY_SOURCE,
+  );
+  if (sanitizedInner === innerKey) {
+    return prefix;
+  }
+  return `${openQuote}${sanitizedInner}${prefix.slice(closeQuoteIndex)}`;
+}
+
+const QUOTED_VALUE_STICKY_PATTERN = new RegExp(QUOTED_VALUE_BRANCHES, 'y');
+
+function countBackslashesAt(text: string, startIndex: number): number {
+  let count = 0;
+  while (
+    startIndex + count < text.length &&
+    text.charAt(startIndex + count) === '\\'
+  ) {
+    count += 1;
+  }
+  return count;
+}
+
+function countTrailingBackslashes(value: string): number {
+  let count = 0;
+  for (let i = value.length - 1; i >= 0 && value.charAt(i) === '\\'; i -= 1) {
+    count += 1;
+  }
+  return count;
+}
+
+function scanEscapedQuotedEnd(text: string, quotePos: number): number {
+  const quoteChar = text.charAt(quotePos);
+  let pos = quotePos + 1;
+  while (pos < text.length) {
+    const ch = text.charAt(pos);
+    if (ch === '\r' || ch === '\n') {
+      return pos;
+    }
+    if (ch === '\\') {
+      const bsCount = countBackslashesAt(text, pos);
+      const afterBs = text.charAt(pos + bsCount);
+      if (afterBs === quoteChar) {
+        if (bsCount % 2 === 0) {
+          // Even backslashes leave the quote unescaped (e.g. closing an outer string).
+          return pos + bsCount;
+        }
+        if (bsCount % 4 === 1) {
+          // Matching escaped-quote closing delimiter (`\"` or `\\\\\"`).
+          return pos + bsCount + 1;
+        }
+        // `\\\"` (3 mod 4 backslashes) is an escaped quote inside the value.
+        pos += bsCount + 1;
+        continue;
+      }
+      pos += bsCount;
+      continue;
+    }
+    if (ch === quoteChar) {
+      return pos;
+    }
+    pos += 1;
+  }
+  return text.length;
+}
+
+function isClosingQuoteDelimiter(
+  text: string,
+  quotePos: number,
+  skipLeadingWhitespace: boolean,
+  allowOppositeQuote = true,
+): boolean {
+  let pos = quotePos + 1;
+  if (pos >= text.length) {
+    return true;
+  }
+  const nextChar = text.charAt(pos);
+  if (!skipLeadingWhitespace && isPythonSpaceOrBom(nextChar)) {
+    return true;
+  }
+  if (skipLeadingWhitespace) {
+    while (pos < text.length && isPythonSpaceOrBom(text.charAt(pos))) {
+      pos += 1;
+    }
+    if (pos >= text.length) {
+      return true;
+    }
+  }
+  const quoteChar = text.charAt(quotePos);
+  const delimiter = text.charAt(pos);
+  if (
+    allowOppositeQuote &&
+    ((quoteChar === "'" && delimiter === '"') ||
+      (quoteChar === '"' && delimiter === "'")) &&
+    isClosingQuoteDelimiter(text, pos, true, false)
+  ) {
+    return true;
+  }
+  return '},];:)'.includes(delimiter);
+}
+
+function extendRedactionTail(
+  text: string,
+  startIndex: number,
+  lookaheadBudget: Budget,
+  skipLeadingWhitespaceOnQuote: boolean,
+): number {
+  const nextChar = text.charAt(startIndex);
+  if (nextChar === '{' || nextChar === '[') {
+    return scanBalancedContainerEnd(text, startIndex, lookaheadBudget);
+  }
+  if (nextChar === '\\') {
+    const bsCount = countBackslashesAt(text, startIndex);
+    const afterBs = text.charAt(startIndex + bsCount);
+    if (bsCount % 2 === 1 && (afterBs === '"' || afterBs === "'")) {
+      return scanEscapedQuotedEnd(text, startIndex + bsCount);
+    }
+    return -1;
+  }
+  if (
+    (nextChar === '"' || nextChar === "'") &&
+    !isClosingQuoteDelimiter(text, startIndex, skipLeadingWhitespaceOnQuote)
+  ) {
+    QUOTED_VALUE_STICKY_PATTERN.lastIndex = startIndex;
+    const quotedMatch = QUOTED_VALUE_STICKY_PATTERN.exec(text);
+    if (quotedMatch !== null) {
+      return startIndex + quotedMatch[0].length;
+    }
+  }
+  return -1;
+}
+
+function findEmbeddedContainerStart(value: string, valueStart: number): number {
+  const braceIndex = value.indexOf('{');
+  const bracketIndex = value.indexOf('[');
+  let containerRelStart = -1;
+  if (braceIndex !== -1 && bracketIndex !== -1) {
+    containerRelStart = Math.min(braceIndex, bracketIndex);
+  } else {
+    containerRelStart = braceIndex !== -1 ? braceIndex : bracketIndex;
+  }
+  if (containerRelStart <= 0) {
+    return -1;
+  }
+  const singleQuoteIndex = value.indexOf("'");
+  const doubleQuoteIndex = value.indexOf('"');
+  if (
+    (singleQuoteIndex !== -1 && singleQuoteIndex < containerRelStart) ||
+    (doubleQuoteIndex !== -1 && doubleQuoteIndex < containerRelStart)
+  ) {
+    return -1;
+  }
+  let pos = containerRelStart - 1;
+  while (pos >= 0 && isPythonSpaceOrBom(value.charAt(pos))) {
+    pos -= 1;
+  }
+  if (pos <= 0) {
+    return -1;
+  }
+  const sep = value.charAt(pos);
+  if (sep !== ':' && (sep !== '=' || value.charAt(pos - 1) === '=')) {
+    return -1;
+  }
+  const beforeDelimiter = value.slice(0, pos);
+  if (beforeDelimiter.includes('://') || beforeDelimiter.includes('?')) {
+    return -1;
+  }
+  return valueStart + containerRelStart;
+}
+
+// Treat a trailing single `=` (or `:`) as a possible nested key delimiter and
+// fail closed across the following same-line value: single-`=` base64 padding
+// (e.g. `YWJjZGU=`) cannot be reliably distinguished lexically from a key name
+// like `authKey=`, whereas `==` cannot begin a nested key-value pair.
+function hasUnquotedNestedDelimiter(value: string): boolean {
+  return (
+    !value.startsWith('"') &&
+    !value.startsWith("'") &&
+    !value.includes('"') &&
+    !value.includes("'") &&
+    !value.includes('://') &&
+    !value.includes('?') &&
+    (value.endsWith(':') || (value.endsWith('=') && !value.endsWith('==')))
+  );
+}
+
+function redactKeyValueMatches(
+  text: string,
+  source: string = COMBINED_SENSITIVE_TEXT_KEY_SOURCE,
+): string {
   const pattern = new RegExp(source, 'gi');
   const lookaheadBudget: Budget = {
     remaining: Math.max(MIN_CONTAINER_LOOKAHEAD_CHARS, text.length * 2),
@@ -468,76 +756,93 @@ function redactKeyValueMatches(text: string, source: string): string {
   let lastIndex = 0;
   let match = pattern.exec(text);
   while (match !== null) {
-    const groups = match.groups;
-    const prefix =
-      groups !== undefined && typeof groups['prefix'] === 'string'
-        ? groups['prefix']
-        : '';
-    const value =
-      groups !== undefined && typeof groups['value'] === 'string'
-        ? groups['value']
-        : '';
+    const {branchId, prefix, value} = extractKeyValueGroups(match.groups);
+    const sanitizedPrefix = sanitizeQuotedInternalPrefix(prefix, branchId);
     const valueStart = match.index + prefix.length;
     const firstChar = text.charAt(valueStart);
+    const matchEnd = match.index + match[0].length;
+    let extendedEnd = -1;
+
     if (
       (firstChar === '{' || firstChar === '[') &&
       !text.startsWith(REDACTED, valueStart)
     ) {
-      const containerEnd = scanBalancedContainerEnd(
+      extendedEnd = scanBalancedContainerEnd(text, valueStart, lookaheadBudget);
+    } else if (text.startsWith(REDACTED, valueStart)) {
+      extendedEnd = extendRedactionTail(
         text,
-        valueStart,
+        valueStart + REDACTED.length,
         lookaheadBudget,
+        false,
       );
-      result += text.slice(lastIndex, valueStart) + REDACTED;
-      lastIndex = containerEnd;
-      pattern.lastIndex = containerEnd;
+      if (extendedEnd === -1 && value === REDACTED) {
+        if (sanitizedPrefix !== prefix) {
+          result +=
+            text.slice(lastIndex, match.index) + sanitizedPrefix + REDACTED;
+          lastIndex = matchEnd;
+        }
+        match = pattern.exec(text);
+        continue;
+      }
+    } else {
+      const embeddedContainerStart = findEmbeddedContainerStart(
+        value,
+        valueStart,
+      );
+      if (embeddedContainerStart !== -1) {
+        const containerEnd = scanBalancedContainerEnd(
+          text,
+          embeddedContainerStart,
+          lookaheadBudget,
+        );
+        if (containerEnd > matchEnd) {
+          extendedEnd = containerEnd;
+        }
+      } else if (hasUnquotedNestedDelimiter(value)) {
+        let cursor = matchEnd;
+        while (cursor < text.length) {
+          const ch = text.charAt(cursor);
+          if (ch === '\r' || ch === '\n' || !isPythonSpaceOrBom(ch)) {
+            break;
+          }
+          cursor += 1;
+        }
+        const tailEnd = extendRedactionTail(
+          text,
+          cursor,
+          lookaheadBudget,
+          true,
+        );
+        if (tailEnd > matchEnd) {
+          extendedEnd = tailEnd;
+        }
+      }
+      if (extendedEnd === -1) {
+        const nextAfterMatch = text.charAt(matchEnd);
+        if (
+          (nextAfterMatch === '"' || nextAfterMatch === "'") &&
+          countTrailingBackslashes(value) % 2 === 1
+        ) {
+          extendedEnd = scanEscapedQuotedEnd(text, matchEnd);
+        }
+      }
+    }
+
+    if (extendedEnd !== -1) {
+      result += text.slice(lastIndex, match.index) + sanitizedPrefix + REDACTED;
+      lastIndex = extendedEnd;
+      pattern.lastIndex = extendedEnd;
       match = pattern.exec(text);
       continue;
     }
-    if (text.startsWith(REDACTED, valueStart)) {
-      const afterRedacted = valueStart + REDACTED.length;
-      const trailingChar = text.charAt(afterRedacted);
-      if (trailingChar === '{' || trailingChar === '[') {
-        const containerEnd = scanBalancedContainerEnd(
-          text,
-          afterRedacted,
-          lookaheadBudget,
-        );
-        result += text.slice(lastIndex, valueStart) + REDACTED;
-        lastIndex = containerEnd;
-        pattern.lastIndex = containerEnd;
-        match = pattern.exec(text);
-        continue;
-      }
-      if (trailingChar === '"' || trailingChar === "'") {
-        const charAfterQuote = text.charAt(afterRedacted + 1);
-        if (
-          charAfterQuote !== '' &&
-          !isPythonSpaceOrBom(charAfterQuote) &&
-          !'},];:)'.includes(charAfterQuote)
-        ) {
-          const quotedTail = new RegExp(QUOTED_VALUE_BRANCHES, 'y');
-          quotedTail.lastIndex = afterRedacted;
-          const quotedMatch = quotedTail.exec(text);
-          if (quotedMatch !== null) {
-            const tailEnd = afterRedacted + quotedMatch[0].length;
-            result += text.slice(lastIndex, valueStart) + REDACTED;
-            lastIndex = tailEnd;
-            pattern.lastIndex = tailEnd;
-            match = pattern.exec(text);
-            continue;
-          }
-        }
-      }
-      if (value === REDACTED) {
-        match = pattern.exec(text);
-        continue;
-      }
-    }
+
     const quote =
       value.startsWith('"') || value.startsWith("'") ? value.charAt(0) : '';
-    result += text.slice(lastIndex, valueStart) + `${quote}${REDACTED}${quote}`;
-    lastIndex = match.index + match[0].length;
+    result +=
+      text.slice(lastIndex, match.index) +
+      sanitizedPrefix +
+      `${quote}${REDACTED}${quote}`;
+    lastIndex = matchEnd;
     match = pattern.exec(text);
   }
   return lastIndex === 0 ? text : result + text.slice(lastIndex);
@@ -572,11 +877,7 @@ function redactSensitivePatterns(text: string): PatternRedaction {
         return `${prefix}${REDACTED}`;
       },
     );
-  sanitized = redactKeyValueMatches(
-    sanitized,
-    AUTH_RESPONSE_URI_TEXT_KEY_SOURCE,
-  );
-  sanitized = redactKeyValueMatches(sanitized, SENSITIVE_TEXT_KEY_SOURCE);
+  sanitized = redactKeyValueMatches(sanitized);
   return {text: sanitized, changed: sanitized !== text};
 }
 
