@@ -5,6 +5,7 @@
  */
 
 import {helpers, v1} from '@google-cloud/aiplatform';
+import {InputValidationError} from '@google/adk';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   AgentEngineClient,
@@ -140,6 +141,68 @@ describe('AgentEngineClient', () => {
         apiEndpoint: 'custom.example.com',
       });
     });
+
+    it.each([
+      ['project', {project: '../bad-project'}],
+      ['project with query', {project: 'proj?x=1'}],
+      ['empty project', {project: ''}],
+      ['location hostname injection', {location: 'evil.example#'}],
+      ['location with slash', {location: 'us-central1/foo'}],
+      ['empty location', {location: ''}],
+      ['reasoningEngineId traversal', {reasoningEngineId: '../other'}],
+      ['reasoningEngineId with colon', {reasoningEngineId: '123:query'}],
+      ['empty reasoningEngineId', {reasoningEngineId: ''}],
+    ])('rejects invalid %s with InputValidationError', (_label, override) => {
+      expect(
+        () =>
+          new AgentEngineClient({
+            ...mockConfig,
+            ...override,
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it.each([
+      'https://evil.com',
+      'http://evil.com',
+      'evil.com/path',
+      'evil.com?a=1',
+      'evil.com#frag',
+      'user@evil.com',
+      'evil.com:443',
+      'evil\r\n.com',
+      '',
+      `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(60)}.${'e'.repeat(20)}`,
+      'metadata',
+      'metadata.google.internal',
+      'METADATA.GOOGLE.INTERNAL',
+      'sub.metadata.google.internal',
+      'metadata.goog',
+      'sub.metadata.goog',
+      'localhost',
+      'LOCALHOST',
+      'sub.localhost',
+      '169.254.169.254',
+      '127.0.0.1',
+      '10.0.0.1',
+      '192.168.1.1',
+      '172.16.0.1',
+      '0.0.0.0',
+      '0177.0.0.1',
+      '127.1',
+      '2130706433',
+    ])(
+      'rejects invalid apiEndpoint %j with InputValidationError',
+      (badEndpoint) => {
+        expect(
+          () =>
+            new AgentEngineClient({
+              ...mockConfig,
+              apiEndpoint: badEndpoint,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
   });
 
   describe('optional peer loading', () => {

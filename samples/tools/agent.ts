@@ -5,7 +5,7 @@
  */
 
 /**
- * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `LongRunningFunctionTool`, `AgentTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
+ * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `SetModelResponseTool`, `LongRunningFunctionTool`, `AgentTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
  * ../../docs/guides/tools/index.md
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
@@ -13,6 +13,11 @@
  *   `_callLive` with a `LiveRequestQueue` registered on `ctx.activeStreamingTools`
  * - `AuthenticatedFunctionTool` and `BaseAuthenticatedTool` resolving
  *   `AuthCredential` values through `CredentialManager`
+ * - `GoogleTool` with `BaseGoogleCredentialsConfig`, injected `credentials` /
+ *   `settings`, and internal parameter stripping
+ * - `BaseToolset` with `toolNamePrefix`, `getToolsWithPrefix()`, and default `close()`
+ * - `SetModelResponseTool` validating structured output into
+ *   `EventActions.setModelResponse`
  * - `LongRunningFunctionTool` with `isLongRunning: true`
  * - `AgentTool` wrapping a child `LlmAgent` configured with `inputSchema` and
  *   `outputSchema` (removing nullish fields on both input and output)
@@ -40,8 +45,11 @@ import {
   AuthSchemeType,
   BaseAgent,
   BaseAuthenticatedTool,
+  BaseGoogleCredentialsConfig,
   BaseLlm,
   BaseLlmConnection,
+  BaseTool,
+  BaseToolset,
   Context,
   createEvent,
   createEventActions,
@@ -50,6 +58,7 @@ import {
   FunctionTool,
   getFunctionCalls,
   getFunctionResponses,
+  GoogleTool,
   InMemoryRunner,
   InvocationContext,
   isFinalResponse,
@@ -59,6 +68,7 @@ import {
   LlmResponse,
   LongRunningFunctionTool,
   RunAsyncAuthenticatedToolRequest,
+  SetModelResponseTool,
   stringifyContent,
   ToolboxToolset,
   ToolContext,
@@ -338,7 +348,7 @@ const asyncToolboxCustomsToolset = new ToolboxToolset({
   client: {
     loadTool: async (name: string) => ({
       name,
-      description: 'Computes customs duty status for a destination region.',
+      description: `Computes customs duty status for a destination region.`,
       execute: async (input: unknown) => {
         const args = input as {region?: string};
         return {
@@ -350,12 +360,65 @@ const asyncToolboxCustomsToolset = new ToolboxToolset({
   },
 });
 
+interface SampleGoogleToolSettings {
+  projectId: string;
+}
+
+const googleQuotaTool = new GoogleTool<
+  z.ZodObject<{service: z.ZodString}>,
+  SampleGoogleToolSettings
+>({
+  name: 'fetchWorkspaceQuota',
+  description: 'Reads quota using credentials injected by GoogleTool.',
+  parameters: z.object({
+    service: z.string(),
+  }),
+  credentialsConfig: new BaseGoogleCredentialsConfig({
+    externalAccessTokenKey: 'temp:googleAccessToken',
+  }),
+  toolSettings: {projectId: 'adk-sample-project'},
+  execute: async ({service, credentials, settings}) => ({
+    service,
+    projectId: settings?.projectId,
+    hasToken: Boolean(
+      credentials && 'token' in credentials ? credentials.token : undefined,
+    ),
+  }),
+});
+
+class SampleBillingToolset extends BaseToolset {
+  constructor() {
+    super({toolNamePrefix: 'billing'});
+  }
+
+  override async getTools(): Promise<BaseTool[]> {
+    return [
+      new FunctionTool({
+        name: 'estimateCost',
+        description: 'Estimates monthly cost for a SKU.',
+        parameters: z.object({units: z.number()}),
+        execute: async ({units}) => ({estimatedUsd: units * 5}),
+      }),
+    ];
+  }
+}
+
+const billingToolset = new SampleBillingToolset();
+
+const structuredSummaryTool = new SetModelResponseTool(
+  z.object({
+    sku: z.string(),
+    status: z.enum(['ready', 'pending']),
+    notes: z.string().optional(),
+  }),
+);
+
 class ToolsShowcaseAgent extends BaseAgent {
   constructor() {
     super({
       name: 'tools_showcase_agent',
       description:
-        'Demonstrates FunctionTool, LongRunningFunctionTool, AgentTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
+        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, SetModelResponseTool, LongRunningFunctionTool, AgentTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
     });
   }
 
@@ -456,6 +519,25 @@ class ToolsShowcaseAgent extends BaseAgent {
     });
     await asyncToolboxCustomsToolset.close();
 
+    toolContext.state.set('temp:googleAccessToken', 'sample-oauth-token');
+    const googleQuotaResult = await googleQuotaTool.runAsync({
+      args: {service: 'aiplatform.googleapis.com'},
+      toolContext,
+    });
+
+    const [prefixedBillingTool] =
+      await billingToolset.getToolsWithPrefix(toolContext);
+    const billingResult = await prefixedBillingTool.runAsync({
+      args: {units: 3},
+      toolContext,
+    });
+    await billingToolset.close();
+
+    const structuredResult = await structuredSummaryTool.runAsync({
+      args: {sku, status: 'ready', notes: null},
+      toolContext,
+    });
+
     const exitLoopContext = new Context({
       invocationContext: ctx,
       functionCallId: 'call-exit-loop',
@@ -479,6 +561,11 @@ class ToolsShowcaseAgent extends BaseAgent {
       taxResult,
       shippingResult,
       customsResult,
+      googleQuotaResult,
+      prefixedBillingToolName: prefixedBillingTool.name,
+      billingResult,
+      structuredResult,
+      capturedSetModelResponse: toolContext.actions.setModelResponse,
       exitLoopActions: {
         escalate: exitLoopContext.actions.escalate,
         skipSummarization: exitLoopContext.actions.skipSummarization,

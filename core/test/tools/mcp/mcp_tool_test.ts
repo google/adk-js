@@ -18,7 +18,10 @@ import {
   isBaseTool,
   MCPSessionManager,
   MCPTool,
+  McpTool,
   MCPToolOptions,
+  McpToolOptions,
+  PluginManager,
   tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
@@ -330,6 +333,50 @@ describe('MCPTool', () => {
     expect(mockSessionManager.acquireSession).toHaveBeenCalledTimes(2);
     expect(mockSessionManager.releaseSession).toHaveBeenCalledTimes(2);
     expect(freshClient.callTool).toHaveBeenCalledOnce();
+  });
+
+  it('does not retry a session-terminated error when abortSignal is already aborted', async () => {
+    const mockTool: Tool = {
+      name: 'test-tool',
+      description: 'A test tool',
+      inputSchema: {type: 'object', properties: {}},
+    };
+
+    const controller = new AbortController();
+    const expiredError = Object.assign(new Error('Session not found'), {
+      code: 404,
+    });
+    const staleClient = {
+      callTool: vi.fn().mockImplementation(async () => {
+        controller.abort();
+        throw expiredError;
+      }),
+    } as unknown as Client;
+
+    const mockSessionManager = {
+      acquireSession: vi.fn().mockResolvedValue(staleClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
+      getRequestOptions: vi.fn((signal?: AbortSignal) =>
+        signal ? {signal} : {},
+      ),
+    } as unknown as MCPSessionManager;
+
+    const tool = new MCPTool(mockTool, mockSessionManager);
+    const toolContext = new Context({
+      invocationContext: {
+        abortSignal: controller.signal,
+        session: {state: {}},
+      } as unknown as InvocationContext,
+    });
+
+    await expect(tool.runAsync({args: {x: 1}, toolContext})).rejects.toBe(
+      expiredError,
+    );
+    expect(mockSessionManager.evictSession).toHaveBeenCalledOnce();
+    expect(mockSessionManager.evictSession).toHaveBeenCalledWith(staleClient);
+    expect(mockSessionManager.acquireSession).toHaveBeenCalledTimes(1);
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledTimes(1);
   });
 
   it('passes stdio timeout and abort signal from sessionManager.getRequestOptions to callTool', async () => {
@@ -1056,6 +1103,76 @@ describe('MCPTool', () => {
 
       expect(() => new MCPTool(missingTool)).toThrow(
         'MCPTool needs an MCP tool definition with a name.',
+      );
+    });
+  });
+
+  describe('McpTool primary export and MCPTool alias', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('exports McpTool as the primary constructor and keeps MCPTool as an identical alias', async () => {
+      const mcpToolDefinition: Tool = {
+        name: 'echoTool',
+        description: 'Echoes text input.',
+        inputSchema: {
+          type: 'object',
+          properties: {message: {type: 'string'}},
+        },
+      };
+      const session = new Client({name: 'test-client', version: '1.0.0'});
+      const callTool = vi
+        .spyOn(session, 'callTool')
+        .mockResolvedValue({content: [{type: 'text', text: 'echoed'}]});
+      const mcpSessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+      vi.spyOn(mcpSessionManager, 'createSession').mockResolvedValue(session);
+      vi.spyOn(mcpSessionManager, 'closeSession').mockResolvedValue(undefined);
+      vi.spyOn(mcpSessionManager, 'getRequestOptions').mockReturnValue({});
+
+      const options: McpToolOptions = {
+        mcpTool: mcpToolDefinition,
+        mcpSessionManager,
+      };
+      const primaryTool: McpTool = new McpTool(options);
+      const legacyTool: MCPTool = new MCPTool(options);
+
+      expect(MCPTool).toBe(McpTool);
+      expect(primaryTool.constructor.name).toBe('McpTool');
+      expect(primaryTool).toBeInstanceOf(McpTool);
+      expect(primaryTool).toBeInstanceOf(MCPTool);
+      expect(legacyTool).toBeInstanceOf(McpTool);
+      expect(legacyTool).toBeInstanceOf(MCPTool);
+      expect(primaryTool._getDeclaration()).toMatchObject({
+        name: 'echoTool',
+        description: 'Echoes text input.',
+      });
+
+      const sessionObj = createSession({
+        id: 'sess-mcp-primary',
+        appName: 'app-mcp',
+        userId: 'user-mcp',
+      });
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-mcp-primary',
+          session: sessionObj,
+          pluginManager: new PluginManager(),
+        }),
+      });
+      const result = await primaryTool.runAsync({
+        args: {message: 'hello'},
+        toolContext,
+      });
+
+      expect(result).toEqual({content: [{type: 'text', text: 'echoed'}]});
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'echoTool', arguments: {message: 'hello'}},
+        undefined,
+        {},
       );
     });
   });

@@ -14,6 +14,57 @@ import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
 
+const AGENT_TRANSFER_PROCESSOR_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.agentTransferLlmRequestProcessor',
+);
+
+/**
+ * Checks whether an object is an {@link AgentTransferLlmRequestProcessor}.
+ */
+export function isAgentTransferLlmRequestProcessor(
+  obj: unknown,
+): obj is AgentTransferLlmRequestProcessor {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    AGENT_TRANSFER_PROCESSOR_SIGNATURE_SYMBOL in obj &&
+    obj[AGENT_TRANSFER_PROCESSOR_SIGNATURE_SYMBOL] === true
+  );
+}
+
+/**
+ * Returns the candidate agents that `agent` may transfer execution to.
+ */
+export function getTransferTargets(agent: LlmAgent): BaseAgent[] {
+  const targets: BaseAgent[] = [];
+  targets.push(...agent.subAgents);
+
+  if (!agent.parentAgent || !isLlmAgent(agent.parentAgent)) {
+    return targets;
+  }
+
+  if (!agent.disallowTransferToParent) {
+    targets.push(agent.parentAgent);
+  }
+
+  if (!agent.disallowTransferToPeers) {
+    targets.push(
+      ...agent.parentAgent.subAgents.filter(
+        (peerAgent) => peerAgent.name !== agent.name,
+      ),
+    );
+  }
+
+  return targets;
+}
+
+/**
+ * Returns whether `agent` has at least one reachable transfer target.
+ */
+export function hasTransferTargets(agent: LlmAgent): boolean {
+  return getTransferTargets(agent).length > 0;
+}
+
 /**
  * Augments the {@link LlmRequest} to support agent transfer. When the current
  * agent has reachable transfer targets (sub-agents, peer agents, or a parent
@@ -22,6 +73,7 @@ import {BaseLlmRequestProcessor} from './base_llm_processor.js';
  * hand off control.
  */
 export class AgentTransferLlmRequestProcessor extends BaseLlmRequestProcessor {
+  readonly [AGENT_TRANSFER_PROCESSOR_SIGNATURE_SYMBOL] = true;
   private readonly toolName = 'transfer_to_agent' as const;
 
   /**
@@ -134,26 +186,7 @@ to your parent agent.
   }
 
   private getTransferTargets(agent: LlmAgent): BaseAgent[] {
-    const targets: BaseAgent[] = [];
-    targets.push(...agent.subAgents);
-
-    if (!agent.parentAgent || !isLlmAgent(agent.parentAgent)) {
-      return targets;
-    }
-
-    if (!agent.disallowTransferToParent) {
-      targets.push(agent.parentAgent);
-    }
-
-    if (!agent.disallowTransferToPeers) {
-      targets.push(
-        ...agent.parentAgent.subAgents.filter(
-          (peerAgent) => peerAgent.name !== agent.name,
-        ),
-      );
-    }
-
-    return targets;
+    return getTransferTargets(agent);
   }
 }
 

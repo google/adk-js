@@ -1083,9 +1083,9 @@ describe('MCPSessionManager', () => {
         serverParams: {command: 'test-command'},
       });
 
-      const session1 = await manager.getSession();
-      manager.retainSession(session1);
-      manager.retainSession(session1);
+      const session1 = await manager.acquireSession();
+      const session1Again = await manager.acquireSession();
+      expect(session1Again).toBe(session1);
 
       await manager.close();
       // Session is still held by 2 operations, so close() does not close it yet.

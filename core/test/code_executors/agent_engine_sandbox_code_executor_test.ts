@@ -11,13 +11,47 @@ import {
   BaseLlmConnection,
   CodeExecutionLanguage,
   InMemoryRunner,
+  InputValidationError,
   InvocationContext,
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  internalStateKey,
 } from '@google/adk';
-import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {createHash, createHmac} from 'node:crypto';
+import {runInNewContext} from 'node:vm';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {CONTEXT_KEY} from '../../src/code_executors/code_executor_context.js';
+import {logger} from '../../src/utils/logger.js';
+
+const PYTHON_STATE_KEY = internalStateKey('sandbox_name_language_python');
+const JAVASCRIPT_STATE_KEY = internalStateKey(
+  'sandbox_name_language_javascript',
+);
+
+function expectedDisplayName(params: {
+  engineLocation: string;
+  engineId: string;
+  appName: string;
+  userId: string;
+  sessionId: string;
+  language: string;
+  secret?: string;
+}): string {
+  const payload = JSON.stringify([
+    params.engineLocation,
+    params.engineId,
+    params.appName,
+    params.userId,
+    params.sessionId,
+    params.language,
+  ]);
+  const digest =
+    params.secret !== undefined
+      ? createHmac('sha256', params.secret).update(payload).digest('hex')
+      : createHash('sha256').update(payload).digest('hex');
+  return `adk_sandbox_${digest.slice(0, 32)}`;
+}
 
 describe('AgentEngineSandboxCodeExecutor', () => {
   let executor: AgentEngineSandboxCodeExecutor;
@@ -34,6 +68,11 @@ describe('AgentEngineSandboxCodeExecutor', () => {
     };
   }
   let mockClient: MockClient;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
 
   beforeEach(() => {
     vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-project');
@@ -58,6 +97,19 @@ describe('AgentEngineSandboxCodeExecutor', () => {
           getInternal: vi.fn().mockResolvedValue({
             name: 'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
             state: 'STATE_RUNNING',
+            displayName: expectedDisplayName({
+              engineLocation: 'us-central1',
+              engineId: '123',
+              appName: '123',
+              userId: 'user-1',
+              sessionId: 'session-1',
+              language: 'LANGUAGE_PYTHON',
+            }),
+            spec: {
+              codeExecutionEnvironment: {
+                codeLanguage: 'LANGUAGE_PYTHON',
+              },
+            },
           }),
           createInternal: vi.fn().mockResolvedValue({
             name: 'operations/create-sandbox-op',
@@ -186,7 +238,7 @@ describe('AgentEngineSandboxCodeExecutor', () => {
     });
 
     it('reuses existing sandbox from session state', async () => {
-      invocationContext.session!.state!['sandbox_name_language_python'] =
+      invocationContext.session!.state![PYTHON_STATE_KEY] =
         'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456';
 
       await executor.executeCode({
@@ -200,15 +252,28 @@ describe('AgentEngineSandboxCodeExecutor', () => {
 
       expect(mockClient.agentEnginesInternal.createInternal).toHaveBeenCalled();
       expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalledWith({
+        name: 'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+      });
+      expect(
         mockClient.agentEnginesInternal.sandboxes.createInternal,
       ).not.toHaveBeenCalled();
     });
 
     it('creates new sandbox if existing one is not running', async () => {
-      invocationContext.session!.state!['sandbox_name_language_python'] =
+      invocationContext.session!.state![PYTHON_STATE_KEY] =
         'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456';
       mockClient.agentEnginesInternal.sandboxes.getInternal.mockResolvedValue({
         state: 'STATE_EXPIRED',
+        displayName: expectedDisplayName({
+          engineLocation: 'us-central1',
+          engineId: '123',
+          appName: '123',
+          userId: 'user-1',
+          sessionId: 'session-1',
+          language: 'LANGUAGE_PYTHON',
+        }),
       });
 
       await executor.executeCode({
@@ -220,6 +285,9 @@ describe('AgentEngineSandboxCodeExecutor', () => {
         },
       });
 
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalled();
       expect(
         mockClient.agentEnginesInternal.sandboxes.createInternal,
       ).toHaveBeenCalled();
@@ -515,10 +583,10 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       });
 
       expect(contextWithoutState.session?.state).toEqual({
-        sandbox_name_language_python:
+        [PYTHON_STATE_KEY]:
           'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
         [CONTEXT_KEY]: {
-          sandbox_name_language_python:
+          [PYTHON_STATE_KEY]:
             'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
         },
       });
@@ -541,6 +609,9 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       });
 
       expect(
+        mockClient.agentEnginesInternal.createInternal,
+      ).not.toHaveBeenCalled();
+      expect(
         mockClient.agentEnginesInternal.sandboxes.getInternal,
       ).not.toHaveBeenCalled();
       expect(
@@ -549,7 +620,7 @@ describe('AgentEngineSandboxCodeExecutor', () => {
     });
 
     it('creates new sandbox if getInternal throws error', async () => {
-      invocationContext.session!.state!['sandbox_name_language_python'] =
+      invocationContext.session!.state![PYTHON_STATE_KEY] =
         'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456';
       mockClient.agentEnginesInternal.sandboxes.getInternal.mockRejectedValue(
         new Error('API Error'),
@@ -564,6 +635,9 @@ describe('AgentEngineSandboxCodeExecutor', () => {
         },
       });
 
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalled();
       expect(
         mockClient.agentEnginesInternal.sandboxes.createInternal,
       ).toHaveBeenCalled();
@@ -666,10 +740,10 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       );
 
       expect(invocationContext.session?.state).toEqual({
-        sandbox_name_language_javascript:
+        [JAVASCRIPT_STATE_KEY]:
           'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
         [CONTEXT_KEY]: {
-          sandbox_name_language_javascript:
+          [JAVASCRIPT_STATE_KEY]:
             'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
         },
       });
@@ -677,7 +751,7 @@ describe('AgentEngineSandboxCodeExecutor', () => {
 
     it('reuses existing sandbox from CONTEXT_KEY in session state', async () => {
       invocationContext.session!.state![CONTEXT_KEY] = {
-        sandbox_name_language_python:
+        [PYTHON_STATE_KEY]:
           'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
       };
 
@@ -702,19 +776,51 @@ describe('AgentEngineSandboxCodeExecutor', () => {
 
     it('persists sandbox name in stateDelta and reuses a single sandbox across multiple turns with InMemoryRunner', async () => {
       let created = 0;
+      const createdSandboxes = new Map<
+        string,
+        {displayName?: string; codeLanguage?: string}
+      >();
       const stubClient = {
         agentEnginesInternal: {
           sandboxes: {
-            createInternal: vi.fn().mockImplementation(async () => ({
-              done: true,
-              response: {name: `sandbox-${++created}`},
-            })),
+            createInternal: vi
+              .fn()
+              .mockImplementation(
+                async ({
+                  name,
+                  config,
+                  spec,
+                }: {
+                  name: string;
+                  config?: {displayName?: string};
+                  spec?: {codeExecutionEnvironment?: {codeLanguage?: string}};
+                }) => {
+                  const sandboxName = `${name}/sandboxEnvironments/${++created}`;
+                  createdSandboxes.set(sandboxName, {
+                    displayName: config?.displayName,
+                    codeLanguage: spec?.codeExecutionEnvironment?.codeLanguage,
+                  });
+                  return {
+                    done: true,
+                    response: {name: sandboxName},
+                  };
+                },
+              ),
             getInternal: vi
               .fn()
-              .mockImplementation(async ({name}: {name: string}) => ({
-                name,
-                state: 'STATE_RUNNING',
-              })),
+              .mockImplementation(async ({name}: {name: string}) => {
+                const record = createdSandboxes.get(name);
+                return {
+                  name,
+                  state: 'STATE_RUNNING',
+                  displayName: record?.displayName,
+                  spec: {
+                    codeExecutionEnvironment: {
+                      codeLanguage: record?.codeLanguage,
+                    },
+                  },
+                };
+              }),
             executeCodeInternal: vi.fn().mockResolvedValue({outputs: []}),
           },
         },
@@ -777,13 +883,886 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       }
 
       expect(created).toBe(1);
+      const expectedSandbox =
+        'projects/p/locations/us-central1/reasoningEngines/1/sandboxEnvironments/1';
       const names = storedStates.map(
         (s) =>
           (s[CONTEXT_KEY] as Record<string, unknown> | undefined)?.[
-            'sandbox_name_language_python'
+            PYTHON_STATE_KEY
           ],
       );
-      expect(names).toEqual(['sandbox-1', 'sandbox-1', 'sandbox-1']);
+      expect(names).toEqual([
+        expectedSandbox,
+        expectedSandbox,
+        expectedSandbox,
+      ]);
+    });
+  });
+
+  describe('security hardening and lifecycle validation', () => {
+    const ENGINE_NAME =
+      'projects/test-project/locations/us-central1/reasoningEngines/123';
+    const SANDBOX_NAME = `${ENGINE_NAME}/sandboxEnvironments/456`;
+
+    function makeContext(
+      overrides?: Partial<{
+        id: string;
+        appName: string;
+        userId: string;
+        state: Record<string, unknown>;
+      }>,
+    ): InvocationContext {
+      return {
+        session: {
+          id: 'session-1',
+          appName: 'app-1',
+          userId: 'user-1',
+          events: [],
+          lastUpdateTime: Date.now(),
+          state: {},
+          ...overrides,
+        },
+      } as unknown as InvocationContext;
+    }
+
+    it.each([
+      'projects/a?b/locations/c\\d/reasoningEngines/123/sandboxEnvironments/456',
+      'projects/../locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+      `projects/${'a'.repeat(240)}/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456`,
+      '',
+    ])(
+      'rejects invalid sandboxResourceName %j in constructor with InputValidationError',
+      (badSandbox) => {
+        expect(
+          () =>
+            new AgentEngineSandboxCodeExecutor({
+              sandboxResourceName: badSandbox,
+              client: mockClient as unknown as Client,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it.each([
+      'projects/a?b/locations/c\\d/reasoningEngines/123',
+      'projects/../locations/us-central1/reasoningEngines/123',
+      `projects/${'a'.repeat(240)}/locations/us-central1/reasoningEngines/123`,
+      '',
+    ])(
+      'rejects invalid agentEngineResourceName %j in constructor with InputValidationError',
+      (badEngine) => {
+        expect(
+          () =>
+            new AgentEngineSandboxCodeExecutor({
+              agentEngineResourceName: badEngine,
+              client: mockClient as unknown as Client,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it('rejects invalid projectId, location, and empty or whitespace-only sessionBindingSecret', () => {
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: '../bad',
+            location: 'us-central1',
+            client: mockClient as unknown as Client,
+          }),
+      ).toThrow(InputValidationError);
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: 'test-project',
+            location: 'evil.example#',
+            client: mockClient as unknown as Client,
+          }),
+      ).toThrow(InputValidationError);
+
+      for (const badSecret of ['', '   ', '\t\n', 123 as unknown as string]) {
+        expect(
+          () =>
+            new AgentEngineSandboxCodeExecutor({
+              agentEngineResourceName: ENGINE_NAME,
+              sessionBindingSecret: badSecret,
+              client: mockClient as unknown as Client,
+            }),
+        ).toThrow(InputValidationError);
+      }
+    });
+
+    it.each([
+      [
+        'cross-engine sandbox',
+        'projects/test-project/locations/us-central1/reasoningEngines/999/sandboxEnvironments/456',
+      ],
+      [
+        'cross-location sandbox',
+        'projects/test-project/locations/europe-west1/reasoningEngines/123/sandboxEnvironments/456',
+      ],
+      [
+        'cross-project string sandbox',
+        'projects/other-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+      ],
+      [
+        'overlong sandbox (> 256 chars)',
+        `projects/${'a'.repeat(230)}/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456`,
+      ],
+      [
+        'traversal payload',
+        'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/../456',
+      ],
+      ['non-string state entry', 12345],
+    ])(
+      'ignores out-of-scope or malformed %s in session state without calling getInternal',
+      async (_label, candidate) => {
+        const ctx = makeContext({state: {[PYTHON_STATE_KEY]: candidate}});
+        const exec = new AgentEngineSandboxCodeExecutor({
+          agentEngineResourceName: ENGINE_NAME,
+          client: mockClient as unknown as Client,
+        });
+
+        await exec.executeCode({
+          invocationContext: ctx,
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        });
+
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.getInternal,
+        ).not.toHaveBeenCalled();
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.createInternal,
+        ).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('rejects string sandbox project when agentEngineResourceName uses numeric project number', async () => {
+      const numericEngine =
+        'projects/123456789/locations/us-central1/reasoningEngines/123';
+      const numericSandbox = `${numericEngine}/sandboxEnvironments/789`;
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValue(
+        {
+          done: true,
+          response: {name: numericSandbox},
+        },
+      );
+      const ctx = makeContext({
+        state: {
+          [PYTHON_STATE_KEY]:
+            'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+        },
+      });
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: numericEngine,
+        client: mockClient as unknown as Client,
+      });
+
+      await exec.executeCode({
+        invocationContext: ctx,
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).not.toHaveBeenCalled();
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenCalledTimes(1);
+    });
+
+    it('canonically reconstructs sandbox name when state holds a numeric project number for a string-project engine', async () => {
+      const numericStateCandidate =
+        'projects/999888777/locations/us-central1/reasoningEngines/123/sandboxEnvironments/777';
+      const reconstructedName = `${ENGINE_NAME}/sandboxEnvironments/777`;
+      const displayName = expectedDisplayName({
+        engineLocation: 'us-central1',
+        engineId: '123',
+        appName: 'app-1',
+        userId: 'user-1',
+        sessionId: 'session-1',
+        language: 'LANGUAGE_PYTHON',
+      });
+      mockClient.agentEnginesInternal.sandboxes.getInternal.mockResolvedValue({
+        name: numericStateCandidate,
+        state: 'STATE_RUNNING',
+        displayName,
+        spec: {codeExecutionEnvironment: {codeLanguage: 'LANGUAGE_PYTHON'}},
+      });
+
+      const ctx = makeContext({
+        state: {[PYTHON_STATE_KEY]: numericStateCandidate},
+      });
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+
+      await exec.executeCode({
+        invocationContext: ctx,
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalledWith({name: reconstructedName});
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.executeCodeInternal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({name: reconstructedName}),
+      );
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('binds displayName with HMAC-SHA256 when sessionBindingSecret is set and keeps SHA-256/HMAC distinct', async () => {
+      const secretA = 'secret-key-alpha';
+      const secretB = 'secret-key-beta';
+      const expectedHmacA = expectedDisplayName({
+        engineLocation: 'us-central1',
+        engineId: '123',
+        appName: 'app-1',
+        userId: 'user-1',
+        sessionId: 'session-1',
+        language: 'LANGUAGE_PYTHON',
+        secret: secretA,
+      });
+      const expectedHmacB = expectedDisplayName({
+        engineLocation: 'us-central1',
+        engineId: '123',
+        appName: 'app-1',
+        userId: 'user-1',
+        sessionId: 'session-1',
+        language: 'LANGUAGE_PYTHON',
+        secret: secretB,
+      });
+      const expectedSha = expectedDisplayName({
+        engineLocation: 'us-central1',
+        engineId: '123',
+        appName: 'app-1',
+        userId: 'user-1',
+        sessionId: 'session-1',
+        language: 'LANGUAGE_PYTHON',
+      });
+      expect(expectedHmacA).not.toBe(expectedSha);
+      expect(expectedHmacA).not.toBe(expectedHmacB);
+
+      const execA = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        sessionBindingSecret: secretA,
+        client: mockClient as unknown as Client,
+      });
+      await execA.executeCode({
+        invocationContext: makeContext(),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({displayName: expectedHmacA}),
+        }),
+      );
+
+      // Reusing the same sandbox with a different secret must fail ownership
+      // verification and create a fresh sandbox.
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockClear();
+      mockClient.agentEnginesInternal.sandboxes.getInternal.mockResolvedValue({
+        name: SANDBOX_NAME,
+        state: 'STATE_RUNNING',
+        displayName: expectedHmacA,
+      });
+      const execB = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        sessionBindingSecret: secretB,
+        client: mockClient as unknown as Client,
+      });
+      await execB.executeCode({
+        invocationContext: makeContext({
+          state: {[PYTHON_STATE_KEY]: SANDBOX_NAME},
+        }),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({displayName: expectedHmacB}),
+        }),
+      );
+    });
+
+    it.each([
+      ['missing displayName', {state: 'STATE_RUNNING'}],
+      [
+        'legacy default_sandbox displayName',
+        {state: 'STATE_RUNNING', displayName: 'default_sandbox'},
+      ],
+      [
+        'mismatched displayName of different length',
+        {state: 'STATE_RUNNING', displayName: 'short'},
+      ],
+      [
+        'mismatched displayName of same length (different session)',
+        {
+          state: 'STATE_RUNNING',
+          displayName: expectedDisplayName({
+            engineLocation: 'us-central1',
+            engineId: '123',
+            appName: 'app-1',
+            userId: 'user-2',
+            sessionId: 'session-1',
+            language: 'LANGUAGE_PYTHON',
+          }),
+        },
+      ],
+      [
+        'mismatched codeLanguage in spec',
+        {
+          state: 'STATE_RUNNING',
+          displayName: expectedDisplayName({
+            engineLocation: 'us-central1',
+            engineId: '123',
+            appName: 'app-1',
+            userId: 'user-1',
+            sessionId: 'session-1',
+            language: 'LANGUAGE_PYTHON',
+          }),
+          spec: {
+            codeExecutionEnvironment: {codeLanguage: 'LANGUAGE_JAVASCRIPT'},
+          },
+        },
+      ],
+    ])(
+      'creates a fresh sandbox when getInternal returns %s',
+      async (_label, sandboxRecord) => {
+        mockClient.agentEnginesInternal.sandboxes.getInternal.mockResolvedValue(
+          {
+            name: SANDBOX_NAME,
+            ...sandboxRecord,
+          },
+        );
+        const exec = new AgentEngineSandboxCodeExecutor({
+          agentEngineResourceName: ENGINE_NAME,
+          client: mockClient as unknown as Client,
+        });
+
+        await exec.executeCode({
+          invocationContext: makeContext({
+            state: {[PYTHON_STATE_KEY]: SANDBOX_NAME},
+          }),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        });
+
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.getInternal,
+        ).toHaveBeenCalledWith({name: SANDBOX_NAME});
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.createInternal,
+        ).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('reads persisted CONTEXT_KEY before poisoned top-level state to prevent sandbox churn', async () => {
+      const validSandbox = `${ENGINE_NAME}/sandboxEnvironments/777`;
+      const poisonedTopLevel = `${ENGINE_NAME}/sandboxEnvironments/999`;
+      const displayName = expectedDisplayName({
+        engineLocation: 'us-central1',
+        engineId: '123',
+        appName: 'app-1',
+        userId: 'user-1',
+        sessionId: 'session-1',
+        language: 'LANGUAGE_PYTHON',
+      });
+      mockClient.agentEnginesInternal.sandboxes.getInternal.mockResolvedValue({
+        name: validSandbox,
+        state: 'STATE_RUNNING',
+        displayName,
+      });
+
+      const ctx = makeContext({
+        state: {
+          [PYTHON_STATE_KEY]: poisonedTopLevel,
+          [CONTEXT_KEY]: {[PYTHON_STATE_KEY]: validSandbox},
+        },
+      });
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+
+      await exec.executeCode({
+        invocationContext: ctx,
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalledWith({name: validSandbox});
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('handles cross-realm, null-prototype, and prototype-inherited state safely', async () => {
+      const displayName = expectedDisplayName({
+        engineLocation: 'us-central1',
+        engineId: '123',
+        appName: 'app-1',
+        userId: 'user-1',
+        sessionId: 'session-1',
+        language: 'LANGUAGE_PYTHON',
+      });
+      mockClient.agentEnginesInternal.sandboxes.getInternal.mockResolvedValue({
+        name: SANDBOX_NAME,
+        state: 'STATE_RUNNING',
+        displayName,
+      });
+
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+
+      // Cross-realm plain object
+      const crossRealmState = runInNewContext('({})') as Record<
+        string,
+        unknown
+      >;
+      crossRealmState[PYTHON_STATE_KEY] = SANDBOX_NAME;
+      await exec.executeCode({
+        invocationContext: makeContext({state: crossRealmState}),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalledWith({name: SANDBOX_NAME});
+
+      // Null-prototype state
+      mockClient.agentEnginesInternal.sandboxes.getInternal.mockClear();
+      const nullProtoState = Object.create(null) as Record<string, unknown>;
+      nullProtoState[PYTHON_STATE_KEY] = SANDBOX_NAME;
+      await exec.executeCode({
+        invocationContext: makeContext({state: nullProtoState}),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).toHaveBeenCalledWith({name: SANDBOX_NAME});
+
+      // Prototype-inherited state property must be ignored (not own property)
+      mockClient.agentEnginesInternal.sandboxes.getInternal.mockClear();
+      const inheritedState = Object.create({
+        [PYTHON_STATE_KEY]: SANDBOX_NAME,
+      }) as Record<string, unknown>;
+      await exec.executeCode({
+        invocationContext: makeContext({state: inheritedState}),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).not.toHaveBeenCalled();
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenCalledTimes(1);
+    });
+
+    it('checks LRO errors, validates returned resource names, resets failed agentEngineCreationPromise, and logs ephemeral engine warning', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      mockClient.agentEnginesInternal.createInternal
+        .mockResolvedValueOnce({
+          name: 'operations/engine-err',
+          done: true,
+          error: {code: 7, message: 'engine quota exceeded'},
+        })
+        .mockResolvedValueOnce({
+          name: 'operations/engine-ok',
+          done: true,
+          response: {name: ENGINE_NAME},
+        });
+
+      const exec = new AgentEngineSandboxCodeExecutor({
+        client: mockClient as unknown as Client,
+      });
+
+      await expect(
+        exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow('engine quota exceeded');
+      expect(warnSpy).toHaveBeenCalled();
+
+      // After failure, promise was reset so retry succeeds.
+      await exec.executeCode({
+        invocationContext: makeContext(),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+      expect(
+        mockClient.agentEnginesInternal.createInternal,
+      ).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects LRO errors, invalid operation names, and out-of-scope response names on engine and sandbox creation', async () => {
+      const execNoEngine = new AgentEngineSandboxCodeExecutor({
+        client: mockClient as unknown as Client,
+      });
+      mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+        name: '../operations/evil',
+        done: false,
+      });
+      await expect(
+        execNoEngine.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(
+        mockClient.agentEnginesInternal.getAgentOperationInternal,
+      ).not.toHaveBeenCalled();
+
+      mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+        name: 'operations/bad-name',
+        done: true,
+        response: {name: 'not-an-engine-name'},
+      });
+      await expect(
+        execNoEngine.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+        {
+          name: 'operations/sandbox-err',
+          done: true,
+          error: {code: 13, message: 'sandbox backend failed'},
+        },
+      );
+      await expect(
+        exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow('sandbox backend failed');
+
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+        {
+          name: '../operations/sandbox-bad-op',
+          done: false,
+        },
+      );
+      await expect(
+        exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getSandboxOperationInternal,
+      ).not.toHaveBeenCalled();
+
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+        {
+          name: 'operations/sandbox-wrong-engine',
+          done: true,
+          response: {
+            name: 'projects/test-project/locations/us-central1/reasoningEngines/999/sandboxEnvironments/456',
+          },
+        },
+      );
+      await expect(
+        exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it('verifies getOrCreateAgentEngine response matches configured projectId and location before caching', async () => {
+      const exec = new AgentEngineSandboxCodeExecutor({
+        projectId: 'test-project',
+        location: 'us-central1',
+        client: mockClient as unknown as Client,
+      });
+
+      mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+        name: 'operations/wrong-loc',
+        done: true,
+        response: {
+          name: 'projects/test-project/locations/europe-west4/reasoningEngines/123',
+        },
+      });
+      await expect(
+        exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(exec.agentEngineResourceName).toBeUndefined();
+
+      mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+        name: 'operations/wrong-proj',
+        done: true,
+        response: {
+          name: 'projects/other-project/locations/us-central1/reasoningEngines/123',
+        },
+      });
+      await expect(
+        exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(exec.agentEngineResourceName).toBeUndefined();
+
+      // Numeric project number is permitted when configured projectId is non-numeric.
+      const numericEngineName =
+        'projects/123456789/locations/us-central1/reasoningEngines/123';
+      mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+        name: 'operations/numeric-proj',
+        done: true,
+        response: {name: numericEngineName},
+      });
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+        {
+          name: 'operations/create-sandbox-numeric',
+          done: true,
+          response: {
+            name: `${numericEngineName}/sandboxEnvironments/456`,
+          },
+        },
+      );
+      await exec.executeCode({
+        invocationContext: makeContext(),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+      expect(exec.agentEngineResourceName).toBe(numericEngineName);
+
+      // Numeric configured projectId rejects a non-matching string project ID.
+      const numericExec = new AgentEngineSandboxCodeExecutor({
+        projectId: '123456789',
+        location: 'us-central1',
+        client: mockClient as unknown as Client,
+      });
+      mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+        name: 'operations/str-proj-for-num-config',
+        done: true,
+        response: {
+          name: 'projects/test-project/locations/us-central1/reasoningEngines/123',
+        },
+      });
+      await expect(
+        numericExec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it('enforces project, location, and operations suffix when LRO operation names start with projects/', async () => {
+      const execNoEngine = new AgentEngineSandboxCodeExecutor({
+        projectId: 'test-project',
+        location: 'us-central1',
+        client: mockClient as unknown as Client,
+      });
+      for (const badOp of [
+        'projects/other-project/locations/us-central1/operations/op-1',
+        'projects/test-project/locations/europe-west4/operations/op-1',
+        'projects/test-project/locations/us-central1/reasoningEngines/123',
+      ]) {
+        mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
+          name: badOp,
+          done: false,
+        });
+        await expect(
+          execNoEngine.executeCode({
+            invocationContext: makeContext(),
+            codeExecutionInput: {
+              code: 'print(1)',
+              language: CodeExecutionLanguage.PYTHON,
+              inputFiles: [],
+            },
+          }),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(
+        mockClient.agentEnginesInternal.getAgentOperationInternal,
+      ).not.toHaveBeenCalled();
+
+      const execWithEngine = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+      for (const badOp of [
+        'projects/other-project/locations/us-central1/operations/op-1',
+        'projects/test-project/locations/europe-west4/operations/op-1',
+        'projects/test-project/locations/us-central1/sandboxEnvironments/456',
+      ]) {
+        mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+          {
+            name: badOp,
+            done: false,
+          },
+        );
+        await expect(
+          execWithEngine.executeCode({
+            invocationContext: makeContext(),
+            codeExecutionInput: {
+              code: 'print(1)',
+              language: CodeExecutionLanguage.PYTHON,
+              inputFiles: [],
+            },
+          }),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getSandboxOperationInternal,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('rejects explicit empty projectId or location even when env vars are set', () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: '',
+            client: mockClient as unknown as Client,
+          }),
+      ).toThrow(InputValidationError);
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            location: '',
+            client: mockClient as unknown as Client,
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it('skips state reads and writes when session identity is incomplete', async () => {
+      const ctx = makeContext({
+        userId: '',
+        state: {[PYTHON_STATE_KEY]: SANDBOX_NAME},
+      });
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+
+      await exec.executeCode({
+        invocationContext: ctx,
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getInternal,
+      ).not.toHaveBeenCalled();
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({displayName: 'default_sandbox'}),
+        }),
+      );
+      expect(ctx.session!.state![CONTEXT_KEY]).toBeUndefined();
     });
   });
 });

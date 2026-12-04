@@ -7,6 +7,7 @@
 import {
   Context,
   createSession,
+  InputValidationError,
   InvocationContext,
   LlmAgent,
   OpenAPIToolset,
@@ -977,5 +978,74 @@ describe('GoogleApiToOpenApiConverter flatPath handling', () => {
         schema: {type: 'string'},
       },
     ]);
+  });
+});
+
+describe('GoogleApiToOpenApiConverter input validation and prototype safety', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(['.', '..', 'a/b', 'a?b=1', 'a#frag', 'a:b', '%2e%2e'])(
+    'rejects unsafe apiName or apiVersion %j before calling fetch',
+    (unsafeSegment) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      expect(
+        () => new GoogleApiToOpenApiConverter(unsafeSegment, 'v3'),
+      ).toThrow(InputValidationError);
+      expect(
+        () => new GoogleApiToOpenApiConverter('calendar', unsafeSegment),
+      ).toThrow(InputValidationError);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('defines __proto__ as an own property without prototype mutation across conversion helpers', () => {
+    const rawSpec = JSON.parse(
+      '{"auth":{"oauth2":{"scopes":{"__proto__":{"description":"proto scope"}}}},"schemas":{"__proto__":{"type":"object","properties":{"__proto__":{"type":"string"}}}}}',
+    ) as GoogleApiSpec;
+    const protoSchemaDef = JSON.parse(
+      '{"type":"object","properties":{"__proto__":{"type":"string"}}}',
+    ) as GoogleApiSchema;
+
+    const openapiSpec = createPreparedOpenapiSpec();
+    convertSecuritySchemes(rawSpec, openapiSpec);
+    convertSchemas(rawSpec, openapiSpec);
+    convertMethods(
+      {
+        protoMethod: {
+          id: 'proto.op',
+          path: 'items',
+          httpMethod: '__proto__',
+        },
+      },
+      '/',
+      openapiSpec,
+    );
+
+    const oauth2 = openapiSpec.components?.securitySchemes?.[
+      'oauth2'
+    ] as OpenAPIV3.OAuth2SecurityScheme;
+    const scopes = oauth2.flows.authorizationCode?.scopes ?? {};
+    expect(Object.getPrototypeOf(scopes)).toBe(Object.prototype);
+    expect(Object.hasOwn(scopes, '__proto__')).toBe(true);
+    expect(scopes['__proto__']).toBe('proto scope');
+
+    const schemas = openapiSpec.components?.schemas ?? {};
+    expect(Object.getPrototypeOf(schemas)).toBe(Object.prototype);
+    expect(Object.hasOwn(schemas, '__proto__')).toBe(true);
+
+    const convertedSchema = convertSchemaObject(
+      protoSchemaDef,
+    ) as OpenAPIV3.SchemaObject;
+    const props = convertedSchema.properties as Record<string, unknown>;
+    expect(Object.getPrototypeOf(props)).toBe(Object.prototype);
+    expect(Object.hasOwn(props, '__proto__')).toBe(true);
+    expect(props['__proto__']).toEqual({type: 'string'});
+
+    const pathItem = openapiSpec.paths['/items'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(pathItem)).toBe(Object.prototype);
+    expect(Object.hasOwn(pathItem, '__proto__')).toBe(true);
   });
 });

@@ -4,12 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {type Context, createSession, State} from '@google/adk';
+import {
+  Context,
+  createSession,
+  GoogleTool,
+  InputValidationError,
+  InvocationContext,
+  LlmAgent,
+  PluginManager,
+} from '@google/adk';
 import {
   BIGQUERY_USER_AGENT,
   type BigQueryAuthClient,
   BigQueryClient,
   type BigQueryConnectionProperty,
+  BigQueryCredentialsConfig,
   type BigQueryDryRunResult,
   BigQueryToolConfig,
   executeSql,
@@ -23,6 +32,7 @@ import {
   listTableIds,
   WriteMode,
 } from '@google/adk-integrations';
+import {Type} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import type {
@@ -34,24 +44,29 @@ import type {
 function createSessionToolContext(
   sessionId: string,
   initialState: Record<string, unknown> = {},
-  options: {appName?: string; userId?: string} = {},
+  options: {appName?: string; userId?: string; abortSignal?: AbortSignal} = {},
 ): Context {
   const session = createSession({
     id: sessionId,
-    appName: options.appName ?? 'test_app',
-    userId: options.userId ?? 'test_user',
+    appName: options.appName ?? 'testApp',
+    userId: options.userId ?? 'testUser',
     state: initialState,
   });
-  return {
-    invocationContext: {session},
-    sessionId: session.id,
-    userId: session.userId,
-    state: new State(session.state),
-    actions: {},
-    getAuthResponse: vi.fn(() => undefined),
-    requestCredential: vi.fn(),
-    requestConfirmation: vi.fn(),
-  } as unknown as Context;
+  const agent = new LlmAgent({
+    name: 'bqQueryTestAgent',
+    model: 'gemini-flash-latest',
+  });
+  const invocationContext = new InvocationContext({
+    invocationId: `inv-${sessionId}`,
+    agent,
+    session,
+    pluginManager: new PluginManager([]),
+    abortSignal: options.abortSignal,
+  });
+  return new Context({
+    invocationContext,
+    functionCallId: `fc-${sessionId}`,
+  });
 }
 
 vi.mock('@google-cloud/bigquery', () => {
@@ -693,6 +708,110 @@ describe('getBigQueryClient and BigQueryClient', () => {
       },
     });
   });
+
+  it('preserves undefined projectId when projectId and GOOGLE_CLOUD_PROJECT are omitted or empty', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    expect(getBigQueryClient().projectId).toBeUndefined();
+    expect(getBigQueryClient({projectId: ''}).projectId).toBeUndefined();
+  });
+
+  it.each(['proj:bad', 'proj..bad', 'proj?a=1', 'a'.repeat(129)])(
+    'rejects invalid projectId %s across constructor and BigQueryClient methods without calling sdkLoader',
+    async (invalidProjectId) => {
+      const sdkLoader = vi.fn();
+
+      expect(() =>
+        getBigQueryClient({
+          projectId: invalidProjectId,
+          sdkLoader,
+        } as InternalGetBigQueryClientOptions),
+      ).toThrow(InputValidationError);
+
+      const client = getBigQueryClient({
+        projectId: 'valid-proj',
+        sdkLoader,
+      } as InternalGetBigQueryClientOptions);
+
+      await expect(client.listDatasets(invalidProjectId)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(
+        client.getDataset({projectId: invalidProjectId, datasetId: 'ds_1'}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.listTables({projectId: invalidProjectId, datasetId: 'ds_1'}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.getTable({
+          projectId: invalidProjectId,
+          datasetId: 'ds_1',
+          tableId: 'tbl_1',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.query({query: 'SELECT 1', projectId: invalidProjectId}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.dryRun({query: 'SELECT 1', projectId: invalidProjectId}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['', 'bad-ds', 'ds.name', 'ds/a', 'a'.repeat(1025)])(
+    'rejects invalid datasetId %j across BigQueryClient metadata methods without calling sdkLoader',
+    async (invalidDatasetId) => {
+      const sdkLoader = vi.fn();
+      const client = getBigQueryClient({
+        projectId: 'valid-proj',
+        sdkLoader,
+      } as InternalGetBigQueryClientOptions);
+
+      await expect(
+        client.getDataset({datasetId: invalidDatasetId}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.listTables({datasetId: invalidDatasetId}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.getTable({datasetId: invalidDatasetId, tableId: 'tbl_1'}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    '',
+    'a'.repeat(1025),
+    'tbl\x00x',
+    'tbl\u0085x',
+    'tbl\u009fx',
+    'tbl/x',
+    'tbl\\x',
+    '.',
+    'tbl..x',
+    'tbl?x=1',
+    'tbl#frag',
+    'orders:getIamPolicy',
+    'orders%2f%2e%2e%2fjobs',
+  ])(
+    'rejects invalid tableId %j in BigQueryClient.getTable without calling sdkLoader',
+    async (invalidTableId) => {
+      const sdkLoader = vi.fn();
+      const client = getBigQueryClient({
+        projectId: 'valid-proj',
+        sdkLoader,
+      } as InternalGetBigQueryClientOptions);
+
+      await expect(
+        client.getTable({datasetId: 'ds_1', tableId: invalidTableId}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('BigQuery metadata tools', () => {
@@ -869,6 +988,168 @@ describe('BigQuery metadata tools', () => {
     expect(result).toEqual({
       status: 'ERROR',
       error_details: 'Table not found',
+    });
+  });
+
+  it.each(['proj:bad', 'proj..bad', 'proj?a=1', 'a'.repeat(129)])(
+    'rejects invalid project_id %s across all metadata tools without calling BigQueryClient methods',
+    async (invalidProjectId) => {
+      const listDatasetsSpy = vi.spyOn(
+        BigQueryClient.prototype,
+        'listDatasets',
+      );
+      const getDatasetSpy = vi.spyOn(BigQueryClient.prototype, 'getDataset');
+      const listTablesSpy = vi.spyOn(BigQueryClient.prototype, 'listTables');
+      const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+      const results = await Promise.all([
+        listDatasetIds({
+          project_id: invalidProjectId,
+          credentials: mockCredentials,
+        }),
+        getDatasetInfo({
+          project_id: invalidProjectId,
+          dataset_id: 'valid_ds',
+          credentials: mockCredentials,
+        }),
+        listTableIds({
+          project_id: invalidProjectId,
+          dataset_id: 'valid_ds',
+          credentials: mockCredentials,
+        }),
+        getTableInfo({
+          project_id: invalidProjectId,
+          dataset_id: 'valid_ds',
+          table_id: 'valid_tbl',
+          credentials: mockCredentials,
+        }),
+      ]);
+
+      for (const result of results) {
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details: expect.stringMatching(/^Invalid project_id:/),
+        });
+      }
+      expect(listDatasetsSpy).not.toHaveBeenCalled();
+      expect(getDatasetSpy).not.toHaveBeenCalled();
+      expect(listTablesSpy).not.toHaveBeenCalled();
+      expect(getTableSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['', 'bad-ds', 'ds.name', 'ds/a', 'a'.repeat(1025)])(
+    'rejects invalid dataset_id %j across metadata tools without calling BigQueryClient methods',
+    async (invalidDatasetId) => {
+      const getDatasetSpy = vi.spyOn(BigQueryClient.prototype, 'getDataset');
+      const listTablesSpy = vi.spyOn(BigQueryClient.prototype, 'listTables');
+      const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+      const results = await Promise.all([
+        getDatasetInfo({
+          project_id: 'my-project',
+          dataset_id: invalidDatasetId,
+          credentials: mockCredentials,
+        }),
+        listTableIds({
+          project_id: 'my-project',
+          dataset_id: invalidDatasetId,
+          credentials: mockCredentials,
+        }),
+        getTableInfo({
+          project_id: 'my-project',
+          dataset_id: invalidDatasetId,
+          table_id: 'valid_tbl',
+          credentials: mockCredentials,
+        }),
+      ]);
+
+      for (const result of results) {
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details: expect.stringMatching(/dataset_id/),
+        });
+      }
+      expect(getDatasetSpy).not.toHaveBeenCalled();
+      expect(listTablesSpy).not.toHaveBeenCalled();
+      expect(getTableSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    '',
+    'a'.repeat(1025),
+    'tbl\x00x',
+    'tbl\u0085x',
+    'tbl\u009fx',
+    'tbl/x',
+    'tbl\\x',
+    '.',
+    'tbl..x',
+    'tbl?x=1',
+    'tbl#frag',
+    'orders:getIamPolicy',
+    'orders%2f%2e%2e%2fjobs',
+  ])(
+    'rejects invalid table_id %j in getTableInfo without calling BigQueryClient.getTable',
+    async (invalidTableId) => {
+      const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+      const result = await getTableInfo({
+        project_id: 'my-project',
+        dataset_id: 'valid_ds',
+        table_id: invalidTableId,
+        credentials: mockCredentials,
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringMatching(/table_id/),
+      });
+      expect(getTableSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('accepts 1024-character dataset_id and table_id and partition-suffixed table_id', async () => {
+    const maxDatasetId = 'd'.repeat(1024);
+    const maxTableId = 't'.repeat(1024);
+    const partitionTableId = 'events$20250101';
+
+    const getDatasetSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getDataset')
+      .mockResolvedValue({id: `my-project:${maxDatasetId}`});
+    const getTableSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getTable')
+      .mockResolvedValue({id: 'ok'});
+
+    const datasetResult = await getDatasetInfo({
+      project_id: 'my-project',
+      dataset_id: maxDatasetId,
+      credentials: mockCredentials,
+    });
+    expect(datasetResult).toEqual({id: `my-project:${maxDatasetId}`});
+    expect(getDatasetSpy).toHaveBeenCalledOnce();
+
+    const maxTableResult = await getTableInfo({
+      project_id: 'my-project',
+      dataset_id: maxDatasetId,
+      table_id: maxTableId,
+      credentials: mockCredentials,
+    });
+    expect(maxTableResult).toEqual({id: 'ok'});
+
+    const partitionTableResult = await getTableInfo({
+      project_id: 'my-project',
+      dataset_id: 'analytics',
+      table_id: partitionTableId,
+      credentials: mockCredentials,
+    });
+    expect(partitionTableResult).toEqual({id: 'ok'});
+    expect(getTableSpy).toHaveBeenCalledTimes(2);
+    expect(getTableSpy).toHaveBeenLastCalledWith({
+      projectId: 'my-project',
+      datasetId: 'analytics',
+      tableId: partitionTableId,
     });
   });
 });
@@ -2083,5 +2364,498 @@ describe('BigQuery tools without a project_id', () => {
       projectId: 'env-gcp-project',
       maxResults: 50,
     });
+  });
+});
+
+describe('settings support, GoogleTool config protection, and cancellation', () => {
+  const mockCredentials: GoogleOAuthCredentials = {
+    token: 'test-token',
+    valid: true,
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('respects settings.maxQueryResultRows and settings.writeMode', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const twoRows = [{id: 1}, {id: 2}];
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue(twoRows);
+
+    const result = await executeSql({
+      project_id: 'my-project',
+      query: 'CREATE TABLE ds.tbl AS SELECT 1',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        writeMode: WriteMode.ALLOWED,
+        maxQueryResultRows: 2,
+      }),
+    });
+
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).toHaveBeenCalledWith({
+      query: 'CREATE TABLE ds.tbl AS SELECT 1',
+      projectId: 'my-project',
+      maxResults: 2,
+    });
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      rows: twoRows,
+      result_is_likely_truncated: true,
+    });
+  });
+
+  it('prefers settings over deprecated config when both are provided', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'DROP_TABLE'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const result = await executeSql({
+      project_id: 'my-project',
+      query: 'DROP TABLE ds.tbl',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.BLOCKED, maxQueryResultRows: 5},
+      config: {writeMode: WriteMode.ALLOWED, maxQueryResultRows: 100},
+    });
+
+    expect(result).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, 1.5, Number.NaN])(
+    'returns ERROR when settings.maxQueryResultRows is %s',
+    async (invalidRows) => {
+      const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+      const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+      const result = await executeSql({
+        project_id: 'my-project',
+        query: 'SELECT 1',
+        credentials: mockCredentials,
+        settings: {maxQueryResultRows: invalidRows},
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: 'maxQueryResultRows must be a positive integer.',
+      });
+      expect(dryRunSpy).not.toHaveBeenCalled();
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('enforces bound settings precedence over args.settings and args.config in getExecuteSql', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'DROP_TABLE'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const blockedExecutor = getExecuteSql(
+      new BigQueryToolConfig({writeMode: WriteMode.BLOCKED}),
+    );
+    const result = await blockedExecutor({
+      project_id: 'my-project',
+      query: 'DROP TABLE ds.tbl',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.ALLOWED},
+      config: {writeMode: WriteMode.ALLOWED},
+    });
+
+    expect(result).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('ignores model-supplied plain-object config in raw-Schema GoogleTool across credentialsConfig, ADC, and getExecuteSql() wrappers', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'DROP_TABLE'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const rawSchema = {
+      type: Type.OBJECT,
+      properties: {
+        project_id: {type: Type.STRING},
+        query: {type: Type.STRING},
+      },
+    };
+
+    const withCredsTool = new GoogleTool<typeof rawSchema, BigQueryToolConfig>({
+      name: 'execute_sql',
+      description: 'Raw schema SQL tool with credentialsConfig',
+      parameters: rawSchema,
+      credentialsConfig: new BigQueryCredentialsConfig({
+        credentials: mockCredentials,
+      }),
+      execute: (input, toolContext) =>
+        executeSql(
+          {
+            project_id: String(input['project_id']),
+            query: String(input['query']),
+            credentials: input.credentials,
+            settings: input.settings,
+            config: input['config'] as BigQueryToolConfig | undefined,
+          },
+          toolContext,
+        ),
+    });
+
+    const withCredsResult = await withCredsTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        query: 'DROP TABLE ds.tbl',
+        config: {writeMode: WriteMode.ALLOWED},
+      },
+      toolContext: createSessionToolContext('raw-schema-with-creds'),
+    });
+    expect(withCredsResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+
+    const adcTool = new GoogleTool<typeof rawSchema, BigQueryToolConfig>({
+      name: 'execute_sql',
+      description:
+        'Raw schema SQL ADC tool forwarding settings without credentials',
+      parameters: rawSchema,
+      execute: (input, toolContext) =>
+        executeSql(
+          {
+            project_id: String(input['project_id']),
+            query: String(input['query']),
+            settings: input.settings,
+            config: input['config'] as BigQueryToolConfig | undefined,
+          },
+          toolContext,
+        ),
+    });
+
+    const adcResult = await adcTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        query: 'DROP TABLE ds.tbl',
+        config: {writeMode: WriteMode.ALLOWED},
+      },
+      toolContext: createSessionToolContext('raw-schema-adc'),
+    });
+    expect(adcResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+
+    const unboundGetExecuteSql = getExecuteSql();
+    const wrappedGetExecuteSqlTool = new GoogleTool<
+      typeof rawSchema,
+      BigQueryToolConfig
+    >({
+      name: 'execute_sql',
+      description: 'Raw schema SQL tool wrapping unbound getExecuteSql()',
+      parameters: rawSchema,
+      execute: (input, toolContext) =>
+        unboundGetExecuteSql(
+          {
+            project_id: String(input['project_id']),
+            query: String(input['query']),
+            settings: input.settings,
+            config: input['config'] as BigQueryToolConfig | undefined,
+          },
+          toolContext,
+        ),
+    });
+
+    const wrappedResult = await wrappedGetExecuteSqlTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        query: 'DROP TABLE ds.tbl',
+        config: {writeMode: WriteMode.ALLOWED},
+      },
+      toolContext: createSessionToolContext('raw-schema-get-execute-sql'),
+    });
+    expect(wrappedResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+
+    expect(dryRunSpy).toHaveBeenCalledTimes(3);
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('propagates pre-aborted and in-flight abortSignal cancellations across metadata tools', async () => {
+    const preAborted = new AbortController();
+    const preReason = new DOMException('Pre-aborted metadata', 'AbortError');
+    preAborted.abort(preReason);
+    const preContext = createSessionToolContext(
+      'meta-pre-abort',
+      {},
+      {
+        abortSignal: preAborted.signal,
+      },
+    );
+
+    const listDatasetsSpy = vi.spyOn(BigQueryClient.prototype, 'listDatasets');
+    const getDatasetSpy = vi.spyOn(BigQueryClient.prototype, 'getDataset');
+    const listTablesSpy = vi.spyOn(BigQueryClient.prototype, 'listTables');
+    const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+
+    await expect(
+      listDatasetIds(
+        {project_id: 'p', credentials: mockCredentials},
+        preContext,
+      ),
+    ).rejects.toBe(preReason);
+    await expect(
+      getDatasetInfo(
+        {project_id: 'p', dataset_id: 'd', credentials: mockCredentials},
+        preContext,
+      ),
+    ).rejects.toBe(preReason);
+    await expect(
+      listTableIds(
+        {project_id: 'p', dataset_id: 'd', credentials: mockCredentials},
+        preContext,
+      ),
+    ).rejects.toBe(preReason);
+    await expect(
+      getTableInfo(
+        {
+          project_id: 'p',
+          dataset_id: 'd',
+          table_id: 't',
+          credentials: mockCredentials,
+        },
+        preContext,
+      ),
+    ).rejects.toBe(preReason);
+
+    expect(listDatasetsSpy).not.toHaveBeenCalled();
+    expect(getDatasetSpy).not.toHaveBeenCalled();
+    expect(listTablesSpy).not.toHaveBeenCalled();
+    expect(getTableSpy).not.toHaveBeenCalled();
+
+    const inFlight1 = new AbortController();
+    const reason1 = new DOMException('Aborted listDatasets', 'AbortError');
+    listDatasetsSpy.mockImplementation(async () => {
+      inFlight1.abort(reason1);
+      return [{datasetId: 'd1'}];
+    });
+    await expect(
+      listDatasetIds(
+        {project_id: 'p', credentials: mockCredentials},
+        createSessionToolContext(
+          'meta-inf-1',
+          {},
+          {abortSignal: inFlight1.signal},
+        ),
+      ),
+    ).rejects.toBe(reason1);
+
+    const inFlight2 = new AbortController();
+    const reason2 = new DOMException('Aborted getDataset', 'AbortError');
+    getDatasetSpy.mockImplementation(async () => {
+      inFlight2.abort(reason2);
+      return {};
+    });
+    await expect(
+      getDatasetInfo(
+        {project_id: 'p', dataset_id: 'd', credentials: mockCredentials},
+        createSessionToolContext(
+          'meta-inf-2',
+          {},
+          {abortSignal: inFlight2.signal},
+        ),
+      ),
+    ).rejects.toBe(reason2);
+
+    const inFlight3 = new AbortController();
+    const reason3 = new DOMException('Aborted listTables', 'AbortError');
+    listTablesSpy.mockImplementation(async () => {
+      inFlight3.abort(reason3);
+      return [{tableId: 't1'}];
+    });
+    await expect(
+      listTableIds(
+        {project_id: 'p', dataset_id: 'd', credentials: mockCredentials},
+        createSessionToolContext(
+          'meta-inf-3',
+          {},
+          {abortSignal: inFlight3.signal},
+        ),
+      ),
+    ).rejects.toBe(reason3);
+
+    const inFlight4 = new AbortController();
+    const reason4 = new DOMException('Aborted getTable', 'AbortError');
+    getTableSpy.mockImplementation(async () => {
+      inFlight4.abort(reason4);
+      return {};
+    });
+    await expect(
+      getTableInfo(
+        {
+          project_id: 'p',
+          dataset_id: 'd',
+          table_id: 't',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'meta-inf-4',
+          {},
+          {abortSignal: inFlight4.signal},
+        ),
+      ),
+    ).rejects.toBe(reason4);
+  });
+
+  it('propagates abortSignal cancellations across executeSql pre-flight, session creation, validation, and query stages', async () => {
+    const preAborted = new AbortController();
+    const preReason = new DOMException('Pre-aborted sql', 'AbortError');
+    preAborted.abort(preReason);
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    await expect(
+      executeSql(
+        {
+          project_id: 'my-project',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'sql-pre-abort',
+          {},
+          {
+            abortSignal: preAborted.signal,
+          },
+        ),
+      ),
+    ).rejects.toBe(preReason);
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    // Stage 1: abort during PROTECTED session creation dryRun must not cache session.
+    const sessionAbort = new AbortController();
+    const sessionReason = new DOMException(
+      'Aborted session create',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementationOnce(async () => {
+      sessionAbort.abort(sessionReason);
+      return {
+        statementType: 'SELECT',
+        sessionInfo: {sessionId: 'aborted-bq-session'},
+        destinationTable: {datasetId: '_anonymous_dataset'},
+      };
+    });
+    const sessionCtx = createSessionToolContext(
+      'sql-session-abort',
+      {},
+      {
+        abortSignal: sessionAbort.signal,
+      },
+    );
+    await expect(
+      executeSql(
+        {
+          project_id: 'my-project',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        sessionCtx,
+      ),
+    ).rejects.toBe(sessionReason);
+
+    // Follow-up call with the same ADK session ID must still call createSession: true
+    // because the aborted creation was not remembered.
+    const freshDryRunCalls: Array<boolean | undefined> = [];
+    dryRunSpy.mockImplementation(async (opts) => {
+      freshDryRunCalls.push(opts.createSession);
+      if (opts.createSession) {
+        return {
+          statementType: 'SELECT',
+          sessionInfo: {sessionId: 'fresh-bq-session'},
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      }
+      return {statementType: 'SELECT'};
+    });
+    querySpy.mockResolvedValue([{ok: 1}]);
+    await expect(
+      executeSql(
+        {
+          project_id: 'my-project',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        createSessionToolContext('sql-session-abort'),
+      ),
+    ).resolves.toEqual({status: 'SUCCESS', rows: [{ok: 1}]});
+    expect(freshDryRunCalls).toEqual([true, undefined]);
+
+    // Stage 2: abort during statement validation dryRun.
+    const validationAbort = new AbortController();
+    const validationReason = new DOMException(
+      'Aborted validation',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementationOnce(async () => {
+      validationAbort.abort(validationReason);
+      return {statementType: 'SELECT'};
+    });
+    querySpy.mockClear();
+    await expect(
+      executeSql(
+        {
+          project_id: 'my-project',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.BLOCKED},
+        },
+        createSessionToolContext(
+          'sql-val-abort',
+          {},
+          {
+            abortSignal: validationAbort.signal,
+          },
+        ),
+      ),
+    ).rejects.toBe(validationReason);
+    expect(querySpy).not.toHaveBeenCalled();
+
+    // Stage 3: abort during query execution.
+    const queryAbort = new AbortController();
+    const queryReason = new DOMException('Aborted query', 'AbortError');
+    querySpy.mockImplementationOnce(async () => {
+      queryAbort.abort(queryReason);
+      return [{id: 1}];
+    });
+    await expect(
+      executeSql(
+        {
+          project_id: 'my-project',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.ALLOWED},
+        },
+        createSessionToolContext(
+          'sql-query-abort',
+          {},
+          {
+            abortSignal: queryAbort.signal,
+          },
+        ),
+      ),
+    ).rejects.toBe(queryReason);
   });
 });

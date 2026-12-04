@@ -5,13 +5,25 @@
  */
 
 import {Event} from '../../events/event.js';
-import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
+import {
+  appendInstructions,
+  LlmRequest,
+  systemInstructionIncludes,
+} from '../../models/llm_request.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {injectSessionState} from '../instructions.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+import {hasFunctionTools} from './basic_llm_request_processor.js';
+
+/**
+ * System instruction prompting the model to call `set_model_response` for its
+ * final structured output when tools are also present.
+ */
+export const SET_MODEL_RESPONSE_INSTRUCTION =
+  'To output the final result, you must call the "set_model_response" function with the appropriate values. Do not output anything else.';
 
 export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
   /**
@@ -66,12 +78,17 @@ export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
     if (
       agent.outputSchema &&
       agent.mode !== 'task' &&
-      agent.tools?.length &&
-      !canUseOutputSchemaWithTools(agent.canonicalModel)
+      !invocationContext.liveRequestQueue &&
+      !invocationContext.runConfig?.supportCfc &&
+      (hasFunctionTools(agent) ||
+        Object.keys(llmRequest.toolsDict).length > 0) &&
+      !canUseOutputSchemaWithTools(agent.canonicalModel) &&
+      !systemInstructionIncludes(
+        llmRequest.config?.systemInstruction,
+        SET_MODEL_RESPONSE_INSTRUCTION,
+      )
     ) {
-      appendInstructions(llmRequest, [
-        'To output the final result, you must call the "set_model_response" function with the appropriate values. Do not output anything else.',
-      ]);
+      appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
     }
   }
 }

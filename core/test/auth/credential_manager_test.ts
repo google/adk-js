@@ -23,6 +23,10 @@ import {
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
+
 const AUTHORIZATION_CODE_SCHEME: AuthScheme = {
   type: 'oauth2',
   flows: {

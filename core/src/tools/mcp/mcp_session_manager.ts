@@ -34,22 +34,6 @@ const MCP_SDK: OptionalPeer = {
   feature: 'MCPSessionManager (and the MCP tools built on it)',
 };
 
-const inFlightPeerLoads = new Map<string, Promise<unknown>>();
-
-function loadMcpSdkModule<T>(key: string, load: () => Promise<T>): Promise<T> {
-  const existing = inFlightPeerLoads.get(key) as Promise<T> | undefined;
-  if (existing) {
-    return existing;
-  }
-  const pending = loadOptionalPeer(MCP_SDK, load).finally(() => {
-    if (inFlightPeerLoads.get(key) === pending) {
-      inFlightPeerLoads.delete(key);
-    }
-  });
-  inFlightPeerLoads.set(key, pending);
-  return pending;
-}
-
 /** Surfaces a background transport error that would otherwise be dropped. */
 function logTransportError(err: unknown): void {
   logger.error('MCP transport error: ' + formatError(err));
@@ -293,7 +277,7 @@ export function isDisconnectedSessionError(err: unknown): boolean {
 
 interface PendingSessionEntry {
   promise: Promise<Client>;
-  retainCount: number;
+  state: {retainCount: number};
 }
 
 /**
@@ -384,16 +368,13 @@ export class MCPSessionManager {
     const pending = this.pendingSessions.get(key);
     if (pending) {
       if (retain) {
-        pending.retainCount += 1;
+        pending.state.retainCount += 1;
       }
       return pending.promise;
     }
 
     const generation = this.closeGeneration;
-    const entry: PendingSessionEntry = {
-      promise: undefined as unknown as Promise<Client>,
-      retainCount: retain ? 1 : 0,
-    };
+    const state = {retainCount: retain ? 1 : 0};
 
     const connectPromise: Promise<Client> = this.createSession(headers)
       .then(async (client) => {
@@ -405,24 +386,26 @@ export class MCPSessionManager {
           });
           throw new Error('MCP session manager was closed while connecting.');
         }
-        if (this.pendingSessions.get(key) === entry) {
+        if (this.pendingSessions.get(key)?.promise === connectPromise) {
           this.pendingSessions.delete(key);
         }
         this.sharedSessions.set(key, client);
         this.sessionKeys.set(client, key);
-        if (entry.retainCount > 0) {
-          this.incrementRefCount(client, entry.retainCount);
+        if (state.retainCount > 0) {
+          this.incrementRefCount(client, state.retainCount);
         }
         return client;
       })
       .finally(() => {
-        if (this.pendingSessions.get(key) === entry) {
+        if (this.pendingSessions.get(key)?.promise === connectPromise) {
           this.pendingSessions.delete(key);
         }
       });
 
-    entry.promise = connectPromise;
-    this.pendingSessions.set(key, entry);
+    this.pendingSessions.set(key, {
+      promise: connectPromise,
+      state,
+    });
     return connectPromise;
   }
 
@@ -451,20 +434,9 @@ export class MCPSessionManager {
   }
 
   /**
-   * Marks an active session as currently in use by an operation so {@link close}
-   * and {@link evictSession} defer closing it until all in-flight operations on
-   * it finish.
-   *
-   * @internal
-   */
-  retainSession(client: Client): void {
-    this.incrementRefCount(client);
-  }
-
-  /**
-   * Releases a session previously acquired with {@link acquireSession} or
-   * retained with {@link retainSession}, closing it if {@link close} or
-   * {@link evictSession} was called while the session was in use.
+   * Releases a session previously acquired with {@link acquireSession}, closing
+   * it if {@link close} or {@link evictSession} was called while the session
+   * was in use.
    *
    * @internal
    */
@@ -526,8 +498,8 @@ export class MCPSessionManager {
    * @return The connected MCP client.
    */
   async createSession(headers?: Record<string, string>): Promise<Client> {
-    const {Client} = await loadMcpSdkModule(
-      '@modelcontextprotocol/sdk/client/index.js',
+    const {Client} = await loadOptionalPeer(
+      MCP_SDK,
       () => import('@modelcontextprotocol/sdk/client/index.js'),
     );
     const client = new Client({name: 'MCPClient', version: '1.0.0'});
@@ -542,8 +514,8 @@ export class MCPSessionManager {
     try {
       switch (this.connectionParams.type) {
         case 'StdioConnectionParams': {
-          const {StdioClientTransport} = await loadMcpSdkModule(
-            '@modelcontextprotocol/sdk/client/stdio.js',
+          const {StdioClientTransport} = await loadOptionalPeer(
+            MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/stdio.js'),
           );
           const transport = new StdioClientTransport(
@@ -554,8 +526,8 @@ export class MCPSessionManager {
           break;
         }
         case 'StreamableHTTPConnectionParams': {
-          const {StreamableHTTPClientTransport} = await loadMcpSdkModule(
-            '@modelcontextprotocol/sdk/client/streamableHttp.js',
+          const {StreamableHTTPClientTransport} = await loadOptionalPeer(
+            MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
           );
           const transport = new StreamableHTTPClientTransport(
@@ -567,8 +539,8 @@ export class MCPSessionManager {
           break;
         }
         case 'SseConnectionParams': {
-          const {SSEClientTransport} = await loadMcpSdkModule(
-            '@modelcontextprotocol/sdk/client/sse.js',
+          const {SSEClientTransport} = await loadOptionalPeer(
+            MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/sse.js'),
           );
           const transport = new SSEClientTransport(

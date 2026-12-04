@@ -217,6 +217,43 @@ describe('toA2a', () => {
     );
   });
 
+  it.each([
+    {
+      label: 'https protocol with default host and port',
+      options: {protocol: 'https'},
+      expectedBase: 'https://localhost:8000',
+    },
+    {
+      label: 'custom ws protocol with default host and port',
+      options: {protocol: 'ws'},
+      expectedBase: 'ws://localhost:8000',
+    },
+    {
+      label: 'custom host, port, and https protocol',
+      options: {host: 'example.com', port: 9000, protocol: 'https'},
+      expectedBase: 'https://example.com:9000',
+    },
+    {
+      label: 'custom api host, port 443, and https protocol',
+      options: {host: 'api.example.com', port: 443, protocol: 'https'},
+      expectedBase: 'https://api.example.com:443',
+    },
+  ])(
+    'uses $label in the generated RPC URLs',
+    async ({options, expectedBase}) => {
+      await toA2a(agent, {...options, allowUnauthenticated: true});
+
+      expect(getA2AAgentCard).toHaveBeenCalledWith(
+        agent,
+        [
+          {url: `${expectedBase}/jsonrpc`, transport: 'JSONRPC'},
+          {url: `${expectedBase}/rest`, transport: 'HTTP+JSON'},
+        ],
+        NO_CARD_SECURITY,
+      );
+    },
+  );
+
   it('should resolve agentCard when provided as string', async () => {
     await toA2a(agent, {
       agentCard: 'path/to/card.json',

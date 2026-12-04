@@ -7,6 +7,8 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  BaseTool,
+  BaseToolset,
   Context,
   createEvent,
   createSession,
@@ -20,7 +22,14 @@ import {
   ReadonlyContext,
   SequentialAgent,
 } from '@google/adk';
-import {describe, expect, it} from 'vitest';
+import {context, trace} from '@opentelemetry/api';
+import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 class MockSubAgent extends BaseAgent {
   private eventsToYield: Event[];
@@ -360,6 +369,278 @@ describe('SequentialAgent', () => {
       }
 
       expect(authors).toEqual(['base_sub1', 'base_sub2']);
+    });
+  });
+
+  describe('stream cleanup and abort handling', () => {
+    let exporter: InMemorySpanExporter;
+    let provider: BasicTracerProvider;
+    let contextManager: AsyncLocalStorageContextManager;
+
+    beforeEach(() => {
+      exporter = new InMemorySpanExporter();
+      provider = new BasicTracerProvider({
+        spanProcessors: [new SimpleSpanProcessor(exporter)],
+      });
+      contextManager = new AsyncLocalStorageContextManager();
+      context.setGlobalContextManager(contextManager.enable());
+      trace.setGlobalTracerProvider(provider);
+    });
+
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await provider.shutdown();
+      trace.disable();
+      context.disable();
+      contextManager.disable();
+    });
+
+    it.each(['runAsync', 'runLive'] as const)(
+      'calls return(undefined) on sub-agent generator when next() rejects and skips remaining sub-agents in %s',
+      async (mode) => {
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<Event, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<Event, void, void> = {
+          next: async () => {
+            throw new Error('seq sub-agent next failed');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+
+        const sub1 = new (class extends BaseAgent {
+          protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+          protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+          override runAsync(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+          override runLive(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+        })({name: 'sub1'});
+
+        const sub2 = new MockSubAgent({name: 'sub2'}, []);
+        const sub2RunSpy = vi.spyOn(sub2, mode);
+
+        const seq = new SequentialAgent({
+          name: 'seqReject',
+          subAgents: [sub1, sub2],
+        });
+
+        await expect(
+          (async () => {
+            for await (const _ of seq[mode](makeContext(seq))) {
+              // Unreachable because sub1 next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('seq sub-agent next failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(sub2RunSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['runAsync', 'runLive'] as const)(
+      'runs sub-agent finally cleanup on early break in %s',
+      async (mode) => {
+        let finalized = false;
+
+        const sub1 = new (class extends BaseAgent {
+          protected override async *runAsyncImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            try {
+              yield createEvent({
+                invocationId: ctx.invocationId,
+                author: this.name,
+                content: {role: 'model', parts: [{text: 'first'}]},
+              });
+              yield createEvent({
+                invocationId: ctx.invocationId,
+                author: this.name,
+                content: {role: 'model', parts: [{text: 'second'}]},
+              });
+            } finally {
+              finalized = true;
+            }
+          }
+          protected override async *runLiveImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            yield* this.runAsyncImpl(ctx);
+          }
+        })({name: 'finalizingSub'});
+
+        const seq = new SequentialAgent({
+          name: 'seqEarlyBreak',
+          subAgents: [sub1],
+        });
+
+        const collected: Event[] = [];
+        for await (const event of seq[mode](makeContext(seq))) {
+          collected.push(event);
+          break;
+        }
+
+        expect(collected).toHaveLength(1);
+        expect(finalized).toBe(true);
+      },
+    );
+
+    it.each(['runAsync', 'runLive'] as const)(
+      'skips subsequent sub-agent callbacks and spans on mid-run abort in %s',
+      async (mode) => {
+        const controller = new AbortController();
+
+        const sub1 = new (class extends BaseAgent {
+          protected override async *runAsyncImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {
+            controller.abort();
+            yield* [];
+          }
+          protected override async *runLiveImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {
+            controller.abort();
+            yield* [];
+          }
+        })({name: 'sub1'});
+
+        const sub2BeforeSpy = vi.fn(() => undefined);
+        const sub2 = new (class extends BaseAgent {
+          protected override async *runAsyncImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'unexpected'}]},
+            });
+          }
+          protected override async *runLiveImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            yield* this.runAsyncImpl(ctx);
+          }
+        })({name: 'sub2', beforeAgentCallback: sub2BeforeSpy});
+        const sub2RunSpy = vi.spyOn(sub2, mode);
+
+        const seq = new SequentialAgent({
+          name: 'seqMidAbort',
+          subAgents: [sub1, sub2],
+        });
+        const ctx = new InvocationContext({
+          invocationId: 'inv-seq-mid-abort',
+          agent: seq,
+          session: createSession({
+            id: 'sess-seq-mid-abort',
+            appName: 'test-app',
+          }),
+          pluginManager: new PluginManager(),
+          abortSignal: controller.signal,
+        });
+
+        const events: Event[] = [];
+        for await (const event of seq[mode](ctx)) {
+          events.push(event);
+        }
+
+        expect(events).toHaveLength(0);
+        expect(sub2BeforeSpy).not.toHaveBeenCalled();
+        expect(sub2RunSpy).not.toHaveBeenCalled();
+        const spanNames = exporter.getFinishedSpans().map((span) => span.name);
+        expect(spanNames).not.toContain('invoke_agent sub2');
+        expect(spanNames).toEqual([
+          'invoke_agent sub1',
+          'invoke_agent seqMidAbort',
+        ]);
+      },
+    );
+
+    it('does not mutate LlmAgent sub-agent tools or instruction when runLive is pre-aborted or aborted during canonicalTools', async () => {
+      const preAbortedController = new AbortController();
+      preAbortedController.abort();
+
+      const preSub = new LlmAgent({
+        name: 'preAbortedLlm',
+        model: 'gemini-flash-latest',
+        instruction: 'Initial instruction.',
+      });
+      const preSeq = new SequentialAgent({
+        name: 'preAbortedSeq',
+        subAgents: [preSub],
+      });
+      const preCtx = new InvocationContext({
+        invocationId: 'inv-pre-aborted',
+        agent: preSeq,
+        session: createSession({id: 'sess-pre-aborted', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+        abortSignal: preAbortedController.signal,
+      });
+
+      const preEvents: Event[] = [];
+      for await (const event of preSeq.runLive(preCtx)) {
+        preEvents.push(event);
+      }
+
+      expect(preEvents).toHaveLength(0);
+      expect(preSub.tools).toHaveLength(0);
+      expect(preSub.instruction).toBe('Initial instruction.');
+
+      const midController = new AbortController();
+      class AbortingToolset extends BaseToolset {
+        override async getTools(): Promise<BaseTool[]> {
+          midController.abort();
+          return [];
+        }
+      }
+      const midSub = new LlmAgent({
+        name: 'midAbortedLlm',
+        model: 'gemini-flash-latest',
+        instruction: 'Base instruction.',
+        tools: [new AbortingToolset()],
+      });
+      const midSubLiveSpy = vi.spyOn(midSub, 'runLive');
+      const midSeq = new SequentialAgent({
+        name: 'midAbortedSeq',
+        subAgents: [midSub],
+      });
+      const midCtx = new InvocationContext({
+        invocationId: 'inv-mid-aborted',
+        agent: midSeq,
+        session: createSession({id: 'sess-mid-aborted', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+        abortSignal: midController.signal,
+      });
+
+      const midEvents: Event[] = [];
+      for await (const event of midSeq.runLive(midCtx)) {
+        midEvents.push(event);
+      }
+
+      expect(midEvents).toHaveLength(0);
+      expect(midSub.tools).toHaveLength(1);
+      expect(midSub.instruction).toBe('Base instruction.');
+      expect(midSubLiveSpy).not.toHaveBeenCalled();
     });
   });
 });
