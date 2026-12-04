@@ -627,6 +627,12 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(ASK_DATA_INSIGHTS_DESCRIPTION).toContain(
       'Answers questions about structured data in BigQuery tables using natural language.',
     );
+    expect(
+      askDataInsightsParameters.shape.user_query_with_context.description,
+    ).toContain("The user's original request");
+    expect(
+      askDataInsightsParameters.shape.user_query_with_context.description,
+    ).toContain('core intent');
     const parsed = askDataInsightsParameters.parse({
       project_id: 'my-project',
       user_query_with_context: 'How many orders were placed?',
@@ -637,6 +643,47 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(parsed.project_id).toBe('my-project');
     expect(parsed.table_references).toHaveLength(1);
   });
+
+  it.each([
+    {
+      label: 'applicationName with spaces',
+      settings: {applicationName: 'my agent'},
+      expected: 'Application name should not contain spaces.',
+    },
+    {
+      label: 'invalid computeProjectId',
+      settings: {computeProjectId: 'bad:proj'},
+      expected: /Invalid computeProjectId/,
+    },
+    {
+      label: 'invalid location',
+      settings: {location: 'bad loc'},
+      expected: /Invalid location/,
+    },
+  ])(
+    'returns ERROR before auth or fetch when plain settings has $label',
+    async ({settings, expected}) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
+
+      const result = await askDataInsights({
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+        settings,
+      });
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
 
   describe('extractDataResult', () => {
     it('extracts systemMessage.data.result when it contains a data array', () => {

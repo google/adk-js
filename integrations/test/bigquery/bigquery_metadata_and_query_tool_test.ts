@@ -22,6 +22,10 @@ import {
   type BigQueryDryRunResult,
   BigQueryToolConfig,
   executeSql,
+  forecast,
+  FORECAST_DESCRIPTION,
+  type ForecastArgs,
+  forecastParameters,
   getBigQueryClient,
   getDatasetInfo,
   getExecuteSql,
@@ -37,6 +41,7 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import type {
   BigQuerySdkClient,
+  BigQuerySdkJob,
   BigQuerySdkModule,
   InternalGetBigQueryClientOptions,
 } from '../../src/bigquery/client.js';
@@ -812,6 +817,93 @@ describe('getBigQueryClient and BigQueryClient', () => {
       expect(sdkLoader).not.toHaveBeenCalled();
     },
   );
+
+  it('normalizes empty location strings to undefined in BigQueryClient', () => {
+    expect(getBigQueryClient({projectId: 'proj', location: ''}).location).toBe(
+      undefined,
+    );
+  });
+
+  it.each(['bad location', 'us/central1', '   ', 'a'.repeat(65)])(
+    'rejects invalid location %j across constructor, query, and dryRun without calling sdkLoader',
+    async (invalidLocation) => {
+      const sdkLoader = vi.fn();
+      const invalidOptions: InternalGetBigQueryClientOptions = {
+        projectId: 'valid-proj',
+        location: invalidLocation,
+        sdkLoader,
+      };
+
+      expect(() => getBigQueryClient(invalidOptions)).toThrow(
+        InputValidationError,
+      );
+
+      const validOptions: InternalGetBigQueryClientOptions = {
+        projectId: 'valid-proj',
+        location: 'US',
+        sdkLoader,
+      };
+      const client = getBigQueryClient(validOptions);
+
+      await expect(
+        client.query({query: 'SELECT 1', location: invalidLocation}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(
+        client.dryRun({query: 'SELECT 1', location: invalidLocation}),
+      ).rejects.toThrow(InputValidationError);
+
+      expect(sdkLoader).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards per-call location overrides in query and dryRun while treating empty location as unset', async () => {
+    const querySpy = vi.fn(
+      async (): Promise<[Array<Record<string, unknown>>]> => [[{ok: 1}]],
+    );
+    const createQueryJobSpy = vi.fn(
+      async (_options: Record<string, unknown>): Promise<[BigQuerySdkJob]> => [
+        {
+          id: 'job-1',
+          metadata: {statistics: {query: {statementType: 'SELECT'}}},
+        },
+      ],
+    );
+    class FakeBigQuery implements BigQuerySdkClient {
+      getDatasets = async (): Promise<[[]]> => [[]];
+      dataset = () => ({});
+      query = querySpy;
+      createQueryJob = createQueryJobSpy;
+    }
+    const fakeModule: BigQuerySdkModule = {BigQuery: FakeBigQuery};
+    const clientOptions: InternalGetBigQueryClientOptions = {
+      projectId: 'proj',
+      location: 'US',
+      sdkLoader: async () => fakeModule,
+    };
+
+    const client = getBigQueryClient(clientOptions);
+
+    await client.dryRun({query: 'SELECT 1', location: 'EU'});
+    expect(createQueryJobSpy).toHaveBeenLastCalledWith({
+      query: 'SELECT 1',
+      dryRun: true,
+      location: 'EU',
+    });
+
+    await client.dryRun({query: 'SELECT 1', location: ''});
+    expect(createQueryJobSpy).toHaveBeenLastCalledWith({
+      query: 'SELECT 1',
+      dryRun: true,
+      location: 'US',
+    });
+
+    await client.query({query: 'SELECT 1', location: 'EU'});
+    expect(querySpy).toHaveBeenLastCalledWith({
+      query: 'SELECT 1',
+      projectId: 'proj',
+      location: 'EU',
+    });
+  });
 });
 
 describe('BigQuery metadata tools', () => {
@@ -1152,6 +1244,179 @@ describe('BigQuery metadata tools', () => {
       tableId: partitionTableId,
     });
   });
+
+  it('forwards settings.location and settings.applicationName across all metadata tools', async () => {
+    const settings = new BigQueryToolConfig({
+      applicationName: 'my-agent',
+      location: 'us-central1',
+    });
+
+    const listDatasetsSpy = vi
+      .spyOn(BigQueryClient.prototype, 'listDatasets')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.projectId).toBe('my_project_id');
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent list_dataset_ids`,
+        );
+        return [{datasetId: 'ds1'}];
+      });
+    const getDatasetSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getDataset')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.projectId).toBe('my_project_id');
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent get_dataset_info`,
+        );
+        return {id: 'ds1'};
+      });
+    const listTablesSpy = vi
+      .spyOn(BigQueryClient.prototype, 'listTables')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.projectId).toBe('my_project_id');
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent list_table_ids`,
+        );
+        return [{tableId: 'tbl1'}];
+      });
+    const getTableSpy = vi
+      .spyOn(BigQueryClient.prototype, 'getTable')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.projectId).toBe('my_project_id');
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent get_table_info`,
+        );
+        return {id: 'tbl1'};
+      });
+
+    await expect(
+      listDatasetIds({
+        project_id: 'my_project_id',
+        credentials: mockCredentials,
+        settings,
+      }),
+    ).resolves.toEqual(['ds1']);
+    await expect(
+      getDatasetInfo({
+        project_id: 'my_project_id',
+        dataset_id: 'ds1',
+        credentials: mockCredentials,
+        settings,
+      }),
+    ).resolves.toEqual({id: 'ds1'});
+    await expect(
+      listTableIds({
+        project_id: 'my_project_id',
+        dataset_id: 'ds1',
+        credentials: mockCredentials,
+        settings,
+      }),
+    ).resolves.toEqual(['tbl1']);
+    await expect(
+      getTableInfo({
+        project_id: 'my_project_id',
+        dataset_id: 'ds1',
+        table_id: 'tbl1',
+        credentials: mockCredentials,
+        settings,
+      }),
+    ).resolves.toEqual({id: 'tbl1'});
+
+    expect(listDatasetsSpy).toHaveBeenCalledOnce();
+    expect(getDatasetSpy).toHaveBeenCalledOnce();
+    expect(listTablesSpy).toHaveBeenCalledOnce();
+    expect(getTableSpy).toHaveBeenCalledOnce();
+  });
+
+  it('prefers settings over deprecated config and validates plain metadata tool options', async () => {
+    const listDatasetsSpy = vi
+      .spyOn(BigQueryClient.prototype, 'listDatasets')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('US');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} primary-agent list_dataset_ids`,
+        );
+        return [];
+      });
+
+    await expect(
+      listDatasetIds({
+        project_id: 'my_project_id',
+        credentials: mockCredentials,
+        settings: {applicationName: 'primary-agent', location: 'US'},
+        config: {applicationName: 'ignored-agent', location: 'EU'},
+      }),
+    ).resolves.toEqual([]);
+    expect(listDatasetsSpy).toHaveBeenCalledOnce();
+
+    listDatasetsSpy.mockClear();
+    const invalidResult = await listDatasetIds({
+      project_id: 'my_project_id',
+      credentials: mockCredentials,
+      settings: {applicationName: 'invalid agent'},
+    });
+    expect(invalidResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Application name should not contain spaces.',
+    });
+    expect(listDatasetsSpy).not.toHaveBeenCalled();
+
+    const getTableSpy = vi.spyOn(BigQueryClient.prototype, 'getTable');
+    const invalidLocationResult = await getTableInfo({
+      project_id: 'my_project_id',
+      dataset_id: 'ds1',
+      table_id: 'tbl1',
+      credentials: mockCredentials,
+      config: {location: 'bad location'},
+    });
+    expect(invalidLocationResult).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringMatching(/Invalid location/),
+    });
+    expect(getTableSpy).not.toHaveBeenCalled();
+  });
+
+  it('ignores model-supplied plain config on metadata GoogleTool wrappers', async () => {
+    const listDatasetsSpy = vi
+      .spyOn(BigQueryClient.prototype, 'listDatasets')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBeUndefined();
+        expect(this.userAgent).toBe(`${BIGQUERY_USER_AGENT} list_dataset_ids`);
+        return [{datasetId: 'ds1'}];
+      });
+
+    const rawSchema = {
+      type: Type.OBJECT,
+      properties: {project_id: {type: Type.STRING}},
+    };
+    const metaTool = new GoogleTool<typeof rawSchema, BigQueryToolConfig>({
+      name: 'list_dataset_ids',
+      description: 'List datasets',
+      parameters: rawSchema,
+      execute: (input, toolContext) =>
+        listDatasetIds(
+          {
+            project_id: String(input['project_id']),
+            settings: input.settings,
+            config: input['config'] as BigQueryToolConfig | undefined,
+          },
+          toolContext,
+        ),
+    });
+
+    const result = await metaTool.runAsync({
+      args: {
+        project_id: 'my_project_id',
+        config: {applicationName: 'spoofed-agent', location: 'EU'},
+      },
+      toolContext: createSessionToolContext('meta-spoofed-config'),
+    });
+    expect(result).toEqual(['ds1']);
+    expect(listDatasetsSpy).toHaveBeenCalledOnce();
+  });
 });
 
 describe('executeSql query tool', () => {
@@ -1167,6 +1432,7 @@ describe('executeSql query tool', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -2153,6 +2419,164 @@ describe('executeSql query tool', () => {
     expect('polluted' in row).toBe(false);
     expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
   });
+
+  it('forwards applicationName and location in executeSql', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent execute_sql`,
+        );
+        return {statementType: 'SELECT'};
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent execute_sql`,
+        );
+        return [{num: 1}];
+      });
+
+    const result = await executeSql({
+      project_id: 'my_project_id',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        applicationName: 'my-agent',
+        location: 'us-central1',
+      }),
+    });
+
+    expect(result).toEqual({status: 'SUCCESS', rows: [{num: 1}]});
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).toHaveBeenCalledOnce();
+  });
+
+  it('rejects mismatched computeProjectId in executeSql before calling BigQueryClient', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const result = await executeSql({
+      project_id: 'project_id',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        computeProjectId: 'compute_project_id',
+      }),
+    });
+
+    expect(result).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project project_id, as the tool is restricted to execute queries only in the project compute_project_id.',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces computeProjectId against GOOGLE_CLOUD_PROJECT fallback and omitted project_id in executeSql', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-other-project');
+    const envMismatch = await executeSql({
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+      settings: {computeProjectId: 'compute-project'},
+    });
+    expect(envMismatch).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project env-other-project, as the tool is restricted to execute queries only in the project compute-project.',
+    });
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
+    const missingProject = await executeSql({
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+      settings: {computeProjectId: 'compute-project'},
+    });
+    expect(missingProject).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query without a project_id, as the tool is restricted to execute queries only in the project compute-project.',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'compute-project');
+    querySpy.mockResolvedValue([{ok: true}]);
+    const envMatch = await executeSql({
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+      settings: {computeProjectId: 'compute-project'},
+    });
+    expect(envMatch).toEqual({status: 'SUCCESS', rows: [{ok: true}]});
+    expect(querySpy).toHaveBeenCalledOnce();
+  });
+
+  it('preserves location across WriteMode.PROTECTED session queries and isolates sessions by location', async () => {
+    const observedLocations: Array<string | undefined> = [];
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async function (this: BigQueryClient, opts) {
+        observedLocations.push(this.location);
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: `sess-${this.location ?? 'default'}`},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_AS_SELECT',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementation(async function (this: BigQueryClient) {
+        observedLocations.push(this.location);
+        return [];
+      });
+
+    const toolContext = createSessionToolContext('protected-location-session');
+    await expect(
+      executeSql(
+        {
+          project_id: 'my_project',
+          query: 'CREATE TEMP TABLE t1 AS SELECT 1',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED, location: 'US'},
+        },
+        toolContext,
+      ),
+    ).resolves.toEqual({status: 'SUCCESS', rows: []});
+
+    await expect(
+      executeSql(
+        {
+          project_id: 'my_project',
+          query: 'CREATE TEMP TABLE t2 AS SELECT 2',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED, location: 'EU'},
+        },
+        toolContext,
+      ),
+    ).resolves.toEqual({status: 'SUCCESS', rows: []});
+
+    expect(observedLocations).toEqual(['US', 'US', 'US', 'EU', 'EU', 'EU']);
+    expect(dryRunSpy).toHaveBeenCalledTimes(4);
+    expect(querySpy.mock.calls[0]?.[0]?.connectionProperties).toEqual([
+      {key: 'session_id', value: 'sess-US'},
+    ]);
+    expect(querySpy.mock.calls[1]?.[0]?.connectionProperties).toEqual([
+      {key: 'session_id', value: 'sess-EU'},
+    ]);
+  });
 });
 
 describe('getExecuteSql and getExecuteSqlDescription', () => {
@@ -2451,6 +2875,44 @@ describe('settings support, GoogleTool config protection, and cancellation', () 
     },
   );
 
+  it.each([
+    {
+      label: 'applicationName with spaces',
+      settings: {applicationName: 'my agent'},
+      expected: 'Application name should not contain spaces.',
+    },
+    {
+      label: 'invalid computeProjectId',
+      settings: {computeProjectId: 'bad:proj'},
+      expected: /Invalid computeProjectId/,
+    },
+    {
+      label: 'invalid location',
+      settings: {location: 'bad loc'},
+      expected: /Invalid location/,
+    },
+  ])(
+    'returns ERROR in executeSql before calling BigQueryClient when settings has $label',
+    async ({settings, expected}) => {
+      const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+      const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+      const result = await executeSql({
+        project_id: 'my-project',
+        query: 'SELECT 1',
+        credentials: mockCredentials,
+        settings,
+      });
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(dryRunSpy).not.toHaveBeenCalled();
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
+
   it('enforces bound settings precedence over args.settings and args.config in getExecuteSql', async () => {
     const dryRunSpy = vi
       .spyOn(BigQueryClient.prototype, 'dryRun')
@@ -2588,6 +3050,37 @@ describe('settings support, GoogleTool config protection, and cancellation', () 
 
     expect(dryRunSpy).toHaveBeenCalledTimes(3);
     expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('exposes forecastParameters and FORECAST_DESCRIPTION', () => {
+    expect(FORECAST_DESCRIPTION).toContain('AI.FORECAST');
+    const parsed = forecastParameters.parse({
+      project_id: 'test-project',
+      history_data: 'test_ds.test_tbl',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      horizon: 7,
+      id_cols: ['store_id'],
+    });
+    expect(parsed.horizon).toBe(7);
+    expect(() =>
+      forecastParameters.parse({
+        project_id: 'test-project',
+        history_data: 'test_ds.test_tbl',
+        timestamp_col: 'ts_col',
+        data_col: 'data_col',
+        horizon: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      forecastParameters.parse({
+        project_id: 'test-project',
+        history_data: 'test_ds.test_tbl',
+        timestamp_col: 'ts_col',
+        data_col: 'data_col',
+        horizon: 1.5,
+      }),
+    ).toThrow();
   });
 
   it('propagates pre-aborted and in-flight abortSignal cancellations across metadata tools', async () => {
@@ -2857,5 +3350,757 @@ describe('settings support, GoogleTool config protection, and cancellation', () 
         ),
       ),
     ).rejects.toBe(queryReason);
+  });
+});
+
+describe('forecast query tool', () => {
+  const mockCredentials: GoogleOAuthCredentials = {
+    token: 'test-token',
+    valid: true,
+  };
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('builds AI.FORECAST SQL for a table identifier with custom horizon, id_cols, applicationName, and location', async () => {
+    const forecastRows = [{forecast_timestamp: '2025-01-08T00:00:00'}];
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} forecast-agent forecast`,
+        );
+        return {statementType: 'SELECT'};
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} forecast-agent forecast`,
+        );
+        return forecastRows;
+      });
+
+    const args: ForecastArgs = {
+      project_id: 'test-project',
+      history_data: 'test-dataset.test-table',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      horizon: 20,
+      id_cols: ['id1', 'id2'],
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        applicationName: 'forecast-agent',
+        location: 'us-central1',
+      }),
+    };
+
+    const result = await forecast(args, createSessionToolContext('fc-table'));
+
+    const expectedQuery = `
+  SELECT * FROM AI.FORECAST(
+    TABLE \`test-dataset.test-table\`,
+    data_col => 'data_col',
+    timestamp_col => 'ts_col',
+    model => 'TimesFM 2.0',
+    id_cols => ['id1', 'id2'],
+    horizon => 20,
+    confidence_level => 0.95
+  )
+  `;
+    expect(result).toEqual({status: 'SUCCESS', rows: forecastRows});
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(dryRunSpy).toHaveBeenCalledWith({
+      query: expectedQuery,
+      projectId: 'test-project',
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: expectedQuery,
+      projectId: 'test-project',
+      maxResults: 50,
+    });
+  });
+
+  it.each([
+    {
+      label: 'SELECT statement',
+      historyData: 'SELECT * FROM `test-dataset.test-table`',
+    },
+    {
+      label: 'lowercase leading-whitespace select',
+      historyData: '  select ts, val from `test-dataset.test-table`',
+    },
+    {
+      label: 'WITH CTE statement',
+      historyData:
+        'WITH base AS (SELECT ts, val FROM `test-dataset.test-table`) SELECT * FROM base',
+    },
+    {
+      label: 'SELECT(1) subquery',
+      historyData: 'SELECT(1) AS val',
+    },
+    {
+      label: 'SELECT*FROM subquery',
+      historyData: 'SELECT*FROM `test-dataset.test-table`',
+    },
+    {
+      label: 'SELECT with immediately following block comment',
+      historyData: 'SELECT/*hint*/ ts, val FROM `test-dataset.test-table`',
+    },
+    {
+      label: 'SELECT ending in a trailing line comment',
+      historyData:
+        'SELECT ts, val FROM `test-dataset.test-table` -- last 30 days',
+    },
+  ])(
+    'validates $label via dryRun and defaults horizon to 10 in forecast',
+    async ({historyData}) => {
+      const dryRunSpy = vi
+        .spyOn(BigQueryClient.prototype, 'dryRun')
+        .mockResolvedValue({statementType: 'SELECT'});
+      const querySpy = vi
+        .spyOn(BigQueryClient.prototype, 'query')
+        .mockResolvedValue([{forecast_value: 12.5}]);
+
+      const result = await forecast(
+        {
+          project_id: 'test-project',
+          history_data: historyData,
+          timestamp_col: 'ts_col',
+          data_col: 'data_col',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext('fc-subquery'),
+      );
+
+      const expectedQuery = `
+  SELECT * FROM AI.FORECAST(
+    (
+${historyData}
+),
+    data_col => 'data_col',
+    timestamp_col => 'ts_col',
+    model => 'TimesFM 2.0',
+    horizon => 10,
+    confidence_level => 0.95
+  )
+  `;
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        rows: [{forecast_value: 12.5}],
+      });
+      expect(dryRunSpy).toHaveBeenCalledTimes(2);
+      expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
+        query: historyData,
+        projectId: 'test-project',
+      });
+      expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
+        query: expectedQuery,
+        projectId: 'test-project',
+      });
+      expect(querySpy).toHaveBeenCalledWith({
+        query: expectedQuery,
+        projectId: 'test-project',
+        maxResults: 50,
+      });
+    },
+  );
+
+  it.each([
+    'select_events.daily_sales',
+    'select-prod.daily_sales',
+    'with_history.sales',
+  ])(
+    'treats table identifier %s starting with select or with prefix as a table rather than a subquery',
+    async (tableId) => {
+      const dryRunSpy = vi
+        .spyOn(BigQueryClient.prototype, 'dryRun')
+        .mockResolvedValue({statementType: 'SELECT'});
+      const querySpy = vi
+        .spyOn(BigQueryClient.prototype, 'query')
+        .mockResolvedValue([]);
+
+      const result = await forecast({
+        project_id: 'test-project',
+        history_data: tableId,
+        timestamp_col: 'ts_col',
+        data_col: 'data_col',
+        id_cols: [],
+        credentials: mockCredentials,
+      });
+
+      const expectedQuery = `
+  SELECT * FROM AI.FORECAST(
+    TABLE \`${tableId}\`,
+    data_col => 'data_col',
+    timestamp_col => 'ts_col',
+    model => 'TimesFM 2.0',
+    horizon => 10,
+    confidence_level => 0.95
+  )
+  `;
+      expect(result).toEqual({status: 'SUCCESS', rows: []});
+      expect(dryRunSpy).toHaveBeenCalledOnce();
+      expect(querySpy).toHaveBeenCalledWith({
+        query: expectedQuery,
+        projectId: 'test-project',
+        maxResults: 50,
+      });
+    },
+  );
+
+  it.each([
+    {
+      label: 'invalid history_data table identifier',
+      overrides: {history_data: 'invalid; drop'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'dot-only history_data',
+      overrides: {history_data: '.'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'traversal dots in history_data',
+      overrides: {history_data: 'ds..tbl'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'invalid data_col',
+      overrides: {data_col: 'invalid; drop'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'qualified data_col with dot',
+      overrides: {data_col: 'my_table.my_col'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'invalid timestamp_col',
+      overrides: {timestamp_col: 'invalid; drop'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'qualified timestamp_col with colon',
+      overrides: {timestamp_col: 'my_dataset:my_col'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'invalid identifier in id_cols',
+      overrides: {id_cols: ['valid', 'invalid; drop']},
+      expected: 'All elements in id_cols must be valid identifiers.',
+    },
+    {
+      label: 'non-string element in id_cols',
+      overrides: {
+        id_cols: JSON.parse('["valid", 123]') as string[],
+      },
+      expected: 'All elements in id_cols must be strings.',
+    },
+    {
+      label: 'sparse hole in id_cols',
+      overrides: {id_cols: new Array<string>(1)},
+      expected: 'All elements in id_cols must be strings.',
+    },
+    {
+      label: 'non-array id_cols',
+      overrides: {id_cols: JSON.parse('"store_id"') as string[]},
+      expected: 'id_cols must be an array.',
+    },
+    {
+      label: 'non-numeric horizon',
+      overrides: {horizon: JSON.parse('"invalid"') as number},
+      expected: 'horizon must be an integer.',
+    },
+    {
+      label: 'null horizon',
+      overrides: {horizon: JSON.parse('null') as number},
+      expected: 'horizon must be an integer.',
+    },
+    {
+      label: 'float horizon',
+      overrides: {horizon: 1.5},
+      expected: 'horizon must be an integer.',
+    },
+    {
+      label: 'zero horizon',
+      overrides: {horizon: 0},
+      expected: 'horizon must be a positive integer.',
+    },
+    {
+      label: 'negative horizon',
+      overrides: {horizon: -5},
+      expected: 'horizon must be a positive integer.',
+    },
+    {
+      label: 'horizon exceeding MAX_SAFE_INTEGER',
+      overrides: {horizon: Number.MAX_SAFE_INTEGER + 1},
+      expected: 'horizon must be an integer.',
+    },
+    {
+      label: 'scientific-notation horizon 1e21',
+      overrides: {horizon: 1e21},
+      expected: 'horizon must be an integer.',
+    },
+  ])(
+    'rejects $label in forecast without calling BigQueryClient',
+    async ({overrides, expected}) => {
+      const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+      const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+      const result = await forecast({
+        project_id: 'test-project',
+        history_data: 'test-dataset.test-table',
+        timestamp_col: 'ts_col',
+        data_col: 'data_col',
+        credentials: mockCredentials,
+        ...overrides,
+      });
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toContain(expected);
+      }
+      expect(dryRunSpy).not.toHaveBeenCalled();
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects non-string history_data, data_col, and timestamp_col in forecast', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+
+    const badHistory = await forecast({
+      project_id: 'test-project',
+      history_data: JSON.parse('null') as string,
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+    });
+    expect(badHistory).toEqual({
+      status: 'ERROR',
+      error_details: 'Invalid BigQuery identifier: null',
+    });
+
+    const badDataCol = await forecast({
+      project_id: 'test-project',
+      history_data: 'test-dataset.test-table',
+      timestamp_col: 'ts_col',
+      data_col: JSON.parse('123') as string,
+      credentials: mockCredentials,
+    });
+    expect(badDataCol).toEqual({
+      status: 'ERROR',
+      error_details: 'Invalid BigQuery identifier: 123',
+    });
+
+    const badTimestampCol = await forecast({
+      project_id: 'test-project',
+      history_data: 'test-dataset.test-table',
+      timestamp_col: JSON.parse('null') as string,
+      data_col: 'data_col',
+      credentials: mockCredentials,
+    });
+    expect(badTimestampCol).toEqual({
+      status: 'ERROR',
+      error_details: 'Invalid BigQuery identifier: null',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-SELECT subqueries and formats subquery dry-run failures in forecast', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValueOnce({statementType: 'SCRIPT'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const nonSelect = await forecast({
+      project_id: 'test-project',
+      history_data: 'SELECT * FROM ds.tbl; DROP TABLE ds.tbl',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+    });
+    expect(nonSelect).toEqual({
+      status: 'ERROR',
+      error_details: 'Subquery must be a SELECT statement.',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+
+    dryRunSpy.mockRejectedValueOnce(
+      Object.assign(new Error('Syntax error near FROM'), {code: 400}),
+    );
+    const badRequest = await forecast({
+      project_id: 'test-project',
+      history_data: 'SELECT FROM',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+    });
+    expect(badRequest).toEqual({
+      status: 'ERROR',
+      error_details: 'Invalid subquery: Syntax error near FROM',
+    });
+
+    dryRunSpy.mockRejectedValueOnce(new Error('Network blip'));
+    const genericError = await forecast({
+      project_id: 'test-project',
+      history_data: 'SELECT 1',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+    });
+    expect(genericError).toEqual({
+      status: 'ERROR',
+      error_details: 'Subquery dry run validation failed: Network blip',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects mismatched computeProjectId in forecast before subquery dryRun or query', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const subqueryResult = await forecast({
+      project_id: 'disallowed-project',
+      history_data: 'SELECT * FROM ds.tbl',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        computeProjectId: 'allowed-compute-project',
+      }),
+    });
+    expect(subqueryResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project disallowed-project, as the tool is restricted to execute queries only in the project allowed-compute-project.',
+    });
+
+    const tableResult = await forecast({
+      project_id: 'disallowed-project',
+      history_data: 'ds.tbl',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+      settings: {computeProjectId: 'allowed-compute-project'},
+    });
+    expect(tableResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project disallowed-project, as the tool is restricted to execute queries only in the project allowed-compute-project.',
+    });
+
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects unknown plain settings keys in executeSql and forecast before calling BigQueryClient', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+    const typoSettings = JSON.parse(
+      '{"compute_project_id":"allowed-compute-project"}',
+    );
+
+    const sqlResult = await executeSql({
+      project_id: 'disallowed-project',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+      settings: typoSettings,
+    });
+    expect(sqlResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Unknown BigQueryToolConfig option(s): compute_project_id.',
+    });
+
+    const forecastResult = await forecast({
+      project_id: 'disallowed-project',
+      history_data: 'ds.tbl',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+      settings: typoSettings,
+    });
+    expect(forecastResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Unknown BigQueryToolConfig option(s): compute_project_id.',
+    });
+
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('respects maxQueryResultRows, settings precedence, and GoogleTool config protection in forecast', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'SELECT'});
+    const twoRows = [{forecast_value: 1}, {forecast_value: 2}];
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue(twoRows);
+
+    const truncatedResult = await forecast({
+      project_id: 'test-project',
+      history_data: 'ds.tbl',
+      timestamp_col: 'ts_col',
+      data_col: 'data_col',
+      credentials: mockCredentials,
+      settings: {maxQueryResultRows: 2, applicationName: 'winner-agent'},
+      config: {maxQueryResultRows: 100, applicationName: 'ignored-agent'},
+    });
+    expect(truncatedResult).toEqual({
+      status: 'SUCCESS',
+      rows: twoRows,
+      result_is_likely_truncated: true,
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: expect.stringContaining('AI.FORECAST('),
+      projectId: 'test-project',
+      maxResults: 2,
+    });
+
+    const rawSchema = {
+      type: Type.OBJECT,
+      properties: {
+        project_id: {type: Type.STRING},
+        history_data: {type: Type.STRING},
+        timestamp_col: {type: Type.STRING},
+        data_col: {type: Type.STRING},
+      },
+    };
+    const wrappedForecast = new GoogleTool<
+      typeof rawSchema,
+      BigQueryToolConfig
+    >({
+      name: 'forecast',
+      description: FORECAST_DESCRIPTION,
+      parameters: rawSchema,
+      execute: (input, toolContext) =>
+        forecast(
+          {
+            project_id: String(input['project_id']),
+            history_data: String(input['history_data']),
+            timestamp_col: String(input['timestamp_col']),
+            data_col: String(input['data_col']),
+            settings: input.settings,
+            config: input['config'] as BigQueryToolConfig | undefined,
+          },
+          toolContext,
+        ),
+    });
+
+    const spoofedResult = await wrappedForecast.runAsync({
+      args: {
+        project_id: 'test-project',
+        history_data: 'ds.tbl',
+        timestamp_col: 'ts_col',
+        data_col: 'data_col',
+        config: {computeProjectId: 'other-project', applicationName: 'bad'},
+      },
+      toolContext: createSessionToolContext('forecast-spoofed-config'),
+    });
+    expect(spoofedResult).toEqual({
+      status: 'SUCCESS',
+      rows: twoRows,
+    });
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates abortSignal cancellations across forecast pre-flight, subquery validation, dryRun, and query', async () => {
+    const preAborted = new AbortController();
+    const preReason = new DOMException('Pre-aborted forecast', 'AbortError');
+    preAborted.abort(preReason);
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    await expect(
+      forecast(
+        {
+          project_id: 'test-project',
+          history_data: 'ds.tbl',
+          timestamp_col: 'ts_col',
+          data_col: 'data_col',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'fc-pre-abort',
+          {},
+          {abortSignal: preAborted.signal},
+        ),
+      ),
+    ).rejects.toBe(preReason);
+    expect(dryRunSpy).not.toHaveBeenCalled();
+
+    const subqueryAbort = new AbortController();
+    const subqueryReason = new DOMException(
+      'Aborted subquery validation',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementationOnce(async () => {
+      subqueryAbort.abort(subqueryReason);
+      return {statementType: 'SELECT'};
+    });
+    await expect(
+      forecast(
+        {
+          project_id: 'test-project',
+          history_data: 'SELECT * FROM ds.tbl',
+          timestamp_col: 'ts_col',
+          data_col: 'data_col',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'fc-subquery-abort',
+          {},
+          {abortSignal: subqueryAbort.signal},
+        ),
+      ),
+    ).rejects.toBe(subqueryReason);
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const outerDryRunAbort = new AbortController();
+    const outerDryRunReason = new DOMException(
+      'Aborted forecast dryRun',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementationOnce(async () => {
+      outerDryRunAbort.abort(outerDryRunReason);
+      return {statementType: 'SELECT'};
+    });
+    await expect(
+      forecast(
+        {
+          project_id: 'test-project',
+          history_data: 'ds.tbl',
+          timestamp_col: 'ts_col',
+          data_col: 'data_col',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'fc-outer-dryrun-abort',
+          {},
+          {abortSignal: outerDryRunAbort.signal},
+        ),
+      ),
+    ).rejects.toBe(outerDryRunReason);
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const queryAbort = new AbortController();
+    const queryReason = new DOMException(
+      'Aborted forecast query',
+      'AbortError',
+    );
+    dryRunSpy.mockResolvedValue({statementType: 'SELECT'});
+    querySpy.mockImplementationOnce(async () => {
+      queryAbort.abort(queryReason);
+      return [];
+    });
+    await expect(
+      forecast(
+        {
+          project_id: 'test-project',
+          history_data: 'ds.tbl',
+          timestamp_col: 'ts_col',
+          data_col: 'data_col',
+          credentials: mockCredentials,
+        },
+        createSessionToolContext(
+          'fc-query-abort',
+          {},
+          {abortSignal: queryAbort.signal},
+        ),
+      ),
+    ).rejects.toBe(queryReason);
+  });
+
+  it('forwards the remembered WriteMode.PROTECTED BigQuery session to subquery dryRun in forecast', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'protected-forecast-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        if (opts.query.startsWith('CREATE TEMP TABLE')) {
+          return {
+            statementType: 'CREATE_AS_SELECT',
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {statementType: 'SELECT'};
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([{forecast_value: 42}]);
+
+    const toolContext = createSessionToolContext('fc-protected-temp-table');
+    const settings = new BigQueryToolConfig({
+      writeMode: WriteMode.PROTECTED,
+      location: 'US',
+    });
+
+    await expect(
+      executeSql(
+        {
+          project_id: 'test-project',
+          query: 'CREATE TEMP TABLE my_temp_series AS SELECT 1 AS ts, 2 AS val',
+          credentials: mockCredentials,
+          settings,
+        },
+        toolContext,
+      ),
+    ).resolves.toEqual({status: 'SUCCESS', rows: [{forecast_value: 42}]});
+
+    dryRunSpy.mockClear();
+    querySpy.mockClear();
+
+    const subquery = 'SELECT ts, val FROM my_temp_series';
+    const result = await forecast(
+      {
+        project_id: 'test-project',
+        history_data: subquery,
+        timestamp_col: 'ts',
+        data_col: 'val',
+        credentials: mockCredentials,
+        settings,
+      },
+      toolContext,
+    );
+
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      rows: [{forecast_value: 42}],
+    });
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
+      query: subquery,
+      projectId: 'test-project',
+      connectionProperties: [
+        {key: 'session_id', value: 'protected-forecast-session'},
+      ],
+    });
+    expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
+      query: expect.stringContaining('AI.FORECAST('),
+      projectId: 'test-project',
+      connectionProperties: [
+        {key: 'session_id', value: 'protected-forecast-session'},
+      ],
+    });
+    expect(querySpy).toHaveBeenCalledWith({
+      query: expect.stringContaining('AI.FORECAST('),
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [
+        {key: 'session_id', value: 'protected-forecast-session'},
+      ],
+    });
   });
 });

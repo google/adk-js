@@ -12,6 +12,7 @@ import {
   type GoogleCredentials,
   GoogleOAuthCredentialsImpl,
   type GoogleOAuthCredentialsOptions,
+  InputValidationError,
   internalStateKey,
   isGoogleAuthClient,
 } from '@google/adk';
@@ -233,6 +234,16 @@ export interface BigQueryCredentialsConfigOptions extends Omit<
   scopes?: readonly string[];
 }
 
+const ALLOWED_BIGQUERY_CREDENTIALS_CONFIG_KEYS: ReadonlySet<string> = new Set(
+  Object.keys({
+    credentials: undefined,
+    externalAccessTokenKey: undefined,
+    clientId: undefined,
+    clientSecret: undefined,
+    scopes: undefined,
+  } satisfies Record<keyof BigQueryCredentialsConfigOptions, undefined>),
+);
+
 const BIGQUERY_CREDENTIALS_CONFIG_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.bigQueryCredentialsConfig',
 );
@@ -348,6 +359,23 @@ export class BigQueryCredentialsConfig extends BaseGoogleCredentialsConfigBase {
   override scopes: string[];
 
   constructor(options: BigQueryCredentialsConfigOptions = {}) {
+    if (
+      typeof options !== 'object' ||
+      options === null ||
+      Array.isArray(options)
+    ) {
+      throw new TypeError(
+        'BigQueryCredentialsConfig options must be a plain object.',
+      );
+    }
+    const unknownKeys = Object.keys(options).filter(
+      (key) => !ALLOWED_BIGQUERY_CREDENTIALS_CONFIG_KEYS.has(key),
+    );
+    if (unknownKeys.length > 0) {
+      throw new InputValidationError(
+        `Unknown BigQueryCredentialsConfig option(s): ${unknownKeys.join(', ')}.`,
+      );
+    }
     const baseOptions = buildBaseCredentialsConfigOptions(options);
     super(baseOptions);
 

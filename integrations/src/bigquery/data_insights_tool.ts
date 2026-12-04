@@ -24,8 +24,9 @@ import {
 import {
   type BigQueryToolConfig,
   type BigQueryToolConfigOptions,
+  DEFAULT_MAX_QUERY_RESULT_ROWS,
   resolveMaxQueryResultRows,
-  resolveToolSettings,
+  resolveValidatedBigQueryConfig,
 } from './config.js';
 import {
   type BigQueryToolErrorResult,
@@ -64,7 +65,7 @@ export const askDataInsightsParameters = z.object({
   user_query_with_context: z
     .string()
     .describe(
-      "The user's question enriched with relevant context from conversation history.",
+      "The user's original request, enriched with relevant context from the conversation history. The user's core intent should be preserved, but context should be added to resolve ambiguities in follow-up questions.",
     ),
   table_references: z
     .array(
@@ -90,7 +91,9 @@ export interface AskDataInsightsArgs {
   project_id?: string;
 
   /**
-   * The user's request enriched with relevant context from conversation history.
+   * The user's original request, enriched with relevant context from the
+   * conversation history. The user's core intent should be preserved, while
+   * adding context to resolve ambiguities in follow-up questions.
    */
   user_query_with_context: string;
 
@@ -481,10 +484,9 @@ export async function askDataInsights(
   const signal = toolContext?.abortSignal;
   try {
     throwIfAborted(signal);
-    const resolvedSettings = resolveToolSettings(args);
-    const maxQueryResultRows = resolveMaxQueryResultRows(
-      resolvedSettings?.maxQueryResultRows,
-    );
+    const validatedSettings = resolveValidatedBigQueryConfig(args);
+    const maxQueryResultRows =
+      validatedSettings?.maxQueryResultRows ?? DEFAULT_MAX_QUERY_RESULT_ROWS;
     if (args.project_id !== undefined && typeof args.project_id !== 'string') {
       assertSafeGcpProjectId(args.project_id, 'project_id');
     }

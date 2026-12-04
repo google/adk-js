@@ -498,6 +498,71 @@ describe('BigQueryCredentialsConfig', () => {
     expect(normalized.valid).toBe(true);
     expect(requestCredential).not.toHaveBeenCalled();
   });
+
+  it('throws InputValidationError when unknown option keys are provided to BigQueryCredentialsConfig', () => {
+    const invalidInputs: unknown[] = [
+      {
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        nonExistentField: 'some value',
+      },
+      {
+        client_id: 'test-client-id',
+        client_secret: 'test-client-secret',
+      },
+      {
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        tokenCacheKey: '__adk_internal_custom',
+      },
+      {
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+        nonExistentField: undefined,
+      },
+      JSON.parse(
+        '{"clientId":"test-client-id","clientSecret":"test-client-secret","__proto__":{"polluted":true}}',
+      ),
+      JSON.parse(
+        '{"clientId":"test-client-id","clientSecret":"test-client-secret","constructor":{}}',
+      ),
+      JSON.parse(
+        '{"clientId":"test-client-id","clientSecret":"test-client-secret","prototype":{}}',
+      ),
+    ];
+
+    for (const input of invalidInputs) {
+      expect(() =>
+        Reflect.construct(BigQueryCredentialsConfig, [input]),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        Reflect.construct(BigQueryCredentialsConfig, [input]),
+      ).toThrow(/Unknown BigQueryCredentialsConfig option\(s\):/);
+    }
+  });
+
+  it('throws TypeError when BigQueryCredentialsConfig receives non-object options', () => {
+    expect(() => Reflect.construct(BigQueryCredentialsConfig, [null])).toThrow(
+      TypeError,
+    );
+    expect(() => Reflect.construct(BigQueryCredentialsConfig, [[]])).toThrow(
+      TypeError,
+    );
+  });
+
+  it('allows known optional BigQueryCredentialsConfig keys with undefined values', () => {
+    const config = new BigQueryCredentialsConfig({
+      credentials: undefined,
+      externalAccessTokenKey: undefined,
+      clientId: 'test-client-id',
+      clientSecret: 'test-client-secret',
+      scopes: undefined,
+    });
+
+    expect(config.clientId).toBe('test-client-id');
+    expect(config.clientSecret).toBe('test-client-secret');
+    expect(config.scopes).toEqual([...BIGQUERY_SCOPES]);
+  });
 });
 
 describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {

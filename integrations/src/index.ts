@@ -77,8 +77,11 @@ export type {
   ListTableIdsArgs,
 } from './bigquery/metadata_tool.js';
 export {
+  FORECAST_DESCRIPTION,
   executeSql,
   executeSqlParameters,
+  forecast,
+  forecastParameters,
   getExecuteSql,
   getExecuteSqlDescription,
 } from './bigquery/query_tool.js';
@@ -86,6 +89,7 @@ export type {
   ExecuteSqlArgs,
   ExecuteSqlResult,
   ExecuteSqlSuccessResult,
+  ForecastArgs,
 } from './bigquery/query_tool.js';
 export type {BigQueryToolErrorResult} from './bigquery/tool_error.js';
 export {

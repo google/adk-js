@@ -10,7 +10,7 @@
  *
  * An `LlmAgent` equipped with `BigQueryToolset` from `@google/adk-integrations`
  * and a custom `GoogleTool` from `@google/adk` for inspecting BigQuery datasets
- * and tables and running SQL queries with configured write modes.
+ * and tables, running SQL queries, and forecasting time series.
  *
  * Prerequisites:
  *   npm install @google-cloud/bigquery
@@ -42,6 +42,7 @@ export const credentialsConfig = new BigQueryCredentialsConfig({
 export const toolConfig = new BigQueryToolConfig({
   writeMode: WriteMode.BLOCKED,
   maxQueryResultRows: 50,
+  applicationName: 'bigquery-data-assistant',
 });
 
 export const bigQueryToolset = new BigQueryToolset({
@@ -53,6 +54,7 @@ export const bigQueryToolset = new BigQueryToolset({
     'list_table_ids',
     'get_table_info',
     'execute_sql',
+    'forecast',
     'ask_data_insights',
   ],
 });
@@ -79,9 +81,10 @@ export const rootAgent = new LlmAgent({
   name: 'bigqueryDataAssistant',
   model: 'gemini-flash-latest',
   description:
-    'Explores BigQuery datasets and tables and runs SQL queries using BigQueryToolset.',
+    'Explores BigQuery datasets and tables, runs SQL queries, and forecasts time series using BigQueryToolset.',
   instruction:
     'You are a BigQuery data assistant. Use the BigQuery metadata tools to ' +
-    'inspect datasets and tables before running SQL queries with execute_sql.',
+    'inspect datasets and tables before running SQL queries with execute_sql or ' +
+    'forecasting time series with forecast.',
   tools: [bigQueryToolset, summarizeBigQueryTargetTool],
 });
