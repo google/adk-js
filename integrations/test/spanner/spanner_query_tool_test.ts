@@ -122,6 +122,7 @@ function setupFakeQuerySdk(options: {
     },
   };
 
+  const sdkLoaderSpy = vi.fn(async () => fakeModule);
   vi.spyOn(SpannerClient.prototype, 'withDatabase').mockImplementation(
     function (this: SpannerClient, target, fn) {
       capturedProjectIds.push(this.projectId);
@@ -131,7 +132,7 @@ function setupFakeQuerySdk(options: {
           credentials: this.credentials,
           userAgent: this.userAgent,
         },
-        async () => fakeModule,
+        sdkLoaderSpy,
       );
       return realWithDatabase.call(clientWithFakeSdk, target, fn);
     },
@@ -140,6 +141,7 @@ function setupFakeQuerySdk(options: {
   return {
     capturedProjectIds,
     capturedRequests,
+    sdkLoaderSpy,
     streamDestroySpy,
     closeDatabaseSpy,
     closeClientSpy,
@@ -515,5 +517,80 @@ describe('executeSpannerSql and getExecuteSpannerSqlDescription', () => {
       status: 'ERROR',
       error_details: 'cyclic non-cancel error',
     });
+  });
+
+  it('returns ERROR without loading @google-cloud/spanner for invalid project_id, instance_id, and database_id', async () => {
+    const {sdkLoaderSpy} = setupFakeQuerySdk({rows: [[1]]});
+
+    const badProjectRes = await executeSpannerSql({
+      project_id: '../evil',
+      instance_id: 'test-instance',
+      database_id: 'test-database',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+    });
+    expect(badProjectRes).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringContaining('Invalid projectId'),
+    });
+
+    const badInstanceRes = await executeSpannerSql({
+      project_id: 'test-gcp-project',
+      instance_id: 'projects/p/instances/i',
+      database_id: 'test-database',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+    });
+    expect(badInstanceRes).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringContaining('Invalid instanceId'),
+    });
+
+    const badDatabaseRes = await executeSpannerSql({
+      project_id: 'test-gcp-project',
+      instance_id: 'test-instance',
+      database_id: 'db.dot',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+    });
+    expect(badDatabaseRes).toEqual({
+      status: 'ERROR',
+      error_details: expect.stringContaining('Invalid databaseId'),
+    });
+
+    const emptyDatabaseRes = await executeSpannerSql({
+      project_id: 'test-gcp-project',
+      instance_id: 'test-instance',
+      database_id: '',
+      query: 'SELECT 1',
+      credentials: mockCredentials,
+    });
+    expect(emptyDatabaseRes).toEqual({
+      status: 'ERROR',
+      error_details: 'databaseId must be a non-empty string.',
+    });
+
+    expect(sdkLoaderSpy).not.toHaveBeenCalled();
+  });
+
+  it('rethrows pre-aborted AbortSignal even when resource IDs are invalid', async () => {
+    const {sdkLoaderSpy} = setupFakeQuerySdk({rows: [[1]]});
+    const controller = new AbortController();
+    const abortReason = new DOMException('Cancelled early', 'AbortError');
+    controller.abort(abortReason);
+
+    await expect(
+      executeSpannerSql(
+        {
+          project_id: '../evil',
+          instance_id: '../bad',
+          database_id: '../bad',
+          query: 'SELECT 1',
+          credentials: mockCredentials,
+        },
+        createMockToolContext(controller.signal),
+      ),
+    ).rejects.toBe(abortReason);
+    expect(sdkLoaderSpy).not.toHaveBeenCalled();
   });
 });

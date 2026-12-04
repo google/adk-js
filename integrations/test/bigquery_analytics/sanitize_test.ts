@@ -1780,4 +1780,952 @@ describe('sanitizer bounds and fallbacks', () => {
       });
     }
   });
+
+  it('redacts & query parameters on unquoted http(s) URLs for temp: and __adk_internal_ keys while preserving non-URL & pairs', () => {
+    for (const [input, secret, expected] of [
+      [
+        'temp:oauth_callback=https://example.com/cb?state=abc&code=TEMP-HTTPS-SECRET',
+        'TEMP-HTTPS-SECRET',
+        'temp:oauth_callback=[REDACTED]',
+      ],
+      [
+        'temp:oauth_callback=http://example.com/cb?state=abc&code=TEMP-HTTP-SECRET&scope=read',
+        'TEMP-HTTP-SECRET',
+        'temp:oauth_callback=[REDACTED]',
+      ],
+      [
+        'temp:oauth_callback=HTTPS://example.com/cb?state=abc&code=TEMP-UPPER-SECRET',
+        'TEMP-UPPER-SECRET',
+        'temp:oauth_callback=[REDACTED]',
+      ],
+      [
+        '__adk_internal_oauth_uri=https://example.com/cb?state=abc&code=INTERNAL-HTTPS-SECRET',
+        'INTERNAL-HTTPS-SECRET',
+        '__adk_internal_oauth_uri=[REDACTED]',
+      ],
+      [
+        'user:__adk_internal_oauth_uri=https://example.com/cb?state=abc&code=USER-INTERNAL-SECRET',
+        'USER-INTERNAL-SECRET',
+        'user:__adk_internal_oauth_uri=[REDACTED]',
+      ],
+      [
+        'app:__adk_internal_oauth_uri: https://example.com/cb?state=abc&code=APP-INTERNAL-SECRET',
+        'APP-INTERNAL-SECRET',
+        'app:__adk_internal_oauth_uri: [REDACTED]',
+      ],
+      [
+        'temp:__adk_internal_oauth_uri=https://example.com/cb?state=abc&code=TEMP-INTERNAL-URL-SECRET',
+        'TEMP-INTERNAL-URL-SECRET',
+        'temp:__adk_internal_oauth_uri=[REDACTED]',
+      ],
+      [
+        '"temp:oauth_callback"=https://example.com/cb?state=abc&code=QUOTED-TEMP-SECRET',
+        'QUOTED-TEMP-SECRET',
+        '"temp:oauth_callback"=[REDACTED]',
+      ],
+      [
+        "'__adk_internal_oauth_uri'=https://example.com/cb?state=abc&code=SQUOTED-INTERNAL-SECRET",
+        'SQUOTED-INTERNAL-SECRET',
+        "'__adk_internal_oauth_uri'=[REDACTED]",
+      ],
+      [
+        'temp:oauth_callback=https://example.com/cb?state=abc&code=TRAILING-SECRET next=ok',
+        'TRAILING-SECRET',
+        'temp:oauth_callback=[REDACTED] next=ok',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result.isTruncated).toBe(true);
+      expect(result.text).not.toContain(secret);
+      expect(result.text).toBe(expected);
+    }
+
+    const tempJson = sanitizeSensitiveText({
+      text: '{"msg":"temp:oauth_callback=https://example.com/cb?state=abc&code=JSON-TEMP-SECRET","ok":true}',
+      maxLen: -1,
+    });
+    expect(tempJson.isTruncated).toBe(true);
+    expect(tempJson.text).not.toContain('JSON-TEMP-SECRET');
+    expect(pythonJsonLoads(tempJson.text).value).toEqual({
+      msg: 'temp:oauth_callback=[REDACTED]',
+      ok: true,
+    });
+
+    const internalJson = sanitizeSensitiveText({
+      text: '{"msg":"__adk_internal_oauth_uri=https://example.com/cb?state=abc&code=JSON-INT-SECRET","ok":true}',
+      maxLen: -1,
+    });
+    expect(internalJson.isTruncated).toBe(true);
+    expect(internalJson.text).not.toContain('JSON-INT-SECRET');
+    expect(pythonJsonLoads(internalJson.text).value).toEqual({
+      msg: '__adk_internal_oauth_uri=[REDACTED]',
+      ok: true,
+    });
+
+    for (const [input, expected] of [
+      ['temp:k=v&safe=1', 'temp:k=[REDACTED]&safe=1'],
+      ['__adk_internal_k=v&safe=1', '__adk_internal_k=[REDACTED]&safe=1'],
+      [
+        'user:__adk_internal_k=v&safe=1',
+        'user:__adk_internal_k=[REDACTED]&safe=1',
+      ],
+      [
+        'temp:k=prefix-https://example.com/cb?a=1&safe=1',
+        'temp:k=[REDACTED]&safe=1',
+      ],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    for (const safe of [
+      'temp:k=[REDACTED]',
+      'temp:k=[REDACTED]&safe=1',
+      '__adk_internal_k=[REDACTED]&safe=1',
+    ]) {
+      expect(sanitizeSensitiveText({text: safe, maxLen: -1})).toEqual({
+        text: safe,
+        isTruncated: false,
+      });
+    }
+  });
+
+  it('fails closed on truncated leading-comma multi-line containers while keeping non-comma next lines bounded', () => {
+    for (const [input, leakedFragment] of [
+      [
+        'additionalHeaders={"X-Header-1": "HDR-1"\n  , "X-Header-2": "HDR-2"',
+        'HDR-2',
+      ],
+      [
+        'additionalHeaders={"X-Header-1": "HDR-1"\n, "X-Header-2": "HDR-2"',
+        'HDR-2',
+      ],
+      [
+        'additionalHeaders={"X-Header-1": "HDR-1"\r\n\t, "X-Header-2": "HDR-2"',
+        'HDR-2',
+      ],
+      ['additionalHeaders=["HDR-1"\r\n\t, "HDR-2"', 'HDR-2'],
+      [
+        'additionalHeaders={"X-Header-1": "HDR-1"\r  , "X-Header-2": "HDR-2"',
+        'HDR-2',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: 'additionalHeaders=[REDACTED]',
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(leakedFragment);
+    }
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'additionalHeaders={"X-Header-1": "HDR-1"\n  safe=ok',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additionalHeaders=[REDACTED]\n  safe=ok',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'additionalHeaders={"X-Header-1": "HDR-1"\n\n  , "X-Header-2": "HDR-2"',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additionalHeaders=[REDACTED]\n\n  , "X-Header-2": "HDR-2"',
+      isTruncated: true,
+    });
+  });
+
+  it('redacts & query parameters on temp:-prefixed auth_response_uri values across HTTP and custom schemes', () => {
+    for (const [input, secret, expected] of [
+      [
+        'temp:auth_response_uri=https://example.com/cb?state=abc&code=TEMP-AUTH-URI-SECRET',
+        'TEMP-AUTH-URI-SECRET',
+        'temp:auth_response_uri=[REDACTED]',
+      ],
+      [
+        'temp:authResponseUri=myapp://cb?state=abc&code=TEMP-CUSTOM-SCHEME-SECRET',
+        'TEMP-CUSTOM-SCHEME-SECRET',
+        'temp:authResponseUri=[REDACTED]',
+      ],
+      [
+        '"temp:auth_response_uri"=myapp://cb?state=abc&code=QUOTED-TEMP-URI-SECRET',
+        'QUOTED-TEMP-URI-SECRET',
+        '"temp:auth_response_uri"=[REDACTED]',
+      ],
+      [
+        'temp:auth_response_uri=https://example.com/cb?state=abc&code=TRAILING-URI-SECRET next=ok',
+        'TRAILING-URI-SECRET',
+        'temp:auth_response_uri=[REDACTED] next=ok',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result.isTruncated).toBe(true);
+      expect(result.text).not.toContain(secret);
+      expect(result.text).toBe(expected);
+    }
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'temp:auth_response_uri_custom=v&safe=1',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'temp:auth_response_uri_custom=[REDACTED]&safe=1',
+      isTruncated: true,
+    });
+  });
+
+  it('redacts & query parameters when temp or internal keys end in an auth_response_uri segment', () => {
+    for (const [input, secret, expected] of [
+      [
+        'temp:x:auth_response_uri=myapp://cb?state=a&code=SECRET1',
+        'SECRET1',
+        'temp:x:auth_response_uri=[REDACTED]',
+      ],
+      [
+        'temp:foo.auth_response_uri=myapp://cb?state=a&code=SECRET2',
+        'SECRET2',
+        'temp:foo.auth_response_uri=[REDACTED]',
+      ],
+      [
+        'temp:a/auth_response_uri=myapp://cb?state=a&code=SECRET3',
+        'SECRET3',
+        'temp:a/auth_response_uri=[REDACTED]',
+      ],
+      [
+        'temp:x:authResponseUri=/relative/cb?state=a&code=SECRET4',
+        'SECRET4',
+        'temp:x:authResponseUri=[REDACTED]',
+      ],
+      [
+        '__adk_internal_x.auth_response_uri=myapp://cb?state=a&code=SECRET5',
+        'SECRET5',
+        '__adk_internal_x.auth_response_uri=[REDACTED]',
+      ],
+      [
+        'user:__adk_internal_x:auth_response_uri=myapp://cb?state=a&code=SECRET6',
+        'SECRET6',
+        'user:__adk_internal_x:auth_response_uri=[REDACTED]',
+      ],
+      [
+        'x temp:a:b:auth_response_uri: myapp://cb?state=a&code=SECRET7',
+        'SECRET7',
+        'x temp:a:b:auth_response_uri: [REDACTED]',
+      ],
+      [
+        "'temp:x.auth_response_uri'=myapp://cb?state=a&code=SECRET8",
+        'SECRET8',
+        "'temp:x.auth_response_uri'=[REDACTED]",
+      ],
+      [
+        '"temp:x.auth_response_uri"=myapp://cb?state=a&code=SECRET9',
+        'SECRET9',
+        '"temp:x.auth_response_uri"=[REDACTED]',
+      ],
+      [
+        'temp:x:auth_response_uri=myapp://cb?state=a&code=SECRET10 next=ok',
+        'SECRET10',
+        'temp:x:auth_response_uri=[REDACTED] next=ok',
+      ],
+      [
+        'temp:x:auth_response_uri=[REDACTED]&code=SECRET11',
+        'SECRET11',
+        'temp:x:auth_response_uri=[REDACTED]',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result.isTruncated).toBe(true);
+      expect(result.text).not.toContain(secret);
+      expect(result.text).toBe(expected);
+    }
+
+    const jsonResult = sanitizeSensitiveText({
+      text: '{"msg":"temp:x:auth_response_uri=myapp://cb?state=a&code=JSON-SEGMENT-SECRET","ok":true}',
+      maxLen: -1,
+    });
+    expect(jsonResult.isTruncated).toBe(true);
+    expect(jsonResult.text).not.toContain('JSON-SEGMENT-SECRET');
+    expect(pythonJsonLoads(jsonResult.text).value).toEqual({
+      msg: 'temp:x:auth_response_uri=[REDACTED]',
+      ok: true,
+    });
+
+    for (const [input, expected] of [
+      [
+        'temp:x:not_auth_response_uri=v&safe=1',
+        'temp:x:not_auth_response_uri=[REDACTED]&safe=1',
+      ],
+      [
+        'temp:x:auth_response_uri_custom=v&safe=1',
+        'temp:x:auth_response_uri_custom=[REDACTED]&safe=1',
+      ],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'temp:x:auth_response_uri=[REDACTED]',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'temp:x:auth_response_uri=[REDACTED]',
+      isTruncated: false,
+    });
+
+    const started = performance.now();
+    const wideResult = sanitizeSensitiveText({
+      text: `temp:x:auth_response_uri=${'a&b'.repeat(5_000)}`,
+      maxLen: -1,
+    });
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(wideResult).toEqual({
+      text: 'temp:x:auth_response_uri=[REDACTED]',
+      isTruncated: true,
+    });
+  });
+
+  it('scans sensitive key-value pairs in one pass so inner keys with escaped or mismatched quotes cannot split outer values', () => {
+    for (const [input, expected] of [
+      [
+        'Failed to save: {"token": "temp:k=\\" SECRET_TAIL", "ok": true}',
+        'Failed to save: {"token": "[REDACTED]", "ok": true}',
+      ],
+      [
+        'additional_headers={"a": "temp:x=\\"}", "b": "SECRET"}',
+        'additional_headers=[REDACTED]',
+      ],
+      ["api_key='prefix temp:k=\\' SECRET_TAIL'", "api_key='[REDACTED]'"],
+      ['token="prefix temp:k=\'val" safe=ok', 'token="[REDACTED]" safe=ok'],
+      [
+        'Failed to save: {"token": "__adk_internal_k=\\" SECRET_TAIL", "ok": true}',
+        'Failed to save: {"token": "[REDACTED]", "ok": true}',
+      ],
+      [
+        'additional_headers={"a": "__adk_internal_x=\\"}", "b": "SECRET"}',
+        'additional_headers=[REDACTED]',
+      ],
+      [
+        "api_key='prefix __adk_internal_k=\\' SECRET_TAIL'",
+        "api_key='[REDACTED]'",
+      ],
+      [
+        'token="prefix __adk_internal_k=\'val" safe=ok',
+        'token="[REDACTED]" safe=ok',
+      ],
+      [
+        'Failed to save: {"token": "auth_response_uri=\\" SECRET_TAIL", "ok": true}',
+        'Failed to save: {"token": "[REDACTED]", "ok": true}',
+      ],
+      [
+        'additional_headers={"a": "auth_response_uri=\\"}", "b": "SECRET"}',
+        'additional_headers=[REDACTED]',
+      ],
+      [
+        'token="prefix auth_response_uri=\'val" safe=ok',
+        'token="[REDACTED]" safe=ok',
+      ],
+      [
+        'Failed to save: {"temp:note": "token=\\" SECRET_TAIL", "ok": true}',
+        'Failed to save: {"temp:note": "[REDACTED]", "ok": true}',
+      ],
+      [
+        'Failed to save: {"__adk_internal_note": "auth_response_uri=\\" SECRET_TAIL", "ok": true}',
+        'Failed to save: {"__adk_internal_note": "[REDACTED]", "ok": true}',
+      ],
+      [
+        'auth_response_uri=\\"https://x/cb?state=a&code=SECRET1\\"',
+        'auth_response_uri=[REDACTED]',
+      ],
+      [
+        "authResponseUri=\\'https://x/cb?code=SECRET5\\'",
+        'authResponseUri=[REDACTED]',
+      ],
+      [
+        'temp:auth_response_uri=\\"https://x/cb?code=SECRET6\\"',
+        'temp:auth_response_uri=[REDACTED]',
+      ],
+      [
+        'Failed: auth_response_uri=\\"https://x/cb?state=a&code=SECRET1\\" next=ok',
+        'Failed: auth_response_uri=[REDACTED] next=ok',
+      ],
+      [
+        "Failed: authResponseUri=\\'https://x/cb?code=SECRET5\\' next=ok",
+        'Failed: authResponseUri=[REDACTED] next=ok',
+      ],
+      [
+        'Failed: temp:auth_response_uri=\\"https://x/cb?code=SECRET6\\" next=ok',
+        'Failed: temp:auth_response_uri=[REDACTED] next=ok',
+      ],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+  });
+
+  it('redacts & query parameters when an unquoted sensitive, temp, or internal value embeds auth_response_uri while keeping ordinary & pairs bounded', () => {
+    for (const [input, secret, expected] of [
+      [
+        'token=auth_response_uri=https://a/cb?b=1&code=LEAK2',
+        'LEAK2',
+        'token=[REDACTED]',
+      ],
+      [
+        'temp:x=auth_response_uri=https://a/cb?b=1&code=LEAK1',
+        'LEAK1',
+        'temp:x=[REDACTED]',
+      ],
+      [
+        '__adk_internal_x=auth_response_uri=https://a/cb?b=1&code=LEAK3',
+        'LEAK3',
+        '__adk_internal_x=[REDACTED]',
+      ],
+      [
+        'token:auth_response_uri=https://a/cb?b=1&code=LEAK4',
+        'LEAK4',
+        'token:[REDACTED]',
+      ],
+      [
+        'secret=authResponseUri:https://a/cb?b=1&code=LEAK5',
+        'LEAK5',
+        'secret=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri: https://a/cb?b=1&code=LEAK6',
+        'LEAK6',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=prefix/auth_response_uri=https://a/cb?b=1&code=LEAK7',
+        'LEAK7',
+        'token=[REDACTED]',
+      ],
+      [
+        'temp:x=app:authResponseUri=https://a/cb?b=1&code=LEAK8',
+        'LEAK8',
+        'temp:x=[REDACTED]',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(secret);
+    }
+
+    for (const [input, expected] of [
+      ['temp:k=v&safe=1', 'temp:k=[REDACTED]&safe=1'],
+      ['token=v&safe=1', 'token=[REDACTED]&safe=1'],
+      ['token=foo_auth_response_uri=v&safe=1', 'token=[REDACTED]&safe=1'],
+      ['token=auth_response_uri_custom=v&safe=1', 'token=[REDACTED]&safe=1'],
+      [
+        'token=v&auth_response_uri=https://a/cb?b=1&code=LEAK9',
+        'token=[REDACTED]&auth_response_uri=[REDACTED]',
+      ],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+  });
+
+  it('redacts quoted, container, and PY_SPACE-separated embedded auth_response_uri and nested key=value tails', () => {
+    for (const [input, secret, expected] of [
+      [
+        'token=auth_response_uri="https://example.com/cb?state=a&code=EMBED-DQ-SECRET"',
+        'EMBED-DQ-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        "token=auth_response_uri='https://example.com/cb?state=a&code=EMBED-SQ-SECRET' next=ok",
+        'EMBED-SQ-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'temp:x=auth_response_uri="https://example.com/cb?code=EMBED-TEMP-DQ-SECRET"',
+        'EMBED-TEMP-DQ-SECRET',
+        'temp:x=[REDACTED]',
+      ],
+      [
+        '__adk_internal_x=authResponseUri: "https://example.com/cb?code=EMBED-INT-DQ-SECRET"',
+        'EMBED-INT-DQ-SECRET',
+        '__adk_internal_x=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri={"code": "EMBED-OBJ-SECRET"}',
+        'EMBED-OBJ-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri=[1, "EMBED-ARR-SECRET"] next=ok',
+        'EMBED-ARR-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'token=auth_response_uri: {"code": "EMBED-COLON-OBJ-SECRET"} next=ok',
+        'EMBED-COLON-OBJ-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'temp:x=auth_response_uri={"code": "EMBED-TEMP-OBJ-SECRET"}',
+        'EMBED-TEMP-OBJ-SECRET',
+        'temp:x=[REDACTED]',
+      ],
+      [
+        '__adk_internal_x=authResponseUri: {"code": "EMBED-INT-OBJ-SECRET"}',
+        'EMBED-INT-OBJ-SECRET',
+        '__adk_internal_x=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri={"a": "1"\n  , "b": "EMBED-COMMA-OBJ-SECRET"',
+        'EMBED-COMMA-OBJ-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri={a\nnext=ok',
+        '{a',
+        'token=[REDACTED]\nnext=ok',
+      ],
+      [
+        'token=auth_response_uri=\nhttps://a/cb?b=1&code=EMBED-NL-SECRET',
+        'EMBED-NL-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri=\u00a0https://a/cb?b=1&code=EMBED-NBSP-AFTER-SECRET',
+        'EMBED-NBSP-AFTER-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri\u00a0=https://a/cb?b=1&code=EMBED-NBSP-BEFORE-SECRET',
+        'EMBED-NBSP-BEFORE-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri\u00a0=\u00a0https://a/cb?b=1&code=EMBED-NBSP-BOTH-SECRET',
+        'EMBED-NBSP-BOTH-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=auth_response_uri\u00a0=\u00a0{"code": "EMBED-NBSP-OBJ-SECRET"}',
+        'EMBED-NBSP-OBJ-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        'token=api_key="NESTED-API-SECRET"',
+        'NESTED-API-SECRET',
+        'token=[REDACTED]',
+      ],
+      [
+        "token=api_key='NESTED-SQ-SECRET' next=ok",
+        'NESTED-SQ-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'token=api_key: "NESTED-COLON-SECRET" next=ok',
+        'NESTED-COLON-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'token=api_key={"code": "NESTED-OBJ-SECRET"} next=ok',
+        'NESTED-OBJ-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'token=api_key=[1, "NESTED-ARR-SECRET"] next=ok',
+        'NESTED-ARR-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'token=api_key: {"code": "NESTED-COLON-OBJ-SECRET"} next=ok',
+        'NESTED-COLON-OBJ-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'temp:k=https://example.com/cb?a=[1]&b=TEMP-BRACKET-URL-SECRET',
+        'TEMP-BRACKET-URL-SECRET',
+        'temp:k=[REDACTED]',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(secret);
+    }
+
+    for (const [input, expected] of [
+      [
+        '{"msg": "token=auth_response_uri=", "ok": true}',
+        '{"msg": "token=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"msg": "token=api_key=", "ok": true}',
+        '{"msg": "token=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"msg": "token=api_key= ", "ok": true}',
+        '{"msg": "token=[REDACTED] ", "ok": true}',
+      ],
+      [
+        'Failed: {"msg": "token=auth_response_uri=\'", "ok": true}',
+        'Failed: {"msg": "token=[REDACTED]\'", "ok": true}',
+      ],
+      ['token=dXNlcjpwYXNz== {"safe": 1}', 'token=[REDACTED] {"safe": 1}'],
+      [
+        'token=auth_response_uri=https://a/cb?x= {"safe": 1}',
+        'token=[REDACTED] {"safe": 1}',
+      ],
+      [
+        "Failed: {'msg': 'token=auth_response_uri=\"', 'ok': true}",
+        "Failed: {'msg': 'token=[REDACTED]\"', 'ok': true}",
+      ],
+      [
+        "{'msg': 'token=api_key= ', 'ok': true}",
+        "{'msg': 'token=[REDACTED] ', 'ok': true}",
+      ],
+      [
+        "{'msg': 'token=\"PY-SECRET\"', 'ok': true}",
+        "{'msg': 'token=\"[REDACTED]\"', 'ok': true}",
+      ],
+      ['token=YWJj=\n"safe next line"', 'token=[REDACTED]\n"safe next line"'],
+      ['token=YWJj=\r\n{"safe": 1}', 'token=[REDACTED]\r\n{"safe": 1}'],
+      [
+        'key=value token=x:\n"next line"',
+        'key=value token=[REDACTED]\n"next line"',
+      ],
+      ['token=abc=  \n"safe"', 'token=[REDACTED]  \n"safe"'],
+      [
+        'token=api_key:\t"NESTED-TAB-SECRET" next=ok',
+        'token=[REDACTED] next=ok',
+      ],
+      [
+        'token=api_key:\u00a0"NESTED-NBSP-SECRET" next=ok',
+        'token=[REDACTED] next=ok',
+      ],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    for (const safe of [
+      '{"msg": "token=\'", "ok": true}',
+      "{'msg': 'token=\"', 'ok': true}",
+    ]) {
+      expect(sanitizeSensitiveText({text: safe, maxLen: -1})).toEqual({
+        text: safe,
+        isTruncated: false,
+      });
+    }
+
+    for (const [input, expected] of [
+      [`token=${'a'.repeat(20_000)}`, 'token=[REDACTED]'],
+      [`token=${'/auth_response_uri'.repeat(5_000)}",`, 'token=[REDACTED]",'],
+      [`token=${'/auth_response_uri={'.repeat(5_000)}`, 'token=[REDACTED]'],
+    ] as const) {
+      const started = performance.now();
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(result).toEqual({text: expected, isTruncated: true});
+    }
+  });
+
+  it('redacts bare and JSON-embedded escaped-quote values while preserving surrounding JSON escaping', () => {
+    for (const [input, secret, expected] of [
+      [
+        'auth_response_uri=\\"https://x/cb?state=a&code=SECRET1\\"',
+        'SECRET1',
+        'auth_response_uri=[REDACTED]',
+      ],
+      [
+        "authResponseUri=\\'https://x/cb?code=SECRET5\\'",
+        'SECRET5',
+        'authResponseUri=[REDACTED]',
+      ],
+      [
+        'temp:auth_response_uri=\\"https://x/cb?code=SECRET6\\"',
+        'SECRET6',
+        'temp:auth_response_uri=[REDACTED]',
+      ],
+      [
+        "temp:auth_response_uri=\\'https://x/cb?state=a&code=SECRET7\\' next=ok",
+        'SECRET7',
+        'temp:auth_response_uri=[REDACTED] next=ok',
+      ],
+      [
+        'auth_response_uri: \\"SECRET2==',
+        'SECRET2==',
+        'auth_response_uri: [REDACTED]',
+      ],
+      [
+        'Failed: auth_response_uri=\\"https://x/cb?state=a&code=SECRET3\\" next=ok',
+        'SECRET3',
+        'Failed: auth_response_uri=[REDACTED] next=ok',
+      ],
+      [
+        'Failed: {"error": "Invalid request: auth_response_uri=\\"https://app/cb?code=SECRET4\\""}',
+        'SECRET4',
+        'Failed: {"error": "Invalid request: auth_response_uri=[REDACTED]"}',
+      ],
+      [
+        'Failed: {"error": "Invalid request: auth_response_uri=\\"SECRET8=="}',
+        'SECRET8==',
+        'Failed: {"error": "Invalid request: auth_response_uri=[REDACTED]"}',
+      ],
+      [
+        'api_key=[REDACTED]\\"ESC-TAIL-SECRET\\"',
+        'ESC-TAIL-SECRET',
+        'api_key=[REDACTED]',
+      ],
+      [
+        'token=api_key= \\"NESTED-ESC-SECRET\\" next=ok',
+        'NESTED-ESC-SECRET',
+        'token=[REDACTED] next=ok',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(secret);
+    }
+
+    for (const [input, secret, expected] of [
+      [
+        '{"error": "Invalid request: auth_response_uri=\\"https://app/cb?code=SECRET9\\""}',
+        'SECRET9',
+        '{"error": "Invalid request: auth_response_uri=[REDACTED]"}',
+      ],
+      [
+        '{"error": "Invalid request: authResponseUri=\\"https://app/cb?code=SECRET10\\"", "ok": true}',
+        'SECRET10',
+        '{"error": "Invalid request: authResponseUri=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"error": "Invalid request: temp:auth_response_uri=\\"https://app/cb?code=SECRET11\\"", "ok": true}',
+        'SECRET11',
+        '{"error": "Invalid request: temp:auth_response_uri=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"error": "Invalid request: auth_response_uri=\\"https://app/cb?q=\\\\\\"INNER\\\\\\"&code=SECRET12\\"", "ok": true}',
+        'SECRET12',
+        '{"error": "Invalid request: auth_response_uri=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"error": "Invalid request: auth_response_uri=\\"https://app/cb?code=SECRET13\\\\\\\\\\"", "ok": true}',
+        'SECRET13',
+        '{"error": "Invalid request: auth_response_uri=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"error": "Invalid request: token=abc\\\\", "ok": true}',
+        'abc\\',
+        '{"error": "Invalid request: token=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"error": "Invalid request: auth_response_uri=https://app/cb?code=SECRET14\\\\", "ok": true}',
+        'SECRET14',
+        '{"error": "Invalid request: auth_response_uri=[REDACTED]", "ok": true}',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(secret);
+      expect(pythonJsonLoads(result.text).value).toEqual(
+        pythonJsonLoads(expected).value,
+      );
+    }
+
+    expect(
+      sanitizeSensitiveText({
+        text: '{"error": "Invalid request: authResponseUri=\\\'https://app/cb?code=SECRET15\\\'"}',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: '{"error": "Invalid request: authResponseUri=[REDACTED]"}',
+      isTruncated: true,
+    });
+  });
+
+  it('bounds opposite-quote delimiter recursion on long alternating quote inputs', () => {
+    expect(
+      sanitizeSensitiveText({text: 'token=api_key="\'" next=ok', maxLen: -1}),
+    ).toEqual({
+      text: 'token=[REDACTED] next=ok',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({text: "token=api_key='\"' next=ok", maxLen: -1}),
+    ).toEqual({
+      text: 'token=[REDACTED] next=ok',
+      isTruncated: true,
+    });
+
+    const alternatingInput = `token=api_key=${'\'"'.repeat(15_000)}`;
+    const alternatingResult = sanitizeSensitiveText({
+      text: alternatingInput,
+      maxLen: -1,
+    });
+    expect(alternatingResult.isTruncated).toBe(true);
+    expect(alternatingResult.text.startsWith('token=[REDACTED]')).toBe(true);
+    expect(alternatingResult.text).not.toContain('api_key');
+
+    const withTrailingSecret = `${alternatingInput} secret=TRAILING-ALT-SECRET`;
+    const trailingResult = sanitizeSensitiveText({
+      text: withTrailingSecret,
+      maxLen: -1,
+    });
+    expect(trailingResult.isTruncated).toBe(true);
+    expect(trailingResult.text).not.toContain('TRAILING-ALT-SECRET');
+    expect(trailingResult.text).toContain('secret=[REDACTED]');
+  });
+
+  it('redacts auth_response_uri embedded inside quoted temp: and __adk_internal_ keys while preserving benign quoted keys', () => {
+    for (const [input, secret, expected] of [
+      [
+        '{"temp:a auth_response_uri=https://x/cb?s=1&code=SAUTH": "v"}',
+        'SAUTH',
+        '{"temp:a auth_response_uri=[REDACTED]": "[REDACTED]"}',
+      ],
+      [
+        '{"__adk_internal_x see auth_response_uri=https://x/cb?s=1&code=SINT": 1}',
+        'SINT',
+        '{"__adk_internal_x see auth_response_uri=[REDACTED]": "[REDACTED]"}',
+      ],
+      [
+        'Saved "temp:oauth auth_response_uri=https://cb?s=1&code=SLOG": ok',
+        'SLOG',
+        'Saved "temp:oauth auth_response_uri=[REDACTED]": [REDACTED]',
+      ],
+      [
+        'Saved "temp:oauth auth_response_uri=https://cb?s=1&code=SLOG2": [REDACTED]',
+        'SLOG2',
+        'Saved "temp:oauth auth_response_uri=[REDACTED]": [REDACTED]',
+      ],
+      [
+        'Saved \'temp:oauth auth_response_uri=https://cb?s=1&code=SLOG3\': {"nested": "SECRET"}',
+        'SLOG3',
+        "Saved 'temp:oauth auth_response_uri=[REDACTED]': [REDACTED]",
+      ],
+      [
+        'Saved \'temp:oauth auth_response_uri="https://cb?s=1&code=SLOG4"\': ok',
+        'SLOG4',
+        'Saved \'temp:oauth auth_response_uri="[REDACTED]"\': [REDACTED]',
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(secret);
+    }
+
+    expect(
+      pythonJsonLoads(
+        sanitizeSensitiveText({
+          text: '{"temp:a auth_response_uri=https://x/cb?s=1&code=SAUTH": "v"}',
+          maxLen: -1,
+        }).text,
+      ).value,
+    ).toEqual({'temp:a auth_response_uri=[REDACTED]': '[REDACTED]'});
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'Saved "temp:oauth auth\\u005fresponse_uri=https://cb?s=1&code=ESC_SLOG": [REDACTED]',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: '[REDACTED_SENSITIVE_TEXT]',
+      isTruncated: true,
+    });
+
+    for (const [input, expected] of [
+      ['{"temp:a=b": "v"}', '{"temp:a=b": "[REDACTED]"}'],
+      ['{"__adk_internal_a=b": "v"}', '{"__adk_internal_a=b": "[REDACTED]"}'],
+      ['Saved "temp:a=b": ok', 'Saved "temp:a=b": [REDACTED]'],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    for (const safe of [
+      'Saved "temp:oauth auth_response_uri=[REDACTED]": [REDACTED]',
+      '{"temp:a auth_response_uri=[REDACTED]": "[REDACTED]"}',
+    ]) {
+      expect(sanitizeSensitiveText({text: safe, maxLen: -1})).toEqual({
+        text: safe,
+        isTruncated: false,
+      });
+    }
+  });
+
+  it('fails closed on truncated multi-line containers continuing with }, ], or : on the next line', () => {
+    for (const [input, leakedFragment] of [
+      ['additionalHeaders={"a": {"b": "1"\n  }, "c": "SECRET"', 'SECRET'],
+      ['additionalHeaders=[["1"\n  ], "SECRET"', 'SECRET'],
+      ['additionalHeaders={"a"\n  : "SECRET"', 'SECRET'],
+      ['additionalHeaders={"a": [1\r\n\t}, "c": "SECRET"', 'SECRET'],
+      ['additionalHeaders={"a": {"b": "1"\n  }\n  , "c": "SECRET"', 'SECRET'],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({
+        text: 'additionalHeaders=[REDACTED]',
+        isTruncated: true,
+      });
+      expect(result.text).not.toContain(leakedFragment);
+    }
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'additionalHeaders={"a": {"b": "1"\n  }}\nnext=ok',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additionalHeaders=[REDACTED]\nnext=ok',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'additionalHeaders={"a": "1"\n  ] safe=ok',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additionalHeaders=[REDACTED]\n  ] safe=ok',
+      isTruncated: true,
+    });
+
+    expect(
+      sanitizeSensitiveText({
+        text: 'additionalHeaders={"a": {"b": "1"\n\n  }, "c": "SECRET"',
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: 'additionalHeaders=[REDACTED]\n\n  }, "c": "SECRET"',
+      isTruncated: true,
+    });
+  });
 });

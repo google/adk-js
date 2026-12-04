@@ -479,6 +479,127 @@ describe('Claude conversion helpers', () => {
         'toolu_fallback_1',
       );
     });
+
+    it('remaps a literal toolu_fallback_N ID when an invalid ID already claimed it', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize('bad id!', 'lookupOrder', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(
+        sanitizer.sanitize('toolu_fallback_0', 'searchCatalog', true),
+      ).toBe('toolu_fallback_1');
+      expect(sanitizer.sanitize('bad id!', 'lookupOrder', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(
+        sanitizer.sanitize('toolu_fallback_0', 'searchCatalog', false),
+      ).toBe('toolu_fallback_1');
+    });
+
+    it('remaps a literal toolu_fallback_N ID when a missing ID already claimed it', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize(undefined, 'lookupOrder', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(
+        sanitizer.sanitize('toolu_fallback_0', 'searchCatalog', true),
+      ).toBe('toolu_fallback_1');
+      expect(sanitizer.sanitize(undefined, 'lookupOrder', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(
+        sanitizer.sanitize('toolu_fallback_0', 'searchCatalog', false),
+      ).toBe('toolu_fallback_1');
+    });
+
+    it('remaps chained literal toolu_fallback_N collisions consistently across calls and results', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize('bad id!', 'lookupOrder', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(
+        sanitizer.sanitize('toolu_fallback_0', 'searchCatalog', true),
+      ).toBe('toolu_fallback_1');
+      expect(sanitizer.sanitize('toolu_fallback_1', 'fetchDetails', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(sanitizer.sanitize('bad id!', 'lookupOrder', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(
+        sanitizer.sanitize('toolu_fallback_0', 'searchCatalog', false),
+      ).toBe('toolu_fallback_1');
+      expect(
+        sanitizer.sanitize('toolu_fallback_1', 'fetchDetails', false),
+      ).toBe('toolu_fallback_2');
+    });
+
+    it('produces unique tool_use and matching tool_result IDs via partToMessageBlock when literal fallback IDs collide', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      const firstCall = partToMessageBlock(
+        {functionCall: {id: 'bad id!', name: 'lookupOrder', args: {}}},
+        sanitizer,
+      );
+      const secondCall = partToMessageBlock(
+        {
+          functionCall: {
+            id: 'toolu_fallback_0',
+            name: 'searchCatalog',
+            args: {},
+          },
+        },
+        sanitizer,
+      );
+      const firstResult = partToMessageBlock(
+        {
+          functionResponse: {
+            id: 'bad id!',
+            name: 'lookupOrder',
+            response: {result: 'ok'},
+          },
+        },
+        sanitizer,
+      );
+      const secondResult = partToMessageBlock(
+        {
+          functionResponse: {
+            id: 'toolu_fallback_0',
+            name: 'searchCatalog',
+            response: {result: 'ok'},
+          },
+        },
+        sanitizer,
+      );
+
+      expect(firstCall).toEqual({
+        type: 'tool_use',
+        id: 'toolu_fallback_0',
+        name: 'lookupOrder',
+        input: {},
+      });
+      expect(secondCall).toEqual({
+        type: 'tool_use',
+        id: 'toolu_fallback_1',
+        name: 'searchCatalog',
+        input: {},
+      });
+      expect(firstResult).toEqual({
+        type: 'tool_result',
+        tool_use_id: 'toolu_fallback_0',
+        content: 'ok',
+        is_error: false,
+      });
+      expect(secondResult).toEqual({
+        type: 'tool_result',
+        tool_use_id: 'toolu_fallback_1',
+        content: 'ok',
+        is_error: false,
+      });
+    });
   });
 
   describe('partToMessageBlock', () => {

@@ -148,6 +148,7 @@ function setupFakeSpannerSdk(options: FakeMetadataSdkOptions = {}) {
     },
   };
 
+  const sdkLoaderSpy = vi.fn(async () => fakeModule);
   vi.spyOn(SpannerClient.prototype, 'withDatabase').mockImplementation(
     function (this: SpannerClient, target, fn) {
       capturedProjectIds.push(this.projectId);
@@ -157,7 +158,7 @@ function setupFakeSpannerSdk(options: FakeMetadataSdkOptions = {}) {
           credentials: this.credentials,
           userAgent: this.userAgent,
         },
-        async () => fakeModule,
+        sdkLoaderSpy,
       );
       return realWithDatabase.call(clientWithFakeSdk, target, fn);
     },
@@ -166,6 +167,7 @@ function setupFakeSpannerSdk(options: FakeMetadataSdkOptions = {}) {
   return {
     capturedQueries,
     capturedProjectIds,
+    sdkLoaderSpy,
     getSnapshotSpy,
     closeDatabaseSpy,
     closeClientSpy,
@@ -792,6 +794,141 @@ describe('Spanner metadata tools', () => {
         status: 'ERROR',
         error_details: 'unrelated query failure',
       });
+    });
+  });
+
+  describe.each([
+    {
+      toolName: 'listTableNames',
+      invoke: (
+        ids: {
+          project_id?: string;
+          instance_id: string;
+          database_id: string;
+        },
+        ctx?: Context,
+      ) => listTableNames({...ids, credentials: mockCredentials}, ctx),
+    },
+    {
+      toolName: 'getTableSchema',
+      invoke: (
+        ids: {
+          project_id?: string;
+          instance_id: string;
+          database_id: string;
+        },
+        ctx?: Context,
+      ) =>
+        getTableSchema(
+          {...ids, table_name: 'Singers', credentials: mockCredentials},
+          ctx,
+        ),
+    },
+    {
+      toolName: 'listTableIndexes',
+      invoke: (
+        ids: {
+          project_id?: string;
+          instance_id: string;
+          database_id: string;
+        },
+        ctx?: Context,
+      ) =>
+        listTableIndexes(
+          {...ids, table_id: 'Singers', credentials: mockCredentials},
+          ctx,
+        ),
+    },
+    {
+      toolName: 'listTableIndexColumns',
+      invoke: (
+        ids: {
+          project_id?: string;
+          instance_id: string;
+          database_id: string;
+        },
+        ctx?: Context,
+      ) =>
+        listTableIndexColumns(
+          {...ids, table_id: 'Singers', credentials: mockCredentials},
+          ctx,
+        ),
+    },
+    {
+      toolName: 'listNamedSchemas',
+      invoke: (
+        ids: {
+          project_id?: string;
+          instance_id: string;
+          database_id: string;
+        },
+        ctx?: Context,
+      ) => listNamedSchemas({...ids, credentials: mockCredentials}, ctx),
+    },
+  ])('GCP resource ID validation for $toolName', ({invoke}) => {
+    it('returns ERROR without loading @google-cloud/spanner for invalid project_id, instance_id, and database_id', async () => {
+      const {sdkLoaderSpy} = setupFakeSpannerSdk();
+
+      const badProjectRes = await invoke({
+        project_id: '../evil',
+        instance_id: 'test-instance',
+        database_id: 'test-database',
+      });
+      expect(badProjectRes).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining('Invalid projectId'),
+      });
+
+      const badInstanceRes = await invoke({
+        project_id: 'test-gcp-project',
+        instance_id: 'projects/p/instances/i',
+        database_id: 'test-database',
+      });
+      expect(badInstanceRes).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining('Invalid instanceId'),
+      });
+
+      const badDatabaseRes = await invoke({
+        project_id: 'test-gcp-project',
+        instance_id: 'test-instance',
+        database_id: 'db.dot',
+      });
+      expect(badDatabaseRes).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining('Invalid databaseId'),
+      });
+
+      const emptyDatabaseRes = await invoke({
+        project_id: 'test-gcp-project',
+        instance_id: 'test-instance',
+        database_id: '',
+      });
+      expect(emptyDatabaseRes).toEqual({
+        status: 'ERROR',
+        error_details: 'databaseId must be a non-empty string.',
+      });
+
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+    });
+
+    it('rethrows pre-aborted AbortSignal even when resource IDs are invalid', async () => {
+      const {sdkLoaderSpy} = setupFakeSpannerSdk();
+      const controller = new AbortController();
+      const abortReason = new DOMException('Cancelled early', 'AbortError');
+      controller.abort(abortReason);
+
+      await expect(
+        invoke(
+          {
+            project_id: '../evil',
+            instance_id: '../bad',
+            database_id: '../bad',
+          },
+          createMockToolContext(controller.signal),
+        ),
+      ).rejects.toBe(abortReason);
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
     });
   });
 });

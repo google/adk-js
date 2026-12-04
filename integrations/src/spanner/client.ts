@@ -5,6 +5,8 @@
  */
 
 import {
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
   type GoogleAuthClient,
   type GoogleCredentials,
   isGoogleAuthClient,
@@ -128,7 +130,10 @@ export interface SpannerDatabaseContext {
 export interface GetSpannerClientOptions {
   /**
    * Google Cloud project ID. Falls back to `process.env['GOOGLE_CLOUD_PROJECT']`
-   * when omitted or empty.
+   * when omitted or empty; non-empty resolved values are validated with
+   * `assertSafeGcpProjectId` (legacy colon-separated domain-scoped IDs such as
+   * `example.com:my-project` are not supported and throw
+   * `InputValidationError`).
    */
   projectId?: string;
 
@@ -917,9 +922,19 @@ export class SpannerClient {
   private readonly sdkLoader: () => Promise<unknown>;
 
   constructor(options: GetSpannerClientOptions = {}) {
-    this.projectId =
+    if (
+      options.projectId !== undefined &&
+      typeof options.projectId !== 'string'
+    ) {
+      assertSafeGcpProjectId(options.projectId, 'projectId');
+    }
+    const resolvedProjectId =
       nonEmptyString(options.projectId) ??
       nonEmptyString(process.env['GOOGLE_CLOUD_PROJECT']);
+    this.projectId =
+      resolvedProjectId !== undefined
+        ? assertSafeGcpProjectId(resolvedProjectId, 'projectId')
+        : undefined;
     this.credentials = options.credentials;
     this.userAgent = buildUserAgent(options.userAgent);
     this.disableBuiltInMetrics = options.disableBuiltInMetrics ?? true;
@@ -931,17 +946,22 @@ export class SpannerClient {
   /**
    * Opens a Spanner client and database handle, passes a
    * {@link SpannerDatabaseContext} to `fn`, and closes both handles in `finally`.
+   *
+   * Validates `target.instanceId` and `target.databaseId` with
+   * `assertSafeGcpResourceId` before loading `@google-cloud/spanner`.
    */
   async withDatabase<T>(
     target: SpannerDatabaseTarget,
     fn: (database: SpannerDatabaseContext) => Promise<T>,
   ): Promise<T> {
+    const instanceId = assertSafeGcpResourceId(target.instanceId, 'instanceId');
+    const databaseId = assertSafeGcpResourceId(target.databaseId, 'databaseId');
     let sdkClient: SpannerSdkClient | undefined;
     let sdkDatabase: SpannerSdkDatabase | undefined;
     try {
       sdkClient = await this.createSdkClient();
-      const sdkInstance = sdkClient.instance(target.instanceId);
-      sdkDatabase = sdkInstance.database(target.databaseId);
+      const sdkInstance = sdkClient.instance(instanceId);
+      sdkDatabase = sdkInstance.database(databaseId);
       const dbContext = this.createDatabaseContext(sdkDatabase);
       return await fn(dbContext);
     } finally {
