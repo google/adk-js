@@ -14,6 +14,24 @@ describe('InMemoryArtifactService', () => {
     async () => {},
   );
 
+  it('omits empty inline MIME types from version metadata', async () => {
+    const service = new InMemoryArtifactService();
+    const key = {
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'session',
+      filename: 'empty-mime',
+    };
+
+    const version = await service.saveArtifact({
+      ...key,
+      artifact: {inlineData: {data: 'YQ==', mimeType: ''}},
+    });
+    const metadata = await service.getArtifactVersion({...key, version});
+
+    expect(metadata?.mimeType).toBeUndefined();
+  });
+
   it('keeps artifacts with ambiguous path components isolated', async () => {
     const service = new InMemoryArtifactService();
 
