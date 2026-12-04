@@ -15,6 +15,7 @@ import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
 import {base64Encode} from '../../utils/env_aware_utils.js';
+import {formatError} from '../../utils/error_utils.js';
 import {toGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {logger} from '../../utils/logger.js';
 import {
@@ -23,7 +24,11 @@ import {
 } from '../base_authenticated_tool.js';
 
 import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
-import {MCPSessionManager} from './mcp_session_manager.js';
+import {
+  isDisconnectedSessionError,
+  isSessionTerminatedError,
+  MCPSessionManager,
+} from './mcp_session_manager.js';
 
 /**
  * Options for the {@link McpTool} constructor.
@@ -151,9 +156,9 @@ function getAuthHeaders(
  * {@link MCPSessionManager}.
  *
  * When an LLM decides to call this tool, the `runAsync` method will be
- * invoked, which in turn establishes an MCP session, sends a `callTool`
- * request with the provided arguments, and returns the result from the
- * remote tool.
+ * invoked, which in turn acquires a shared MCP session scoped by the resolved
+ * authentication headers (if any), sends a `callTool` request with the
+ * provided arguments, and returns the result from the remote tool.
  *
  * The originalName parameter allows the tool to track the native tool name
  * exposed by the MCP server. This is critical when the toolset applies a
@@ -162,8 +167,8 @@ function getAuthHeaders(
  *
  * Authentication is experimental. When the tool has an `authConfig`, each call
  * first resolves a credential, asking the client for one if none is available
- * yet. The credential is sent as HTTP headers on the session opened for that
- * call; stdio connections ignore them. API keys are supported only in a
+ * yet. The credential is sent as HTTP headers on the session acquired for that
+ * header set; stdio connections ignore them. API keys are supported only in a
  * header.
  */
 export class McpTool extends BaseAuthenticatedTool {
@@ -218,25 +223,55 @@ export class McpTool extends BaseAuthenticatedTool {
     };
   }
 
-  protected override async runAsyncImpl({
-    args,
-    toolContext,
-    credential,
-  }: RunAsyncAuthenticatedToolRequest): Promise<unknown> {
-    const headers = getAuthHeaders(credential, this.authConfig?.authScheme);
-    const session = await this.mcpSessionManager.createSession(headers);
+  private async callToolOnce(
+    request: RunAsyncAuthenticatedToolRequest,
+    headers: Record<string, string> | undefined,
+  ): Promise<CallToolResult> {
+    const session = await this.mcpSessionManager.acquireSession(headers);
 
     try {
       const callRequest: CallToolRequest = {} as CallToolRequest;
-      callRequest.params = {name: this.originalName, arguments: args};
+      callRequest.params = {name: this.originalName, arguments: request.args};
       const result = await session.callTool(
         callRequest.params,
         undefined,
-        this.mcpSessionManager.getRequestOptions(toolContext.abortSignal),
+        this.mcpSessionManager.getRequestOptions(
+          request.toolContext.abortSignal,
+        ),
       );
       return result as CallToolResult;
+    } catch (err) {
+      if (isDisconnectedSessionError(err)) {
+        await this.mcpSessionManager.evictSession(session).catch((evictErr) => {
+          logger.warn(
+            'Failed to evict disconnected MCP session: ' +
+              formatError(evictErr),
+          );
+        });
+      }
+      throw err;
     } finally {
-      await this.mcpSessionManager.closeSession(session);
+      await this.mcpSessionManager.releaseSession(session);
+    }
+  }
+
+  protected override async runAsyncImpl(
+    request: RunAsyncAuthenticatedToolRequest,
+  ): Promise<unknown> {
+    const headers = getAuthHeaders(
+      request.credential,
+      this.authConfig?.authScheme,
+    );
+    try {
+      return await this.callToolOnce(request, headers);
+    } catch (err) {
+      if (
+        isSessionTerminatedError(err) &&
+        !request.toolContext.abortSignal?.aborted
+      ) {
+        return await this.callToolOnce(request, headers);
+      }
+      throw err;
     }
   }
 }
