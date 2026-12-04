@@ -68,6 +68,13 @@ describe('ReadonlyContext', () => {
     expect(ctx.userId).toBe('alice');
   });
 
+  it('session delegates to the underlying InvocationContext session', () => {
+    const session = makeSession({id: 'sess-99', appName: 'profile-app'});
+    const ic = makeInvocationContext({session});
+    const ctx = new ReadonlyContext(ic);
+    expect(ctx.session).toBe(session);
+  });
+
   it('sessionId delegates to the underlying session id', () => {
     const session = makeSession({id: 'sess-42'});
     const ic = makeInvocationContext({session});
