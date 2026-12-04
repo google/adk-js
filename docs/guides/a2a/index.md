@@ -1,13 +1,18 @@
 # A2A (Agent-to-Agent)
 
-The `@google/adk/a2a` subpath (also re-exported from `@google/adk`) connects ADK agents to the Agent-to-Agent (A2A) protocol. It lets you publish an ADK agent or `Workflow` as an A2A server (`toA2a`, `AgentCardBuilder`, `isAgentCardBuilder`, `getA2AAgentCard`, `A2AAgentExecutor`, `bearerTokenUserBuilder`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`) and invoke remote A2A agents from an ADK workflow (`RemoteA2AAgent`, `AGENT_CARD_PATH`, `AgentCardResolutionError`, `isAgentCardResolutionError`).
+The `@google/adk/a2a` subpath (also re-exported from `@google/adk`) connects ADK agents to the Agent-to-Agent (A2A) protocol. It lets you publish an ADK agent or `Workflow` as an A2A server (`toA2a`, `AgentCardBuilder`, `isAgentCardBuilder`, `getA2AAgentCard`, `A2AAgentExecutor`, `AdkRequestAuthenticator`, `AuthenticatedCaller`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`) and invoke remote A2A agents from an ADK workflow (`RemoteA2AAgent`, `AGENT_CARD_PATH`, `AgentCardResolutionError`, `isAgentCardResolutionError`).
 
 ## Introduction
 
 | Export                                                                                                                                                                     | Kind                                | Purpose                                                                                                                                                                                                                                                                               |
 | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `toA2a` / `ToA2aOptions`                                                                                                                                                   | Function / Interface                | Mounts an ADK `BaseAgent` or `Workflow` on an Express application with `/.well-known/agent-card.json`, `/jsonrpc`, and `/rest` endpoints, supporting `rpcPath`, custom `taskStore`/`pushConfigStore`, `agentExecutorFactory`, and card security options.                              |
-| `bearerTokenUserBuilder` / `A2aUserBuilder`                                                                                                                                | Function / Type                     | Constant-time shared-secret `Authorization: Bearer <token>` authenticator for `toA2a`.                                                                                                                                                                                                |
+| `AdkRequestAuthenticator` / `AuthenticatedCaller` / `AuthRequestLike`                                                                                                      | Types / Interface                   | Framework-agnostic request authenticator contract shared by `AdkApiServer` and A2A, distinguishing per-user (`kind: 'user'`) from shared service/BFF (`kind: 'service'`) principals.                                                                                                  |
+| `bearerTokenAuthenticator` / `BearerTokenAuthenticatorOptions`                                                                                                             | Function / Interface                | Constant-time `Authorization: Bearer <token>` authenticator returning `kind: 'service'` (`userId: 'bearer-token'`) by default, or `kind: 'user'` when `{bindToUser: true, userId}` is passed.                                                                                         |
+| `googleIdTokenAuthenticator` / `GoogleIdTokenAuthenticatorOptions`                                                                                                         | Function / Interface                | Verifies Google OIDC ID tokens from `Authorization: Bearer <id_token>` using `google-auth-library` (`audience` required; optional `allowedIssuers`, `allowedEmails`, `allowedDomains`, `userIdClaim`, `requireVerifiedEmail`) and returns `kind: 'user'`.                             |
+| `googleIapAuthenticator` / `GoogleIapAuthenticatorOptions`                                                                                                                 | Function / Interface                | Verifies signed Google Cloud IAP JWT assertions from `X-Goog-IAP-JWT-Assertion` with cached IAP public keys (never trusting unsigned `X-Goog-Authenticated-User-*` headers) and returns `kind: 'user'`.                                                                               |
+| `toA2aUserBuilder` / `isUserAuthorizedForTarget`                                                                                                                           | Functions                           | Adapts an `AdkRequestAuthenticator` to `@a2a-js/sdk`'s `UserBuilder` hook (`A2aUserBuilder`), and checks whether an `AuthenticatedCaller` may access a target `userId`.                                                                                                               |
+| `bearerTokenUserBuilder` / `A2aUserBuilder`                                                                                                                                | Function / Type                     | Convenience `A2aUserBuilder` wrapper over `toA2aUserBuilder(bearerTokenAuthenticator(token, {userId: 'a2a-bearer-token'}))` for shared-secret A2A auth.                                                                                                                               |
 | `AgentCardBuilder` / `AgentCardBuilderOptions` / `SkillSecurity` / `isAgentCardBuilder`                                                                                    | Class / Interface / Type / Function | Builds an A2A `AgentCard` from an ADK `BaseAgent` or `Workflow`, extracting primary, tool, planner, code-execution, orchestration, and sub-agent skills, static `ExampleTool` examples, `responseModalities` output modes, `securitySchemes`, and per-tool or default skill security. |
 | `getA2AAgentCard` / `GetA2AAgentCardOptions`                                                                                                                               | Function / Interface                | Builds the same card as `AgentCardBuilder`, taking the card `url`, `preferredTransport`, and `additionalInterfaces` from a list of transports.                                                                                                                                        |
 | `ResolveAgentCardOptions`                                                                                                                                                  | Interface                           | Configures origin and scheme validation when an agent card is fetched from a URL. Pass it as `ToA2aOptions.resolveAgentCardOptions` or `RemoteA2AAgentConfig.resolveAgentCardOptions`.                                                                                                |
@@ -136,6 +141,24 @@ const app = await toA2a(worker, {
 // Serves /.well-known/agent-card.json (AGENT_CARD_PATH), /jsonrpc, and /rest.
 ```
 
+For per-user authentication with Google OIDC ID tokens or Google Cloud IAP, adapt `googleIdTokenAuthenticator` or `googleIapAuthenticator` with `toA2aUserBuilder`:
+
+```ts
+import {googleIdTokenAuthenticator, toA2a, toA2aUserBuilder} from '@google/adk';
+
+const app = await toA2a(worker, {
+  host: 'localhost',
+  port: 8000,
+  authentication: toA2aUserBuilder(
+    googleIdTokenAuthenticator({
+      audience: 'https://my-agent.example.com',
+      allowedDomains: ['example.com'],
+      userIdClaim: 'email',
+    }),
+  ),
+});
+```
+
 ## How it works
 
 ### Event and part conversion
@@ -158,7 +181,8 @@ When `A2AAgentExecutor` and `RemoteA2AAgent` translate between ADK `Event` objec
 
 ### Security defaults
 
-- **Authentication required by default (`toA2a`)**: `toA2a` fails closed and throws if neither `authentication` (an `A2aUserBuilder` such as `bearerTokenUserBuilder(token)`) nor `allowUnauthenticated: true` is provided. `toA2a` also mounts `express.json({limit: '50mb'})` without `express.urlencoded` so cross-origin HTML form posts cannot trigger endpoints without a CORS preflight.
+- **Authentication required by default (`toA2a`)**: `toA2a` fails closed and throws if neither `authentication` (an `A2aUserBuilder` such as `bearerTokenUserBuilder(token)` or `toA2aUserBuilder(...)`) nor `allowUnauthenticated: true` is provided. On standalone `toA2a` apps (unlike `AdkApiServer`), rejected credentials surface as `@a2a-js/sdk`'s HTTP `500` rather than HTTP `401`, while still preventing agent or tool invocation. `toA2a` also mounts `express.json({limit: '50mb'})` without `express.urlencoded` so cross-origin HTML form posts cannot trigger endpoints without a CORS preflight.
+- **Unified HTTP + A2A authentication in `AdkApiServer`**: When serving agents through `AdkApiServer` (`adk api_server --a2a` or `adk web --a2a`), a single `authentication` or `authToken` / `ADK_AUTH_TOKEN` protects both the HTTP API routes and `/a2a/<appName>/jsonrpc` + `/a2a/<appName>/rest`, while `GET /a2a/<appName>/.well-known/agent-card.json` stays public. `AdkApiServer` runs authentication middleware before `@a2a-js/sdk` handles the request, returns HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer realm="adk-api-server"` on invalid credentials, caches the verified `AuthenticatedCaller` per request, and forwards it through `toA2aUserBuilder` so `A2AAgentExecutor` derives `userId` from `caller.userId`. Configuring `--a2a_auth_token` / `ADK_A2A_AUTH_TOKEN` (`ServerOptions.a2aAuthToken`) overrides authentication for `/a2a/*` routes only.
 - **Authenticated caller identity (`A2AAgentExecutor`)**: `A2AAgentExecutor` derives the ADK `userId` from `ctx.context?.user?.userName` only when `ctx.context?.user?.isAuthenticated` is `true`. When an unauthenticated principal carries a `userName`, ADK logs a one-time warning and falls back to `A2A_USER_<contextId>` so sessions, `user:`-scoped state, artifacts, and memory cannot be accessed through an unverified claim.
 - **Public card redaction and skill security (`AgentCardBuilder` and `getA2AAgentCard`)**: Because `/.well-known/agent-card.json` is a discovery document served without authentication, `AgentCardBuilder` and `getA2AAgentCard` build skill descriptions and examples only from `agent.description`, tool descriptions, and static `ExampleTool` instances — never from `instruction` or `globalInstruction` strings or dynamic providers. Skill-level security requirements can be set across generated skills via `defaultSkillSecurity` (`Array<Record<string, string[]>>`) and overridden per tool via `BaseTool.customMetadata['security']`.
 - **SSRF, redirect, and origin guards (`ResolveAgentCardOptions`)**: When `toA2a` or `RemoteA2AAgent` loads an `AgentCard` from an `http://` or `https://` URL, ADK refuses link-local addresses (`169.254.0.0/16`, `fe80::/10`), refuses HTTP redirects (`redirect: 'manual'`), requires `https:` (or `http:` on a loopback host) unless `allowInsecureRpc: true` is set in `resolveAgentCardOptions`, and requires every declared RPC URL (`card.url` and `card.additionalInterfaces`) to share the card's fetch origin unless `allowCrossOriginRpc: true` is set.
@@ -170,3 +194,7 @@ When `A2AAgentExecutor` and `RemoteA2AAgent` translate between ADK `Event` objec
 ## Related samples
 
 - [`samples/a2a/`](../../../samples/a2a/README.md) - Builds an `AgentCard`, runs a deterministic worker agent through `A2AAgentExecutor`, and consumes the A2A event stream through `RemoteA2AAgent` offline.
+
+## Related guides
+
+- [CLI and Evaluation Utilities](../cli/index.md) - `AdkApiServer` authentication, caller-to-`userId` authorization, dev/eval route gating, WebSocket `/run_live` security, and Cloud Run / GKE / Agent Engine deployment flags.
