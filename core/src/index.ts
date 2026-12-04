@@ -32,6 +32,11 @@ export {
   type ContainerCodeExecutorOptions,
 } from './code_executors/container_code_executor.js';
 export {
+  GkeCodeExecutor,
+  isGkeCodeExecutor,
+  type GkeCodeExecutorOptions,
+} from './code_executors/gke_code_executor.js';
+export {
   UnsafeLocalCodeExecutor,
   type UnsafeLocalCodeExecutorOptions,
 } from './code_executors/unsafe_local_code_executor.js';
