@@ -118,13 +118,10 @@ function validateCommand(
   command: string,
   policy: BashToolPolicy,
 ): string | undefined {
-  const stripped = command.trim();
-  if (!stripped) {
+  if (!command.trim()) {
     return 'Command is required.';
   }
 
-  // Matches upstream: blocked operators are checked against the raw command
-  // while prefixes are checked against the stripped one.
   for (const op of policy.blockedOperators) {
     if (command.includes(op)) {
       return `Command contains blocked operator: ${op}`;
@@ -136,11 +133,12 @@ function validateCommand(
   }
 
   // Prefix match (`ls` -> `lsof`) is bypassable, and matching only the
-  // basename would accept a planted `./ls`. Parse both sides the same way and
-  // compare whole tokens, which also keeps a path entry meaningful.
+  // basename would accept a planted `./ls`. Parse raw `command` with the same
+  // tokenizer that `runAsync` uses (it already skips leading/trailing POSIX
+  // whitespace) so validation and execution always see the exact same tokens.
   let argv: string[];
   try {
-    argv = tokenizeCommand(stripped);
+    argv = tokenizeCommand(command);
   } catch {
     return 'Unable to parse command.';
   }

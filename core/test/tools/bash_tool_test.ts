@@ -71,6 +71,20 @@ async function exists(filePath: string): Promise<boolean> {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+async function waitForFile(
+  filePath: string,
+  timeoutMs = 10_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await exists(filePath)) {
+      return;
+    }
+    await sleep(20);
+  }
+  throw new Error(`Timed out waiting for readiness marker: ${filePath}`);
+}
+
 describe('ExecuteBashTool & BashToolPolicy', () => {
   let tempDir: string;
 
@@ -258,6 +272,44 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
         });
       },
     );
+
+    it.each([
+      ['leading NBSP', '\u00a0git status'],
+      ['leading form feed', '\fgit status'],
+      ['trailing NBSP', 'git\u00a0'],
+    ])(
+      'rejects non-POSIX whitespace around prefix (%s) so validation matches execution',
+      async (_label, command) => {
+        const tool = new ExecuteBashTool({
+          policy: {allowedCommandPrefixes: ['git']},
+          requireConfirmation: false,
+        });
+
+        const res = await tool.runAsync({
+          args: {command},
+          toolContext: makeContext(),
+        });
+        expect(res).toEqual({
+          error: 'Command blocked. Permitted prefixes are: git',
+        });
+      },
+    );
+
+    it('accepts a valid command ending in an escaped space under prefix validation', async () => {
+      const tool = new ExecuteBashTool({
+        policy: {allowedCommandPrefixes: ['echo']},
+        requireConfirmation: true,
+      });
+
+      const res = await tool.runAsync({
+        args: {command: 'echo hi\\ '},
+        toolContext: makeContext(),
+      });
+      expect(res).toEqual({
+        error:
+          'This tool call requires confirmation, please approve or reject.',
+      });
+    });
 
     it('rejects subcommand lookalike "npm run test-e2e" against "npm run test"', async () => {
       const tool = new ExecuteBashTool({
@@ -462,6 +514,24 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
         toolContext: makeContext(),
       });
       expect('returncode' in res).toBe(true);
+    });
+
+    it('executes a command ending in an escaped space under an explicit prefix', async () => {
+      const tool = new ExecuteBashTool({
+        workspace: tempDir,
+        policy: {allowedCommandPrefixes: [NODE]},
+        requireConfirmation: false,
+      });
+
+      const res = (await tool.runAsync({
+        args: {
+          command: `${NODE} -e "process.stdout.write(process.argv[1])" hi\\ `,
+        },
+        toolContext: makeContext(),
+      })) as {stdout: string; returncode: number | null};
+
+      expect(res.returncode).toBe(0);
+      expect(res.stdout).toBe('hi ');
     });
   });
 
@@ -869,18 +939,25 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
     });
 
     it('kills the detached process group when abortSignal aborts mid-execution even with timeoutSeconds disabled', async () => {
+      const readyMarker = path.join(tempDir, 'aborted-grandchild-ready.txt');
       const marker = path.join(tempDir, 'aborted-grandchild.txt');
       const scriptPath = path.join(tempDir, 'abort_spawner.js');
+      // The grandchild writes `readyMarker` as soon as it boots, then schedules
+      // `marker` 2s later. Waiting on `readyMarker` proves the grandchild is
+      // live inside the process group before `controller.abort()` fires.
       const grandchildScript =
-        `setTimeout(() => require('node:fs')` +
-        `.writeFileSync(process.argv[1], 'x'), 2000)`;
+        `const fs = require('node:fs');` +
+        `fs.writeFileSync(process.argv[1], 'ready');` +
+        `setTimeout(() => fs.writeFileSync(process.argv[2], 'x'), 2000);`;
       await fs.writeFile(
         scriptPath,
         `const {spawn} = require('node:child_process');\n` +
-          `spawn(process.execPath, [` +
-          `'-e', ${JSON.stringify(grandchildScript)}, ${JSON.stringify(marker)}` +
+          `process.stdout.write('READY', () => {\n` +
+          `  spawn(process.execPath, [` +
+          `'-e', ${JSON.stringify(grandchildScript)}, ` +
+          `${JSON.stringify(readyMarker)}, ${JSON.stringify(marker)}` +
           `], {stdio: 'ignore'});\n` +
-          `process.stdout.write('READY');\n` +
+          `});\n` +
           `setTimeout(() => {}, 60000);\n`,
       );
 
@@ -896,11 +973,13 @@ describe('ExecuteBashTool & BashToolPolicy', () => {
         toolContext: makeContext({abortSignal: controller.signal}),
       });
 
-      await sleep(300);
+      await waitForFile(readyMarker);
       controller.abort();
 
       const res = (await runPromise) as {error?: string; stdout?: string};
       expect(res.error).toBe('Command execution was aborted.');
+      expect(res.stdout).toBe('READY');
+      expect(await exists(readyMarker)).toBe(true);
 
       // Well past the grandchild's 2s delay.
       await sleep(2500);
