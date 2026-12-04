@@ -1787,6 +1787,61 @@ describe('AdkWebServer', () => {
     });
   });
 
+  describe('client disconnect', () => {
+    const newMessage = {parts: [{text: 'Hello'}], role: 'user'};
+    const ids = {
+      appName: 'testApp',
+      userId: 'testUser',
+      sessionId: 'sessionId',
+    };
+
+    it.each([
+      ['/run', {...ids, newMessage}],
+      ['/run_sse', {...ids, newMessage, streaming: true}],
+      ['/api/reasoning_engine', {input: {...ids, newMessage}}],
+    ])(
+      'aborts the run when the client disconnects from %s',
+      async (endpoint, body) => {
+        await sessionService.createSession(ids);
+        let runStarted!: () => void;
+        const started = new Promise<void>((resolve) => {
+          runStarted = resolve;
+        });
+        let runSignal: AbortSignal | undefined;
+        const spy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementation(async function* ({abortSignal}) {
+            runSignal = abortSignal;
+            runStarted();
+            yield createEvent({author: 'testAgent'});
+            await new Promise((resolve) =>
+              abortSignal?.addEventListener('abort', resolve, {once: true}),
+            );
+          });
+        onTestFinished(() => spy.mockRestore());
+
+        const target = new URL(server.url);
+        const payload = JSON.stringify(body);
+        const request = http.request({
+          host: target.hostname,
+          port: target.port,
+          path: endpoint,
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        });
+        request.on('error', () => {});
+        request.end(payload);
+        await started;
+        request.destroy();
+
+        await vi.waitFor(() => expect(runSignal?.aborted).toBe(true));
+      },
+    );
+  });
+
   describe('List Apps', () => {
     it('should return list of apps', async () => {
       const response = await client.get<string[]>('/list-apps');
