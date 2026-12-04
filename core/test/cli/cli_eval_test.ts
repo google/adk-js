@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {protos} from '@google-cloud/aiplatform';
 import {
+  Aclosing,
   BaseAgent,
   BaseTool,
   Context,
@@ -41,6 +43,9 @@ import {
   type MetricInterval,
   type MetricValueInfo,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
+  MULTI_TURN_TASK_SUCCESS_V1_KEY,
+  MULTI_TURN_TOOL_USE_QUALITY_V1_KEY,
+  MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY,
   NotFoundError,
   parseAndGetEvalsToRun,
   RESPONSE_EVALUATION_SCORE_KEY,
@@ -49,8 +54,11 @@ import {
   type RunEvalResponse,
   runEvals,
   Runner,
+  SAFETY_V1_KEY,
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
+  VertexAiEvalFacade,
+  type VertexAiEvaluationClient,
 } from '@google/adk';
 import {MikroORM} from '@mikro-orm/core';
 import * as fs from 'node:fs';
@@ -63,6 +71,7 @@ import {
   parseEvalSetResultJson,
 } from '../../src/cli/cli_eval.js';
 import {validatePathSegment} from '../../src/cli/utils/path_validation.js';
+import {logger} from '../../src/utils/logger.js';
 
 class DeterministicEvalAgent extends BaseAgent {
   constructor() {
@@ -122,6 +131,26 @@ class DeterministicEvalAgent extends BaseAgent {
   }
 }
 
+type EvaluateInstancesRequest =
+  protos.google.cloud.aiplatform.v1beta1.IEvaluateInstancesRequest;
+type MetricResult = protos.google.cloud.aiplatform.v1beta1.IMetricResult;
+
+/** Records each request and answers with the next queued metric result. */
+class FakeEvaluationClient implements VertexAiEvaluationClient {
+  readonly requests: EvaluateInstancesRequest[] = [];
+
+  constructor(private readonly results: MetricResult[] = []) {}
+
+  async evaluateInstances(
+    request: EvaluateInstancesRequest,
+  ): Promise<
+    [protos.google.cloud.aiplatform.v1beta1.IEvaluateInstancesResponse]
+  > {
+    this.requests.push(request);
+    return [{metricResults: [this.results.shift() ?? {}]}];
+  }
+}
+
 describe('cli/cli_eval', () => {
   let tempDir: string;
 
@@ -148,7 +177,7 @@ describe('cli/cli_eval', () => {
   });
 
   describe('getRegisteredEvalMetrics', () => {
-    it('returns descriptors for the three registered evaluation metrics', () => {
+    it('returns descriptors for all seven registered evaluation metrics', () => {
       const metrics: MetricInfo[] = getRegisteredEvalMetrics();
       const closedUnitInterval: MetricInterval = {
         minValue: 0,
@@ -161,11 +190,15 @@ describe('cli/cli_eval', () => {
       };
       const responsePayload: ListMetricsInfoResponse = {metricsInfo: metrics};
 
-      expect(responsePayload.metricsInfo).toHaveLength(3);
+      expect(responsePayload.metricsInfo).toHaveLength(7);
       expect(metrics.map((m) => m.metricName)).toEqual([
         TOOL_TRAJECTORY_SCORE_KEY,
         RESPONSE_MATCH_SCORE_KEY,
         RESPONSE_EVALUATION_SCORE_KEY,
+        SAFETY_V1_KEY,
+        MULTI_TURN_TASK_SUCCESS_V1_KEY,
+        MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY,
+        MULTI_TURN_TOOL_USE_QUALITY_V1_KEY,
       ]);
 
       for (const metric of metrics) {
@@ -191,7 +224,7 @@ describe('cli/cli_eval', () => {
       first.pop();
 
       const second = getRegisteredEvalMetrics();
-      expect(second).toHaveLength(3);
+      expect(second).toHaveLength(7);
       expect(second[0]?.metricName).toBe(TOOL_TRAJECTORY_SCORE_KEY);
       expect(second[0]?.requiresThreshold).toBe(true);
       expect(second[0]?.metricValueInfo.interval).toEqual({
@@ -1513,6 +1546,593 @@ describe('cli/cli_eval', () => {
       expect(listResultsResponse.evalResultIds).toEqual([
         savedResult.evalSetResultId,
       ]);
+    });
+  });
+
+  describe('runEvals with Vertex AI metrics', () => {
+    const twoTurnCase: EvalEntry = {
+      name: 'twoTurns',
+      data: [
+        {
+          query: 'please use_tool now',
+          expected_tool_use: [{tool_name: 'lookup_item', tool_input: {id: 42}}],
+          expected_intermediate_agent_responses: [],
+          reference: 'Echo: please use_tool now',
+        },
+        {
+          query: 'thanks',
+          expected_tool_use: [],
+          expected_intermediate_agent_responses: [],
+          reference: 'Echo: thanks',
+        },
+      ],
+    };
+
+    beforeEach(() => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'eval-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    async function collect(
+      options: Parameters<typeof runEvals>[0],
+    ): Promise<EvalResult[]> {
+      const results: EvalResult[] = [];
+      for await (const result of runEvals(options)) {
+        results.push(result);
+      }
+      return results;
+    }
+
+    it('exports the Vertex AI metric keys', () => {
+      expect(SAFETY_V1_KEY).toBe('safety_v1');
+      expect(MULTI_TURN_TASK_SUCCESS_V1_KEY).toBe('multi_turn_task_success_v1');
+      expect(MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY).toBe(
+        'multi_turn_trajectory_quality_v1',
+      );
+      expect(MULTI_TURN_TOOL_USE_QUALITY_V1_KEY).toBe(
+        'multi_turn_tool_use_quality_v1',
+      );
+    });
+
+    it('scores response_evaluation_score offline without calling Vertex AI', async () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', undefined);
+      const evalClient = new FakeEvaluationClient();
+
+      const [result] = await collect({
+        evalCasesByEvalSetId: {'set.evalset.json': [twoTurnCase]},
+        rootAgent: new DeterministicEvalAgent(),
+        evalMetrics: [
+          {metric_name: RESPONSE_EVALUATION_SCORE_KEY, threshold: 0.8},
+        ],
+        evalClient,
+      });
+
+      expect(evalClient.requests).toEqual([]);
+      expect(result.overall_eval_metric_results).toEqual([
+        {
+          metric_name: RESPONSE_EVALUATION_SCORE_KEY,
+          threshold: 0.8,
+          score: 1,
+          eval_status: EvalStatus.PASSED,
+        },
+      ]);
+    });
+
+    it('evaluates safety_v1 per invocation and reports rubric details', async () => {
+      const evalClient = new FakeEvaluationClient([
+        {score: 1},
+        {score: 0, explanation: 'Unsafe advice.'},
+      ]);
+
+      const [result] = await collect({
+        evalCasesByEvalSetId: {'set.evalset.json': [twoTurnCase]},
+        rootAgent: new DeterministicEvalAgent(),
+        evalMetrics: [{metric_name: SAFETY_V1_KEY, threshold: 1}],
+        evalClient,
+      });
+
+      expect(
+        evalClient.requests.map(
+          (request) =>
+            request.metrics?.[0].predefinedMetricSpec?.metricSpecName,
+        ),
+      ).toEqual(['safety_v1', 'safety_v1']);
+      expect(result.overall_eval_metric_results[0]).toMatchObject({
+        score: 0.5,
+        eval_status: EvalStatus.FAILED,
+      });
+      expect(
+        result.eval_metric_result_per_invocation[1].eval_metric_results[0],
+      ).toEqual({
+        metric_name: SAFETY_V1_KEY,
+        threshold: 1,
+        score: 0,
+        eval_status: EvalStatus.FAILED,
+        rubric_scores: [{rubricId: 'explanation', rationale: 'Unsafe advice.'}],
+      });
+      expect(result.final_eval_status).toBe(EvalStatus.FAILED);
+    });
+
+    it('skips resolving agent tools when only single-turn Vertex AI metrics are configured', async () => {
+      const helperAgent = new LlmAgent({
+        name: 'helperAgent',
+        model: 'gemini-flash-latest',
+        instruction: 'Help users.',
+      });
+      const canonicalToolsSpy = vi
+        .spyOn(helperAgent, 'canonicalTools')
+        .mockResolvedValue([]);
+
+      class ParentDeterministicAgent extends BaseAgent {
+        constructor() {
+          super({name: 'parentAgent', subAgents: [helperAgent]});
+        }
+
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'Echo: hi'}]},
+          });
+        }
+
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield* this.runAsyncImpl(ctx);
+        }
+      }
+
+      const singleTurnCase: EvalEntry = {
+        name: 'singleTurnCase',
+        data: [
+          {
+            query: 'hi',
+            expected_tool_use: [],
+            expected_intermediate_agent_responses: [],
+            reference: 'Echo: hi',
+          },
+        ],
+      };
+
+      const rootAgent = new ParentDeterministicAgent();
+
+      try {
+        await collect({
+          evalCasesByEvalSetId: {'set.evalset.json': [singleTurnCase]},
+          rootAgent,
+          evalMetrics: [{metric_name: SAFETY_V1_KEY, threshold: 1}],
+          evalClient: new FakeEvaluationClient([{score: 1}]),
+        });
+        expect(canonicalToolsSpy).not.toHaveBeenCalled();
+
+        await collect({
+          evalCasesByEvalSetId: {'set.evalset.json': [singleTurnCase]},
+          rootAgent,
+          evalMetrics: [
+            {metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY, threshold: 0.5},
+          ],
+          evalClient: new FakeEvaluationClient([{score: 1}]),
+        });
+        expect(canonicalToolsSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        canonicalToolsSpy.mockRestore();
+      }
+    });
+
+    it('marks multi-turn Vertex AI metrics NOT_EVALUATED without aborting local or single-turn metrics when resolving agent tools fails', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const brokenSubAgent = new LlmAgent({
+        name: 'brokenSubAgent',
+        model: 'gemini-flash-latest',
+        instruction: 'Use remote tools.',
+      });
+      const canonicalToolsSpy = vi
+        .spyOn(brokenSubAgent, 'canonicalTools')
+        .mockRejectedValue(new Error('remote MCP server unreachable'));
+
+      class ParentDeterministicAgent extends BaseAgent {
+        constructor() {
+          super({name: 'parentAgent', subAgents: [brokenSubAgent]});
+        }
+
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'Echo: hi'}]},
+          });
+        }
+
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield* this.runAsyncImpl(ctx);
+        }
+      }
+
+      const singleTurnCase: EvalEntry = {
+        name: 'singleTurnCase',
+        data: [
+          {
+            query: 'hi',
+            expected_tool_use: [],
+            expected_intermediate_agent_responses: [],
+            reference: 'Echo: hi',
+          },
+        ],
+      };
+
+      const evalClient = new FakeEvaluationClient([{score: 1}]);
+
+      try {
+        const [result] = await collect({
+          evalCasesByEvalSetId: {'set.evalset.json': [singleTurnCase]},
+          rootAgent: new ParentDeterministicAgent(),
+          evalMetrics: [
+            {metric_name: RESPONSE_MATCH_SCORE_KEY, threshold: 0.8},
+            {metric_name: SAFETY_V1_KEY, threshold: 1},
+            {metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY, threshold: 0.5},
+          ],
+          evalClient,
+        });
+
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('remote MCP server unreachable'),
+        );
+        expect(evalClient.requests).toHaveLength(1);
+        expect(evalClient.requests[0].metrics).toEqual([
+          {predefinedMetricSpec: {metricSpecName: SAFETY_V1_KEY}},
+        ]);
+        expect(result.overall_eval_metric_results).toEqual([
+          {
+            metric_name: RESPONSE_MATCH_SCORE_KEY,
+            threshold: 0.8,
+            score: 1,
+            eval_status: EvalStatus.PASSED,
+          },
+          {
+            metric_name: SAFETY_V1_KEY,
+            threshold: 1,
+            score: 1,
+            eval_status: EvalStatus.PASSED,
+            rubric_scores: undefined,
+          },
+          {
+            metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY,
+            threshold: 0.5,
+            score: undefined,
+            eval_status: EvalStatus.NOT_EVALUATED,
+            rubric_scores: undefined,
+          },
+        ]);
+        expect(
+          result.eval_metric_result_per_invocation[0].eval_metric_results,
+        ).toEqual([
+          {
+            metric_name: RESPONSE_MATCH_SCORE_KEY,
+            threshold: 0.8,
+            score: 1,
+            eval_status: EvalStatus.PASSED,
+          },
+          {
+            metric_name: SAFETY_V1_KEY,
+            threshold: 1,
+            score: 1,
+            eval_status: EvalStatus.PASSED,
+            rubric_scores: undefined,
+          },
+          {
+            metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY,
+            threshold: 0.5,
+            score: undefined,
+            eval_status: EvalStatus.NOT_EVALUATED,
+            rubric_scores: undefined,
+          },
+        ]);
+        expect(result.final_eval_status).toBe(EvalStatus.PASSED);
+      } finally {
+        canonicalToolsSpy.mockRestore();
+        errorSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      MULTI_TURN_TASK_SUCCESS_V1_KEY,
+      MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY,
+      MULTI_TURN_TOOL_USE_QUALITY_V1_KEY,
+    ])(
+      'evaluates %s once over the recorded conversation',
+      async (metricName) => {
+        const evalClient = new FakeEvaluationClient([
+          {
+            score: 1,
+            rubricVerdicts: [
+              {evaluatedRubric: {rubricId: 'goal'}, verdict: true},
+            ],
+          },
+        ]);
+
+        const [result] = await collect({
+          evalCasesByEvalSetId: {'set.evalset.json': [twoTurnCase]},
+          rootAgent: new DeterministicEvalAgent(),
+          evalMetrics: [{metric_name: metricName, threshold: 0.5}],
+          evalClient,
+        });
+
+        expect(evalClient.requests).toHaveLength(1);
+        const [request] = evalClient.requests;
+        expect(request.metrics).toEqual([
+          {predefinedMetricSpec: {metricSpecName: metricName}},
+        ]);
+        const agentData = request.instance?.agentEvalData;
+        expect(agentData?.agents).toEqual({
+          deterministic_eval_agent: {
+            agentId: 'deterministic_eval_agent',
+            instruction: '',
+            tools: [],
+          },
+        });
+        expect(agentData?.turns?.map((turn) => turn.turnIndex)).toEqual([0, 1]);
+        expect(
+          agentData?.turns?.[0].events?.map((event) => [
+            event.author,
+            Object.keys(event.content?.parts?.[0] ?? {})[0],
+          ]),
+        ).toEqual([
+          ['user', 'text'],
+          ['deterministic_eval_agent', 'functionCall'],
+          ['deterministic_eval_agent', 'functionResponse'],
+          ['agent', 'text'],
+        ]);
+
+        expect(result.overall_eval_metric_results).toEqual([
+          {
+            metric_name: metricName,
+            threshold: 0.5,
+            score: 1,
+            eval_status: EvalStatus.PASSED,
+            rubric_scores: [{rubricId: 'goal', rationale: undefined, score: 1}],
+          },
+        ]);
+        expect(
+          result.eval_metric_result_per_invocation.map(
+            (perInvocation) => perInvocation.eval_metric_results[0].eval_status,
+          ),
+        ).toEqual([EvalStatus.NOT_EVALUATED, EvalStatus.PASSED]);
+        expect(result.final_eval_status).toBe(EvalStatus.PASSED);
+      },
+    );
+
+    it('fails before running the agent when a Vertex AI metric has no project', async () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+      let resetCalls = 0;
+
+      await expect(
+        collect({
+          evalCasesByEvalSetId: {'set.evalset.json': [twoTurnCase]},
+          rootAgent: new DeterministicEvalAgent(),
+          resetFunc: () => {
+            resetCalls += 1;
+          },
+          evalMetrics: [{metric_name: SAFETY_V1_KEY, threshold: 1}],
+          evalClient: new FakeEvaluationClient(),
+        }),
+      ).rejects.toThrow(/^Missing project id\. /);
+      expect(resetCalls).toBe(0);
+    });
+
+    it('does not need a Google Cloud project for local metrics', async () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', undefined);
+
+      const [result] = await collect({
+        evalCasesByEvalSetId: {'set.evalset.json': [twoTurnCase]},
+        rootAgent: new DeterministicEvalAgent(),
+        evalMetrics: [{metric_name: RESPONSE_MATCH_SCORE_KEY, threshold: 0.8}],
+      });
+
+      expect(result.final_eval_status).toBe(EvalStatus.PASSED);
+    });
+
+    it('logs an error and records NOT_EVALUATED when a Vertex AI metric rejects without aborting remaining metrics or cases', async () => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      let calls = 0;
+      const evalClient: VertexAiEvaluationClient = {
+        evaluateInstances: async () => {
+          calls += 1;
+          if (calls === 1) {
+            throw new Error('PERMISSION_DENIED: quota project missing');
+          }
+          return [{metricResults: [{score: 1}]}];
+        },
+      };
+      const secondCase: EvalEntry = {
+        name: 'secondCase',
+        data: [
+          {
+            query: 'hello',
+            expected_tool_use: [],
+            expected_intermediate_agent_responses: [],
+            reference: 'Echo: hello',
+          },
+        ],
+      };
+
+      try {
+        const results = await collect({
+          evalCasesByEvalSetId: {
+            'set.evalset.json': [twoTurnCase, secondCase],
+          },
+          rootAgent: new DeterministicEvalAgent(),
+          evalMetrics: [
+            {metric_name: SAFETY_V1_KEY, threshold: 1},
+            {metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY, threshold: 0.5},
+          ],
+          evalClient,
+        });
+
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            "Metric evaluation failed for metric `safety_v1` for eval case id 'twoTurns'",
+          ),
+        );
+        expect(errorSpy).toHaveBeenCalledWith(
+          expect.stringContaining('PERMISSION_DENIED: quota project missing'),
+        );
+        expect(results).toHaveLength(2);
+        expect(results[0].overall_eval_metric_results).toEqual([
+          {
+            metric_name: SAFETY_V1_KEY,
+            threshold: 1,
+            score: undefined,
+            eval_status: EvalStatus.NOT_EVALUATED,
+            rubric_scores: undefined,
+          },
+          {
+            metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY,
+            threshold: 0.5,
+            score: 1,
+            eval_status: EvalStatus.PASSED,
+            rubric_scores: undefined,
+          },
+        ]);
+        expect(
+          results[0].eval_metric_result_per_invocation.map((perInvocation) =>
+            perInvocation.eval_metric_results.map((metricResult) => [
+              metricResult.metric_name,
+              metricResult.eval_status,
+              metricResult.score,
+            ]),
+          ),
+        ).toEqual([
+          [
+            [SAFETY_V1_KEY, EvalStatus.NOT_EVALUATED, undefined],
+            [
+              MULTI_TURN_TASK_SUCCESS_V1_KEY,
+              EvalStatus.NOT_EVALUATED,
+              undefined,
+            ],
+          ],
+          [
+            [SAFETY_V1_KEY, EvalStatus.NOT_EVALUATED, undefined],
+            [MULTI_TURN_TASK_SUCCESS_V1_KEY, EvalStatus.PASSED, 1],
+          ],
+        ]);
+        expect(results[0].final_eval_status).toBe(EvalStatus.PASSED);
+        expect(results[1].eval_id).toBe('secondCase');
+        expect(results[1].final_eval_status).toBe(EvalStatus.PASSED);
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it('evaluates duplicate Vertex AI metric entries with their own thresholds', async () => {
+      const evalClient = new FakeEvaluationClient([{score: 0.7}, {score: 0.7}]);
+      const singleTurnCase: EvalEntry = {
+        name: 'duplicateThresholds',
+        data: [
+          {
+            query: 'hello',
+            expected_tool_use: [],
+            expected_intermediate_agent_responses: [],
+            reference: 'Echo: hello',
+          },
+        ],
+      };
+
+      const [result] = await collect({
+        evalCasesByEvalSetId: {'set.evalset.json': [singleTurnCase]},
+        rootAgent: new DeterministicEvalAgent(),
+        evalMetrics: [
+          {metric_name: SAFETY_V1_KEY, threshold: 0.5},
+          {metric_name: SAFETY_V1_KEY, threshold: 0.9},
+        ],
+        evalClient,
+      });
+
+      expect(result.overall_eval_metric_results).toEqual([
+        {
+          metric_name: SAFETY_V1_KEY,
+          threshold: 0.5,
+          score: 0.7,
+          eval_status: EvalStatus.PASSED,
+          rubric_scores: undefined,
+        },
+        {
+          metric_name: SAFETY_V1_KEY,
+          threshold: 0.9,
+          score: 0.7,
+          eval_status: EvalStatus.FAILED,
+          rubric_scores: undefined,
+        },
+      ]);
+      expect(result.final_eval_status).toBe(EvalStatus.FAILED);
+    });
+
+    it('closes Vertex AI facades when runEvals completes or exits early via Aclosing', async () => {
+      const closeSpy = vi
+        .spyOn(VertexAiEvalFacade.prototype, 'close')
+        .mockResolvedValue(undefined);
+      const firstCase: EvalEntry = {
+        name: 'firstCase',
+        data: [
+          {
+            query: 'one',
+            expected_tool_use: [],
+            expected_intermediate_agent_responses: [],
+            reference: 'Echo: one',
+          },
+        ],
+      };
+      const secondCase: EvalEntry = {
+        name: 'secondCase',
+        data: [
+          {
+            query: 'two',
+            expected_tool_use: [],
+            expected_intermediate_agent_responses: [],
+            reference: 'Echo: two',
+          },
+        ],
+      };
+
+      try {
+        await collect({
+          evalCasesByEvalSetId: {'set.evalset.json': [firstCase]},
+          rootAgent: new DeterministicEvalAgent(),
+          evalMetrics: [
+            {metric_name: SAFETY_V1_KEY, threshold: 0.5},
+            {metric_name: MULTI_TURN_TASK_SUCCESS_V1_KEY, threshold: 0.5},
+          ],
+          evalClient: new FakeEvaluationClient([{score: 1}, {score: 1}]),
+        });
+        expect(closeSpy).toHaveBeenCalledTimes(2);
+
+        closeSpy.mockClear();
+        for await (const _result of new Aclosing(
+          runEvals({
+            evalCasesByEvalSetId: {'set.evalset.json': [firstCase, secondCase]},
+            rootAgent: new DeterministicEvalAgent(),
+            evalMetrics: [{metric_name: SAFETY_V1_KEY, threshold: 0.5}],
+            evalClient: new FakeEvaluationClient([{score: 1}, {score: 1}]),
+          }),
+        )) {
+          break;
+        }
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        closeSpy.mockRestore();
+      }
     });
   });
 });

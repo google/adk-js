@@ -793,6 +793,31 @@ export type {
 } from './cli/utils/evals.js';
 export {createEmptyState} from './cli/utils/state.js';
 export {
+  EvalStatus,
+  Evaluator,
+  buildAppDetailsFromAgent,
+  getAllToolCalls,
+  getDeveloperInstructionsByAgentName,
+  getToolsByAgentName,
+  isIntermediateData,
+  isInvocationEvents,
+  validateInvocationLengths,
+} from './evaluation/index.js';
+export type {
+  AgentDetails,
+  AppDetails,
+  ConversationScenario,
+  EvaluationResult,
+  IntermediateData,
+  Invocation,
+  InvocationEvent,
+  InvocationEvents,
+  PerInvocationResult,
+  Rubric,
+  RubricContent,
+  RubricScore,
+} from './evaluation/index.js';
+export {
   buildFunctionDeclarationForLangchain,
   buildFunctionDeclarationForParamsForCrewai,
   buildFunctionDeclarationUtil,
