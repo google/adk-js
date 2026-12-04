@@ -21,7 +21,7 @@ import {
   ReadonlyContext,
 } from '@google/adk';
 import {Part} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   NL_PLANNING_REQUEST_PROCESSOR,
   NL_PLANNING_RESPONSE_PROCESSOR,
@@ -55,6 +55,33 @@ class StateUpdatingPlanner extends BasePlanner {
       callbackContext.state.set(key, value);
     }
     return this.processedParts;
+  }
+}
+
+class CustomInstructionPlanner extends BasePlanner {
+  override buildPlanningInstruction(): string | undefined {
+    return 'Custom instruction';
+  }
+
+  override processPlanningResponse(
+    _callbackContext: Context,
+    responseParts: Part[],
+  ): Part[] | undefined {
+    return responseParts;
+  }
+}
+
+class NonOverriddenBuiltInPlanner extends BuiltInPlanner {}
+
+class OverriddenBuiltInPlanner extends BuiltInPlanner {
+  receivedParts?: Part[];
+
+  override processPlanningResponse(
+    _callbackContext: Context,
+    responseParts: Part[],
+  ): Part[] | undefined {
+    this.receivedParts = responseParts;
+    return [{text: 'overridden'}];
   }
 }
 
@@ -110,6 +137,10 @@ function requestWithHistory(): LlmRequest {
 }
 
 describe('NlPlanningRequestProcessor', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('leaves the request unchanged when the agent has no planner', async () => {
     const ctx = createInvocationContext(new LlmAgent({name: 'agent'}));
     const llmRequest = requestWithHistory();
@@ -197,6 +228,47 @@ describe('NlPlanningRequestProcessor', () => {
     expect(llmRequest.config?.temperature).toBe(0.3);
   });
 
+  it('preserves request contents and thought flags for a BuiltInPlanner', async () => {
+    const agent = new LlmAgent({
+      name: 'agent',
+      planner: new BuiltInPlanner({thinkingConfig: {includeThoughts: true}}),
+    });
+    const llmRequest = requestWithHistory();
+    const expectedContents = structuredClone(llmRequest.contents);
+
+    await collectEvents(
+      NL_PLANNING_REQUEST_PROCESSOR.runAsync(
+        createInvocationContext(agent),
+        llmRequest,
+      ),
+    );
+
+    expect(llmRequest.contents).toEqual(expectedContents);
+    expect(llmRequest.contents[1].parts?.[0].thought).toBe(true);
+  });
+
+  it('appends the planning instruction and strips thought flags for a custom BasePlanner', async () => {
+    const agent = new LlmAgent({
+      name: 'agent',
+      planner: new CustomInstructionPlanner(),
+    });
+    const ctx = createInvocationContext(agent);
+    const llmRequest = requestWithHistory();
+
+    await collectEvents(
+      NL_PLANNING_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+    );
+
+    expect(llmRequest.config?.systemInstruction).toBe(
+      'Be brief.\n\nCustom instruction',
+    );
+    for (const content of llmRequest.contents) {
+      for (const part of content.parts ?? []) {
+        expect(part).not.toHaveProperty('thought');
+      }
+    }
+  });
+
   it('appends the PlanReAct instruction after the existing instruction', async () => {
     const planner = new PlanReActPlanner();
     const agent = new LlmAgent({name: 'agent', planner});
@@ -282,6 +354,10 @@ function createLlmResponse(overrides: Partial<LlmResponse> = {}): LlmResponse {
 }
 
 describe('NlPlanningResponseProcessor', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('leaves the response unchanged when the agent has no planner', async () => {
     const ctx = createInvocationContext(new LlmAgent({name: 'agent'}));
     const llmResponse = createLlmResponse();
@@ -377,6 +453,59 @@ describe('NlPlanningResponseProcessor', () => {
 
     expect(llmResponse.content).toBe(originalContent);
     expect(llmResponse.content?.parts).toBe(originalParts);
+  });
+
+  it.each([
+    {
+      label: 'base BuiltInPlanner',
+      createPlanner: () =>
+        new BuiltInPlanner({thinkingConfig: {includeThoughts: true}}),
+    },
+    {
+      label: 'non-overriding BuiltInPlanner subclass',
+      createPlanner: () =>
+        new NonOverriddenBuiltInPlanner({
+          thinkingConfig: {includeThoughts: true},
+        }),
+    },
+  ])('skips processPlanningResponse for $label', async ({createPlanner}) => {
+    const processSpy = vi.spyOn(
+      BuiltInPlanner.prototype,
+      'processPlanningResponse',
+    );
+    const agent = new LlmAgent({
+      name: 'agent',
+      planner: createPlanner(),
+    });
+    const llmResponse = createLlmResponse();
+
+    await collectEvents(
+      NL_PLANNING_RESPONSE_PROCESSOR.runAsync(
+        createInvocationContext(agent),
+        llmResponse,
+      ),
+    );
+
+    expect(processSpy).not.toHaveBeenCalled();
+  });
+
+  it('calls processPlanningResponse and replaces parts when a BuiltInPlanner subclass overrides it', async () => {
+    const planner = new OverriddenBuiltInPlanner({
+      thinkingConfig: {includeThoughts: true},
+    });
+    const agent = new LlmAgent({name: 'agent', planner});
+    const llmResponse = createLlmResponse();
+    const initialParts = llmResponse.content?.parts;
+
+    await collectEvents(
+      NL_PLANNING_RESPONSE_PROCESSOR.runAsync(
+        createInvocationContext(agent),
+        llmResponse,
+      ),
+    );
+
+    expect(planner.receivedParts).toEqual(initialParts);
+    expect(llmResponse.content?.parts).toEqual([{text: 'overridden'}]);
   });
 
   it.each([

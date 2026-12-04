@@ -7,6 +7,7 @@
 import {z} from 'zod';
 import {Event} from '../../events/event.js';
 import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
+import type {BaseTool} from '../../tools/base_tool.js';
 import {FunctionTool} from '../../tools/function_tool.js';
 import {BaseAgent} from '../base_agent.js';
 import {Context} from '../context.js';
@@ -65,6 +66,49 @@ export function hasTransferTargets(agent: LlmAgent): boolean {
   return getTransferTargets(agent).length > 0;
 }
 
+const TRANSFER_TOOL_NAME = 'transfer_to_agent';
+
+/**
+ * Builds the `transfer_to_agent` tool for one invocation.
+ *
+ * Built per call rather than shared, because the parameter is an enum of the
+ * agents actually reachable from here. An unknown target name fails argument
+ * validation and comes back to the model as a tool error it can retry, instead
+ * of silently setting `transferToAgent` to an agent that does not exist.
+ *
+ * The parameter is `agent_name`, not `agentName`, because it is wire format in
+ * the model declaration and persisted events shared across ADK runtimes.
+ */
+export function buildTransferTool(
+  transferTargets: readonly BaseAgent[],
+): BaseTool {
+  if (transferTargets.length === 0) {
+    throw new Error('transferTargets must contain at least one agent.');
+  }
+  const [firstTarget, ...restTargets] = transferTargets;
+  const targetNames: [string, ...string[]] = [
+    firstTarget.name,
+    ...restTargets.map((target) => target.name),
+  ];
+  return new FunctionTool({
+    name: TRANSFER_TOOL_NAME,
+    description:
+      'Transfer the question to another agent. This tool hands off control to another agent when it is more suitable to answer the user question according to the agent description.',
+    parameters: z.object({
+      agent_name: z
+        .enum(targetNames)
+        .describe('the agent name to transfer to.'),
+    }),
+    execute: (args: {agent_name: string}, toolContext?: Context) => {
+      if (!toolContext) {
+        throw new Error('toolContext is required.');
+      }
+      toolContext.actions.transferToAgent = args.agent_name;
+      return 'Transfer queued';
+    },
+  });
+}
+
 /**
  * Augments the {@link LlmRequest} to support agent transfer. When the current
  * agent has reachable transfer targets (sub-agents, peer agents, or a parent
@@ -74,42 +118,6 @@ export function hasTransferTargets(agent: LlmAgent): boolean {
  */
 export class AgentTransferLlmRequestProcessor extends BaseLlmRequestProcessor {
   readonly [AGENT_TRANSFER_PROCESSOR_SIGNATURE_SYMBOL] = true;
-  private readonly toolName = 'transfer_to_agent' as const;
-
-  /**
-   * Builds the `transfer_to_agent` tool for one invocation.
-   *
-   * Built per call rather than shared, because the parameter is an enum of the
-   * agents actually reachable from here. That mirrors adk-python's
-   * `TransferToAgentTool`, and it stops the model inventing a target: an
-   * unknown name now fails argument validation and comes back to the model as
-   * a tool error it can retry, instead of silently setting `transferToAgent`
-   * to an agent that does not exist.
-   *
-   * The parameter is `agent_name`, not `agentName`. It is wire format — it
-   * appears in the declaration sent to the model and in the events that get
-   * persisted — and adk-python spells it `agent_name`, so a transcript
-   * produced by one runtime has to be readable by the other.
-   */
-  private buildTool(targetNames: [string, ...string[]]) {
-    return new FunctionTool({
-      name: this.toolName,
-      description:
-        'Transfer the question to another agent. This tool hands off control to another agent when it is more suitable to answer the user question according to the agent description.',
-      parameters: z.object({
-        agent_name: z
-          .enum(targetNames)
-          .describe('the agent name to transfer to.'),
-      }),
-      execute: (args: {agent_name: string}, toolContext?: Context) => {
-        if (!toolContext) {
-          throw new Error('toolContext is required.');
-        }
-        toolContext.actions.transferToAgent = args.agent_name;
-        return 'Transfer queued';
-      },
-    });
-  }
 
   /**
    * Appends transfer instructions and registers the `transfer_to_agent` tool
@@ -140,11 +148,7 @@ export class AgentTransferLlmRequestProcessor extends BaseLlmRequestProcessor {
     ]);
 
     const toolContext = new Context({invocationContext});
-    const targetNames = transferTargets.map((t) => t.name) as [
-      string,
-      ...string[],
-    ];
-    await this.buildTool(targetNames).processLlmRequest({
+    await buildTransferTool(transferTargets).processLlmRequest({
       toolContext,
       llmRequest,
     });
@@ -161,6 +165,12 @@ Agent description: ${targetAgent.description}
     agent: LlmAgent,
     targetAgents: BaseAgent[],
   ): string {
+    const formattedAgentNames = targetAgents
+      .map((targetAgent) => targetAgent.name)
+      .sort()
+      .map((name) => `\`${name}\``)
+      .join(', ');
+
     let instructions = `
 You have a list of other agents to transfer to:
 
@@ -170,16 +180,21 @@ If you are the best to answer the question according to your description, you
 can answer it.
 
 If another agent is better for answering the question according to its
-description, call \`${this.toolName}\` function to transfer the
+description, call \`${TRANSFER_TOOL_NAME}\` function to transfer the
 question to that agent. When transferring, do not generate any text other than
 the function call.
+
+**NOTE**: the only available agents for \`${TRANSFER_TOOL_NAME}\` function are
+${formattedAgentNames}.
 `;
 
-    if (agent.parentAgent && !agent.disallowTransferToParent) {
+    if (
+      agent.parentAgent &&
+      isLlmAgent(agent.parentAgent) &&
+      !agent.disallowTransferToParent
+    ) {
       instructions += `
-Your parent agent is ${agent.parentAgent.name}. If neither the other agents nor
-you are best for answering the question according to the descriptions, transfer
-to your parent agent.
+If neither you nor the other agents are best for the question, transfer to your parent agent ${agent.parentAgent.name}.
 `;
     }
     return instructions;
