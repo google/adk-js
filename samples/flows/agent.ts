@@ -5,10 +5,10 @@
  */
 
 /**
- * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, and `Aclosing`)
+ * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, and `saveLiveBlob`)
  * ../../docs/guides/flows/index.md
  *
- * Demonstrates five core parts of the ADK LLM flow subsystem without requiring
+ * Demonstrates six core parts of the ADK LLM flow subsystem without requiring
  * an API key:
  * 1. An `LlmAgent` (`rootAgent`) configured with a custom
  *    `BaseLlmRequestProcessor` (`RequestAuditProcessor`),
@@ -28,6 +28,10 @@
  * 5. `outputSchema` combined with tools (`SetModelResponseTool`),
  *    `isAgentTransferLlmRequestProcessor`, and deterministic `Aclosing` stream
  *    consumption.
+ * 6. Live audio storage in `Runner.runLive` via
+ *    `createRunConfig({saveLiveBlob: true})` and an artifact service, saving
+ *    the user audio and the model audio of a turn as artifacts and yielding
+ *    an event with a `fileData` reference to each saved file.
  *
  * Run (offline, no API key):
  *   npm run build
@@ -45,6 +49,7 @@ import {
   CONTENT_REQUEST_PROCESSOR,
   Event,
   FunctionTool,
+  InMemoryArtifactService,
   InMemoryRunner,
   InMemorySessionService,
   InvocationContext,
@@ -742,12 +747,124 @@ async function runStructuredToolsDemo(): Promise<void> {
   }
 }
 
+/**
+ * A live connection that answers with one scripted turn after the first user
+ * audio blob arrives, so the flow caches the user audio before `turnComplete`.
+ */
+class AudioTurnLiveConnection implements BaseLlmConnection {
+  private readonly queue = new AsyncQueue<LlmResponse>();
+  private answered = false;
+
+  constructor(private readonly turnResponses: LlmResponse[]) {}
+
+  async sendHistory(_history: Content[]): Promise<void> {}
+  async sendContent(_content: Content): Promise<void> {}
+
+  async sendRealtime(_blob: Blob): Promise<void> {
+    if (this.answered) {
+      return;
+    }
+    this.answered = true;
+    for (const response of this.turnResponses) {
+      this.queue.push(response);
+    }
+  }
+
+  async *receive(): AsyncGenerator<LlmResponse, void, void> {
+    for await (const response of this.queue) {
+      yield response;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.queue.close();
+  }
+}
+
+class LiveAudioDemoLlm extends BaseLlm {
+  constructor(private readonly turnResponses: LlmResponse[]) {
+    super({model: 'live-audio-demo-llm'});
+  }
+
+  async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+    yield* [];
+    throw new Error('generateContentAsync is not used in live mode.');
+  }
+
+  async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    return new AudioTurnLiveConnection(this.turnResponses);
+  }
+}
+
+async function runLiveAudioStorageDemo(): Promise<void> {
+  process.stdout.write(
+    '\n=== 6. Live Audio Storage (runConfig.saveLiveBlob) ===\n',
+  );
+  const liveAudioAgent = new LlmAgent({
+    name: 'liveAudioAgent',
+    model: new LiveAudioDemoLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              inlineData: {data: 'EBESEw==', mimeType: 'audio/pcm;rate=24000'},
+            },
+          ],
+        },
+      },
+      {turnComplete: true},
+    ]),
+  });
+  const appName = 'flows-sample-app';
+  const userId = 'user-1';
+  const sessionService = new InMemorySessionService();
+  const artifactService = new InMemoryArtifactService();
+  const session = await sessionService.createSession({appName, userId});
+  const runner = new Runner({
+    appName,
+    agent: liveAudioAgent,
+    sessionService,
+    artifactService,
+  });
+  const liveRequestQueue = new LiveRequestQueue();
+  liveRequestQueue.sendRealtime({
+    data: 'AAECAw==',
+    mimeType: 'audio/pcm;rate=16000',
+  });
+  liveRequestQueue.close();
+
+  for await (const event of runner.runLive({
+    userId,
+    sessionId: session.id,
+    liveRequestQueue,
+    runConfig: createRunConfig({saveLiveBlob: true}),
+  })) {
+    const fileData = event.content?.parts?.[0]?.fileData;
+    if (fileData) {
+      process.stdout.write(
+        `[${event.author}] saved ${fileData.mimeType}: ${fileData.fileUri}\n`,
+      );
+    } else if (event.turnComplete) {
+      process.stdout.write(`[${event.author}] turnComplete\n`);
+    }
+  }
+
+  const artifactKeys = await artifactService.listArtifactKeys({
+    appName,
+    userId,
+    sessionId: session.id,
+  });
+  process.stdout.write(`Artifact keys: ${JSON.stringify(artifactKeys)}\n`);
+}
+
 async function main(): Promise<void> {
   await runProcessorAndParallelToolsDemo();
   await runLiveStreamingToolsDemo();
   await runLiveSessionResumptionDemo();
   await runSupportCfcDemo();
   await runStructuredToolsDemo();
+  await runLiveAudioStorageDemo();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
