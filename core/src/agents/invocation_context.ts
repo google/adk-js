@@ -38,9 +38,10 @@ export interface WorkflowInstructionScope {
 /**
  * Stores an audio chunk cached for live streaming.
  *
- * Currently unconsumed by built-in flows until a live audio cache manager is
- * wired; callers may attach entries to {@link InvocationContext.inputRealtimeCache}
- * or {@link InvocationContext.outputRealtimeCache}.
+ * When `runConfig.saveLiveBlob` is true, a live session adds one entry for
+ * each audio chunk to {@link InvocationContext.inputRealtimeCache} or
+ * {@link InvocationContext.outputRealtimeCache}, and removes the entries when
+ * it saves the audio of a turn.
  */
 export interface RealtimeCacheEntry {
   /** The role that created this audio chunk, typically `'user'` or `'model'`. */
@@ -70,13 +71,13 @@ export interface InvocationContextParams {
   endInvocation?: boolean;
   transcriptionCache?: TranscriptionEntry[];
   /**
-   * Optional buffer for incoming live audio chunks; currently unconsumed by
-   * built-in flows until a live audio cache manager is wired.
+   * The initial cache of incoming live audio chunks. When this is omitted and
+   * `runConfig.saveLiveBlob` is true, the constructor creates an empty cache.
    */
   inputRealtimeCache?: RealtimeCacheEntry[];
   /**
-   * Optional buffer for outgoing live audio chunks; currently unconsumed by
-   * built-in flows until a live audio cache manager is wired.
+   * The initial cache of outgoing live audio chunks. When this is omitted and
+   * `runConfig.saveLiveBlob` is true, the constructor creates an empty cache.
    */
   outputRealtimeCache?: RealtimeCacheEntry[];
   runConfig?: RunConfig;
@@ -261,20 +262,24 @@ export class InvocationContext {
   transcriptionCache?: TranscriptionEntry[];
 
   /**
-   * Optional buffer for incoming live audio chunks.
+   * The incoming live audio chunks that are not saved yet.
    *
-   * Currently unconsumed by built-in flows until a live audio cache manager is
-   * wired; propagated across {@link InvocationContext.clone} and child agent
-   * contexts.
+   * When `runConfig.saveLiveBlob` is true, a live session adds each audio
+   * chunk that the user sends, and removes the chunks when it saves the audio
+   * of a turn. The cache is created empty in that case, so that the contexts
+   * copied from this one share the array. Propagated across
+   * {@link InvocationContext.clone} and child agent contexts.
    */
   inputRealtimeCache?: RealtimeCacheEntry[];
 
   /**
-   * Optional buffer for outgoing live audio chunks.
+   * The outgoing live audio chunks that are not saved yet.
    *
-   * Currently unconsumed by built-in flows until a live audio cache manager is
-   * wired; propagated across {@link InvocationContext.clone} and child agent
-   * contexts.
+   * When `runConfig.saveLiveBlob` is true, a live session adds each audio
+   * chunk that the model returns, and removes the chunks when it saves the
+   * audio of a turn or of an interrupted response. The cache is created empty
+   * in that case, so that the contexts copied from this one share the array.
+   * Propagated across {@link InvocationContext.clone} and child agent contexts.
    */
   outputRealtimeCache?: RealtimeCacheEntry[];
 
@@ -366,8 +371,14 @@ export class InvocationContext {
     this.session = params.session;
     this.endInvocation = params.endInvocation || false;
     this.transcriptionCache = params.transcriptionCache;
-    this.inputRealtimeCache = params.inputRealtimeCache;
-    this.outputRealtimeCache = params.outputRealtimeCache;
+    // With saveLiveBlob, both caches exist from the start. A context that is
+    // copied from this one before any audio arrives then shares its arrays,
+    // so audio that one sub-agent leaves cached is saved by the next flush.
+    const saveLiveBlob = params.runConfig?.saveLiveBlob;
+    this.inputRealtimeCache =
+      params.inputRealtimeCache ?? (saveLiveBlob ? [] : undefined);
+    this.outputRealtimeCache =
+      params.outputRealtimeCache ?? (saveLiveBlob ? [] : undefined);
     this.runConfig = params.runConfig;
     this.activeStreamingTools = params.activeStreamingTools;
     this.pluginManager = params.pluginManager;

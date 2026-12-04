@@ -118,4 +118,9 @@ describe('createRunConfig', () => {
     expect(config.proactivity).toBe(proactivity);
     expect(config.sessionResumption).toEqual({transparent: true});
   });
+
+  it('defaults saveLiveBlob to false and keeps an explicit true', () => {
+    expect(createRunConfig().saveLiveBlob).toBe(false);
+    expect(createRunConfig({saveLiveBlob: true}).saveLiveBlob).toBe(true);
+  });
 });

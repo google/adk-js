@@ -114,6 +114,10 @@ import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from './processors/request_c
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from './processors/request_input_llm_request_processor.js';
 import {TOOL_FILTER_REQUEST_PROCESSOR} from './processors/tool_filter_request_processor.js';
 import {ReadonlyContext} from './readonly_context.js';
+import {
+  cacheRealtimeAudio,
+  flushRealtimeCachesOnControlEvent,
+} from './realtime_cache_manager.js';
 import {StreamingMode} from './run_config.js';
 
 /**
@@ -1292,8 +1296,29 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       const combinedAbort = invocationContext.abortSignal
         ? AbortSignal.any([invocationContext.abortSignal, sendAbort.signal])
         : sendAbort.signal;
+      // An idle receive() ends only when the connection closes, and the send
+      // loop does not close it when the invocation aborts: it returns, and it
+      // drops a `close` request that it reads in the same tick. Close the
+      // connection here, so that an abort ends the receive loop at once.
+      const invocationAbortSignal = invocationContext.abortSignal;
+      const closeOnInvocationAbort = () => {
+        sendAbort.abort();
+        connection.close().catch((error: unknown) => {
+          logger.warn('Error closing live connection after an abort:', error);
+        });
+      };
+      if (invocationAbortSignal?.aborted) {
+        closeOnInvocationAbort();
+      } else {
+        invocationAbortSignal?.addEventListener(
+          'abort',
+          closeOnInvocationAbort,
+          {once: true},
+        );
+      }
       invocationContext.activeStreamingTools ??= {};
       const sendTask = this.runSendLoop(
+        invocationContext,
         connection,
         invocationContext.liveRequestQueue,
         combinedAbort,
@@ -1317,6 +1342,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
             connection,
             llmRequest,
             sendAbort,
+            sendTask,
           ),
         )) {
           yield event;
@@ -1335,6 +1361,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           throw err;
         }
       } finally {
+        invocationAbortSignal?.removeEventListener(
+          'abort',
+          closeOnInvocationAbort,
+        );
         // Cancel the send loop and close the connection on every exit path,
         // including early consumer breaks.
         await this.teardownLiveConnection(sendAbort, connection, sendTask);
@@ -1403,6 +1433,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   }
 
   private async runSendLoop(
+    invocationContext: InvocationContext,
     connection: BaseLlmConnection,
     liveRequestQueue: LiveRequestQueue,
     sendAbortSignal?: AbortSignal,
@@ -1425,6 +1456,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
         throw error;
       }
+      // A read that resolves in the same tick as the teardown still returns
+      // its request. Drop it: the connection is closing, and the request
+      // must not reach the streaming tools or the live audio cache. A dropped
+      // `close` request does not close the connection here: runLiveFlow closes
+      // it on a teardown and on an invocation abort. The log names that case.
+      if (sendAbortSignal?.aborted || invocationAbortSignal?.aborted) {
+        logger.debug(
+          liveRequest.close
+            ? 'Dropped a close request that was read during teardown.'
+            : 'Dropped a live request that was read during teardown.',
+        );
+        return;
+      }
       if (activeStreamingTools) {
         for (const activeStreamingTool of Object.values(activeStreamingTools)) {
           if (activeStreamingTool.stream) {
@@ -1433,7 +1477,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
       }
       try {
-        await this.dispatchLiveRequest(connection, liveRequest);
+        await this.dispatchLiveRequest(
+          invocationContext,
+          connection,
+          liveRequest,
+        );
       } catch (error) {
         if (sendAbortSignal?.aborted || invocationAbortSignal?.aborted) {
           logger.debug('Send failed after teardown:', error);
@@ -1452,6 +1500,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   }
 
   private async dispatchLiveRequest(
+    invocationContext: InvocationContext,
     connection: BaseLlmConnection,
     liveRequest: LiveRequest,
   ): Promise<void> {
@@ -1468,6 +1517,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
     if (liveRequest.blob) {
+      if (invocationContext.runConfig?.saveLiveBlob) {
+        cacheRealtimeAudio({
+          invocationContext,
+          blob: liveRequest.blob,
+          cacheType: 'input',
+        });
+      }
       await connection.sendRealtime(liveRequest.blob);
       return;
     }
@@ -1500,6 +1556,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     connection: BaseLlmConnection,
     llmRequest: LlmRequest,
     sendAbort: AbortController,
+    sendTask: Promise<void>,
   ): AsyncGenerator<Event, void, void> {
     // A connection's receive() may end after each model turn, so call it
     // again until a call yields nothing, which means the connection closed.
@@ -1589,6 +1646,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
             // concurrently (mirrors `send_task.cancel()` in the Python flow).
             sendAbort.abort();
             await connection.close();
+            // The abort does not stop a send that is in flight. Wait for the
+            // loop to end, so that it does not dispatch or cache a request
+            // after the sub-agent starts. runLiveFlow reports a send error.
+            await sendTask.catch(() => undefined);
             const agent = requireAgent(invocationContext);
             const subAgent = agent.rootAgent.findAgent(transferTo);
             if (subAgent) {
@@ -1687,6 +1748,32 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
 
+    // With saveLiveBlob, the end of a turn and an interruption save the cached
+    // audio. On a barge-in the interrupted event goes out before the save, so
+    // the caller can stop queued playback at once. Otherwise the audio is saved
+    // first, so a caller that stops reading at turnComplete has the saved turn.
+    const saveLiveBlob = invocationContext.runConfig?.saveLiveBlob;
+    const isBargeIn = llmResponse.interrupted && !llmResponse.turnComplete;
+    if (saveLiveBlob) {
+      // Unlike adk-python, the audio of this response is cached before the
+      // save, so audio that arrives with a control signal stays in its turn.
+      for (const part of llmResponse.content?.parts ?? []) {
+        if (part.inlineData) {
+          cacheRealtimeAudio({
+            invocationContext,
+            blob: part.inlineData,
+            cacheType: 'output',
+          });
+        }
+      }
+    }
+    if (saveLiveBlob && !isBargeIn) {
+      yield* await flushRealtimeCachesOnControlEvent(
+        invocationContext,
+        llmResponse,
+      );
+    }
+
     const mergedEvent = createEvent({
       ...modelResponseEvent,
       ...llmResponse,
@@ -1701,6 +1788,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     yield mergedEvent;
+
+    if (saveLiveBlob && isBargeIn) {
+      yield* await flushRealtimeCachesOnControlEvent(
+        invocationContext,
+        llmResponse,
+      );
+    }
 
     // Execute any function calls returned in this event.
     if (!functionCalls.length) {

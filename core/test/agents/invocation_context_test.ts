@@ -254,6 +254,38 @@ describe('InvocationContext realtime caches', () => {
     expect(context.outputRealtimeCache).toBeUndefined();
   });
 
+  it('creates both caches when runConfig.saveLiveBlob is true, and shares them with a copy', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-save',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      runConfig: {saveLiveBlob: true},
+    });
+
+    expect(context.inputRealtimeCache).toEqual([]);
+    expect(context.outputRealtimeCache).toEqual([]);
+    expect(context.inputRealtimeCache).not.toBe(context.outputRealtimeCache);
+
+    const copy = context.clone();
+
+    expect(copy.inputRealtimeCache).toBe(context.inputRealtimeCache);
+    expect(copy.outputRealtimeCache).toBe(context.outputRealtimeCache);
+  });
+
+  it('does not create the caches when runConfig.saveLiveBlob is false', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-off',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      runConfig: {saveLiveBlob: false},
+    });
+
+    expect(context.inputRealtimeCache).toBeUndefined();
+    expect(context.outputRealtimeCache).toBeUndefined();
+  });
+
   it('stores and propagates realtime caches across clone and child agent contexts', async () => {
     const inputEntry: RealtimeCacheEntry = {
       role: 'user',

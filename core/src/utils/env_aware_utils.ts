@@ -76,26 +76,43 @@ export function randomUUID(): string {
 }
 
 /**
+ * The scope that provides `atob` and `btoa`, or `undefined` when Node's
+ * `Buffer` does the conversion.
+ *
+ * A browser uses its `window`. A runtime with no `window` and no `Buffer`,
+ * such as a web worker, an audio worklet or some edge runtimes, has both
+ * functions on its global scope.
+ */
+function getWebBase64Scope():
+  Pick<typeof globalThis, 'atob' | 'btoa'> | undefined {
+  if (isBrowser()) {
+    // eslint-disable-next-line no-undef
+    return window;
+  }
+  return typeof Buffer === 'undefined' ? globalThis : undefined;
+}
+
+/**
  * Encodes the given string or Uint8Array to base64.
  *
- * `window.btoa` is byte-oriented and throws on any code unit above `U+00FF`,
- * so a string is first encoded to UTF-8 bytes. Node's `Buffer` encodes a
- * string as UTF-8 too, which keeps both environments on one contract and lets
+ * `btoa` is byte-oriented and throws on any code unit above `U+00FF`, so a
+ * string is first encoded to UTF-8 bytes. Node's `Buffer` encodes a string as
+ * UTF-8 too, which keeps both environments on one contract and lets
  * `base64Decode` round-trip its output.
  *
  * @param data The data to encode.
  * @return The base64-encoded string.
  */
 export function base64Encode(data: string | Uint8Array): string {
-  if (isBrowser()) {
+  const webScope = getWebBase64Scope();
+  if (webScope) {
     const bytes =
       typeof data === 'string' ? new TextEncoder().encode(data) : data;
     let strData = '';
     for (let i = 0; i < bytes.length; i++) {
       strData += String.fromCharCode(bytes[i]);
     }
-    // eslint-disable-next-line no-undef
-    return window.btoa(strData);
+    return webScope.btoa(strData);
   }
 
   return Buffer.from(data).toString('base64');
@@ -104,12 +121,12 @@ export function base64Encode(data: string | Uint8Array): string {
 /**
  * Decodes the given base64 string to UTF-8 text.
  *
- * `window.atob` is byte-oriented: it returns a latin1 "binary string" with one
- * code unit per decoded byte, so a multi-byte UTF-8 sequence surfaces as
- * mojibake. Node's `Buffer` decodes the same bytes as UTF-8, so the browser
- * branch recovers the bytes from `atob` and decodes them explicitly. That keeps
- * both environments on the single contract `File.content` and
- * `materializeFiles` already assume.
+ * `atob` is byte-oriented: it returns a latin1 "binary string" with one code
+ * unit per decoded byte, so a multi-byte UTF-8 sequence surfaces as mojibake.
+ * Node's `Buffer` decodes the same bytes as UTF-8, so the web branch recovers
+ * the bytes from `atob` and decodes them explicitly. That keeps both
+ * environments on the single contract `File.content` and `materializeFiles`
+ * already assume.
  *
  * `ignoreBOM` keeps a leading byte order mark as `U+FEFF`, which is what
  * `Buffer` does. `TextDecoder` strips it by default, so a spreadsheet CSV
@@ -119,14 +136,74 @@ export function base64Encode(data: string | Uint8Array): string {
  * @return The decoded UTF-8 string.
  */
 export function base64Decode(data: string): string {
-  if (isBrowser()) {
-    // eslint-disable-next-line no-undef
-    const binary = window.atob(data);
+  const webScope = getWebBase64Scope();
+  if (webScope) {
+    const binary = webScope.atob(data);
     const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
     return new TextDecoder('utf-8', {ignoreBOM: true}).decode(bytes);
   }
 
   return Buffer.from(data, 'base64').toString();
+}
+
+/** The ASCII whitespace that a base64 decoder ignores. */
+const BASE64_WHITESPACE_PATTERN = /[\t\n\f\r ]/g;
+
+/** Base64 data in the standard alphabet, without padding. */
+const UNPADDED_BASE64_PATTERN = /^[A-Za-z0-9+/]*$/;
+
+/**
+ * Returns base64 data in the standard alphabet, without whitespace and
+ * padding.
+ *
+ * `atob` throws on malformed data, and `Buffer` skips the characters that it
+ * does not know and returns truncated bytes. This check gives both
+ * environments the rules of `atob`.
+ *
+ * @throws SyntaxError if the data has a character outside the standard and
+ *     the URL-safe alphabet, padding that does not complete a group of four
+ *     characters, or a length that no byte sequence encodes to.
+ */
+function normalizeBase64(data: string): string {
+  const compact = data
+    .replace(BASE64_WHITESPACE_PATTERN, '')
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+  const unpadded =
+    compact.length % 4 === 0 ? compact.replace(/={1,2}$/, '') : compact;
+  if (unpadded.length % 4 === 1 || !UNPADDED_BASE64_PATTERN.test(unpadded)) {
+    throw new SyntaxError(
+      `The base64 data is malformed: ${data.length} characters do not decode to bytes.`,
+    );
+  }
+  return unpadded;
+}
+
+/**
+ * Decodes the given base64 string to its raw bytes.
+ *
+ * Use this for binary payloads such as audio. {@link base64Decode} reads the
+ * bytes as UTF-8 text, which replaces every byte sequence that is not valid
+ * UTF-8.
+ *
+ * The standard and the URL-safe alphabet are accepted, with or without
+ * padding, and ASCII whitespace is ignored. Every environment accepts and
+ * rejects the same data.
+ *
+ * @param data The base64-encoded string.
+ * @return The decoded bytes.
+ * @throws SyntaxError if the data is not valid base64.
+ */
+export function base64DecodeToBytes(data: string): Uint8Array {
+  const normalized = normalizeBase64(data);
+  const webScope = getWebBase64Scope();
+  if (webScope) {
+    return Uint8Array.from(webScope.atob(normalized), (char) =>
+      char.charCodeAt(0),
+    );
+  }
+
+  return new Uint8Array(Buffer.from(normalized, 'base64'));
 }
 
 /**
