@@ -8,7 +8,7 @@ This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `Span
 
 1. `SpannerCredentialsConfig` for OAuth2 client credentials and default `SPANNER_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/spanner.admin` and `https://www.googleapis.com/auth/spanner.data`), caching credentials under `SPANNER_TOKEN_CACHE_KEY` (`'__adk_internal_spanner_token_cache'`).
 2. `SpannerToolSettings` enabling `SpannerCapabilities.DATA_READ` and capping query results at `50` rows (`maxExecutedQueryResultRows`).
-3. `SpannerToolset` exposing `list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, and `execute_sql` (prefixed with `spanner_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
+3. `SpannerToolset` exposing `list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, `execute_sql`, and `similarity_search` (prefixed with `spanner_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
 
 ## Prerequisites
 
@@ -26,11 +26,19 @@ export GOOGLE_OAUTH_CLIENT_ID="your-oauth-client-id"
 export GOOGLE_OAUTH_CLIENT_SECRET="your-oauth-client-secret"
 ```
 
+When using `similarity_search` with `embedding_options.vertex_ai_embedding_model_name` (such as `"text-embedding-005"` in the sample prompt below), client-side query embedding uses `@google/genai` environment configuration rather than `SpannerCredentialsConfig` OAuth credentials. Configure Vertex AI access (with Application Default Credentials) in your environment; note that this process-wide variable also routes the sample agent's `gemini-flash-latest` model calls to Vertex AI:
+
+```bash
+export GOOGLE_GENAI_USE_ENTERPRISE="true"
+export GOOGLE_CLOUD_LOCATION="us-central1"
+```
+
 ## Sample Inputs
 
 - `List the tables in Spanner instance my-instance and database my-database.`
 - `Show the schema and indexes for table Singers in my-instance / my-database.`
 - `Run SELECT SingerId, FirstName, LastName FROM Singers LIMIT 10.`
+- `Search table Products in my-instance / my-database for items matching "cleaning robot" using embedding column description_embedding and vertex_ai_embedding_model_name "text-embedding-005", returning product_name and price_in_cents.`
 
 ## Running the Sample
 

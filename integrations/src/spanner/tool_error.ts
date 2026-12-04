@@ -43,6 +43,39 @@ export function throwIfSpannerAborted(signal?: AbortSignal): void {
   }
 }
 
+function keepErrorHandled(): void {}
+
+/**
+ * Races `promise` against `signal` abort, ignoring late rejections on the
+ * losing branch and detaching the abort listener in `finally`.
+ */
+export async function raceWithSpannerAbort<T>(
+  promise: Promise<T>,
+  abortSignal?: AbortSignal,
+): Promise<T> {
+  if (!abortSignal) {
+    return promise;
+  }
+  // Prevent unhandled rejections if abort settles the race before `promise` rejects.
+  void Promise.resolve(promise).catch(keepErrorHandled);
+  let onAbort: (() => void) | undefined;
+  try {
+    const abortPromise = new Promise<never>((_, reject) => {
+      if (abortSignal.aborted) {
+        reject(createSpannerAbortError(abortSignal));
+        return;
+      }
+      onAbort = () => reject(createSpannerAbortError(abortSignal));
+      abortSignal.addEventListener('abort', onAbort, {once: true});
+    });
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      abortSignal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
 /**
  * Recognizes an invocation cancellation within 32 cause levels when `signal` is
  * aborted, guarding against throwing property getters and cyclic chains.
