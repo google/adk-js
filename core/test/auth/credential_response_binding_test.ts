@@ -280,6 +280,24 @@ describe('credential response binding', () => {
     expect(storedCredential(state)).toBeUndefined();
   });
 
+  // Submitting a bare `authCode` without `authResponseUri` would skip state
+  // validation entirely when the agent issued a CSRF `state`.
+  it('refuses a bare authCode against a state-bearing request without fetching or storing', async () => {
+    const {invocationContext, state} = sessionAnswering(pendingOAuthRequest(), {
+      authScheme: oauth2Scheme(),
+      exchangedAuthCredential: {
+        authType: 'oauth2',
+        oauth2: {authCode: 'bare-code-without-state'},
+      },
+    });
+
+    const error = await resume(invocationContext);
+
+    expect(error).toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(storedCredential(state)).toBeUndefined();
+  });
+
   // `credentialKey` is where the credential is filed, and so which tool picks
   // it up. It was pinned from the request only when the request had one.
   it('refuses a request that names no credential key', async () => {
@@ -360,12 +378,49 @@ describe('bindCredentialResponse', () => {
     );
   });
 
-  it('accepts an authorization code sent on its own', () => {
-    const bound = bindCredentialResponse(pendingOAuthRequest(), {
+  it('accepts an authorization code sent on its own when the request has no state', () => {
+    const requestWithoutState = pendingOAuthRequest();
+    if (requestWithoutState.exchangedAuthCredential?.oauth2) {
+      delete requestWithoutState.exchangedAuthCredential.oauth2.state;
+    }
+
+    const bound = bindCredentialResponse(requestWithoutState, {
       exchangedAuthCredential: {oauth2: {authCode: 'bare-code'}},
     });
 
     expect(bound?.exchangedAuthCredential?.oauth2?.authCode).toBe('bare-code');
+  });
+
+  it('refuses a bare authorization code when the request carries a state', () => {
+    expect(
+      bindCredentialResponse(pendingOAuthRequest(), {
+        exchangedAuthCredential: {oauth2: {authCode: 'bare-code'}},
+      }),
+    ).toBeUndefined();
+    expect(
+      bindCredentialResponse(pendingOAuthRequest(), {
+        exchangedAuthCredential: {
+          oauth2: {authResponseUri: '', authCode: 'bare-code'},
+        },
+      }),
+    ).toBeUndefined();
+  });
+
+  it('drops a bare authorization code when authResponseUri is sent with state set', () => {
+    const bound = bindCredentialResponse(pendingOAuthRequest(), {
+      exchangedAuthCredential: {
+        oauth2: {
+          authResponseUri:
+            'https://app.example.com/callback?code=uri-code&state=server-issued-state',
+          authCode: 'attacker-bare-code',
+        },
+      },
+    });
+
+    expect(bound?.exchangedAuthCredential?.oauth2?.authResponseUri).toBe(
+      'https://app.example.com/callback?code=uri-code&state=server-issued-state',
+    );
+    expect(bound?.exchangedAuthCredential?.oauth2?.authCode).toBeUndefined();
   });
 
   // The pinned values are the ones the exchanger authenticates and CSRF-checks
@@ -377,7 +432,9 @@ describe('bindCredentialResponse', () => {
           clientId: 'attacker-client',
           clientSecret: 'attacker-secret',
           state: 'attacker-state',
-          authCode: 'code',
+          authResponseUri:
+            'https://app.example.com/callback?code=real-code&state=server-issued-state',
+          authCode: 'attacker-code',
         },
       },
     });
@@ -386,7 +443,10 @@ describe('bindCredentialResponse', () => {
       clientId: 'real-client',
       clientSecret: 'real-secret',
       state: 'server-issued-state',
+      authResponseUri:
+        'https://app.example.com/callback?code=real-code&state=server-issued-state',
     });
+    expect(bound?.exchangedAuthCredential?.oauth2?.authCode).toBeUndefined();
   });
 
   it('refuses an answer field that is not a string', () => {

@@ -5,17 +5,21 @@
  */
 
 import {z} from 'zod';
+import {InputValidationError} from '../../errors/input_validation_error.js';
 import {logger} from '../../utils/logger.js';
 import {
   MAX_HOSTNAME_LENGTH,
+  assertSafeOutboundUrl,
+  hasAuthorityBackslash,
+  hasControlChar,
   isCloudMetadataHostname,
-  stripTrailingDots,
 } from '../../utils/resource_name_validation.js';
 import {
   isIpAddress,
   isLocalhostHostname,
   isNonGlobalAddress,
   normalizeHost,
+  stripTrailingDots,
 } from '../../utils/ssrf_guard.js';
 
 /**
@@ -55,21 +59,19 @@ export class OAuth2DiscoveryManager {
   async discoverAuthServerMetadata(
     issuerUrl: string,
   ): Promise<AuthorizationServerMetadata | undefined> {
-    if (!validateDiscoveryUrl(issuerUrl)) {
-      return undefined;
-    }
-
-    let baseUrl: string;
-    let path: string;
-
+    let url: URL;
     try {
-      const url = new URL(issuerUrl);
-      baseUrl = `${url.protocol}//${url.host}`;
-      path = url.pathname;
-    } catch {
-      logger.warn('Failed to parse issuerUrl.');
-      return undefined;
+      url = await assertSafeOutboundUrl(issuerUrl, {requireHttps: true});
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        logger.warn(`Unsafe discovery URL for issuerUrl: ${e.message}`);
+        return undefined;
+      }
+      throw e;
     }
+
+    const baseUrl = `${url.protocol}//${url.host}`;
+    const path = url.pathname;
 
     const endpointsToTry: string[] = [];
 
@@ -93,7 +95,7 @@ export class OAuth2DiscoveryManager {
           headers: {
             Accept: 'application/json',
           },
-          // Never follow redirects: validateDiscoveryUrl only checks the
+          // Never follow redirects: assertSafeOutboundUrl only checks the
           // initial URL, so following a 3xx would let a validated host
           // redirect discovery to a private/cloud-metadata address (CWE-918).
           redirect: 'error',
@@ -130,21 +132,19 @@ export class OAuth2DiscoveryManager {
   async discoverResourceMetadata(
     resourceUrl: string,
   ): Promise<ProtectedResourceMetadata | undefined> {
-    if (!validateDiscoveryUrl(resourceUrl)) {
-      return undefined;
-    }
-
-    let baseUrl: string;
-    let path: string;
-
+    let url: URL;
     try {
-      const url = new URL(resourceUrl);
-      baseUrl = `${url.protocol}//${url.host}`;
-      path = url.pathname;
-    } catch {
-      logger.warn('Failed to parse resourceUrl.');
-      return undefined;
+      url = await assertSafeOutboundUrl(resourceUrl, {requireHttps: true});
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        logger.warn(`Unsafe discovery URL for resourceUrl: ${e.message}`);
+        return undefined;
+      }
+      throw e;
     }
+
+    const baseUrl = `${url.protocol}//${url.host}`;
+    const path = url.pathname;
 
     let wellKnownEndpoint: string;
     if (path && path !== '/') {
@@ -159,7 +159,7 @@ export class OAuth2DiscoveryManager {
         headers: {
           Accept: 'application/json',
         },
-        // Never follow redirects: validateDiscoveryUrl only checks the
+        // Never follow redirects: assertSafeOutboundUrl only checks the
         // initial URL, so following a 3xx would let a validated host
         // redirect discovery to a private/cloud-metadata address (CWE-918).
         redirect: 'error',
@@ -216,14 +216,36 @@ export function normaliseHostname(raw: string): string {
 }
 
 /**
- * Validates that an OAuth2 discovery URL uses HTTPS and does not target
- * localhost, cloud metadata endpoints, or non-global IP literals.
+ * Validates that an OAuth2 discovery URL uses HTTPS, carries no control
+ * characters, authority backslashes, or embedded credentials, and does not
+ * target localhost, cloud metadata endpoints, or non-global IP literals.
  */
 export function validateDiscoveryUrl(urlStr: string): boolean {
   try {
+    if (typeof urlStr !== 'string') {
+      logger.warn('Failed to parse discovery URL.');
+      return false;
+    }
+    if (hasControlChar(urlStr)) {
+      logger.warn('Unsafe discovery URL: control characters are not allowed.');
+      return false;
+    }
+    if (hasAuthorityBackslash(urlStr.trim())) {
+      logger.warn(
+        'Unsafe discovery URL: authority must not contain backslashes.',
+      );
+      return false;
+    }
+
     const url = new URL(urlStr);
     if (url.protocol !== 'https:') {
       logger.warn(`Unsafe protocol for discovery URL: ${url.protocol}`);
+      return false;
+    }
+    if (url.username || url.password) {
+      logger.warn(
+        'Unsafe discovery URL: embedded credentials are not allowed.',
+      );
       return false;
     }
 

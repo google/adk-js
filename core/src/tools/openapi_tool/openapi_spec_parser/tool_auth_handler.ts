@@ -131,14 +131,25 @@ export class ToolContextCredentialStore {
     return stored;
   }
 
+  /**
+   * Persists a deep clone of `credential` into session state under `key`,
+   * omitting `oauth2.clientSecret` so client secrets are not written to
+   * session state.
+   */
   storeCredential(key: string, credential: AuthCredential) {
     // Use State.set so the credential is recorded in the state delta and
     // persisted to the session. A plain assignment (`state[key] = ...`) sets
     // an own property on the State instance that is never committed, so the
     // exchanged credential would be re-created on every tool invocation.
     // The JSON round trip drops `undefined` members and detaches the stored
-    // value from the caller's object.
-    this.context.state.set(key, JSON.parse(JSON.stringify(credential)));
+    // value from the caller's object. Strip `oauth2.clientSecret` so client
+    // secrets are not persisted into session state; refresh rehydrates it from
+    // the tool's configured credential.
+    const sanitized = JSON.parse(JSON.stringify(credential)) as AuthCredential;
+    if (sanitized.oauth2) {
+      delete sanitized.oauth2.clientSecret;
+    }
+    this.context.state.set(key, sanitized);
   }
 
   /**
