@@ -27,9 +27,11 @@ import {
   trimTempDeltaState,
   upsertSessionEvent,
 } from './base_session_service.js';
+import {withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
 import {StaleSessionError} from './stale_session_error.js';
 import {State} from './state.js';
+import {carryDeltaStamps} from './state_write_order.js';
 
 type SchemaModule = typeof import('./db/schema.js');
 type OperationsModule = typeof import('./db/operations.js');
@@ -153,8 +155,13 @@ async function sessionMatchesStorageRevision(
     userId: session.userId,
     sessionId: session.id,
   };
+  // Keep StorageEvent reads out of txEm's identity map so em.transactional's
+  // commit flush never issues spurious UPDATEs against composite-key rows or
+  // overwrites nativeUpdate changes.
   const latestStorageEvent = await txEm.findOne(StorageEvent, sessionWhere, {
+    fields: ['id'],
     orderBy: {timestamp: 'DESC', id: 'DESC'},
+    disableIdentityMap: true,
   });
   if (session.events.length === 0) {
     if (latestStorageEvent !== null) {
@@ -195,6 +202,7 @@ async function sessionMatchesStorageRevision(
   }
   const storedEvents = await txEm.find(StorageEvent, filter, {
     fields: ['id'],
+    disableIdentityMap: true,
   });
   const knownSet = new Set(knownIds);
   for (const stored of storedEvents) {
@@ -212,6 +220,134 @@ function formatDateTime(dateOrEpochMs: Date | number): string {
   const date =
     typeof dateOrEpochMs === 'number' ? new Date(dateOrEpochMs) : dateOrEpochMs;
   return date.toISOString().replace('T', ' ').replace('Z', '');
+}
+
+function createEmptyStateMap(): Record<string, unknown> {
+  return Object.create(null);
+}
+
+function isPlainStateRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function asPlainStateRecord(value: unknown): Record<string, unknown> {
+  return isPlainStateRecord(value) ? value : createEmptyStateMap();
+}
+
+/**
+ * Recursively clones plain objects and arrays while dropping own object
+ * properties whose value is `undefined`.
+ *
+ * `EntityManager.nativeUpdate` runs `QueryHelper.processObjectParams` on the
+ * update payload before custom JSON conversion, which otherwise converts own
+ * `undefined` fields (such as `author` and `branch` from `createEvent`) into
+ * explicit `null` entries in `event_data`.
+ */
+function omitUndefinedFields<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => omitUndefinedFields(item)) as T;
+  }
+  if (!isPlainStateRecord(value)) {
+    return value;
+  }
+  const result: Record<string, unknown> =
+    Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry !== undefined) {
+      Object.defineProperty(result, key, {
+        value: omitUndefinedFields(entry),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return result as T;
+}
+
+function isUnsafeStorageKey(key: string): boolean {
+  return (
+    key === '__proto__' ||
+    key === `${State.APP_PREFIX}__proto__` ||
+    key === `${State.USER_PREFIX}__proto__`
+  );
+}
+
+interface ExtractedStateDeltas {
+  appDelta: Record<string, unknown>;
+  userDelta: Record<string, unknown>;
+  sessionDelta: Record<string, unknown>;
+}
+
+function extractStateDeltas(state: unknown): ExtractedStateDeltas {
+  const appDelta = createEmptyStateMap();
+  const userDelta = createEmptyStateMap();
+  const sessionDelta = createEmptyStateMap();
+
+  if (!isPlainStateRecord(state)) {
+    return {appDelta, userDelta, sessionDelta};
+  }
+
+  for (const [key, value] of Object.entries(state)) {
+    if (key.startsWith(State.APP_PREFIX)) {
+      const stripped = key.slice(State.APP_PREFIX.length);
+      if (stripped !== '__proto__') {
+        appDelta[stripped] = value;
+      }
+    } else if (key.startsWith(State.USER_PREFIX)) {
+      const stripped = key.slice(State.USER_PREFIX.length);
+      if (stripped !== '__proto__') {
+        userDelta[stripped] = value;
+      }
+    } else if (!key.startsWith(State.TEMP_PREFIX) && key !== '__proto__') {
+      sessionDelta[key] = value;
+    }
+  }
+
+  return {appDelta, userDelta, sessionDelta};
+}
+
+function mergeStateMaps(
+  base: unknown,
+  delta: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = createEmptyStateMap();
+  if (isPlainStateRecord(base)) {
+    for (const [key, value] of Object.entries(base)) {
+      if (key !== '__proto__') {
+        merged[key] = value;
+      }
+    }
+  }
+  for (const [key, value] of Object.entries(delta)) {
+    if (key !== '__proto__') {
+      merged[key] = value;
+    }
+  }
+  return merged;
+}
+
+function stripUnsafeStorageDelta(event: Event): Event {
+  const stateDelta = event.actions?.stateDelta;
+  if (!isPlainStateRecord(stateDelta)) {
+    return event;
+  }
+  if (!Object.keys(stateDelta).some(isUnsafeStorageKey)) {
+    return event;
+  }
+  const cleanedDelta = createEmptyStateMap();
+  for (const [key, value] of Object.entries(stateDelta)) {
+    if (!isUnsafeStorageKey(key)) {
+      cleanedDelta[key] = value;
+    }
+  }
+  carryDeltaStamps(stateDelta, cleanedDelta);
+  event.actions.stateDelta = cleanedDelta;
+  return event;
 }
 
 /**
@@ -248,6 +384,114 @@ export function isDatabaseConnectionString(uri?: string): boolean {
     uri.startsWith('mssql://') ||
     uri.startsWith('sqlite://')
   );
+}
+
+const SQLITE_FOREIGN_KEYS_PRAGMA = 'PRAGMA foreign_keys = ON';
+
+// Matches Kysely's CompiledQuery shape so SqliteConnection executes it directly.
+const SQLITE_COMPILED_FOREIGN_KEYS_QUERY = Object.freeze({
+  sql: SQLITE_FOREIGN_KEYS_PRAGMA,
+  parameters: Object.freeze([]),
+  query: Object.freeze({
+    kind: 'RawNode',
+    sqlFragments: Object.freeze([SQLITE_FOREIGN_KEYS_PRAGMA]),
+    parameters: Object.freeze([]),
+  }),
+  queryId: Object.freeze({queryId: 'adk-sqlite-foreign-keys'}),
+});
+
+function hasExecuteQuery(
+  connection: unknown,
+): connection is {executeQuery: (query: unknown) => Promise<unknown>} {
+  return (
+    typeof connection === 'object' &&
+    connection !== null &&
+    'executeQuery' in connection &&
+    typeof connection.executeQuery === 'function'
+  );
+}
+
+function hasExecute(
+  connection: unknown,
+): connection is {execute: (sql: string) => Promise<unknown>} {
+  return (
+    typeof connection === 'object' &&
+    connection !== null &&
+    'execute' in connection &&
+    typeof connection.execute === 'function'
+  );
+}
+
+function isSqliteOptions(
+  options: MikroDBOptions,
+  connectionString?: string,
+): boolean {
+  if (connectionString?.startsWith('sqlite://')) {
+    return true;
+  }
+  return (
+    typeof options.driver === 'function' &&
+    /sqlite|libsql/i.test(options.driver.name)
+  );
+}
+
+// MikroORM 7's BaseSqliteConnection already runs `pragma foreign_keys = on` on
+// connect and via getConnectionSetupSql(). These hooks stay as belt-and-braces
+// enforcement for custom SQLite or libSQL dialects.
+function withSqliteForeignKeysOnCreateConnection(
+  options: MikroDBOptions,
+  connectionString?: string,
+): MikroDBOptions {
+  if (!isSqliteOptions(options, connectionString)) {
+    return options;
+  }
+  const userOnCreateConnection = options.onCreateConnection;
+  return {
+    ...options,
+    onCreateConnection: async (connection: unknown) => {
+      if (hasExecuteQuery(connection)) {
+        await connection.executeQuery(SQLITE_COMPILED_FOREIGN_KEYS_QUERY);
+      } else if (hasExecute(connection)) {
+        await connection.execute(SQLITE_FOREIGN_KEYS_PRAGMA);
+      }
+      await userOnCreateConnection?.(connection);
+    },
+  };
+}
+
+function hasEnableForeignKeysSql(
+  helper: unknown,
+): helper is {enableForeignKeysSQL: () => string} {
+  return (
+    typeof helper === 'object' &&
+    helper !== null &&
+    'enableForeignKeysSQL' in helper &&
+    typeof helper.enableForeignKeysSQL === 'function'
+  );
+}
+
+/**
+ * Belt-and-braces pragma check on the active connection after schema
+ * initialization, complementing MikroORM's connect-time pragma for custom
+ * SQLite dialects.
+ */
+async function ensureSqliteForeignKeys(orm: MikroORMClass): Promise<void> {
+  if (
+    typeof orm.driver?.getPlatform !== 'function' ||
+    typeof orm.driver?.getConnection !== 'function'
+  ) {
+    return;
+  }
+  const schemaHelper = orm.driver.getPlatform()?.getSchemaHelper?.();
+  if (
+    hasEnableForeignKeysSql(schemaHelper) &&
+    schemaHelper
+      .enableForeignKeysSQL()
+      .toLowerCase()
+      .includes('pragma foreign_keys = on')
+  ) {
+    await orm.driver.getConnection().execute(SQLITE_FOREIGN_KEYS_PRAGMA);
+  }
 }
 
 /**
@@ -301,18 +545,24 @@ export class DatabaseSessionService extends BaseSessionService {
 
     // ENTITIES overrides a caller-supplied `entities`, exactly as the
     // constructor did before the schema module became lazy.
-    const options: MikroDBOptions = this.connectionString
+    const baseOptions: MikroDBOptions = this.connectionString
       ? {
           ...(await getConnectionOptionsFromUri(this.connectionString)),
           ...this.options,
           entities: ENTITIES,
         }
       : {...this.options, entities: ENTITIES};
-    this.options = options;
+    this.options = baseOptions;
+    const initOptions = withSqliteForeignKeysOnCreateConnection(
+      baseOptions,
+      this.connectionString,
+    );
 
-    this.orm = await MikroORM.init(options);
-    await ensureDatabaseCreated(this.orm!);
-    await validateDatabaseSchemaVersion(this.orm!);
+    const orm = await MikroORM.init(initOptions);
+    this.orm = orm;
+    await ensureDatabaseCreated(orm);
+    await ensureSqliteForeignKeys(orm);
+    await validateDatabaseSchemaVersion(orm);
     this.initialized = true;
   }
 
@@ -340,7 +590,7 @@ export class DatabaseSessionService extends BaseSessionService {
     if (!appStateModel) {
       appStateModel = em.create(StorageAppState, {
         appName,
-        state: {},
+        state: createEmptyStateMap(),
         updateTime: now,
       });
       em.persist(appStateModel);
@@ -351,32 +601,26 @@ export class DatabaseSessionService extends BaseSessionService {
       userStateModel = em.create(StorageUserState, {
         appName,
         userId,
-        state: {},
+        state: createEmptyStateMap(),
       });
       em.persist(userStateModel);
     }
 
-    const appStateDelta: Record<string, unknown> = {};
-    const userStateDelta: Record<string, unknown> = {};
-    const sessionState: Record<string, unknown> = {};
-
-    if (state) {
-      for (const [key, value] of Object.entries(state)) {
-        if (key.startsWith(State.APP_PREFIX)) {
-          appStateDelta[key.replace(State.APP_PREFIX, '')] = value;
-        } else if (key.startsWith(State.USER_PREFIX)) {
-          userStateDelta[key.replace(State.USER_PREFIX, '')] = value;
-        } else if (!key.startsWith(State.TEMP_PREFIX)) {
-          sessionState[key] = value;
-        }
-      }
-    }
+    const cleanedState = withoutInternalState(state);
+    const {
+      appDelta: appStateDelta,
+      userDelta: userStateDelta,
+      sessionDelta: sessionState,
+    } = extractStateDeltas(cleanedState);
 
     if (Object.keys(appStateDelta).length > 0) {
-      appStateModel.state = {...appStateModel.state, ...appStateDelta};
+      appStateModel.state = mergeStateMaps(appStateModel.state, appStateDelta);
     }
     if (Object.keys(userStateDelta).length > 0) {
-      userStateModel.state = {...userStateModel.state, ...userStateDelta};
+      userStateModel.state = mergeStateMaps(
+        userStateModel.state,
+        userStateDelta,
+      );
     }
 
     const storageSession = em.create(StorageSession, {
@@ -392,8 +636,8 @@ export class DatabaseSessionService extends BaseSessionService {
     await em.flush();
 
     const mergedState = mergeStates(
-      appStateModel.state,
-      userStateModel.state,
+      asPlainStateRecord(appStateModel.state),
+      asPlainStateRecord(userStateModel.state),
       sessionState,
     );
 
@@ -460,9 +704,9 @@ export class DatabaseSessionService extends BaseSessionService {
     });
 
     const mergedState = mergeStates(
-      appStateModel?.state || {},
-      userStateModel?.state || {},
-      storageSession.state,
+      asPlainStateRecord(appStateModel?.state),
+      asPlainStateRecord(userStateModel?.state),
+      asPlainStateRecord(storageSession.state),
     );
 
     const session = createSession({
@@ -564,22 +808,30 @@ export class DatabaseSessionService extends BaseSessionService {
     }
 
     const appStateModel = await em.findOne(StorageAppState, {appName});
-    const appState = appStateModel?.state || {};
-    const userStateMap: Record<string, Record<string, unknown>> = {};
+    const appState = asPlainStateRecord(appStateModel?.state);
+    const userStateMap = new Map<string, Record<string, unknown>>();
 
     if (userId !== undefined) {
       const u = await em.findOne(StorageUserState, {appName, userId});
-      if (u) userStateMap[userId] = u.state;
+      if (u && isPlainStateRecord(u.state)) {
+        userStateMap.set(userId, u.state);
+      }
     } else {
       const allUserStates = await em.find(StorageUserState, {appName});
       for (const u of allUserStates) {
-        userStateMap[u.userId] = u.state;
+        if (isPlainStateRecord(u.state)) {
+          userStateMap.set(u.userId, u.state);
+        }
       }
     }
 
     const sessions = storageSessions.map((ss) => {
-      const uState = userStateMap[ss.userId] || {};
-      const merged = mergeStates(appState, uState, ss.state);
+      const uState = userStateMap.get(ss.userId) ?? createEmptyStateMap();
+      const merged = mergeStates(
+        appState,
+        uState,
+        asPlainStateRecord(ss.state),
+      );
       const session = createSession({
         id: ss.id,
         appName: ss.appName,
@@ -608,8 +860,23 @@ export class DatabaseSessionService extends BaseSessionService {
     await this.init();
     const em = this.orm!.em.fork();
 
-    await em.nativeDelete(StorageSession, {appName, userId, id: sessionId});
-    await em.nativeDelete(StorageEvent, {appName, userId, sessionId});
+    await em.transactional(async (txEm) => {
+      // Lock the session row before deleting events so deleteSession and
+      // appendEvent acquire locks in the same sessions-then-events order.
+      // Disabling the identity map prevents the commit flush from issuing a
+      // redundant UPDATE against the row deleted below.
+      await txEm.findOne(
+        StorageSession,
+        {appName, userId, id: sessionId},
+        {
+          fields: ['id'],
+          lockMode: LockMode.PESSIMISTIC_WRITE,
+          disableIdentityMap: true,
+        },
+      );
+      await txEm.nativeDelete(StorageEvent, {appName, userId, sessionId});
+      await txEm.nativeDelete(StorageSession, {appName, userId, id: sessionId});
+    });
   }
 
   override async appendEvent({
@@ -623,8 +890,8 @@ export class DatabaseSessionService extends BaseSessionService {
       return event;
     }
 
-    const stateDelta = event.actions?.stateDelta ?? {};
-    const trimmedEvent = trimTempDeltaState(event);
+    const stateDelta = event.actions?.stateDelta;
+    const trimmedEvent = stripUnsafeStorageDelta(trimTempDeltaState(event));
     let sessionWasStale = false;
 
     await em.transactional(async (txEm) => {
@@ -695,7 +962,7 @@ export class DatabaseSessionService extends BaseSessionService {
       if (!appStateModel) {
         appStateModel = txEm.create(StorageAppState, {
           appName: session.appName,
-          state: {},
+          state: createEmptyStateMap(),
           updateTime: new Date(),
         });
         txEm.persist(appStateModel);
@@ -709,54 +976,54 @@ export class DatabaseSessionService extends BaseSessionService {
         userStateModel = txEm.create(StorageUserState, {
           appName: session.appName,
           userId: session.userId,
-          state: {},
+          state: createEmptyStateMap(),
         });
         txEm.persist(userStateModel);
       }
 
-      if (event.actions && event.actions.stateDelta) {
-        const appDelta: Record<string, unknown> = {};
-        const userDelta: Record<string, unknown> = {};
-        const sessionDelta: Record<string, unknown> = {};
-
-        for (const [key, value] of Object.entries(event.actions.stateDelta)) {
-          if (key.startsWith(State.APP_PREFIX)) {
-            appDelta[key.replace(State.APP_PREFIX, '')] = value;
-          } else if (key.startsWith(State.USER_PREFIX)) {
-            userDelta[key.replace(State.USER_PREFIX, '')] = value;
-          } else if (!key.startsWith(State.TEMP_PREFIX)) {
-            sessionDelta[key] = value;
-          }
-        }
+      if (trimmedEvent.actions?.stateDelta) {
+        const {appDelta, userDelta, sessionDelta} = extractStateDeltas(
+          trimmedEvent.actions.stateDelta,
+        );
 
         if (Object.keys(appDelta).length > 0) {
-          appStateModel.state = {...appStateModel.state, ...appDelta};
+          appStateModel.state = mergeStateMaps(appStateModel.state, appDelta);
         }
         if (Object.keys(userDelta).length > 0) {
-          userStateModel.state = {...userStateModel.state, ...userDelta};
+          userStateModel.state = mergeStateMaps(
+            userStateModel.state,
+            userDelta,
+          );
         }
         if (Object.keys(sessionDelta).length > 0) {
-          storageSession.state = {...storageSession.state, ...sessionDelta};
+          storageSession.state = mergeStateMaps(
+            storageSession.state,
+            sessionDelta,
+          );
         }
       }
 
-      const existingStorageEvent = await txEm.findOne(StorageEvent, {
+      const eventWhere = {
         id: trimmedEvent.id,
         appName: session.appName,
         userId: session.userId,
         sessionId: session.id,
-      });
+      };
+      const existingEventCount = await txEm.count(StorageEvent, eventWhere);
 
-      if (existingStorageEvent) {
-        existingStorageEvent.eventData = trimmedEvent;
-        existingStorageEvent.timestamp = new Date(trimmedEvent.timestamp);
-        txEm.persist(existingStorageEvent);
+      if (existingEventCount > 0) {
+        // Update via scalar WHERE columns rather than mutating a managed
+        // StorageEvent in the UnitOfWork: on MsSqlDriver, flushing an entity
+        // whose composite primary key includes a m:1 relation emits an unbound
+        // `[s0].*` table alias in the UPDATE WHERE clause.
+        await txEm.nativeUpdate(StorageEvent, eventWhere, {
+          eventData: omitUndefinedFields(trimmedEvent),
+          timestamp: new Date(trimmedEvent.timestamp),
+        });
       } else {
         const newStorageEvent = txEm.create(StorageEvent, {
           id: trimmedEvent.id,
-          appName: session.appName,
-          userId: session.userId,
-          sessionId: session.id,
+          session: storageSession,
           invocationId: trimmedEvent.invocationId,
           timestamp: new Date(trimmedEvent.timestamp),
           eventData: trimmedEvent,
@@ -773,13 +1040,16 @@ export class DatabaseSessionService extends BaseSessionService {
       txEm.persist([appStateModel, userStateModel, storageSession]);
 
       const newMergedState = mergeStates(
-        appStateModel.state,
-        userStateModel.state,
-        storageSession.state,
+        asPlainStateRecord(appStateModel.state),
+        asPlainStateRecord(userStateModel.state),
+        asPlainStateRecord(storageSession.state),
       );
       // temp: keys are never stored, but stay in the in-memory session for the
       // rest of the invocation: carry over earlier ones, then this event's
       for (const source of [session.state, stateDelta]) {
+        if (!isPlainStateRecord(source)) {
+          continue;
+        }
         for (const [key, value] of Object.entries(source)) {
           if (key.startsWith(State.TEMP_PREFIX)) {
             newMergedState[key] = value;
@@ -788,7 +1058,7 @@ export class DatabaseSessionService extends BaseSessionService {
       }
       session.state = newMergedState;
 
-      const isNewEvent = !existingStorageEvent;
+      const isNewEvent = existingEventCount === 0;
       upsertSessionEvent(session, event);
       session.lastUpdateTime = storageSession.updateTime.getTime();
 

@@ -45,6 +45,7 @@ const OPTIONAL_SUBSYSTEM_PEERS = [
   '@google-cloud/aiplatform',
   '@google-cloud/secret-manager',
   '@google-cloud/storage',
+  '@kubernetes/client-node',
   '@mikro-orm/mariadb',
   '@mikro-orm/mssql',
   '@mikro-orm/mysql',
@@ -74,6 +75,7 @@ describe('core/package.json install weight', () => {
   it.each([
     '@google-cloud/aiplatform',
     '@google-cloud/storage',
+    '@kubernetes/client-node',
     '@mikro-orm/sqlite',
     '@modelcontextprotocol/sdk',
     'express',

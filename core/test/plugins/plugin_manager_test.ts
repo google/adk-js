@@ -232,6 +232,23 @@ describe('PluginManager', () => {
     expect(service.getPlugin('plugin1')).toBe(plugin1);
   });
 
+  it('returns registered plugins in registration order without exposing internal storage', () => {
+    expect(service.getPlugins()).toEqual([]);
+
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    const firstSnapshot = service.getPlugins();
+    const secondSnapshot = service.getPlugins();
+    expect(firstSnapshot).toEqual([plugin1, plugin2]);
+    expect(firstSnapshot).not.toBe(secondSnapshot);
+
+    const plugin3 = new TestPlugin('plugin3');
+    service.registerPlugin(plugin3);
+    expect(firstSnapshot).toEqual([plugin1, plugin2]);
+    expect(service.getPlugins()).toEqual([plugin1, plugin2, plugin3]);
+  });
+
   it('should throw an error when registering a duplicate plugin object', () => {
     service.registerPlugin(plugin1);
     expect(() => service.registerPlugin(plugin1)).toThrowError(

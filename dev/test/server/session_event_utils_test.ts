@@ -8,6 +8,7 @@ import {InputValidationError} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 
 import {
+  assertCallerAllowedStateKeys,
   parseCreateSessionBody,
   validateAndNormalizeSessionEvents,
 } from '../../src/server/session_event_utils.js';
@@ -32,6 +33,40 @@ describe('parseCreateSessionBody', () => {
     expect(() => parseCreateSessionBody({session_id: ['id']})).toThrow(
       InputValidationError,
     );
+  });
+
+  it('re-exports assertCallerAllowedStateKeys and accepts plain caller state', () => {
+    expect(() =>
+      assertCallerAllowedStateKeys({theme: 'dark', count: 2}, 'state'),
+    ).not.toThrow();
+    expect(
+      parseCreateSessionBody({state: {theme: 'dark', nested: {count: 2}}}),
+    ).toEqual({
+      state: {theme: 'dark', nested: {count: 2}},
+      events: [],
+    });
+  });
+
+  it.each([
+    ['app: scoped key', '{"state":{"app:tenant":"bad"}}'],
+    ['user: scoped key', '{"state":{"user:role":"admin"}}'],
+    ['temp: scoped key', '{"state":{"temp:scratch":"x"}}'],
+    ['bare __adk_internal_* key', '{"state":{"__adk_internal_flag":true}}'],
+    ['scoped __adk_internal_* key', '{"state":{"app:__adk_internal_flag":1}}'],
+    ['top-level __proto__', '{"state":{"__proto__":{"polluted":true}}}'],
+    ['top-level constructor', '{"state":{"constructor":"bad"}}'],
+    ['top-level prototype', '{"state":{"prototype":"bad"}}'],
+    [
+      'nested __proto__ in object',
+      '{"state":{"profile":{"__proto__":{"polluted":true}}}}',
+    ],
+    [
+      'nested __proto__ in array',
+      '{"state":{"items":[{"__proto__":{"polluted":true}}]}}',
+    ],
+  ])('throws InputValidationError when state contains %s', (_label, raw) => {
+    const body = JSON.parse(raw) as unknown;
+    expect(() => parseCreateSessionBody(body)).toThrow(InputValidationError);
   });
 });
 

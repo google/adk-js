@@ -294,11 +294,14 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
 
     if (geminiType === Type.OBJECT) {
       geminiSchema.properties = {};
-      if (mcp.properties) {
-        for (const name in mcp.properties) {
-          geminiSchema.properties[name] = recursiveConvert(
-            mcp.properties[name],
-          );
+      if (mcp.properties && typeof mcp.properties === 'object') {
+        for (const name of Object.keys(mcp.properties)) {
+          Object.defineProperty(geminiSchema.properties, name, {
+            value: recursiveConvert(mcp.properties[name]),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
       }
       if (mcp.required) {
@@ -436,10 +439,9 @@ function convertSchemaField(field: string, value: unknown): unknown {
   }
   if (
     STRINGIFIED_CONSTRAINT_FIELD_SET.has(field) &&
-    typeof value === 'number' &&
-    Number.isFinite(value)
+    typeof value === 'number'
   ) {
-    return String(value);
+    return Number.isFinite(value) ? String(value) : undefined;
   }
   return value;
 }

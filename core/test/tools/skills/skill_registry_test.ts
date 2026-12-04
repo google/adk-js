@@ -8,6 +8,7 @@ import {Client} from '@google-cloud/vertexai';
 import {
   Context,
   GCPSkillRegistry,
+  InputValidationError,
   InvocationContext,
   LlmRequest,
   LoadSkillResourceTool,
@@ -19,7 +20,8 @@ import {
   loadSkillFromZipBuffer,
 } from '@google/adk';
 import AdmZip from 'adm-zip';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {logger} from '../../../src/utils/logger.js';
 
 describe('skill_registry', () => {
   function createMockContext(agentName = 'test-agent') {
@@ -222,6 +224,292 @@ Instruction body`;
       expect(results[0].name).toBe('');
       expect(results[0].description).toBe('');
     });
+
+    describe('input validation and URL construction', () => {
+      class StubAuthVertexClient extends Client {
+        constructor(options: {project: string; location: string}) {
+          super(options);
+          vi.spyOn(
+            this.apiClient.clientOptions.auth,
+            'addAuthHeaders',
+          ).mockImplementation(async (headers: Headers) => {
+            headers.set('Authorization', 'Bearer test-token');
+          });
+        }
+      }
+
+      afterEach(() => {
+        vi.unstubAllEnvs();
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+      });
+
+      it.each([
+        {projectId: '../bad-project', location: 'us-central1'},
+        {projectId: '', location: 'us-central1'},
+        {projectId: 'valid-project', location: 'evil.example#'},
+        {projectId: 'valid-project', location: 'us-central1/foo'},
+        {projectId: 'valid-project', location: ''},
+      ])(
+        'constructor rejects invalid projectId/location options %j with InputValidationError',
+        (badOptions) => {
+          expect(() => new GCPSkillRegistry(badOptions)).toThrow(
+            InputValidationError,
+          );
+        },
+      );
+
+      it('constructor rejects invalid GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION env vars', () => {
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', '../bad-env-project');
+        vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+        expect(() => new GCPSkillRegistry()).toThrow(InputValidationError);
+
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'valid-project');
+        vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'evil.example#');
+        expect(() => new GCPSkillRegistry()).toThrow(InputValidationError);
+      });
+
+      it('constructor rejects explicit empty projectId or location even when env vars are set', () => {
+        vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'valid-project');
+        vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+        expect(() => new GCPSkillRegistry({projectId: ''})).toThrow(
+          InputValidationError,
+        );
+        expect(() => new GCPSkillRegistry({location: ''})).toThrow(
+          InputValidationError,
+        );
+      });
+
+      it.each([
+        '../endpoints?pageSize=1',
+        '..',
+        '.',
+        '%2e%2e',
+        'foo:retrieve',
+        'foo\r\nbar',
+        'a/b',
+        'a\\b',
+        'skill?pageSize=1',
+        'skill#frag',
+        '',
+        'a'.repeat(129),
+      ])(
+        'getSkill rejects invalid string name %j before touching apiClient',
+        async (badName) => {
+          const apiClientGetter = vi.fn(() => {
+            throw new Error('apiClient should not be accessed');
+          });
+          const guardClient = {};
+          Object.defineProperty(guardClient, 'apiClient', {
+            get: apiClientGetter,
+          });
+          const reg = new GCPSkillRegistry({
+            client: guardClient as unknown as Client,
+          });
+
+          let caught: unknown;
+          try {
+            await reg.getSkill(badName);
+          } catch (err: unknown) {
+            caught = err;
+          }
+
+          expect(caught).toBeInstanceOf(InputValidationError);
+          const message = (caught as Error).message;
+          expect(message).not.toContain('\r');
+          expect(message).not.toContain('\n');
+          if (badName.length > 64) {
+            expect(message).toContain(`"${badName.slice(0, 64)}..."`);
+            expect(message).not.toContain(badName);
+          } else {
+            expect(message).toContain(JSON.stringify(badName));
+          }
+          expect(apiClientGetter).not.toHaveBeenCalled();
+        },
+      );
+
+      it('getSkill escapes control and bidi characters in error previews', async () => {
+        const reg = new GCPSkillRegistry({
+          client: {
+            apiClient: {request: vi.fn()},
+          } as unknown as Client,
+        });
+        const badName = 'bad\r\n\u001b\u007f\u0085\u2028\u2029\u202ename';
+
+        let caught: unknown;
+        try {
+          await reg.getSkill(badName);
+        } catch (err: unknown) {
+          caught = err;
+        }
+
+        expect(caught).toBeInstanceOf(InputValidationError);
+        const message = (caught as Error).message;
+        for (const forbidden of [
+          '\r',
+          '\n',
+          '\u001b',
+          '\u007f',
+          '\u0085',
+          '\u2028',
+          '\u2029',
+          '\u202e',
+        ]) {
+          expect(message.includes(forbidden)).toBe(false);
+        }
+        expect(message).toContain(
+          '"bad\\r\\n\\u001b\\u007f\\u0085\\u2028\\u2029\\u202ename"',
+        );
+      });
+
+      it('getSkill rejects non-string names safely without throwing coercion errors or calling apiClient', async () => {
+        const request = vi.fn();
+        const reg = new GCPSkillRegistry({
+          client: {apiClient: {request}} as unknown as Client,
+        });
+        const circular: Record<string, unknown> = {};
+        circular['self'] = circular;
+        const nullProto = Object.create(null);
+
+        for (const badName of [
+          null,
+          undefined,
+          123,
+          {},
+          Symbol('x'),
+          BigInt(42),
+          circular,
+          nullProto,
+        ]) {
+          await expect(
+            reg.getSkill(badName as unknown as string),
+          ).rejects.toThrow(InputValidationError);
+        }
+        expect(request).not.toHaveBeenCalled();
+      });
+
+      it('searchSkills rejects non-string queries before touching apiClient', async () => {
+        const request = vi.fn();
+        const reg = new GCPSkillRegistry({
+          client: {apiClient: {request}} as unknown as Client,
+        });
+
+        for (const badQuery of [null, undefined, 123, {}, ['skills']]) {
+          await expect(
+            reg.searchSkills(badQuery as unknown as string),
+          ).rejects.toThrow(InputValidationError);
+        }
+        expect(request).not.toHaveBeenCalled();
+      });
+
+      it('constructs the expected URL via a real Vertex Client and blocks fetch for malicious names', async () => {
+        const zipBuffer = createValidZipBuffer();
+        const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+          new Response(
+            JSON.stringify({zippedFilesystem: zipBuffer.toString('base64')}),
+            {
+              status: 200,
+              headers: {'Content-Type': 'application/json'},
+            },
+          ),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+
+        const realClient = new StubAuthVertexClient({
+          project: 'test-proj',
+          location: 'us-central1',
+        });
+        const reg = new GCPSkillRegistry({client: realClient});
+
+        const skill = await reg.getSkill('my.skill-1');
+        expect(skill.frontmatter.name).toBe('test-remote-skill');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+          'https://us-central1-aiplatform.googleapis.com/v1beta1/projects/test-proj/locations/us-central1/skills/my.skill-1',
+        );
+
+        fetchMock.mockClear();
+
+        for (const malicious of [
+          '../endpoints?pageSize=1',
+          '..',
+          '.',
+          '%2e%2e',
+          'foo:retrieve',
+          'foo\r\nbar',
+          123 as unknown as string,
+        ]) {
+          await expect(reg.getSkill(malicious)).rejects.toThrow(
+            InputValidationError,
+          );
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+
+      it('blocks malicious skill names end-to-end across LoadSkillTool, LoadSkillResourceTool, and RunSkillScriptTool', async () => {
+        const fetchMock = vi.fn<typeof fetch>();
+        vi.stubGlobal('fetch', fetchMock);
+
+        const realClient = new StubAuthVertexClient({
+          project: 'test-proj',
+          location: 'us-central1',
+        });
+        const reg = new GCPSkillRegistry({client: realClient});
+        const toolset = new SkillToolset([], {registry: reg});
+        const loadSkillTool = new LoadSkillTool(toolset);
+        const loadResourceTool = new LoadSkillResourceTool(toolset);
+        const runScriptTool = new RunSkillScriptTool(toolset);
+
+        for (const malicious of [
+          '../endpoints?pageSize=1',
+          '..',
+          '.',
+          '%2e%2e',
+          'foo:retrieve',
+          'foo\r\nbar',
+        ]) {
+          const loadRes = (await loadSkillTool.runAsync({
+            args: {name: malicious},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(loadRes.error_code).toBe('REGISTRY_ERROR');
+
+          const resourceRes = (await loadResourceTool.runAsync({
+            args: {skill_name: malicious, path: 'references/doc.md'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(resourceRes.error_code).toBe('REGISTRY_ERROR');
+
+          const scriptRes = (await runScriptTool.runAsync({
+            args: {skill_name: malicious, script_path: 'scripts/run.sh'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(scriptRes.errorCode).toBe('REGISTRY_ERROR');
+        }
+
+        for (const nonString of [123, {}, null]) {
+          const loadRes = (await loadSkillTool.runAsync({
+            args: {name: nonString},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(loadRes.error_code).toBe('MISSING_SKILL_NAME');
+
+          const resourceRes = (await loadResourceTool.runAsync({
+            args: {skill_name: nonString, path: 'references/doc.md'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(resourceRes.error_code).toBe('MISSING_SKILL_NAME');
+
+          const scriptRes = (await runScriptTool.runAsync({
+            args: {skill_name: nonString, script_path: 'scripts/run.sh'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(scriptRes.errorCode).toBe('MISSING_SKILL_NAME');
+        }
+
+        expect(fetchMock).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('SearchSkillsTool', () => {
@@ -313,6 +601,144 @@ Instruction body`;
       })) as Record<string, unknown>;
       expect(res.error_code).toBe('REGISTRY_ERROR');
       expect(res.error).toContain('String error failure');
+    });
+
+    describe('hardening', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it.each(['constructor', 'toString', '__proto__'])(
+        'does not filter registry result named %s as a local conflict',
+        async (key) => {
+          const mockRegistry = {
+            getSkill: vi.fn(),
+            searchSkills: vi
+              .fn()
+              .mockResolvedValue([{name: key, description: 'remote'}]),
+          };
+          const toolset = new SkillToolset([], {registry: mockRegistry});
+          const tool = new SearchSkillsTool(toolset);
+
+          const defaultRes = (await tool.runAsync({
+            args: {query: 'skills'},
+            toolContext: createMockContext(),
+          })) as Array<Record<string, unknown>>;
+          expect(defaultRes).toEqual([{name: key, description: 'remote'}]);
+
+          toolset.skills = {};
+          const reassignedRes = (await tool.runAsync({
+            args: {query: 'skills'},
+            toolContext: createMockContext(),
+          })) as Array<Record<string, unknown>>;
+          expect(reassignedRes).toEqual([{name: key, description: 'remote'}]);
+        },
+      );
+
+      it('sanitizes control characters and truncates long skill names in conflict warning logs', async () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const controlName = 'bad\r\n\u001b\u007f\u0085\u2028\u2029name';
+        const longName = `${'a'.repeat(80)}\r\nforged`;
+        const localSkills: Skill[] = [
+          {
+            frontmatter: {name: controlName, description: 'control'},
+            instructions: 'inst',
+          },
+          {
+            frontmatter: {name: longName, description: 'long'},
+            instructions: 'inst',
+          },
+        ];
+        const mockRegistry = {
+          getSkill: vi.fn(),
+          searchSkills: vi.fn().mockResolvedValue([
+            {name: controlName, description: 'remote control'},
+            {name: longName, description: 'remote long'},
+          ]),
+        };
+
+        const toolset = new SkillToolset(localSkills, {registry: mockRegistry});
+        const tool = new SearchSkillsTool(toolset);
+        const res = (await tool.runAsync({
+          args: {query: 'skills'},
+          toolContext: createMockContext(),
+        })) as Array<Record<string, unknown>>;
+
+        expect(res).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+
+        const controlMsg = String(warnSpy.mock.calls[0][0]);
+        for (const forbidden of [
+          '\r',
+          '\n',
+          '\u001b',
+          '\u007f',
+          '\u0085',
+          '\u2028',
+          '\u2029',
+        ]) {
+          expect(controlMsg.includes(forbidden)).toBe(false);
+        }
+        expect(controlMsg).toContain(
+          '"bad\\r\\n\\u001b\\u007f\\u0085\\u2028\\u2029name"',
+        );
+
+        const longMsg = String(warnSpy.mock.calls[1][0]);
+        expect(longMsg.includes('\r')).toBe(false);
+        expect(longMsg.includes('\n')).toBe(false);
+        expect(longMsg).toContain(`"${'a'.repeat(64)}..."`);
+        expect(longMsg).not.toContain('forged');
+      });
+
+      it('escapes bidi formatting characters in conflict warning logs', async () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const bidiName = 'skill\u202e\u2066\u200bname';
+        const localSkill: Skill = {
+          frontmatter: {name: bidiName, description: 'bidi'},
+          instructions: 'inst',
+        };
+        const mockRegistry = {
+          getSkill: vi.fn(),
+          searchSkills: vi
+            .fn()
+            .mockResolvedValue([{name: bidiName, description: 'remote'}]),
+        };
+
+        const toolset = new SkillToolset([localSkill], {
+          registry: mockRegistry,
+        });
+        const tool = new SearchSkillsTool(toolset);
+        const res = (await tool.runAsync({
+          args: {query: 'skills'},
+          toolContext: createMockContext(),
+        })) as Array<Record<string, unknown>>;
+
+        expect(res).toEqual([]);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        const msg = String(warnSpy.mock.calls[0][0]);
+        expect(msg.includes('\u202e')).toBe(false);
+        expect(msg.includes('\u2066')).toBe(false);
+        expect(msg.includes('\u200b')).toBe(false);
+        expect(msg).toContain('"skill\\u202e\\u2066\\u200bname"');
+      });
+
+      it('rejects non-string query arguments without calling the registry', async () => {
+        const mockRegistry = {
+          getSkill: vi.fn(),
+          searchSkills: vi.fn(),
+        };
+        const toolset = new SkillToolset([], {registry: mockRegistry});
+        const tool = new SearchSkillsTool(toolset);
+
+        for (const badQuery of [{q: 'skills'}, ['skills'], 123]) {
+          const res = (await tool.runAsync({
+            args: {query: badQuery},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(res.error_code).toBe('INVALID_ARGUMENTS');
+        }
+        expect(mockRegistry.searchSkills).not.toHaveBeenCalled();
+      });
     });
   });
 
@@ -620,5 +1046,56 @@ Instruction body`;
       })) as Record<string, unknown>;
       expect(res.errorCode).toBe('SKILL_NOT_FOUND');
     });
+
+    it.each([
+      ['null', null, 'Unknown error'],
+      ['undefined', undefined, 'Unknown error'],
+      ['symbol', Symbol('registry-fail'), 'Symbol(registry-fail)'],
+      ['null-prototype object', Object.create(null), '[unserializable]'],
+    ])(
+      'returns REGISTRY_ERROR without throwing when registry rejects with %s',
+      async (_label, rejection, expectedFragment) => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+          const failingRegistry = {
+            getSkill: vi.fn().mockRejectedValue(rejection),
+            searchSkills: vi.fn().mockRejectedValue(rejection),
+          };
+          const toolset = new SkillToolset([], {registry: failingRegistry});
+
+          const loadRes = (await new LoadSkillTool(toolset).runAsync({
+            args: {name: 'remote-skill'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(loadRes.error_code).toBe('REGISTRY_ERROR');
+          expect(loadRes.error).toContain(expectedFragment);
+
+          const resourceRes = (await new LoadSkillResourceTool(
+            toolset,
+          ).runAsync({
+            args: {skill_name: 'remote-skill', path: 'references/doc.md'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(resourceRes.error_code).toBe('REGISTRY_ERROR');
+          expect(resourceRes.error).toContain(expectedFragment);
+
+          const scriptRes = (await new RunSkillScriptTool(toolset).runAsync({
+            args: {skill_name: 'remote-skill', script_path: 'scripts/test.js'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(scriptRes.errorCode).toBe('REGISTRY_ERROR');
+          expect(scriptRes.error).toContain(expectedFragment);
+
+          const searchRes = (await new SearchSkillsTool(toolset).runAsync({
+            args: {query: 'skills'},
+            toolContext: createMockContext(),
+          })) as Record<string, unknown>;
+          expect(searchRes.error_code).toBe('REGISTRY_ERROR');
+          expect(searchRes.error).toContain(expectedFragment);
+        } finally {
+          warnSpy.mockRestore();
+        }
+      },
+    );
   });
 });

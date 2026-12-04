@@ -11,6 +11,8 @@ import {
 } from '@google/adk-integrations';
 import {describe, expect, it} from 'vitest';
 
+import {resolveToolSettings} from '../../src/bigquery/config.js';
+
 describe('BigQueryToolConfig and WriteMode', () => {
   it('exposes the expected string values for WriteMode', () => {
     expect(WriteMode.BLOCKED).toBe('blocked');
@@ -59,5 +61,73 @@ describe('BigQueryToolConfig and WriteMode', () => {
     expect(isBigQueryToolConfig(null)).toBe(false);
     expect(isBigQueryToolConfig(undefined)).toBe(false);
     expect(isBigQueryToolConfig('config')).toBe(false);
+  });
+});
+
+describe('resolveToolSettings', () => {
+  it('prefers settings over deprecated config when both are provided', () => {
+    const settings = new BigQueryToolConfig({
+      writeMode: WriteMode.BLOCKED,
+      maxQueryResultRows: 10,
+    });
+    const config = new BigQueryToolConfig({
+      writeMode: WriteMode.ALLOWED,
+      maxQueryResultRows: 100,
+    });
+
+    expect(resolveToolSettings({settings, config})).toBe(settings);
+    expect(
+      resolveToolSettings({
+        settings: {writeMode: WriteMode.PROTECTED},
+        config: {writeMode: WriteMode.ALLOWED},
+      }),
+    ).toEqual({writeMode: WriteMode.PROTECTED});
+  });
+
+  it('falls back to plain-object config when settings key is omitted', () => {
+    const plainConfig = {
+      writeMode: WriteMode.ALLOWED,
+      maxQueryResultRows: 25,
+    };
+    expect(resolveToolSettings({config: plainConfig})).toBe(plainConfig);
+  });
+
+  it('ignores plain-object config whenever settings is an own property, with or without credentials', () => {
+    const forgedPlainConfig = {writeMode: WriteMode.ALLOWED};
+
+    expect(
+      resolveToolSettings({
+        settings: undefined,
+        config: forgedPlainConfig,
+      }),
+    ).toBeUndefined();
+
+    const argsWithCredentials = {
+      credentials: {token: 'tok'},
+      settings: undefined,
+      config: forgedPlainConfig,
+    };
+    expect(resolveToolSettings(argsWithCredentials)).toBeUndefined();
+  });
+
+  it('honors a branded BigQueryToolConfig even when settings is an own undefined property', () => {
+    const brandedConfig = new BigQueryToolConfig({
+      writeMode: WriteMode.PROTECTED,
+      maxQueryResultRows: 15,
+    });
+
+    expect(
+      resolveToolSettings({
+        settings: undefined,
+        config: brandedConfig,
+      }),
+    ).toBe(brandedConfig);
+  });
+
+  it('returns undefined when both settings and config are absent or undefined', () => {
+    expect(resolveToolSettings({})).toBeUndefined();
+    expect(
+      resolveToolSettings({settings: undefined, config: undefined}),
+    ).toBeUndefined();
   });
 });

@@ -16,13 +16,13 @@ import {
 } from '@google/genai';
 
 import {adaptComputerUseTool} from '../tools/computer_use/computer_use_toolset.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
+import {AsyncQueue} from '../utils/async_queue.js';
 import {mergeTrackingHeaders} from '../utils/client_labels.js';
 import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
-import {GoogleLLMVariant} from '../utils/variant_utils.js';
-
-import {AsyncQueue} from '../utils/async_queue.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
+import {GoogleLLMVariant} from '../utils/variant_utils.js';
 import {BaseLlm} from './base_llm.js';
 import {BaseLlmConnection} from './base_llm_connection.js';
 import {GeminiLlmConnection} from './gemini_llm_connection.js';
@@ -146,13 +146,13 @@ export class Gemini extends BaseLlm {
    * @returns A list of supported models.
    */
   static override readonly supportedModels: Array<string | RegExp> = [
-    /gemini-.*/,
+    /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // model optimizer pattern
-    /^model-optimizer-.*/,
+    /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // fine-tuned vertex endpoint pattern
-    /projects\/.+\/locations\/.+\/endpoints\/.+/,
+    /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
     // vertex gemini long name
-    /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
+    /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
   ];
 
   private _apiClient?: GoogleGenAI;
@@ -215,7 +215,7 @@ export class Gemini extends BaseLlm {
       const streamResult =
         await this.apiClient.models.generateContentStream(params);
       const aggregator = new GeminiStreamingResponseAggregator();
-      for await (const response of streamResult) {
+      for await (const response of toClosableAsyncIterable(streamResult)) {
         yield* aggregator.processResponse(response);
       }
       const finalResponse = aggregator.close();

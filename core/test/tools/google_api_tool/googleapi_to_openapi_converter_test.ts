@@ -7,6 +7,7 @@
 import {
   Context,
   createSession,
+  InputValidationError,
   InvocationContext,
   LlmAgent,
   OpenAPIToolset,
@@ -209,17 +210,20 @@ function createPreparedOpenapiSpec(): OpenAPIV3.Document {
   };
 }
 
-describe('TestGoogleApiToOpenApiConverter', () => {
+// TestGoogleApiToOpenApiConverter
+describe('GoogleApiToOpenApiConverter', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
 
-  it('test_init', () => {
+  // test_init
+  it('initializes with API name and version', () => {
     const converter = new GoogleApiToOpenApiConverter('calendar', 'v3');
     expect(converter).toBeDefined();
   });
 
-  it('test_fetch_google_api_spec', async () => {
+  // test_fetch_google_api_spec
+  it('fetches the Google API discovery spec from the discovery URL', async () => {
     const calendarApiSpec = createCalendarApiSpec();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: true,
@@ -235,7 +239,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     );
   });
 
-  it('test_fetch_google_api_spec_error', async () => {
+  // test_fetch_google_api_spec_error
+  it('throws an HTTP error when fetching the Google API spec fails', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: false,
       status: 404,
@@ -248,7 +253,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     );
   });
 
-  it('test_convert_info', () => {
+  // test_convert_info
+  it('converts API metadata into OpenAPI info and externalDocs', () => {
     const calendarApiSpec = createCalendarApiSpec();
     const openapiSpec = createPreparedOpenapiSpec();
     convertInfo(calendarApiSpec, openapiSpec, 'calendar', 'v3');
@@ -263,7 +269,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(externalDocs?.url).toBe('https://developers.google.com/calendar/');
   });
 
-  it('test_convert_servers', () => {
+  // test_convert_servers
+  it('converts rootUrl and servicePath into OpenAPI servers', () => {
     const calendarApiSpec = createCalendarApiSpec();
     const openapiSpec = createPreparedOpenapiSpec();
     convertServers(calendarApiSpec, openapiSpec, 'calendar', 'v3');
@@ -274,7 +281,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(servers[0].description).toBe('calendar v3 API');
   });
 
-  it('test_convert_security_schemes', () => {
+  // test_convert_security_schemes
+  it('converts OAuth2 scopes and adds apiKey to securitySchemes', () => {
     const calendarApiSpec = createCalendarApiSpec();
     const openapiSpec = createPreparedOpenapiSpec();
     convertSecuritySchemes(calendarApiSpec, openapiSpec);
@@ -298,7 +306,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(apiKey.name).toBe('key');
   });
 
-  it('test_convert_schemas', () => {
+  // test_convert_schemas
+  it('converts discovery schemas and nested references into component schemas', () => {
     const calendarApiSpec = createCalendarApiSpec();
     const openapiSpec = createPreparedOpenapiSpec();
     convertSchemas(calendarApiSpec, openapiSpec);
@@ -333,7 +342,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(responseStatus.enum).toContain('accepted');
   });
 
-  it('test_convert_schema_object', () => {
+  // test_convert_schema_object
+  it('converts object, array, ref, and enum schema definitions', () => {
     const cases: Array<{
       schemaDef: GoogleApiSchema;
       expectedType: string | undefined;
@@ -386,7 +396,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     }
   });
 
-  it('test_extract_path_parameters', () => {
+  // test_extract_path_parameters
+  it('extracts path parameter names from URL templates', () => {
     const cases: Array<{path: string; expectedParams: string[]}> = [
       {
         path: '/calendars/{calendarId}/events/{eventId}',
@@ -409,7 +420,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     }
   });
 
-  it('test_convert_parameter_schema', () => {
+  // test_convert_parameter_schema
+  it('converts parameter pattern, integer format, and enum attributes', () => {
     const cases: Array<{
       paramData: GoogleApiParameter;
       expectedResult: Record<string, unknown>;
@@ -443,7 +455,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     }
   });
 
-  it('test_convert', async () => {
+  // test_convert
+  it('fetches and converts a discovery spec into a complete OpenAPI document', async () => {
     const calendarApiSpec = createCalendarApiSpec();
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: true,
@@ -487,7 +500,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(responseSchema.$ref).toBe('#/components/schemas/Calendar');
   });
 
-  it('test_convert_methods', () => {
+  // test_convert_methods
+  it('converts resource methods into OpenAPI paths, parameters, and bodies', () => {
     const calendarApiSpec = createCalendarApiSpec();
     const openapiSpec = createPreparedOpenapiSpec();
     const methods = calendarApiSpec.resources?.['calendars']?.methods ?? {};
@@ -519,7 +533,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(responseRef.$ref).toBe('#/components/schemas/Calendar');
   });
 
-  it('test_convert_resources', () => {
+  // test_convert_resources
+  it('recursively converts nested resources into OpenAPI path operations', () => {
     const calendarApiSpec = createCalendarApiSpec();
     const openapiSpec = createPreparedOpenapiSpec();
     convertResources(calendarApiSpec.resources ?? {}, openapiSpec);
@@ -539,7 +554,8 @@ describe('TestGoogleApiToOpenApiConverter', () => {
     expect(paramNames).toContain('orderBy');
   });
 
-  it('test_integration_calendar_api', async () => {
+  // test_integration_calendar_api
+  it('converts the full Calendar API discovery spec end-to-end', async () => {
     const calendarApiSpec = createCalendarApiSpec();
     vi.spyOn(globalThis, 'fetch').mockResolvedValue({
       ok: true,
@@ -977,5 +993,74 @@ describe('GoogleApiToOpenApiConverter flatPath handling', () => {
         schema: {type: 'string'},
       },
     ]);
+  });
+});
+
+describe('GoogleApiToOpenApiConverter input validation and prototype safety', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each(['.', '..', 'a/b', 'a?b=1', 'a#frag', 'a:b', '%2e%2e'])(
+    'rejects unsafe apiName or apiVersion %j before calling fetch',
+    (unsafeSegment) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      expect(
+        () => new GoogleApiToOpenApiConverter(unsafeSegment, 'v3'),
+      ).toThrow(InputValidationError);
+      expect(
+        () => new GoogleApiToOpenApiConverter('calendar', unsafeSegment),
+      ).toThrow(InputValidationError);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('defines __proto__ as an own property without prototype mutation across conversion helpers', () => {
+    const rawSpec = JSON.parse(
+      '{"auth":{"oauth2":{"scopes":{"__proto__":{"description":"proto scope"}}}},"schemas":{"__proto__":{"type":"object","properties":{"__proto__":{"type":"string"}}}}}',
+    ) as GoogleApiSpec;
+    const protoSchemaDef = JSON.parse(
+      '{"type":"object","properties":{"__proto__":{"type":"string"}}}',
+    ) as GoogleApiSchema;
+
+    const openapiSpec = createPreparedOpenapiSpec();
+    convertSecuritySchemes(rawSpec, openapiSpec);
+    convertSchemas(rawSpec, openapiSpec);
+    convertMethods(
+      {
+        protoMethod: {
+          id: 'proto.op',
+          path: 'items',
+          httpMethod: '__proto__',
+        },
+      },
+      '/',
+      openapiSpec,
+    );
+
+    const oauth2 = openapiSpec.components?.securitySchemes?.[
+      'oauth2'
+    ] as OpenAPIV3.OAuth2SecurityScheme;
+    const scopes = oauth2.flows.authorizationCode?.scopes ?? {};
+    expect(Object.getPrototypeOf(scopes)).toBe(Object.prototype);
+    expect(Object.hasOwn(scopes, '__proto__')).toBe(true);
+    expect(scopes['__proto__']).toBe('proto scope');
+
+    const schemas = openapiSpec.components?.schemas ?? {};
+    expect(Object.getPrototypeOf(schemas)).toBe(Object.prototype);
+    expect(Object.hasOwn(schemas, '__proto__')).toBe(true);
+
+    const convertedSchema = convertSchemaObject(
+      protoSchemaDef,
+    ) as OpenAPIV3.SchemaObject;
+    const props = convertedSchema.properties as Record<string, unknown>;
+    expect(Object.getPrototypeOf(props)).toBe(Object.prototype);
+    expect(Object.hasOwn(props, '__proto__')).toBe(true);
+    expect(props['__proto__']).toEqual({type: 'string'});
+
+    const pathItem = openapiSpec.paths['/items'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(pathItem)).toBe(Object.prototype);
+    expect(Object.hasOwn(pathItem, '__proto__')).toBe(true);
   });
 });

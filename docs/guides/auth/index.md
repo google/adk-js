@@ -8,20 +8,20 @@ A tool that calls a protected API needs two things: a description of how the API
 
 Some credentials work as configured, such as an API key. Others have to be exchanged or refreshed first. An OAuth2 client ID and secret become an authorization URI the user visits, the user's sign-in becomes an access token, an expired token is refreshed with its refresh token, and the access token becomes an HTTP bearer credential. A service account key becomes an access token in the same way. The units below each own one step of that chain:
 
-| Unit                                                       | Step                                                                                         |
-| :--------------------------------------------------------- | :------------------------------------------------------------------------------------------- |
-| `AuthCredential`, `AuthConfig`                             | The shapes every other unit reads and writes.                                                |
-| `AuthSchemeType`, `OAuthGrantType`                         | Runtime values for the OpenAPI scheme types and the OAuth2 grant types.                      |
-| `CredentialManager`                                        | Loads, exchanges, refreshes, and persists credentials through `BaseCredentialService`.       |
-| `BaseCredentialService`, `InMemoryCredentialService`       | Stores and loads exchanged credentials scoped by application, user, and `credentialKey`.     |
-| `SessionStateCredentialService`                            | Stores and loads exchanged credentials in session state under `credentialKey`.               |
-| `CredentialExchangerRegistry`, `OAuth2CredentialExchanger` | Maps credential types to `BaseCredentialExchanger` instances and exchanges OAuth2 responses. |
-| `CredentialRefresherRegistry`, `OAuth2CredentialRefresher` | Maps credential types to `BaseCredentialRefresher` instances and refreshes expired tokens.   |
-| `AuthHandler`                                              | Builds the auth request for the client and stores the client's response.                     |
-| `AuthPreprocessor`                                         | Hands a credential response from the client to `AuthHandler` and resumes the tool.           |
-| `AutoAuthCredentialExchanger`                              | Picks the exchanger for a credential type. OpenAPI tools use it by default.                  |
-| `OAuth2BearerExchanger`                                    | Turns an OAuth2 or OpenID Connect access token into an HTTP bearer credential.               |
-| `ServiceAccountCredentialExchanger`                        | Turns a Google service account key, or application default credentials, into a bearer token. |
+| Unit                                                       | Step                                                                                                      |
+| :--------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
+| `AuthCredential`, `AuthConfig`                             | The shapes every other unit reads and writes.                                                             |
+| `AuthSchemeType`, `OAuthGrantType`                         | Runtime values for the OpenAPI scheme types and the OAuth2 grant types.                                   |
+| `CredentialManager`                                        | Loads, exchanges, refreshes, and persists credentials through `BaseCredentialService`.                    |
+| `BaseCredentialService`, `InMemoryCredentialService`       | Stores and loads exchanged credentials scoped by application, user, and `credentialKey`.                  |
+| `SessionStateCredentialService`                            | Stores and loads exchanged credentials in internal session state (`__adk_internal_cred_<credentialKey>`). |
+| `CredentialExchangerRegistry`, `OAuth2CredentialExchanger` | Maps credential types to `BaseCredentialExchanger` instances and exchanges OAuth2 responses.              |
+| `CredentialRefresherRegistry`, `OAuth2CredentialRefresher` | Maps credential types to `BaseCredentialRefresher` instances and refreshes expired tokens.                |
+| `AuthHandler`                                              | Builds the auth request for the client and stores the client's response.                                  |
+| `AuthPreprocessor`                                         | Hands a credential response from the client to `AuthHandler` and resumes the tool.                        |
+| `AutoAuthCredentialExchanger`                              | Picks the exchanger for a credential type. OpenAPI tools use it by default.                               |
+| `OAuth2BearerExchanger`                                    | Turns an OAuth2 or OpenID Connect access token into an HTTP bearer credential.                            |
+| `ServiceAccountCredentialExchanger`                        | Turns a Google service account key, or application default credentials, into a bearer token.              |
 
 ## Get started
 
@@ -87,11 +87,11 @@ An OpenAPI tool resolves its credential through `ToolAuthHandler`, which calls `
 
 The copy matters because the client fills in the request. When the user finishes signing in, the client sets `exchangedAuthCredential.oauth2.authResponseUri` on the request it received. That write does not reach the tool's own config, so a second request for the same tool starts from the credential you configured.
 
-`generateAuthUri` reads the authorization endpoint from the scheme. For an `OpenIdConnectWithConfig` it uses `authorizationEndpoint` and `scopes`. For an `oauth2` scheme it uses the first flow among `implicit`, `authorizationCode`, `clientCredentials` and `password`, with that flow's `authorizationUrl`, or its `tokenUrl` when there is no `authorizationUrl`, and the keys of its `scopes`. The URI always carries `client_id`, `response_type=code`, a random `state`, `access_type=offline` and `prompt=consent`. It carries `redirect_uri` only when the credential sets `redirectUri`, and `scope` only when the scheme lists at least one scope. An empty `redirect_uri` would override the redirect you registered with the provider, which some providers reject, so leaving it out lets the provider use its registered value.
+`generateAuthUri` reads the authorization endpoint from the scheme. For an `OpenIdConnectWithConfig` it uses `authorizationEndpoint` and `scopes`. For an `oauth2` scheme it uses the first flow among `implicit`, `authorizationCode`, `clientCredentials` and `password`, with that flow's `authorizationUrl`, or its `tokenUrl` when there is no `authorizationUrl`, and the keys of its `scopes`. The URI always carries `client_id`, `response_type=code`, a random `state`, `access_type=offline`, and `prompt` (which defaults to `'consent'` when `oauth2.prompt` is unset or empty). It carries `redirect_uri` only when the credential sets `redirectUri`, and `scope` only when the scheme lists at least one scope. An empty `redirect_uri` would override the redirect you registered with the provider, which some providers reject, so leaving it out lets the provider use its registered value.
 
 ### Storing the response
 
-`AuthPreprocessor` runs before each model call of an `LlmAgent`. When the latest event holds a response to an `adk_request_credential` function call that the agent raised, it binds the response to the original request, calls `AuthHandler.parseAndStoreAuthResponse`, and runs the tool call that was waiting for the credential again. `parseAndStoreAuthResponse` stores the credential in session state under `temp:` plus the `credentialKey`. For `oauth2` and `openIdConnect` it first calls `AuthHandler.exchangeAuthToken` to exchange the authorization response for tokens. `getAuthResponse` reads the stored credential back.
+`AuthPreprocessor` runs before each model call of an `LlmAgent`. When the latest event holds a response to an `adk_request_credential` function call that the agent raised, it binds the response to the original request, calls `AuthHandler.parseAndStoreAuthResponse`, and runs the tool call that was waiting for the credential again. `parseAndStoreAuthResponse` stores the credential in session state under `temp:__adk_internal_auth_` plus the `credentialKey`. For `oauth2` and `openIdConnect` it first calls `AuthHandler.exchangeAuthToken` to exchange the authorization response for tokens. `getAuthResponse` reads the stored credential back.
 
 ### Managing credentials with `CredentialManager`
 
@@ -108,9 +108,9 @@ The copy matters because the client fills in the request. When the user finishes
 
 ### Storing credentials in session state
 
-`SessionStateCredentialService` is a `BaseCredentialService` that keeps the exchanged credential in the session state of the context it is given, under the config's `credentialKey`. A credential saved in one session is not visible from another. `saveCredential` strips `oauth2.clientSecret` on a copy before writing to session state, and `loadCredential` validates the stored value with `isAuthCredential` (ignoring non-credential entries) and restores the configured `rawAuthCredential.oauth2.clientSecret` onto a copy. `saveCredential` writes nothing when the config has no `exchangedAuthCredential`, so it never clears a credential that is already stored.
+`SessionStateCredentialService` is a `BaseCredentialService` that keeps the exchanged credential in the session state of the context it is given, under `__adk_internal_cred_` plus the config's `credentialKey`. Storing it under the reserved `__adk_internal_` prefix prevents caller session ingress from pre-seeding credentials and lets `publicSession` and `publicEvent` redact them on egress. A credential saved in one session is not visible from another. `saveCredential` strips `oauth2.clientSecret` on a copy before writing to session state, and `loadCredential` validates the stored value with `isAuthCredential` (ignoring non-credential entries) and restores the configured `rawAuthCredential.oauth2.clientSecret` onto a copy. `saveCredential` writes nothing when the config has no `exchangedAuthCredential`, so it never clears a credential that is already stored.
 
-Session state is not secure storage. Depending on the session service and the runner environment, it is returned by session-read endpoints and may be persisted in plaintext, logged, or reachable through XSS; the end user's own access and refresh tokens remain in clear text. Use a secure vault or encrypted storage for production applications.
+Session state is not secure storage. Depending on the session service and the runner environment, underlying session state may be persisted in plaintext, logged, or reachable through XSS; the end user's own access and refresh tokens remain in clear text in the backing store. Use a secure vault or encrypted storage for production applications.
 
 ```ts
 import {Runner, SessionStateCredentialService} from '@google/adk';
@@ -158,15 +158,16 @@ For `OAUTH2` and `OPEN_ID_CONNECT`, the default exchanger passes through a crede
 
 An `AuthCredential` carries `authType`, one of the `AuthCredentialTypes` values, and the block that matches it: `apiKey`, `http`, `oauth2` or `serviceAccount`. In the `oauth2` block, these fields affect the auth request:
 
-| Field                 | Type     | Default | Description                                                            |
-| :-------------------- | :------- | :------ | :--------------------------------------------------------------------- |
-| `clientId`            | `string` | unset   | Sent as `client_id`. Required, with `clientSecret`, to build the URI.  |
-| `clientSecret`        | `string` | unset   | Required to build the URI. Never sent in it.                           |
-| `redirectUri`         | `string` | unset   | Sent as `redirect_uri`. Left out of the URI when unset.                |
-| `audience`            | `string` | unset   | Sent as `audience` when set.                                           |
-| `nonce`               | `string` | unset   | Sent as `nonce` when set.                                              |
-| `codeChallengeMethod` | `string` | unset   | Requests PKCE. Only `'S256'` is accepted.                              |
-| `codeVerifier`        | `string` | unset   | The PKCE verifier. Generated when PKCE is requested and this is unset. |
+| Field                 | Type     | Default     | Description                                                            |
+| :-------------------- | :------- | :---------- | :--------------------------------------------------------------------- |
+| `clientId`            | `string` | unset       | Sent as `client_id`. Required, with `clientSecret`, to build the URI.  |
+| `clientSecret`        | `string` | unset       | Required to build the URI. Never sent in it.                           |
+| `redirectUri`         | `string` | unset       | Sent as `redirect_uri`. Left out of the URI when unset.                |
+| `audience`            | `string` | unset       | Sent as `audience` when set.                                           |
+| `prompt`              | `string` | `'consent'` | Sent as `prompt`. Defaults to `'consent'` when unset or empty.         |
+| `nonce`               | `string` | unset       | Sent as `nonce` when set.                                              |
+| `codeChallengeMethod` | `string` | unset       | Requests PKCE. Only `'S256'` is accepted.                              |
+| `codeVerifier`        | `string` | unset       | The PKCE verifier. Generated when PKCE is requested and this is unset. |
 
 `AuthHandler` takes one constructor argument, `authConfig`, and exposes it as a public, writable `authConfig` property. Each method reads the current value, so assigning a new config changes what the next call does.
 

@@ -106,15 +106,15 @@ export class WriterLifecycle {
   }
 
   getDropStats(): DropStats {
-    const totals: DropStats = Object.fromEntries(this.localDropCounts);
+    const totals = new Map(this.localDropCounts);
     for (const writer of [this.writer, this.releasing]) {
       for (const [reason, count] of Object.entries(
         writer?.batchProcessor.getDropStats() ?? {},
       )) {
-        totals[reason] = (totals[reason] ?? 0) + count;
+        totals.set(reason, (totals.get(reason) ?? 0) + count);
       }
     }
-    return totals;
+    return Object.fromEntries(totals);
   }
 
   async flush(): Promise<void> {

@@ -5,7 +5,7 @@
  */
 import {Event} from '../events/event.js';
 import {FunctionTool} from '../tools/function_tool.js';
-
+import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent} from './base_agent.js';
 import {InvocationContext} from './invocation_context.js';
@@ -58,8 +58,20 @@ export class SequentialAgent extends BaseAgent {
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
     for (const subAgent of this.subAgents) {
-      for await (const event of subAgent.runAsync(context)) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
+      for await (const event of new Aclosing(subAgent.runAsync(context))) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
         yield event;
+
+        if (context.abortSignal?.aborted) {
+          return;
+        }
       }
     }
   }
@@ -78,11 +90,22 @@ export class SequentialAgent extends BaseAgent {
   protected async *runLiveImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (context.abortSignal?.aborted) {
+      return;
+    }
+
     for (const subAgent of this.subAgents) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       if (isLlmAgent(subAgent)) {
         const agentTools = await subAgent.canonicalTools(
           new ReadonlyContext(context),
         );
+        if (context.abortSignal?.aborted) {
+          return;
+        }
         const taskCompletedToolAlreadyAdded = agentTools.some(
           (tool) => tool.name === TASK_COMPLETED_TOOL_NAME,
         );
@@ -103,8 +126,20 @@ export class SequentialAgent extends BaseAgent {
     }
 
     for (const subAgent of this.subAgents) {
-      for await (const event of subAgent.runLive(context)) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
+      for await (const event of new Aclosing(subAgent.runLive(context))) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
         yield event;
+
+        if (context.abortSignal?.aborted) {
+          return;
+        }
       }
     }
   }

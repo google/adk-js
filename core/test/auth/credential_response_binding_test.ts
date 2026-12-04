@@ -30,12 +30,17 @@ import {
   Event,
   InvocationContext,
   createEvent,
+  tempInternalStateKey,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../../src/agents/functions.js';
 import {AuthCredential} from '../../src/auth/auth_credential.js';
 import {AuthConfig} from '../../src/auth/auth_tool.js';
 import {bindCredentialResponse} from '../../src/auth/credential_response_binding.js';
+
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
 
 // Resuming the waiting tool is a separate concern; stub it so each test is
 // about the credential that gets stored. `AuthHandler` is deliberately left
@@ -175,7 +180,8 @@ async function resume(invocationContext: InvocationContext): Promise<unknown> {
 
 /** The credential the waiting tool will read. */
 function storedCredential(state: Record<string, unknown>) {
-  return state[`temp:${CREDENTIAL_KEY}`] as AuthCredential | undefined;
+  return state[tempInternalStateKey(`auth_${CREDENTIAL_KEY}`)] as
+    AuthCredential | undefined;
 }
 
 describe('credential response binding', () => {
@@ -288,6 +294,9 @@ describe('credential response binding', () => {
     await resume(invocationContext);
 
     expect(state['temp:attacker-chosen-key']).toBeUndefined();
+    expect(
+      state[tempInternalStateKey('auth_attacker-chosen-key')],
+    ).toBeUndefined();
   });
 
   // The legitimate flow has to keep working: the client answers with the

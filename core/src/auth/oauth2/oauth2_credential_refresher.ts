@@ -5,6 +5,7 @@
  */
 
 import {logger} from '../../utils/logger.js';
+import {assertSafeOutboundUrl} from '../../utils/resource_name_validation.js';
 import {AuthCredential} from '../auth_credential.js';
 import {AuthScheme} from '../auth_schemes.js';
 import {BaseCredentialRefresher} from '../refresher/base_credential_refresher.js';
@@ -75,14 +76,18 @@ export class OAuth2CredentialRefresher implements BaseCredentialRefresher {
       return authCredential;
     }
 
-    const body = new URLSearchParams();
-    body.set('grant_type', 'refresh_token');
-    body.set('refresh_token', authCredential.oauth2.refreshToken);
-    body.set('client_id', authCredential.oauth2.clientId);
-    body.set('client_secret', authCredential.oauth2.clientSecret);
-
     try {
-      const data = await fetchOAuth2Tokens(tokenEndpoint, body);
+      const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
+        requireHttps: true,
+      });
+
+      const body = new URLSearchParams();
+      body.set('grant_type', 'refresh_token');
+      body.set('refresh_token', authCredential.oauth2.refreshToken);
+      body.set('client_id', authCredential.oauth2.clientId);
+      body.set('client_secret', authCredential.oauth2.clientSecret);
+
+      const data = await fetchOAuth2Tokens(validatedEndpoint.href, body);
 
       const updatedOAuth2 = {
         ...authCredential.oauth2,

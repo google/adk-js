@@ -143,6 +143,27 @@ describe('createLlmResponse', () => {
       const result = createLlmResponse(response);
       expect(result.content).toBeUndefined();
     });
+
+    it('preserves finishReason when candidate has no content parts', () => {
+      const withoutContent = createLlmResponse(
+        makeResponse({
+          candidates: [{finishReason: FinishReason.SAFETY}],
+        }),
+      );
+      const withEmptyParts = createLlmResponse(
+        makeResponse({
+          candidates: [
+            {
+              content: {parts: [], role: 'model'},
+              finishReason: FinishReason.MAX_TOKENS,
+            },
+          ],
+        }),
+      );
+
+      expect(withoutContent.finishReason).toBe(FinishReason.SAFETY);
+      expect(withEmptyParts.finishReason).toBe(FinishReason.MAX_TOKENS);
+    });
   });
 
   describe('prompt feedback block', () => {

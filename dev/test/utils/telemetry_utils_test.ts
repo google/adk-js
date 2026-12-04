@@ -8,6 +8,7 @@ import * as adk from '@google/adk';
 import type {Resource} from '@opentelemetry/resources';
 import {
   BasicTracerProvider,
+  type ReadableSpan,
   SimpleSpanProcessor,
   SpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
@@ -15,8 +16,35 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {
   ApiServerSpanExporter,
+  InMemoryExporter,
   setupTelemetry,
 } from '../../src/utils/telemetry_utils.js';
+
+async function captureSpan(
+  name: string,
+  attributes: Record<string, string>,
+): Promise<ReadableSpan> {
+  const captured: ReadableSpan[] = [];
+  const processor: SpanProcessor = {
+    onStart() {},
+    onEnd(span: ReadableSpan) {
+      captured.push(span);
+    },
+    forceFlush: () => Promise.resolve(),
+    shutdown: () => Promise.resolve(),
+  };
+  const provider = new BasicTracerProvider({spanProcessors: [processor]});
+  try {
+    const span = provider.getTracer('test').startSpan(name, {attributes});
+    span.end();
+    if (captured.length !== 1) {
+      throw new Error(`Expected 1 captured span, got ${captured.length}`);
+    }
+    return captured[0];
+  } finally {
+    await provider.shutdown();
+  }
+}
 
 async function exportSpan(
   name: string,
@@ -57,6 +85,104 @@ describe('ApiServerSpanExporter', () => {
     const traceDict = await exportSpan('invoke_agent root', 'event-1');
 
     expect(traceDict).toEqual({});
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'stores %s eventId as an own property without mutating the traceDict prototype',
+    async (eventId) => {
+      const traceDict: Record<string, Record<string, unknown>> = {};
+      const exporter = new ApiServerSpanExporter(traceDict);
+      const firstSpan = await captureSpan('call_llm', {
+        'gcp.vertex.agent.event_id': eventId,
+      });
+      const secondSpan = await captureSpan('execute_tool lookup', {
+        'gcp.vertex.agent.event_id': eventId,
+      });
+      const callback = vi.fn();
+
+      expect(() => exporter.export([firstSpan], callback)).not.toThrow();
+      expect(callback).toHaveBeenCalledWith({code: 0});
+      expect(Object.getPrototypeOf(traceDict)).toBe(Object.prototype);
+      expect(Object.hasOwn(traceDict, eventId)).toBe(true);
+      expect(traceDict[eventId]).toMatchObject({
+        'gcp.vertex.agent.event_id': eventId,
+        trace_id: firstSpan.spanContext().traceId,
+        span_id: firstSpan.spanContext().spanId,
+      });
+
+      expect(() => exporter.export([secondSpan], callback)).not.toThrow();
+      expect(Object.getPrototypeOf(traceDict)).toBe(Object.prototype);
+      expect(Object.hasOwn(traceDict, eventId)).toBe(true);
+      expect(Object.keys(traceDict)).toContain(eventId);
+      expect(traceDict[eventId]).toMatchObject({
+        'gcp.vertex.agent.event_id': eventId,
+        trace_id: secondSpan.spanContext().traceId,
+        span_id: secondSpan.spanContext().spanId,
+      });
+    },
+  );
+});
+
+describe('InMemoryExporter', () => {
+  it.each(['constructor', 'toString', '__proto__'])(
+    'handles %s sessionId on a plain traceDict without throwing or mutating its prototype',
+    async (sessionId) => {
+      const traceDict: Record<string, string[]> = {};
+      const exporter = new InMemoryExporter(traceDict);
+      const unrelatedSpan = await captureSpan('call_llm', {
+        'gcp.vertex.agent.session_id': 'other-session',
+      });
+      const callback = vi.fn();
+
+      exporter.export([unrelatedSpan], callback);
+      expect(exporter.getFinishedSpans(sessionId)).toEqual([]);
+
+      const firstSpan = await captureSpan('call_llm', {
+        'gcp.vertex.agent.session_id': sessionId,
+      });
+      const secondSpan = await captureSpan('call_llm', {
+        'gen_ai.conversation.id': sessionId,
+      });
+
+      expect(() => exporter.export([firstSpan], callback)).not.toThrow();
+      expect(() => exporter.export([secondSpan], callback)).not.toThrow();
+      expect(callback).toHaveBeenCalledTimes(3);
+      expect(callback).toHaveBeenNthCalledWith(2, {code: 0});
+      expect(callback).toHaveBeenNthCalledWith(3, {code: 0});
+
+      expect(Object.getPrototypeOf(traceDict)).toBe(Object.prototype);
+      expect(Object.hasOwn(traceDict, sessionId)).toBe(true);
+      expect(Object.keys(traceDict)).toContain(sessionId);
+      expect(traceDict[sessionId]).toEqual([
+        firstSpan.spanContext().traceId,
+        secondSpan.spanContext().traceId,
+      ]);
+      expect(exporter.getFinishedSpans(sessionId)).toEqual([
+        firstSpan,
+        secondSpan,
+      ]);
+    },
+  );
+
+  it('initializes trace IDs when a caller-supplied traceDict has an own undefined entry', async () => {
+    const traceDict: Record<string, string[]> = {};
+    Object.defineProperty(traceDict, 'session-1', {
+      value: undefined,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    const exporter = new InMemoryExporter(traceDict);
+    const span = await captureSpan('call_llm', {
+      'gcp.vertex.agent.session_id': 'session-1',
+    });
+    const callback = vi.fn();
+
+    expect(exporter.getFinishedSpans('session-1')).toEqual([]);
+    expect(() => exporter.export([span], callback)).not.toThrow();
+    expect(callback).toHaveBeenCalledWith({code: 0});
+    expect(traceDict['session-1']).toEqual([span.spanContext().traceId]);
+    expect(exporter.getFinishedSpans('session-1')).toEqual([span]);
   });
 });
 

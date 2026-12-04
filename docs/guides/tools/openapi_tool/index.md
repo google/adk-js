@@ -20,7 +20,7 @@ Reach for it when the API you want the agent to call has a spec. Write a
 `FunctionTool` when there is no spec, when the call is not HTTP, or when you
 want the model to see an operation that does not map to one endpoint. For a
 tool server speaking the Model Context Protocol rather than plain HTTP, use
-`MCPToolset`.
+`McpToolset`.
 
 Most callers touch two classes. The rest are the stages `OpenAPIToolset` runs
 for you, exported because you sometimes want one on its own.
@@ -150,12 +150,14 @@ filter later hides. Every tool is logged at `info` as `Parsed tool: <name>`,
 which is how you check a spec produced the names you expected.
 
 **4. On each call, the tool assembles a request.** `RestApiTool` prepares the
-credential through `ToolAuthHandler`, places each argument according to the
-`in` value of the parameter it came from — path arguments percent-encoded and
-substituted, query arguments appended, header arguments set, cookie arguments
-serialized into one `Cookie` header, body arguments assembled using the first
-media type the request body declares — sends it, and parses the response as
-JSON when the server says it is JSON.
+credential through `ToolAuthHandler`, initializes a default
+`User-Agent: google-adk/<version> (tool: <name>)` header, places each argument
+according to the `in` value of the parameter it came from — path arguments
+percent-encoded and substituted, query arguments appended, header arguments set
+(overriding default headers case-insensitively), cookie arguments serialized into
+one `Cookie` header, body arguments assembled using the first media type the
+request body declares — sends it, and parses the response as JSON when the
+server says it is JSON.
 
 ### Names the model sees
 
@@ -225,10 +227,10 @@ HTTP error responses (`status >= 400`) are returned to the model as error
 objects rather than thrown as exceptions, whereas `fetch` transport rejections
 (such as DNS or connection failures) propagate as errors:
 
-| Outcome                     | Behavior                                                                 |
-| :-------------------------- | :----------------------------------------------------------------------- |
-| HTTP status `>= 400`        | Returns `{error: 'Tool <name> execution failed. … <errorDetails>'}`      |
-| A `fetch` transport failure | Rejects and propagates the error to the caller                           |
+| Outcome                     | Behavior                                                            |
+| :-------------------------- | :------------------------------------------------------------------ |
+| HTTP status `>= 400`        | Returns `{error: 'Tool <name> execution failed. … <errorDetails>'}` |
+| A `fetch` transport failure | Rejects and propagates the error to the caller                      |
 
 Returning HTTP `>= 400` failures as objects is deliberate. The model is the
 caller, and it can act on a failure it can read: correct an argument, try
@@ -336,7 +338,7 @@ exchanged HTTP bearer credential instead. The cache key is derived from both
 the scheme and the credential:
 
 ```
-${scheme.type}_${hash(scheme)}_${credential.authType}_${hash(credential)}_existing_exchanged_credential
+__adk_internal_tool_cred_${scheme.type}_${hash(scheme)}_${credential.authType}_${hash(credential)}_existing_exchanged_credential
 ```
 
 Both operands are in it because either alone collides: two `apiKey` schemes
@@ -508,9 +510,11 @@ would have merged them. `originalName` is kept either way and is what goes on
 the wire, so the conversion never changes the request.
 
 `headerProvider` is called on every invocation and its result is merged over the
-headers built from the operation, so it wins a conflict. Use it for a header
-whose value depends on the run rather than the operation — a tenant identifier
-from session state, a trace id — which a static credential cannot express.
+headers built from the operation (including the default `User-Agent` header),
+replacing matching header names case-insensitively so it wins a conflict
+without sending duplicate headers. Use it for a header whose value depends on the
+run rather than the operation — a tenant identifier from session state, a trace
+id — which a static credential cannot express.
 
 ### RestApiTool
 

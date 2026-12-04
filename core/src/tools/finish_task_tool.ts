@@ -101,13 +101,18 @@ export class FinishTaskTool extends BaseTool {
    */
   extractOutput(args: Record<string, unknown>): unknown {
     if (this.wrapperKey) {
-      return args[this.wrapperKey];
+      return typeof args === 'object' &&
+        args !== null &&
+        !Array.isArray(args) &&
+        Object.hasOwn(args, this.wrapperKey)
+        ? args[this.wrapperKey]
+        : undefined;
     }
     return args;
   }
 
   override async runAsync({args}: RunAsyncToolRequest): Promise<unknown> {
-    const value = this.wrapperKey ? args[this.wrapperKey] : args;
+    const value = this.extractOutput(args);
     const missing = this.missingRequiredKeys(value);
     if (missing.length > 0) {
       return {
@@ -131,10 +136,12 @@ export class FinishTaskTool extends BaseTool {
     if (this.wrapperKey) {
       return required;
     }
-    if (typeof value !== 'object' || value === null) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
       return required;
     }
     const obj = value as Record<string, unknown>;
-    return required.filter((key) => obj[key] === undefined);
+    return required.filter(
+      (key) => !Object.hasOwn(obj, key) || obj[key] === undefined,
+    );
   }
 }

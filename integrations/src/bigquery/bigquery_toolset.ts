@@ -59,6 +59,11 @@ export interface BigQueryToolsetOptions {
    * Optional BigQuery tool configuration (such as write mode) shared across all tools in the toolset.
    */
   toolConfig?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
+   * Optional prefix prepended to each tool name by `getToolsWithPrefix()`.
+   */
+  toolNamePrefix?: string;
 }
 
 const BIGQUERY_TOOLSET_SIGNATURE_SYMBOL = Symbol.for(
@@ -73,13 +78,13 @@ export function isBigQueryToolset(obj: unknown): obj is BigQueryToolset {
     typeof obj === 'object' &&
     obj !== null &&
     BIGQUERY_TOOLSET_SIGNATURE_SYMBOL in obj &&
-    (obj as Record<symbol, unknown>)[BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] === true
+    obj[BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] === true
   );
 }
 
 function createBigQueryTools(
   credentialsConfig?: BigQueryCredentialsConfig,
-  toolConfig?: BigQueryToolConfig,
+  toolSettings?: BigQueryToolConfig,
 ): BaseTool[] {
   return [
     new BigQueryTool({
@@ -92,7 +97,7 @@ function createBigQueryTools(
       parameters: getDatasetInfoParameters,
       execute: getDatasetInfo,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'get_table_info',
@@ -105,7 +110,7 @@ function createBigQueryTools(
       parameters: getTableInfoParameters,
       execute: getTableInfo,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'list_dataset_ids',
@@ -116,7 +121,7 @@ function createBigQueryTools(
       parameters: listDatasetIdsParameters,
       execute: listDatasetIds,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'list_table_ids',
@@ -127,15 +132,15 @@ function createBigQueryTools(
       parameters: listTableIdsParameters,
       execute: listTableIds,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'execute_sql',
-      description: getExecuteSqlDescription(toolConfig),
+      description: getExecuteSqlDescription(toolSettings),
       parameters: executeSqlParameters,
-      execute: getExecuteSql(toolConfig),
+      execute: getExecuteSql(toolSettings),
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'ask_data_insights',
@@ -143,7 +148,7 @@ function createBigQueryTools(
       parameters: askDataInsightsParameters,
       execute: askDataInsights,
       credentialsConfig,
-      toolConfig,
+      toolSettings,
     }),
   ];
 }
@@ -166,7 +171,10 @@ export class BigQueryToolset extends BaseToolset {
   readonly toolConfig: BigQueryToolConfig;
 
   constructor(options: BigQueryToolsetOptions = {}) {
-    super(options.toolFilter);
+    super({
+      toolFilter: options.toolFilter,
+      toolNamePrefix: options.toolNamePrefix,
+    });
     this.credentialsConfig = options.credentialsConfig;
     this.toolConfig = options.toolConfig
       ? isBigQueryToolConfig(options.toolConfig)
@@ -176,7 +184,8 @@ export class BigQueryToolset extends BaseToolset {
   }
 
   /**
-   * Returns the {@link BigQueryTool} instances selected by `toolFilter`.
+   * Returns the {@link BigQueryTool} instances (extending `GoogleTool`)
+   * selected by `toolFilter`.
    */
   override async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
     return createBigQueryTools(this.credentialsConfig, this.toolConfig).filter(

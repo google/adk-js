@@ -17,7 +17,14 @@ import {
   createSession,
   isLoopAgent,
 } from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {context, trace} from '@opentelemetry/api';
+import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 class MockSubAgent extends BaseAgent {
   private eventsToYield: Event[];
@@ -465,4 +472,298 @@ describe('LoopAgent', () => {
 
     expect(yieldedEvents.length).toBe(0);
   });
+});
+
+describe('LoopAgent stream cleanup and abort handling', () => {
+  let exporter: InMemorySpanExporter;
+  let provider: BasicTracerProvider;
+  let contextManager: AsyncLocalStorageContextManager;
+
+  beforeEach(() => {
+    exporter = new InMemorySpanExporter();
+    provider = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
+    contextManager = new AsyncLocalStorageContextManager();
+    context.setGlobalContextManager(contextManager.enable());
+    trace.setGlobalTracerProvider(provider);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await provider.shutdown();
+    trace.disable();
+    context.disable();
+    contextManager.disable();
+  });
+
+  it.each(['runAsync', 'runLive'] as const)(
+    'calls return(undefined) on sub-agent generator when next() rejects in %s',
+    async (mode) => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          throw new Error('sub-agent next failed');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+
+      const rejectingSub = new (class extends BaseAgent {
+        protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        override runAsync(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        override runLive(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+      })({name: 'rejectingSub'});
+
+      const loopAgent = new LoopAgent({
+        name: 'loopCleanup',
+        subAgents: [rejectingSub],
+        maxIterations: 2,
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-loop-rej',
+        agent: loopAgent,
+        session: createSession({id: 'sess-loop-rej', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+
+      await expect(
+        (async () => {
+          for await (const _ of loopAgent[mode](ctx)) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow('sub-agent next failed');
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+    },
+  );
+
+  it.each(['runAsync', 'runLive'] as const)(
+    'runs sub-agent finally cleanup on early break in %s',
+    async (mode) => {
+      let finalized = false;
+
+      const sub = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          try {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'first'}]},
+            });
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'second'}]},
+            });
+          } finally {
+            finalized = true;
+          }
+        }
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield* this.runAsyncImpl(ctx);
+        }
+      })({name: 'finalizingSub'});
+
+      const loopAgent = new LoopAgent({
+        name: 'loopEarlyBreak',
+        subAgents: [sub],
+        maxIterations: 3,
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-loop-break',
+        agent: loopAgent,
+        session: createSession({id: 'sess-loop-break', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+
+      const collected: Event[] = [];
+      for await (const event of loopAgent[mode](ctx)) {
+        collected.push(event);
+        break;
+      }
+
+      expect(collected).toHaveLength(1);
+      expect(finalized).toBe(true);
+    },
+  );
+
+  it.each(['runAsync', 'runLive'] as const)(
+    'exits immediately on mid-run abort without calling subsequent sub-agents in %s',
+    async (mode) => {
+      const controller = new AbortController();
+      const sub1 = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          controller.abort();
+          yield* [];
+        }
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          controller.abort();
+          yield* [];
+        }
+      })({name: 'sub1'});
+
+      const sub2BeforeSpy = vi.fn(() => undefined);
+      const sub2 = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'unexpected'}]},
+          });
+        }
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield* this.runAsyncImpl(ctx);
+        }
+      })({name: 'sub2', beforeAgentCallback: sub2BeforeSpy});
+      const sub2RunSpy = vi.spyOn(sub2, mode);
+
+      const loopAgent = new LoopAgent({
+        name: 'loopMultiAbort',
+        subAgents: [sub1, sub2],
+        maxIterations: 3,
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-loop-multi-abort',
+        agent: loopAgent,
+        session: createSession({
+          id: 'sess-loop-multi-abort',
+          appName: 'test-app',
+        }),
+        pluginManager: new PluginManager(),
+        abortSignal: controller.signal,
+      });
+
+      const events: Event[] = [];
+      for await (const event of loopAgent[mode](ctx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(0);
+      expect(sub2BeforeSpy).not.toHaveBeenCalled();
+      expect(sub2RunSpy).not.toHaveBeenCalled();
+      expect(exporter.getFinishedSpans().map((span) => span.name)).toEqual([
+        'invoke_agent sub1',
+        'invoke_agent loopMultiAbort',
+      ]);
+    },
+  );
+
+  it.each(['runAsync', 'runLive'] as const)(
+    'exits after one iteration when single sub-agent aborts with default maxIterations in %s',
+    async (mode) => {
+      const controller = new AbortController();
+      let entries = 0;
+
+      const sub1 = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          controller.abort();
+          yield* [];
+        }
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          controller.abort();
+          yield* [];
+        }
+      })({name: 'singleSub'});
+      const originalSubRun = sub1[mode].bind(sub1);
+      vi.spyOn(sub1, mode).mockImplementation((callCtx) => {
+        entries++;
+        if (entries > 1) {
+          throw new Error('LoopAgent spun past aborted iteration');
+        }
+        return originalSubRun(callCtx);
+      });
+
+      const loopAgent = new LoopAgent({
+        name: 'loopSingleAbort',
+        subAgents: [sub1],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-loop-single-abort',
+        agent: loopAgent,
+        session: createSession({
+          id: 'sess-loop-single-abort',
+          appName: 'test-app',
+        }),
+        pluginManager: new PluginManager(),
+        abortSignal: controller.signal,
+      });
+
+      const events: Event[] = [];
+      for await (const event of loopAgent[mode](ctx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(0);
+      expect(entries).toBe(1);
+    },
+  );
+
+  it.each(['runAsync', 'runLive'] as const)(
+    'returns immediately with zero events when subAgents is empty and maxIterations is default in %s',
+    async (mode) => {
+      const loopAgent = new LoopAgent({
+        name: 'emptyLoop',
+        subAgents: [],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-loop-empty',
+        agent: loopAgent,
+        session: createSession({id: 'sess-loop-empty', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of loopAgent[mode](ctx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(0);
+    },
+  );
 });

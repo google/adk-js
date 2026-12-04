@@ -28,6 +28,7 @@ import {logger} from '../../src/utils/logger.js';
 describe('interactions_utils SDK alignment', () => {
   describe('convertInteractionToLlmResponse', () => {
     it('reads errors[0] from Interactions.Interaction on failed status', () => {
+      // Minimal SDK stub: tests only the fields inspected by the converter.
       const interaction = {
         id: 'int-failed-1',
         status: 'failed',
@@ -118,6 +119,26 @@ describe('interactions_utils SDK alignment', () => {
         },
       } as ExtendedInteractionSSEEvent;
       expect(recordArgsEvent.delta?.mime_type).toBeUndefined();
+
+      convertInteractionEventToLlmResponse(recordArgsEvent, parts, 'int-1');
+      expect(parts[0].partMetadata?.['accumulatedArgs']).toBe(
+        '{"city":"NYC"}{"city":"NYC"}',
+      );
+
+      // Verify object delta alone parses cleanly on step.stop.
+      const objParts: Part[] = [
+        {
+          functionCall: {id: 'call-2', name: 'get_weather', args: {}},
+          partMetadata: {accumulatedArgs: '', isComplete: false},
+        },
+      ];
+      convertInteractionEventToLlmResponse(recordArgsEvent, objParts, 'int-1');
+      convertInteractionEventToLlmResponse(
+        {event_type: 'step.stop'} as ExtendedInteractionSSEEvent,
+        objParts,
+        'int-1',
+      );
+      expect(objParts[0].functionCall?.args).toEqual({city: 'NYC'});
     });
 
     it('returns FinishReason.STOP on interaction.completed and interaction.status_update', () => {
@@ -235,6 +256,7 @@ describe('interactions_utils SDK alignment', () => {
           } satisfies Interactions.ModelOutputStep,
         ],
       });
+      // Partial GoogleGenAI mock stubbing only `interactions.create`.
       const apiClient = {
         interactions: {create: createMock},
       } as unknown as GoogleGenAI;

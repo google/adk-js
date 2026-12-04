@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {constants as fsConstants} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -100,14 +101,42 @@ export async function loadFileData<T>(
   }
 }
 
-/** Save data to a file in JSON format. */
-export async function saveToFile<T>(filePath: string, data: T): Promise<void> {
+/** Options for {@link saveToFile}. */
+export interface SaveToFileOptions {
+  /**
+   * Optional POSIX file mode (for example, `0o600`) applied via `fchmod`
+   * before writing, without following symlinks when supported by the OS.
+   */
+  readonly mode?: number;
+}
+
+/** Save data to a file, serializing non-string values as formatted JSON. */
+export async function saveToFile<T>(
+  filePath: string,
+  data: T,
+  options?: SaveToFileOptions,
+): Promise<void> {
   try {
-    await fs.writeFile(
-      filePath,
-      typeof data === 'string' ? data : JSON.stringify(data, null, 2),
-      {encoding: 'utf-8'},
-    );
+    const content =
+      typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+    if (options?.mode !== undefined) {
+      const flags =
+        fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        (fsConstants.O_NOFOLLOW ?? 0);
+      const handle = await fs.open(filePath, flags, options.mode);
+      try {
+        // Tighten permissions on the open descriptor before truncating and
+        // writing so a pre-existing permissive file never holds secret data.
+        await handle.chmod(options.mode);
+        await handle.truncate(0);
+        await handle.writeFile(content, {encoding: 'utf-8'});
+      } finally {
+        await handle.close();
+      }
+      return;
+    }
+    await fs.writeFile(filePath, content, {encoding: 'utf-8'});
   } catch (e) {
     console.error(`Failed to write file ${filePath}:`, e);
 
