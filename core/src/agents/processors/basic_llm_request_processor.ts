@@ -8,8 +8,26 @@ import {Event} from '../../events/event.js';
 import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {InvocationContext} from '../invocation_context.js';
-import {isLlmAgent} from '../llm_agent.js';
+import {isLlmAgent, LlmAgent} from '../llm_agent.js';
+import {
+  hasTransferTargets,
+  isAgentTransferLlmRequestProcessor,
+} from './agent_transfer_llm_request_processor.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+
+/**
+ * Returns whether the agent exposes function tools (directly via `agent.tools`
+ * or via an active `transfer_to_agent` processor with reachable targets).
+ */
+export function hasFunctionTools(agent: LlmAgent): boolean {
+  return (
+    Boolean(agent.tools?.length) ||
+    (Boolean(
+      agent.requestProcessors?.some(isAgentTransferLlmRequestProcessor),
+    ) &&
+      hasTransferTargets(agent))
+  );
+}
 
 /**
  * Populates the {@link LlmRequest} with model configuration derived from the
@@ -47,7 +65,10 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     if (
       agent.outputSchema &&
       agent.mode !== 'task' &&
-      (!agent.tools?.length ||
+      !invocationContext.liveRequestQueue &&
+      !invocationContext.runConfig?.supportCfc &&
+      ((!hasFunctionTools(agent) &&
+        Object.keys(llmRequest.toolsDict).length === 0) ||
         canUseOutputSchemaWithTools(agent.canonicalModel))
     ) {
       setOutputSchema(llmRequest, agent.outputSchema);

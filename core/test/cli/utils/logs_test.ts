@@ -5,6 +5,7 @@
  */
 
 import {
+  InputValidationError,
   logger,
   LOGGING_FORMAT,
   LogLevel,
@@ -16,6 +17,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import * as pathValidation from '../../../src/cli/utils/path_validation.js';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -23,6 +25,18 @@ vi.mock('node:fs', async (importOriginal) => {
     ...actual,
     closeSync: vi.fn(actual.closeSync),
     lstatSync: vi.fn(actual.lstatSync),
+    openSync: vi.fn(actual.openSync),
+  };
+});
+
+vi.mock('../../../src/cli/utils/path_validation.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../../../src/cli/utils/path_validation.js')
+    >();
+  return {
+    ...actual,
+    isStrictlyInside: vi.fn(actual.isStrictlyInside),
   };
 });
 
@@ -200,18 +214,118 @@ describe('cli/utils/logs', () => {
         const subFolder = uniqueSubFolder();
         const logDir = path.join(os.tmpdir(), subFolder);
         fs.mkdirSync(logDir, {recursive: true});
-        fs.writeFileSync(path.join(logDir, 'blocker'), '');
+        vi.mocked(fs.openSync).mockImplementationOnce(() => {
+          throw Object.assign(new Error('Not a directory'), {code: 'ENOTDIR'});
+        });
 
         expect(() =>
           logToTmpFolder({
             subFolder,
-            logFilePrefix: 'blocker/agent',
+            logFilePrefix: 'agent',
             logFileTimestamp: '20260101_000001',
           }),
         ).toThrow(expect.objectContaining({code: 'ENOTDIR'}));
-        expect(fs.readdirSync(logDir)).toEqual(['blocker']);
+        expect(fs.readdirSync(logDir)).toEqual([]);
       },
     );
+
+    const invalidSegments = [
+      '../',
+      'user/..',
+      '/etc/passwd',
+      'a\x00b',
+      '..',
+      '.',
+      'a\\b',
+      'C:evil',
+      'blocker/agent',
+      '',
+    ];
+
+    it.each(invalidSegments)(
+      'rejects invalid subFolder (%j) without creating directories or closing an active log file',
+      (invalidSubFolder) => {
+        silenceStderr();
+        const activeSubFolder = uniqueSubFolder();
+        const activeLogPath = logToTmpFolder({subFolder: activeSubFolder});
+        vi.mocked(fs.closeSync).mockClear();
+
+        expect(() => logToTmpFolder({subFolder: invalidSubFolder})).toThrow(
+          InputValidationError,
+        );
+
+        expect(fs.closeSync).not.toHaveBeenCalled();
+        logger.info('still-active-after-invalid-subfolder');
+        expect(fs.readFileSync(activeLogPath, 'utf-8')).toContain(
+          'still-active-after-invalid-subfolder',
+        );
+      },
+    );
+
+    it.each(invalidSegments)(
+      'rejects invalid logFilePrefix (%j) without creating directories or files',
+      (invalidPrefix) => {
+        silenceStderr();
+        const subFolder = uniqueSubFolder();
+        const logDir = path.join(os.tmpdir(), subFolder);
+
+        expect(() =>
+          logToTmpFolder({subFolder, logFilePrefix: invalidPrefix}),
+        ).toThrow(InputValidationError);
+
+        expect(fs.existsSync(logDir)).toBe(false);
+      },
+    );
+
+    it.each(invalidSegments)(
+      'rejects invalid logFileTimestamp (%j) without creating directories or files',
+      (invalidTimestamp) => {
+        silenceStderr();
+        const subFolder = uniqueSubFolder();
+        const logDir = path.join(os.tmpdir(), subFolder);
+
+        expect(() =>
+          logToTmpFolder({subFolder, logFileTimestamp: invalidTimestamp}),
+        ).toThrow(InputValidationError);
+
+        expect(fs.existsSync(logDir)).toBe(false);
+      },
+    );
+
+    it('rejects when isStrictlyInside fails before creating the log directory', () => {
+      silenceStderr();
+      const subFolder = uniqueSubFolder();
+      const logDir = path.join(os.tmpdir(), subFolder);
+      vi.mocked(pathValidation.isStrictlyInside).mockReturnValueOnce(false);
+
+      expect(() => logToTmpFolder({subFolder})).toThrow(InputValidationError);
+      expect(fs.existsSync(logDir)).toBe(false);
+    });
+
+    it('rejects when isStrictlyInside fails for latest log symlink before creating a log file', () => {
+      silenceStderr();
+      const subFolder = uniqueSubFolder();
+      const logDir = path.join(os.tmpdir(), subFolder);
+      vi.mocked(pathValidation.isStrictlyInside)
+        .mockReturnValueOnce(true)
+        .mockReturnValueOnce(false);
+
+      expect(() => logToTmpFolder({subFolder})).toThrow(InputValidationError);
+      expect(fs.readdirSync(logDir)).toEqual([]);
+    });
+
+    it('rejects when isStrictlyInside fails for the log file candidate before opening it', () => {
+      silenceStderr();
+      const subFolder = uniqueSubFolder();
+      const logDir = path.join(os.tmpdir(), subFolder);
+      vi.mocked(pathValidation.isStrictlyInside)
+        .mockReturnValueOnce(true)
+        .mockReturnValueOnce(true)
+        .mockReturnValueOnce(false);
+
+      expect(() => logToTmpFolder({subFolder})).toThrow(InputValidationError);
+      expect(fs.readdirSync(logDir)).toEqual([]);
+    });
 
     it.skipIf(process.platform === 'win32')(
       'keeps writing to the open file after the path is replaced with a symlink',

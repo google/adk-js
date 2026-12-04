@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {Schema, Type} from '@google/genai';
-import {beforeEach, describe, expect, it} from 'vitest';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
+
+import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
@@ -2327,5 +2328,162 @@ describe('FunctionTool', () => {
       expect(receivedArgs).toEqual({expectedArg: 'world'});
       expect(receivedArgs).not.toHaveProperty('parameters');
     });
+
+    it('rethrows invocation cancellation unwrapped when abortSignal is aborted', async () => {
+      const abortController = new AbortController();
+      const abortReason = new DOMException('cancelled by caller', 'AbortError');
+      const tool = new FunctionTool({
+        name: 'abortableFunc',
+        description: 'Cancels on abort',
+        execute: async () => {
+          abortController.abort(abortReason);
+          throw abortReason;
+        },
+      });
+
+      const baseContext = createTestInvocationContext();
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: baseContext.invocationId,
+          agent: baseContext.agent,
+          session: baseContext.session,
+          pluginManager: baseContext.pluginManager,
+          abortSignal: abortController.signal,
+        }),
+      });
+
+      await expect(tool.runAsync({args: {}, toolContext})).rejects.toBe(
+        abortReason,
+      );
+    });
+
+    it('includes root-cause details via formatError and preserves error cause', async () => {
+      const rootCause = new Error('connection reset');
+      const outerError = new Error('request failed', {cause: rootCause});
+      const tool = new FunctionTool({
+        name: 'failingFunc',
+        description: 'Throws nested cause error',
+        execute: async () => {
+          throw outerError;
+        },
+      });
+
+      const toolContext = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+
+      let caught: Error | undefined;
+      try {
+        await tool.runAsync({args: {}, toolContext});
+      } catch (error) {
+        caught = error as Error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught?.message).toBe(
+        "Error in tool 'failingFunc': request failed: connection reset",
+      );
+      expect(caught?.cause).toBe(outerError);
+    });
+
+    it.each([false, true])(
+      'closes async generator returned from _callLive across completion, rejection, and early break (awaited=%s)',
+      async (isAwaited) => {
+        const createSpyStream = (
+          onSecondNext: () => Promise<IteratorResult<string, void>>,
+        ) => {
+          let step = 0;
+          const returnSpy = vi.fn(async () => ({
+            done: true as const,
+            value: undefined,
+          }));
+          const generator: AsyncGenerator<string, void, void> = {
+            next: async () => {
+              step += 1;
+              if (step === 1) {
+                return {done: false, value: 'first'};
+              }
+              return onSecondNext();
+            },
+            return: returnSpy,
+            throw: async (error?: unknown) => {
+              throw error;
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+          return {generator, returnSpy};
+        };
+
+        const invocationContext = createTestInvocationContext();
+        const toolContext = new Context({invocationContext});
+
+        const normalStream = createSpyStream(async () => ({
+          done: true,
+          value: undefined,
+        }));
+        const normalTool = new FunctionTool({
+          name: 'closableNormalLiveTool',
+          description: 'Closes custom AsyncGenerator on normal exhaustion.',
+          execute: isAwaited
+            ? async () => normalStream.generator
+            : () => normalStream.generator,
+        });
+        const collected: unknown[] = [];
+        for await (const item of normalTool._callLive({
+          args: {},
+          toolContext,
+          invocationContext,
+        })) {
+          collected.push(item);
+        }
+        expect(collected).toEqual(['first']);
+        expect(normalStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const nextError = new Error('live stream failed');
+        const rejectingStream = createSpyStream(async () => {
+          throw nextError;
+        });
+        const rejectingTool = new FunctionTool({
+          name: 'closableRejectingLiveTool',
+          description: 'Closes custom AsyncGenerator when next() rejects.',
+          execute: isAwaited
+            ? async () => rejectingStream.generator
+            : () => rejectingStream.generator,
+        });
+        await expect(async () => {
+          for await (const _item of rejectingTool._callLive({
+            args: {},
+            toolContext,
+            invocationContext,
+          })) {
+            // drain until next() rejects
+          }
+        }).rejects.toBe(nextError);
+        expect(rejectingStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const earlyExitStream = createSpyStream(async () => ({
+          done: false,
+          value: 'second',
+        }));
+        const earlyExitTool = new FunctionTool({
+          name: 'closableBreakLiveTool',
+          description: 'Closes custom AsyncGenerator on early consumer break.',
+          execute: isAwaited
+            ? async () => earlyExitStream.generator
+            : () => earlyExitStream.generator,
+        });
+        for await (const item of earlyExitTool._callLive({
+          args: {},
+          toolContext,
+          invocationContext,
+        })) {
+          expect(item).toBe('first');
+          break;
+        }
+        expect(earlyExitStream.returnSpy).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });

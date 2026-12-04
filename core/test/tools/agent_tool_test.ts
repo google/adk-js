@@ -6,12 +6,14 @@
 
 import {
   AgentTool,
+  BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
   Context,
   createEvent,
   createEventActions,
   createSession,
+  type Event,
   FunctionTool,
   InMemoryCredentialService,
   InMemorySessionService,
@@ -1255,6 +1257,393 @@ describe('AgentTool', () => {
           vi.mocked(Runner).mockImplementation(previousRunnerImpl);
         }
       }
+    });
+  });
+
+  describe('async generator cleanup', () => {
+    function createSpyEventStream(options: {
+      onSecondNext: () => Promise<IteratorResult<Event, void>>;
+    }): {
+      generator: AsyncGenerator<Event, void, void>;
+      returnSpy: ReturnType<typeof vi.fn>;
+    } {
+      let step = 0;
+      const returnSpy = vi.fn(async () => ({
+        done: true as const,
+        value: undefined,
+      }));
+      const generator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          step += 1;
+          if (step === 1) {
+            return {
+              done: false,
+              value: createEvent({
+                invocationId: 'inv-cleanup',
+                author: 'child',
+                content: {role: 'model', parts: [{text: 'first'}]},
+              }),
+            };
+          }
+          return options.onSecondNext();
+        },
+        return: returnSpy,
+        throw: async (error?: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      return {generator, returnSpy};
+    }
+
+    it('closes runner.runAsync via Aclosing on normal completion, next() rejection, and early abort return', async () => {
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      const subAgent = new LlmAgent({
+        name: 'closableChild',
+        model: 'gemini-2.5-flash',
+      });
+      const tool = new AgentTool({agent: subAgent});
+      const parentAgent = new LlmAgent({
+        name: 'parentAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'test-app',
+        userId: 'test-user',
+      });
+
+      const createContext = (abortSignal?: AbortSignal) =>
+        new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-parent',
+            agent: parentAgent,
+            session,
+            pluginManager: new PluginManager(),
+            sessionService,
+            abortSignal,
+          }),
+          functionCallId: 'fc-close',
+        });
+
+      let currentStream:
+        | {
+            generator: AsyncGenerator<Event, void, void>;
+            returnSpy: ReturnType<typeof vi.fn>;
+          }
+        | undefined;
+
+      vi.mocked(Runner).mockImplementation(function (config) {
+        return {
+          appName: config?.appName,
+          sessionService:
+            config?.sessionService ?? new InMemorySessionService(),
+          runAsync: () => {
+            if (!currentStream) {
+              throw new Error('Expected test stream to be initialized.');
+            }
+            return currentStream.generator;
+          },
+        } as unknown as Runner;
+      });
+
+      try {
+        currentStream = createSpyEventStream({
+          onSecondNext: async () => ({done: true, value: undefined}),
+        });
+        await expect(
+          tool.runAsync({
+            args: {request: 'normal'},
+            toolContext: createContext(),
+          }),
+        ).resolves.toBe('first');
+        expect(currentStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const streamError = new Error('stream failed mid-turn');
+        currentStream = createSpyEventStream({
+          onSecondNext: async () => {
+            throw streamError;
+          },
+        });
+        await expect(
+          tool.runAsync({
+            args: {request: 'reject'},
+            toolContext: createContext(),
+          }),
+        ).rejects.toBe(streamError);
+        expect(currentStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const abortController = new AbortController();
+        currentStream = createSpyEventStream({
+          onSecondNext: async () => {
+            abortController.abort(new DOMException('stop', 'AbortError'));
+            return {
+              done: false,
+              value: createEvent({
+                invocationId: 'inv-cleanup',
+                author: 'child',
+                content: {role: 'model', parts: [{text: 'second'}]},
+              }),
+            };
+          },
+        });
+        await tool.runAsync({
+          args: {request: 'abort'},
+          toolContext: createContext(abortController.signal),
+        });
+        expect(currentStream.returnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
+    });
+  });
+
+  describe('trailing content-less events', () => {
+    class ScriptedResponseLlm extends BaseLlm {
+      private step = 0;
+
+      constructor(private readonly responses: readonly LlmResponse[]) {
+        super({model: 'scripted-trailing-llm'});
+      }
+
+      override async *generateContentAsync(): AsyncGenerator<
+        LlmResponse,
+        void,
+        void
+      > {
+        const response =
+          this.responses[Math.min(this.step, this.responses.length - 1)];
+        this.step += 1;
+        yield response;
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connection is not used in ScriptedResponseLlm.');
+      }
+    }
+
+    async function runWithRealRunner<T>(fn: () => Promise<T>): Promise<T> {
+      const actualRunnerModule = await vi.importActual<
+        typeof import('../../src/runner/runner.js')
+      >('../../src/runner/runner.js');
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      vi.mocked(Runner).mockImplementation(function (config) {
+        return new actualRunnerModule.Runner(config);
+      });
+      try {
+        return await fn();
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
+    }
+
+    async function createParentToolContext(
+      invocationId: string,
+    ): Promise<Context> {
+      const sessionService = new InMemorySessionService();
+      const session = await sessionService.createSession({
+        appName: 'parentApp',
+        userId: 'parentUser',
+      });
+      return new Context({
+        invocationContext: new InvocationContext({
+          invocationId,
+          agent: new LlmAgent({name: 'parentAgent'}),
+          session,
+          pluginManager: new PluginManager(),
+          sessionService,
+        }),
+      });
+    }
+
+    it('returns the text from the last event with content when followed by a content-less event', async () => {
+      await runWithRealRunner(async () => {
+        const pingTool = new FunctionTool({
+          name: 'ping',
+          description: 'Returns pong.',
+          execute: async () => ({status: 'pong'}),
+        });
+        const subAgent = new LlmAgent({
+          name: 'trailingStateAgent',
+          description: 'Emits content followed by a state-only event.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [{functionCall: {id: 'fc-1', name: 'ping', args: {}}}],
+              },
+            },
+            {
+              content: {
+                role: 'model',
+                parts: [{text: 'final reply'}],
+              },
+            },
+          ]),
+          tools: [pingTool],
+          afterAgentCallback: async (callbackContext) => {
+            callbackContext.state.set('trailingFlag', true);
+            return undefined;
+          },
+        });
+        const tool = new AgentTool({agent: subAgent});
+        const toolContext = await createParentToolContext('inv-trailing-text');
+
+        const result = await tool.runAsync({
+          args: {request: 'run'},
+          toolContext,
+        });
+
+        expect(result).toBe('final reply');
+        expect(toolContext.state.get('trailingFlag')).toBe(true);
+      });
+    });
+
+    it('returns the validated outputSchema result when a content-less event follows the output event', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'trailingStructuredAgent',
+          description:
+            'Emits structured JSON followed by a content-less event.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [{text: JSON.stringify({status: 'ok', count: 2})}],
+              },
+            },
+          ]),
+          outputSchema: z.object({
+            status: z.string(),
+            count: z.number(),
+          }),
+          afterAgentCallback: async (callbackContext) => {
+            callbackContext.state.set('completed', true);
+            return undefined;
+          },
+        });
+        const tool = new AgentTool({agent: subAgent});
+        const toolContext = await createParentToolContext(
+          'inv-trailing-schema',
+        );
+
+        const result = await tool.runAsync({
+          args: {request: 'run'},
+          toolContext,
+        });
+
+        expect(result).toEqual({status: 'ok', count: 2});
+        expect(toolContext.state.get('completed')).toBe(true);
+      });
+    });
+
+    it('returns an empty string when all emitted events lack content', async () => {
+      await runWithRealRunner(async () => {
+        class ContentlessAgent extends BaseAgent {
+          protected override async *runAsyncImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              actions: createEventActions({stateDelta: {step: 1}}),
+            });
+          }
+
+          protected override async *runLiveImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {
+            yield* [];
+          }
+        }
+
+        const subAgent = new ContentlessAgent({
+          name: 'emptyContentAgent',
+          description: 'Emits only content-less events.',
+        });
+        const tool = new AgentTool({agent: subAgent});
+        const toolContext = await createParentToolContext('inv-empty-content');
+
+        const result = await tool.runAsync({
+          args: {request: 'run'},
+          toolContext,
+        });
+
+        expect(result).toBe('');
+        expect(toolContext.state.get('step')).toBe(1);
+      });
+    });
+
+    it('preserves text from the last non-empty content event when a trailing event has empty parts', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'trailingEmptyPartsAgent',
+          description:
+            'Emits text followed by a trailing event with empty parts.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [{text: 'final reply'}],
+              },
+            },
+          ]),
+          afterAgentCallback: async () => ({role: 'model', parts: []}),
+        });
+        const tool = new AgentTool({agent: subAgent});
+        const toolContext = await createParentToolContext(
+          'inv-trailing-empty-parts',
+        );
+
+        const result = await tool.runAsync({
+          args: {request: 'run'},
+          toolContext,
+        });
+
+        expect(result).toBe('final reply');
+      });
+    });
+
+    it('returns the validated outputSchema object when a trailing event has empty parts', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'trailingEmptyPartsStructuredAgent',
+          description:
+            'Emits structured JSON followed by a trailing event with empty parts.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [{text: JSON.stringify({status: 'ok', count: 2})}],
+              },
+            },
+          ]),
+          outputSchema: z.object({
+            status: z.string(),
+            count: z.number(),
+          }),
+          afterAgentCallback: async () => ({role: 'model', parts: []}),
+        });
+        const tool = new AgentTool({agent: subAgent});
+        const toolContext = await createParentToolContext(
+          'inv-trailing-empty-parts-schema',
+        );
+
+        const result = await tool.runAsync({
+          args: {request: 'run'},
+          toolContext,
+        });
+
+        expect(result).toEqual({status: 'ok', count: 2});
+      });
     });
   });
 });

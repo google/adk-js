@@ -13,6 +13,8 @@ import {
   FunctionTool,
   Gemini,
   InvocationContext,
+  isAgentTransferLlmRequestProcessor,
+  LiveRequestQueue,
   LlmAgent,
   LLMRegistry,
   LlmRequest,
@@ -28,6 +30,7 @@ import {
   Type,
 } from '@google/genai';
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
+import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
 import {BASIC_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/basic_llm_request_processor.js';
 
 const VERTEX_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';
@@ -396,5 +399,163 @@ describe('BasicLlmRequestProcessor', () => {
     }
 
     expect(events).toHaveLength(0);
+  });
+
+  describe('outputSchema gating for live, CFC, and transfer processors', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    class MockSubAgent extends BaseAgent {
+      constructor(name: string) {
+        super({name});
+      }
+      protected async *runAsyncImpl(_context: InvocationContext) {}
+      protected async *runLiveImpl(_context: InvocationContext) {}
+    }
+
+    it('identifies AgentTransferLlmRequestProcessor via type guard', () => {
+      expect(
+        isAgentTransferLlmRequestProcessor(
+          AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+        ),
+      ).toBe(true);
+      expect(isAgentTransferLlmRequestProcessor({})).toBe(false);
+    });
+
+    it('skips setOutputSchema when liveRequestQueue or supportCfc is active', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+      const agent = new LlmAgent({
+        name: 'testAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: true,
+          project: 'test-project',
+          location: 'us-central1',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+
+      const liveQueue = new LiveRequestQueue();
+      liveQueue.close();
+      const liveContext = new InvocationContext({
+        invocationId: 'inv-live',
+        agent,
+        session: createSession({id: 'sess-live', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+        liveRequestQueue: liveQueue,
+      });
+      const liveRequest = makeLlmRequest();
+      await runProcessor(liveContext, liveRequest);
+      expect(liveRequest.config?.responseSchema).toBeUndefined();
+
+      const cfcContext = new InvocationContext({
+        invocationId: 'inv-cfc',
+        agent,
+        session: createSession({id: 'sess-cfc', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+        runConfig: createRunConfig({supportCfc: true}),
+      });
+      const cfcRequest = makeLlmRequest();
+      await runProcessor(cfcContext, cfcRequest);
+      expect(cfcRequest.config?.responseSchema).toBeUndefined();
+    });
+
+    it('checks AgentTransferLlmRequestProcessor presence when agent has subAgents', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const model = new Gemini({
+        model: 'gemini-2.5-flash',
+        vertexai: false,
+        apiKey: 'test-key',
+      });
+      const subAgentWithTransfer = new MockSubAgent('helperSubWithTransfer');
+
+      const withTransferAgent = new LlmAgent({
+        name: 'withTransferAgent',
+        model,
+        outputSchema: OUTPUT_SCHEMA,
+        subAgents: [subAgentWithTransfer],
+      });
+      const withTransferReq = makeLlmRequest();
+      await runProcessor(
+        new InvocationContext({
+          invocationId: 'inv-with-transfer',
+          agent: withTransferAgent,
+          session: createSession({id: 'sess-1', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        }),
+        withTransferReq,
+      );
+      expect(withTransferReq.config?.responseSchema).toBeUndefined();
+
+      const subAgentWithoutTransfer = new MockSubAgent(
+        'helperSubWithoutTransfer',
+      );
+      const withoutTransferAgent = new LlmAgent({
+        name: 'withoutTransferAgent',
+        model,
+        outputSchema: OUTPUT_SCHEMA,
+        subAgents: [subAgentWithoutTransfer],
+      });
+      withoutTransferAgent.requestProcessors = [BASIC_LLM_REQUEST_PROCESSOR];
+      const withoutTransferReq = makeLlmRequest();
+      await runProcessor(
+        new InvocationContext({
+          invocationId: 'inv-without-transfer',
+          agent: withoutTransferAgent,
+          session: createSession({id: 'sess-2', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        }),
+        withoutTransferReq,
+      );
+      expect(withoutTransferReq.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+    });
+
+    it('skips setOutputSchema when toolsDict already has tools outside Vertex AI and sets it on Vertex AI Gemini 2.0+', async () => {
+      const dynamicTool = new FunctionTool({
+        name: 'dynamicTool',
+        description: 'Registered by an earlier request processor',
+        execute: () => 'ok',
+      });
+
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const nonVertexAgent = new LlmAgent({
+        name: 'toolsDictNonVertexAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const nonVertexRequest = makeLlmRequest();
+      nonVertexRequest.toolsDict['dynamicTool'] = dynamicTool;
+      await runProcessor(
+        createMockInvocationContext(nonVertexAgent),
+        nonVertexRequest,
+      );
+      expect(nonVertexRequest.config?.responseSchema).toBeUndefined();
+      expect(nonVertexRequest.config?.responseMimeType).toBeUndefined();
+
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+      const vertexAgent = new LlmAgent({
+        name: 'toolsDictVertexAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: true,
+          project: 'test-project',
+          location: 'us-central1',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const vertexRequest = makeLlmRequest();
+      vertexRequest.toolsDict['dynamicTool'] = dynamicTool;
+      await runProcessor(
+        createMockInvocationContext(vertexAgent),
+        vertexRequest,
+      );
+      expect(vertexRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+      expect(vertexRequest.config?.responseMimeType).toBe('application/json');
+    });
   });
 });

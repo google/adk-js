@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Content} from '@google/genai';
+import type {Blob, Content} from '@google/genai';
 
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
@@ -36,6 +36,26 @@ export interface WorkflowInstructionScope {
 }
 
 /**
+ * Stores an audio chunk cached for live streaming.
+ *
+ * When `runConfig.saveLiveBlob` is true, a live session adds one entry for
+ * each audio chunk to {@link InvocationContext.inputRealtimeCache} or
+ * {@link InvocationContext.outputRealtimeCache}, and removes the entries when
+ * it saves the audio of a turn.
+ */
+export interface RealtimeCacheEntry {
+  /** The role that created this audio chunk, typically `'user'` or `'model'`. */
+  role: string;
+  /** The audio data chunk. */
+  data: Blob;
+  /**
+   * Timestamp when the audio chunk was received, in Unix epoch milliseconds
+   * (matching {@link Event.timestamp}).
+   */
+  timestamp: number;
+}
+
+/**
  * The parameters for creating an invocation context.
  */
 export interface InvocationContextParams {
@@ -50,6 +70,16 @@ export interface InvocationContextParams {
   session: Session;
   endInvocation?: boolean;
   transcriptionCache?: TranscriptionEntry[];
+  /**
+   * The initial cache of incoming live audio chunks. When this is omitted and
+   * `runConfig.saveLiveBlob` is true, the constructor creates an empty cache.
+   */
+  inputRealtimeCache?: RealtimeCacheEntry[];
+  /**
+   * The initial cache of outgoing live audio chunks. When this is omitted and
+   * `runConfig.saveLiveBlob` is true, the constructor creates an empty cache.
+   */
+  outputRealtimeCache?: RealtimeCacheEntry[];
   runConfig?: RunConfig;
   activeStreamingTools?: Record<string, ActiveStreamingTool>;
   pluginManager: PluginManager;
@@ -232,6 +262,28 @@ export class InvocationContext {
   transcriptionCache?: TranscriptionEntry[];
 
   /**
+   * The incoming live audio chunks that are not saved yet.
+   *
+   * When `runConfig.saveLiveBlob` is true, a live session adds each audio
+   * chunk that the user sends, and removes the chunks when it saves the audio
+   * of a turn. The cache is created empty in that case, so that the contexts
+   * copied from this one share the array. Propagated across
+   * {@link InvocationContext.clone} and child agent contexts.
+   */
+  inputRealtimeCache?: RealtimeCacheEntry[];
+
+  /**
+   * The outgoing live audio chunks that are not saved yet.
+   *
+   * When `runConfig.saveLiveBlob` is true, a live session adds each audio
+   * chunk that the model returns, and removes the chunks when it saves the
+   * audio of a turn or of an interrupted response. The cache is created empty
+   * in that case, so that the contexts copied from this one share the array.
+   * Propagated across {@link InvocationContext.clone} and child agent contexts.
+   */
+  outputRealtimeCache?: RealtimeCacheEntry[];
+
+  /**
    * Configurations for live agents under this invocation.
    */
   runConfig?: RunConfig;
@@ -319,6 +371,14 @@ export class InvocationContext {
     this.session = params.session;
     this.endInvocation = params.endInvocation || false;
     this.transcriptionCache = params.transcriptionCache;
+    // With saveLiveBlob, both caches exist from the start. A context that is
+    // copied from this one before any audio arrives then shares its arrays,
+    // so audio that one sub-agent leaves cached is saved by the next flush.
+    const saveLiveBlob = params.runConfig?.saveLiveBlob;
+    this.inputRealtimeCache =
+      params.inputRealtimeCache ?? (saveLiveBlob ? [] : undefined);
+    this.outputRealtimeCache =
+      params.outputRealtimeCache ?? (saveLiveBlob ? [] : undefined);
     this.runConfig = params.runConfig;
     this.activeStreamingTools = params.activeStreamingTools;
     this.pluginManager = params.pluginManager;

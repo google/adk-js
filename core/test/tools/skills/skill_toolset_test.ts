@@ -10,20 +10,22 @@ import {
   BaseTool,
   BaseToolset,
   Context,
+  createSession,
   type Event,
   FunctionTool,
   InMemorySessionService,
+  internalStateKey,
   InvocationContext,
   LlmAgent,
   LlmRequest,
   type LlmResponse,
+  PluginManager,
+  publicEvent,
+  publicSession,
   ReadonlyContext,
   Runner,
   Skill,
   SkillToolset,
-  internalStateKey,
-  publicEvent,
-  publicSession,
 } from '@google/adk';
 import type {Part} from '@google/genai';
 import * as fs from 'node:fs/promises';
@@ -920,6 +922,73 @@ describe('skill_toolset', () => {
       }
 
       expect(mockRegistry.getSkill).not.toHaveBeenCalled();
+    });
+
+    it('resolves additionalTools toolsets using getToolsWithPrefix and detects duplicate prefixed names', async () => {
+      class PrefixedAdditionalToolset extends BaseToolset {
+        constructor(toolNamePrefix: string) {
+          super({toolNamePrefix});
+        }
+
+        override async getTools(): Promise<BaseTool[]> {
+          return [
+            new FunctionTool({
+              name: 'fetchStatus',
+              description: 'Fetches service status',
+              execute: async () => 'healthy',
+            }),
+          ];
+        }
+      }
+
+      const prefixedSkill: Skill = {
+        frontmatter: {
+          name: 'prefixed-skill',
+          description: 'Skill using prefixed toolset',
+          metadata: {adk_additional_tools: ['svc_fetchStatus']},
+        },
+        instructions: 'Use svc_fetchStatus.',
+      };
+      const activationSession = createSession({
+        id: 'sess-prefixed-skill',
+        appName: 'test-app',
+        userId: 'test-user',
+        state: {
+          [internalStateKey('activated_skill_prefixedAgent')]: [
+            'prefixed-skill',
+          ],
+        },
+      });
+      const activationContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-prefixed-skill',
+          agent: new LlmAgent({
+            name: 'prefixedAgent',
+            model: 'gemini-2.5-flash',
+          }),
+          session: activationSession,
+          pluginManager: new PluginManager([]),
+        }),
+      });
+
+      const prefixedToolset = new PrefixedAdditionalToolset('svc');
+      const skillToolset = new SkillToolset([prefixedSkill], {
+        additionalTools: [prefixedToolset],
+      });
+      const tools = await skillToolset.getTools(activationContext);
+      expect(tools.map((tool) => tool.name)).toContain('svc_fetchStatus');
+
+      const collidingTool = new FunctionTool({
+        name: 'svc_fetchStatus',
+        description: 'Colliding tool',
+        execute: async () => 'duplicate',
+      });
+      const collidingToolset = new SkillToolset([prefixedSkill], {
+        additionalTools: [prefixedToolset, collidingTool],
+      });
+      await expect(
+        collidingToolset.getTools(activationContext),
+      ).rejects.toThrow('Duplicate tool name: svc_fetchStatus');
     });
   });
 });

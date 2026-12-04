@@ -6,6 +6,11 @@
 
 import {OAuth2DiscoveryManager} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  normaliseHostname,
+  validateDiscoveryUrl,
+} from '../../../src/auth/oauth2/oauth2_discovery.js';
+import {logger} from '../../../src/utils/logger.js';
 
 describe('OAuth2DiscoveryManager', () => {
   let manager: OAuth2DiscoveryManager;
@@ -470,6 +475,82 @@ describe('OAuth2DiscoveryManager', () => {
     });
     it('blocks non-https scheme', async () => {
       expect(await isBlocked('http://example.com/')).toBe(true);
+    });
+    it('blocks trailing-dot localhost and subdomain localhost hosts', async () => {
+      expect(await isBlocked('https://localhost./')).toBe(true);
+      expect(await isBlocked('https://sub.localhost/')).toBe(true);
+      expect(await isBlocked('https://sub.localhost./')).toBe(true);
+    });
+    it('blocks trailing-dot cloud-metadata hosts', async () => {
+      expect(await isBlocked('https://metadata.google.internal./')).toBe(true);
+      expect(await isBlocked('https://metadata.goog./')).toBe(true);
+      expect(await isBlocked('https://sub.metadata.goog./')).toBe(true);
+      expect(await isBlocked('https://metadata./')).toBe(true);
+    });
+    it('blocks IPv6 embedded-IPv4 metadata addresses', async () => {
+      expect(await isBlocked('https://[64:ff9b::a9fe:a9fe]/')).toBe(true);
+      expect(await isBlocked('https://[2002:a9fe:a9fe::]/')).toBe(true);
+    });
+    it('blocks dot-only empty hostnames', async () => {
+      expect(await isBlocked('https://./')).toBe(true);
+    });
+    it('blocks oversized and long dotted hostnames in linear time', async () => {
+      expect(await isBlocked(`https://${'a'.repeat(256)}/`)).toBe(true);
+      expect(await isBlocked(`https://${'.'.repeat(60000)}a/`)).toBe(true);
+      expect(await isBlocked(`https://a${'.'.repeat(60000)}/`)).toBe(true);
+    });
+    it('does not leak credentials or secrets when logging malformed discovery URLs', () => {
+      const secretPass = ['secret', 'pass', 'value'].join('-');
+      const secretPrefix = ['secret', 'prefix', 'value'].join('-');
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        expect(
+          validateDiscoveryUrl(`https://user:${secretPass}@bad host/`),
+        ).toBe(false);
+        expect(
+          validateDiscoveryUrl(
+            `token=${secretPrefix}&next=https://example.com`,
+          ),
+        ).toBe(false);
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          1,
+          'Failed to parse discovery URL.',
+        );
+        expect(warnSpy).toHaveBeenNthCalledWith(
+          2,
+          'Failed to parse discovery URL.',
+        );
+        const logged = warnSpy.mock.calls.flat().join(' ');
+        expect(logged).not.toContain(secretPass);
+        expect(logged).not.toContain(secretPrefix);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('normaliseHostname', () => {
+    it('strips trailing dots from hostnames', () => {
+      expect(normaliseHostname('localhost.')).toBe('localhost');
+      expect(normaliseHostname('metadata.google.internal..')).toBe(
+        'metadata.google.internal',
+      );
+      expect(normaliseHostname(`${'.'.repeat(60000)}a`)).toBe(
+        `${'.'.repeat(60000)}a`,
+      );
+      expect(normaliseHostname(`a${'.'.repeat(60000)}`)).toBe('a');
+    });
+
+    it('preserves brackets for non-mapped IPv6 addresses', () => {
+      expect(normaliseHostname('[::1]')).toBe('[::1]');
+      expect(normaliseHostname('[::1].')).toBe('[::1]');
+    });
+
+    it('normalises IPv4-mapped IPv6 addresses with or without trailing dots', () => {
+      expect(normaliseHostname('[::ffff:7f00:1]')).toBe('127.0.0.1');
+      expect(normaliseHostname('[::ffff:7f00:1].')).toBe('127.0.0.1');
+      expect(normaliseHostname('[::ffff:127.0.0.1]')).toBe('127.0.0.1');
     });
   });
 

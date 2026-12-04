@@ -34,6 +34,7 @@ import {State} from '../sessions/state.js';
 import {BaseTool, RunAsyncToolRequest} from './base_tool.js';
 import {ForwardingArtifactService} from './forwarding_artifact_service.js';
 
+import {Aclosing} from '../utils/context_utils.js';
 import {parseWithSchema} from '../utils/schema.js';
 import {isZodSchema} from '../utils/simple_zod_to_json.js';
 
@@ -434,15 +435,17 @@ export class AgentTool extends BaseTool {
       return '';
     }
 
-    let lastEvent: Event | undefined;
-    for await (const event of runner.runAsync({
-      userId: session.userId,
-      sessionId: session.id,
-      newMessage: content,
-      stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
-      allowAppStateDelta: true,
-      abortSignal: toolContext.abortSignal,
-    })) {
+    let lastContent: Content | undefined;
+    for await (const event of new Aclosing(
+      runner.runAsync({
+        userId: session.userId,
+        sessionId: session.id,
+        newMessage: content,
+        stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
+        allowAppStateDelta: true,
+        abortSignal: toolContext.abortSignal,
+      }),
+    )) {
       if (toolContext.abortSignal?.aborted) {
         return;
       }
@@ -459,16 +462,18 @@ export class AgentTool extends BaseTool {
         }
       }
 
-      lastEvent = event;
+      if (event.content?.parts?.length) {
+        lastContent = event.content;
+      }
     }
 
-    if (!lastEvent?.content?.parts?.length) {
+    if (!lastContent?.parts?.length) {
       return '';
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
     // Exclude thoughts from the merged text.
-    const mergedText = lastEvent.content.parts
+    const mergedText = lastContent.parts
       .filter((part) => !part.thought)
       .map((part) => part.text)
       .filter((text) => text)

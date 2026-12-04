@@ -101,8 +101,13 @@ the same sentence repeatedly, so only the completed event reaches the session.
 
 The invocation runs inside an OpenTelemetry span named
 `invoke_workflow <entrypoint name>`. Plugin callbacks run within this telemetry
-scope. When the `runAsync` generator finishes, including when the caller closes
-it early, the runner calls `await this.close()` to close every `BaseToolset`
+scope. Inner `runRoot`, agent `runAsync`/`runLive`, and `runNodeAsInvocation`
+streams are consumed through `Aclosing` so early exit, downstream `onEventCallback`
+errors, or `next()` rejections await generator `return(undefined)` cleanup, while
+outer telemetry and plugin lifecycle scopes keep `yield*` delegation so errors
+injected through `generator.throw(err)` reach `onRunErrorCallback` and span
+error status. When the `runAsync` generator finishes, including when the caller
+closes it early, the runner calls `await this.close()` to close every `BaseToolset`
 reachable across the root agent, sub-agents, and workflow nodes with a
 10-second per-toolset timeout. `afterRunCallback` finishes before this cleanup.
 

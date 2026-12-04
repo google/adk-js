@@ -5,6 +5,7 @@
  */
 
 import {logger} from '../../utils/logger.js';
+import {assertSafeOutboundUrl} from '../../utils/resource_name_validation.js';
 import {AuthCredential} from '../auth_credential.js';
 import {
   AuthScheme,
@@ -108,14 +109,18 @@ export async function exchangeClientCredentials({
     );
   }
 
-  const body = createOAuth2TokenRequestBody({
-    grantType: 'client_credentials',
-    clientId: authCredential.oauth2.clientId,
-    clientSecret: authCredential.oauth2.clientSecret,
-  });
-
   try {
-    const oauth2Auth = await fetchOAuth2Tokens(tokenEndpoint, body);
+    const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
+      requireHttps: true,
+    });
+
+    const body = createOAuth2TokenRequestBody({
+      grantType: 'client_credentials',
+      clientId: authCredential.oauth2.clientId,
+      clientSecret: authCredential.oauth2.clientSecret,
+    });
+
+    const oauth2Auth = await fetchOAuth2Tokens(validatedEndpoint.href, body);
 
     return {
       credential: {
@@ -130,6 +135,7 @@ export async function exchangeClientCredentials({
   } catch (error) {
     throw new CredentialExchangeError(
       `Failed to exchange tokens: ${error instanceof Error ? error.message : String(error)}`,
+      {cause: error},
     );
   }
 }
@@ -186,17 +192,21 @@ export async function exchangeAuthorizationCode({
     );
   }
 
-  const body = createOAuth2TokenRequestBody({
-    grantType: 'authorization_code',
-    clientId: authCredential.oauth2.clientId,
-    clientSecret: authCredential.oauth2.clientSecret,
-    code,
-    redirectUri: authCredential.oauth2.redirectUri,
-    codeVerifier: authCredential.oauth2.codeVerifier,
-  });
-
   try {
-    const oauth2Auth = await fetchOAuth2Tokens(tokenEndpoint, body);
+    const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
+      requireHttps: true,
+    });
+
+    const body = createOAuth2TokenRequestBody({
+      grantType: 'authorization_code',
+      clientId: authCredential.oauth2.clientId,
+      clientSecret: authCredential.oauth2.clientSecret,
+      code,
+      redirectUri: authCredential.oauth2.redirectUri,
+      codeVerifier: authCredential.oauth2.codeVerifier,
+    });
+
+    const oauth2Auth = await fetchOAuth2Tokens(validatedEndpoint.href, body);
 
     return {
       credential: {
@@ -211,6 +221,7 @@ export async function exchangeAuthorizationCode({
   } catch (error: unknown) {
     throw new CredentialExchangeError(
       `Failed to exchange tokens: ${error instanceof Error ? error.message : String(error)}`,
+      {cause: error},
     );
   }
 }

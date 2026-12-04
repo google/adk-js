@@ -35,6 +35,7 @@ describe('createEventActions', () => {
     expect(actions.skipSummarization).toBeUndefined();
     expect(actions.transferToAgent).toBeUndefined();
     expect(actions.escalate).toBeUndefined();
+    expect(actions.setModelResponse).toBeUndefined();
   });
 
   it('applies a partial stateDelta override', () => {
@@ -449,5 +450,25 @@ describe('mergeEventActions', () => {
       nodeB: {done: true},
     });
     expect(result.endOfAgent).toBe(false);
+  });
+
+  it('tracks setModelResponse in isDefaultEventActions and merges with last-writer-wins', () => {
+    expect(isDefaultEventActions(createEventActions())).toBe(true);
+    expect(
+      isDefaultEventActions(createEventActions({setModelResponse: 0})),
+    ).toBe(false);
+    expect(
+      isDefaultEventActions(createEventActions({setModelResponse: false})),
+    ).toBe(false);
+    expect(
+      isDefaultEventActions(createEventActions({setModelResponse: null})),
+    ).toBe(false);
+
+    const merged = mergeEventActions([
+      createEventActions({setModelResponse: {step: 1}}),
+      createEventActions({}),
+      createEventActions({setModelResponse: {step: 2}}),
+    ]);
+    expect(merged.setModelResponse).toEqual({step: 2});
   });
 });

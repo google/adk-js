@@ -9,7 +9,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as util from 'node:util';
 
+import {InputValidationError} from '../../errors/input_validation_error.js';
 import {Logger, LogLevel, setLogger, setLogLevel} from '../../utils/logger.js';
+import {isStrictlyInside, validatePathSegment} from './path_validation.js';
 
 /**
  * Legacy Python `logging.Formatter` template string retained for compatibility.
@@ -152,7 +154,13 @@ function preparePrivateDirectory(dir: string): boolean {
  * owned by another user, `<tmp>/<subFolder>_<uid>` is used instead.
  */
 function resolveLogDir(subFolder: string): string {
-  const logDir = path.join(os.tmpdir(), subFolder);
+  const tmpRoot = path.resolve(os.tmpdir());
+  const logDir = path.resolve(tmpRoot, subFolder);
+  if (!isStrictlyInside(tmpRoot, logDir)) {
+    throw new InputValidationError(
+      `Log directory '${subFolder}' escapes temporary directory.`,
+    );
+  }
   if (preparePrivateDirectory(logDir)) {
     return logDir;
   }
@@ -161,7 +169,12 @@ function resolveLogDir(subFolder: string): string {
   if (uid === undefined) {
     throw new Error(`Log directory ${logDir} is not a directory.`);
   }
-  const userLogDir = path.join(os.tmpdir(), `${subFolder}_${uid}`);
+  const userLogDir = path.resolve(tmpRoot, `${subFolder}_${uid}`);
+  if (!isStrictlyInside(tmpRoot, userLogDir)) {
+    throw new InputValidationError(
+      `Log directory '${subFolder}_${uid}' escapes temporary directory.`,
+    );
+  }
   if (preparePrivateDirectory(userLogDir)) {
     return userLogDir;
   }
@@ -188,12 +201,18 @@ function createExclusiveLogFile({
   logFilePrefix: string;
   logFileTimestamp: string;
 }): LogFileHandle {
+  const resolvedLogDir = path.resolve(logDir);
   for (let counter = 0; counter <= MAX_LOG_FILE_SUFFIX; counter++) {
     const suffix = counter === 0 ? '' : `_${counter}`;
-    const candidate = path.join(
-      logDir,
+    const candidate = path.resolve(
+      resolvedLogDir,
       `${logFilePrefix}.${logFileTimestamp}${suffix}.log`,
     );
+    if (!isStrictlyInside(resolvedLogDir, candidate)) {
+      throw new InputValidationError(
+        `Log file path for '${logFilePrefix}.${logFileTimestamp}' escapes log directory.`,
+      );
+    }
     try {
       // 'ax' is O_WRONLY | O_CREAT | O_EXCL | O_APPEND.
       const fd = fs.openSync(candidate, 'ax', 0o600);
@@ -285,6 +304,9 @@ export function setupAdkLogger(level: LogLevel = LogLevel.INFO): void {
  *
  * @param options Configuration options for the temporary log file.
  * @returns The absolute path to the created log file.
+ * @throws {InputValidationError} If `subFolder`, `logFilePrefix`, or
+ *     `logFileTimestamp` is not a safe path segment or resolves outside the
+ *     temporary log directory.
  */
 export function logToTmpFolder(options: LogToTmpFolderOptions = {}): string {
   const {
@@ -296,7 +318,17 @@ export function logToTmpFolder(options: LogToTmpFolderOptions = {}): string {
     options.logFileTimestamp ??
     `${formatDateTimestamp(new Date())}_${process.pid}`;
 
+  validatePathSegment(subFolder, 'subFolder');
+  validatePathSegment(logFilePrefix, 'logFilePrefix');
+  validatePathSegment(logFileTimestamp, 'logFileTimestamp');
+
   const logDir = resolveLogDir(subFolder);
+  const latestLogLink = path.resolve(logDir, `${logFilePrefix}.latest.log`);
+  if (!isStrictlyInside(logDir, latestLogLink)) {
+    throw new InputValidationError(
+      `Latest log symlink path for '${logFilePrefix}' escapes log directory.`,
+    );
+  }
   const logFile = createExclusiveLogFile({
     logDir,
     logFilePrefix,
@@ -322,7 +354,6 @@ export function logToTmpFolder(options: LogToTmpFolderOptions = {}): string {
   });
   setLogger(fileLogger);
 
-  const latestLogLink = path.join(logDir, `${logFilePrefix}.latest.log`);
   try {
     try {
       fs.lstatSync(latestLogLink);
