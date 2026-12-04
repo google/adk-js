@@ -34,6 +34,10 @@ import {
 import {describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v4';
 
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
+
 /** Deterministic LLM fake that replays scripted responses in order. */
 class ScriptedLlm extends BaseLlm {
   private index = 0;

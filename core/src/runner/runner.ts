@@ -53,6 +53,7 @@ import {Session} from '../sessions/session.js';
 import {State} from '../sessions/state.js';
 import {recordInvocation} from '../telemetry/api/instrumentation.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {
   formatError,
   isInvocationCancellation,
@@ -529,7 +530,9 @@ export class Runner {
         return this.synthesizeAbortEvents(invocationContext);
       };
       try {
-        for await (const event of this.runRoot(invocationContext)) {
+        for await (const event of new Aclosing(
+          this.runRoot(invocationContext),
+        )) {
           if (
             invocationContext.abortSignal?.aborted &&
             getFunctionResponses(event).length === 0
@@ -651,11 +654,12 @@ export class Runner {
   private async *runRoot(
     invocationContext: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    if (isBaseAgent(this.agent)) {
-      yield* requireAgent(invocationContext).runAsync(invocationContext);
-      return;
+    const stream = isBaseAgent(this.agent)
+      ? requireAgent(invocationContext).runAsync(invocationContext)
+      : runNodeAsInvocation(this.agent, invocationContext);
+    for await (const event of new Aclosing(stream)) {
+      yield event;
     }
-    yield* runNodeAsInvocation(this.agent, invocationContext);
   }
 
   /**
@@ -972,8 +976,8 @@ export class Runner {
     }
 
     // Step 2: drive the agent's runLive and propagate events.
-    for await (const event of requireAgent(invocationContext).runLive(
-      invocationContext,
+    for await (const event of new Aclosing(
+      requireAgent(invocationContext).runLive(invocationContext),
     )) {
       if (invocationContext.abortSignal?.aborted) {
         return;

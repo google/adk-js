@@ -5,6 +5,14 @@
  */
 
 import {
+  Context,
+  createSession,
+  GoogleTool,
+  InvocationContext,
+  LlmAgent,
+  PluginManager,
+} from '@google/adk';
+import {
   ASK_DATA_INSIGHTS_DESCRIPTION,
   askDataInsights,
   type AskDataInsightsArgs,
@@ -12,9 +20,12 @@ import {
   type AskDataInsightsResult,
   type AskDataInsightsSuccessResult,
   type BigQueryAuthClient,
+  BigQueryCredentialsConfig,
   BigQueryToolConfig,
+  type GoogleAuthLibraryCredentials,
   type GoogleOAuthCredentials,
 } from '@google/adk-integrations';
+import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {
@@ -22,6 +33,29 @@ import {
   formatDataRetrieved,
   getStream,
 } from '../../src/bigquery/data_insights_tool.js';
+
+function createRealContext(abortSignal?: AbortSignal): Context {
+  const session = createSession({
+    id: 'insights-session',
+    appName: 'insights-app',
+    userId: 'insights-user',
+  });
+  const agent = new LlmAgent({
+    name: 'insightsTestAgent',
+    model: 'gemini-flash-latest',
+  });
+  const invocationContext = new InvocationContext({
+    invocationId: 'inv-insights-1',
+    agent,
+    session,
+    pluginManager: new PluginManager([]),
+    abortSignal,
+  });
+  return new Context({
+    invocationContext,
+    functionCallId: 'fc-insights-1',
+  });
+}
 
 const PENGUIN_USER_QUESTION =
   'Penguins on which island have the highest average body mass?';
@@ -199,7 +233,7 @@ describe('askDataInsights and GDA stream helpers', () => {
     );
 
     const result = await askDataInsights({
-      project_id: 'domain.com:test-project',
+      project_id: 'test-project',
       user_query_with_context: 'test query',
       table_references: [],
       credentials: {token: 'fake-token', valid: true},
@@ -212,7 +246,7 @@ describe('askDataInsights and GDA stream helpers', () => {
     expect(fetchSpy).toHaveBeenCalledOnce();
     const [requestUrl] = fetchSpy.mock.calls[0] ?? [];
     expect(requestUrl).toBe(
-      'https://geminidataanalytics.googleapis.com/v1/projects/domain.com:test-project/locations/global:chat',
+      'https://geminidataanalytics.googleapis.com/v1/projects/test-project/locations/global:chat',
     );
   });
 
@@ -370,25 +404,198 @@ describe('askDataInsights and GDA stream helpers', () => {
     });
   });
 
-  it.each(['', '.', '..', '.leading-dot', '-leading-hyphen', 'bad/project#id'])(
-    'rejects invalid project ID %j before making a network request',
-    async (invalidProjectId) => {
+  it.each([
+    {
+      invalidProjectId: '',
+      expected: /^project_id must be a non-empty string\.$/,
+    },
+    {
+      invalidProjectId: '   ',
+      expected: /^project_id must be a non-empty string\.$/,
+    },
+    {invalidProjectId: '.', expected: /^Invalid project_id:/},
+    {invalidProjectId: '..', expected: /^Invalid project_id:/},
+    {invalidProjectId: '.leading-dot', expected: /^Invalid project_id:/},
+    {invalidProjectId: '-leading-hyphen', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'bad/project#id', expected: /^Invalid project_id:/},
+    {
+      invalidProjectId: 'domain.com:test-project',
+      expected: /^Invalid project_id:/,
+    },
+    {invalidProjectId: 'proj:customAction', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'proj..escape', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'proj?foo=bar', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'proj with space', expected: /^Invalid project_id:/},
+    {invalidProjectId: 'a'.repeat(129), expected: /^Invalid project_id:/},
+  ])(
+    'rejects invalid project ID $invalidProjectId before authentication or fetch',
+    async ({invalidProjectId, expected}) => {
       vi.stubEnv('GOOGLE_CLOUD_PROJECT', '');
       const fetchSpy = vi
         .spyOn(globalThis, 'fetch')
         .mockRejectedValue(new Error('Unexpected fetch call'));
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
 
       const result = await askDataInsights({
         project_id: invalidProjectId,
         user_query_with_context: 'test query',
         table_references: [],
-        credentials: {token: 'fake-token'},
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
       });
 
-      expect(result).toEqual({
-        status: 'ERROR',
-        error_details: 'A valid project_id is required for ask_data_insights.',
-      });
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects non-string project_id before authentication or fetch', async () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'fallback-project');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const getRequestHeadersSpy = vi.fn(async () => ({
+      Authorization: 'Bearer should-not-be-requested',
+    }));
+
+    const args = Object.assign(
+      JSON.parse(
+        '{"project_id":123,"user_query_with_context":"test query","table_references":[]}',
+      ) as AskDataInsightsArgs,
+      {credentials: {getRequestHeaders: getRequestHeadersSpy}},
+    );
+
+    const result = await askDataInsights(args);
+
+    expect(result).toEqual({
+      status: 'ERROR',
+      error_details: 'project_id must be a non-empty string.',
+    });
+    expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('accepts a 128-character project_id', async () => {
+    const maxLenProjectId = 'a'.repeat(128);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+        status: 200,
+      }),
+    );
+
+    const result = await askDataInsights({
+      project_id: maxLenProjectId,
+      user_query_with_context: 'test query',
+      table_references: [],
+      credentials: {token: 'fake-token', valid: true},
+    });
+
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      response: [{text: {parts: ['ok']}}],
+    });
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+      `https://geminidataanalytics.googleapis.com/v1/projects/${maxLenProjectId}/locations/global:chat`,
+    );
+  });
+
+  it.each([
+    {
+      label: 'non-array table_references',
+      rawTableRefs: 'not-an-array',
+      expected: /table_references must be an array/,
+    },
+    {
+      label: 'non-plain-object entry',
+      rawTableRefs: [new Date()],
+      expected: /table_references\[0\] must be a plain object/,
+    },
+    {
+      label: 'sparse array hole in table_references',
+      rawTableRefs: new Array(1),
+      expected: /table_references\[0\] must be a plain object/,
+    },
+    {
+      label: 'invalid projectId in table_references',
+      rawTableRefs: [
+        {projectId: 'bad:proj', datasetId: 'sales', tableId: 'orders'},
+      ],
+      expected: /Invalid table_references\[0\]\.projectId:/,
+    },
+    {
+      label: 'invalid datasetId in table_references',
+      rawTableRefs: [
+        {projectId: 'my-proj', datasetId: 'bad-ds', tableId: 'orders'},
+      ],
+      expected: /Invalid table_references\[0\]\.datasetId:/,
+    },
+    {
+      label: 'invalid tableId in table_references',
+      rawTableRefs: [
+        {projectId: 'my-proj', datasetId: 'sales', tableId: 'orders/../../etc'},
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+    {
+      label: 'custom-method colon tableId in table_references',
+      rawTableRefs: [
+        {
+          projectId: 'my-proj',
+          datasetId: 'sales',
+          tableId: 'orders:getIamPolicy',
+        },
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+    {
+      label: 'percent-encoded tableId in table_references',
+      rawTableRefs: [
+        {
+          projectId: 'my-proj',
+          datasetId: 'sales',
+          tableId: 'orders%2f%2e%2e%2fjobs',
+        },
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+    {
+      label: 'C1 control character tableId in table_references',
+      rawTableRefs: [
+        {
+          projectId: 'my-proj',
+          datasetId: 'sales',
+          tableId: 'orders\u0085x',
+        },
+      ],
+      expected: /Invalid table_references\[0\]\.tableId:/,
+    },
+  ])(
+    'rejects $label before authentication or fetch',
+    async ({rawTableRefs, expected}) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
+
+      const args: AskDataInsightsArgs = {
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references:
+          rawTableRefs as AskDataInsightsArgs['table_references'],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+      };
+
+      const result = await askDataInsights(args);
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toMatch(expected);
+      }
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
     },
   );
@@ -505,6 +712,47 @@ describe('askDataInsights and GDA stream helpers', () => {
         );
       },
     );
+
+    it('returns undefined for inherited prototype headers while preserving own properties', () => {
+      const rowWithOwnPrototypeKeys: Record<string, unknown> = Object.create(
+        Object.prototype,
+      );
+      Object.defineProperty(rowWithOwnPrototypeKeys, 'constructor', {
+        value: 'own-constructor',
+        enumerable: true,
+      });
+      Object.defineProperty(rowWithOwnPrototypeKeys, 'toString', {
+        value: 'own-to-string',
+        enumerable: true,
+      });
+      Object.defineProperty(rowWithOwnPrototypeKeys, '__proto__', {
+        value: 'own-proto',
+        enumerable: true,
+      });
+
+      const result = {
+        data: [{col1: 'val1'}, rowWithOwnPrototypeKeys],
+        schema: {
+          fields: [
+            {name: 'col1'},
+            {name: 'constructor'},
+            {name: 'toString'},
+            {name: '__proto__'},
+          ],
+        },
+      };
+
+      expect(formatDataRetrieved(result, 10)).toEqual({
+        'Data Retrieved': {
+          headers: ['col1', 'constructor', 'toString', '__proto__'],
+          rows: [
+            ['val1', undefined, undefined, undefined],
+            [undefined, 'own-constructor', 'own-to-string', 'own-proto'],
+          ],
+          summary: 'Showing all 2 rows.',
+        },
+      });
+    });
   });
 
   describe('getStream', () => {
@@ -551,6 +799,355 @@ describe('askDataInsights and GDA stream helpers', () => {
         },
       });
       expect(messages[3]).toEqual({text: 'msg4'});
+    });
+
+    it('rejects before fetch when signal is already aborted', async () => {
+      const controller = new AbortController();
+      const abortReason = new DOMException('Pre-aborted', 'AbortError');
+      controller.abort(abortReason);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      await expect(
+        getStream({
+          url: 'https://geminidataanalytics.googleapis.com/v1/projects/p/locations/global:chat',
+          caPayload: {},
+          headers: {},
+          maxQueryResultRows: 10,
+          signal: controller.signal,
+        }),
+      ).rejects.toBe(abortReason);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('propagates cancellation when aborted while reading a non-OK response body', async () => {
+      const controller = new AbortController();
+      const abortReason = new DOMException(
+        'Aborted reading error body',
+        'AbortError',
+      );
+      let resolveTextStarted: (() => void) | undefined;
+      const textStarted = new Promise<void>((resolve) => {
+        resolveTextStarted = resolve;
+      });
+      const pendingText = new Promise<string>(() => {});
+      const errorResponse = new Response('error', {status: 500});
+      vi.spyOn(errorResponse, 'text').mockImplementation(() => {
+        resolveTextStarted?.();
+        return pendingText;
+      });
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(errorResponse);
+
+      const streamPromise = getStream({
+        url: 'https://geminidataanalytics.googleapis.com/v1/projects/p/locations/global:chat',
+        caPayload: {},
+        headers: {},
+        maxQueryResultRows: 10,
+        signal: controller.signal,
+      });
+
+      await textStarted;
+      controller.abort(abortReason);
+
+      await expect(streamPromise).rejects.toBe(abortReason);
+    });
+
+    it('cancels the stream reader deterministically when aborted mid-stream', async () => {
+      const controller = new AbortController();
+      const abortReason = new DOMException('Aborted mid-stream', 'AbortError');
+      const encoder = new TextEncoder();
+      let pullCount = 0;
+      let resolveSecondPull: (() => void) | undefined;
+      const secondPullReached = new Promise<void>((resolve) => {
+        resolveSecondPull = resolve;
+      });
+      const cancelSpy = vi.fn();
+
+      const stream = new ReadableStream<Uint8Array>({
+        pull(streamController) {
+          pullCount += 1;
+          if (pullCount === 1) {
+            streamController.enqueue(
+              encoder.encode('[{"systemMessage": {"text": "first"}}\n'),
+            );
+            return;
+          }
+          resolveSecondPull?.();
+          return new Promise<void>(() => {});
+        },
+        cancel(reason) {
+          cancelSpy(reason);
+        },
+      });
+
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(stream, {status: 200}),
+      );
+
+      const streamPromise = getStream({
+        url: 'https://geminidataanalytics.googleapis.com/v1/projects/p/locations/global:chat',
+        caPayload: {},
+        headers: {},
+        maxQueryResultRows: 10,
+        signal: controller.signal,
+      });
+
+      await secondPullReached;
+      controller.abort(abortReason);
+
+      await expect(streamPromise).rejects.toBe(abortReason);
+      expect(cancelSpy).toHaveBeenCalledOnce();
+      expect(cancelSpy).toHaveBeenCalledWith(abortReason);
+    });
+  });
+
+  describe('settings, GoogleTool protection, GoogleAuthLibraryCredentials, and cancellation', () => {
+    it('forwards settings.maxQueryResultRows and prefers settings over deprecated config', async () => {
+      const streamBody = [
+        '[{',
+        '"systemMessage": {"data": {"result": {"data": [{"id": 1}, {"id": 2}, {"id": 3}], "schema": {"fields": [{"name": "id"}]}}}}',
+        '}]',
+      ].join('\n');
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response(streamBody, {status: 200}),
+      );
+
+      const result = await askDataInsights({
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {token: 'fake-token', valid: true},
+        settings: new BigQueryToolConfig({maxQueryResultRows: 1}),
+        config: new BigQueryToolConfig({maxQueryResultRows: 3}),
+      });
+
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        response: [
+          {
+            'Data Retrieved': {
+              headers: ['id'],
+              rows: [[1]],
+              summary: 'Showing the first 1 of 3 total rows.',
+            },
+          },
+        ],
+      });
+    });
+
+    it('returns ERROR when streaming API call fails with settings configured', async () => {
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(
+        new Error('Streaming endpoint unavailable'),
+      );
+
+      const result = await askDataInsights({
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {token: 'fake-token', valid: true},
+        settings: new BigQueryToolConfig({maxQueryResultRows: 10}),
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: 'Streaming endpoint unavailable',
+      });
+    });
+
+    it.each([0, -1, 1.5, Number.NaN])(
+      'returns ERROR when settings.maxQueryResultRows is %s',
+      async (invalidRows) => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+        const result = await askDataInsights({
+          project_id: 'test-project',
+          user_query_with_context: 'test query',
+          table_references: [],
+          credentials: {token: 'fake-token', valid: true},
+          settings: {maxQueryResultRows: invalidRows},
+        });
+
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details: 'maxQueryResultRows must be a positive integer.',
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('ignores model-supplied plain-object config when wrapped in a raw-Schema GoogleTool with or without credentials', async () => {
+      const streamBody = [
+        '[{',
+        '"systemMessage": {"data": {"result": {"data": [{"id": 1}, {"id": 2}, {"id": 3}], "schema": {"fields": [{"name": "id"}]}}}}',
+        '}]',
+      ].join('\n');
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () => new Response(streamBody, {status: 200}),
+      );
+
+      const rawSchema = {
+        type: Type.OBJECT,
+        properties: {
+          project_id: {type: Type.STRING},
+          user_query_with_context: {type: Type.STRING},
+          table_references: {type: Type.ARRAY},
+        },
+      };
+
+      const toolWithCreds = new GoogleTool<
+        typeof rawSchema,
+        BigQueryToolConfig
+      >({
+        name: 'ask_data_insights',
+        description: 'Raw schema insights tool with credentials',
+        parameters: rawSchema,
+        credentialsConfig: new BigQueryCredentialsConfig({
+          credentials: {token: 'tok-1', valid: true},
+        }),
+        execute: (input, toolContext) =>
+          askDataInsights(
+            {
+              project_id: String(input['project_id']),
+              user_query_with_context: String(input['user_query_with_context']),
+              table_references: [],
+              credentials: input.credentials,
+              settings: input.settings,
+              config: input['config'] as BigQueryToolConfig | undefined,
+            },
+            toolContext,
+          ),
+      });
+
+      const resultWithCreds = await toolWithCreds.runAsync({
+        args: {
+          project_id: 'test-project',
+          user_query_with_context: 'list ids',
+          table_references: [],
+          config: {maxQueryResultRows: 1},
+        },
+        toolContext: createRealContext(),
+      });
+      expect(resultWithCreds).toEqual({
+        status: 'SUCCESS',
+        response: [
+          {
+            'Data Retrieved': {
+              headers: ['id'],
+              rows: [[1], [2], [3]],
+              summary: 'Showing all 3 rows.',
+            },
+          },
+        ],
+      });
+
+      // Without credentials key present, an own `settings: undefined` property
+      // must still cause plain-object `config` to be ignored (reaching the
+      // missing-token check rather than failing on invalid `config.maxQueryResultRows`).
+      const toolWithoutCreds = new GoogleTool<
+        typeof rawSchema,
+        BigQueryToolConfig
+      >({
+        name: 'ask_data_insights',
+        description:
+          'Raw schema insights tool forwarding settings without credentials',
+        parameters: rawSchema,
+        execute: (input, toolContext) =>
+          askDataInsights(
+            {
+              project_id: String(input['project_id']),
+              user_query_with_context: String(input['user_query_with_context']),
+              table_references: [],
+              settings: input.settings,
+              config: input['config'] as BigQueryToolConfig | undefined,
+            },
+            toolContext,
+          ),
+      });
+
+      const resultWithoutCreds = await toolWithoutCreds.runAsync({
+        args: {
+          project_id: 'test-project',
+          user_query_with_context: 'list ids',
+          table_references: [],
+          config: {maxQueryResultRows: 0},
+        },
+        toolContext: createRealContext(),
+      });
+      expect(resultWithoutCreds).toEqual({
+        status: 'ERROR',
+        error_details: 'ask_data_insights requires a valid access token.',
+      });
+    });
+
+    it('resolves Authorization header from GoogleAuthLibraryCredentials', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+          status: 200,
+        }),
+      );
+      const galCreds: GoogleAuthLibraryCredentials = {
+        access_token: 'gal-insights-token',
+      };
+
+      const result = await askDataInsights({
+        project_id: 'test-project',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: galCreds,
+      });
+
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        response: [{text: {parts: ['ok']}}],
+      });
+      expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+        'Content-Type': 'application/json',
+        'X-Goog-API-Client': 'GOOGLE_ADK',
+        Authorization: 'Bearer gal-insights-token',
+      });
+    });
+
+    it('propagates pre-aborted and in-flight abortSignal cancellations in askDataInsights', async () => {
+      const preAborted = new AbortController();
+      const preReason = new DOMException('Pre-aborted insights', 'AbortError');
+      preAborted.abort(preReason);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      await expect(
+        askDataInsights(
+          {
+            project_id: 'test-project',
+            user_query_with_context: 'test query',
+            table_references: [],
+            credentials: {token: 'fake-token', valid: true},
+          },
+          createRealContext(preAborted.signal),
+        ),
+      ).rejects.toBe(preReason);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const inFlight = new AbortController();
+      const inFlightReason = new DOMException(
+        'Aborted during insights fetch',
+        'AbortError',
+      );
+      fetchSpy.mockImplementation(async (_url, init) => {
+        expect(init?.signal).toBe(inFlight.signal);
+        inFlight.abort(inFlightReason);
+        throw inFlightReason;
+      });
+
+      await expect(
+        askDataInsights(
+          {
+            project_id: 'test-project',
+            user_query_with_context: 'test query',
+            table_references: [],
+            credentials: {token: 'fake-token', valid: true},
+          },
+          createRealContext(inFlight.signal),
+        ),
+      ).rejects.toBe(inFlightReason);
     });
   });
 });

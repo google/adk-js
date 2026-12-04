@@ -8,10 +8,12 @@ import {
   BaseAgent,
   BaseLlm,
   BaseLlmConnection,
+  createRunConfig,
   createSession,
   FunctionTool,
   Gemini,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   LlmRequest,
   LlmResponse,
@@ -20,7 +22,10 @@ import {
 } from '@google/adk';
 import {Schema, Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/instructions_llm_request_processor.js';
+import {
+  INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+  SET_MODEL_RESPONSE_INSTRUCTION,
+} from '../../../src/agents/processors/instructions_llm_request_processor.js';
 
 const VERTEX_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';
 
@@ -28,9 +33,6 @@ const OUTPUT_SCHEMA: Schema = {
   type: Type.OBJECT,
   properties: {answer: {type: Type.STRING}},
 };
-
-const SET_MODEL_RESPONSE_INSTRUCTION =
-  'To output the final result, you must call the "set_model_response" function with the appropriate values. Do not output anything else.';
 
 class MockRootAgent extends BaseAgent {
   constructor(name: string, subAgents: BaseAgent[] = []) {
@@ -374,6 +376,124 @@ describe('InstructionsLlmRequestProcessor', () => {
         SET_MODEL_RESPONSE_INSTRUCTION,
       );
     });
+
+    it('appends set_model_response instruction when toolsDict already has tools outside Vertex AI', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const dynamicTool = new FunctionTool({
+        name: 'dynamicTool',
+        description: 'Added by a prior processor',
+        execute: () => 'ok',
+      });
+      const agent = new LlmAgent({
+        name: 'toolsDictAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        instruction: 'Base instruction',
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {dynamicTool},
+        liveConnectConfig: {},
+      };
+
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        llmRequest,
+      )) {
+        // intentionally empty
+      }
+
+      expect(llmRequest.config?.systemInstruction).toContain(
+        SET_MODEL_RESPONSE_INSTRUCTION,
+      );
+    });
+
+    it('skips appending set_model_response instruction a second time when already present', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const agent = new LlmAgent({
+        name: 'dedupeAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        instruction: 'Base instruction',
+        outputSchema: OUTPUT_SCHEMA,
+        tools: [
+          new FunctionTool({
+            name: 'helperTool',
+            description: 'Helper',
+            execute: () => 'ok',
+          }),
+        ],
+      });
+
+      const stringRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: SET_MODEL_RESPONSE_INSTRUCTION,
+        },
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        stringRequest,
+      )) {
+        // intentionally empty
+      }
+      expect(stringRequest.config?.systemInstruction).toBe(
+        `${SET_MODEL_RESPONSE_INSTRUCTION}\n\nBase instruction`,
+      );
+
+      const arrayRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: [{text: SET_MODEL_RESPONSE_INSTRUCTION}],
+        },
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        arrayRequest,
+      )) {
+        // intentionally empty
+      }
+      expect(arrayRequest.config?.systemInstruction).toEqual([
+        {text: SET_MODEL_RESPONSE_INSTRUCTION},
+        {text: 'Base instruction'},
+      ]);
+
+      const contentRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+        config: {
+          systemInstruction: {
+            role: 'system',
+            parts: [{text: SET_MODEL_RESPONSE_INSTRUCTION}],
+          },
+        },
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        createMockInvocationContext(agent),
+        contentRequest,
+      )) {
+        // intentionally empty
+      }
+      expect(contentRequest.config?.systemInstruction).toEqual({
+        role: 'system',
+        parts: [
+          {text: SET_MODEL_RESPONSE_INSTRUCTION},
+          {text: 'Base instruction'},
+        ],
+      });
+    });
   });
 
   describe('state injection and instruction providers', () => {
@@ -693,6 +813,139 @@ describe('InstructionsLlmRequestProcessor', () => {
       expect(request.config?.systemInstruction).toBe(
         'Use the echo_info tool to echo 1234567890, app_value, user_value, {a:key}.',
       );
+    });
+
+    it('skips set_model_response instruction for live or CFC requests and checks AgentTransferLlmRequestProcessor for subAgents', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      try {
+        const model = new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        });
+        const dummyTool = new FunctionTool({
+          name: 'dummyTool',
+          description: 'Dummy tool',
+          execute: async () => 'ok',
+        });
+
+        const liveQueue = new LiveRequestQueue();
+        liveQueue.close();
+        const toolAgent = new LlmAgent({
+          name: 'toolAgent',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          tools: [dummyTool],
+        });
+
+        const liveRequest: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-live',
+            agent: toolAgent,
+            session: createSession({id: 'sess-live', appName: 'test-app'}),
+            pluginManager: new PluginManager(),
+            liveRequestQueue: liveQueue,
+          }),
+          liveRequest,
+        )) {
+          // empty
+        }
+        expect(liveRequest.config?.systemInstruction ?? '').not.toContain(
+          'set_model_response',
+        );
+
+        const cfcRequest: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-cfc',
+            agent: toolAgent,
+            session: createSession({id: 'sess-cfc', appName: 'test-app'}),
+            pluginManager: new PluginManager(),
+            runConfig: createRunConfig({supportCfc: true}),
+          }),
+          cfcRequest,
+        )) {
+          // empty
+        }
+        expect(cfcRequest.config?.systemInstruction ?? '').not.toContain(
+          'set_model_response',
+        );
+
+        const subAgentWithTransfer = new MockRootAgent(
+          'transferTargetWithProc',
+        );
+        const withTransferAgent = new LlmAgent({
+          name: 'transferOwner',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          subAgents: [subAgentWithTransfer],
+        });
+        const transferReq: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-transfer',
+            agent: withTransferAgent,
+            session: createSession({id: 'sess-transfer', appName: 'test-app'}),
+            pluginManager: new PluginManager(),
+          }),
+          transferReq,
+        )) {
+          // empty
+        }
+        expect(transferReq.config?.systemInstruction).toContain(
+          SET_MODEL_RESPONSE_INSTRUCTION,
+        );
+
+        const subAgentWithoutTransfer = new MockRootAgent(
+          'transferTargetWithoutProc',
+        );
+        const withoutTransferAgent = new LlmAgent({
+          name: 'noTransferProcessorAgent',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          subAgents: [subAgentWithoutTransfer],
+        });
+        withoutTransferAgent.requestProcessors = [
+          INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+        ];
+        const noTransferReq: LlmRequest = {
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          new InvocationContext({
+            invocationId: 'inv-no-transfer',
+            agent: withoutTransferAgent,
+            session: createSession({
+              id: 'sess-no-transfer',
+              appName: 'test-app',
+            }),
+            pluginManager: new PluginManager(),
+          }),
+          noTransferReq,
+        )) {
+          // empty
+        }
+        expect(noTransferReq.config?.systemInstruction ?? '').not.toContain(
+          'set_model_response',
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
     });
   });
 });

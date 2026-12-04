@@ -3340,3 +3340,156 @@ describe('Runner caller stateDelta sanitization', () => {
     });
   });
 });
+
+describe('Runner async generator cleanup', () => {
+  it.each(['runAsync', 'runLive'] as const)(
+    'calls return(undefined) on agent generator when next() rejects in %s',
+    async (mode) => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          throw new Error(`runner ${mode} next boom`);
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+
+      const agent = new (class extends BaseAgent {
+        protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        override runAsync(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        override runLive(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+      })({name: 'rejectingRootAgent'});
+
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: TEST_APP_ID,
+        agent,
+        sessionService,
+      });
+      const session = await sessionService.createSession({
+        appName: TEST_APP_ID,
+        userId: TEST_USER_ID,
+        sessionId: 'sess-runner-next-reject',
+      });
+
+      const stream =
+        mode === 'runAsync'
+          ? runner.runAsync({
+              userId: TEST_USER_ID,
+              sessionId: session.id,
+              newMessage: {role: 'user', parts: [{text: 'hello'}]},
+            })
+          : runner.runLive({
+              userId: TEST_USER_ID,
+              sessionId: session.id,
+              liveRequestQueue: new LiveRequestQueue(),
+            });
+
+      await expect(
+        (async () => {
+          for await (const _ of stream) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow(`runner ${mode} next boom`);
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+    },
+  );
+
+  it('executes workflow node agent finally cleanup when onEventCallback throws', async () => {
+    let stepFinalized = false;
+
+    class CleanupStepAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        try {
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {role: 'model', parts: [{text: 'step-1'}]},
+          });
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {role: 'model', parts: [{text: 'step-2'}]},
+          });
+        } finally {
+          stepFinalized = true;
+        }
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const failingEventPlugin = new (class extends BasePlugin {
+      constructor() {
+        super('failingEventPlugin');
+      }
+      override async onEventCallback(): Promise<Event | undefined> {
+        throw new Error('onEventCallback boom');
+      }
+    })();
+
+    const workflow = new Workflow({
+      name: 'cleanupWorkflow',
+      edges: [['START', new CleanupStepAgent({name: 'cleanupStep'})]],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: workflow,
+      sessionService,
+      plugins: [failingEventPlugin],
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-workflow-cleanup',
+    });
+
+    await expect(
+      (async () => {
+        for await (const _ of runner.runAsync({
+          userId: TEST_USER_ID,
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'start'}]},
+        })) {
+          // Throws on first event in onEventCallback.
+        }
+      })(),
+    ).rejects.toThrow('onEventCallback boom');
+
+    expect(stepFinalized).toBe(true);
+  });
+});

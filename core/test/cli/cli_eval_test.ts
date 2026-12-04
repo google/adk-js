@@ -9,6 +9,7 @@ import {
   BaseTool,
   Context,
   convertEvalSetToSchema,
+  type CreateEvalSetRequest,
   createEvent,
   DatabaseSessionService,
   type DatabaseSessionServiceOptions,
@@ -29,6 +30,8 @@ import {
   InputValidationError,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListEvalResultsResponse,
+  type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
   LlmAgent,
   loadEvalSetFromFile,
@@ -42,7 +45,10 @@ import {
   parseAndGetEvalsToRun,
   RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
+  type RunEvalRequest,
+  type RunEvalResponse,
   runEvals,
+  Runner,
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
@@ -634,6 +640,57 @@ describe('cli/cli_eval', () => {
       expect(results[0].session_details?.appName).toBe('EvaluationGenerator');
       expect(results[0].user_id).toBe('test_user_id');
       expect(results[0].session_details?.state['foo']).toBe('bar');
+    });
+
+    it('closes the runner event generator via return when next rejects', async () => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, undefined> = {
+        next: async () => {
+          throw new Error('inference stream failure');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const runAsyncSpy = vi
+        .spyOn(Runner.prototype, 'runAsync')
+        .mockReturnValue(customGenerator);
+
+      try {
+        const evalGenerator = runEvals({
+          evalCasesByEvalSetId: {
+            failingSet: [
+              {
+                evalId: 'failingCase',
+                conversation: [
+                  {
+                    userContent: {role: 'user', parts: [{text: 'hello'}]},
+                    finalResponse: {role: 'model', parts: [{text: 'world'}]},
+                  },
+                ],
+              },
+            ],
+          },
+          rootAgent: new DeterministicEvalAgent(),
+        });
+
+        await expect(evalGenerator.next()).rejects.toThrow(
+          'inference stream failure',
+        );
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
     });
   });
 
@@ -1391,6 +1448,71 @@ describe('cli/cli_eval', () => {
       ).toThrow(
         /Eval Set `test_eval_set` or Eval id `missing_case` not found\./,
       );
+    });
+  });
+
+  describe('evaluation API request and response types', () => {
+    it('verifies CreateEvalSetRequest, RunEvalRequest, and response type alignment with local eval managers', () => {
+      const setsManager = new LocalEvalSetsManager(tempDir);
+      const resultsManager = new LocalEvalSetResultsManager(tempDir);
+      const createRequest: CreateEvalSetRequest = {
+        evalSet: {evalSetId: 'evalSetOne', evalCases: []},
+      };
+      const createdSet = setsManager.createEvalSet(
+        'testApp',
+        createRequest.evalSet.evalSetId,
+      );
+      const listSetsResponse: ListEvalSetsResponse = {
+        evalSetIds: setsManager.listEvalSets('testApp'),
+      };
+
+      const requestWithCaseIds: RunEvalRequest = {
+        evalIds: ['case-1'],
+        evalCaseIds: ['case-1'],
+        evalMetrics: [{metric_name: TOOL_TRAJECTORY_SCORE_KEY, threshold: 1.0}],
+      };
+      const requestWithLegacyIds: RunEvalRequest = {
+        evalIds: ['case-1'],
+        evalMetrics: [{metric_name: RESPONSE_MATCH_SCORE_KEY, threshold: 0.8}],
+      };
+      const targetEvalId =
+        requestWithCaseIds.evalCaseIds?.[0] ?? requestWithLegacyIds.evalIds[0];
+      const savedResult = resultsManager.saveEvalSetResult({
+        appName: 'testApp',
+        evalSetId: createdSet.evalSetId,
+        evalCaseResults: [
+          {
+            evalSetId: createdSet.evalSetId,
+            evalId: targetEvalId,
+            finalEvalStatus: EvalStatus.PASSED,
+            overallEvalMetricResults: [],
+            evalMetricResultPerInvocation: [],
+            sessionId: 'sess-1',
+            userId: 'user-1',
+          },
+        ],
+      });
+      const loadedResult = resultsManager.getEvalSetResult(
+        'testApp',
+        savedResult.evalSetResultName,
+      );
+      const runResponse: RunEvalResponse = {
+        runEvalResults: loadedResult.evalCaseResults,
+      };
+      const listResultsResponse: ListEvalResultsResponse = {
+        evalResultIds: resultsManager.listEvalSetResults('testApp'),
+      };
+
+      expect(createdSet.evalSetId).toBe(createRequest.evalSet.evalSetId);
+      expect(listSetsResponse.evalSetIds).toEqual(['evalSetOne']);
+      expect(runResponse.runEvalResults).toHaveLength(1);
+      expect(runResponse.runEvalResults[0]?.evalId).toBe('case-1');
+      expect(runResponse.runEvalResults[0]?.finalEvalStatus).toBe(
+        EvalStatus.PASSED,
+      );
+      expect(listResultsResponse.evalResultIds).toEqual([
+        savedResult.evalSetResultId,
+      ]);
     });
   });
 });

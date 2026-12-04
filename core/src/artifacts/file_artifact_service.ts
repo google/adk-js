@@ -11,6 +11,7 @@ import {fileURLToPath, pathToFileURL} from 'url';
 
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
+import {SAFE_ARTIFACT_SEGMENT_RE} from '../utils/resource_name_validation.js';
 
 import {
   ArtifactVersion,
@@ -419,11 +420,20 @@ export class FileArtifactService implements BaseArtifactService {
   }
 }
 
-const SAFE_SEGMENT_RE = /^[a-zA-Z0-9_@-][a-zA-Z0-9_.@-]{0,255}$/;
-
+/**
+ * Validates that a segment (`userId` or `sessionId`) matches
+ * {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ *
+ * @throws {InputValidationError} If `value` is not a non-empty string matching
+ *     {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ */
 export function assertSafeSegment(value: string, label: string): void {
-  if (!value || !SAFE_SEGMENT_RE.test(value)) {
-    throw new Error(
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    !SAFE_ARTIFACT_SEGMENT_RE.test(value)
+  ) {
+    throw new InputValidationError(
       `[FileArtifactService] Invalid ${label}: value contains disallowed characters.`,
     );
   }

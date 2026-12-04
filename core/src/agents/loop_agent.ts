@@ -5,7 +5,7 @@
  */
 
 import {Event, getFunctionResponses} from '../events/event.js';
-
+import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
 import {InvocationContext} from './invocation_context.js';
@@ -73,15 +73,24 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (this.subAgents.length === 0) {
+      return;
+    }
+
     let iteration = 0;
 
     while (iteration < this.maxIterations) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       for (const subAgent of this.subAgents) {
         if (context.abortSignal?.aborted) {
           return;
         }
+
         let shouldExit = false;
-        for await (const event of subAgent.runAsync(context)) {
+        for await (const event of new Aclosing(subAgent.runAsync(context))) {
           if (
             context.abortSignal?.aborted &&
             getFunctionResponses(event).length === 0
@@ -90,6 +99,13 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
           }
 
           yield event;
+
+          if (
+            context.abortSignal?.aborted &&
+            getFunctionResponses(event).length === 0
+          ) {
+            return;
+          }
 
           if (event.actions.escalate) {
             shouldExit = true;
@@ -110,14 +126,30 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
   protected async *runLiveImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (this.subAgents.length === 0) {
+      return;
+    }
+
     for (let iteration = 0; iteration < this.maxIterations; iteration++) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       for (const subAgent of this.subAgents) {
-        for await (const event of subAgent.runLive(context)) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
+        for await (const event of new Aclosing(subAgent.runLive(context))) {
           if (context.abortSignal?.aborted) {
             return;
           }
 
           yield event;
+
+          if (context.abortSignal?.aborted) {
+            return;
+          }
 
           if (event.actions?.escalate) {
             return;

@@ -17,7 +17,7 @@ import {
   tokenToSchemeCredential,
 } from '@google/adk';
 import {YAMLException} from 'js-yaml';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 const MOCK_SPEC = `
 openapi: 3.0.0
@@ -105,8 +105,13 @@ function createToolContext(): Context {
 }
 
 describe('APIHubToolset experimental warning', () => {
+  beforeEach(() => {
+    vi.stubEnv('ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', undefined);
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('logs an experimental warning once when constructed', () => {

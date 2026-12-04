@@ -7,8 +7,11 @@
 // Imported by package specifier: resolves through the workspace alias in
 // `tsconfig.json` and `vitest.config.ts` to `dev/src/index.ts`.
 import {
+  A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiClient,
+  type AdkApiClientConfig,
   AdkApiServer,
+  type AdkRequestAuthenticator,
   AgentChangeEventHandler,
   type AgentChangeEventHandlerOptions,
   AgentFile,
@@ -16,14 +19,26 @@ import {
   type AgentFileOptions,
   AgentLoader,
   type AgentLoadFailure,
+  AUTH_TOKEN_ENV_VAR,
+  type AuthenticatedCaller,
+  type AuthRequestLike,
   BaseAgentLoader,
+  bearerTokenAuthenticator,
+  type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
   FileModuleType,
+  googleIapAuthenticator,
+  type GoogleIapAuthenticatorOptions,
+  googleIdTokenAuthenticator,
+  type GoogleIdTokenAuthenticatorOptions,
   isBaseAgentLoader,
   isSharedValue,
+  isUserAuthorizedForTarget,
+  type RunAgentRequest,
   type ServerOptions,
   SharedValue,
   type SharedValueOptions,
+  toA2aUserBuilder,
   version,
 } from '@google/adk-devtools';
 import {readFileSync} from 'node:fs';
@@ -104,5 +119,49 @@ describe('@google/adk-devtools entry point', () => {
     expect(cachingSample).toBeUndefined();
     expect(handlerOptsSample).toBeUndefined();
     expect(serverOptsSample.port).toBe(0);
+  });
+
+  it('re-exports server auth constants, helpers, and client/auth types', () => {
+    expect(AUTH_TOKEN_ENV_VAR).toBe('ADK_AUTH_TOKEN');
+    expect(A2A_AUTH_TOKEN_ENV_VAR).toBe('ADK_A2A_AUTH_TOKEN');
+    expect(bearerTokenAuthenticator).toBeTypeOf('function');
+    expect(googleIdTokenAuthenticator).toBeTypeOf('function');
+    expect(googleIapAuthenticator).toBeTypeOf('function');
+    expect(isUserAuthorizedForTarget).toBeTypeOf('function');
+    expect(toA2aUserBuilder).toBeTypeOf('function');
+
+    const bearerOpts: BearerTokenAuthenticatorOptions = {
+      bindToUser: true,
+      userId: 'alice',
+    };
+    const authenticator: AdkRequestAuthenticator = bearerTokenAuthenticator(
+      'secret-token',
+      bearerOpts,
+    );
+    const requestLike: AuthRequestLike = {
+      headers: {authorization: 'Bearer secret-token'},
+      method: 'GET',
+      url: '/list-apps',
+    };
+    const caller = authenticator(requestLike) as AuthenticatedCaller;
+    expect(caller).toEqual({
+      authenticated: true,
+      kind: 'user',
+      userId: 'alice',
+    });
+    expect(isUserAuthorizedForTarget(caller, 'alice')).toBe(true);
+
+    const idTokenOpts: GoogleIdTokenAuthenticatorOptions | undefined =
+      undefined;
+    const iapOpts: GoogleIapAuthenticatorOptions | undefined = undefined;
+    const clientConfig: AdkApiClientConfig = {
+      backendUrl: 'http://localhost:8000',
+      authToken: 'secret-token',
+    };
+    const runReq: RunAgentRequest | undefined = undefined;
+    expect(idTokenOpts).toBeUndefined();
+    expect(iapOpts).toBeUndefined();
+    expect(clientConfig.authToken).toBe('secret-token');
+    expect(runReq).toBeUndefined();
   });
 });

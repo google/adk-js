@@ -35,7 +35,10 @@ import {BaseTool} from '../tools/base_tool.js';
 import {isComputerUseTool} from '../tools/computer_use/computer_use_tool.js';
 import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
+import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
+import {Aclosing} from '../utils/context_utils.js';
+import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {Task} from '../utils/task.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
@@ -54,6 +57,17 @@ import {
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
 } from './llm_agent.js';
+
+const AGENT_TOOL_SIGNATURE_SYMBOL = Symbol.for('google.adk.agentTool');
+
+function isAgentToolCandidate(obj: unknown): boolean {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    AGENT_TOOL_SIGNATURE_SYMBOL in obj &&
+    (obj as Record<symbol, unknown>)[AGENT_TOOL_SIGNATURE_SYMBOL] === true
+  );
+}
 
 /**
  * Author for an event this module creates.
@@ -652,6 +666,17 @@ async function executeSingleFunctionCall({
             invocationContext,
           })
         : await callToolAsync(tool, functionArgs, toolContext);
+      // AgentTool.runAsync returns `undefined` (mid-loop abort) or `''`
+      // (pre-loop/empty abort) rather than throwing when `abortSignal` fires.
+      // Return `null` so `buildAbortEvents` seals the call as aborted instead
+      // of persisting a fake `{result: undefined}` or `{result: ''}` response.
+      if (
+        isAgentToolCandidate(tool) &&
+        (rawFunctionResponse === undefined || rawFunctionResponse === '') &&
+        invocationContext.abortSignal?.aborted
+      ) {
+        return null;
+      }
       // Keep a long-running nullish return as undefined so the deferral below fires;
       // wrap a normal nullish return as {result: null}.
       if (rawFunctionResponse == null && !tool.isLongRunning) {
@@ -691,6 +716,7 @@ async function executeSingleFunctionCall({
 
   // Step 4: Check if plugin afterToolCallback overrides the function
   // response.
+  const previousSetModelResponse = toolContext.actions.setModelResponse;
   const callbackResult = functionResponse ?? {};
   let alteredFunctionResponse =
     await invocationContext.pluginManager.runAfterToolCallback({
@@ -721,6 +747,12 @@ async function executeSingleFunctionCall({
   // instead of the original function response.
   if (alteredFunctionResponse != null) {
     functionResponse = normalizeCallbackResponse(alteredFunctionResponse);
+    if (
+      alteredFunctionResponse !== callbackResult &&
+      toolContext.actions.setModelResponse === previousSetModelResponse
+    ) {
+      toolContext.actions.setModelResponse = undefined;
+    }
   }
 
   // Allow a long-running function to return no response.
@@ -952,6 +984,17 @@ export async function handleFunctionCallList({
   const mergedEvent = mergeParallelFunctionResponseEvents(
     functionResponseEvents,
   );
+  if (
+    functionResponseEvents.some(
+      (event) =>
+        event.actions.setModelResponse === undefined &&
+        getFunctionResponses(event).some(
+          (response) => response.name === SET_MODEL_RESPONSE_TOOL_NAME,
+        ),
+    )
+  ) {
+    mergedEvent.actions.setModelResponse = undefined;
+  }
   if (functionResponseEvents.length > 1 && invocationContext.session?.state) {
     applyLatestStateWrites(
       mergedEvent,
@@ -1052,7 +1095,7 @@ async function* callToolLive({
     toolContext,
     invocationContext,
   });
-  for await (const result of results) {
+  for await (const result of new Aclosing(results)) {
     yield result;
   }
 }
@@ -1148,12 +1191,14 @@ async function processFunctionLiveHelper({
   } else if (isStreamingTool(tool)) {
     // Case 2: the function is an async generator function (streaming tool).
     const task = new Task<void>(async (abortSignal) => {
-      const generator = callToolLive({
-        tool,
-        args: functionArgs,
-        toolContext,
-        invocationContext,
-      });
+      const generator = new Aclosing(
+        callToolLive({
+          tool,
+          args: functionArgs,
+          toolContext,
+          invocationContext,
+        }),
+      );
       let abortCleanup: (() => void) | undefined;
       const abortPromise = new Promise<IteratorResult<unknown, void>>(
         (resolve) => {
@@ -1169,12 +1214,12 @@ async function processFunctionLiveHelper({
             abortSignal.removeEventListener('abort', onAbort);
         },
       );
+      let hasPrimaryError = false;
       try {
         while (!abortSignal.aborted) {
-          const nextResult = await Promise.race([
-            generator.next(),
-            abortPromise,
-          ]);
+          const nextPromise = generator.next();
+          void nextPromise.catch(() => {});
+          const nextResult = await Promise.race([nextPromise, abortPromise]);
           if (abortSignal.aborted || nextResult.done) {
             break;
           }
@@ -1184,10 +1229,29 @@ async function processFunctionLiveHelper({
           );
           invocationContext.liveRequestQueue?.sendContent(updatedContent);
         }
+      } catch (err: unknown) {
+        hasPrimaryError = true;
+        throw err;
       } finally {
         abortCleanup?.();
         if (abortSignal.aborted) {
-          void generator.return?.(undefined);
+          void generator.close().catch((err: unknown) => {
+            logger.debug(
+              '[function] Error closing aborted streaming tool generator:',
+              formatError(err),
+            );
+          });
+        } else if (hasPrimaryError) {
+          try {
+            await generator.close();
+          } catch (err: unknown) {
+            logger.debug(
+              '[function] Error closing streaming tool generator after primary error:',
+              formatError(err),
+            );
+          }
+        } else {
+          await generator.close();
         }
       }
     });

@@ -5,6 +5,7 @@
  */
 
 import {
+  AgentTool,
   BaseAgent,
   BaseLlm,
   BaseLlmConnection,
@@ -23,6 +24,7 @@ import {
   LoopAgent,
   ParallelAgent,
   Runner,
+  SequentialAgent,
   Session,
   Workflow,
 } from '@google/adk';
@@ -878,6 +880,395 @@ describe('Runner abort sealing', () => {
       appName: APP,
       userId: USER,
       sessionId: 's_parallel_abort',
+    }))!;
+    expect(session.events.flatMap((e) => getFunctionResponses(e))).toEqual(
+      expectedFrs,
+    );
+  });
+
+  it('does not deadlock eventQueue pushAndWait and preserves queued functionResponses on abort', async () => {
+    const controller = new AbortController();
+    let pushAndWaitResolved = false;
+
+    const streamingNodeLikeTool = new FunctionTool({
+      name: 'node_like_tool',
+      description: 'Pushes non-partial events via eventQueue.pushAndWait.',
+      execute: async (_args, toolContext) => {
+        const queue = toolContext?.invocationContext.eventQueue;
+        expect(queue).toBeDefined();
+        controller.abort();
+        // A non-partial non-response event must still be drained and acked
+        // rather than breaking out of the queue loop and deadlocking pushAndWait.
+        await queue!.pushAndWait(
+          createEvent({
+            invocationId: toolContext!.invocationContext.invocationId,
+            author: 'nested_node',
+            content: {role: 'model', parts: [{text: 'should be dropped'}]},
+          }),
+        );
+        // A queued completed functionResponse from a nested agent must still
+        // be yielded through under abort.
+        await queue!.pushAndWait(
+          createEvent({
+            invocationId: toolContext!.invocationContext.invocationId,
+            author: 'nested_agent',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'call_nested_1',
+                    name: 'nested_tool',
+                    response: {nested: 'ok'},
+                  },
+                },
+              ],
+            },
+          }),
+        );
+        pushAndWaitResolved = true;
+        return {status: 'outer_done'};
+      },
+    });
+
+    const agent = new LlmAgent({
+      name: 'queue_agent',
+      model: new RecordingLlm([
+        {
+          functionCall: {
+            id: 'call_queue_outer',
+            name: 'node_like_tool',
+            args: {},
+          },
+        },
+        'Done',
+      ]),
+      tools: [streamingNodeLikeTool],
+    });
+    const runner = makeRunner(agent);
+    await runner.sessionService.createSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_event_queue_abort',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: USER,
+      sessionId: 's_event_queue_abort',
+      newMessage: {role: 'user', parts: [{text: 'Run node tool'}]},
+      abortSignal: controller.signal,
+    })) {
+      events.push(event);
+    }
+
+    expect(pushAndWaitResolved).toBe(true);
+    expect(
+      events.some((e) =>
+        e.content?.parts?.some((p) => p.text === 'should be dropped'),
+      ),
+    ).toBe(false);
+    const expectedFrs = [
+      {
+        id: 'call_nested_1',
+        name: 'nested_tool',
+        response: {nested: 'ok'},
+      },
+      {
+        id: 'call_queue_outer',
+        name: 'node_like_tool',
+        response: {status: 'outer_done'},
+      },
+    ];
+    expect(events.flatMap((e) => getFunctionResponses(e))).toEqual(expectedFrs);
+    const session = (await runner.sessionService.getSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_event_queue_abort',
+    }))!;
+    expect(session.events.flatMap((e) => getFunctionResponses(e))).toEqual(
+      expectedFrs,
+    );
+  });
+
+  it('preserves completed tool results when an LlmAgent runs inside SequentialAgent and aborts during tool execution', async () => {
+    const controller = new AbortController();
+    let secondAgentRan = false;
+
+    const refundTool = new FunctionTool({
+      name: 'issue_refund',
+      description: 'Issues a refund and triggers abort.',
+      execute: async () => {
+        controller.abort();
+        return {status: 'succeeded', refundId: 're_seq'};
+      },
+    });
+    const firstWorker = new LlmAgent({
+      name: 'seq_worker',
+      model: new RecordingLlm([
+        {
+          functionCall: {
+            id: 'call_seq_1',
+            name: 'issue_refund',
+            args: {amount: 15},
+          },
+        },
+        'Done',
+      ]),
+      tools: [refundTool],
+    });
+    class SecondSeqAgent extends BaseAgent {
+      // eslint-disable-next-line require-yield
+      protected override async *runAsyncImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        secondAgentRan = true;
+      }
+      // eslint-disable-next-line require-yield
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        return;
+      }
+    }
+    const sequential = new SequentialAgent({
+      name: 'refund_seq',
+      subAgents: [firstWorker, new SecondSeqAgent({name: 'second_seq_agent'})],
+    });
+    const runner = makeRunner(sequential);
+    await runner.sessionService.createSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_seq_abort',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: USER,
+      sessionId: 's_seq_abort',
+      newMessage: {role: 'user', parts: [{text: 'Refund in sequence'}]},
+      abortSignal: controller.signal,
+    })) {
+      events.push(event);
+    }
+
+    const expectedFrs = [
+      {
+        id: 'call_seq_1',
+        name: 'issue_refund',
+        response: {status: 'succeeded', refundId: 're_seq'},
+      },
+    ];
+    expect(secondAgentRan).toBe(false);
+    expect(events.flatMap((e) => getFunctionResponses(e))).toEqual(expectedFrs);
+    expect(abortEvents(events)).toHaveLength(1);
+    expect(abortEvents(events)[0].content).toBeUndefined();
+
+    const session = (await runner.sessionService.getSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_seq_abort',
+    }))!;
+    expect(session.events.flatMap((e) => getFunctionResponses(e))).toEqual(
+      expectedFrs,
+    );
+  });
+
+  it('preserves completed tool results from both ParallelAgent branches when both finish in-flight tools after abort', async () => {
+    const controller = new AbortController();
+    let releaseBoth!: () => void;
+    const bothStarted = new Promise<void>((resolve) => {
+      releaseBoth = resolve;
+    });
+    let startedCount = 0;
+    const markStarted = () => {
+      startedCount += 1;
+      if (startedCount === 2) {
+        releaseBoth();
+      }
+    };
+
+    const toolA = new FunctionTool({
+      name: 'branch_a_tool',
+      description: 'Completes first and triggers abort.',
+      execute: async () => {
+        markStarted();
+        await bothStarted;
+        controller.abort();
+        return {branch: 'A', status: 'done'};
+      },
+    });
+    const toolB = new FunctionTool({
+      name: 'branch_b_tool',
+      description: 'Completes second after abort.',
+      execute: async (_args, toolContext) => {
+        markStarted();
+        await bothStarted;
+        await waitForAbort(toolContext?.abortSignal);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return {branch: 'B', status: 'done'};
+      },
+    });
+
+    const branchA = new LlmAgent({
+      name: 'parallel_branch_a',
+      model: new RecordingLlm([
+        {
+          functionCall: {
+            id: 'call_par_a',
+            name: 'branch_a_tool',
+            args: {},
+          },
+        },
+        'Done A',
+      ]),
+      tools: [toolA],
+    });
+    const branchB = new LlmAgent({
+      name: 'parallel_branch_b',
+      model: new RecordingLlm([
+        {
+          functionCall: {
+            id: 'call_par_b',
+            name: 'branch_b_tool',
+            args: {},
+          },
+        },
+        'Done B',
+      ]),
+      tools: [toolB],
+    });
+    const parallel = new ParallelAgent({
+      name: 'two_branch_parallel',
+      subAgents: [branchA, branchB],
+    });
+    const runner = makeRunner(parallel);
+    await runner.sessionService.createSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_parallel_two_branches',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: USER,
+      sessionId: 's_parallel_two_branches',
+      newMessage: {role: 'user', parts: [{text: 'Run both branches'}]},
+      abortSignal: controller.signal,
+    })) {
+      events.push(event);
+    }
+
+    const expectedFrs = [
+      {
+        id: 'call_par_a',
+        name: 'branch_a_tool',
+        response: {branch: 'A', status: 'done'},
+      },
+      {
+        id: 'call_par_b',
+        name: 'branch_b_tool',
+        response: {branch: 'B', status: 'done'},
+      },
+    ];
+    expect(events.flatMap((e) => getFunctionResponses(e))).toEqual(
+      expect.arrayContaining(expectedFrs),
+    );
+    expect(events.flatMap((e) => getFunctionResponses(e))).toHaveLength(2);
+    expect(abortEvents(events)).toHaveLength(1);
+    expect(abortEvents(events)[0].content).toBeUndefined();
+
+    const session = (await runner.sessionService.getSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_parallel_two_branches',
+    }))!;
+    expect(session.events.flatMap((e) => getFunctionResponses(e))).toEqual(
+      expect.arrayContaining(expectedFrs),
+    );
+    expect(session.events.flatMap((e) => getFunctionResponses(e))).toHaveLength(
+      2,
+    );
+  });
+
+  it('seals an aborted AgentTool call as INVOCATION_ABORTED instead of persisting an empty result', async () => {
+    const controller = new AbortController();
+
+    class AbortingChildLlm extends BaseLlm {
+      constructor() {
+        super({model: 'aborting-child'});
+      }
+      override async *generateContentAsync(): AsyncGenerator<
+        LlmResponse,
+        void,
+        void
+      > {
+        yield {
+          content: {role: 'model', parts: [{text: 'partial work'}]},
+          partial: true,
+        };
+        controller.abort();
+        yield {
+          content: {role: 'model', parts: [{text: 'after abort'}]},
+        };
+      }
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('not implemented');
+      }
+    }
+
+    const childAgent = new LlmAgent({
+      name: 'child_helper',
+      model: new AbortingChildLlm(),
+    });
+    const parentAgent = new LlmAgent({
+      name: 'parent_agent',
+      model: new RecordingLlm([
+        {
+          functionCall: {
+            id: 'call_agent_tool_1',
+            name: 'child_helper',
+            args: {request: 'do work'},
+          },
+        },
+        'Should not run',
+      ]),
+      tools: [new AgentTool({agent: childAgent})],
+    });
+
+    const runner = makeRunner(parentAgent);
+    await runner.sessionService.createSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_agent_tool_abort',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: USER,
+      sessionId: 's_agent_tool_abort',
+      newMessage: {role: 'user', parts: [{text: 'Call child agent'}]},
+      abortSignal: controller.signal,
+    })) {
+      events.push(event);
+    }
+
+    const expectedFrs = [
+      {
+        id: 'call_agent_tool_1',
+        name: 'child_helper',
+        response: {error: ABORT_MESSAGE},
+      },
+    ];
+    expect(events.flatMap((e) => getFunctionResponses(e))).toEqual(expectedFrs);
+    const session = (await runner.sessionService.getSession({
+      appName: APP,
+      userId: USER,
+      sessionId: 's_agent_tool_abort',
     }))!;
     expect(session.events.flatMap((e) => getFunctionResponses(e))).toEqual(
       expectedFrs,

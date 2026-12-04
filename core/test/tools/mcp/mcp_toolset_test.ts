@@ -4,7 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {SseConnectionParams, SseServerParams} from '@google/adk';
+import {
+  McpTool,
+  McpToolset,
+  MCPTool as PublicDeprecatedMcpTool,
+  MCPToolset as PublicDeprecatedMcpToolset,
+  type McpToolsetOptions,
+  type SseConnectionParams,
+  type SseServerParams,
+} from '@google/adk';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {SSEClientTransport} from '@modelcontextprotocol/sdk/client/sse.js';
 import {describe, expect, it, vi} from 'vitest';
@@ -711,6 +719,34 @@ describe('MCPToolset', () => {
       expect(() => new MCPToolset(options)).toThrow(
         'MCPToolset needs connectionParams.',
       );
+    });
+  });
+
+  describe('McpToolset primary export and MCPToolset alias', () => {
+    it('exports McpToolset returning McpTool instances and keeps MCPToolset as an identical alias', async () => {
+      const options: McpToolsetOptions = {
+        connectionParams: stdioParams,
+        toolFilter: ['test-tool'],
+      };
+      const primaryToolset: McpToolset = new McpToolset(options);
+      const legacyToolset: PublicDeprecatedMcpToolset =
+        new PublicDeprecatedMcpToolset(options);
+
+      expect(PublicDeprecatedMcpToolset).toBe(McpToolset);
+      expect(MCPToolset).toBe(McpToolset);
+      expect(primaryToolset.constructor.name).toBe('McpToolset');
+      expect(primaryToolset).toBeInstanceOf(McpToolset);
+      expect(primaryToolset).toBeInstanceOf(PublicDeprecatedMcpToolset);
+      expect(legacyToolset).toBeInstanceOf(McpToolset);
+      expect(legacyToolset).toBeInstanceOf(PublicDeprecatedMcpToolset);
+
+      const tools = await primaryToolset.getTools();
+
+      expect(tools).toHaveLength(1);
+      expect(tools[0].name).toBe('test-tool');
+      expect(tools[0]).toBeInstanceOf(McpTool);
+      expect(tools[0]).toBeInstanceOf(PublicDeprecatedMcpTool);
+      expect(tools[0].constructor.name).toBe('McpTool');
     });
   });
 });

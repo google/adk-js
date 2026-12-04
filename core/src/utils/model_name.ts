@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getBooleanEnvVar} from './env_aware_utils.js';
+import {isEnvEnabled} from './env_aware_utils.js';
 
 const MODEL_NAME_PATTERN =
   '^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$';
@@ -184,7 +184,10 @@ export function isGemini3xFlashLive(modelString: string | undefined): boolean {
 
 /**
  * Returns `true` when Gemini model-id validation should be bypassed.
+ *
+ * The check is bypassed when `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is `1`,
+ * `true`, `yes` or `on`, ignoring case and surrounding whitespace.
  */
 export function isGeminiModelIdCheckDisabled(): boolean {
-  return getBooleanEnvVar('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
+  return isEnvEnabled('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
 }

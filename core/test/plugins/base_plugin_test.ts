@@ -16,7 +16,7 @@ import {
   LlmResponse,
 } from '@google/adk';
 import {Content} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {ContextCompactionTrigger} from '../../src/plugins/base_plugin.js';
 import {resetLogger, setLogger} from '../../src/utils/logger.js';
 
@@ -150,6 +150,14 @@ describe('BasePlugin', () => {
   const mockLlmResponse = {} as LlmResponse;
   const mockEvent = {} as Event;
   const mockError = new Error('mock error');
+
+  beforeEach(() => {
+    vi.stubEnv('ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   it('should initialize with the correct name', () => {
     const pluginName = 'my_test_plugin';

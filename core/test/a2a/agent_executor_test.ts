@@ -1005,4 +1005,136 @@ describe('A2AAgentExecutor', () => {
     expect(ids2[0]).toBe(ids2[1]);
     expect(ids1[0]).not.toBe(ids2[0]);
   });
+
+  it('closes runner.runAsync and publishes failed status when next() rejects', async () => {
+    mockSessionService.getSession.mockResolvedValue(
+      createSession({
+        id: 'session-id',
+        userId: 'test-user',
+        appName: 'test-app',
+      }),
+    );
+
+    const returnSpy = vi.fn(
+      async (): Promise<IteratorResult<AdkEvent, void>> => ({
+        value: undefined,
+        done: true,
+      }),
+    );
+    const customGenerator: AsyncGenerator<AdkEvent, void, void> = {
+      next: async () => {
+        throw new Error('runner next boom');
+      },
+      return: returnSpy,
+      throw: async (error: unknown) => {
+        throw error;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+
+    vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: () => customGenerator,
+      } as unknown as Runner;
+    });
+
+    const executor = new A2AAgentExecutor({
+      runner: {appName: 'test-app', sessionService: mockSessionService},
+    });
+
+    await executor.execute(createRequestContext(), mockEventBus);
+
+    expect(returnSpy).toHaveBeenCalledTimes(1);
+    expect(returnSpy).toHaveBeenCalledWith(undefined);
+    const failedEvent = mockEventBus.publish.mock.calls
+      .map(([event]) => event)
+      .find(
+        (event): event is TaskStatusUpdateEvent =>
+          event.kind === 'status-update' && event.status.state === 'failed',
+      );
+    expect(failedEvent).toBeDefined();
+    expect(failedEvent?.final).toBe(true);
+    expect(failedEvent?.status.message?.parts?.[0]).toMatchObject({
+      kind: 'text',
+      text: expect.stringContaining('runner next boom'),
+    });
+  });
+
+  it('closes runner.runAsync and publishes failed status when afterEventCallback throws', async () => {
+    mockSessionService.getSession.mockResolvedValue(
+      createSession({
+        id: 'session-id',
+        userId: 'test-user',
+        appName: 'test-app',
+      }),
+    );
+
+    const returnSpy = vi.fn(
+      async (): Promise<IteratorResult<AdkEvent, void>> => ({
+        value: undefined,
+        done: true,
+      }),
+    );
+    let pulledFirst = false;
+    const customGenerator: AsyncGenerator<AdkEvent, void, void> = {
+      next: async () => {
+        if (!pulledFirst) {
+          pulledFirst = true;
+          return {
+            value: createEvent({
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'partial output'}]},
+              partial: false,
+              actions: createEventActions(),
+            }),
+            done: false,
+          };
+        }
+        return {value: undefined, done: true};
+      },
+      return: returnSpy,
+      throw: async (error: unknown) => {
+        throw error;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+
+    vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: () => customGenerator,
+      } as unknown as Runner;
+    });
+
+    const executor = new A2AAgentExecutor({
+      runner: {appName: 'test-app', sessionService: mockSessionService},
+      afterEventCallback: async () => {
+        throw new Error('afterEventCallback boom');
+      },
+    });
+
+    await executor.execute(createRequestContext(), mockEventBus);
+
+    expect(returnSpy).toHaveBeenCalledTimes(1);
+    expect(returnSpy).toHaveBeenCalledWith(undefined);
+    const failedEvent = mockEventBus.publish.mock.calls
+      .map(([event]) => event)
+      .find(
+        (event): event is TaskStatusUpdateEvent =>
+          event.kind === 'status-update' && event.status.state === 'failed',
+      );
+    expect(failedEvent).toBeDefined();
+    expect(failedEvent?.final).toBe(true);
+    expect(failedEvent?.status.message?.parts?.[0]).toMatchObject({
+      kind: 'text',
+      text: expect.stringContaining('afterEventCallback boom'),
+    });
+  });
 });
