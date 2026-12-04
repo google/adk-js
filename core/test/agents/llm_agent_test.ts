@@ -1269,7 +1269,7 @@ describe('LlmAgent Abort Handling', () => {
     expect(result.done).toBe(true);
   });
 
-  it('should stop execution when abortSignal is aborted during tool invocation', async () => {
+  it('yields completed tool response and stops before the next model call when aborted during tool invocation', async () => {
     const abortController = new AbortController();
     const mockTool = new MockToolWithRun('mock_tool', abortController);
 
@@ -1320,7 +1320,67 @@ describe('LlmAgent Abort Handling', () => {
     ).toBe('mock_tool');
 
     const secondResult = await generator.next();
-    expect(secondResult.done).toBe(true);
+    expect(secondResult.done).toBe(false);
+    expect(
+      (secondResult.value as Event).content?.parts?.[0].functionResponse,
+    ).toEqual({
+      id: expect.any(String),
+      name: 'mock_tool',
+      response: {result: 'success'},
+    });
+
+    const thirdResult = await generator.next();
+    expect(thirdResult.done).toBe(true);
+  });
+
+  it('does not yield a response-less long-running tool actions event when aborted', async () => {
+    const abortController = new AbortController();
+    const longTool = new LongRunningFunctionTool({
+      name: 'deferred_tool',
+      description: 'Defers response with state actions and aborts.',
+      execute: async (_args, toolContext) => {
+        toolContext?.state.set('pending', true);
+        abortController.abort();
+        return null;
+      },
+    });
+
+    const mockModel = new MockLlm({
+      content: {
+        parts: [
+          {
+            functionCall: {
+              id: 'call_long_1',
+              name: 'deferred_tool',
+              args: {},
+            },
+          },
+        ],
+      },
+    });
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      tools: [longTool],
+      model: mockModel,
+    });
+
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv_long_abort',
+      session: createSession({id: 'sess_long', appName: 'app', userId: 'u'}),
+      agent,
+      pluginManager: new PluginManager(),
+      abortSignal: abortController.signal,
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runAsync(invocationContext)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(getFunctionCalls(events[0]).map((fc) => fc.name)).toEqual([
+      'deferred_tool',
+    ]);
   });
 
   it('should stop execution when abortSignal is aborted during response processors', async () => {
@@ -7048,7 +7108,10 @@ describe('LlmAgent live outputSchema warning and Aclosing cleanup', () => {
 
     expect(model.callCount).toBe(1);
     expect(processLlmRequestSpy).toHaveBeenCalledTimes(1);
-    expect(events).toHaveLength(1);
+    expect(events).toHaveLength(2);
     expect(events[0].content?.parts?.[0]?.functionCall?.name).toBe('abortStep');
+    expect(events[1].content?.parts?.[0]?.functionResponse?.response).toEqual({
+      aborted: true,
+    });
   });
 });

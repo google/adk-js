@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Event} from '../events/event.js';
+import {Event, getFunctionResponses} from '../events/event.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent} from './base_agent.js';
@@ -77,13 +77,19 @@ export class ParallelAgent extends BaseAgent {
       for await (const event of new Aclosing(
         mergeAgentRuns(agentRuns, branchAbort.controller),
       )) {
-        if (context.abortSignal?.aborted) {
+        if (
+          context.abortSignal?.aborted &&
+          getFunctionResponses(event).length === 0
+        ) {
           return;
         }
 
         yield event;
 
-        if (context.abortSignal?.aborted) {
+        if (
+          context.abortSignal?.aborted &&
+          getFunctionResponses(event).length === 0
+        ) {
           return;
         }
       }

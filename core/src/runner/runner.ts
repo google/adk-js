@@ -35,7 +35,7 @@ import {
   isBuiltInCodeExecutor,
 } from '../code_executors/built_in_code_executor.js';
 import {buildAbortEvents, isAbortEvent} from '../events/abort_events.js';
-import {createEvent, Event} from '../events/event.js';
+import {createEvent, Event, getFunctionResponses} from '../events/event.js';
 import {createEventActions} from '../events/event_actions.js';
 import {
   internalMetadata,
@@ -533,7 +533,10 @@ export class Runner {
         for await (const event of new Aclosing(
           this.runRoot(invocationContext),
         )) {
-          if (invocationContext.abortSignal?.aborted) {
+          if (
+            invocationContext.abortSignal?.aborted &&
+            getFunctionResponses(event).length === 0
+          ) {
             break;
           }
 
@@ -544,7 +547,10 @@ export class Runner {
             invocationContext,
             event,
           });
-          if (invocationContext.abortSignal?.aborted) {
+          if (
+            invocationContext.abortSignal?.aborted &&
+            getFunctionResponses(outputEvent).length === 0
+          ) {
             break;
           }
 

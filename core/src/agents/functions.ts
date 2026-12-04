@@ -58,6 +58,17 @@ import {
   SingleBeforeToolCallback,
 } from './llm_agent.js';
 
+const AGENT_TOOL_SIGNATURE_SYMBOL = Symbol.for('google.adk.agentTool');
+
+function isAgentToolCandidate(obj: unknown): boolean {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    AGENT_TOOL_SIGNATURE_SYMBOL in obj &&
+    (obj as Record<symbol, unknown>)[AGENT_TOOL_SIGNATURE_SYMBOL] === true
+  );
+}
+
 /**
  * Author for an event this module creates.
  *
@@ -578,6 +589,10 @@ async function executeSingleFunctionCall({
   resumeInputs,
   isLive = false,
 }: ExecuteSingleFunctionCallParams): Promise<Event | null> {
+  if (invocationContext.abortSignal?.aborted) {
+    return null;
+  }
+
   const toolContext = new Context({
     invocationContext,
     functionCallId: functionCall.id ? functionCall.id : undefined,
@@ -637,6 +652,9 @@ async function executeSingleFunctionCall({
 
   // Step 3: Otherwise, proceed calling the tool normally.
   if (functionResponse == null) {
+    if (invocationContext.abortSignal?.aborted) {
+      return null;
+    }
     // Cover both null and undefined
     try {
       const rawFunctionResponse = isLive
@@ -648,6 +666,17 @@ async function executeSingleFunctionCall({
             invocationContext,
           })
         : await callToolAsync(tool, functionArgs, toolContext);
+      // AgentTool.runAsync returns `undefined` (mid-loop abort) or `''`
+      // (pre-loop/empty abort) rather than throwing when `abortSignal` fires.
+      // Return `null` so `buildAbortEvents` seals the call as aborted instead
+      // of persisting a fake `{result: undefined}` or `{result: ''}` response.
+      if (
+        isAgentToolCandidate(tool) &&
+        (rawFunctionResponse === undefined || rawFunctionResponse === '') &&
+        invocationContext.abortSignal?.aborted
+      ) {
+        return null;
+      }
       // Keep a long-running nullish return as undefined so the deferral below fires;
       // wrap a normal nullish return as {result: null}.
       if (rawFunctionResponse == null && !tool.isLongRunning) {
@@ -656,6 +685,9 @@ async function executeSingleFunctionCall({
         functionResponse = normalizeCallbackResponse(rawFunctionResponse);
       }
     } catch (e: unknown) {
+      if (invocationContext.abortSignal?.aborted) {
+        return null;
+      }
       if (e instanceof Error) {
         const onToolErrorResponse =
           await invocationContext.pluginManager.runOnToolErrorCallback({

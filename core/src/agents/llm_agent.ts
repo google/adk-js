@@ -1108,7 +1108,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
       for await (const event of new Aclosing(this.runOneStepAsync(context))) {
-        if (context.abortSignal?.aborted) {
+        if (
+          context.abortSignal?.aborted &&
+          getFunctionResponses(event).length === 0
+        ) {
           return;
         }
 
@@ -1123,7 +1126,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         yield event;
       }
 
-      if (!lastEvent) {
+      if (!lastEvent || context.abortSignal?.aborted) {
         break;
       }
 
@@ -1972,7 +1975,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
             modelResponseEvent,
           ),
         )) {
-          if (invocationContext.abortSignal?.aborted) {
+          if (
+            invocationContext.abortSignal?.aborted &&
+            getFunctionResponses(event).length === 0
+          ) {
             return;
           }
 
@@ -2017,6 +2023,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
 
         yield event;
+      }
+      if (invocationContext.abortSignal?.aborted) {
+        return;
       }
     }
 
@@ -2090,6 +2099,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
 
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
+
     // Call functions
     // TODO - b/425992518: bloated funciton input, fix.
     // Tool callback passed to get rid of cyclic dependency.
@@ -2119,8 +2132,18 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         eventQueue.close();
       }
     })();
-    for await (const queuedEvent of eventQueue) {
-      yield queuedEvent;
+    try {
+      for await (const queuedEvent of eventQueue) {
+        if (
+          invocationContext.abortSignal?.aborted &&
+          getFunctionResponses(queuedEvent).length === 0
+        ) {
+          continue;
+        }
+        yield queuedEvent;
+      }
+    } finally {
+      eventQueue.close();
     }
     const {event: functionResponseEvent, error: toolError} = await toolTask;
     invocationContext.eventQueue = undefined;
@@ -2128,7 +2151,14 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       throw toolError;
     }
 
-    if (!functionResponseEvent || invocationContext.abortSignal?.aborted) {
+    if (!functionResponseEvent) {
+      return;
+    }
+
+    if (invocationContext.abortSignal?.aborted) {
+      if (getFunctionResponses(functionResponseEvent).length > 0) {
+        yield functionResponseEvent;
+      }
       return;
     }
 
@@ -2194,7 +2224,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       for await (const event of new Aclosing(
         nextAgent.runAsync(invocationContext),
       )) {
-        if (invocationContext.abortSignal?.aborted) {
+        if (
+          invocationContext.abortSignal?.aborted &&
+          getFunctionResponses(event).length === 0
+        ) {
           return;
         }
 
@@ -2423,7 +2456,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   ): AsyncGenerator<T, void, void> {
     try {
       for await (const response of new Aclosing(responseGenerator)) {
-        if (invocationContext.abortSignal?.aborted) {
+        if (
+          invocationContext.abortSignal?.aborted &&
+          (!isEvent(response) || getFunctionResponses(response).length === 0)
+        ) {
           return;
         }
 
