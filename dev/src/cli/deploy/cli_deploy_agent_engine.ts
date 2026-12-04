@@ -189,7 +189,7 @@ interface ResolveDeploymentEnvParams {
   dotenvVars: Record<string, string>;
   /** Variables passed by the caller. They take precedence over `.env` and config. */
   callerEnv?: DeploymentEnv;
-  /** Whether `--otel_to_cloud` was explicitly passed. */
+  /** Whether `--otel-to-cloud` was explicitly passed. */
   otelToCloud: boolean;
   /** Path of the `.env` file, used in notices. */
   envFilePath: string;
@@ -256,11 +256,11 @@ function resolveDeploymentEnv(
   if (otelToCloud) {
     if (Object.hasOwn(params.dotenvVars, ENABLE_TELEMETRY_ENV_VAR)) {
       console.warn(
-        `Ignoring ${ENABLE_TELEMETRY_ENV_VAR} in .env as \`--otel_to_cloud\` was explicitly passed and takes precedence`,
+        `Ignoring ${ENABLE_TELEMETRY_ENV_VAR} in .env as \`--otel-to-cloud\` was explicitly passed and takes precedence`,
       );
     } else if (Object.hasOwn(configEnv, ENABLE_TELEMETRY_ENV_VAR)) {
       console.warn(
-        `Ignoring ${ENABLE_TELEMETRY_ENV_VAR} in Agent Engine config as \`--otel_to_cloud\` was explicitly passed and takes precedence`,
+        `Ignoring ${ENABLE_TELEMETRY_ENV_VAR} in Agent Engine config as \`--otel-to-cloud\` was explicitly passed and takes precedence`,
       );
     }
     envVars[ENABLE_TELEMETRY_ENV_VAR] = 'true';
@@ -281,7 +281,7 @@ function resolveDeploymentEnv(
         ? params.envFilePath
         : (params.configFilePath ?? 'Agent Engine config');
     console.info(
-      `\`--otel_to_cloud\` is set to true by ${ENABLE_TELEMETRY_ENV_VAR} in ${telemetrySource}`,
+      `\`--otel-to-cloud\` is set to true by ${ENABLE_TELEMETRY_ENV_VAR} in ${telemetrySource}`,
     );
   }
 
@@ -487,7 +487,7 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
     authTokenEntry !== undefined && authTokenEntry.value !== '';
   if (hasConfiguredAuthToken && options.allowUnauthenticated === true) {
     throw new Error(
-      `Cannot combine --allow_unauthenticated_api with ${AUTH_TOKEN_ENV_VAR}.`,
+      `Cannot combine --allow-unauthenticated-api with ${AUTH_TOKEN_ENV_VAR}.`,
     );
   }
 

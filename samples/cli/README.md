@@ -44,13 +44,13 @@ To use the browser UI instead, serve the file with `adk web`:
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts
 ```
 
-Add `--reload_agents` to pick up edits to `agent.ts` without a server restart. The server loads the changed agent again on the next request:
+Add `--reload-agents` to pick up edits to `agent.ts` without a server restart. The server loads the changed agent again on the next request:
 
 ```bash
-node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --reload_agents
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --reload-agents
 ```
 
-Add `--a2a` to also serve the agent over the Agent2Agent (A2A) protocol below `/a2a/agent` (JSON-RPC at `/a2a/agent/jsonrpc` and REST at `/a2a/agent/rest`). Use `api_server` with `--auth_token` (or the `ADK_AUTH_TOKEN` environment variable) to protect both the HTTP API and `/a2a/*` endpoints with a shared bearer token, or add `--a2a_auth_token` (`ADK_A2A_AUTH_TOKEN`) to set a separate A2A-specific bearer token:
+Add `--a2a` to also serve the agent over the Agent2Agent (A2A) protocol below `/a2a/agent` (JSON-RPC at `/a2a/agent/jsonrpc` and REST at `/a2a/agent/rest`). Use `api_server` with `--auth-token` (or the `ADK_AUTH_TOKEN` environment variable) to protect both the HTTP API and `/a2a/*` endpoints with a shared bearer token, or add `--a2a-auth-token` (`ADK_A2A_AUTH_TOKEN`) to set a separate A2A-specific bearer token:
 
 ```bash
 # Protect both the HTTP API and A2A with one shared bearer token
@@ -59,24 +59,24 @@ ADK_AUTH_TOKEN=<token> node dev/dist/esm/cli_entrypoint.js api_server samples/cl
 # Or pass flags directly (using an A2A-specific token to override /a2a/* auth)
 node dev/dist/esm/cli_entrypoint.js api_server samples/cli/agent.ts \
   --a2a \
-  --auth_token <api-token> \
-  --a2a_auth_token <a2a-token>
+  --auth-token <api-token> \
+  --a2a-auth-token <a2a-token>
 ```
 
-When serving `api_server` on a non-loopback interface such as `--host 0.0.0.0`, the server fails closed unless `--auth_token` / `ADK_AUTH_TOKEN` is set or `--allow_unauthenticated_api` is explicitly passed. Add `--enable_dev_routes` to `api_server` if you need debug trace, agent graph, or evaluation routes without running the dev UI. Note that `adk web`'s bundled dev UI does not send bearer tokens, so `adk web --auth_token` is meant for API clients only; to test the dev UI alongside an authenticated A2A surface locally, pass `--a2a_auth_token` on `adk web`:
+When serving `api_server` on a non-loopback interface such as `--host 0.0.0.0`, the server fails closed unless `--auth-token` / `ADK_AUTH_TOKEN` is set or `--allow-unauthenticated-api` is explicitly passed. Add `--enable-dev-routes` to `api_server` if you need debug trace, agent graph, or evaluation routes without running the dev UI. Note that `adk web`'s bundled dev UI does not send bearer tokens, so `adk web --auth-token` is meant for API clients only; to test the dev UI alongside an authenticated A2A surface locally, pass `--a2a-auth-token` on `adk web`:
 
 ```bash
-node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --a2a --a2a_auth_token <token>
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --a2a --a2a-auth-token <token>
 ```
 
 If a sibling `agent.json` sits beside `agent.ts` (or `<agentsDir>/<appName>/agent.json` in directory mode), `AdkApiServer` passes it to `toA2a` and preserves its configured `url` instead of overwriting it with `--host` and `--port`; `toA2a` requires an absolute `url` (such as `http://localhost:8000/a2a/agent/jsonrpc` or `http://localhost:8000/a2a/agent/rest`), and falls back to an auto-generated card when `agent.json` is absent.
 
-To keep eval sets and eval results in a Google Cloud Storage bucket instead of the agents directory, add `--eval_storage_uri`. The bucket must exist, `GOOGLE_CLOUD_PROJECT` must name its project, and the optional peer `@google-cloud/storage` must be installed:
+To keep eval sets and eval results in a Google Cloud Storage bucket instead of the agents directory, add `--eval-storage-uri`. The bucket must exist, `GOOGLE_CLOUD_PROJECT` must name its project, and the optional peer `@google-cloud/storage` must be installed:
 
 ```bash
 npm install @google-cloud/storage
 export GOOGLE_CLOUD_PROJECT=<your project>
-node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --eval_storage_uri gs://<bucket name>
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --eval-storage-uri gs://<bucket name>
 ```
 
 The UI then saves eval sets to `<appName>/evals/eval_sets/` and eval results to `<appName>/evals/eval_history/` in the bucket.
@@ -89,4 +89,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, and Cloud Run / GKE / Agent Engine deployments.
+- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth-token`, `ADK_AUTH_TOKEN`, `--allow-unauthenticated-api`), `--enable-dev-routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, and Cloud Run / GKE / Agent Engine deployments.

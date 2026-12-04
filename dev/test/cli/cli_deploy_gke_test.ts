@@ -533,37 +533,37 @@ describe('createGkeDeploymentManifest', () => {
     {
       label: 'authToken with internal whitespace',
       overrides: {authToken: 'gke-secret with spaces'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
     },
     {
       label: 'authToken with newline',
       overrides: {authToken: 'gke-secret\nbar'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
     },
     {
       label: 'authToken with null byte',
       overrides: {authToken: 'gke-secret\x00bar'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
     },
     {
       label: 'authToken with non-ASCII character',
       overrides: {authToken: 'gke-secret-café'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
     },
     {
       label: 'a2aAuthToken with internal whitespace',
       overrides: {a2aAuthToken: 'gke-secret with spaces'},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
     },
     {
       label: 'a2aAuthToken with control character',
       overrides: {a2aAuthToken: 'gke-secret\x7fbar'},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
     },
     {
       label: 'a2aAuthToken with non-ASCII character',
       overrides: {a2aAuthToken: 'gke-secret-café'},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
     },
   ])(
     'rejects $label without echoing the raw token',
@@ -1259,67 +1259,67 @@ describe('deployToGke', () => {
     {
       label: 'empty authToken',
       overrides: {authToken: ''},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
       expectedReason: /token must not be empty or whitespace-only/,
     },
     {
       label: 'whitespace-only authToken',
       overrides: {authToken: '  \t '},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
       expectedReason: /token must not be empty or whitespace-only/,
     },
     {
       label: 'authToken with internal whitespace',
       overrides: {authToken: 'gke-tok with spaces'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
       expectedReason: /printable non-whitespace ASCII/,
     },
     {
       label: 'authToken with newline',
       overrides: {authToken: 'gke-tok\nbar'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
       expectedReason: /newlines or control characters/,
     },
     {
       label: 'authToken with null byte',
       overrides: {authToken: 'gke-tok\x00bar'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
       expectedReason: /newlines or control characters/,
     },
     {
       label: 'authToken with non-ASCII character',
       overrides: {authToken: 'gke-tok-café'},
-      expectedFlag: '--auth_token',
+      expectedFlag: '--auth-token',
       expectedReason: /printable non-whitespace ASCII/,
     },
     {
       label: 'empty a2aAuthToken',
       overrides: {a2aAuthToken: ''},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
       expectedReason: /token must not be empty or whitespace-only/,
     },
     {
       label: 'whitespace-only a2aAuthToken',
       overrides: {a2aAuthToken: '   '},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
       expectedReason: /token must not be empty or whitespace-only/,
     },
     {
       label: 'a2aAuthToken with internal whitespace',
       overrides: {a2aAuthToken: 'gke-tok with spaces'},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
       expectedReason: /printable non-whitespace ASCII/,
     },
     {
       label: 'a2aAuthToken with control character',
       overrides: {a2aAuthToken: 'gke-tok\x00bar'},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
       expectedReason: /newlines or control characters/,
     },
     {
       label: 'a2aAuthToken with non-ASCII character',
       overrides: {a2aAuthToken: 'gke-tok-café'},
-      expectedFlag: '--a2a_auth_token',
+      expectedFlag: '--a2a-auth-token',
       expectedReason: /printable non-whitespace ASCII/,
     },
   ])(
@@ -1359,7 +1359,7 @@ describe('deployToGke', () => {
         authTokenSecretName: 'existing-secret',
       }),
     ).rejects.toThrow(
-      /Cannot specify both --auth_token and --auth_token_secret_name/,
+      /Cannot specify both --auth-token and --auth-token-secret-name/,
     );
 
     expect(createTempDir).not.toHaveBeenCalled();
@@ -1458,7 +1458,7 @@ describe('deployToGke', () => {
       overrides: {authTokenSecretName: 'existing-k8s-secret'},
     },
   ])(
-    'rejects combining --allow_unauthenticated_api with $label before staging',
+    'rejects combining --allow-unauthenticated-api with $label before staging',
     async ({overrides}) => {
       await expect(
         deployToGke({
@@ -1468,7 +1468,7 @@ describe('deployToGke', () => {
           ...overrides,
         }),
       ).rejects.toThrow(
-        /Cannot combine --allow_unauthenticated_api with --auth_token or --auth_token_secret_name/,
+        /Cannot combine --allow-unauthenticated-api with --auth-token or --auth-token-secret-name/,
       );
 
       expect(execMock).not.toHaveBeenCalled();

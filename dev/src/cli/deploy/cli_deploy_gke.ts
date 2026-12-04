@@ -232,14 +232,14 @@ function validateGkeAuthOptions(options: {
     options.authTokenSecretName !== undefined
   ) {
     throw new Error(
-      'Cannot specify both --auth_token and --auth_token_secret_name. Choose one authentication configuration.',
+      'Cannot specify both --auth-token and --auth-token-secret-name. Choose one authentication configuration.',
     );
   }
   if (options.authToken !== undefined) {
-    assertValidDeployAuthToken(options.authToken, '--auth_token');
+    assertValidDeployAuthToken(options.authToken, '--auth-token');
   }
   if (options.a2aAuthToken !== undefined) {
-    assertValidDeployAuthToken(options.a2aAuthToken, '--a2a_auth_token');
+    assertValidDeployAuthToken(options.a2aAuthToken, '--a2a-auth-token');
   }
   if (options.authTokenSecretName !== undefined) {
     const secretName = options.authTokenSecretName;
@@ -402,7 +402,7 @@ ${secretDataLines.join('\n')}
   }
 
   // Emit /health probes for API-server deployments; development Web UI
-  // deployments (--with_ui) intentionally omit them. startupProbe gives slow
+  // deployments (--with-ui) intentionally omit them. startupProbe gives slow
   // cold starts (npx resolution, agent module loading, telemetry/A2A setup)
   // up to 120s before livenessProbe can restart the container.
   const healthProbesBlock =
@@ -482,12 +482,12 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     options.authTokenSecretName !== undefined;
   if (hasApiAuth && options.allowUnauthenticated === true) {
     throw new Error(
-      'Cannot combine --allow_unauthenticated_api with --auth_token or --auth_token_secret_name.',
+      'Cannot combine --allow-unauthenticated-api with --auth-token or --auth-token-secret-name.',
     );
   }
   if (!hasApiAuth && options.allowUnauthenticated !== true) {
     throw new Error(
-      'Refusing to deploy to GKE without API authentication configured. Pass --auth_token, --auth_token_secret_name, or pass --allow_unauthenticated_api to deploy unauthenticated.',
+      'Refusing to deploy to GKE without API authentication configured. Pass --auth-token, --auth-token-secret-name, or pass --allow-unauthenticated-api to deploy unauthenticated.',
     );
   }
 
@@ -666,7 +666,7 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
       logger.info(
         `The service is only reachable from within the cluster. To access it locally, run:\n` +
           `  kubectl port-forward svc/${options.serviceName} ${options.port}:${GKE_SERVICE_PORT}\n` +
-          `To expose the service externally, add a Gateway or re-deploy with --service_type=LoadBalancer.`,
+          `To expose the service externally, add a Gateway or re-deploy with --service-type=LoadBalancer.`,
       );
     }
   } finally {

@@ -11,6 +11,7 @@ import {
   createDockerFileContent,
   type CreateDockerFileContentOptions,
   spawnAsync,
+  supportsKebabCaseCliFlags,
   warnIfWithUi,
   WITH_UI_WARNING_MESSAGE,
 } from '../../src/cli/deploy/deploy_utils.js';
@@ -97,13 +98,15 @@ describe('createDockerFileContent auth and dev-route options', () => {
     logLevel: 'info',
   };
 
-  it('omits --allow_unauthenticated_api and --enable_dev_routes by default', () => {
+  it('omits --allow-unauthenticated-api and --enable-dev-routes by default', () => {
     const content = createDockerFileContent(baseOptions);
+    expect(content).not.toContain('--allow-unauthenticated-api');
     expect(content).not.toContain('--allow_unauthenticated_api');
+    expect(content).not.toContain('--enable-dev-routes');
     expect(content).not.toContain('--enable_dev_routes');
   });
 
-  it('appends --allow_unauthenticated_api only when allowUnauthenticated is true', () => {
+  it('appends --allow-unauthenticated-api only when allowUnauthenticated is true', () => {
     const allowed = createDockerFileContent({
       ...baseOptions,
       allowUnauthenticated: true,
@@ -112,27 +115,44 @@ describe('createDockerFileContent auth and dev-route options', () => {
       ...baseOptions,
       allowUnauthenticated: false,
     });
-    expect(allowed).toContain('--allow_unauthenticated_api');
+    expect(allowed).toContain('--allow-unauthenticated-api');
+    expect(allowed).not.toContain('--allow_unauthenticated_api');
+    expect(disallowed).not.toContain('--allow-unauthenticated-api');
     expect(disallowed).not.toContain('--allow_unauthenticated_api');
   });
 
-  it('appends --enable_dev_routes when enableDevRoutes is true and withUi is false', () => {
+  it('appends --enable-dev-routes when enableDevRoutes is true and withUi is false', () => {
     const content = createDockerFileContent({
       ...baseOptions,
       withUi: false,
       enableDevRoutes: true,
     });
     expect(content).toContain('npx adk api_server');
-    expect(content).toContain('--enable_dev_routes');
+    expect(content).toContain('--enable-dev-routes');
+    expect(content).not.toContain('--enable_dev_routes');
   });
 
-  it('omits --enable_dev_routes when withUi is true', () => {
+  it('falls back to snake_case auth and dev-route flags when adkVersion < 2.5.0', () => {
+    const content = createDockerFileContent({
+      ...baseOptions,
+      adkVersion: '2.4.0',
+      allowUnauthenticated: true,
+      enableDevRoutes: true,
+    });
+    expect(content).toContain('--allow_unauthenticated_api');
+    expect(content).toContain('--enable_dev_routes');
+    expect(content).not.toContain('--allow-unauthenticated-api');
+    expect(content).not.toContain('--enable-dev-routes');
+  });
+
+  it('omits --enable-dev-routes when withUi is true', () => {
     const content = createDockerFileContent({
       ...baseOptions,
       withUi: true,
       enableDevRoutes: true,
     });
     expect(content).toContain('npx adk web');
+    expect(content).not.toContain('--enable-dev-routes');
     expect(content).not.toContain('--enable_dev_routes');
   });
 });
@@ -142,7 +162,7 @@ describe('assertValidDeployAuthToken', () => {
     'accepts printable ASCII bearer token %j',
     (token) => {
       expect(() =>
-        assertValidDeployAuthToken(token, '--auth_token'),
+        assertValidDeployAuthToken(token, '--auth-token'),
       ).not.toThrow();
     },
   );
@@ -162,14 +182,14 @@ describe('assertValidDeployAuthToken', () => {
     ({value}) => {
       let errorMessage = '';
       try {
-        assertValidDeployAuthToken(value, '--auth_token');
+        assertValidDeployAuthToken(value, '--auth-token');
       } catch (error: unknown) {
         if (error instanceof Error) {
           errorMessage = error.message;
         }
       }
 
-      expect(errorMessage).toContain('Invalid --auth_token');
+      expect(errorMessage).toContain('Invalid --auth-token');
       if (value.trim().length > 0) {
         expect(errorMessage).not.toContain(value);
         expect(errorMessage).not.toContain('secret-tok');
@@ -201,5 +221,39 @@ describe('warnIfWithUi', () => {
     warnIfWithUi(true, customWarn);
     expect(customWarn).toHaveBeenCalledTimes(1);
     expect(customWarn).toHaveBeenCalledWith(WITH_UI_WARNING_MESSAGE);
+  });
+});
+
+describe('supportsKebabCaseCliFlags', () => {
+  it.each([
+    '2.5.0',
+    '2.5.1',
+    '2.5.0-rc.1',
+    '2.6.0',
+    '3',
+    '3.0.0',
+    '^2.5.0',
+    '~2.5.0',
+    'v2.5.0',
+    'latest',
+    'next',
+  ])('returns true for %s', (adkVersion) => {
+    expect(supportsKebabCaseCliFlags(adkVersion)).toBe(true);
+  });
+
+  it.each([
+    '2.4.0',
+    '2.4.9',
+    '2.0.0',
+    '1',
+    '1.2.3',
+    '1.0.0',
+    '0.9.0',
+    '^2.4.0',
+    '~2.4',
+    'v2.4.0',
+    'v1.9.0',
+  ])('returns false for %s', (adkVersion) => {
+    expect(supportsKebabCaseCliFlags(adkVersion)).toBe(false);
   });
 });
