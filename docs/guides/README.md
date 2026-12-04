@@ -40,9 +40,9 @@ Environment loading, server authentication and authorization (`--auth_token`, `A
 
 ### Code executors
 
-Executors that let an agent answer by writing code and running it, either server-side in Gemini or client-side in a process, a container or a cloud sandbox.
+Executors that let an agent answer by writing code and running it, either server-side in Gemini or client-side in a process, a Docker container, a GKE gVisor Job, or a cloud sandbox.
 
-- [Code executors](code_executors/index.md) - Choosing between server-side and client-side execution, what each executor needs and how safe it is, the code execution processors, and writing a custom executor.
+- [Code executors](code_executors/index.md) - Choosing between server-side and client-side execution, `BaseCodeExecutor`, `BuiltInCodeExecutor`, `UnsafeLocalCodeExecutor`, `ContainerCodeExecutor`, `GkeCodeExecutor`, `AgentEngineSandboxCodeExecutor`, the code execution processors, and writing a custom executor.
 
 ### Events
 
