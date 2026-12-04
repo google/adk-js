@@ -920,6 +920,25 @@ describe('DatabaseSessionService', () => {
       });
 
       expect(response.sessions.map((s) => s.id)).toEqual(['s3', 's4']);
+      expect(response.page).toBe(1);
+      expect(response.limit).toBe(4);
+      expect(response.totalItems).toBe(4);
+      expect(response.totalPages).toBe(1);
+    });
+
+    it('offset without limit handles an empty result', async () => {
+      const response = await service.listSessions({
+        appName,
+        userId,
+        offset: 2,
+        order: 'asc',
+      });
+
+      expect(response.sessions).toEqual([]);
+      expect(response.page).toBe(1);
+      expect(response.limit).toBe(0);
+      expect(response.totalItems).toBe(0);
+      expect(response.totalPages).toBe(0);
     });
 
     it('page + limit returns correct slice', async () => {
