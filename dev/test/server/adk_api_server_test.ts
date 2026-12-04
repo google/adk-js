@@ -782,6 +782,107 @@ describe('AdkWebServer', () => {
       );
     });
 
+    it('returns Unix-second lastUpdateTime while keeping events[].timestamp in Unix ms when creating a session with initial events', async () => {
+      const eventTimestampMs = 1_700_000_000_123;
+      const response = await client.post<Session>(
+        '/apps/testApp/users/testUser/sessions',
+        {
+          events: [
+            {
+              author: 'user',
+              invocationId: 'init-invocation',
+              timestamp: eventTimestampMs,
+              content: {
+                role: 'user',
+                parts: [{text: 'hello'}],
+              },
+            },
+          ],
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.data?.lastUpdateTime).toBeCloseTo(
+        eventTimestampMs / 1000,
+        3,
+      );
+      expect(response.data?.events?.[0]?.timestamp).toBe(eventTimestampMs);
+
+      const sessionId = response.data?.id;
+      expect(sessionId).toBeTypeOf('string');
+      if (typeof sessionId !== 'string') {
+        return;
+      }
+
+      const fetched = await client.get<Session>(
+        `/apps/testApp/users/testUser/sessions/${sessionId}`,
+      );
+      expect(fetched.status).toBe(200);
+      expect(fetched.data?.lastUpdateTime).toBeCloseTo(
+        eventTimestampMs / 1000,
+        3,
+      );
+      expect(fetched.data?.events?.[0]?.timestamp).toBe(eventTimestampMs);
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId,
+      });
+      expect(stored?.lastUpdateTime).toBe(eventTimestampMs);
+      expect(stored?.events[0]?.timestamp).toBe(eventTimestampMs);
+    });
+
+    it('returns Unix-second lastUpdateTime while keeping events[].timestamp in Unix ms when creating a session by id with initial events', async () => {
+      const eventTimestampMs = 1_700_000_001_456;
+      const beforeMs = Date.now();
+      const response = await client.post<Session>(
+        '/apps/testApp/users/testUser/sessions/session-init-events-ts',
+        {
+          events: [
+            {
+              author: 'user',
+              invocationId: 'init-invocation-1',
+              timestamp: eventTimestampMs,
+              content: {
+                role: 'user',
+                parts: [{text: 'first'}],
+              },
+            },
+            {
+              author: 'agent',
+              invocationId: 'init-invocation-2',
+              content: {
+                role: 'model',
+                parts: [{text: 'second'}],
+              },
+            },
+          ],
+        },
+      );
+      const afterMs = Date.now();
+
+      expect(response.status).toBe(200);
+      expect(response.data?.events).toHaveLength(2);
+      expect(response.data?.events?.[0]?.timestamp).toBe(eventTimestampMs);
+      const secondEventMs = response.data?.events?.[1]?.timestamp ?? 0;
+      expect(secondEventMs).toBeGreaterThanOrEqual(beforeMs);
+      expect(secondEventMs).toBeLessThanOrEqual(afterMs);
+      expect(response.data?.lastUpdateTime).toBeCloseTo(
+        secondEventMs / 1000,
+        3,
+      );
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'session-init-events-ts',
+      });
+      expect(stored?.lastUpdateTime).toBe(secondEventMs);
+      expect(stored?.events[0]?.timestamp).toBe(eventTimestampMs);
+      expect(stored?.events[1]?.timestamp).toBe(secondEventMs);
+    });
+
     it('strips internal metadata from initial events and marks stored events restored', async () => {
       const response = await client.post<Session>(
         '/apps/testApp/users/testUser/sessions',

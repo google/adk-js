@@ -217,7 +217,15 @@ export interface RunAgentRequest {
 }
 
 /**
- * ADK web client class.
+ * HTTP client for the ADK API server (`AdkApiServer`).
+ *
+ * Note on timestamp units: REST `Session` payloads returned by this client
+ * carry `Session.lastUpdateTime` in Unix seconds (matching `adk-web`,
+ * `adk-python`, `adk-go`, and `adk-java`), unlike local `@google/adk`
+ * session services where `Session.lastUpdateTime` is stored in Unix
+ * milliseconds. `Event.timestamp` values (including initialization `events`
+ * passed to `createSession`, `Session.events`, and events streamed by
+ * `runAsync`) remain in Unix milliseconds.
  */
 export class AdkApiClient {
   private readonly backendUrl: string;
@@ -232,6 +240,12 @@ export class AdkApiClient {
     return this.fetch<string[]>(`${this.backendUrl}/list-apps`);
   }
 
+  /**
+   * Fetches a single session from the ADK REST server.
+   *
+   * The returned `Session.lastUpdateTime` is in Unix seconds, while
+   * `Session.events[].timestamp` remains in Unix milliseconds.
+   */
   async getSession(params: {
     appName: string;
     userId: string;
@@ -251,6 +265,15 @@ export class AdkApiClient {
     );
   }
 
+  /**
+   * Creates a session on the ADK REST server, optionally seeded with initial
+   * state and `events`.
+   *
+   * Any `events[].timestamp` values sent in the request are expected in Unix
+   * milliseconds (matching `createEvent`). The returned `Session.lastUpdateTime`
+   * is in Unix seconds, while `Session.events[].timestamp` remains in Unix
+   * milliseconds.
+   */
   async createSession(params: {
     appName: string;
     userId: string;
@@ -295,6 +318,10 @@ export class AdkApiClient {
     );
   }
 
+  /**
+   * Lists sessions across all apps for a user. Returned `Session.lastUpdateTime`
+   * values are in Unix seconds.
+   */
   async listAllSessions(params: {userId: string}): Promise<Session[]> {
     validateRequestPathSegment(params.userId, 'userId');
     const apps = await this.listApps();
@@ -306,6 +333,10 @@ export class AdkApiClient {
     ).then((sessions) => sessions.flat());
   }
 
+  /**
+   * Lists sessions for an app and user. Returned `Session.lastUpdateTime`
+   * values are in Unix seconds.
+   */
   async listSessions(params: {
     appName: string;
     userId: string;

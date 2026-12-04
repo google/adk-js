@@ -166,6 +166,14 @@ const MS_PER_SECOND = 1000;
  * `lastUpdateTime` from internal Unix milliseconds to Unix seconds to match
  * the cross-SDK ADK API contract (`adk-python`, `adk-go`, `adk-java`, and
  * `adk-web`).
+ *
+ * `events[].timestamp` is intentionally kept in Unix milliseconds so REST
+ * session payloads remain consistent with `/run`, `/run_sse`, `/run_live`,
+ * `createEvent`, internal session services, and `adk-web` event displays.
+ * Caller-supplied initialization `events[].timestamp` values on
+ * `POST .../sessions` and `POST .../sessions/:sessionId` are therefore
+ * expected in Unix milliseconds, stored in milliseconds by `appendEvent`, and
+ * reflected in Unix seconds on the returned `lastUpdateTime`.
  */
 function toApiSession(session: Session): Session {
   const redacted = publicSession(session);
