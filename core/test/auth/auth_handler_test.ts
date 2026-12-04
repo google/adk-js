@@ -672,6 +672,32 @@ describe('AuthHandler', () => {
       ).toBeNull();
     });
 
+    it('defaults prompt to consent when omitted or empty', () => {
+      const omittedParams = authUriParams(
+        new AuthHandler(authConfigWithOAuth2({})).generateAuthUri(),
+      );
+      const emptyParams = authUriParams(
+        new AuthHandler(authConfigWithOAuth2({prompt: ''})).generateAuthUri(),
+      );
+
+      expect(omittedParams.get('prompt')).toBe('consent');
+      expect(emptyParams.get('prompt')).toBe('consent');
+    });
+
+    it('forwards custom prompt alongside audience when set', () => {
+      const handler = new AuthHandler(
+        authConfigWithOAuth2({
+          audience: 'https://api.example.com',
+          prompt: 'none',
+        }),
+      );
+
+      const params = authUriParams(handler.generateAuthUri());
+
+      expect(params.get('audience')).toBe('https://api.example.com');
+      expect(params.get('prompt')).toBe('none');
+    });
+
     it('forwards the nonce when the credential sets one', () => {
       const handler = new AuthHandler(authConfigWithOAuth2({nonce: 'n-0S6'}));
 

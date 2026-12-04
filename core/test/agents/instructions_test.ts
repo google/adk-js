@@ -71,6 +71,14 @@ describe('injectSessionState', () => {
     expect(await injectSessionState('count={count}', ctx)).toBe('count=42');
   });
 
+  it('replaces {key} with empty string when session state value is null or undefined', async () => {
+    const ctx = makeContext({nullKey: null, undefinedKey: undefined});
+    expect(await injectSessionState('Value: {nullKey}', ctx)).toBe('Value: ');
+    expect(await injectSessionState('Value: {undefinedKey}', ctx)).toBe(
+      'Value: ',
+    );
+  });
+
   it('replaces optional {key?} with value when key exists', async () => {
     const ctx = makeContext({title: 'Dr.'});
     expect(await injectSessionState('Hello {title?} Smith', ctx)).toBe(

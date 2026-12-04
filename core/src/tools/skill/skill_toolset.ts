@@ -17,8 +17,8 @@ import {Skill} from '../../skills/skill.js';
 import {SkillRegistry} from '../../skills/skill_registry.js';
 import {experimental} from '../../utils/experimental.js';
 import {logger} from '../../utils/logger.js';
-import {BaseTool} from '../base_tool.js';
-import {BaseToolset} from '../base_toolset.js';
+import {BaseTool, isBaseTool} from '../base_tool.js';
+import {BaseToolset, isBaseToolset} from '../base_toolset.js';
 import {ListSkillsTool} from './list_skills_tool.js';
 import {LoadSkillResourceTool} from './load_skill_resource_tool.js';
 import {LoadSkillTool} from './load_skill_tool.js';
@@ -272,14 +272,17 @@ export class SkillToolset extends BaseToolset {
 
     const candidateTools = new Map<string, BaseTool>();
     for (const toolUnion of this.additionalTools) {
-      if (toolUnion instanceof BaseTool) {
+      if (isBaseTool(toolUnion)) {
         if (candidateTools.has(toolUnion.name)) {
           throw new Error(`Duplicate tool name: ${toolUnion.name}`);
         }
 
         candidateTools.set(toolUnion.name, toolUnion);
-      } else if (toolUnion instanceof BaseToolset) {
-        const tsTools = await toolUnion.getTools(context);
+      } else if (isBaseToolset(toolUnion)) {
+        const tsTools =
+          typeof toolUnion.getToolsWithPrefix === 'function'
+            ? await toolUnion.getToolsWithPrefix(context)
+            : await toolUnion.getTools(context);
 
         for (const t of tsTools) {
           if (candidateTools.has(t.name)) {

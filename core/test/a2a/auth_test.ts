@@ -60,4 +60,35 @@ describe('bearerTokenUserBuilder', () => {
       userBuilder(requestWithHeaders({authorization})),
     ).rejects.toThrow(/missing or invalid/);
   });
+
+  it('rejects an array Authorization header', async () => {
+    const userBuilder = bearerTokenUserBuilder(TOKEN);
+    const headers: IncomingHttpHeaders = {};
+    Object.defineProperty(headers, 'authorization', {
+      value: [`Bearer ${TOKEN}`, `Bearer ${TOKEN}`],
+      enumerable: true,
+      configurable: true,
+    });
+
+    await expect(userBuilder(requestWithHeaders(headers))).rejects.toThrow(
+      /missing or invalid/,
+    );
+  });
+
+  it('rejects a malformed bearer token with trailing tokens', async () => {
+    const userBuilder = bearerTokenUserBuilder(TOKEN);
+
+    await expect(
+      userBuilder(requestWithHeaders({authorization: `Bearer ${TOKEN} extra`})),
+    ).rejects.toThrow(/missing or invalid/);
+  });
+
+  it('throws at construction when the configured token contains whitespace or non-ASCII characters', () => {
+    expect(() => bearerTokenUserBuilder('pass phrase')).toThrow(
+      /printable non-whitespace ASCII/,
+    );
+    expect(() => bearerTokenUserBuilder('café-secret')).toThrow(
+      /printable non-whitespace ASCII/,
+    );
+  });
 });

@@ -5,10 +5,10 @@
  */
 
 /**
- * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, and `supportCfc`)
+ * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, and `saveLiveBlob`)
  * ../../docs/guides/flows/index.md
  *
- * Demonstrates four core parts of the ADK LLM flow subsystem without requiring
+ * Demonstrates six core parts of the ADK LLM flow subsystem without requiring
  * an API key:
  * 1. An `LlmAgent` (`rootAgent`) configured with a custom
  *    `BaseLlmRequestProcessor` (`RequestAuditProcessor`),
@@ -25,6 +25,13 @@
  *    without replaying history.
  * 4. Compositional Function Calling (`runConfig.supportCfc: true`), routing
  *    `LlmAgent.runAsync` through `runLiveFlow` with `StreamingMode.NONE`.
+ * 5. `outputSchema` combined with tools (`SetModelResponseTool`),
+ *    `isAgentTransferLlmRequestProcessor`, and deterministic `Aclosing` stream
+ *    consumption.
+ * 6. Live audio storage in `Runner.runLive` via
+ *    `createRunConfig({saveLiveBlob: true})` and an artifact service, saving
+ *    the user audio and the model audio of a turn as artifacts and yielding
+ *    an event with a `fileData` reference to each saved file.
  *
  * Run (offline, no API key):
  *   npm run build
@@ -33,6 +40,7 @@
  */
 
 import {
+  Aclosing,
   AsyncQueue,
   BaseLlm,
   BaseLlmConnection,
@@ -41,6 +49,7 @@ import {
   CONTENT_REQUEST_PROCESSOR,
   Event,
   FunctionTool,
+  InMemoryArtifactService,
   InMemoryRunner,
   InMemorySessionService,
   InvocationContext,
@@ -50,6 +59,7 @@ import {
   LlmResponse,
   PluginManager,
   Runner,
+  SET_MODEL_RESPONSE_TOOL_NAME,
   StreamingMode,
   appendInstructions,
   createEvent,
@@ -59,6 +69,7 @@ import {
   getFunctionCalls,
   getFunctionResponses,
   handleFunctionCallsLive,
+  isAgentTransferLlmRequestProcessor,
   stringifyContent,
 } from '@google/adk';
 import {
@@ -593,11 +604,267 @@ async function runSupportCfcDemo(): Promise<void> {
   }
 }
 
+async function runStructuredToolsDemo(): Promise<void> {
+  process.stdout.write(
+    '\n=== 5. Structured Output with Tools (SetModelResponseTool & Aclosing) ===\n',
+  );
+
+  class StructuredToolsDemoLlm extends BaseLlm {
+    constructor() {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      const lastContent = llmRequest.contents[llmRequest.contents.length - 1];
+      const functionResponses =
+        lastContent?.parts
+          ?.map((part) => part.functionResponse)
+          .filter((response) => response !== undefined) ?? [];
+
+      const rawResponse = new GenerateContentResponse();
+      if (functionResponses.length === 0) {
+        rawResponse.candidates = [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'call-quota-1',
+                    name: 'lookupRegionQuota',
+                    args: {region: 'us-central1'},
+                  },
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ];
+      } else if (
+        Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
+      ) {
+        rawResponse.candidates = [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'call-smr-1',
+                    name: SET_MODEL_RESPONSE_TOOL_NAME,
+                    args: {
+                      region: 'us-central1',
+                      quotaAvailable: true,
+                      summary: 'Capacity available in us-central1.',
+                    },
+                  },
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ];
+      } else {
+        rawResponse.candidates = [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  text: JSON.stringify({
+                    region: 'us-central1',
+                    quotaAvailable: true,
+                    summary: 'Capacity available in us-central1.',
+                  }),
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ];
+      }
+      yield createLlmResponse(rawResponse);
+    }
+
+    override async connect(
+      _llmRequest: LlmRequest,
+    ): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used by StructuredToolsDemoLlm.');
+    }
+  }
+
+  const lookupRegionQuota = new FunctionTool({
+    name: 'lookupRegionQuota',
+    description: 'Returns region capacity quota status.',
+    parameters: z.object({region: z.string()}),
+    execute: async ({region}) => ({region, availableUnits: 64}),
+  });
+
+  const quotaSchema = z.object({
+    region: z.string(),
+    quotaAvailable: z.boolean(),
+    summary: z.string(),
+  });
+
+  const structuredAgent = new LlmAgent({
+    name: 'structuredQuotaAgent',
+    model: new StructuredToolsDemoLlm(),
+    tools: [lookupRegionQuota],
+    outputSchema: quotaSchema,
+    outputKey: 'quotaReport',
+  });
+
+  const hasTransferProcessor = structuredAgent.requestProcessors.some(
+    isAgentTransferLlmRequestProcessor,
+  );
+  process.stdout.write(
+    `Has AgentTransferLlmRequestProcessor: ${hasTransferProcessor}\n`,
+  );
+
+  const appName = 'flows-sample-app';
+  const userId = 'user-1';
+  const runner = new InMemoryRunner({agent: structuredAgent, appName});
+  const session = await runner.sessionService.createSession({appName, userId});
+
+  for await (const event of new Aclosing(
+    runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [{text: 'Check quota for us-central1.'}],
+      },
+    }),
+  )) {
+    const quotaReport = event.actions.stateDelta['quotaReport'];
+    if (quotaReport !== undefined) {
+      process.stdout.write(
+        `[${event.author}] quotaReport: ${JSON.stringify(quotaReport)}\n`,
+      );
+    }
+  }
+}
+
+/**
+ * A live connection that answers with one scripted turn after the first user
+ * audio blob arrives, so the flow caches the user audio before `turnComplete`.
+ */
+class AudioTurnLiveConnection implements BaseLlmConnection {
+  private readonly queue = new AsyncQueue<LlmResponse>();
+  private answered = false;
+
+  constructor(private readonly turnResponses: LlmResponse[]) {}
+
+  async sendHistory(_history: Content[]): Promise<void> {}
+  async sendContent(_content: Content): Promise<void> {}
+
+  async sendRealtime(_blob: Blob): Promise<void> {
+    if (this.answered) {
+      return;
+    }
+    this.answered = true;
+    for (const response of this.turnResponses) {
+      this.queue.push(response);
+    }
+  }
+
+  async *receive(): AsyncGenerator<LlmResponse, void, void> {
+    for await (const response of this.queue) {
+      yield response;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.queue.close();
+  }
+}
+
+class LiveAudioDemoLlm extends BaseLlm {
+  constructor(private readonly turnResponses: LlmResponse[]) {
+    super({model: 'live-audio-demo-llm'});
+  }
+
+  async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+    yield* [];
+    throw new Error('generateContentAsync is not used in live mode.');
+  }
+
+  async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    return new AudioTurnLiveConnection(this.turnResponses);
+  }
+}
+
+async function runLiveAudioStorageDemo(): Promise<void> {
+  process.stdout.write(
+    '\n=== 6. Live Audio Storage (runConfig.saveLiveBlob) ===\n',
+  );
+  const liveAudioAgent = new LlmAgent({
+    name: 'liveAudioAgent',
+    model: new LiveAudioDemoLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              inlineData: {data: 'EBESEw==', mimeType: 'audio/pcm;rate=24000'},
+            },
+          ],
+        },
+      },
+      {turnComplete: true},
+    ]),
+  });
+  const appName = 'flows-sample-app';
+  const userId = 'user-1';
+  const sessionService = new InMemorySessionService();
+  const artifactService = new InMemoryArtifactService();
+  const session = await sessionService.createSession({appName, userId});
+  const runner = new Runner({
+    appName,
+    agent: liveAudioAgent,
+    sessionService,
+    artifactService,
+  });
+  const liveRequestQueue = new LiveRequestQueue();
+  liveRequestQueue.sendRealtime({
+    data: 'AAECAw==',
+    mimeType: 'audio/pcm;rate=16000',
+  });
+  liveRequestQueue.close();
+
+  for await (const event of runner.runLive({
+    userId,
+    sessionId: session.id,
+    liveRequestQueue,
+    runConfig: createRunConfig({saveLiveBlob: true}),
+  })) {
+    const fileData = event.content?.parts?.[0]?.fileData;
+    if (fileData) {
+      process.stdout.write(
+        `[${event.author}] saved ${fileData.mimeType}: ${fileData.fileUri}\n`,
+      );
+    } else if (event.turnComplete) {
+      process.stdout.write(`[${event.author}] turnComplete\n`);
+    }
+  }
+
+  const artifactKeys = await artifactService.listArtifactKeys({
+    appName,
+    userId,
+    sessionId: session.id,
+  });
+  process.stdout.write(`Artifact keys: ${JSON.stringify(artifactKeys)}\n`);
+}
+
 async function main(): Promise<void> {
   await runProcessorAndParallelToolsDemo();
   await runLiveStreamingToolsDemo();
   await runLiveSessionResumptionDemo();
   await runSupportCfcDemo();
+  await runStructuredToolsDemo();
+  await runLiveAudioStorageDemo();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

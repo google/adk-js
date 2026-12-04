@@ -10,9 +10,9 @@ This index is the only table of contents. A guide that is not listed here is unr
 
 ### A2A (Agent-to-Agent)
 
-Exposing ADK agents as A2A servers and calling remote A2A peers (`toA2a`, `bearerTokenUserBuilder`, `AgentCardBuilder`, `getA2AAgentCard`, `A2AAgentExecutor`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, and `AGENT_CARD_PATH`).
+Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRequestAuthenticator`, `AuthenticatedCaller`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`), and calling remote A2A peers (`toA2a`, `AgentCardBuilder`, `getA2AAgentCard`, `A2AAgentExecutor`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, and `AGENT_CARD_PATH`).
 
-- [A2A](a2a/index.md) - `toA2a`, `ToA2aOptions`, `bearerTokenUserBuilder`, `A2aUserBuilder`, `AgentCardBuilder`, `AgentCardBuilderOptions`, `isAgentCardBuilder`, `SkillSecurity`, `getA2AAgentCard`, `GetA2AAgentCardOptions`, `ResolveAgentCardOptions`, `AgentCardResolutionError`, `isAgentCardResolutionError`, `A2AAgentExecutor`, `AgentExecutorConfig`, `ExecutorContext`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, `RemoteA2AAgentConfig`, and `AGENT_CARD_PATH`.
+- [A2A](a2a/index.md) - `toA2a`, `ToA2aOptions`, `AdkRequestAuthenticator`, `AuthenticatedCaller`, `AuthRequestLike`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`, `A2aUserBuilder`, `AgentCardBuilder`, `AgentCardBuilderOptions`, `isAgentCardBuilder`, `SkillSecurity`, `getA2AAgentCard`, `GetA2AAgentCardOptions`, `ResolveAgentCardOptions`, `AgentCardResolutionError`, `isAgentCardResolutionError`, `A2AAgentExecutor`, `AgentExecutorConfig`, `ExecutorContext`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, `RemoteA2AAgentConfig`, and `AGENT_CARD_PATH`.
 
 ### Agents
 
@@ -34,15 +34,15 @@ Credentials for tools that call protected APIs: how a credential is described, h
 
 ### CLI
 
-Environment loading, session-to-eval conversion, instruction placeholder initialization, log routing, runner cleanup, container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation utilities backing the ADK CLI and development server.
+Environment loading, server authentication and authorization (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), dev/eval route gating (`--enable_dev_routes`), WebSocket `/run_live` security, session-to-eval conversion, instruction placeholder initialization, log routing, runner cleanup, hardened container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation utilities backing the ADK CLI and development server.
 
-- [CLI and Evaluation Utilities](cli/index.md) - `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, and `adk deploy gke`.
+- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `AdkApiClient`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `--auth_token`, `--allow_unauthenticated_api`, `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, and `adk deploy agent_engine`.
 
 ### Code executors
 
-Executors that let an agent answer by writing code and running it, either server-side in Gemini or client-side in a process, a container or a cloud sandbox.
+Executors that let an agent answer by writing code and running it, either server-side in Gemini or client-side in a process, a Docker container, a GKE gVisor Job, or a cloud sandbox.
 
-- [Code executors](code_executors/index.md) - Choosing between server-side and client-side execution, what each executor needs and how safe it is, the code execution processors, and writing a custom executor.
+- [Code executors](code_executors/index.md) - Choosing between server-side and client-side execution, `BaseCodeExecutor`, `BuiltInCodeExecutor`, `UnsafeLocalCodeExecutor`, `ContainerCodeExecutor`, `GkeCodeExecutor`, `AgentEngineSandboxCodeExecutor`, the code execution processors, and writing a custom executor.
 
 ### Events
 
@@ -58,19 +58,21 @@ Few-shot example structures (`Example`), dynamic example providers (`BaseExample
 
 ### Flows
 
-The `LlmAgent` request/response processor pipeline, concurrent parallel tool-call execution and `stateDelta` merging, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
+The `LlmAgent` request/response processor pipeline, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
 
-- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `AgentTransferLlmRequestProcessor`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, and `supportCfc`.
+- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
 
 ### Integrations
 
 Third-party model and ecosystem integrations packaged in `@google/adk-integrations`.
 
-- [BigQuery toolset](integrations/bigquery/index.md) - `BigQueryToolset`, `BigQueryTool`, `BigQueryCredentialsConfig`, `BigQueryToolConfig`, `getBigQueryClient`, `askDataInsights`, and the first-party BigQuery metadata, SQL query, and data insights tools.
+- [BigQuery toolset](integrations/bigquery/index.md) - `BigQueryToolset` (with `toolNamePrefix`), `BigQueryCredentialsConfig` (extending `BaseGoogleCredentialsConfig`), `BigQueryToolConfig`, `GoogleTool`, `GoogleCredentialsManager`, `@deprecated` `BigQueryTool`, `getBigQueryClient`, `askDataInsights`, and the first-party BigQuery metadata, SQL query, and data insights tools.
 - [Claude on Vertex AI](integrations/models/anthropic_llm/index.md) - `Claude`, `LLMRegistry` registration for `claude-*` models on Vertex AI, and Anthropic message and tool conversion helpers.
 - [CrewAI tool](integrations/crewai/index.md) - `CrewaiTool`, `isCrewaiTool`, and adapting CrewAI tools into ADK tools.
 - [LangChain tool](integrations/langchain/index.md) - `LangchainTool`, `isLangchainTool`, and adapting LangChain structured and simple tools into ADK tools.
 - [BigQuery agent analytics](integrations/plugins/bigquery_agent_analytics_plugin/index.md) - `BigQueryAgentAnalyticsPlugin` from `@google/adk-integrations/bigquery`, logging agent events to BigQuery through the Storage Write API.
+- [Spanner toolset](integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, `getSpannerClient`, `executeSpannerSql`, and the first-party Cloud Spanner schema inspection and read-only SQL query tools.
+- [Bigtable toolset](integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `getBigtableAdminClient`, `getBigtableDataClient`, `executeBigtableSql`, and the first-party Cloud Bigtable instance/table metadata and GoogleSQL query tools.
 
 ### Memory
 
@@ -108,9 +110,9 @@ Conversations and their state: the events of each session, and the `app:`, `user
 
 ### Tools
 
-Function, authenticated, agent, ecosystem-adapter, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `AgentTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
+Function, authenticated, Google, agent, structured-output, ecosystem-adapter, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `SetModelResponseTool`, `AgentTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
 
-- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `AgentTool` (with `inputSchema` and `outputSchema`), `ToolContext`, `ToolboxToolset`, and built-in utility tools.
+- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `SetModelResponseTool`, `AgentTool` (with `inputSchema` and `outputSchema`), `ToolContext`, `ToolboxToolset`, and built-in utility tools.
 
 #### Retrieval
 
@@ -138,7 +140,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `MCPToolset` over stdio, Streamable HTTP, or SSE, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`) over stdio, Streamable HTTP, or SSE, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 

@@ -21,9 +21,14 @@ import {
   ScopedArtifactService,
   SequentialAgent,
   Session,
+  SingleAfterModelCallback,
+  SingleAfterToolCallback,
   SingleAgentCallback,
+  SingleBeforeModelCallback,
+  SingleBeforeToolCallback,
   createEvent,
   createSession,
+  isLlmAgent,
 } from '@google/adk';
 import {Content} from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
@@ -218,6 +223,120 @@ describe('BaseAgent', () => {
       // Different array object, same tool instances (shallow copy).
       expect(clone.tools).not.toBe(agent.tools);
       expect(clone.tools[0]).toBe(tool);
+    });
+
+    const expectShallowCopiedArrays = <T>(
+      input: readonly T[],
+      originalField: T | readonly T[] | undefined,
+      clonedField: T | readonly T[] | undefined,
+    ): void => {
+      expect(Array.isArray(originalField)).toBe(true);
+      expect(Array.isArray(clonedField)).toBe(true);
+      expect(clonedField).not.toBe(originalField);
+      if (Array.isArray(originalField) && Array.isArray(clonedField)) {
+        expect(originalField).toHaveLength(input.length);
+        expect(clonedField).toHaveLength(input.length);
+        for (let i = 0; i < input.length; i++) {
+          expect(originalField[i]).toBe(input[i]);
+          expect(clonedField[i]).toBe(input[i]);
+        }
+      }
+    };
+
+    const createCallbackAndToolFixtures = (toolName: string) => ({
+      beforeAgentCallback: [async () => undefined] as SingleAgentCallback[],
+      afterAgentCallback: [async () => undefined] as SingleAgentCallback[],
+      beforeModelCallback: [
+        async () => undefined,
+      ] as SingleBeforeModelCallback[],
+      afterModelCallback: [async () => undefined] as SingleAfterModelCallback[],
+      beforeToolCallback: [async () => undefined] as SingleBeforeToolCallback[],
+      afterToolCallback: [async () => undefined] as SingleAfterToolCallback[],
+      tools: [makeTool(toolName)],
+    });
+
+    const expectShallowCopiedListFields = (
+      fixtures: ReturnType<typeof createCallbackAndToolFixtures>,
+      originalAgent: LlmAgent,
+      clonedAgent: LlmAgent,
+    ): void => {
+      expectShallowCopiedArrays(
+        fixtures.beforeAgentCallback,
+        originalAgent.beforeAgentCallback,
+        clonedAgent.beforeAgentCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.afterAgentCallback,
+        originalAgent.afterAgentCallback,
+        clonedAgent.afterAgentCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.beforeModelCallback,
+        originalAgent.beforeModelCallback,
+        clonedAgent.beforeModelCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.afterModelCallback,
+        originalAgent.afterModelCallback,
+        clonedAgent.afterModelCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.beforeToolCallback,
+        originalAgent.beforeToolCallback,
+        clonedAgent.beforeToolCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.afterToolCallback,
+        originalAgent.afterToolCallback,
+        clonedAgent.afterToolCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.tools,
+        originalAgent.tools,
+        clonedAgent.tools,
+      );
+    };
+
+    it('shallow-copies all callback and tool arrays when cloning an LlmAgent', () => {
+      const fixtures = createCallbackAndToolFixtures('search');
+      const original = new LlmAgent({
+        name: 'originalAgent',
+        description: 'Original agent',
+        ...fixtures,
+      });
+
+      const cloned = original.clone();
+
+      expectShallowCopiedListFields(fixtures, original, cloned);
+    });
+
+    it('recursively shallow-copies callback and tool arrays on cloned subAgents', () => {
+      const fixtures = createCallbackAndToolFixtures('lookup');
+      const subAgent = new LlmAgent({
+        name: 'subAgent',
+        description: 'Sub agent',
+        ...fixtures,
+      });
+      const original = new LlmAgent({
+        name: 'originalAgent',
+        description: 'Original agent',
+        subAgents: [subAgent],
+      });
+
+      const cloned = original.clone();
+
+      expect(original.subAgents).not.toBe(cloned.subAgents);
+      const originalSubAgent = original.subAgents[0];
+      const clonedSubAgent = cloned.subAgents[0];
+      expect(isLlmAgent(originalSubAgent)).toBe(true);
+      expect(isLlmAgent(clonedSubAgent)).toBe(true);
+      if (isLlmAgent(originalSubAgent) && isLlmAgent(clonedSubAgent)) {
+        expectShallowCopiedListFields(
+          fixtures,
+          originalSubAgent,
+          clonedSubAgent,
+        );
+      }
     });
 
     it('rebuilds a single agent-transfer processor (no duplication)', () => {
@@ -1613,5 +1732,58 @@ describe('BaseAgent', () => {
       expect(parent.findSubAgent(parent.name)).toBeUndefined();
       expect(parent.findSubAgent('nonExistentAgent')).toBeUndefined();
     });
+  });
+
+  describe('generator cleanup on next() rejection', () => {
+    it.each(['runAsync', 'runLive'] as const)(
+      'calls return(undefined) once on custom %s implementation when next() rejects',
+      async (mode) => {
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<Event, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<Event, void, void> = {
+          next: async () => {
+            throw new Error(`custom ${mode} failure`);
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+
+        const agent = new (class extends BaseAgent {
+          protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+          protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+        })({name: 'rejectingAgent'});
+
+        const parentContext = new InvocationContext({
+          invocationId: 'inv-base-reject',
+          agent,
+          session: createSession({id: 'sess-base-reject', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        });
+
+        await expect(
+          (async () => {
+            for await (const _ of agent[mode](parentContext)) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow(`custom ${mode} failure`);
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      },
+    );
   });
 });

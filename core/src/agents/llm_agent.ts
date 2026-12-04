@@ -6,8 +6,13 @@
 
 import {GenerateContentConfig, Modality, Schema} from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
-import {FunctionTool} from '../tools/function_tool.js';
+import {
+  isSetModelResponseTool,
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../tools/set_model_response_tool.js';
 import {AsyncQueue} from '../utils/async_queue.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {isBaseNode, type BaseNode} from '../workflow/base_node.js';
 import {NodeContext} from '../workflow/node_context.js';
 import {NodeTool} from '../workflow/nodes/node_tool.js';
@@ -25,7 +30,6 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
-  hasTrailingCodeExecutionResult,
   isEvent,
   isFinalResponse,
   populateClientFunctionCallId,
@@ -39,7 +43,11 @@ import {BaseExampleProvider} from '../examples/base_example_provider.js';
 import {Example} from '../examples/example.js';
 import {BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import {BaseLlmConnection} from '../models/base_llm_connection.js';
-import {LlmRequest} from '../models/llm_request.js';
+import {
+  appendInstructions,
+  LlmRequest,
+  systemInstructionIncludes,
+} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {LLMRegistry} from '../models/registry.js';
 import type {BasePlanner} from '../planners/base_planner.js';
@@ -82,7 +90,10 @@ import {BaseContextCompactor} from '../context/base_context_compactor.js';
 import {InvocationContext, requireAgent} from './invocation_context.js';
 import {LiveRequest, LiveRequestQueue} from './live_request_queue.js';
 import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from './processors/agent_transfer_llm_request_processor.js';
-import {BASIC_LLM_REQUEST_PROCESSOR} from './processors/basic_llm_request_processor.js';
+import {
+  BASIC_LLM_REQUEST_PROCESSOR,
+  hasFunctionTools,
+} from './processors/basic_llm_request_processor.js';
 import {
   CODE_EXECUTION_REQUEST_PROCESSOR,
   responseProcessor as CODE_EXECUTION_RESPONSE_PROCESSOR,
@@ -90,7 +101,10 @@ import {
 import {CONTENT_REQUEST_PROCESSOR} from './processors/content_request_processor.js';
 import {ContextCompactorRequestProcessor} from './processors/context_compactor_request_processor.js';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from './processors/identity_llm_request_processor.js';
-import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from './processors/instructions_llm_request_processor.js';
+import {
+  INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+  SET_MODEL_RESPONSE_INSTRUCTION,
+} from './processors/instructions_llm_request_processor.js';
 import {INTERACTIONS_REQUEST_PROCESSOR} from './processors/interactions_request_processor.js';
 import {
   NL_PLANNING_REQUEST_PROCESSOR,
@@ -100,6 +114,10 @@ import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from './processors/request_c
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from './processors/request_input_llm_request_processor.js';
 import {TOOL_FILTER_REQUEST_PROCESSOR} from './processors/tool_filter_request_processor.js';
 import {ReadonlyContext} from './readonly_context.js';
+import {
+  cacheRealtimeAudio,
+  flushRealtimeCachesOnControlEvent,
+} from './realtime_cache_manager.js';
 import {StreamingMode} from './run_config.js';
 
 /**
@@ -148,6 +166,14 @@ function isRecoverableLiveError(err: unknown): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function* closeableStream<T>(
+  generator: AsyncGenerator<T, void, void>,
+): AsyncGenerator<T, void, void> {
+  for await (const item of new Aclosing(generator)) {
+    yield item;
+  }
 }
 
 /**
@@ -428,7 +454,14 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /** The input schema when agent is used as a tool. */
   inputSchema?: LlmAgentSchema;
 
-  /** The output schema when agent replies. */
+  /**
+   * The output schema when the agent replies.
+   *
+   * Can be combined with {@link LlmAgentConfig.tools}. Native `responseSchema`
+   * enforcement is used on Vertex AI Gemini 2.0+ models; other models receive
+   * {@link SetModelResponseTool} during turn-by-turn runs. Configuring an output
+   * schema automatically disables parent and peer agent transfers.
+   */
   outputSchema?: LlmAgentSchema;
 
   /**
@@ -506,7 +539,51 @@ async function convertToolUnionToTools(
     // model can call it (mirrors Python's Agent(tools=[node/workflow])).
     return [new NodeTool(toolUnion)];
   }
-  return await toolUnion.getTools(context);
+  return typeof toolUnion.getToolsWithPrefix === 'function'
+    ? await toolUnion.getToolsWithPrefix(context)
+    : await toolUnion.getTools(context);
+}
+
+function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
+  return (
+    event.author === agentName &&
+    !event.partial &&
+    !event.errorCode &&
+    !event.errorMessage &&
+    !event.interrupted &&
+    (!event.content?.parts || event.content.parts.length === 0) &&
+    isDefaultEventActions(event.actions)
+  );
+}
+
+function getStructuredModelResponse(
+  functionResponseEvent: Event,
+): string | undefined {
+  const responseValue = functionResponseEvent.actions.setModelResponse;
+  if (responseValue === undefined) {
+    return undefined;
+  }
+  return JSON.stringify(responseValue) ?? '';
+}
+
+function createFinalModelResponseEvent(params: {
+  invocationContext: InvocationContext;
+  author: string;
+  jsonResponse: string;
+  setModelResponse: unknown;
+}): Event {
+  return createEvent({
+    invocationId: params.invocationContext.invocationId,
+    author: params.author,
+    branch: params.invocationContext.branch,
+    content: {
+      role: 'model',
+      parts: [{text: params.jsonResponse}],
+    },
+    actions: createEventActions({
+      setModelResponse: params.setModelResponse,
+    }),
+  });
 }
 
 /**
@@ -914,6 +991,14 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       );
       return;
     }
+    if (event.actions.setModelResponse !== undefined) {
+      defineStateProperty(
+        event.actions.stateDelta,
+        this.outputKey,
+        event.actions.setModelResponse,
+      );
+      return;
+    }
     if (!event.content?.parts?.length) {
       logger.debug(
         `Skipping output save for agent ${this.name}: event content is empty`,
@@ -1015,25 +1100,21 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
     while (true) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       let lastEvent: Event | undefined = undefined;
-      let stepHadToolCalls = false;
+      let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
-      for await (const event of this.runOneStepAsync(context)) {
+      for await (const event of new Aclosing(this.runOneStepAsync(context))) {
         if (context.abortSignal?.aborted) {
           return;
         }
 
         lastEvent = event;
-        // A code execution result needs another model call to be answered,
-        // the same as a function response. Only a complete event counts: a
-        // streamed chunk that ends in a result can still be followed by the
-        // model's answer in the same response.
-        if (
-          getFunctionCalls(event).length > 0 ||
-          getFunctionResponses(event).length > 0 ||
-          (!event.partial && hasTrailingCodeExecutionResult(event))
-        ) {
-          stepHadToolCalls = true;
+        if (!isEmptyMetadataEvent(event, this.name)) {
+          lastMeaningfulEvent = event;
         }
         if (event.author === this.name && event.actions.transferToAgent) {
           stepTransferred = true;
@@ -1046,15 +1127,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         break;
       }
 
-      const isEmptyMetadataEvent =
-        lastEvent.author === this.name &&
-        !lastEvent.partial &&
-        (!lastEvent.content?.parts || lastEvent.content.parts.length === 0) &&
-        isDefaultEventActions(lastEvent.actions);
-
+      const emptyMetadataEvent = isEmptyMetadataEvent(lastEvent, this.name);
       if (
-        isFinalResponse(lastEvent) &&
-        !(isEmptyMetadataEvent && stepHadToolCalls && !stepTransferred)
+        isFinalResponse(lastMeaningfulEvent ?? lastEvent) ||
+        (emptyMetadataEvent && stepTransferred)
       ) {
         break;
       }
@@ -1069,7 +1145,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   protected async *runLiveImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    for await (const event of this.runLiveFlow(context)) {
+    for await (const event of new Aclosing(this.runLiveFlow(context))) {
       if (context.abortSignal?.aborted) {
         return;
       }
@@ -1116,9 +1192,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Preprocess: same processors as runAsync. Yields agent-emitted events
     // (e.g. instruction injection metadata events) to the caller.
     // =========================================================================
-    for await (const event of this.runLivePreprocess(
-      invocationContext,
-      llmRequest,
+    for await (const event of new Aclosing(
+      this.runLivePreprocess(invocationContext, llmRequest),
     )) {
       yield event;
     }
@@ -1128,6 +1203,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext.abortSignal?.aborted
     ) {
       return;
+    }
+
+    if (this.outputSchema && this.mode !== 'task') {
+      logger.warn(
+        `Agent ${this.name} sets outputSchema, which is not supported in live mode and will be ignored. To capture structured data during a live session, give the agent a tool that writes it to session state.`,
+      );
     }
 
     // =========================================================================
@@ -1215,8 +1296,29 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       const combinedAbort = invocationContext.abortSignal
         ? AbortSignal.any([invocationContext.abortSignal, sendAbort.signal])
         : sendAbort.signal;
+      // An idle receive() ends only when the connection closes, and the send
+      // loop does not close it when the invocation aborts: it returns, and it
+      // drops a `close` request that it reads in the same tick. Close the
+      // connection here, so that an abort ends the receive loop at once.
+      const invocationAbortSignal = invocationContext.abortSignal;
+      const closeOnInvocationAbort = () => {
+        sendAbort.abort();
+        connection.close().catch((error: unknown) => {
+          logger.warn('Error closing live connection after an abort:', error);
+        });
+      };
+      if (invocationAbortSignal?.aborted) {
+        closeOnInvocationAbort();
+      } else {
+        invocationAbortSignal?.addEventListener(
+          'abort',
+          closeOnInvocationAbort,
+          {once: true},
+        );
+      }
       invocationContext.activeStreamingTools ??= {};
       const sendTask = this.runSendLoop(
+        invocationContext,
         connection,
         invocationContext.liveRequestQueue,
         combinedAbort,
@@ -1234,12 +1336,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
       let reconnect = false;
       try {
-        yield* this.runReceiveLoop(
-          invocationContext,
-          connection,
-          llmRequest,
-          sendAbort,
-        );
+        for await (const event of new Aclosing(
+          this.runReceiveLoop(
+            invocationContext,
+            connection,
+            llmRequest,
+            sendAbort,
+            sendTask,
+          ),
+        )) {
+          yield event;
+        }
       } catch (err) {
         const canReconnect =
           !!invocationContext.liveSessionResumptionHandle &&
@@ -1251,14 +1358,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
             err,
           );
         } else {
-          // Tear down before rethrowing.
-          await this.teardownLiveConnection(sendAbort, connection, sendTask);
           throw err;
         }
+      } finally {
+        invocationAbortSignal?.removeEventListener(
+          'abort',
+          closeOnInvocationAbort,
+        );
+        // Cancel the send loop and close the connection on every exit path,
+        // including early consumer breaks.
+        await this.teardownLiveConnection(sendAbort, connection, sendTask);
       }
-
-      // Cancel send loop for this attempt; receive loop has exited.
-      await this.teardownLiveConnection(sendAbort, connection, sendTask);
 
       if (invocationContext.abortSignal?.aborted) {
         return;
@@ -1286,9 +1396,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     llmRequest: LlmRequest,
   ): AsyncGenerator<Event, void, void> {
     for (const processor of this.requestProcessors) {
-      for await (const event of processor.runAsync(
-        invocationContext,
-        llmRequest,
+      for await (const event of new Aclosing(
+        processor.runAsync(invocationContext, llmRequest),
       )) {
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -1324,6 +1433,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   }
 
   private async runSendLoop(
+    invocationContext: InvocationContext,
     connection: BaseLlmConnection,
     liveRequestQueue: LiveRequestQueue,
     sendAbortSignal?: AbortSignal,
@@ -1346,6 +1456,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
         throw error;
       }
+      // A read that resolves in the same tick as the teardown still returns
+      // its request. Drop it: the connection is closing, and the request
+      // must not reach the streaming tools or the live audio cache. A dropped
+      // `close` request does not close the connection here: runLiveFlow closes
+      // it on a teardown and on an invocation abort. The log names that case.
+      if (sendAbortSignal?.aborted || invocationAbortSignal?.aborted) {
+        logger.debug(
+          liveRequest.close
+            ? 'Dropped a close request that was read during teardown.'
+            : 'Dropped a live request that was read during teardown.',
+        );
+        return;
+      }
       if (activeStreamingTools) {
         for (const activeStreamingTool of Object.values(activeStreamingTools)) {
           if (activeStreamingTool.stream) {
@@ -1354,7 +1477,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
       }
       try {
-        await this.dispatchLiveRequest(connection, liveRequest);
+        await this.dispatchLiveRequest(
+          invocationContext,
+          connection,
+          liveRequest,
+        );
       } catch (error) {
         if (sendAbortSignal?.aborted || invocationAbortSignal?.aborted) {
           logger.debug('Send failed after teardown:', error);
@@ -1373,6 +1500,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   }
 
   private async dispatchLiveRequest(
+    invocationContext: InvocationContext,
     connection: BaseLlmConnection,
     liveRequest: LiveRequest,
   ): Promise<void> {
@@ -1389,6 +1517,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
     if (liveRequest.blob) {
+      if (invocationContext.runConfig?.saveLiveBlob) {
+        cacheRealtimeAudio({
+          invocationContext,
+          blob: liveRequest.blob,
+          cacheType: 'input',
+        });
+      }
       await connection.sendRealtime(liveRequest.blob);
       return;
     }
@@ -1421,6 +1556,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     connection: BaseLlmConnection,
     llmRequest: LlmRequest,
     sendAbort: AbortController,
+    sendTask: Promise<void>,
   ): AsyncGenerator<Event, void, void> {
     // A connection's receive() may end after each model turn, so call it
     // again until a call yields nothing, which means the connection closed.
@@ -1429,7 +1565,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     let receivedAny = true;
     while (receivedAny) {
       receivedAny = false;
-      for await (const llmResponse of connection.receive()) {
+      for await (const llmResponse of new Aclosing(connection.receive())) {
         receivedAny = true;
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -1469,11 +1605,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           branch: invocationContext.branch,
         });
 
-        for await (const event of this.postprocessLive(
-          invocationContext,
-          llmRequest,
-          llmResponse,
-          modelResponseEvent,
+        for await (const event of new Aclosing(
+          this.postprocessLive(
+            invocationContext,
+            llmRequest,
+            llmResponse,
+            modelResponseEvent,
+          ),
         )) {
           yield event;
 
@@ -1508,6 +1646,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
             // concurrently (mirrors `send_task.cancel()` in the Python flow).
             sendAbort.abort();
             await connection.close();
+            // The abort does not stop a send that is in flight. Wait for the
+            // loop to end, so that it does not dispatch or cache a request
+            // after the sub-agent starts. runLiveFlow reports a send error.
+            await sendTask.catch(() => undefined);
             const agent = requireAgent(invocationContext);
             const subAgent = agent.rootAgent.findAgent(transferTo);
             if (subAgent) {
@@ -1530,8 +1672,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
                 };
               }
               try {
-                for await (const subEvent of subAgent.runLive(
-                  invocationContext,
+                for await (const subEvent of new Aclosing(
+                  subAgent.runLive(invocationContext),
                 )) {
                   yield subEvent;
                 }
@@ -1555,9 +1697,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     modelResponseEvent: Event,
   ): AsyncGenerator<Event, void, void> {
     for (const processor of this.responseProcessors) {
-      for await (const event of processor.runAsync(
-        invocationContext,
-        llmResponse,
+      for await (const event of new Aclosing(
+        processor.runAsync(invocationContext, llmResponse),
       )) {
         yield event;
       }
@@ -1607,6 +1748,32 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
 
+    // With saveLiveBlob, the end of a turn and an interruption save the cached
+    // audio. On a barge-in the interrupted event goes out before the save, so
+    // the caller can stop queued playback at once. Otherwise the audio is saved
+    // first, so a caller that stops reading at turnComplete has the saved turn.
+    const saveLiveBlob = invocationContext.runConfig?.saveLiveBlob;
+    const isBargeIn = llmResponse.interrupted && !llmResponse.turnComplete;
+    if (saveLiveBlob) {
+      // Unlike adk-python, the audio of this response is cached before the
+      // save, so audio that arrives with a control signal stays in its turn.
+      for (const part of llmResponse.content?.parts ?? []) {
+        if (part.inlineData) {
+          cacheRealtimeAudio({
+            invocationContext,
+            blob: part.inlineData,
+            cacheType: 'output',
+          });
+        }
+      }
+    }
+    if (saveLiveBlob && !isBargeIn) {
+      yield* await flushRealtimeCachesOnControlEvent(
+        invocationContext,
+        llmResponse,
+      );
+    }
+
     const mergedEvent = createEvent({
       ...modelResponseEvent,
       ...llmResponse,
@@ -1621,6 +1788,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     yield mergedEvent;
+
+    if (saveLiveBlob && isBargeIn) {
+      yield* await flushRealtimeCachesOnControlEvent(
+        invocationContext,
+        llmResponse,
+      );
+    }
 
     // Execute any function calls returned in this event.
     if (!functionCalls.length) {
@@ -1661,9 +1835,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Runs request processors.
     for (const processor of this.requestProcessors) {
-      for await (const event of processor.runAsync(
-        invocationContext,
-        llmRequest,
+      for await (const event of new Aclosing(
+        processor.runAsync(invocationContext, llmRequest),
       )) {
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -1675,28 +1848,43 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // TODO - b/425992518: check if tool preprocessors can be simplified.
     // Run pre-processors for tools.
     const allTools = [...this.tools];
+    const outputSchemaForTool = this.outputSchemaSource ?? this.outputSchema;
     if (this.mode === 'task') {
       // Task mode: the agent completes by calling `finish_task` (whose params
       // mirror the output schema) rather than emitting structured output.
       allTools.push(this.finishTaskTool);
     } else if (
-      this.outputSchema &&
-      allTools.length > 0 &&
+      outputSchemaForTool &&
+      !invocationContext.liveRequestQueue &&
+      !invocationContext.runConfig?.supportCfc &&
+      (allTools.length > 0 ||
+        hasFunctionTools(this) ||
+        Object.keys(llmRequest.toolsDict).length > 0) &&
       !canUseOutputSchemaWithTools(this.canonicalModel)
     ) {
-      const setModelResponseTool = new FunctionTool({
-        name: 'set_model_response',
-        description:
-          'Call this tool to submit your final response conforming to the output schema. Use this tool only when you have collected all the information and are ready to return the final answer.',
-        parameters: this.outputSchema,
-        execute: async (args, toolContext) => {
-          if (toolContext) {
-            toolContext.actions.skipSummarization = true;
-          }
-          return JSON.stringify(args);
-        },
-      });
-      allTools.push(setModelResponseTool);
+      if (llmRequest.config) {
+        delete llmRequest.config.responseSchema;
+        if (this.generateContentConfig?.responseMimeType !== undefined) {
+          llmRequest.config.responseMimeType =
+            this.generateContentConfig.responseMimeType;
+        } else {
+          delete llmRequest.config.responseMimeType;
+        }
+      }
+      if (
+        !systemInstructionIncludes(
+          llmRequest.config?.systemInstruction,
+          SET_MODEL_RESPONSE_INSTRUCTION,
+        )
+      ) {
+        appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+      }
+      if (
+        !allTools.some(isSetModelResponseTool) &&
+        !Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
+      ) {
+        allTools.push(new SetModelResponseTool(outputSchemaForTool));
+      }
     }
     // Collect turn metadata and event actions
     // TODO - b/425992518: misleading, this is passing metadata.
@@ -1732,7 +1920,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         return (
           !llmRequest.allowedTools ||
           llmRequest.allowedTools.includes(tool.name) ||
-          tool.name === 'set_model_response'
+          tool.name === SET_MODEL_RESPONSE_TOOL_NAME
         );
       });
 
@@ -1759,10 +1947,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Calls the LLM
     // =========================================================================
     const responsesGenerator = async function* (this: LlmAgent) {
-      for await (const llmResponse of this.callLlmAsync(
-        invocationContext,
-        llmRequest,
-        modelResponseEvent,
+      for await (const llmResponse of new Aclosing(
+        this.callLlmAsync(invocationContext, llmRequest, modelResponseEvent),
       )) {
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -1778,11 +1964,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         // ======================================================================
         // Postprocess after calling the LLM
         // ======================================================================
-        for await (const event of this.postprocess(
-          invocationContext,
-          llmRequest,
-          llmResponse,
-          modelResponseEvent,
+        for await (const event of new Aclosing(
+          this.postprocess(
+            invocationContext,
+            llmRequest,
+            llmResponse,
+            modelResponseEvent,
+          ),
         )) {
           if (invocationContext.abortSignal?.aborted) {
             return;
@@ -1799,12 +1987,16 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       }
     };
 
-    yield* this.runAndHandleError(
-      responsesGenerator.call(this),
-      invocationContext,
-      llmRequest,
-      modelResponseEvent,
-    );
+    for await (const event of new Aclosing(
+      this.runAndHandleError(
+        responsesGenerator.call(this),
+        invocationContext,
+        llmRequest,
+        modelResponseEvent,
+      ),
+    )) {
+      yield event;
+    }
   }
 
   private async *postprocess(
@@ -1817,9 +2009,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Runs response processors
     // =========================================================================
     for (const processor of this.responseProcessors) {
-      for await (const event of processor.runAsync(
-        invocationContext,
-        llmResponse,
+      for await (const event of new Aclosing(
+        processor.runAsync(invocationContext, llmResponse),
       )) {
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -1852,6 +2043,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     if (
       (!llmResponse.content || llmResponse.content.parts?.length === 0) &&
       !llmResponse.errorCode &&
+      !llmResponse.errorMessage &&
       !llmResponse.interrupted &&
       !isUsageOnlyReport
     ) {
@@ -1869,14 +2061,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     if (mergedEvent.content) {
       const functionCalls = getFunctionCalls(mergedEvent);
-      const setModelResponseCall = functionCalls.find(
-        (call) => call.name === 'set_model_response',
-      );
-      if (setModelResponseCall) {
-        const args = setModelResponseCall.args;
-        mergedEvent.content.parts = [{text: JSON.stringify(args)}];
-        mergedEvent.actions.skipSummarization = true;
-      } else if (functionCalls && functionCalls.length) {
+      if (functionCalls && functionCalls.length) {
         populateClientFunctionCallId(mergedEvent);
         // TODO - b/425992518: hacky, transaction log, simplify.
         // Long running is a property of tool in registry.
@@ -1990,11 +2175,25 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     yield functionResponseEvent;
 
+    const structuredResponse = getStructuredModelResponse(
+      functionResponseEvent,
+    );
+    if (structuredResponse !== undefined) {
+      yield createFinalModelResponseEvent({
+        invocationContext,
+        author: this.name,
+        jsonResponse: structuredResponse,
+        setModelResponse: functionResponseEvent.actions.setModelResponse,
+      });
+    }
+
     // If model instruct to transfer to an agent, run the transferred agent.
     const nextAgentName = functionResponseEvent.actions.transferToAgent;
     if (nextAgentName) {
       const nextAgent = this.getAgentByName(invocationContext, nextAgentName);
-      for await (const event of nextAgent.runAsync(invocationContext)) {
+      for await (const event of new Aclosing(
+        nextAgent.runAsync(invocationContext),
+      )) {
         if (invocationContext.abortSignal?.aborted) {
           return;
         }
@@ -2064,7 +2263,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext.liveRequestQueue ??= new LiveRequestQueue();
       const liveRequestQueue = invocationContext.liveRequestQueue;
       try {
-        for await (const llmResponse of this.runLiveFlow(invocationContext)) {
+        for await (const llmResponse of new Aclosing(
+          this.runLiveFlow(invocationContext),
+        )) {
           if (invocationContext.abortSignal?.aborted) {
             return;
           }
@@ -2097,15 +2298,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       const responsesGenerator = recordInference(
         {invocationContext, llmRequest, modelResponseEvent},
         () =>
-          llm.generateContentAsync(
-            llmRequest,
-            /* stream= */ invocationContext.runConfig?.streamingMode ===
-              StreamingMode.SSE,
-            invocationContext.abortSignal,
+          closeableStream(
+            llm.generateContentAsync(
+              llmRequest,
+              /* stream= */ invocationContext.runConfig?.streamingMode ===
+                StreamingMode.SSE,
+              invocationContext.abortSignal,
+            ),
           ),
       );
 
-      for await (const llmResponse of responsesGenerator) {
+      for await (const llmResponse of new Aclosing(responsesGenerator)) {
         if (invocationContext.abortSignal?.aborted) {
           return;
         }
@@ -2219,7 +2422,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     modelResponseEvent: Event,
   ): AsyncGenerator<T, void, void> {
     try {
-      for await (const response of responseGenerator) {
+      for await (const response of new Aclosing(responseGenerator)) {
         if (invocationContext.abortSignal?.aborted) {
           return;
         }

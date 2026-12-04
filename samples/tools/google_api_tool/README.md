@@ -2,7 +2,7 @@
 
 ## Overview
 
-`CalendarToolset` wraps Google Calendar API operations in `GoogleApiTool` instances configured with Google OpenID Connect or service account authentication. This sample demonstrates toolset construction, tool filtering, and credential configuration (including `configureSaAuth`) offline through a deterministic `BaseAgent` subclass.
+`CalendarToolset` wraps Google Calendar API operations in `GoogleApiTool` instances configured with Google OpenID Connect or service account authentication. This sample demonstrates toolset construction, tool filtering, tool name prefixing with `toolNamePrefix`, and credential configuration (including `configureSaAuth`) offline through a deterministic `BaseAgent` subclass.
 
 ## Sample Inputs
 
@@ -58,6 +58,17 @@ saToolset.configureSaAuth({
   scopes: ['https://www.googleapis.com/auth/calendar.readonly'],
 });
 const saTools = await saToolset.getTools();
+```
+
+**Prefix tool names.** Pass `toolNamePrefix` to give the tools of one toolset a distinct name. `getTools()` and `toolFilter` keep the unprefixed names, and `getToolsWithPrefix()`, which `LlmAgent` calls, returns the prefixed names:
+
+```ts
+const prefixedToolset = new CalendarToolset({
+  toolFilter: ['calendar_calendars_get'],
+  toolNamePrefix: 'work',
+});
+const prefixedTools = await prefixedToolset.getToolsWithPrefix();
+prefixedTools.map((tool) => tool.name); // ['work_calendar_calendars_get']
 ```
 
 ## Related Guides

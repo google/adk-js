@@ -29,8 +29,11 @@ import {
   InMemoryCredentialService,
   InMemoryMemoryService,
   InMemorySessionService,
+  InputValidationError,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListEvalResultsResponse,
+  type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
   LlmAgent,
   LocalEvalSetResultsManager,
@@ -39,6 +42,7 @@ import {
   node,
   NotFoundError,
   RESTORED_EVENT_KEY,
+  type RunEvalResponse,
   Runner,
   Session,
   StreamingMode,
@@ -53,6 +57,7 @@ import {
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
 import {emptyResource} from '@opentelemetry/resources';
 import {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace-base';
+import express from 'express';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
@@ -73,6 +78,7 @@ import {z} from 'zod';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
 } from '../../src/server/adk_api_server.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
@@ -404,6 +410,7 @@ describe('AdkWebServer', () => {
   let client: HttpClient;
 
   beforeEach(async () => {
+    vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
     agentLoader = {
       listAgents: () => Promise.resolve(['testApp']),
       getAgentFile: () =>
@@ -429,6 +436,7 @@ describe('AdkWebServer', () => {
       sessionService,
       memoryService,
       artifactService,
+      enableDevRoutes: true,
     });
     await server.start();
 
@@ -437,6 +445,7 @@ describe('AdkWebServer', () => {
 
   afterEach(async () => {
     await server.stop();
+    vi.unstubAllEnvs();
   });
 
   describe('Version', () => {
@@ -1840,10 +1849,15 @@ describe('AdkWebServer', () => {
         expect(devUiSlashRes.status).toBe(200);
       } finally {
         await debugServer.stop();
-        if (createdBrowserDir) {
-          fs.rmSync(browserDir, {recursive: true, force: true});
-        } else if (createdIndexFile) {
+        if (createdIndexFile) {
           fs.rmSync(indexFile, {force: true});
+        }
+        if (createdBrowserDir) {
+          try {
+            fs.rmdirSync(browserDir);
+          } catch {
+            // Keep directory if a parallel test file holds its own fixture.
+          }
         }
       }
     });
@@ -2452,6 +2466,519 @@ describe('AdkWebServer', () => {
 
       expect(response.status).toBe(200);
       expect(response.body.result).toBeDefined();
+    });
+
+    const writeMjsReplyAgentFile = (
+      filePath: string,
+      agentName: string,
+      replyText: string,
+    ): void => {
+      fs.mkdirSync(path.dirname(filePath), {recursive: true});
+      fs.writeFileSync(
+        filePath,
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class StaticReplyAgent extends BaseAgent {`,
+          `  constructor() { super({name: ${JSON.stringify(agentName)}}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    yield createEvent({`,
+          `      invocationId: ctx.invocationId,`,
+          `      author: this.name,`,
+          `      content: {role: 'model', parts: [{text: ${JSON.stringify(replyText)}}]},`,
+          `    });`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new StaticReplyAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+    };
+
+    const sendA2aMessageToApp = async (
+      baseUrl: string,
+      appName: string,
+    ): Promise<{status: number; body: JsonRpcResponse}> => {
+      const response = await fetch(`${baseUrl}/a2a/${appName}/jsonrpc`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'a2a-custom-request',
+          method: 'message/send',
+          params: {
+            message: {
+              kind: 'message',
+              messageId: 'a2a-custom-message',
+              role: 'user',
+              parts: [{kind: 'text', text: 'Hello'}],
+            },
+          },
+        }),
+      });
+      return {
+        status: response.status,
+        body: (await response.json()) as JsonRpcResponse,
+      };
+    };
+
+    it('preserves the custom agent.json card URL when serving a directory of agents', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-dir-card-'),
+      );
+      const customUrl = 'https://public.example.com/a2a/customApp/jsonrpc';
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'customApp', 'agent.mjs'),
+          'customAgent',
+          'custom directory reply',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'customApp', 'agent.json'),
+          JSON.stringify({
+            name: 'customCardName',
+            description: 'Custom A2A card',
+            url: customUrl,
+            version: '2.3.4',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        await customServer.start();
+        const a2aClient = new HttpClient(customServer.url);
+
+        const cardRes = await a2aClient.get<AgentCard>(
+          `/a2a/customApp/${AGENT_CARD_PATH}`,
+        );
+        expect(cardRes.status).toBe(200);
+        expect(cardRes.data?.url).toBe(customUrl);
+        expect(cardRes.data?.version).toBe('2.3.4');
+        expect(cardRes.data?.name).toBe('customCardName');
+
+        const rpcRes = await sendA2aMessageToApp(customServer.url, 'customApp');
+        expect(rpcRes.status).toBe(200);
+        expect(rpcRes.body.error).toBeUndefined();
+        expect(rpcRes.body.result).toBeDefined();
+      } finally {
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('preserves a sibling agent.json card URL when agentsDir points to a single agent file', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-single-card-'),
+      );
+      const agentFilePath = path.join(tempDir, 'singleApp.mjs');
+      const customUrl = 'https://single.example.com/a2a/singleApp/jsonrpc';
+      writeMjsReplyAgentFile(agentFilePath, 'singleAgent', 'single file reply');
+      fs.writeFileSync(
+        path.join(tempDir, 'agent.json'),
+        JSON.stringify({
+          name: 'singleFileCard',
+          description: 'Single file A2A card',
+          url: customUrl,
+          version: '3.0.0',
+          capabilities: {},
+          defaultInputModes: ['text'],
+          defaultOutputModes: ['text'],
+          skills: [],
+        }),
+        'utf-8',
+      );
+      const customServer = new AdkApiServer({
+        agentsDir: agentFilePath,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        await customServer.start();
+        const a2aClient = new HttpClient(customServer.url);
+
+        const cardRes = await a2aClient.get<AgentCard>(
+          `/a2a/singleApp/${AGENT_CARD_PATH}`,
+        );
+        expect(cardRes.status).toBe(200);
+        expect(cardRes.data?.url).toBe(customUrl);
+        expect(cardRes.data?.version).toBe('3.0.0');
+
+        const rpcRes = await sendA2aMessageToApp(customServer.url, 'singleApp');
+        expect(rpcRes.status).toBe(200);
+        expect(rpcRes.body.error).toBeUndefined();
+        expect(rpcRes.body.result).toBeDefined();
+      } finally {
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('logs a setup error for a malformed agent.json and still mounts healthy A2A agents', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-malformed-card-'),
+      );
+      const loggedErrors: string[] = [];
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args.map(String).join(' '));
+        });
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'brokenApp', 'agent.mjs'),
+          'brokenAgent',
+          'broken reply',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'brokenApp', 'agent.json'),
+          '{not valid json',
+          'utf-8',
+        );
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'healthyApp', 'agent.mjs'),
+          'healthyAgent',
+          'healthy reply',
+        );
+
+        await customServer.start();
+
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent brokenApp:'),
+          ),
+        ).toBe(true);
+
+        const brokenRes = await fetch(
+          `${customServer.url}/a2a/brokenApp/${AGENT_CARD_PATH}`,
+        );
+        expect(brokenRes.status).toBe(404);
+
+        const healthyRes = await fetch(
+          `${customServer.url}/a2a/healthyApp/${AGENT_CARD_PATH}`,
+        );
+        expect(healthyRes.status).toBe(200);
+        const healthyCard = (await healthyRes.json()) as AgentCard;
+        expect(healthyCard.url).toBe(
+          `${customServer.url}/a2a/healthyApp/jsonrpc`,
+        );
+      } finally {
+        errorSpy.mockRestore();
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('logs setup errors for agent.json cards with a missing or relative url and still mounts healthy A2A agents', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-invalid-url-card-'),
+      );
+      const loggedErrors: string[] = [];
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args.map(String).join(' '));
+        });
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'missingUrlApp', 'agent.mjs'),
+          'missingUrlAgent',
+          'missing url',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'missingUrlApp', 'agent.json'),
+          JSON.stringify({
+            name: 'missingUrlCard',
+            description: 'Missing URL card',
+            version: '1.0.0',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'relativeUrlApp', 'agent.mjs'),
+          'relativeUrlAgent',
+          'relative url',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'relativeUrlApp', 'agent.json'),
+          JSON.stringify({
+            name: 'relativeUrlCard',
+            description: 'Relative URL card',
+            url: '/a2a/relativeUrlApp/jsonrpc',
+            version: '1.0.0',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'healthyApp', 'agent.mjs'),
+          'healthyAgent',
+          'healthy reply',
+        );
+
+        await customServer.start();
+
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent missingUrlApp:'),
+          ),
+        ).toBe(true);
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent relativeUrlApp:'),
+          ),
+        ).toBe(true);
+
+        const missingRes = await fetch(
+          `${customServer.url}/a2a/missingUrlApp/${AGENT_CARD_PATH}`,
+        );
+        expect(missingRes.status).toBe(404);
+
+        const relativeRes = await fetch(
+          `${customServer.url}/a2a/relativeUrlApp/${AGENT_CARD_PATH}`,
+        );
+        expect(relativeRes.status).toBe(404);
+
+        const healthyRes = await fetch(
+          `${customServer.url}/a2a/healthyApp/${AGENT_CARD_PATH}`,
+        );
+        expect(healthyRes.status).toBe(200);
+      } finally {
+        errorSpy.mockRestore();
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('ignores cwd agent.json files and mounts non-segment app names for a custom agentLoader without agentsDir', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-custom-no-dir-'),
+      );
+      const originalCwd = process.cwd();
+      const customLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['plainApp', new ReplyAgent('plainAgent', 'plain reply')],
+          [
+            'team/nonSegmentApp',
+            new ReplyAgent('nonSegmentAgent', 'nested reply'),
+          ],
+        ]),
+      );
+      const customServer = new AdkApiServer({
+        agentLoader: customLoader,
+        a2a: true,
+      });
+
+      try {
+        for (const relDir of ['.', 'plainApp', 'team/nonSegmentApp']) {
+          const cardDir = path.join(tempDir, relDir);
+          fs.mkdirSync(cardDir, {recursive: true});
+          fs.writeFileSync(
+            path.join(cardDir, 'agent.json'),
+            JSON.stringify({
+              name: 'cwdCardShouldIgnore',
+              description: 'Should not load from cwd',
+              url: 'https://cwd.example.com/should-not-load',
+              version: '9.9.9',
+              capabilities: {},
+              defaultInputModes: ['text'],
+              defaultOutputModes: ['text'],
+              skills: [],
+            }),
+            'utf-8',
+          );
+        }
+
+        process.chdir(tempDir);
+        await customServer.start();
+
+        const plainCardRes = await fetch(
+          `${customServer.url}/a2a/plainApp/${AGENT_CARD_PATH}`,
+        );
+        expect(plainCardRes.status).toBe(200);
+        const plainCard = (await plainCardRes.json()) as AgentCard;
+        expect(plainCard.url).toBe(`${customServer.url}/a2a/plainApp/jsonrpc`);
+
+        const nestedCardRes = await fetch(
+          `${customServer.url}/a2a/team/nonSegmentApp/${AGENT_CARD_PATH}`,
+        );
+        expect(nestedCardRes.status).toBe(200);
+        const nestedCard = (await nestedCardRes.json()) as AgentCard;
+        expect(nestedCard.url).toBe(
+          `${customServer.url}/a2a/team/nonSegmentApp/jsonrpc`,
+        );
+      } finally {
+        process.chdir(originalCwd);
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('uses agentsDir agent.json overrides and mounts non-segment app names for a custom agentLoader with agentsDir', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-custom-with-dir-'),
+      );
+      const customLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['customApp', new ReplyAgent('customAgent', 'custom reply')],
+          ['team/nestedApp', new ReplyAgent('nestedAgent', 'nested reply')],
+        ]),
+      );
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentLoader: customLoader,
+        a2a: true,
+      });
+
+      try {
+        fs.mkdirSync(path.join(tempDir, 'customApp'), {recursive: true});
+        fs.writeFileSync(
+          path.join(tempDir, 'customApp', 'agent.json'),
+          JSON.stringify({
+            name: 'dirCardName',
+            description: 'Custom directory override',
+            url: 'https://custom-dir.example.com/a2a/customApp/jsonrpc',
+            version: '1.2.3',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+        fs.mkdirSync(path.join(tempDir, 'team', 'nestedApp'), {
+          recursive: true,
+        });
+        fs.writeFileSync(
+          path.join(tempDir, 'team', 'nestedApp', 'agent.json'),
+          JSON.stringify({
+            name: 'nestedCardIgnored',
+            description: 'Non-segment custom app should ignore agent.json',
+            url: 'https://ignored-nested.example.com/a2a/team/nestedApp/jsonrpc',
+            version: '4.5.6',
+            capabilities: {},
+            defaultInputModes: ['text'],
+            defaultOutputModes: ['text'],
+            skills: [],
+          }),
+          'utf-8',
+        );
+
+        await customServer.start();
+
+        const customCardRes = await fetch(
+          `${customServer.url}/a2a/customApp/${AGENT_CARD_PATH}`,
+        );
+        expect(customCardRes.status).toBe(200);
+        const customCard = (await customCardRes.json()) as AgentCard;
+        expect(customCard.name).toBe('dirCardName');
+        expect(customCard.url).toBe(
+          'https://custom-dir.example.com/a2a/customApp/jsonrpc',
+        );
+
+        const nestedCardRes = await fetch(
+          `${customServer.url}/a2a/team/nestedApp/${AGENT_CARD_PATH}`,
+        );
+        expect(nestedCardRes.status).toBe(200);
+        const nestedCard = (await nestedCardRes.json()) as AgentCard;
+        expect(nestedCard.url).toBe(
+          `${customServer.url}/a2a/team/nestedApp/jsonrpc`,
+        );
+      } finally {
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('validates appName before loading and closes and evicts newly created runners when A2A setup fails', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-a2a-evict-runner-'),
+      );
+      const loggedErrors: string[] = [];
+      const errorSpy = vi
+        .spyOn(AdkLogger.prototype, 'error')
+        .mockImplementation((...args: unknown[]) => {
+          loggedErrors.push(args.map(String).join(' '));
+        });
+      const listAgentsSpy = vi
+        .spyOn(AgentLoader.prototype, 'listAgents')
+        .mockResolvedValue(['../invalidApp', 'failingApp']);
+      const getAgentFileSpy = vi.spyOn(AgentLoader.prototype, 'getAgentFile');
+      const closeSpy = vi.spyOn(Runner.prototype, 'close');
+      const customServer = new AdkApiServer({
+        agentsDir: tempDir,
+        agentFileLoadOptions: {compile: false, bundle: false},
+        a2a: true,
+      });
+
+      try {
+        writeMjsReplyAgentFile(
+          path.join(tempDir, 'failingApp', 'agent.mjs'),
+          'failingAgent',
+          'failing reply',
+        );
+        fs.writeFileSync(
+          path.join(tempDir, 'failingApp', 'agent.json'),
+          '{not valid json',
+          'utf-8',
+        );
+
+        await customServer.start();
+
+        expect(getAgentFileSpy).not.toHaveBeenCalledWith('../invalidApp');
+        expect(getAgentFileSpy).toHaveBeenCalledWith('failingApp');
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent ../invalidApp:'),
+          ),
+        ).toBe(true);
+        expect(
+          loggedErrors.some((msg) =>
+            msg.includes('Failed to setup A2A agent failingApp:'),
+          ),
+        ).toBe(true);
+
+        await customServer.stop();
+        expect(closeSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        listAgentsSpy.mockRestore();
+        getAgentFileSpy.mockRestore();
+        closeSpy.mockRestore();
+        errorSpy.mockRestore();
+        await customServer.stop();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
     });
   });
 
@@ -3379,7 +3906,7 @@ describe('AdkWebServer', () => {
         const target = new URL(
           `${telemetryServer.url}/run_live?app_name=testApp&user_id=testUser&session_id=missing`,
         );
-        await new Promise<void>((resolve, reject) => {
+        const statusCode = await new Promise<number>((resolve, reject) => {
           const req = http.request({
             host: target.hostname,
             port: target.port,
@@ -3394,12 +3921,17 @@ describe('AdkWebServer', () => {
             },
           });
           req.on('upgrade', (_res, socket) => {
-            socket.on('close', () => resolve());
-            socket.resume();
+            socket.destroy();
+            reject(new Error('Expected 404 rejection before 101 upgrade.'));
+          });
+          req.on('response', (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
           });
           req.on('error', reject);
           req.end();
         });
+        expect(statusCode).toBe(404);
       } finally {
         await telemetryServer.stop();
       }
@@ -4369,6 +4901,7 @@ describe('AdkWebServer', () => {
         artifactService,
         evalSetsManager,
         evalSetResultsManager,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       evalClient = new HttpClient(evalServer.url);
@@ -4622,6 +5155,136 @@ describe('AdkWebServer', () => {
       expect(receivedEvent.content?.parts?.[0].text).toBe('test live content');
     });
 
+    it.each([
+      {
+        endpoint: '/run',
+        buildBody: () => ({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'streamFailureSession',
+          newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        }),
+      },
+      {
+        endpoint: '/run_sse',
+        buildBody: () => ({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'streamFailureSession',
+          newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        }),
+      },
+      {
+        endpoint: '/api/reasoning_engine',
+        buildBody: () => ({
+          input: {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'streamFailureSession',
+            newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+          },
+        }),
+      },
+      {
+        endpoint: '/api/stream_reasoning_engine',
+        buildBody: () => ({
+          class_method: 'async_stream_query',
+          input: {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'streamFailureSession',
+            message: 'Hello',
+          },
+        }),
+      },
+    ])(
+      'closes the runner async generator via return when $endpoint rejects',
+      async ({endpoint, buildBody}) => {
+        await sessionService.createSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'streamFailureSession',
+        });
+
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<Event, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<Event, void, undefined> = {
+          next: async () => {
+            throw new Error('runner stream failure');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        const runAsyncSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockReturnValue(customGenerator);
+
+        try {
+          const response = await fetch(`${server.url}${endpoint}`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(buildBody()),
+          });
+          await response.text();
+          expect(returnSpy).toHaveBeenCalledTimes(1);
+          expect(returnSpy).toHaveBeenCalledWith(undefined);
+        } finally {
+          runAsyncSpy.mockRestore();
+        }
+      },
+    );
+
+    it('closes the runner live generator via return when /run_live rejects', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'liveFailureSession',
+      });
+
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, undefined> = {
+        next: async () => {
+          throw new Error('live stream failure');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const runLiveSpy = vi
+        .spyOn(Runner.prototype, 'runLive')
+        .mockReturnValue(customGenerator);
+
+      try {
+        const closeCode = await getRunLiveCloseCode(
+          server.url,
+          'app_name=testApp&user_id=testUser&session_id=liveFailureSession',
+        );
+        expect(closeCode).toBe(1011);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      } finally {
+        runLiveSpy.mockRestore();
+      }
+    });
+
     it('creates, lists, populates, and runs eval sets through the eval_sets endpoints', async () => {
       const tempAgentsDir = fs.mkdtempSync(
         path.join(os.tmpdir(), 'adk-eval-api-test-'),
@@ -4632,6 +5295,7 @@ describe('AdkWebServer', () => {
         sessionService,
         memoryService,
         artifactService,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       const evalClient = new HttpClient(evalServer.url);
@@ -4836,7 +5500,7 @@ describe('AdkWebServer', () => {
           'session_details',
         );
 
-        // 10. Return 404 for missing or traversal eval result ID
+        // 10. Return 404 for missing eval result ID and 400 for traversal ID
         await expect(
           evalClient.get('/apps/testApp/eval_results/non_existent_result'),
         ).rejects.toMatchObject({response: {status: 404}});
@@ -4844,7 +5508,7 @@ describe('AdkWebServer', () => {
           evalClient.get('/apps/testApp/eval_results/..%2Fsecret'),
         ).rejects.toMatchObject({
           response: {
-            status: 404,
+            status: 400,
             data: {error: expect.stringMatching(/path separators/)},
           },
         });
@@ -4894,6 +5558,7 @@ describe('AdkWebServer', () => {
         sessionService,
         memoryService,
         artifactService,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       const evalClient = new HttpClient(evalServer.url);
@@ -4988,6 +5653,497 @@ describe('AdkWebServer', () => {
       );
       expect(devMetricsInfoRes.status).toBe(200);
       expect(devMetricsInfoRes.data).toEqual({metricsInfo: expectedMetrics});
+
+      const appMetricsInfoRes = await client.get<ListMetricsInfoResponse>(
+        '/apps/testApp/metrics-info',
+      );
+      expect(appMetricsInfoRes.status).toBe(200);
+      expect(appMetricsInfoRes.data).toEqual({metricsInfo: expectedMetrics});
+    });
+
+    it.each(['/apps/testApp', '/dev/apps/testApp'])(
+      'creates, lists, updates, runs, and fetches eval sets and results via hyphenated routes under %s',
+      async (prefix) => {
+        const tempAgentsDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'adk-eval-hyphenated-test-'),
+        );
+        const evalServer = new AdkApiServer({
+          agentsDir: tempAgentsDir,
+          agentLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+          enableDevRoutes: true,
+        });
+        await evalServer.start();
+        const evalClient = new HttpClient(evalServer.url);
+
+        try {
+          const createCamel = await evalClient.post<EvalSet>(
+            `${prefix}/eval-sets`,
+            {evalSet: {evalSetId: 'setOne', evalCases: []}},
+          );
+          expect(createCamel.status).toBe(200);
+          expect(createCamel.data).toMatchObject({
+            evalSetId: 'setOne',
+            evalCases: [],
+          });
+
+          const createSnake = await evalClient.post<EvalSet>(
+            `${prefix}/eval-sets`,
+            {eval_set: {eval_set_id: 'setTwo', eval_cases: []}},
+          );
+          expect(createSnake.status).toBe(200);
+          expect(createSnake.data).toMatchObject({
+            evalSetId: 'setTwo',
+            evalCases: [],
+          });
+
+          await expect(
+            evalClient.post(`${prefix}/eval-sets`, {
+              evalSet: {evalSetId: 'setOne', evalCases: []},
+            }),
+          ).rejects.toMatchObject({response: {status: 400}});
+
+          for (const badBody of [
+            ['not-an-object'],
+            {},
+            {evalSet: {}},
+            {evalSet: {evalSetId: ''}},
+            {evalSet: {evalSetId: 123}},
+            {evalSet: {evalSetId: '../evil'}},
+            {evalSet: {evalSetId: 'invalid-id!'}},
+          ]) {
+            const badRes = await sendRawRequest(evalServer.url, {
+              method: 'POST',
+              rawPath: `${prefix}/eval-sets`,
+              body: badBody,
+            });
+            expect(badRes.status, JSON.stringify(badBody)).toBe(400);
+          }
+
+          const listSets = await evalClient.get<ListEvalSetsResponse>(
+            `${prefix}/eval-sets`,
+          );
+          expect(listSets.status).toBe(200);
+          expect(listSets.data).toEqual({evalSetIds: ['setOne', 'setTwo']});
+
+          for (const [sessId, evalId] of [
+            ['sessHyphen1', 'caseOne'],
+            ['sessHyphen2', 'caseTwo'],
+          ]) {
+            const sess = await sessionService.createSession({
+              appName: 'testApp',
+              userId: 'testUser',
+              sessionId: sessId,
+            });
+            await sessionService.appendEvent({
+              session: sess,
+              event: createEvent({
+                author: 'user',
+                content: {role: 'user', parts: [{text: 'Hi'}]},
+              }),
+            });
+            await sessionService.appendEvent({
+              session: sess,
+              event: createEvent({
+                author: 'testAgent',
+                content: {role: 'model', parts: [{text: 'Event 2'}]},
+              }),
+            });
+
+            const addRes = await evalClient.post(
+              `${prefix}/eval-sets/setOne/add-session`,
+              {
+                evalId,
+                sessionId: sessId,
+                userId: 'testUser',
+              },
+            );
+            expect(addRes.status).toBe(200);
+          }
+
+          const fetchedCase = await evalClient.get<EvalCase>(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+          );
+          expect(fetchedCase.status).toBe(200);
+          expect(fetchedCase.data?.evalId).toBe('caseOne');
+
+          const putRes = await evalClient.put(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+            {
+              evalId: 'caseOne',
+              conversation: fetchedCase.data?.conversation ?? [],
+              creationTimestamp: 42,
+            },
+          );
+          expect(putRes.status).toBe(200);
+
+          const updatedCase = await evalClient.get<EvalCase>(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+          );
+          expect(updatedCase.data?.creationTimestamp).toBe(42);
+
+          const putCamelNullId = await evalClient.put(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+            {
+              evalId: null,
+              conversation: fetchedCase.data?.conversation ?? [],
+              creationTimestamp: 43,
+            },
+          );
+          expect(putCamelNullId.status).toBe(200);
+
+          const putSnakeNullId = await evalClient.put(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+            {
+              eval_id: null,
+              conversation: fetchedCase.data?.conversation ?? [],
+              creationTimestamp: 44,
+            },
+          );
+          expect(putSnakeNullId.status).toBe(200);
+
+          const runPrimary = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              evalCaseIds: ['caseOne'],
+              evalMetrics: [
+                {metric_name: 'tool_trajectory_avg_score', threshold: 1.0},
+                {metric_name: 'response_match_score', threshold: 0.8},
+              ],
+            },
+          );
+          expect(runPrimary.status).toBe(200);
+          expect(runPrimary.data?.runEvalResults).toHaveLength(1);
+          expect(runPrimary.data?.runEvalResults[0]?.evalId).toBe('caseOne');
+          expect(runPrimary.data?.runEvalResults[0]?.finalEvalStatus).toBe(
+            EvalStatus.PASSED,
+          );
+
+          const runPrecedence = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              evalCaseIds: ['caseTwo'],
+              evalIds: ['caseOne'],
+              evalMetrics: [],
+            },
+          );
+          expect(runPrecedence.status).toBe(200);
+          expect(
+            runPrecedence.data?.runEvalResults.map((r) => r.evalId),
+          ).toEqual(['caseTwo']);
+
+          const runFallback = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              evalCaseIds: [],
+              evalIds: ['caseOne'],
+              evalMetrics: [],
+            },
+          );
+          expect(runFallback.status).toBe(200);
+          expect(runFallback.data?.runEvalResults.map((r) => r.evalId)).toEqual(
+            ['caseOne'],
+          );
+
+          for (const nullOptionalBody of [
+            {evalCaseIds: ['caseOne'], evalIds: null, evalMetrics: null},
+            {eval_case_ids: ['caseOne'], eval_ids: null, eval_metrics: null},
+            {evalCaseIds: null, evalIds: ['caseOne'], evalMetrics: null},
+            {eval_case_ids: null, eval_ids: ['caseOne'], eval_metrics: null},
+          ]) {
+            const nullFieldRes = await evalClient.post<RunEvalResponse>(
+              `${prefix}/eval-sets/setOne/run`,
+              nullOptionalBody,
+            );
+            expect(nullFieldRes.status).toBe(200);
+            expect(
+              nullFieldRes.data?.runEvalResults.map((r) => r.evalId),
+            ).toEqual(['caseOne']);
+          }
+
+          for (const badRunBody of [
+            ['not-an-object'],
+            {evalCaseIds: 'caseOne'},
+            {evalCaseIds: [123]},
+            {evalIds: 'caseOne'},
+            {evalMetrics: 'bad'},
+          ]) {
+            const badRunRes = await sendRawRequest(evalServer.url, {
+              method: 'POST',
+              rawPath: `${prefix}/eval-sets/setOne/run`,
+              body: badRunBody,
+            });
+            expect(badRunRes.status, JSON.stringify(badRunBody)).toBe(400);
+          }
+
+          const listResults = await evalClient.get<ListEvalResultsResponse>(
+            `${prefix}/eval-results`,
+          );
+          expect(listResults.status).toBe(200);
+          expect(listResults.data?.evalResultIds).toHaveLength(7);
+
+          const firstResultId = listResults.data?.evalResultIds[0];
+          expect(firstResultId).toBeDefined();
+          if (firstResultId) {
+            const fetchedResult = await evalClient.get<EvalSetResult>(
+              `${prefix}/eval-results/${firstResultId}`,
+            );
+            expect(fetchedResult.status).toBe(200);
+            expect(fetchedResult.data?.evalSetResultId).toBe(firstResultId);
+            expect(fetchedResult.data?.evalSetId).toBe('setOne');
+          }
+
+          const deleteRes = await evalClient.delete(
+            `${prefix}/eval-sets/setOne/eval-cases/caseOne`,
+          );
+          expect(deleteRes.status).toBe(200);
+          await expect(
+            evalClient.get(`${prefix}/eval-sets/setOne/eval-cases/caseOne`),
+          ).rejects.toMatchObject({response: {status: 404}});
+        } finally {
+          await evalServer.stop();
+          fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it.each(['/apps/testApp', '/dev/apps/testApp'])(
+      'evaluates bundled web UI run payload with snake_case keys and camelCase metricName at %s/eval-sets/setOne/run',
+      async (prefix) => {
+        const tempAgentsDir = fs.mkdtempSync(
+          path.join(os.tmpdir(), 'adk-eval-webui-payload-test-'),
+        );
+        const evalServer = new AdkApiServer({
+          agentsDir: tempAgentsDir,
+          agentLoader,
+          sessionService,
+          memoryService,
+          artifactService,
+          enableDevRoutes: true,
+        });
+        await evalServer.start();
+        const evalClient = new HttpClient(evalServer.url);
+
+        try {
+          const createRes = await evalClient.post<EvalSet>(
+            `${prefix}/eval-sets`,
+            {eval_set: {eval_set_id: 'setOne', eval_cases: []}},
+          );
+          expect(createRes.status).toBe(200);
+
+          const sess = await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'sessWebUi',
+          });
+          await sessionService.appendEvent({
+            session: sess,
+            event: createEvent({
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'Hi'}]},
+            }),
+          });
+          await sessionService.appendEvent({
+            session: sess,
+            event: createEvent({
+              author: 'testAgent',
+              content: {role: 'model', parts: [{text: 'Event 2'}]},
+            }),
+          });
+
+          const addRes = await evalClient.post(
+            `${prefix}/eval-sets/setOne/add-session`,
+            {
+              evalId: 'caseOne',
+              sessionId: 'sessWebUi',
+              userId: 'testUser',
+            },
+          );
+          expect(addRes.status).toBe(200);
+
+          const runRes = await evalClient.post<RunEvalResponse>(
+            `${prefix}/eval-sets/setOne/run`,
+            {
+              eval_case_ids: ['caseOne'],
+              eval_metrics: [
+                {metricName: 'response_match_score', threshold: 0.8},
+              ],
+            },
+          );
+          expect(runRes.status).toBe(200);
+          expect(runRes.data?.runEvalResults).toHaveLength(1);
+          expect(runRes.data?.runEvalResults[0]?.evalId).toBe('caseOne');
+          expect(runRes.data?.runEvalResults[0]?.finalEvalStatus).toBe(
+            EvalStatus.PASSED,
+          );
+          expect(
+            runRes.data?.runEvalResults[0]?.overallEvalMetricResults,
+          ).toEqual([
+            expect.objectContaining({
+              metric_name: 'response_match_score',
+              threshold: 0.8,
+              score: 1,
+              eval_status: EvalStatus.PASSED,
+            }),
+          ]);
+        } finally {
+          await evalServer.stop();
+          fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it('rejects malformed evalMetrics entries and non-finite thresholds from direct callers with 400', async () => {
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-eval-metrics-validation-test-'),
+      );
+      const evalServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+      });
+      await evalServer.start();
+      let injectedBody: unknown;
+      const parentApp = express();
+      parentApp.use((req, _res, next) => {
+        req.body = injectedBody;
+        next();
+      });
+      parentApp.use(evalServer.app);
+      const wrapperServer = http.createServer(parentApp);
+      await new Promise<void>((resolve) => {
+        wrapperServer.listen(0, '127.0.0.1', resolve);
+      });
+      const address = wrapperServer.address();
+      if (!address || typeof address === 'string') {
+        throw new Error('Expected ephemeral TCP port for test wrapper.');
+      }
+      const wrapperUrl = `http://127.0.0.1:${address.port}`;
+
+      try {
+        const evalSetsManager = new LocalEvalSetsManager(tempAgentsDir);
+        evalSetsManager.createEvalSet('testApp', 'setOne');
+        evalSetsManager.addEvalCase('testApp', 'setOne', {
+          evalId: 'caseOne',
+          conversation: [
+            {
+              userContent: {role: 'user', parts: [{text: 'Hi'}]},
+              finalResponse: {role: 'model', parts: [{text: 'Event 2'}]},
+            },
+          ],
+        });
+
+        for (const invalidBody of [
+          {evalMetrics: ['not-an-object']},
+          {evalMetrics: [{metricName: 123, threshold: 0.8}]},
+          {
+            evalMetrics: [
+              {
+                metric_name: 123,
+                metricName: 'response_match_score',
+                threshold: 0.8,
+              },
+            ],
+          },
+          {
+            evalMetrics: [
+              {metricName: 'response_match_score', threshold: '0.8'},
+            ],
+          },
+          {
+            eval_case_ids: ['caseOne'],
+            eval_metrics: [
+              {metricName: 'response_match_score', threshold: Number.NaN},
+            ],
+          },
+          {
+            eval_case_ids: ['caseOne'],
+            eval_metrics: [
+              {
+                metricName: 'response_match_score',
+                threshold: Number.POSITIVE_INFINITY,
+              },
+            ],
+          },
+          {
+            eval_case_ids: ['caseOne'],
+            eval_metrics: [
+              {
+                metricName: 'response_match_score',
+                threshold: Number.NEGATIVE_INFINITY,
+              },
+            ],
+          },
+        ]) {
+          injectedBody = invalidBody;
+          const res = await sendRawRequest(wrapperUrl, {
+            method: 'POST',
+            rawPath: '/apps/testApp/eval-sets/setOne/run',
+          });
+          expect(res.status).toBe(400);
+          expect(JSON.parse(res.body).error).toContain('Invalid evalMetrics');
+        }
+
+        injectedBody = {
+          eval_case_ids: ['caseOne'],
+          eval_metrics: [{metricName: 'response_match_score', threshold: 0.8}],
+        };
+        const okRes = await sendRawRequest(wrapperUrl, {
+          method: 'POST',
+          rawPath: '/apps/testApp/eval-sets/setOne/run',
+        });
+        expect(okRes.status).toBe(200);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          wrapperServer.close((err) => (err ? reject(err) : resolve()));
+        });
+        await evalServer.stop();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
+
+    it('returns empty evalSetIds on GET /apps/:appName/eval-sets when storage raises NotFoundError', async () => {
+      const listSpy = vi
+        .spyOn(LocalEvalSetsManager.prototype, 'listEvalSets')
+        .mockImplementation(() => {
+          throw new NotFoundError('No eval sets directory.');
+        });
+      try {
+        const res = await client.get<ListEvalSetsResponse>(
+          '/apps/testApp/eval-sets',
+        );
+        expect(res.status).toBe(200);
+        expect(res.data).toEqual({evalSetIds: []});
+      } finally {
+        listSpy.mockRestore();
+      }
+    });
+
+    it('returns 400 when listing hyphenated eval results fails with InputValidationError', async () => {
+      const listSpy = vi
+        .spyOn(LocalEvalSetResultsManager.prototype, 'listEvalSetResults')
+        .mockImplementation(() => {
+          throw new InputValidationError('Invalid appName');
+        });
+      try {
+        await expect(
+          client.get('/apps/testApp/eval-results'),
+        ).rejects.toMatchObject({
+          response: {status: 400, data: {error: 'Invalid appName'}},
+        });
+        await expect(
+          client.get('/dev/apps/testApp/eval-results'),
+        ).rejects.toMatchObject({
+          response: {status: 400, data: {error: 'Invalid appName'}},
+        });
+      } finally {
+        listSpy.mockRestore();
+      }
     });
 
     it('does not load the .env file of an app that the loader does not know', async () => {
@@ -5050,6 +6206,7 @@ describe('AdkWebServer', () => {
         sessionService,
         memoryService,
         artifactService,
+        enableDevRoutes: true,
       });
       await evalServer.start();
       const evalClient = new HttpClient(evalServer.url);
@@ -5066,6 +6223,41 @@ describe('AdkWebServer', () => {
       } finally {
         listSpy.mockRestore();
         await evalServer.stop();
+      }
+    });
+    it('returns 404 for debug, dev, and eval routes when enableDevRoutes is false', async () => {
+      const prodServer = new AdkApiServer({
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: false,
+      });
+      await prodServer.start();
+      try {
+        const disabledRoutes: Array<{method: 'GET' | 'POST'; path: string}> = [
+          {method: 'GET', path: '/debug/trace/event1'},
+          {method: 'GET', path: '/debug/trace/session/sess1'},
+          {method: 'GET', path: '/dev/apps/testApp/build_graph'},
+          {method: 'GET', path: '/dev/apps/testApp/build_graph_image'},
+          {
+            method: 'GET',
+            path: '/apps/testApp/users/u1/sessions/s1/events/e1/graph',
+          },
+          {method: 'GET', path: '/apps/testApp/eval_sets'},
+          {method: 'POST', path: '/apps/testApp/eval_sets/set_one'},
+          {method: 'GET', path: '/apps/testApp/eval_results'},
+          {method: 'GET', path: '/apps/testApp/eval_metrics'},
+          {method: 'GET', path: '/dev/apps/testApp/metrics-info'},
+        ];
+        for (const route of disabledRoutes) {
+          const res = await fetch(`${prodServer.url}${route.path}`, {
+            method: route.method,
+          });
+          expect(res.status, `${route.method} ${route.path}`).toBe(404);
+        }
+      } finally {
+        await prodServer.stop();
       }
     });
   });
@@ -5203,11 +6395,13 @@ describe('AdkApiServer path validation', () => {
       sessionService,
       memoryService: new InMemoryMemoryService(),
       artifactService: new InMemoryArtifactService(),
+      enableDevRoutes: true,
     });
     await server.start();
   }
 
   beforeEach(async () => {
+    vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
     delete process.env[AGENT_SECRET_KEY];
     delete process.env[OUTSIDE_SECRET_KEY];
     rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-path-validation-'));
@@ -5236,6 +6430,7 @@ describe('AdkApiServer path validation', () => {
     fs.rmSync(rootDir, {recursive: true, force: true});
     delete process.env[AGENT_SECRET_KEY];
     delete process.env[OUTSIDE_SECRET_KEY];
+    vi.unstubAllEnvs();
   });
 
   describe('eval set routes', () => {
@@ -5345,6 +6540,38 @@ describe('AdkApiServer path validation', () => {
 
         expect(response.status).toBe(400);
         expect(JSON.parse(response.body).error).toMatch(/appName/);
+      },
+    );
+
+    it.each(invalidAppNames)(
+      'returns 400 from GET /apps/:appName/metrics-info for appName %s',
+      async (appName) => {
+        const response = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/${appName}/metrics-info`,
+        });
+
+        expect(response.status).toBe(400);
+        expect(JSON.parse(response.body).error).toMatch(/appName/);
+      },
+    );
+
+    it.each(invalidAppNames)(
+      'returns 400 from hyphenated eval-sets routes for appName %s',
+      async (appName) => {
+        for (const req of [
+          {method: 'GET', rawPath: `/apps/${appName}/eval-sets`},
+          {method: 'GET', rawPath: `/dev/apps/${appName}/eval-sets`},
+          {
+            method: 'POST',
+            rawPath: `/apps/${appName}/eval-sets`,
+            body: {evalSet: {evalSetId: 'set_one', evalCases: []}},
+          },
+        ]) {
+          const response = await sendRawRequest(server.url, req);
+          expect(response.status, `${req.method} ${req.rawPath}`).toBe(400);
+          expect(JSON.parse(response.body).error).toMatch(/appName/);
+        }
       },
     );
 
@@ -5477,19 +6704,43 @@ describe('AdkApiServer path validation', () => {
       expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
     });
 
-    it('/run_live closes with 1008 for a traversal appName and loads no .env', async () => {
+    it('/run_live rejects a traversal appName with 400 before upgrade and loads no .env', async () => {
       await sessionService.createSession({
         appName: '../outside_secret',
         userId: 'user_1',
         sessionId: 'session_1',
       });
 
-      const code = await getRunLiveCloseCode(
-        server.url,
-        'app_name=../outside_secret&user_id=user_1&session_id=session_1',
+      const target = new URL(
+        `${server.url}/run_live?app_name=../outside_secret&user_id=user_1&session_id=session_1`,
       );
+      const status = await new Promise<number>((resolve, reject) => {
+        const req = http.request({
+          host: target.hostname,
+          port: target.port,
+          path: `${target.pathname}${target.search}`,
+          method: 'GET',
+          headers: {
+            Connection: 'Upgrade',
+            Upgrade: 'websocket',
+            'Sec-WebSocket-Key':
+              Buffer.from('1234567890123456').toString('base64'),
+            'Sec-WebSocket-Version': '13',
+          },
+        });
+        req.on('upgrade', (_res, socket) => {
+          socket.destroy();
+          reject(new Error('Expected 400 rejection before 101 upgrade.'));
+        });
+        req.on('response', (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        });
+        req.on('error', reject);
+        req.end();
+      });
 
-      expect(code).toBe(1008);
+      expect(status).toBe(400);
       expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
     });
 
@@ -5525,6 +6776,22 @@ describe('AdkApiServer path validation', () => {
       expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
     });
 
+    it('hyphenated eval run returns 400 for a traversal appName and loads no .env', async () => {
+      fs.writeFileSync(
+        path.join(rootDir, 'outside_secret', 'set_one.evalset.json'),
+        '[]',
+      );
+
+      const response = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/apps/..%2Foutside_secret/eval-sets/set_one/run',
+        body: {},
+      });
+
+      expect(response.status).toBe(400);
+      expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
+    });
+
     it('run_eval returns 500 for an unknown appName and loads no .env', async () => {
       fs.mkdirSync(path.join(agentsDir, 'ghost'));
       fs.writeFileSync(
@@ -5535,6 +6802,23 @@ describe('AdkApiServer path validation', () => {
       const response = await sendRawRequest(server.url, {
         method: 'POST',
         rawPath: '/apps/ghost/eval_sets/set_one/run_eval',
+        body: {},
+      });
+
+      expect(response.status).toBe(500);
+      expect(process.env[OUTSIDE_SECRET_KEY]).toBeUndefined();
+    });
+
+    it('hyphenated eval run returns 500 for an unknown appName and loads no .env', async () => {
+      fs.mkdirSync(path.join(agentsDir, 'ghost'));
+      fs.writeFileSync(
+        path.join(agentsDir, 'ghost', 'set_one.evalset.json'),
+        '[]',
+      );
+
+      const response = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/apps/ghost/eval-sets/set_one/run',
         body: {},
       });
 
@@ -5609,6 +6893,7 @@ describe('AdkApiServer path validation', () => {
           sessionService,
           memoryService: new InMemoryMemoryService(),
           artifactService: new InMemoryArtifactService(),
+          enableDevRoutes: true,
         });
         await server.start();
       });
@@ -5787,6 +7072,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
     const serverOptions: ServerOptions = {
       agentLoader: customLoader,
       sessionService,
+      enableDevRoutes: true,
     };
     const apiServer = new AdkApiServer(serverOptions);
     await apiServer.start();
@@ -6125,6 +7411,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
       agentsDir: tempDir,
       agentLoader: customLoader,
       sessionService,
+      enableDevRoutes: true,
     });
     await apiServer.start();
     const client = new HttpClient(apiServer.url);
@@ -6274,6 +7561,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
         bundle: false,
         minify: false,
       },
+      enableDevRoutes: true,
     });
     await apiServer.start();
     const client = new HttpClient(apiServer.url);
@@ -6299,5 +7587,904 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
     } finally {
       await apiServer.stop();
     }
+  });
+});
+
+describe('AdkApiServer HTTP path-segment validation', () => {
+  let server: AdkApiServer;
+  let sessionService: InMemorySessionService;
+  let artifactService: InMemoryArtifactService;
+  let evalSetsManager: LocalEvalSetsManager;
+  let evalSetResultsManager: LocalEvalSetResultsManager;
+  let agentLoader: MapAgentLoader;
+  let tempDir: string;
+
+  beforeEach(async () => {
+    vi.stubEnv(AUTH_TOKEN_ENV_VAR, undefined);
+    tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-path-validation-test-'),
+    );
+    sessionService = new InMemorySessionService();
+    artifactService = new InMemoryArtifactService();
+    evalSetsManager = new LocalEvalSetsManager(tempDir);
+    evalSetResultsManager = new LocalEvalSetResultsManager(tempDir);
+    agentLoader = new MapAgentLoader(
+      new Map<string, adk.RunnableRoot | App>([
+        ['validApp', new ReplyAgent('validAgent', 'ok')],
+      ]),
+    );
+    server = new AdkApiServer({
+      agentsDir: tempDir,
+      agentLoader,
+      sessionService,
+      artifactService,
+      evalSetsManager,
+      evalSetResultsManager,
+      enableDevRoutes: true,
+    });
+    await server.start();
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await server.stop();
+    fs.rmSync(tempDir, {recursive: true, force: true});
+    vi.unstubAllEnvs();
+  });
+
+  describe('session CRUD', () => {
+    const encodedInvalidSegments = [
+      '..',
+      '.',
+      '..%2Fevil',
+      'a%5Cb',
+      'C%3Aevil',
+      'bad%00id',
+      '%20..%20',
+      '%20.%20',
+      '%20%20%20',
+      '%20C%3Aevil%20',
+    ];
+
+    it.each(encodedInvalidSegments)(
+      'rejects invalid path segment %s across session GET/POST/DELETE without calling sessionService',
+      async (bad) => {
+        const getSpy = vi.spyOn(sessionService, 'getSession');
+        const listSpy = vi.spyOn(sessionService, 'listSessions');
+        const createSpy = vi.spyOn(sessionService, 'createSession');
+        const deleteSpy = vi.spyOn(sessionService, 'deleteSession');
+
+        const cases: Array<{method: string; rawPath: string; body?: unknown}> =
+          [
+            {
+              method: 'GET',
+              rawPath: `/apps/${bad}/users/u1/sessions/s1`,
+            },
+            {
+              method: 'GET',
+              rawPath: `/apps/validApp/users/${bad}/sessions/s1`,
+            },
+            {
+              method: 'GET',
+              rawPath: `/apps/validApp/users/u1/sessions/${bad}`,
+            },
+            {
+              method: 'GET',
+              rawPath: `/apps/${bad}/users/u1/sessions`,
+            },
+            {
+              method: 'GET',
+              rawPath: `/apps/validApp/users/${bad}/sessions`,
+            },
+            {
+              method: 'POST',
+              rawPath: `/apps/validApp/users/u1/sessions/${bad}`,
+              body: {},
+            },
+            {
+              method: 'DELETE',
+              rawPath: `/apps/validApp/users/u1/sessions/${bad}`,
+            },
+          ];
+
+        for (const req of cases) {
+          const res = await sendRawRequest(server.url, req);
+          expect(res.status, `${req.method} ${req.rawPath}`).toBe(400);
+          expect(JSON.parse(res.body)).toMatchObject({
+            error: expect.any(String),
+          });
+        }
+
+        expect(getSpy).not.toHaveBeenCalled();
+        expect(listSpy).not.toHaveBeenCalled();
+        expect(createSpy).not.toHaveBeenCalled();
+        expect(deleteSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects whitespace-padded traversal sessionId on POST .../sessions/:sessionId', async () => {
+      const getSpy = vi.spyOn(sessionService, 'getSession');
+      const createSpy = vi.spyOn(sessionService, 'createSession');
+
+      for (const rawSegment of ['%20..%20', '%20.%20']) {
+        const res = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: `/apps/validApp/users/u1/sessions/${rawSegment}`,
+          body: {},
+        });
+        expect(res.status).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.stringMatching(/sessionId/),
+        });
+      }
+
+      expect(getSpy).not.toHaveBeenCalled();
+      expect(createSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      '..',
+      '.',
+      '../evil',
+      'a\\b',
+      'C:evil',
+      'bad\x00id',
+      ' .. ',
+      ' . ',
+      ' C:evil ',
+    ])(
+      'rejects invalid body sessionId %j on POST .../sessions',
+      async (sessionId) => {
+        const getSpy = vi.spyOn(sessionService, 'getSession');
+        const createSpy = vi.spyOn(sessionService, 'createSession');
+
+        const res = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: '/apps/validApp/users/u1/sessions',
+          body: {sessionId},
+        });
+        expect(res.status).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.stringMatching(/sessionId/),
+        });
+
+        expect(getSpy).not.toHaveBeenCalled();
+        expect(createSpy).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('artifact CRUD', () => {
+    it('allows user:-prefixed artifactName and version 0', async () => {
+      await artifactService.saveArtifact({
+        appName: 'validApp',
+        userId: 'u1',
+        sessionId: 's1',
+        filename: 'user:doc.txt',
+        artifact: {text: 'hello-user-artifact'},
+      });
+
+      const byQuery = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath:
+          '/apps/validApp/users/u1/sessions/s1/artifacts/user%3Adoc.txt?version=0',
+      });
+      expect(byQuery.status).toBe(200);
+      expect(JSON.parse(byQuery.body)).toEqual({text: 'hello-user-artifact'});
+
+      const byPath = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath:
+          '/apps/validApp/users/u1/sessions/s1/artifacts/user%3Adoc.txt/versions/0',
+      });
+      expect(byPath.status).toBe(200);
+      expect(JSON.parse(byPath.body)).toEqual({text: 'hello-user-artifact'});
+    });
+
+    it.each([
+      {filename: 'reports/q1.txt', encoded: 'reports%2Fq1.txt'},
+      {filename: 'user:dir/file.txt', encoded: 'user%3Adir%2Ffile.txt'},
+    ])(
+      'allows nested artifactName $filename across GET, versions, and DELETE',
+      async ({filename, encoded}) => {
+        await artifactService.saveArtifact({
+          appName: 'validApp',
+          userId: 'u1',
+          sessionId: 's1',
+          filename,
+          artifact: {text: `content-for-${filename}`},
+        });
+
+        const getRes = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${encoded}`,
+        });
+        expect(getRes.status).toBe(200);
+        expect(JSON.parse(getRes.body)).toEqual({
+          text: `content-for-${filename}`,
+        });
+
+        const versionsRes = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${encoded}/versions`,
+        });
+        expect(versionsRes.status).toBe(200);
+        expect(JSON.parse(versionsRes.body)).toEqual([0]);
+
+        const versionRes = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${encoded}/versions/0`,
+        });
+        expect(versionRes.status).toBe(200);
+        expect(JSON.parse(versionRes.body)).toEqual({
+          text: `content-for-${filename}`,
+        });
+
+        const deleteRes = await sendRawRequest(server.url, {
+          method: 'DELETE',
+          rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${encoded}`,
+        });
+        expect(deleteRes.status).toBe(204);
+      },
+    );
+
+    it.each([
+      'user%3A',
+      'user%3A%20%20%20',
+      'user%3A.',
+      'user%3A..',
+      'user%3A%20..%20',
+      'user%3A%20doc.txt',
+      '%20user%3A..',
+      '%20user%3Adoc.txt',
+      'user%3Auser%3A..',
+      'user%3Auser%3Adoc.txt',
+      'user%3A%2Fa',
+      'user%3A%5Ca',
+      'user%3AC%3Aevil',
+      'user%3Aa%00b',
+      '..',
+      '.',
+      '..%2Fsecret',
+      'reports%2F..%2Fsecret',
+      'reports%2F.%2Fq1.txt',
+      '%2Freports%2Fq1.txt',
+      'reports%2F',
+      'reports%2F%2Fq1.txt',
+      'reports%2F%20..%20%2Fq1.txt',
+      'reports%2FC%3Aevil',
+      'a%5Cb',
+      '%20..%20',
+      '%20%20%20',
+    ])(
+      'rejects invalid artifactName %s without calling artifactService',
+      async (badArtifact) => {
+        const loadSpy = vi.spyOn(artifactService, 'loadArtifact');
+        const versionsSpy = vi.spyOn(artifactService, 'listVersions');
+        const deleteSpy = vi.spyOn(artifactService, 'deleteArtifact');
+
+        const requests = [
+          {
+            method: 'GET',
+            rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${badArtifact}`,
+          },
+          {
+            method: 'GET',
+            rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${badArtifact}/versions`,
+          },
+          {
+            method: 'GET',
+            rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${badArtifact}/versions/0`,
+          },
+          {
+            method: 'DELETE',
+            rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/${badArtifact}`,
+          },
+        ];
+
+        for (const req of requests) {
+          const res = await sendRawRequest(server.url, req);
+          expect(res.status, `${req.method} ${req.rawPath}`).toBe(400);
+          expect(JSON.parse(res.body)).toMatchObject({
+            error: expect.stringMatching(/artifactName/),
+          });
+        }
+
+        expect(loadSpy).not.toHaveBeenCalled();
+        expect(versionsSpy).not.toHaveBeenCalled();
+        expect(deleteSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['-1', '1.5', '1abc', 'abc', '9007199254740992'])(
+      'rejects invalid version %s in versionId path and ?version query without calling artifactService',
+      async (badVersion) => {
+        const loadSpy = vi.spyOn(artifactService, 'loadArtifact');
+
+        const pathRes = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/doc.txt/versions/${badVersion}`,
+        });
+        expect(pathRes.status).toBe(400);
+        expect(JSON.parse(pathRes.body)).toMatchObject({
+          error: expect.stringMatching(/versionId/),
+        });
+
+        const queryRes = await sendRawRequest(server.url, {
+          method: 'GET',
+          rawPath: `/apps/validApp/users/u1/sessions/s1/artifacts/doc.txt?version=${badVersion}`,
+        });
+        expect(queryRes.status).toBe(400);
+        expect(JSON.parse(queryRes.body)).toMatchObject({
+          error: expect.stringMatching(/version/),
+        });
+
+        expect(loadSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects duplicate ?version query parameters without calling artifactService', async () => {
+      const loadSpy = vi.spyOn(artifactService, 'loadArtifact');
+
+      const res = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath:
+          '/apps/validApp/users/u1/sessions/s1/artifacts/doc.txt?version=1&version=2',
+      });
+      expect(res.status).toBe(400);
+      expect(JSON.parse(res.body)).toMatchObject({
+        error: expect.stringMatching(/version/),
+      });
+      expect(loadSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('eval routes', () => {
+    it('rejects traversal evalCaseId, evalResultId, and appName on eval routes before managers', async () => {
+      const getEvalCaseSpy = vi.spyOn(evalSetsManager, 'getEvalCase');
+      const updateEvalCaseSpy = vi.spyOn(evalSetsManager, 'updateEvalCase');
+      const deleteEvalCaseSpy = vi.spyOn(evalSetsManager, 'deleteEvalCase');
+      const getEvalResultSpy = vi.spyOn(
+        evalSetResultsManager,
+        'getEvalSetResult',
+      );
+      const listEvalResultsSpy = vi.spyOn(
+        evalSetResultsManager,
+        'listEvalSetResults',
+      );
+
+      const requests: Array<{method: string; rawPath: string; body?: unknown}> =
+        [
+          {
+            method: 'GET',
+            rawPath: '/apps/validApp/eval_sets/setOne/evals/..%2Fevil',
+          },
+          {
+            method: 'PUT',
+            rawPath: '/apps/validApp/eval_sets/setOne/evals/..%2Fevil',
+            body: {conversation: []},
+          },
+          {
+            method: 'DELETE',
+            rawPath: '/apps/validApp/eval_sets/setOne/evals/..%2Fevil',
+          },
+          {
+            method: 'GET',
+            rawPath: '/apps/validApp/eval_results/..%2Fevil',
+          },
+          {
+            method: 'GET',
+            rawPath: '/apps/..%2Fevil/eval_results',
+          },
+        ];
+
+      for (const req of requests) {
+        const res = await sendRawRequest(server.url, req);
+        expect(res.status, `${req.method} ${req.rawPath}`).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      expect(getEvalCaseSpy).not.toHaveBeenCalled();
+      expect(updateEvalCaseSpy).not.toHaveBeenCalled();
+      expect(deleteEvalCaseSpy).not.toHaveBeenCalled();
+      expect(getEvalResultSpy).not.toHaveBeenCalled();
+      expect(listEvalResultsSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects traversal params on hyphenated eval routes before managers', async () => {
+      const getEvalCaseSpy = vi.spyOn(evalSetsManager, 'getEvalCase');
+      const updateEvalCaseSpy = vi.spyOn(evalSetsManager, 'updateEvalCase');
+      const deleteEvalCaseSpy = vi.spyOn(evalSetsManager, 'deleteEvalCase');
+      const getEvalResultSpy = vi.spyOn(
+        evalSetResultsManager,
+        'getEvalSetResult',
+      );
+      const listEvalResultsSpy = vi.spyOn(
+        evalSetResultsManager,
+        'listEvalSetResults',
+      );
+
+      const requests: Array<{method: string; rawPath: string; body?: unknown}> =
+        [
+          {
+            method: 'GET',
+            rawPath: '/apps/validApp/eval-sets/setOne/eval-cases/..%2Fevil',
+          },
+          {
+            method: 'PUT',
+            rawPath: '/apps/validApp/eval-sets/setOne/eval-cases/..%2Fevil',
+            body: {conversation: []},
+          },
+          {
+            method: 'DELETE',
+            rawPath: '/apps/validApp/eval-sets/setOne/eval-cases/..%2Fevil',
+          },
+          {
+            method: 'GET',
+            rawPath: '/apps/validApp/eval-results/..%2Fevil',
+          },
+          {
+            method: 'GET',
+            rawPath: '/apps/..%2Fevil/eval-results',
+          },
+        ];
+
+      for (const req of requests) {
+        const res = await sendRawRequest(server.url, req);
+        expect(res.status, `${req.method} ${req.rawPath}`).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      expect(getEvalCaseSpy).not.toHaveBeenCalled();
+      expect(updateEvalCaseSpy).not.toHaveBeenCalled();
+      expect(deleteEvalCaseSpy).not.toHaveBeenCalled();
+      expect(getEvalResultSpy).not.toHaveBeenCalled();
+      expect(listEvalResultsSpy).not.toHaveBeenCalled();
+    });
+
+    it('maps downstream InputValidationError to 400 and NotFoundError to 404 on eval routes', async () => {
+      vi.spyOn(evalSetsManager, 'getEvalCase').mockRejectedValueOnce(
+        new InputValidationError('invalid eval case'),
+      );
+      const getCaseErrRes = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath: '/apps/validApp/eval_sets/setOne/evals/caseOne',
+      });
+      expect(getCaseErrRes.status).toBe(400);
+
+      vi.spyOn(evalSetsManager, 'deleteEvalCase').mockRejectedValueOnce(
+        new InputValidationError('invalid delete eval case'),
+      );
+      const deleteCaseErrRes = await sendRawRequest(server.url, {
+        method: 'DELETE',
+        rawPath: '/apps/validApp/eval_sets/setOne/evals/caseOne',
+      });
+      expect(deleteCaseErrRes.status).toBe(400);
+
+      vi.spyOn(evalSetResultsManager, 'getEvalSetResult').mockRejectedValueOnce(
+        new InputValidationError('invalid eval result'),
+      );
+      const getResultErrRes = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath: '/apps/validApp/eval_results/resultOne',
+      });
+      expect(getResultErrRes.status).toBe(400);
+
+      vi.spyOn(
+        evalSetResultsManager,
+        'listEvalSetResults',
+      ).mockRejectedValueOnce(
+        new InputValidationError('invalid eval results list'),
+      );
+      const listResultsErrRes = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath: '/apps/validApp/eval_results',
+      });
+      expect(listResultsErrRes.status).toBe(400);
+
+      vi.spyOn(evalSetResultsManager, 'getEvalSetResult').mockRejectedValueOnce(
+        new NotFoundError('missing result'),
+      );
+      const missingResultRes = await sendRawRequest(server.url, {
+        method: 'GET',
+        rawPath: '/apps/validApp/eval_results/resultOne',
+      });
+      expect(missingResultRes.status).toBe(404);
+    });
+
+    it('validates evalId, sessionId, userId, and body shape in POST .../add_session before manager or session lookup', async () => {
+      const getEvalSetSpy = vi.spyOn(evalSetsManager, 'getEvalSet');
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+
+      const invalidBodies: unknown[] = [
+        ['not-an-object'],
+        {evalId: '../bad', sessionId: 's1', userId: 'u1'},
+        {evalId: 'caseOne', sessionId: '../bad', userId: 'u1'},
+        {evalId: 'caseOne', sessionId: 's1', userId: '../bad'},
+        {evalId: ' .. ', sessionId: 's1', userId: 'u1'},
+        {evalId: 'caseOne', sessionId: '   ', userId: 'u1'},
+        {evalId: 'caseOne', sessionId: 's1', userId: ' .. '},
+        {evalId: '', sessionId: 's1', userId: 'u1'},
+        {evalId: 123, sessionId: 's1', userId: 'u1'},
+      ];
+
+      for (const body of invalidBodies) {
+        const res = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: '/apps/validApp/eval_sets/setOne/add_session',
+          body,
+        });
+        expect(res.status, JSON.stringify(body)).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      expect(getEvalSetSpy).not.toHaveBeenCalled();
+      expect(getSessionSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('trace and graph routes', () => {
+    it('rejects traversal params on trace and graph routes before service or loader calls', async () => {
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+      const getAgentFileSpy = vi.spyOn(agentLoader, 'getAgentFile');
+
+      const rawPaths = [
+        '/debug/trace/..%2Fevil',
+        '/dev/apps/..%2Fevil/debug/trace/eventOne',
+        '/dev/apps/validApp/debug/trace/..%2Fevil',
+        '/debug/trace/session/..%2Fevil',
+        '/dev/apps/..%2Fevil/debug/trace/session/sessOne',
+        '/dev/apps/validApp/debug/trace/session/..%2Fevil',
+        '/dev/apps/..%2Fevil/build_graph',
+        '/dev/apps/..%2Fevil/build_graph_image',
+        '/apps/..%2Fevil/users/u1/sessions/s1/events/e1/graph',
+        '/apps/validApp/users/..%2Fevil/sessions/s1/events/e1/graph',
+        '/apps/validApp/users/u1/sessions/..%2Fevil/events/e1/graph',
+        '/apps/validApp/users/u1/sessions/s1/events/..%2Fevil/graph',
+      ];
+
+      for (const rawPath of rawPaths) {
+        const res = await sendRawRequest(server.url, {method: 'GET', rawPath});
+        expect(res.status, rawPath).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      expect(getSessionSpy).not.toHaveBeenCalled();
+      expect(getAgentFileSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('run and reasoning_engine routes', () => {
+    const newMessage = {role: 'user', parts: [{text: 'hi'}]};
+
+    it('rejects invalid appName, userId, or sessionId on /run and /run_sse before session lookup', async () => {
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+      const getAgentFileSpy = vi.spyOn(agentLoader, 'getAgentFile');
+
+      const bodies = [
+        {appName: '../evil', userId: 'u1', sessionId: 's1', newMessage},
+        {appName: ' .. ', userId: 'u1', sessionId: 's1', newMessage},
+        {appName: '   ', userId: 'u1', sessionId: 's1', newMessage},
+        {appName: 'validApp', userId: '../evil', sessionId: 's1', newMessage},
+        {appName: 'validApp', userId: ' .. ', sessionId: 's1', newMessage},
+        {appName: 'validApp', userId: '   ', sessionId: 's1', newMessage},
+        {appName: 'validApp', userId: '', sessionId: 's1', newMessage},
+        {appName: 'validApp', userId: 'u1', sessionId: '../evil', newMessage},
+        {appName: 'validApp', userId: 'u1', sessionId: ' .. ', newMessage},
+        {appName: 'validApp', userId: 'u1', sessionId: '   ', newMessage},
+        {appName: 'validApp', userId: 'u1', sessionId: '..', newMessage},
+        {appName: 'validApp', userId: 'u1', sessionId: 42, newMessage},
+      ];
+
+      for (const endpoint of ['/run', '/run_sse']) {
+        for (const body of bodies) {
+          const res = await sendRawRequest(server.url, {
+            method: 'POST',
+            rawPath: endpoint,
+            body,
+          });
+          expect(res.status, `${endpoint} ${JSON.stringify(body)}`).toBe(400);
+          expect(JSON.parse(res.body)).toMatchObject({
+            error: expect.any(String),
+          });
+        }
+      }
+
+      expect(getSessionSpy).not.toHaveBeenCalled();
+      expect(getAgentFileSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid appName, userId, or sessionId on /api/reasoning_engine and /api/stream_reasoning_engine before session or loader calls', async () => {
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+      const createSessionSpy = vi.spyOn(sessionService, 'createSession');
+      const listSessionsSpy = vi.spyOn(sessionService, 'listSessions');
+      const deleteSessionSpy = vi.spyOn(sessionService, 'deleteSession');
+      const getOrCreateSpy = vi.spyOn(sessionService, 'getOrCreateSession');
+      const getAgentFileSpy = vi.spyOn(agentLoader, 'getAgentFile');
+
+      const reasoningEngineBodies = [
+        {input: {appName: '../evil', userId: 'u1', message: 'hi'}},
+        {input: {appName: '', userId: 'u1', message: 'hi'}},
+        {input: {appName: 'validApp', userId: '../evil', message: 'hi'}},
+        {input: {appName: 'validApp', userId: '', message: 'hi'}},
+        {
+          input: {
+            appName: 'validApp',
+            userId: 'u1',
+            sessionId: '../evil',
+            message: 'hi',
+          },
+        },
+        {
+          input: {
+            appName: 'validApp',
+            userId: 'u1',
+            sessionId: '',
+            message: 'hi',
+          },
+        },
+        {
+          class_method: 'create_session',
+          input: {app_name: 'validApp', user_id: '../evil'},
+        },
+        {
+          class_method: 'get_session',
+          input: {app_name: 'validApp', user_id: 'u1', session_id: '../evil'},
+        },
+        {
+          class_method: 'list_sessions',
+          input: {app_name: '../evil', user_id: 'u1'},
+        },
+        {
+          class_method: 'delete_session',
+          input: {app_name: 'validApp', user_id: 'u1', session_id: '..'},
+        },
+      ];
+
+      for (const body of reasoningEngineBodies) {
+        const res = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: '/api/reasoning_engine',
+          body,
+        });
+        expect(res.status, JSON.stringify(body)).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      const streamBodies = [
+        {
+          class_method: 'stream_query',
+          input: {app_name: '../evil', user_id: 'u1', message: 'hi'},
+        },
+        {
+          class_method: 'stream_query',
+          input: {app_name: 'validApp', user_id: '../evil', message: 'hi'},
+        },
+        {
+          class_method: 'stream_query',
+          input: {
+            app_name: 'validApp',
+            user_id: 'u1',
+            session_id: 'C:evil',
+            message: 'hi',
+          },
+        },
+      ];
+
+      for (const body of streamBodies) {
+        const res = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: '/api/stream_reasoning_engine',
+          body,
+        });
+        expect(res.status, JSON.stringify(body)).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+      }
+
+      expect(getSessionSpy).not.toHaveBeenCalled();
+      expect(createSessionSpy).not.toHaveBeenCalled();
+      expect(listSessionsSpy).not.toHaveBeenCalled();
+      expect(deleteSessionSpy).not.toHaveBeenCalled();
+      expect(getOrCreateSpy).not.toHaveBeenCalled();
+      expect(getAgentFileSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([' .. ', ' . ', '   ', ' C:evil '])(
+      'rejects whitespace-padded invalid session_id %j on /api/reasoning_engine and /api/stream_reasoning_engine before session or loader calls',
+      async (badSessionId) => {
+        const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+        const createSessionSpy = vi.spyOn(sessionService, 'createSession');
+        const deleteSessionSpy = vi.spyOn(sessionService, 'deleteSession');
+        const getOrCreateSpy = vi.spyOn(sessionService, 'getOrCreateSession');
+        const getAgentFileSpy = vi.spyOn(agentLoader, 'getAgentFile');
+
+        const reasoningEngineMethods = [
+          'create_session',
+          'async_create_session',
+          'query',
+        ];
+        for (const classMethod of reasoningEngineMethods) {
+          const res = await sendRawRequest(server.url, {
+            method: 'POST',
+            rawPath: '/api/reasoning_engine',
+            body: {
+              class_method: classMethod,
+              input: {
+                app_name: 'validApp',
+                user_id: 'u1',
+                session_id: badSessionId,
+                message: 'hi',
+              },
+            },
+          });
+          expect(
+            res.status,
+            `${classMethod} ${JSON.stringify(badSessionId)}`,
+          ).toBe(400);
+          expect(JSON.parse(res.body)).toMatchObject({
+            error: expect.stringMatching(/sessionId/),
+          });
+        }
+
+        const streamRes = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: '/api/stream_reasoning_engine',
+          body: {
+            class_method: 'stream_query',
+            input: {
+              app_name: 'validApp',
+              user_id: 'u1',
+              session_id: badSessionId,
+              message: 'hi',
+            },
+          },
+        });
+        expect(streamRes.status).toBe(400);
+        expect(JSON.parse(streamRes.body)).toMatchObject({
+          error: expect.stringMatching(/sessionId/),
+        });
+
+        expect(getSessionSpy).not.toHaveBeenCalled();
+        expect(createSessionSpy).not.toHaveBeenCalled();
+        expect(deleteSessionSpy).not.toHaveBeenCalled();
+        expect(getOrCreateSpy).not.toHaveBeenCalled();
+        expect(getAgentFileSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([' .. ', ' . ', '   ', ' C:evil '])(
+      'rejects whitespace-padded invalid appName and userId %j on /api/reasoning_engine and /api/stream_reasoning_engine',
+      async (bad) => {
+        const getOrCreateSpy = vi.spyOn(sessionService, 'getOrCreateSession');
+        const getAgentFileSpy = vi.spyOn(agentLoader, 'getAgentFile');
+
+        for (const endpoint of [
+          '/api/reasoning_engine',
+          '/api/stream_reasoning_engine',
+        ]) {
+          for (const input of [
+            {app_name: bad, user_id: 'u1', message: 'hi'},
+            {app_name: 'validApp', user_id: bad, message: 'hi'},
+          ]) {
+            const res = await sendRawRequest(server.url, {
+              method: 'POST',
+              rawPath: endpoint,
+              body: {class_method: 'stream_query', input},
+            });
+            expect(res.status, `${endpoint} ${JSON.stringify(input)}`).toBe(
+              400,
+            );
+            expect(JSON.parse(res.body)).toMatchObject({
+              error: expect.any(String),
+            });
+          }
+        }
+
+        expect(getOrCreateSpy).not.toHaveBeenCalled();
+        expect(getAgentFileSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('maps sessionService.getSession rejections to HTTP 400 and 500 on /run and /run_sse', async () => {
+      for (const endpoint of ['/run', '/run_sse']) {
+        vi.spyOn(sessionService, 'getSession').mockRejectedValueOnce(
+          new InputValidationError('non-numeric appName'),
+        );
+        const badReqRes = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: endpoint,
+          body: {
+            appName: 'validApp',
+            userId: 'u1',
+            sessionId: 's1',
+            newMessage,
+          },
+        });
+        expect(badReqRes.status, `${endpoint} InputValidationError`).toBe(400);
+        expect(JSON.parse(badReqRes.body)).toEqual({
+          error: 'non-numeric appName',
+        });
+
+        vi.spyOn(sessionService, 'getSession').mockRejectedValueOnce(
+          new Error('backend unavailable'),
+        );
+        const serverErrRes = await sendRawRequest(server.url, {
+          method: 'POST',
+          rawPath: endpoint,
+          body: {
+            appName: 'validApp',
+            userId: 'u1',
+            sessionId: 's1',
+            newMessage,
+          },
+        });
+        expect(serverErrRes.status, `${endpoint} Error`).toBe(500);
+        expect(JSON.parse(serverErrRes.body)).toMatchObject({
+          error: expect.stringContaining('backend unavailable'),
+        });
+      }
+    });
+
+    it('maps pre-run sessionService InputValidationError to HTTP 400 on /api/reasoning_engine and /api/stream_reasoning_engine', async () => {
+      vi.spyOn(sessionService, 'getOrCreateSession').mockRejectedValueOnce(
+        new InputValidationError('invalid engine appName'),
+      );
+      const queryRes = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/api/reasoning_engine',
+        body: {
+          class_method: 'query',
+          input: {app_name: 'validApp', user_id: 'u1', message: 'hi'},
+        },
+      });
+      expect(queryRes.status).toBe(400);
+      expect(JSON.parse(queryRes.body)).toEqual({
+        error: 'invalid engine appName',
+      });
+
+      vi.spyOn(sessionService, 'createSession').mockRejectedValueOnce(
+        new InputValidationError('invalid session state'),
+      );
+      const createRes = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/api/reasoning_engine',
+        body: {
+          class_method: 'create_session',
+          input: {app_name: 'validApp', user_id: 'u1'},
+        },
+      });
+      expect(createRes.status).toBe(400);
+      expect(JSON.parse(createRes.body)).toEqual({
+        error: 'invalid session state',
+      });
+
+      vi.spyOn(sessionService, 'getOrCreateSession').mockRejectedValueOnce(
+        new InputValidationError('invalid stream appName'),
+      );
+      const streamRes = await sendRawRequest(server.url, {
+        method: 'POST',
+        rawPath: '/api/stream_reasoning_engine',
+        body: {
+          class_method: 'stream_query',
+          input: {app_name: 'validApp', user_id: 'u1', message: 'hi'},
+        },
+      });
+      expect(streamRes.status).toBe(400);
+      expect(JSON.parse(streamRes.body)).toEqual({
+        error: 'invalid stream appName',
+      });
+    });
   });
 });

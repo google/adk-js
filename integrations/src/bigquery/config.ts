@@ -71,9 +71,31 @@ export function isBigQueryToolConfig(obj: unknown): obj is BigQueryToolConfig {
     typeof obj === 'object' &&
     obj !== null &&
     BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL in obj &&
-    (obj as Record<symbol, unknown>)[BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL] ===
-      true
+    obj[BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL] === true
   );
+}
+
+/**
+ * Resolves tool settings from a BigQuery tool argument bag, preferring
+ * `settings` over the deprecated `config` property. When `settings` is an own
+ * property (such as when injected by `GoogleTool`), unbranded plain-object
+ * `config` values are ignored so model-supplied `config` cannot override tool
+ * settings, while branded {@link BigQueryToolConfig} instances remain honored.
+ */
+export function resolveToolSettings(args: {
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
+}): BigQueryToolConfig | BigQueryToolConfigOptions | undefined {
+  if (args.settings !== undefined) {
+    return args.settings;
+  }
+  if (args.config === undefined) {
+    return undefined;
+  }
+  if (Object.hasOwn(args, 'settings') && !isBigQueryToolConfig(args.config)) {
+    return undefined;
+  }
+  return args.config;
 }
 
 /**

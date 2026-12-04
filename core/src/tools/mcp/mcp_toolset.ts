@@ -23,7 +23,7 @@ import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 
 import {resolveAuthConfig} from './mcp_auth_utils.js';
 import {MCPConnectionParams, MCPSessionManager} from './mcp_session_manager.js';
-import {MCPTool} from './mcp_tool.js';
+import {McpTool} from './mcp_tool.js';
 
 export type {
   SseConnectionParams,
@@ -31,9 +31,9 @@ export type {
 } from './mcp_session_manager.js';
 
 /**
- * Options for the {@link MCPToolset} constructor.
+ * Options for the {@link McpToolset} constructor.
  */
-export interface MCPToolsetOptions {
+export interface McpToolsetOptions {
   /** How to connect to the MCP server. */
   connectionParams: MCPConnectionParams;
   /** Restricts which tools reach the model, by name or predicate. */
@@ -42,12 +42,12 @@ export interface MCPToolsetOptions {
   prefix?: string;
   /**
    * The authentication configuration given to every discovered
-   * {@link MCPTool}. It applies to tool calls only, not to tool discovery or
+   * {@link McpTool}. It applies to tool calls only, not to tool discovery or
    * resource reads. Give either this or `authScheme`, not both.
    */
   authConfig?: AuthConfig;
   /**
-   * The auth scheme given to every discovered {@link MCPTool}. With
+   * The auth scheme given to every discovered {@link McpTool}. With
    * `authCredential` and `credentialKey`, an alternative to `authConfig`.
    */
   authScheme?: AuthScheme;
@@ -61,9 +61,9 @@ export interface MCPToolsetOptions {
   credentialKey?: string;
 }
 
-function isMCPToolsetOptions(
-  arg: MCPConnectionParams | MCPToolsetOptions,
-): arg is MCPToolsetOptions {
+function isMcpToolsetOptions(
+  arg: MCPConnectionParams | McpToolsetOptions,
+): arg is McpToolsetOptions {
   return typeof arg === 'object' && arg !== null && 'connectionParams' in arg;
 }
 
@@ -72,7 +72,7 @@ function isMCPToolsetOptions(
  * Protocol (MCP) server.
  *
  * This class connects to an MCP server, retrieves the list of available tools,
- * and wraps each of them in an {@link MCPTool} instance. This allows the agent
+ * and wraps each of them in an {@link McpTool} instance. This allows the agent
  * to seamlessly use tools from an external MCP-compliant service.
  *
  * The toolset can be configured with a filter to selectively expose a subset
@@ -85,7 +85,7 @@ function isMCPToolsetOptions(
  *
  * @example
  * ```ts
- * import {MCPToolset} from '@google/adk';
+ * import {McpToolset} from '@google/adk';
  * import type {StreamableHTTPConnectionParams} from '@google/adk';
  *
  * const connectionParams: StreamableHTTPConnectionParams = {
@@ -93,13 +93,13 @@ function isMCPToolsetOptions(
  *   url: 'http://localhost:8788/mcp',
  * };
  *
- * const mcpToolset = new MCPToolset(connectionParams);
+ * const mcpToolset = new McpToolset(connectionParams);
  * const tools = await mcpToolset.getTools();
  * ```
  *
  * @example
  * ```ts
- * import {MCPToolset} from '@google/adk';
+ * import {McpToolset} from '@google/adk';
  * import type {SseConnectionParams} from '@google/adk';
  *
  * const sseParams: SseConnectionParams = {
@@ -107,15 +107,15 @@ function isMCPToolsetOptions(
  *   url: 'http://localhost:8090/sse',
  * };
  *
- * const sseToolset = new MCPToolset(sseParams);
+ * const sseToolset = new McpToolset(sseParams);
  * const sseTools = await sseToolset.getTools();
  * ```
  *
  * @example
  * ```ts
- * import {AuthCredentialTypes, MCPToolset} from '@google/adk';
+ * import {AuthCredentialTypes, McpToolset} from '@google/adk';
  *
- * const authToolset = new MCPToolset({
+ * const authToolset = new McpToolset({
  *   connectionParams: {
  *     type: 'StreamableHTTPConnectionParams',
  *     url: 'http://localhost:8788/mcp',
@@ -135,9 +135,9 @@ function isMCPToolsetOptions(
  * `authCredential` and an optional `credentialKey`.
  *
  * Authentication is experimental. With an `authConfig`, each tool call sends
- * the resolved credential as HTTP headers; see {@link MCPTool}.
+ * the resolved credential as HTTP headers; see {@link McpTool}.
  */
-export class MCPToolset extends BaseToolset {
+export class McpToolset extends BaseToolset {
   private readonly mcpSessionManager: MCPSessionManager;
   private readonly authConfig?: AuthConfig;
 
@@ -145,7 +145,7 @@ export class MCPToolset extends BaseToolset {
    * @param options The connection parameters, tool filter, prefix and
    *     optional authentication configuration.
    */
-  constructor(options: MCPToolsetOptions);
+  constructor(options: McpToolsetOptions);
   /**
    * @param connectionParams How to connect to the MCP server.
    * @param toolFilter Restricts which tools reach the model, by name or
@@ -158,11 +158,11 @@ export class MCPToolset extends BaseToolset {
     prefix?: string,
   );
   constructor(
-    paramsOrOptions: MCPConnectionParams | MCPToolsetOptions,
+    paramsOrOptions: MCPConnectionParams | McpToolsetOptions,
     toolFilter: ToolPredicate | string[] = [],
     prefix?: string,
   ) {
-    const options = isMCPToolsetOptions(paramsOrOptions)
+    const options = isMcpToolsetOptions(paramsOrOptions)
       ? paramsOrOptions
       : {connectionParams: paramsOrOptions, toolFilter, prefix};
     if (!options.connectionParams) {
@@ -196,7 +196,7 @@ export class MCPToolset extends BaseToolset {
         ...tool,
         name: this.prefix ? `${this.prefix}_${tool.name}` : tool.name,
       };
-      return new MCPTool({
+      return new McpTool({
         mcpTool: toolWithPrefix,
         mcpSessionManager: this.mcpSessionManager,
         originalName: tool.name,
@@ -293,3 +293,12 @@ export class MCPToolset extends BaseToolset {
     );
   }
 }
+
+/** @deprecated Use {@link McpToolsetOptions} instead. */
+export type MCPToolsetOptions = McpToolsetOptions;
+
+/** @deprecated Use {@link McpToolset} instead. */
+export const MCPToolset = McpToolset;
+
+/** @deprecated Use {@link McpToolset} instead. */
+export type MCPToolset = McpToolset; // eslint-disable-line no-redeclare -- TypeScript companion type for deprecated value alias; js/recommended enables JS no-redeclare.

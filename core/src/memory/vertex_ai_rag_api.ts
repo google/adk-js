@@ -6,9 +6,109 @@
 
 import {RagRetrievalConfig, VertexRagStore} from '@google/genai';
 import {GoogleAuth} from 'google-auth-library';
+import {InputValidationError} from '../errors/input_validation_error.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '../utils/resource_name_validation.js';
 
 /** OAuth scope every Vertex AI RAG Engine call needs. */
 const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
+
+const MAX_RAG_RESOURCE_NAME_LENGTH = 256;
+
+/** Parsed components of a Vertex AI RAG corpus resource name. */
+export interface ParsedRagCorpusResourceName {
+  projectId: string;
+  location: string;
+  ragCorpusId: string;
+}
+
+interface ParsedLocationParent {
+  projectId: string;
+  location: string;
+}
+
+/**
+ * Parses and validates a Vertex AI RAG corpus resource name of the form
+ * `projects/{projectId}/locations/{location}/ragCorpora/{ragCorpusId}`.
+ *
+ * @throws {InputValidationError} If `name` is malformed or exceeds 256 characters.
+ */
+export function parseRagCorpusResourceName(
+  name: unknown,
+): ParsedRagCorpusResourceName {
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new InputValidationError('ragCorpus must be a non-empty string.');
+  }
+  if (name.length > MAX_RAG_RESOURCE_NAME_LENGTH) {
+    throw new InputValidationError(
+      `ragCorpus must not exceed ${MAX_RAG_RESOURCE_NAME_LENGTH} characters.`,
+    );
+  }
+  const parts = name.split('/');
+  if (
+    parts.length !== 6 ||
+    parts[0] !== 'projects' ||
+    parts[2] !== 'locations' ||
+    parts[4] !== 'ragCorpora'
+  ) {
+    throw new InputValidationError(
+      "ragCorpus must match 'projects/{project}/locations/{location}/ragCorpora/{ragCorpusId}'.",
+    );
+  }
+  return {
+    projectId: assertSafeGcpProjectId(parts[1], 'projectId'),
+    location: assertSafeGcpLocation(parts[3], 'location'),
+    ragCorpusId: assertSafeGcpResourceId(parts[5], 'ragCorpusId'),
+  };
+}
+
+function parseLocationParent(name: unknown): ParsedLocationParent {
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new InputValidationError('parent must be a non-empty string.');
+  }
+  if (name.length > MAX_RAG_RESOURCE_NAME_LENGTH) {
+    throw new InputValidationError(
+      `parent must not exceed ${MAX_RAG_RESOURCE_NAME_LENGTH} characters.`,
+    );
+  }
+  const parts = name.split('/');
+  if (
+    parts.length !== 4 ||
+    parts[0] !== 'projects' ||
+    parts[2] !== 'locations'
+  ) {
+    throw new InputValidationError(
+      "parent must match 'projects/{project}/locations/{location}'.",
+    );
+  }
+  return {
+    projectId: assertSafeGcpProjectId(parts[1], 'projectId'),
+    location: assertSafeGcpLocation(parts[3], 'location'),
+  };
+}
+
+function assertScopedRagCorpus(ragCorpus: unknown, location: string): string {
+  const parsed = parseRagCorpusResourceName(ragCorpus);
+  if (parsed.location !== location) {
+    throw new InputValidationError(
+      `ragCorpus location '${parsed.location}' does not match client location '${location}'.`,
+    );
+  }
+  return `projects/${parsed.projectId}/locations/${parsed.location}/ragCorpora/${parsed.ragCorpusId}`;
+}
+
+function assertScopedLocationParent(parent: unknown, location: string): string {
+  const parsed = parseLocationParent(parent);
+  if (parsed.location !== location) {
+    throw new InputValidationError(
+      `parent location '${parsed.location}' does not match client location '${location}'.`,
+    );
+  }
+  return `projects/${parsed.projectId}/locations/${parsed.location}`;
+}
 
 /** One file in a RAG corpus. */
 export interface RagFile {
@@ -90,11 +190,13 @@ export interface RagApiClient {
  * carry Application Default Credentials.
  */
 export class VertexRagApiClient implements RagApiClient {
+  private readonly location: string;
   private readonly host: string;
   private readonly auth: GoogleAuth;
 
   constructor(options: {location: string}) {
-    this.host = `https://${options.location}-aiplatform.googleapis.com`;
+    this.location = assertSafeGcpLocation(options.location, 'location');
+    this.host = `https://${this.location}-aiplatform.googleapis.com`;
     this.auth = new GoogleAuth({scopes: [CLOUD_PLATFORM_SCOPE]});
   }
 
@@ -102,11 +204,12 @@ export class VertexRagApiClient implements RagApiClient {
   async listRagFiles(
     params: ListRagFilesParams,
   ): Promise<ListRagFilesResponse> {
+    const ragCorpus = assertScopedRagCorpus(params.ragCorpus, this.location);
     const query = new URLSearchParams({pageSize: String(params.pageSize)});
     if (params.pageToken) {
       query.set('pageToken', params.pageToken);
     }
-    const url = `${this.host}/v1/${params.ragCorpus}/ragFiles?${query.toString()}`;
+    const url = `${this.host}/v1/${ragCorpus}/ragFiles?${query.toString()}`;
     return this.send<ListRagFilesResponse>(url, {
       method: 'GET',
       headers: await this.authHeaders(url),
@@ -115,7 +218,8 @@ export class VertexRagApiClient implements RagApiClient {
 
   /** Uploads `content` into a corpus as one RAG file. */
   async uploadRagFile(params: UploadRagFileParams): Promise<void> {
-    const url = `${this.host}/upload/v1/${params.ragCorpus}/ragFiles:upload`;
+    const ragCorpus = assertScopedRagCorpus(params.ragCorpus, this.location);
+    const url = `${this.host}/upload/v1/${ragCorpus}/ragFiles:upload`;
     const metadata = JSON.stringify({
       ragFile: {displayName: params.displayName},
       // Empty message: the corpus default chunking applies. The reference SDK
@@ -151,7 +255,8 @@ export class VertexRagApiClient implements RagApiClient {
   async retrieveContexts(
     params: RetrieveContextsParams,
   ): Promise<RetrieveContextsResponse> {
-    const url = `${this.host}/v1/${params.parent}:retrieveContexts`;
+    const parent = assertScopedLocationParent(params.parent, this.location);
+    const url = `${this.host}/v1/${parent}:retrieveContexts`;
     const headers = await this.authHeaders(url);
     headers.set('Content-Type', 'application/json');
     return this.send<RetrieveContextsResponse>(url, {

@@ -14,7 +14,12 @@ function clonePlainRecord(
     if (typeof entryValue === 'function' || typeof entryValue === 'symbol') {
       continue;
     }
-    clonedRecord[key] = clonePlainValue(entryValue, seen);
+    Object.defineProperty(clonedRecord, key, {
+      value: clonePlainValue(entryValue, seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return clonedRecord;
 }

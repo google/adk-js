@@ -1,15 +1,15 @@
 # BigQuery Toolset Sample (`BigQueryToolset`)
 
-This sample demonstrates how to equip an `LlmAgent` with `BigQueryToolset`, `BigQueryTool`, `BigQueryCredentialsConfig`, and `BigQueryToolConfig` from `@google/adk-integrations`.
+This sample demonstrates how to equip an `LlmAgent` with `BigQueryToolset`, `BigQueryCredentialsConfig`, and `BigQueryToolConfig` from `@google/adk-integrations` alongside a custom `GoogleTool` from `@google/adk`.
 
 ## Overview
 
-`bigquery_data_assistant` is an `LlmAgent` configured with:
+`bigqueryDataAssistant` is an `LlmAgent` configured with:
 
-1. `BigQueryCredentialsConfig` for OAuth2 client credentials and default `BIGQUERY_SCOPES` (BigQuery and Dataplex read-write; `@google/adk-integrations` also exports `BIGQUERY_DEFAULT_SCOPE`, `['https://www.googleapis.com/auth/bigquery']`, for BigQuery-only access).
+1. `BigQueryCredentialsConfig` (extending `BaseGoogleCredentialsConfig`) for OAuth2 client credentials and default `BIGQUERY_SCOPES` (BigQuery and Dataplex read-write; `@google/adk-integrations` also exports `BIGQUERY_DEFAULT_SCOPE`, `['https://www.googleapis.com/auth/bigquery']`, for BigQuery-only access).
 2. `BigQueryToolConfig` specifying the write permissions and maximum returned rows (`maxQueryResultRows`, defaulting to `50`) for BigQuery tools. By default, or with `WriteMode.BLOCKED`, `execute_sql` enforces read-only mode via a dry-run check before query execution, rejecting statements that are not `SELECT`. Set `writeMode: WriteMode.PROTECTED` to allow temporary table and model writes inside the anonymous dataset of a BigQuery session while rejecting writes to permanent datasets, or `writeMode: WriteMode.ALLOWED` to allow all DML and DDL writes.
-3. `BigQueryToolset` exposing `list_dataset_ids`, `get_dataset_info`, `list_table_ids`, `get_table_info`, `execute_sql`, and `ask_data_insights`.
-4. A custom `BigQueryTool` (`summarize_bigquery_target`) that receives resolved credentials and configuration while stripping internal parameters from the model's `FunctionDeclaration`.
+3. `BigQueryToolset` exposing `list_dataset_ids`, `get_dataset_info`, `list_table_ids`, `get_table_info`, `execute_sql`, and `ask_data_insights` (and supporting `toolNamePrefix` via `BaseToolset.getToolsWithPrefix()`).
+4. A custom `GoogleTool` (`summarizeBigQueryTarget`) configured with `toolSettings` that receives resolved `credentials` and `settings` while stripping internal parameters from the model's `FunctionDeclaration`.
 
 ## Prerequisites
 
@@ -87,5 +87,5 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [BigQuery toolset](../../../docs/guides/integrations/bigquery/index.md) - `BigQueryToolset`, `BigQueryTool`, `BigQueryCredentialsConfig`, `BigQueryToolConfig`, and `getBigQueryClient`.
-- [Tools](../../../docs/guides/tools/index.md) - `BaseTool`, `FunctionTool`, and `BaseToolset`.
+- [BigQuery toolset](../../../docs/guides/integrations/bigquery/index.md) - `BigQueryToolset`, `GoogleTool`, `BigQueryCredentialsConfig`, `BigQueryToolConfig`, and `getBigQueryClient`.
+- [Tools](../../../docs/guides/tools/index.md) - `BaseTool`, `FunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, and `BaseToolset`.

@@ -6,7 +6,13 @@
 
 import type {Anthropic} from '@anthropic-ai/sdk';
 import {logger} from '@google/adk';
-import {FinishReason, Language, type Part, Type} from '@google/genai';
+import {
+  FinishReason,
+  Language,
+  type Part,
+  type Schema,
+  Type,
+} from '@google/genai';
 import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -439,6 +445,40 @@ describe('Claude conversion helpers', () => {
         'toolu_fallback_0',
       );
     });
+
+    it('preserves 128-character valid tool IDs and remaps 129-character IDs consistently', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const maxValidId = 'a'.repeat(128);
+      const overlongId = 'b'.repeat(129);
+
+      expect(sanitizer.sanitize(maxValidId, 'lookup', true)).toBe(maxValidId);
+      expect(sanitizer.sanitize(maxValidId, 'lookup', false)).toBe(maxValidId);
+
+      expect(sanitizer.sanitize(overlongId, 'lookup', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', false)).toBe(
+        'toolu_fallback_0',
+      );
+    });
+
+    it('avoids colliding fallback IDs with incoming valid toolu_fallback_N IDs', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const overlongId = 'b'.repeat(129);
+
+      expect(sanitizer.sanitize('toolu_fallback_0', 'lookup', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'lookup', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', false)).toBe(
+        'toolu_fallback_1',
+      );
+    });
   });
 
   describe('partToMessageBlock', () => {
@@ -509,6 +549,70 @@ describe('Claude conversion helpers', () => {
           is_error: false,
         });
       }
+    });
+
+    it('preserves valid 128-character tool IDs and remaps 129-character IDs across paired functionCall and functionResponse blocks', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const maxValidId = 'a'.repeat(128);
+      const overlongId = 'b'.repeat(129);
+
+      expect(
+        partToMessageBlock(
+          {functionCall: {id: maxValidId, name: 'lookup', args: {}}},
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_use',
+        id: maxValidId,
+        name: 'lookup',
+        input: {},
+      });
+      expect(
+        partToMessageBlock(
+          {
+            functionResponse: {
+              id: maxValidId,
+              name: 'lookup',
+              response: {result: 'ok'},
+            },
+          },
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: maxValidId,
+        content: 'ok',
+        is_error: false,
+      });
+
+      expect(
+        partToMessageBlock(
+          {functionCall: {id: overlongId, name: 'lookup', args: {}}},
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_use',
+        id: 'toolu_fallback_0',
+        name: 'lookup',
+        input: {},
+      });
+      expect(
+        partToMessageBlock(
+          {
+            functionResponse: {
+              id: overlongId,
+              name: 'lookup',
+              response: {result: 'ok'},
+            },
+          },
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: 'toolu_fallback_0',
+        content: 'ok',
+        is_error: false,
+      });
     });
 
     it('sanitizes invalid or missing tool use IDs consistently across a shared ToolUseIdSanitizer', () => {
@@ -1904,6 +2008,503 @@ describe('Claude conversion helpers', () => {
           description: 'Unnamed tool',
         }),
       ).toThrow('FunctionDeclaration must have a name.');
+    });
+
+    it('omits required when parameters has only optional properties', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            location: {
+              type: Type.STRING,
+              description: 'City and state.',
+            },
+          },
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            location: {
+              type: 'string',
+              description: 'City and state.',
+            },
+          },
+        },
+      });
+      expect('required' in tool.input_schema).toBe(false);
+    });
+
+    it('omits empty top-level required arrays from parameters', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            location: {type: Type.STRING},
+          },
+          required: [],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            location: {type: 'string'},
+          },
+        },
+      });
+      expect('required' in tool.input_schema).toBe(false);
+    });
+
+    it('preserves mixed required and optional parameters on parameters', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'submitOrder',
+        description: 'Submits a product order.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            productId: {type: Type.STRING, description: 'The product ID'},
+            quantity: {type: Type.INTEGER, description: 'The order quantity'},
+            notes: {type: Type.STRING, description: 'Optional order notes'},
+          },
+          required: ['productId', 'quantity'],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'submitOrder',
+        description: 'Submits a product order.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            productId: {type: 'string', description: 'The product ID'},
+            quantity: {type: 'integer', description: 'The order quantity'},
+            notes: {type: 'string', description: 'Optional order notes'},
+          },
+          required: ['productId', 'quantity'],
+        },
+      });
+    });
+
+    it('preserves required arrays inside nested array items', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'createPlaylist',
+        description: 'Creates a playlist from a list of songs.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            playlistName: {
+              type: Type.STRING,
+              description: 'The name for the new playlist',
+            },
+            songs: {
+              type: Type.ARRAY,
+              description: 'Songs to add to the playlist',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: {type: Type.STRING},
+                  artist: {type: Type.STRING},
+                },
+                required: ['title', 'artist'],
+              },
+            },
+          },
+          required: ['playlistName', 'songs'],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'createPlaylist',
+        description: 'Creates a playlist from a list of songs.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            playlistName: {
+              type: 'string',
+              description: 'The name for the new playlist',
+            },
+            songs: {
+              type: 'array',
+              description: 'Songs to add to the playlist',
+              items: {
+                type: 'object',
+                properties: {
+                  title: {type: 'string'},
+                  artist: {type: 'string'},
+                },
+                required: ['title', 'artist'],
+              },
+            },
+          },
+          required: ['playlistName', 'songs'],
+        },
+      });
+    });
+
+    it('recursively lowercases type values in parametersJsonSchema across JSON Schema keywords without mutating input or literals', () => {
+      const rawJsonSchema = {
+        type: 'OBJECT',
+        $defs: {
+          tag: {type: 'STRING'},
+        },
+        definitions: {
+          score: {type: ['NUMBER', 'NULL']},
+        },
+        properties: {
+          type: {
+            type: 'STRING',
+            enum: ['PRIMARY', 'SECONDARY'],
+            const: 'PRIMARY',
+            default: {type: 'PRESERVE_DEFAULT'},
+          },
+          tupleField: {
+            type: 'ARRAY',
+            prefixItems: [{type: 'STRING'}, {type: 'INTEGER'}],
+            additionalItems: {type: 'BOOLEAN'},
+            contains: {type: 'NUMBER'},
+            unevaluatedItems: {type: 'STRING'},
+          },
+          composed: {
+            allOf: [{type: 'OBJECT'}],
+            anyOf: [{type: 'STRING'}, {type: 'NULL'}],
+            oneOf: [{type: 'INTEGER'}],
+            not: {type: 'BOOLEAN'},
+          },
+          conditional: {
+            if: {properties: {kind: {type: 'STRING'}}},
+            then: {properties: {value: {type: 'NUMBER'}}},
+            else: {properties: {value: {type: 'STRING'}}},
+          },
+          mapped: {
+            type: 'OBJECT',
+            patternProperties: {'^x-': {type: 'STRING'}},
+            propertyNames: {type: 'STRING'},
+            additionalProperties: {type: 'INTEGER'},
+            unevaluatedProperties: {type: 'BOOLEAN'},
+            dependencies: {
+              extra: {properties: {detail: {type: 'STRING'}}},
+              legacy: ['other'],
+            },
+            dependentSchemas: {
+              mode: {properties: {flag: {type: 'BOOLEAN'}}},
+            },
+          },
+        },
+      };
+      const snapshot = structuredClone(rawJsonSchema);
+
+      const tool = functionDeclarationToToolParam({
+        name: 'complexJsonSchemaTool',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(rawJsonSchema).toEqual(snapshot);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        $defs: {
+          tag: {type: 'string'},
+        },
+        definitions: {
+          score: {type: ['number', 'null']},
+        },
+        properties: {
+          type: {
+            type: 'string',
+            enum: ['PRIMARY', 'SECONDARY'],
+            const: 'PRIMARY',
+            default: {type: 'PRESERVE_DEFAULT'},
+          },
+          tupleField: {
+            type: 'array',
+            prefixItems: [{type: 'string'}, {type: 'integer'}],
+            additionalItems: {type: 'boolean'},
+            contains: {type: 'number'},
+            unevaluatedItems: {type: 'string'},
+          },
+          composed: {
+            allOf: [{type: 'object'}],
+            anyOf: [{type: 'string'}, {type: 'null'}],
+            oneOf: [{type: 'integer'}],
+            not: {type: 'boolean'},
+          },
+          conditional: {
+            if: {properties: {kind: {type: 'string'}}},
+            then: {properties: {value: {type: 'number'}}},
+            else: {properties: {value: {type: 'string'}}},
+          },
+          mapped: {
+            type: 'object',
+            patternProperties: {'^x-': {type: 'string'}},
+            propertyNames: {type: 'string'},
+            additionalProperties: {type: 'integer'},
+            unevaluatedProperties: {type: 'boolean'},
+            dependencies: {
+              extra: {properties: {detail: {type: 'string'}}},
+              legacy: ['other'],
+            },
+            dependentSchemas: {
+              mode: {properties: {flag: {type: 'boolean'}}},
+            },
+          },
+        },
+      });
+    });
+
+    it('lowercases nested additionalProperties on parameters without mutating caller input', () => {
+      const parameters: Schema & {additionalProperties: {type: Type}} = {
+        type: Type.OBJECT,
+        properties: {
+          label: {type: Type.STRING},
+        },
+        additionalProperties: {type: Type.STRING},
+      };
+      const snapshot = structuredClone(parameters);
+
+      const tool = functionDeclarationToToolParam({
+        name: 'updateMetadata',
+        parameters,
+      });
+
+      expect(parameters).toEqual(snapshot);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          label: {type: 'string'},
+        },
+        additionalProperties: {type: 'string'},
+      });
+    });
+
+    it('handles cyclic parametersJsonSchema graphs without infinite recursion', () => {
+      const cyclicProperties: Record<string, unknown> = {};
+      const cyclicSchema: Record<string, unknown> = {
+        type: 'OBJECT',
+        properties: cyclicProperties,
+      };
+      cyclicProperties['child'] = cyclicSchema;
+
+      const tool = functionDeclarationToToolParam({
+        name: 'traverseTree',
+        parametersJsonSchema: cyclicSchema,
+      });
+
+      expect(cyclicSchema['type']).toBe('OBJECT');
+      expect(tool.input_schema['type']).toBe('object');
+      const properties = tool.input_schema['properties'];
+      const childNode =
+        typeof properties === 'object' && properties !== null
+          ? Reflect.get(properties, 'child')
+          : undefined;
+      expect(childNode).toEqual(
+        expect.objectContaining({
+          type: 'object',
+          properties,
+        }),
+      );
+    });
+
+    it('defaults properties to an empty object when parametersJsonSchema is empty', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'pingServer',
+        description: 'Pings the server.',
+        parametersJsonSchema: {},
+      });
+
+      expect(tool).toEqual({
+        name: 'pingServer',
+        description: 'Pings the server.',
+        input_schema: {
+          type: 'object',
+          properties: {},
+        },
+      });
+    });
+
+    it('clones parametersJsonSchema containing non-clonable functions or symbols without throwing', () => {
+      const marker = Symbol('schemaMarker');
+      const rawJsonSchema: Record<string, unknown> = {
+        type: 'OBJECT',
+        properties: {
+          query: {
+            type: 'STRING',
+            validate: () => true,
+            marker,
+          },
+        },
+        required: ['query'],
+      };
+
+      const tool = functionDeclarationToToolParam({
+        name: 'searchItems',
+        description: 'Searches items.',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(rawJsonSchema['type']).toBe('OBJECT');
+      expect(tool).toEqual({
+        name: 'searchItems',
+        description: 'Searches items.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            query: {type: 'string'},
+          },
+          required: ['query'],
+        },
+      });
+    });
+
+    it('clones parameters with non-clonable functions or symbols in pass-through subschemas without throwing', () => {
+      const validator = () => true;
+      const parameters: Schema & {
+        additionalProperties: {type: Type; validate: () => boolean};
+      } = {
+        type: Type.OBJECT,
+        properties: {
+          label: {type: Type.STRING},
+        },
+        additionalProperties: {
+          type: Type.STRING,
+          validate: validator,
+        },
+      };
+
+      const tool = functionDeclarationToToolParam({
+        name: 'updateTags',
+        parameters,
+      });
+
+      expect(parameters.additionalProperties.type).toBe(Type.STRING);
+      expect(parameters.additionalProperties.validate).toBe(validator);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          label: {type: 'string'},
+        },
+        additionalProperties: {type: 'string'},
+      });
+    });
+
+    it('preserves a __proto__ schema property alongside a symbol and function without mutating prototypes', () => {
+      const marker = Symbol('schemaMarker');
+      const properties: Record<string, unknown> = JSON.parse(
+        '{"__proto__":{"type":"STRING","extra":{"polluted":true}},"query":{"type":"STRING"}}',
+      );
+      properties['query'] = {
+        type: 'STRING',
+        validate: () => true,
+        marker,
+      };
+      const rawJsonSchema: Record<string, unknown> = JSON.parse(
+        '{"__proto__":{"polluted":true},"type":"OBJECT"}',
+      );
+      rawJsonSchema['properties'] = properties;
+      rawJsonSchema['required'] = ['query'];
+
+      const tool = functionDeclarationToToolParam({
+        name: 'searchProtoItems',
+        description: 'Searches items including prototype-named properties.',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(Object.getPrototypeOf(tool.input_schema)).toBe(Object.prototype);
+      expect(Object.hasOwn(tool.input_schema, '__proto__')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(tool.input_schema, '__proto__'),
+      ).toEqual({
+        value: {polluted: true},
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect('polluted' in tool.input_schema).toBe(false);
+
+      const outputProperties = tool.input_schema.properties;
+      if (typeof outputProperties !== 'object' || outputProperties === null) {
+        throw new Error('Expected input_schema.properties to be an object');
+      }
+      expect(Object.getPrototypeOf(outputProperties)).toBe(Object.prototype);
+      expect(Object.hasOwn(outputProperties, '__proto__')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(outputProperties, '__proto__'),
+      ).toEqual({
+        value: {
+          type: 'string',
+          extra: {polluted: true},
+        },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect('polluted' in outputProperties).toBe(false);
+      expect(Reflect.get(outputProperties, 'query')).toEqual({type: 'string'});
+      expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    });
+
+    it('ignores inherited prototype schema keywords when lowercasing schema types', () => {
+      const leakedDefs = {entry: {type: 'STRING'}};
+      const leakedItems = {type: 'STRING'};
+      const leakedAllOf = [{type: 'STRING'}];
+
+      Object.defineProperty(Object.prototype, 'type', {
+        value: 'ARRAY',
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(Object.prototype, '$defs', {
+        value: leakedDefs,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(Object.prototype, 'items', {
+        value: leakedItems,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(Object.prototype, 'allOf', {
+        value: leakedAllOf,
+        configurable: true,
+        writable: true,
+      });
+
+      let tool: Anthropic.Tool;
+      try {
+        tool = functionDeclarationToToolParam({
+          name: 'plainTool',
+          parametersJsonSchema: {
+            properties: {
+              nested: {description: 'A plain field without type or children.'},
+            },
+          },
+        });
+      } finally {
+        Reflect.deleteProperty(Object.prototype, 'type');
+        Reflect.deleteProperty(Object.prototype, '$defs');
+        Reflect.deleteProperty(Object.prototype, 'items');
+        Reflect.deleteProperty(Object.prototype, 'allOf');
+      }
+
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          nested: {description: 'A plain field without type or children.'},
+        },
+      });
+      expect(leakedDefs).toEqual({entry: {type: 'STRING'}});
+      expect(leakedItems).toEqual({type: 'STRING'});
+      expect(leakedAllOf).toEqual([{type: 'STRING'}]);
     });
   });
 

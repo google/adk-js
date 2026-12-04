@@ -3,21 +3,28 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {InputValidationError, validatePathSegment} from '@google/adk';
 import fs from 'node:fs/promises';
 import * as path from 'node:path';
 
-import {A2A_AUTH_TOKEN_ENV_VAR} from '../../server/adk_api_server.js';
+import {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+} from '../../server/adk_api_server.js';
 import {AgentLoader} from '../../utils/agent_loader.js';
 import {createTempDir, isFile, isFolderExists} from '../../utils/file_utils.js';
 import {
+  assertSafeDockerfileToken,
+  assertValidDeployAuthToken,
   BaseDeployOptions,
-  CreateDockerFileContentOptions,
   copyAgentFiles,
   createDockerFile,
   createDockerFileContent,
+  CreateDockerFileContentOptions,
   createPackageJson,
   resolveDefaultFromGcloudConfig,
   spawnAsync,
+  warnIfWithUi,
 } from './deploy_utils.js';
 
 export {createDockerFileContent, type CreateDockerFileContentOptions};
@@ -26,11 +33,402 @@ export interface DeployToCloudRunOptions extends BaseDeployOptions {
   serviceName: string;
   extraGcloudArgs?: string[];
   /**
+   * Shared bearer token for the HTTP API surface; forwarded to Cloud Run as
+   * the `ADK_AUTH_TOKEN` environment variable. It is deliberately never
+   * written into the generated Dockerfile or any image layer.
+   */
+  authToken?: string;
+  /**
+   * Secret Manager reference (`<secret>:<version>` or
+   * `projects/<project>/secrets/<secret>:<version>`) mounted as
+   * `ADK_AUTH_TOKEN` via Cloud Run `--update-secrets`. When migrating an
+   * existing service from `authToken`, remove the prior `ADK_AUTH_TOKEN`
+   * environment variable first (`--remove-env-vars=ADK_AUTH_TOKEN`).
+   */
+  authTokenSecret?: string;
+  /**
    * Shared bearer token for the A2A surface; forwarded to Cloud Run as the
    * `ADK_A2A_AUTH_TOKEN` environment variable. It is deliberately never
    * written into the generated Dockerfile or any image layer.
    */
   a2aAuthToken?: string;
+}
+
+const CLOUD_RUN_SECRET_SPEC_RE =
+  /^(?:projects\/[A-Za-z0-9._-]+\/secrets\/)?[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/;
+// On Windows, spawnAsync uses shell: true so gcloud.cmd resolves, which lets
+// cmd.exe interpret these metacharacters if present in --update-env-vars args.
+const WINDOWS_CMD_METACHAR_RE = /[%^&|<>"]/;
+
+function assertValidCloudRunAuthToken(token: string, flagName: string): void {
+  assertValidDeployAuthToken(token, flagName);
+  if (token.includes(',')) {
+    throw new Error(
+      `Invalid ${flagName}: token must not contain commas (cannot be safely passed via Cloud Run --update-env-vars).`,
+    );
+  }
+  if (process.platform === 'win32' && WINDOWS_CMD_METACHAR_RE.test(token)) {
+    throw new Error(
+      `Invalid ${flagName}: token must not contain Windows cmd.exe metacharacters (% ^ & | < > ") when passed via Cloud Run --update-env-vars.`,
+    );
+  }
+}
+
+function assertValidExternalCloudRunEnvToken(
+  token: string,
+  envVarName: string,
+): void {
+  assertValidDeployAuthToken(token, envVarName);
+  if (process.platform === 'win32') {
+    if (token !== token.trim()) {
+      throw new Error(
+        `Invalid ${envVarName}: token must not have leading or trailing whitespace when passed via Cloud Run env-var flags on Windows.`,
+      );
+    }
+    if (WINDOWS_CMD_METACHAR_RE.test(token)) {
+      throw new Error(
+        `Invalid ${envVarName}: token must not contain Windows cmd.exe metacharacters (% ^ & | < > ") when passed via Cloud Run env-var flags.`,
+      );
+    }
+  }
+}
+
+function assertValidCloudRunAuthTokenSecret(secretSpec: string): void {
+  if (
+    secretSpec.trim().length === 0 ||
+    !CLOUD_RUN_SECRET_SPEC_RE.test(secretSpec) ||
+    /^projects\/\.{1,2}\//.test(secretSpec)
+  ) {
+    throw new Error(
+      'Invalid --auth_token_secret: must be "<secret>:<version>" or "projects/<project>/secrets/<secret>:<version>".',
+    );
+  }
+}
+
+function splitGcloudDelimitedList(rawValue: string): string[] {
+  let delimiter = ',';
+  let payload = rawValue;
+  if (rawValue.startsWith('^')) {
+    const closingIndex = rawValue.indexOf('^', 1);
+    if (closingIndex > 1) {
+      delimiter = rawValue.slice(1, closingIndex);
+      payload = rawValue.slice(closingIndex + 1);
+    }
+  }
+  return payload.split(delimiter);
+}
+
+function parseEnvVarAssignment(
+  rawValue: string,
+  envVarName: string,
+): string | undefined {
+  let value: string | undefined;
+  for (const entry of splitGcloudDelimitedList(rawValue)) {
+    const eqIndex = entry.indexOf('=');
+    if (eqIndex === -1) {
+      continue;
+    }
+    const key = entry.slice(0, eqIndex);
+    if (key === envVarName) {
+      value = entry.slice(eqIndex + 1);
+    }
+  }
+  return value;
+}
+
+function hasEnvVarKeyInList(rawValue: string, envVarName: string): boolean {
+  return splitGcloudDelimitedList(rawValue).some(
+    (entry) => entry.trim() === envVarName,
+  );
+}
+
+const VALUE_TRACKED_AUTH_GCLOUD_FLAGS = new Set([
+  '--set-env-vars',
+  '--update-env-vars',
+  '--remove-env-vars',
+  '--set-secrets',
+  '--update-secrets',
+  '--remove-secrets',
+]);
+
+interface ExternalGcloudAuth {
+  readonly envAuthToken?: string;
+  readonly envA2aAuthToken?: string;
+  readonly hasSecretAuthToken: boolean;
+  readonly hasSecretA2aAuthToken: boolean;
+  readonly hasSecretAuthTokenAssignment: boolean;
+  readonly hasSecretA2aAuthTokenAssignment: boolean;
+}
+
+function resolveExternalAuthInGcloudArgs(
+  extraGcloudArgs?: string[],
+): ExternalGcloudAuth {
+  if (!extraGcloudArgs?.length) {
+    return {
+      hasSecretAuthToken: false,
+      hasSecretA2aAuthToken: false,
+      hasSecretAuthTokenAssignment: false,
+      hasSecretA2aAuthTokenAssignment: false,
+    };
+  }
+  // Track --set-* and --update-* separately: gcloud merges repeated UpdateAction
+  // flags and applies --remove-* before --update-* regardless of CLI order.
+  let setEnvAuthToken: string | undefined;
+  let updateEnvAuthToken: string | undefined;
+  let setEnvA2aAuthToken: string | undefined;
+  let updateEnvA2aAuthToken: string | undefined;
+  let setSecretAuthToken: string | undefined;
+  let updateSecretAuthToken: string | undefined;
+  let setSecretA2aAuthToken: string | undefined;
+  let updateSecretA2aAuthToken: string | undefined;
+
+  for (let i = 0; i < extraGcloudArgs.length; i++) {
+    const arg = extraGcloudArgs[i];
+    if (arg === '--clear-env-vars') {
+      setEnvAuthToken = undefined;
+      updateEnvAuthToken = undefined;
+      setEnvA2aAuthToken = undefined;
+      updateEnvA2aAuthToken = undefined;
+      continue;
+    }
+    if (arg === '--clear-secrets') {
+      setSecretAuthToken = undefined;
+      updateSecretAuthToken = undefined;
+      setSecretA2aAuthToken = undefined;
+      updateSecretA2aAuthToken = undefined;
+      continue;
+    }
+
+    const eqIndex = arg.indexOf('=');
+    let flagName: string;
+    let flagValue: string | undefined;
+    if (eqIndex !== -1) {
+      flagName = arg.slice(0, eqIndex);
+      if (!VALUE_TRACKED_AUTH_GCLOUD_FLAGS.has(flagName)) {
+        continue;
+      }
+      flagValue = arg.slice(eqIndex + 1);
+    } else if (VALUE_TRACKED_AUTH_GCLOUD_FLAGS.has(arg)) {
+      flagName = arg;
+      const nextArg = extraGcloudArgs[i + 1];
+      if (nextArg !== undefined && !nextArg.startsWith('-')) {
+        flagValue = nextArg;
+        i++;
+      } else {
+        continue;
+      }
+    } else {
+      continue;
+    }
+
+    switch (flagName) {
+      case '--set-env-vars': {
+        const authAssignment = parseEnvVarAssignment(
+          flagValue,
+          AUTH_TOKEN_ENV_VAR,
+        );
+        if (authAssignment !== undefined) {
+          setEnvAuthToken = authAssignment;
+        }
+        const a2aAssignment = parseEnvVarAssignment(
+          flagValue,
+          A2A_AUTH_TOKEN_ENV_VAR,
+        );
+        if (a2aAssignment !== undefined) {
+          setEnvA2aAuthToken = a2aAssignment;
+        }
+        break;
+      }
+      case '--update-env-vars': {
+        const authAssignment = parseEnvVarAssignment(
+          flagValue,
+          AUTH_TOKEN_ENV_VAR,
+        );
+        if (authAssignment !== undefined) {
+          updateEnvAuthToken = authAssignment;
+        }
+        const a2aAssignment = parseEnvVarAssignment(
+          flagValue,
+          A2A_AUTH_TOKEN_ENV_VAR,
+        );
+        if (a2aAssignment !== undefined) {
+          updateEnvA2aAuthToken = a2aAssignment;
+        }
+        break;
+      }
+      case '--remove-env-vars':
+        if (hasEnvVarKeyInList(flagValue, AUTH_TOKEN_ENV_VAR)) {
+          setEnvAuthToken = undefined;
+        }
+        if (hasEnvVarKeyInList(flagValue, A2A_AUTH_TOKEN_ENV_VAR)) {
+          setEnvA2aAuthToken = undefined;
+        }
+        break;
+      case '--set-secrets': {
+        const authSecret = parseEnvVarAssignment(flagValue, AUTH_TOKEN_ENV_VAR);
+        if (authSecret !== undefined) {
+          setSecretAuthToken = authSecret;
+        }
+        const a2aSecret = parseEnvVarAssignment(
+          flagValue,
+          A2A_AUTH_TOKEN_ENV_VAR,
+        );
+        if (a2aSecret !== undefined) {
+          setSecretA2aAuthToken = a2aSecret;
+        }
+        break;
+      }
+      case '--update-secrets': {
+        const authSecret = parseEnvVarAssignment(flagValue, AUTH_TOKEN_ENV_VAR);
+        if (authSecret !== undefined) {
+          updateSecretAuthToken = authSecret;
+        }
+        const a2aSecret = parseEnvVarAssignment(
+          flagValue,
+          A2A_AUTH_TOKEN_ENV_VAR,
+        );
+        if (a2aSecret !== undefined) {
+          updateSecretA2aAuthToken = a2aSecret;
+        }
+        break;
+      }
+      case '--remove-secrets':
+        if (hasEnvVarKeyInList(flagValue, AUTH_TOKEN_ENV_VAR)) {
+          setSecretAuthToken = undefined;
+        }
+        if (hasEnvVarKeyInList(flagValue, A2A_AUTH_TOKEN_ENV_VAR)) {
+          setSecretA2aAuthToken = undefined;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  const envAuthToken = updateEnvAuthToken ?? setEnvAuthToken;
+  const envA2aAuthToken = updateEnvA2aAuthToken ?? setEnvA2aAuthToken;
+  const secretAuthToken = updateSecretAuthToken ?? setSecretAuthToken;
+  const secretA2aAuthToken = updateSecretA2aAuthToken ?? setSecretA2aAuthToken;
+
+  return {
+    envAuthToken,
+    envA2aAuthToken,
+    hasSecretAuthToken:
+      secretAuthToken !== undefined && secretAuthToken.trim().length > 0,
+    hasSecretA2aAuthToken:
+      secretA2aAuthToken !== undefined && secretA2aAuthToken.trim().length > 0,
+    hasSecretAuthTokenAssignment: secretAuthToken !== undefined,
+    hasSecretA2aAuthTokenAssignment: secretA2aAuthToken !== undefined,
+  };
+}
+
+interface CloudRunAuthValidationResult {
+  readonly hasApiAuth: boolean;
+  readonly hasA2aAuth: boolean;
+  readonly hasInlineAuthTokens: boolean;
+}
+
+function validateCloudRunAuthOptions(
+  options: DeployToCloudRunOptions,
+): CloudRunAuthValidationResult {
+  if (
+    options.authToken !== undefined &&
+    options.authTokenSecret !== undefined
+  ) {
+    throw new Error(
+      'Cannot specify both --auth_token and --auth_token_secret. Choose one authentication configuration.',
+    );
+  }
+  if (options.authToken !== undefined) {
+    assertValidCloudRunAuthToken(options.authToken, '--auth_token');
+  }
+  if (options.a2aAuthToken !== undefined) {
+    assertValidCloudRunAuthToken(options.a2aAuthToken, '--a2a_auth_token');
+  }
+  if (options.authTokenSecret !== undefined) {
+    assertValidCloudRunAuthTokenSecret(options.authTokenSecret);
+  }
+
+  const externalAuth = resolveExternalAuthInGcloudArgs(options.extraGcloudArgs);
+  if (
+    externalAuth.envAuthToken !== undefined &&
+    externalAuth.envAuthToken !== ''
+  ) {
+    assertValidExternalCloudRunEnvToken(
+      externalAuth.envAuthToken,
+      AUTH_TOKEN_ENV_VAR,
+    );
+  }
+  if (
+    externalAuth.envA2aAuthToken !== undefined &&
+    externalAuth.envA2aAuthToken !== ''
+  ) {
+    assertValidExternalCloudRunEnvToken(
+      externalAuth.envA2aAuthToken,
+      A2A_AUTH_TOKEN_ENV_VAR,
+    );
+  }
+
+  if (
+    (options.authToken !== undefined &&
+      externalAuth.hasSecretAuthTokenAssignment) ||
+    (options.authTokenSecret !== undefined &&
+      externalAuth.envAuthToken !== undefined) ||
+    (externalAuth.envAuthToken !== undefined &&
+      externalAuth.hasSecretAuthTokenAssignment)
+  ) {
+    throw new Error(
+      `Cannot configure ${AUTH_TOKEN_ENV_VAR} as both an environment variable and a Cloud Run secret binding. Choose one authentication configuration.`,
+    );
+  }
+  if (
+    (options.a2aAuthToken !== undefined &&
+      externalAuth.hasSecretA2aAuthTokenAssignment) ||
+    (externalAuth.envA2aAuthToken !== undefined &&
+      externalAuth.hasSecretA2aAuthTokenAssignment)
+  ) {
+    throw new Error(
+      `Cannot configure ${A2A_AUTH_TOKEN_ENV_VAR} as both an environment variable and a Cloud Run secret binding. Choose one authentication configuration.`,
+    );
+  }
+
+  const hasExternalEnvAuthToken =
+    externalAuth.envAuthToken !== undefined && externalAuth.envAuthToken !== '';
+  const hasExternalEnvA2aAuthToken =
+    externalAuth.envA2aAuthToken !== undefined &&
+    externalAuth.envA2aAuthToken !== '';
+
+  const hasApiAuth =
+    options.authToken !== undefined ||
+    options.authTokenSecret !== undefined ||
+    hasExternalEnvAuthToken ||
+    externalAuth.hasSecretAuthToken;
+
+  if (hasApiAuth && options.allowUnauthenticated === true) {
+    throw new Error(
+      `Cannot combine --allow_unauthenticated_api with API authentication (${AUTH_TOKEN_ENV_VAR}). To allow public Cloud Run IAM ingress alongside ADK bearer auth, pass --allow-unauthenticated instead.`,
+    );
+  }
+
+  if (!hasApiAuth && options.allowUnauthenticated !== true) {
+    throw new Error(
+      `Refusing to deploy to Cloud Run without API authentication configured. Pass --auth_token, --auth_token_secret, set ${AUTH_TOKEN_ENV_VAR} via --set-env-vars/--update-env-vars/--set-secrets/--update-secrets, or pass --allow_unauthenticated_api (also required if ${AUTH_TOKEN_ENV_VAR} is provided via --env-vars-file or already set on the service).`,
+    );
+  }
+
+  const hasA2aAuth =
+    options.a2aAuthToken !== undefined ||
+    hasApiAuth ||
+    hasExternalEnvA2aAuthToken ||
+    externalAuth.hasSecretA2aAuthToken;
+
+  const hasInlineAuthTokens =
+    options.authToken !== undefined ||
+    options.a2aAuthToken !== undefined ||
+    hasExternalEnvAuthToken ||
+    hasExternalEnvA2aAuthToken;
+
+  return {hasApiAuth, hasA2aAuth, hasInlineAuthTokens};
 }
 
 function validateGcloudExtraArgs(
@@ -57,18 +455,35 @@ function validateGcloudExtraArgs(
   }
 }
 
-function prepareGCloudArguments(options: DeployToCloudRunOptions): string[] {
+function prepareGCloudArguments(
+  options: DeployToCloudRunOptions,
+  hasInlineAuthTokens: boolean,
+): string[] {
   if (!options.project) {
     throw new Error('Project is required to prepare gcloud arguments.');
   }
   const regionOptions: string[] = options.region
     ? ['--region', options.region]
     : [];
-  const adkManagedArgs = ['--source', '--project', '--port', '--verbosity'];
+  // --flags-file can inject any managed flag (project, env vars, secrets, etc.).
+  const adkManagedArgs = [
+    '--source',
+    '--project',
+    '--port',
+    '--verbosity',
+    '--flags-file',
+  ];
   if (options.region) {
     adkManagedArgs.push('--region');
   }
-  if (options.a2aAuthToken) {
+  const envVars: string[] = [];
+  if (options.authToken !== undefined) {
+    envVars.push(`${AUTH_TOKEN_ENV_VAR}=${options.authToken.trim()}`);
+  }
+  if (options.a2aAuthToken !== undefined) {
+    envVars.push(`${A2A_AUTH_TOKEN_ENV_VAR}=${options.a2aAuthToken.trim()}`);
+  }
+  if (envVars.length > 0) {
     // Any gcloud env-var flag can drop the injected token, so claim them all.
     adkManagedArgs.push(
       '--update-env-vars',
@@ -78,10 +493,27 @@ function prepareGCloudArguments(options: DeployToCloudRunOptions): string[] {
       '--env-vars-file',
     );
   }
+  if (options.authTokenSecret !== undefined) {
+    // Any gcloud secret flag can drop the injected secret binding, so claim them all.
+    adkManagedArgs.push(
+      '--set-secrets',
+      '--update-secrets',
+      '--remove-secrets',
+      '--clear-secrets',
+    );
+  }
 
   if (options.extraGcloudArgs) {
     validateGcloudExtraArgs(options.extraGcloudArgs, adkManagedArgs);
   }
+
+  // Cap gcloud verbosity at info when inline bearer tokens are passed on argv
+  // so gcloud does not echo the full command line (including secrets) to stderr.
+  const requestedVerbosity = options.logLevel.toLowerCase();
+  const gcloudVerbosity =
+    hasInlineAuthTokens && requestedVerbosity === 'debug'
+      ? 'info'
+      : requestedVerbosity;
 
   const gcloudCommands: string[] = [
     'run',
@@ -93,25 +525,44 @@ function prepareGCloudArguments(options: DeployToCloudRunOptions): string[] {
     '--port',
     options.port.toString(),
     '--verbosity',
-    options.logLevel.toLowerCase(),
+    gcloudVerbosity,
   ];
 
-  if (options.a2aAuthToken) {
+  if (envVars.length > 0) {
+    gcloudCommands.push('--update-env-vars', envVars.join(','));
+  }
+  if (options.authTokenSecret !== undefined) {
     gcloudCommands.push(
-      '--update-env-vars',
-      `${A2A_AUTH_TOKEN_ENV_VAR}=${options.a2aAuthToken}`,
+      '--update-secrets',
+      `${AUTH_TOKEN_ENV_VAR}=${options.authTokenSecret}`,
     );
   }
 
-  const userLabels = [];
-  const extraArgsWithoutLabels = [];
-  if (options.extraGcloudArgs?.length) {
-    for (const arg of options.extraGcloudArgs) {
-      if (arg === '--labels') {
-        userLabels.push(arg.slice(9));
-      } else {
-        extraArgsWithoutLabels.push(arg);
+  const userLabels: string[] = [];
+  const extraArgsWithoutLabels: string[] = [];
+  const extraGcloudArgs = options.extraGcloudArgs ?? [];
+  for (let i = 0; i < extraGcloudArgs.length; i++) {
+    const arg = extraGcloudArgs[i];
+    if (arg.startsWith('--labels=')) {
+      const labelValue = arg.slice('--labels='.length);
+      for (const entry of splitGcloudDelimitedList(labelValue)) {
+        if (entry.length > 0) {
+          userLabels.push(entry);
+        }
       }
+    } else if (arg === '--labels') {
+      const nextArg = extraGcloudArgs[i + 1];
+      if (nextArg === undefined || nextArg.startsWith('-')) {
+        throw new InputValidationError('Missing value for --labels flag.');
+      }
+      for (const entry of splitGcloudDelimitedList(nextArg)) {
+        if (entry.length > 0) {
+          userLabels.push(entry);
+        }
+      }
+      i++;
+    } else {
+      extraArgsWithoutLabels.push(arg);
     }
   }
 
@@ -123,6 +574,9 @@ function prepareGCloudArguments(options: DeployToCloudRunOptions): string[] {
 }
 
 export async function deployToCloudRun(options: DeployToCloudRunOptions) {
+  const {hasApiAuth, hasA2aAuth, hasInlineAuthTokens} =
+    validateCloudRunAuthOptions(options);
+
   const project =
     options.project || (await resolveDefaultFromGcloudConfig('project'));
   if (!project || project === '(unset)') {
@@ -156,9 +610,11 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
   // Built before any directory is created: a conflicting extra gcloud arg
   // throws out of deployToCloudRun, and there is no `finally` this early to
   // remove a temp folder.
-  const gcloudCommands = prepareGCloudArguments(options);
+  const gcloudCommands = prepareGCloudArguments(options, hasInlineAuthTokens);
 
-  if (options.a2a && !options.a2aAuthToken) {
+  warnIfWithUi(options.withUi);
+
+  if (options.a2a && !hasA2aAuth) {
     console.warn(
       'SECURITY WARNING: deploying the A2A surface WITHOUT authentication, ' +
         'so any caller that can reach the service can invoke the agent and ' +
@@ -166,13 +622,6 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
         'credential.',
     );
   }
-
-  // Request to bundle any js or ts file into a single cjs file to be able to
-  // copy file with all it's dependencies correctly.
-  const agentLoader = new AgentLoader(
-    options.agentPath,
-    options.agentFileLoadOptions,
-  );
 
   const isFileProvided = await isFile(options.agentPath);
   const agentDir = isFileProvided
@@ -183,6 +632,15 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     (isFileProvided
       ? path.parse(options.agentPath).name
       : path.basename(options.agentPath));
+  validatePathSegment(appName, 'appName');
+  assertSafeDockerfileToken(appName, 'appName');
+
+  // Request to bundle any js or ts file into a single cjs file to be able to
+  // copy file with all it's dependencies correctly.
+  const agentLoader = new AgentLoader(
+    options.agentPath,
+    options.agentFileLoadOptions,
+  );
 
   console.info('Starting deployment to Cloud Run...');
 
@@ -218,10 +676,21 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
       a2a: options.a2a,
       agentFileLoadOptions: options.agentFileLoadOptions,
       adkVersion: options.adkVersion,
+      allowUnauthenticated:
+        !hasApiAuth && options.allowUnauthenticated === true,
+      enableDevRoutes: options.enableDevRoutes,
     });
 
     console.info('Deploying to Cloud Run...');
-    await spawnAsync('gcloud', gcloudCommands, {stdio: 'inherit'});
+    // Disable gcloud's default DEBUG file log (~/.config/gcloud/logs) whenever
+    // plaintext bearer tokens are passed on argv.
+    const spawnOptions = hasInlineAuthTokens
+      ? {
+          stdio: 'inherit' as const,
+          env: {...process.env, CLOUDSDK_CORE_DISABLE_FILE_LOGGING: '1'},
+        }
+      : {stdio: 'inherit' as const};
+    await spawnAsync('gcloud', gcloudCommands, spawnOptions);
   } catch (e: unknown) {
     console.error(
       '\x1b[31mFailed to deploy to Cloud Run:',

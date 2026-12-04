@@ -1143,4 +1143,195 @@ describe('A2ARemoteAgent', () => {
     const dumped = JSON.stringify(capturedParts);
     expect(dumped).not.toContain('SUPER_SECRET_DO_NOT_LEAK');
   });
+
+  describe('stream closing and missing client handling', () => {
+    const createClosableStream = ({
+      kind,
+      rejectOnNext,
+    }: {
+      kind: 'asyncGenerator' | 'closableAsyncIterable';
+      rejectOnNext: boolean;
+    }): {
+      stream: ReturnType<Client['sendMessageStream']>;
+      returnSpy: ReturnType<typeof vi.fn>;
+    } => {
+      let emitted = false;
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<A2AStreamEventData, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const next = async (): Promise<
+        IteratorResult<A2AStreamEventData, void>
+      > => {
+        if (rejectOnNext) {
+          throw new Error('stream next boom');
+        }
+        if (!emitted) {
+          emitted = true;
+          return {
+            value: {
+              kind: 'message',
+              messageId: 'msg-stream-1',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'chunk 1'}],
+            },
+            done: false,
+          };
+        }
+        return {value: undefined, done: true};
+      };
+
+      if (kind === 'asyncGenerator') {
+        const generator: AsyncGenerator<A2AStreamEventData, void, undefined> = {
+          next,
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        return {stream: generator, returnSpy};
+      }
+
+      const closableIterable: AsyncIterable<A2AStreamEventData> = {
+        [Symbol.asyncIterator]() {
+          return {
+            next,
+            return: returnSpy,
+          };
+        },
+      };
+      // @a2a-js/sdk types sendMessageStream as AsyncGenerator, while custom
+      // transports may return a plain closable AsyncIterable without throw().
+      return {
+        stream: closableIterable as unknown as ReturnType<
+          Client['sendMessageStream']
+        >,
+        returnSpy,
+      };
+    };
+
+    it.each(['asyncGenerator', 'closableAsyncIterable'] as const)(
+      'calls return(undefined) on %s when sendMessageStream next() rejects',
+      async (kind) => {
+        const {stream, returnSpy} = createClosableStream({
+          kind,
+          rejectOnNext: true,
+        });
+        vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(stream);
+
+        const agent = new RemoteA2AAgent({
+          name: 'testAgent',
+          client: mockClient,
+        });
+
+        const events: AdkEvent[] = [];
+        for await (const event of agent.runAsync(createMockContext())) {
+          events.push(event);
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(events).toHaveLength(1);
+        expect(events[0].errorMessage).toContain('stream next boom');
+      },
+    );
+
+    it.each(['asyncGenerator', 'closableAsyncIterable'] as const)(
+      'calls return(undefined) on %s when afterRequestCallbacks throws',
+      async (kind) => {
+        const {stream, returnSpy} = createClosableStream({
+          kind,
+          rejectOnNext: false,
+        });
+        vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(stream);
+
+        const agent = new RemoteA2AAgent({
+          name: 'testAgent',
+          client: mockClient,
+          afterRequestCallbacks: [
+            async () => {
+              throw new Error('afterRequestCallback boom');
+            },
+          ],
+        });
+
+        const events: AdkEvent[] = [];
+        for await (const event of agent.runAsync(createMockContext())) {
+          events.push(event);
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(events).toHaveLength(1);
+        expect(events[0].errorMessage).toContain('afterRequestCallback boom');
+      },
+    );
+
+    it.each(['asyncGenerator', 'closableAsyncIterable'] as const)(
+      'calls return(undefined) on %s on early consumer break',
+      async (kind) => {
+        const {stream, returnSpy} = createClosableStream({
+          kind,
+          rejectOnNext: false,
+        });
+        vi.mocked(mockClient.sendMessageStream).mockReturnValueOnce(stream);
+
+        const agent = new RemoteA2AAgent({
+          name: 'testAgent',
+          client: mockClient,
+        });
+
+        const events: AdkEvent[] = [];
+        for await (const event of agent.runAsync(createMockContext())) {
+          events.push(event);
+          break;
+        }
+
+        expect(events).toHaveLength(1);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      },
+    );
+
+    it('yields an error event when clientFactory.createFromAgentCard resolves undefined', async () => {
+      const card: AgentCard = {
+        name: 'Remote',
+        description: 'test',
+        protocolVersion: '1.0',
+        defaultInputModes: [],
+        defaultOutputModes: [],
+        capabilities: {streaming: true},
+        skills: [],
+        url: 'https://example.com',
+        version: '1.0',
+      };
+      // Simulate an external factory resolving undefined despite the SDK
+      // Promise<Client> return signature.
+      vi.mocked(mockClientFactory.createFromAgentCard).mockResolvedValueOnce(
+        undefined as unknown as Client,
+      );
+
+      const agent = new RemoteA2AAgent({
+        name: 'missingClientAgent',
+        agentCard: card,
+        clientFactory: mockClientFactory,
+      });
+
+      const events: AdkEvent[] = [];
+      for await (const event of agent.runAsync(createMockContext())) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].errorMessage).toContain(
+        'A2A client is not initialized for agent missingClientAgent.',
+      );
+      expect(events[0].turnComplete).toBe(true);
+    });
+  });
 });

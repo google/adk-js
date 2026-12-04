@@ -123,6 +123,7 @@
     "@google-cloud/aiplatform": "^6.10.0",
     "@google-cloud/secret-manager": "^7.2.0",
     "@google-cloud/storage": "^7.17.1",
+    "@kubernetes/client-node": "^1.4.0",
     "@mikro-orm/sqlite": "^7.2.5",
     "@modelcontextprotocol/sdk": "^1.26.0",
     "@opentelemetry/context-async-hooks": "^2.12.0",
@@ -137,6 +138,7 @@
     "@google-cloud/aiplatform": "^6.10.0",
     "@google-cloud/secret-manager": "^7.2.0",
     "@google-cloud/storage": "^7.17.1",
+    "@kubernetes/client-node": "^1.4.0",
     "@mikro-orm/mariadb": "^7.2.5",
     "@mikro-orm/mssql": "^7.2.5",
     "@mikro-orm/mysql": "^7.2.5",
@@ -153,6 +155,9 @@
       "optional": true
     },
     "@google-cloud/storage": {
+      "optional": true
+    },
+    "@kubernetes/client-node": {
       "optional": true
     },
     "@mikro-orm/mariadb": {

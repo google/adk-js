@@ -556,6 +556,48 @@ print(json.dumps(ast.literal_eval(calls[0].args[0])))`,
       },
     );
   });
+
+  it('stops without invoking executeCode when consumer breaks after the first preprocessed event', async () => {
+    const executor = new RecordingCodeExecutor({
+      stdout: 'explored',
+      stderr: '',
+      outputFiles: [],
+    });
+    const agent = new LlmAgent({
+      name: 'earlyBreakPreprocessAgent',
+      model: 'gemini-flash-latest',
+      codeExecutor: executor,
+    });
+    const {ctx} = createContextWithArtifacts(agent);
+    const llmRequest = createLlmRequest({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {text: 'Inspect CSV.'},
+            {
+              inlineData: {
+                mimeType: 'text/csv',
+                data: base64Encode(CSV_TEXT),
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const collected = [];
+    for await (const event of CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(
+      ctx,
+      llmRequest,
+    )) {
+      collected.push(event);
+      break;
+    }
+
+    expect(collected).toHaveLength(1);
+    expect(executor.inputs).toHaveLength(0);
+  });
 });
 
 describe('CodeExecutionResponseProcessor', () => {
@@ -647,6 +689,37 @@ describe('CodeExecutionResponseProcessor', () => {
       );
 
       expect(events).toHaveLength(0);
+    });
+
+    it('stops without invoking executeCode or clearing response content when consumer breaks after the first response event', async () => {
+      const executor = new RecordingCodeExecutor({
+        stdout: 'ok',
+        stderr: '',
+        outputFiles: [],
+      });
+      const agent = new LlmAgent({
+        name: 'earlyBreakPostprocessAgent',
+        model: 'gemini-flash-latest',
+        codeExecutor: executor,
+      });
+      const ctx = createMockInvocationContext(agent);
+      const llmResponse: LlmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [{text: '```python\nprint(1)\n```'}],
+        },
+      };
+
+      const collected = [];
+      for await (const event of responseProcessor.runAsync(ctx, llmResponse)) {
+        collected.push(event);
+        break;
+      }
+
+      expect(collected).toHaveLength(1);
+      expect(executor.inputs).toHaveLength(0);
+      expect(llmResponse.content).toBeDefined();
     });
   });
 

@@ -234,6 +234,7 @@ describe('AdkApiServer state boundary security', () => {
         agentLoader: new MapAgentLoader(new Map([['tenantApp', agent]])),
         sessionService,
         evalSetsManager,
+        enableDevRoutes: true,
       });
       servers.push(server);
       await server.start();
@@ -504,6 +505,7 @@ describe('AdkApiServer state boundary security', () => {
         agentLoader: new MapAgentLoader(new Map([['evalApp', agent]])),
         sessionService,
         evalSetsManager,
+        enableDevRoutes: true,
       });
       servers.push(server);
       await server.start();
@@ -662,6 +664,7 @@ describe('AdkApiServer state boundary security', () => {
         sessionService,
         artifactService,
         evalSetsManager,
+        enableDevRoutes: true,
       });
       servers.push(server);
       await server.start();
