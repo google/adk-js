@@ -123,6 +123,25 @@ When `agentParentFolder` is given, `agentName` must be a single path segment ins
 
 When deploying to Vertex AI Agent Engine (`adk deploy agent_engine`, `adk deploy agent-engine`, `adk deploy reasoning_engine`, or `adk deploy reasoning-engine`), `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` defined in the agent directory's `.env` file are automatically resolved as the target Google Cloud project and region when `--project` or `--region` flags are omitted. If `--project` or `--region` is explicitly specified on the command line, the explicit CLI option takes precedence. Agent Engine deployments also set `spec.agentFramework` to `'google-adk'` when creating or updating a Reasoning Engine resource, and include `'spec.agent_framework'` in `updateMask` on updates.
 
+### Agent Engine config file (`--agent_engine_config_file`)
+
+`adk deploy agent_engine` (and `agent-engine`, `reasoning_engine`, `reasoning-engine`) accepts `--agent-engine-config-file, --agent_engine_config_file <string>` (`DeployToAgentEngineOptions.agentEngineConfigFile`). When omitted, deployment looks for `<agentDir>/.agent_engine_config.json` and ignores a missing fallback file; when an explicit path is empty or missing on disk, deployment fails before staging or running Cloud Build.
+
+- **Supported fields**: Accepts both `camelCase` and `snake_case` config keys (including nested `spec` / `deploymentSpec` equivalents) for `displayName`, `description`, `labels`, `encryptionSpec` (`kmsKeyName`), `serviceAccount`, `minInstances` (`>= 0`), `maxInstances` (`>= 1`), `containerConcurrency` (`>= 1`), `resourceLimits`, `pscInterfaceConfig`, and `env` / `envVars` / `env_vars` (as an object map or `{name, value}` array). User-defined `env` and `labels` keys are preserved verbatim.
+- **Precedence**: `explicit CLI/caller options > .env (for env vars) > config file > built-in defaults`. Environment variables are merged per key rather than replaced wholesale, so variables defined only in `.agent_engine_config.json` survive alongside `.env` and caller `env` entries. An empty `displayName` falls back to `appName` on create and is omitted (along with `'display_name'` in `updateMask`) on update. Platform-injected runtime env vars are stripped, and override notices log sorted env variable names only without printing values.
+- **Updates (`--agent_engine_id`)**: Only caller- or config-supplied fields are sent in `config` and `updateMask`, preserving server-managed settings when fields are omitted (`encryptionSpec` is immutable after creation and is sent on creation only).
+
+### Deploying to Cloud Run (`adk deploy cloud_run`)
+
+`adk deploy cloud_run [agents_dir]` (`cloud-run`) builds and deploys the agent container with `gcloud run deploy`. Pass extra `gcloud` flags after `--` (or as `-`/`--flag=value` flags before `--`; space-separated extra `gcloud` option values must follow `--`); when `[agents_dir]` is omitted, `agentPath` defaults to `process.cwd()`.
+
+```bash
+adk deploy cloud_run --project=my-project --region=us-central1 path/to/my_agent -- --memory=1Gi --labels=env=prod
+```
+
+- **Conflict checks**: Extra arguments cannot override ADK-managed flags (`--source`, `--project`, `--port`, `--verbosity`, `--flags-file`, `--region` when set, env-var flags when `--auth_token` or `--a2a_auth_token` is set, or secret flags when `--auth_token_secret` is set).
+- **Label merging**: Both `--labels=k1=v1,k2=v2` (single or repeated) and space-separated `--labels k1=v1` are merged with `created-by=adk` into a single `--labels` flag. Empty `--labels=` values are ignored without trailing commas, and `--labels` without a value throws `InputValidationError`.
+
 ### ADK service options
 
 The ADK CLI commands (`run`, `web`, `api_server` / `api-server`, `deploy cloud_run` / `deploy cloud-run`, `deploy gke`, `deploy agent_engine` / `deploy agent-engine`, and `deploy reasoning_engine` / `deploy reasoning-engine`) support configurable backend services via `--session-service-uri` (`--session_service_uri`), `--artifact-service-uri` (`--artifact_service_uri`), and `--memory-service-uri` (`--memory_service_uri`):
@@ -269,7 +288,17 @@ On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `
    - `RESPONSE_MATCH_SCORE_KEY` (`'response_match_score'`) and `RESPONSE_EVALUATION_SCORE_KEY` (`'response_evaluation_score'`): unigram ROUGE-1 F1 score in `[0, 1]` between the expected `reference` and the actual `reference`.
 5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also wrap its generator in `Aclosing` for deterministic stream cleanup.
 
-`getRegisteredEvalMetrics()` returns fresh `MetricInfo[]` descriptors (`{metricName, description, metricValueInfo: {interval: {minValue: 0, openAtMin: false, maxValue: 1, openAtMax: false}}, requiresThreshold: true}`) for the three supported metrics (`MetricInfo`, `MetricValueInfo`, `MetricInterval`, and `ListMetricsInfoResponse` are exported from `@google/adk`). On `AdkApiServer`, `GET /apps/:appName/eval_metrics` returns `MetricInfo[]` and `GET /dev/apps/:appName/metrics-info` returns `ListMetricsInfoResponse` (`{metricsInfo: MetricInfo[]}`), validating `appName` as a single path segment and returning HTTP 400 on invalid input.
+`getRegisteredEvalMetrics()` returns fresh `MetricInfo[]` descriptors (`{metricName, description, metricValueInfo: {interval: {minValue: 0, openAtMin: false, maxValue: 1, openAtMax: false}}, requiresThreshold: true}`) for the three supported metrics (`MetricInfo`, `MetricValueInfo`, `MetricInterval`, and `ListMetricsInfoResponse` are exported from `@google/adk`). On `AdkApiServer`, `GET /apps/:appName/eval_metrics` returns `MetricInfo[]`, and both `GET /apps/:appName/metrics-info` and `GET /dev/apps/:appName/metrics-info` return `ListMetricsInfoResponse` (`{metricsInfo: MetricInfo[]}`), validating `appName` as a single path segment and returning HTTP 400 on invalid input.
+
+`@google/adk` also exports `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest` (with `evalCaseIds?: string[]` and required `@deprecated evalIds: string[]`), `RunEvalResponse`, and `ListEvalResultsResponse`. `AdkApiServer` mounts the hyphenated evaluation routes under both `/apps/:appName/...` and `/dev/apps/:appName/...` alongside the legacy underscore routes:
+
+- `POST .../eval-sets`: Accepts `CreateEvalSetRequest` (`evalSet` or `eval_set`) and returns the created `EvalSet` (legacy `POST .../eval_sets/:evalSetId` returns `{}`).
+- `GET .../eval-sets`: Returns `ListEvalSetsResponse` (`{evalSetIds}`, defaulting to `[]` on `NotFoundError`; legacy `GET .../eval_sets` returns `string[]`).
+- `POST .../eval-sets/:evalSetId/add-session` (and `.../add_session`): Adds a session as an `EvalCase`.
+- `GET` / `PUT` / `DELETE .../eval-sets/:evalSetId/eval-cases/:evalCaseId` (and `.../evals/:evalCaseId`): Reads, updates, or deletes an `EvalCase`.
+- `POST .../eval-sets/:evalSetId/run`: Accepts `RunEvalRequest` (preferring non-empty `evalCaseIds` over `evalIds`, treating explicit `null` on optional fields as omitted, with `evalMetrics` entries accepting `metricName` or `metric_name` and a finite `threshold`) and returns `RunEvalResponse` (`{runEvalResults}`; legacy `POST .../eval_sets/:evalSetId/run_eval` returns `RunEvalResult[]`).
+- `GET .../eval-results`: Returns `ListEvalResultsResponse` (`{evalResultIds}`; legacy `GET .../eval_results` returns `string[]`), returning HTTP 400 on `InputValidationError`.
+- `GET .../eval-results/:evalResultId` (and `.../eval_results/:evalResultId`): Returns `EvalSetResult`.
 
 ### Managing eval sets, persisting evaluation results, and closing runners
 

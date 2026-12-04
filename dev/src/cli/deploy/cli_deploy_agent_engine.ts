@@ -25,6 +25,11 @@ import {
 import {AgentLoader} from '../../utils/agent_loader.js';
 import {createTempDir, isFile, isFolderExists} from '../../utils/file_utils.js';
 import {
+  readAgentEngineConfig,
+  validateAgentEngineInstanceBounds,
+  validateAgentEngineScalingCount,
+} from './agent_engine_config.js';
+import {
   assertSafeDockerfileToken,
   assertValidDeployAuthToken,
   BaseDeployOptions,
@@ -38,6 +43,9 @@ import {
 
 const DEFAULT_MAX_ATTEMPTS = 30;
 const AGENT_FRAMEWORK = 'google-adk';
+const DEFAULT_CONTAINER_CONCURRENCY = 9;
+const DEFAULT_MIN_INSTANCES = 1;
+const DEFAULT_MAX_INSTANCES = 10;
 
 // Platform-managed variables injected by the Agent Engine runtime at container
 // startup. Forwarding them from a local .env or deploy config would overwrite
@@ -60,8 +68,14 @@ export interface DeployToAgentEngineOptions extends BaseDeployOptions {
   minInstances?: number;
   maxInstances?: number;
   /**
+   * Optional path to a `.agent_engine_config.json` file. Defaults to
+   * `<agentDir>/.agent_engine_config.json` when present.
+   */
+  agentEngineConfigFile?: string;
+  /**
    * Environment variables to set on the deployed container. They are merged
-   * over the variables read from the agent directory's `.env` file.
+   * over the variables read from `.agent_engine_config.json` and the agent
+   * directory's `.env` file.
    */
   env?: DeploymentEnv;
 }
@@ -167,9 +181,13 @@ function normalizeEnvMap(env?: DeploymentEnv): Record<string, string> {
 }
 
 interface ResolveDeploymentEnvParams {
+  /** Variables read from `.agent_engine_config.json`, if present. */
+  configEnv?: Record<string, string>;
+  /** Resolved path to the config file, used in telemetry attribution notices. */
+  configFilePath?: string;
   /** Variables read from the agent directory's `.env` file. */
   dotenvVars: Record<string, string>;
-  /** Variables passed by the caller. They take precedence over `.env`. */
+  /** Variables passed by the caller. They take precedence over `.env` and config. */
   callerEnv?: DeploymentEnv;
   /** Whether `--otel_to_cloud` was explicitly passed. */
   otelToCloud: boolean;
@@ -187,9 +205,10 @@ interface ResolvedDeploymentEnv {
 /**
  * Resolves the deployment environment variables and the telemetry setting.
  *
- * If `otelToCloud` is true, sets `GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY`
- * to `true` and defaults `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` to `false`
- * unless it is already set. Otherwise, a value of `true` or `1` for
+ * Precedence is `callerEnv > dotenvVars > configEnv`. If `otelToCloud` is true,
+ * sets `GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY` to `true` and defaults
+ * `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` to `false` unless it is already set.
+ * Otherwise, a value of `true` or `1` for
  * `GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY` turns telemetry on. Variables
  * that the Agent Engine runtime injects are dropped.
  *
@@ -198,14 +217,30 @@ interface ResolvedDeploymentEnv {
 function resolveDeploymentEnv(
   params: ResolveDeploymentEnvParams,
 ): ResolvedDeploymentEnv {
+  const configEnv: Record<string, string> =
+    params.configEnv ?? Object.create(null);
+  const callerEnvMap = normalizeEnvMap(params.callerEnv);
   const envVars: Record<string, string> = Object.create(null);
-  for (const [key, value] of Object.entries(params.dotenvVars)) {
-    envVars[key] = value;
+  for (const source of [configEnv, params.dotenvVars, callerEnvMap]) {
+    for (const [key, value] of Object.entries(source)) {
+      envVars[key] = value;
+    }
   }
-  for (const [key, value] of Object.entries(
-    normalizeEnvMap(params.callerEnv),
-  )) {
-    envVars[key] = value;
+
+  if (Object.keys(configEnv).length > 0) {
+    const overriddenNames = Object.keys(configEnv)
+      .filter(
+        (name) =>
+          !PLATFORM_INJECTED_ENV_VARS.has(name) &&
+          (Object.hasOwn(params.dotenvVars, name) ||
+            Object.hasOwn(callerEnvMap, name)),
+      )
+      .sort();
+    if (overriddenNames.length > 0) {
+      console.info(
+        `Overriding env vars in Agent Engine config: ${overriddenNames.join(', ')}`,
+      );
+    }
   }
 
   for (const name of Object.keys(envVars)) {
@@ -219,19 +254,34 @@ function resolveDeploymentEnv(
 
   let otelToCloud = params.otelToCloud;
   if (otelToCloud) {
-    if (ENABLE_TELEMETRY_ENV_VAR in params.dotenvVars) {
+    if (Object.hasOwn(params.dotenvVars, ENABLE_TELEMETRY_ENV_VAR)) {
       console.warn(
         `Ignoring ${ENABLE_TELEMETRY_ENV_VAR} in .env as \`--otel_to_cloud\` was explicitly passed and takes precedence`,
       );
+    } else if (Object.hasOwn(configEnv, ENABLE_TELEMETRY_ENV_VAR)) {
+      console.warn(
+        `Ignoring ${ENABLE_TELEMETRY_ENV_VAR} in Agent Engine config as \`--otel_to_cloud\` was explicitly passed and takes precedence`,
+      );
     }
     envVars[ENABLE_TELEMETRY_ENV_VAR] = 'true';
-    if (!(CAPTURE_MESSAGE_CONTENT_ENV_VAR in envVars)) {
+    if (!Object.hasOwn(envVars, CAPTURE_MESSAGE_CONTENT_ENV_VAR)) {
       envVars[CAPTURE_MESSAGE_CONTENT_ENV_VAR] = 'false';
     }
-  } else if (['true', '1'].includes(envVars[ENABLE_TELEMETRY_ENV_VAR])) {
+  } else if (
+    Object.hasOwn(envVars, ENABLE_TELEMETRY_ENV_VAR) &&
+    ['true', '1'].includes(envVars[ENABLE_TELEMETRY_ENV_VAR])
+  ) {
     otelToCloud = true;
+    const telemetrySource = Object.hasOwn(
+      callerEnvMap,
+      ENABLE_TELEMETRY_ENV_VAR,
+    )
+      ? 'caller env'
+      : Object.hasOwn(params.dotenvVars, ENABLE_TELEMETRY_ENV_VAR)
+        ? params.envFilePath
+        : (params.configFilePath ?? 'Agent Engine config');
     console.info(
-      `\`--otel_to_cloud\` is set to true by ${ENABLE_TELEMETRY_ENV_VAR} in ${params.envFilePath}`,
+      `\`--otel_to_cloud\` is set to true by ${ENABLE_TELEMETRY_ENV_VAR} in ${telemetrySource}`,
     );
   }
 
@@ -268,7 +318,20 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
     assertSafeGcsBucketName(options.stagingBucket, 'stagingBucket');
   }
 
-  const displayName = options.displayName || appName;
+  const validatedMinInstances =
+    options.minInstances !== undefined
+      ? validateAgentEngineScalingCount(options.minInstances, 'minInstances', 0)
+      : undefined;
+  const validatedMaxInstances =
+    options.maxInstances !== undefined
+      ? validateAgentEngineScalingCount(options.maxInstances, 'maxInstances', 1)
+      : undefined;
+
+  const {config: fileConfig, sourcePath: configFilePath} =
+    await readAgentEngineConfig({
+      agentDir,
+      configFilePath: options.agentEngineConfigFile,
+    });
 
   const envFilePath = path.join(agentDir, '.env');
   const dotenvVars = await readAgentDotenv(envFilePath);
@@ -350,7 +413,57 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       : undefined;
   const isUpdate = reasoningEngineName !== undefined;
 
+  const callerDisplayName =
+    options.displayName !== undefined && options.displayName.length > 0
+      ? options.displayName
+      : undefined;
+  if (callerDisplayName !== undefined && fileConfig.displayName !== undefined) {
+    console.info(
+      `Overriding displayName in Agent Engine config with ${callerDisplayName}`,
+    );
+  }
+  const explicitDisplayName = callerDisplayName ?? fileConfig.displayName;
+  const displayName = explicitDisplayName ?? appName;
+
+  if (
+    options.description !== undefined &&
+    fileConfig.description !== undefined
+  ) {
+    console.info(
+      `Overriding description in Agent Engine config with ${options.description}`,
+    );
+  }
+  const description = options.description ?? fileConfig.description;
+
+  if (
+    validatedMinInstances !== undefined &&
+    fileConfig.minInstances !== undefined
+  ) {
+    console.info(
+      `Overriding minInstances in Agent Engine config with ${validatedMinInstances}`,
+    );
+  }
+  const minInstances = validatedMinInstances ?? fileConfig.minInstances;
+
+  if (
+    validatedMaxInstances !== undefined &&
+    fileConfig.maxInstances !== undefined
+  ) {
+    console.info(
+      `Overriding maxInstances in Agent Engine config with ${validatedMaxInstances}`,
+    );
+  }
+  const maxInstances = validatedMaxInstances ?? fileConfig.maxInstances;
+
+  const createMinInstances = minInstances ?? DEFAULT_MIN_INSTANCES;
+  const createMaxInstances = maxInstances ?? DEFAULT_MAX_INSTANCES;
+  validateAgentEngineInstanceBounds(
+    isUpdate ? minInstances : createMinInstances,
+    isUpdate ? maxInstances : createMaxInstances,
+  );
   const {env, otelToCloud} = resolveDeploymentEnv({
+    configEnv: fileConfig.env,
+    configFilePath,
     dotenvVars,
     callerEnv: options.env,
     otelToCloud: Boolean(options.otelToCloud),
@@ -455,35 +568,52 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
     });
 
     const config = {
-      // On update, the display name is sent only when the caller sets it, so
-      // a name chosen at create time is kept.
-      ...(!isUpdate || options.displayName !== undefined ? {displayName} : {}),
-      description: options.description,
+      // On update, the display name is sent only when the caller or config sets
+      // it, so a name chosen at create time is kept.
+      ...(!isUpdate || explicitDisplayName !== undefined ? {displayName} : {}),
+      description,
+      ...(fileConfig.labels !== undefined ? {labels: fileConfig.labels} : {}),
+      ...(!isUpdate && fileConfig.encryptionSpec !== undefined
+        ? {encryptionSpec: fileConfig.encryptionSpec}
+        : {}),
       spec: {
         agentFramework: AGENT_FRAMEWORK,
         containerSpec: {
           imageUri: imageTag,
         },
-        // On update, only the scaling fields the caller set are sent, so
-        // values tuned outside the CLI are kept.
+        ...(fileConfig.serviceAccount !== undefined
+          ? {serviceAccount: fileConfig.serviceAccount}
+          : {}),
+        // On update, only the scaling fields the caller or config set are sent,
+        // so values tuned outside the CLI are kept.
         deploymentSpec: isUpdate
           ? {
-              ...(options.minInstances !== undefined
-                ? {minInstances: options.minInstances}
+              ...(fileConfig.containerConcurrency !== undefined
+                ? {containerConcurrency: fileConfig.containerConcurrency}
                 : {}),
-              ...(options.maxInstances !== undefined
-                ? {maxInstances: options.maxInstances}
+              ...(minInstances !== undefined ? {minInstances} : {}),
+              ...(maxInstances !== undefined ? {maxInstances} : {}),
+              ...(fileConfig.resourceLimits !== undefined
+                ? {resourceLimits: fileConfig.resourceLimits}
+                : {}),
+              ...(fileConfig.pscInterfaceConfig !== undefined
+                ? {pscInterfaceConfig: fileConfig.pscInterfaceConfig}
                 : {}),
               ...(env.length > 0 ? {env} : {}),
             }
           : {
-              containerConcurrency: 9,
-              minInstances: options.minInstances ?? 1,
-              maxInstances: options.maxInstances ?? 10,
-              resourceLimits: {
+              containerConcurrency:
+                fileConfig.containerConcurrency ??
+                DEFAULT_CONTAINER_CONCURRENCY,
+              minInstances: createMinInstances,
+              maxInstances: createMaxInstances,
+              resourceLimits: fileConfig.resourceLimits ?? {
                 cpu: '1',
                 memory: '2Gi',
               },
+              ...(fileConfig.pscInterfaceConfig !== undefined
+                ? {pscInterfaceConfig: fileConfig.pscInterfaceConfig}
+                : {}),
               // Omitted when empty so a deployment without variables sends the
               // same request as before.
               ...(env.length > 0 ? {env} : {}),
@@ -493,22 +623,41 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
 
     let apiResponse;
     if (reasoningEngineName !== undefined) {
+      if (fileConfig.encryptionSpec !== undefined) {
+        console.info(
+          'Ignoring encryptionSpec in Agent Engine config on update as encryptionSpec is immutable after creation.',
+        );
+      }
       console.info('Updating Reasoning Engine resource in Vertex AI...');
       // Without a mask the PATCH replaces the whole spec and drops fields the
       // server manages, such as the telemetry flag in deploymentSpec.env.
       // The display name, description and scaling fields go into the mask
-      // only when the caller sets them, so values set outside the CLI survive
-      // an update. The env list goes into the mask only when it is not empty.
+      // only when the caller or config sets them, so values set outside the
+      // CLI survive an update. The env list goes into the mask only when it is
+      // not empty, and encryptionSpec is omitted because it is immutable.
       const updateMask = [
-        ...(options.displayName !== undefined ? ['display_name'] : []),
-        ...(options.description !== undefined ? ['description'] : []),
+        ...(explicitDisplayName !== undefined ? ['display_name'] : []),
+        ...(description !== undefined ? ['description'] : []),
+        ...(fileConfig.labels !== undefined ? ['labels'] : []),
         'spec.agent_framework',
         'spec.container_spec',
-        ...(options.minInstances !== undefined
+        ...(fileConfig.serviceAccount !== undefined
+          ? ['spec.service_account']
+          : []),
+        ...(fileConfig.containerConcurrency !== undefined
+          ? ['spec.deployment_spec.container_concurrency']
+          : []),
+        ...(minInstances !== undefined
           ? ['spec.deployment_spec.min_instances']
           : []),
-        ...(options.maxInstances !== undefined
+        ...(maxInstances !== undefined
           ? ['spec.deployment_spec.max_instances']
+          : []),
+        ...(fileConfig.resourceLimits !== undefined
+          ? ['spec.deployment_spec.resource_limits']
+          : []),
+        ...(fileConfig.pscInterfaceConfig !== undefined
+          ? ['spec.deployment_spec.psc_interface_config']
           : []),
         ...(env.length > 0 ? ['spec.deployment_spec.env'] : []),
       ].join(',');

@@ -1859,4 +1859,169 @@ describe('deployToCloudRun', () => {
       },
     );
   });
+
+  describe('extra gcloud arguments and label merging', () => {
+    it.each<{
+      name: string;
+      extraGcloudArgs: string[] | undefined;
+      expectedLabels: string;
+      expectedExtraArgs: string[];
+    }>([
+      {
+        name: 'defaults to created-by=adk when extraGcloudArgs is undefined',
+        extraGcloudArgs: undefined,
+        expectedLabels: 'created-by=adk',
+        expectedExtraArgs: [],
+      },
+      {
+        name: 'defaults to created-by=adk when extraGcloudArgs is empty',
+        extraGcloudArgs: [],
+        expectedLabels: 'created-by=adk',
+        expectedExtraArgs: [],
+      },
+      {
+        name: 'merges a single --labels=key=value flag',
+        extraGcloudArgs: ['--labels=env=test'],
+        expectedLabels: 'created-by=adk,env=test',
+        expectedExtraArgs: [],
+      },
+      {
+        name: 'merges comma-separated labels in one --labels= flag',
+        extraGcloudArgs: ['--labels=env=test,team=myteam'],
+        expectedLabels: 'created-by=adk,env=test,team=myteam',
+        expectedExtraArgs: [],
+      },
+      {
+        name: 'merges --labels= when mixed with other gcloud flags',
+        extraGcloudArgs: ['--memory=1Gi', '--labels=env=test', '--cpu=1'],
+        expectedLabels: 'created-by=adk,env=test',
+        expectedExtraArgs: ['--memory=1Gi', '--cpu=1'],
+      },
+      {
+        name: 'merges repeated --labels= flags',
+        extraGcloudArgs: ['--labels=env=test', '--labels=team=myteam'],
+        expectedLabels: 'created-by=adk,env=test,team=myteam',
+        expectedExtraArgs: [],
+      },
+      {
+        name: 'merges space-separated --labels value',
+        extraGcloudArgs: ['--labels', 'env=test', '--cpu=1'],
+        expectedLabels: 'created-by=adk,env=test',
+        expectedExtraArgs: ['--cpu=1'],
+      },
+      {
+        name: 'ignores an empty --labels= flag without trailing comma',
+        extraGcloudArgs: ['--labels=', '--cpu=1'],
+        expectedLabels: 'created-by=adk',
+        expectedExtraArgs: ['--cpu=1'],
+      },
+      {
+        name: 'merges --labels=env=prod with --timeout and --max-instances',
+        extraGcloudArgs: [
+          '--timeout=300',
+          '--labels=env=prod',
+          '--max-instances=10',
+        ],
+        expectedLabels: 'created-by=adk,env=prod',
+        expectedExtraArgs: ['--timeout=300', '--max-instances=10'],
+      },
+    ])(
+      '$name',
+      async ({extraGcloudArgs, expectedLabels, expectedExtraArgs}) => {
+        await deployToCloudRun({
+          ...defaultOptions,
+          extraGcloudArgs,
+        });
+
+        const gcloudArgs = spawnMock.mock.calls[0]?.[1];
+        expect(gcloudArgs).toBeDefined();
+        if (!gcloudArgs) {
+          return;
+        }
+        const labelFlagCount = gcloudArgs.filter(
+          (arg) => arg === '--labels' || arg.startsWith('--labels='),
+        ).length;
+        expect(labelFlagCount).toBe(1);
+        const labelsIndex = gcloudArgs.indexOf('--labels');
+        expect(labelsIndex).toBeGreaterThan(-1);
+        expect(gcloudArgs[labelsIndex + 1]).toBe(expectedLabels);
+        for (const extraArg of expectedExtraArgs) {
+          expect(gcloudArgs).toContain(extraArg);
+        }
+      },
+    );
+
+    it.each([
+      {
+        name: 'trailing --labels without a value',
+        extraGcloudArgs: ['--labels'],
+      },
+      {
+        name: '--labels followed immediately by another flag',
+        extraGcloudArgs: ['--labels', '--cpu=1'],
+      },
+    ])('rejects $name with InputValidationError', async ({extraGcloudArgs}) => {
+      await expect(
+        deployToCloudRun({
+          ...defaultOptions,
+          tempFolder: undefined,
+          extraGcloudArgs,
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        name: 'conflicting --project=conflict-project',
+        extraGcloudArgs: ['--project=conflict-project'],
+        expectedConflict: '--project',
+      },
+      {
+        name: 'conflicting --port=9000',
+        extraGcloudArgs: ['--port=9000'],
+        expectedConflict: '--port',
+      },
+      {
+        name: 'conflicting --region=us-west1',
+        extraGcloudArgs: ['--region=us-west1'],
+        expectedConflict: '--region',
+      },
+      {
+        name: 'conflicting --source=/other',
+        extraGcloudArgs: ['--source=/other'],
+        expectedConflict: '--source',
+      },
+      {
+        name: 'conflicting --verbosity=debug',
+        extraGcloudArgs: ['--verbosity=debug'],
+        expectedConflict: '--verbosity',
+      },
+      {
+        name: 'conflicting space-separated --project conflict-project',
+        extraGcloudArgs: ['--project', 'conflict-project'],
+        expectedConflict: '--project',
+      },
+    ])(
+      'rejects $name before creating a temp folder',
+      async ({extraGcloudArgs, expectedConflict}) => {
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            tempFolder: undefined,
+            extraGcloudArgs,
+          }),
+        ).rejects.toThrow(
+          new RegExp(
+            `${expectedConflict}.*conflict with ADK's automatic configuration`,
+          ),
+        );
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+  });
 });

@@ -24,6 +24,7 @@ import {
   getEvaluationCriteriaOrDefault,
   getSessionServiceFromUri,
   InMemoryMemoryService,
+  InputValidationError,
   isApp,
   isBaseAgent,
   loadDotenvForAgent,
@@ -461,6 +462,159 @@ function getAllowedHosts(option?: string): string[] | undefined {
   return hosts.length > 0 ? hosts : undefined;
 }
 
+interface CommandWithRawArgs extends Command {
+  rawArgs?: readonly string[];
+}
+
+function getRootRawArgs(command: Command): readonly string[] {
+  let current: Command = command;
+  while (current.parent) {
+    current = current.parent;
+  }
+  const rootWithRawArgs: CommandWithRawArgs = current;
+  return Array.isArray(rootWithRawArgs.rawArgs) ? rootWithRawArgs.rawArgs : [];
+}
+
+function consumesNextToken(
+  command: Command,
+  token: string,
+  nextToken: string | undefined,
+): boolean {
+  if (!token.startsWith('-') || token.length <= 1 || token.includes('=')) {
+    return false;
+  }
+  let matched: Option | undefined;
+  if (token.startsWith('--') || token.length === 2) {
+    matched = command.options.find(
+      (opt) => opt.long === token || opt.short === token,
+    );
+  } else {
+    for (let idx = 1; idx < token.length; idx++) {
+      const candidate = command.options.find(
+        (opt) => opt.short === `-${token[idx]}`,
+      );
+      if (!candidate) {
+        return false;
+      }
+      if (candidate.required || candidate.optional) {
+        if (idx < token.length - 1) {
+          return false;
+        }
+        matched = candidate;
+        break;
+      }
+    }
+  }
+  if (!matched) {
+    return false;
+  }
+  if (matched.required) {
+    return true;
+  }
+  return Boolean(
+    matched.optional &&
+    nextToken !== undefined &&
+    (!nextToken.startsWith('-') || nextToken.length === 1),
+  );
+}
+
+function parseStrictOptionalNumber(value: unknown): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    return Number.NaN;
+  }
+  const trimmed = value.trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+}
+
+function findSeparatorIndexInCommandRawArgs(
+  command: Command,
+  rawArgs: readonly string[],
+): number | undefined {
+  if (rawArgs.length === 0) {
+    return undefined;
+  }
+  const cmdNames = new Set([command.name(), ...command.aliases()]);
+  const deployIdx = rawArgs.indexOf('deploy');
+  const cmdStartIndex = rawArgs.findIndex(
+    (arg, idx) => idx > deployIdx && cmdNames.has(arg),
+  );
+  if (cmdStartIndex === -1) {
+    return undefined;
+  }
+  for (let i = cmdStartIndex + 1; i < rawArgs.length; i++) {
+    const arg = rawArgs[i];
+    if (arg === '--') {
+      return i;
+    }
+    if (consumesNextToken(command, arg, rawArgs[i + 1])) {
+      i++;
+    }
+  }
+  return -1;
+}
+
+function resolveCloudRunCommandArgs(command: Command): {
+  agentPath: string;
+  extraGcloudArgs: string[];
+} {
+  const rawArgs = getRootRawArgs(command);
+  const rawSepIndex = findSeparatorIndexInCommandRawArgs(command, rawArgs);
+  let beforeSep: string[];
+  let afterSep: string[];
+
+  if (rawSepIndex !== undefined) {
+    if (rawSepIndex !== -1) {
+      const afterCount = rawArgs.length - rawSepIndex - 1;
+      const splitIndex = Math.max(0, command.args.length - afterCount);
+      const beforeEnd =
+        splitIndex > 0 && command.args[splitIndex - 1] === '--'
+          ? splitIndex - 1
+          : splitIndex;
+      beforeSep = command.args.slice(0, beforeEnd);
+      afterSep = command.args.slice(splitIndex);
+    } else {
+      beforeSep = [...command.args];
+      afterSep = [];
+    }
+  } else {
+    const cmdSepIndex = command.args.indexOf('--');
+    if (cmdSepIndex !== -1) {
+      beforeSep = command.args.slice(0, cmdSepIndex);
+      afterSep = command.args.slice(cmdSepIndex + 1);
+    } else {
+      beforeSep = [...command.args];
+      afterSep = [];
+    }
+  }
+
+  const positionalArgs: string[] = [];
+  const beforeFlags: string[] = [];
+  for (const arg of beforeSep) {
+    if (arg.startsWith('-')) {
+      beforeFlags.push(arg);
+    } else {
+      positionalArgs.push(arg);
+    }
+  }
+
+  if (positionalArgs.length > 1) {
+    throw new InputValidationError(
+      'Unexpected positional arguments before "--". Provide at most one [agents_dir] and pass extra gcloud flag values with "=" or after "--".',
+    );
+  }
+
+  return {
+    agentPath:
+      positionalArgs.length === 1
+        ? getAbsolutePath(positionalArgs[0])
+        : process.cwd(),
+    extraGcloudArgs: [...beforeFlags, ...afterSep],
+  };
+}
+
 const AGENT_DIR_ARGUMENT = new Argument(
   '[agents_dir]',
   'Agent file or directory of agents to serve. For directory the internal structure should be agents_dir/{agentName}.js or agents_dir/{agentName}/agent.js. Agent file should has export of the rootAgent as instance of BaseAgent (e.g LlmAgent) or a Workflow',
@@ -634,6 +788,10 @@ export const MIN_INSTANCES_OPTION = new Option(
 export const MAX_INSTANCES_OPTION = new Option(
   '--max-instances, --max_instances [number]',
   'Optional. The maximum number of application instances that can be launched to handle increased traffic. Default: 10.',
+);
+export const AGENT_ENGINE_CONFIG_FILE_OPTION = new Option(
+  '--agent-engine-config-file, --agent_engine_config_file <string>',
+  'Optional. The filepath to the `.agent_engine_config.json` file to use. The values in this file will be overridden by the values set by other flags. (default: the `.agent_engine_config.json` file in the `agent` directory, if any.)',
 );
 
 /**
@@ -1074,6 +1232,9 @@ export function createProgram(): Command {
 
   const deployCloudRunCommand = DEPLOY_COMMAND.command('cloud_run')
     .alias('cloud-run')
+    .description(
+      'Deploys an agent to Google Cloud Run. Pass extra gcloud arguments after "--".',
+    )
     .addArgument(AGENT_DIR_ARGUMENT)
     .allowUnknownOption()
     .allowExcessArguments()
@@ -1116,22 +1277,20 @@ export function createProgram(): Command {
     .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
-        agentPath: string,
+        _agentPath: string,
         options: Record<string, string>,
         command: Command,
       ) => {
-        const extraGcloudArgs =
-          command.args.length > 0 && !command.args[0].startsWith('-')
-            ? command.args.slice(1)
-            : [...command.args];
-
         const otelToCloud =
           getBoolean(options['otel_to_cloud']) ||
           getBoolean(options['with_cloud_trace']);
 
         try {
+          const {agentPath: resolvedAgentPath, extraGcloudArgs} =
+            resolveCloudRunCommandArgs(command);
+
           await deployToCloudRun({
-            agentPath: getAbsolutePath(agentPath),
+            agentPath: resolvedAgentPath,
             project: options['project'],
             region: options['region'],
             serviceName: options['service_name'],
@@ -1195,6 +1354,7 @@ export function createProgram(): Command {
       .addOption(AGENT_ENGINE_ID_OPTION)
       .addOption(MIN_INSTANCES_OPTION)
       .addOption(MAX_INSTANCES_OPTION)
+      .addOption(AGENT_ENGINE_CONFIG_FILE_OPTION)
       .action(
         async (
           agentPath: string,
@@ -1235,14 +1395,9 @@ export function createProgram(): Command {
               }),
               a2a: getBoolean(options['a2a']),
               agentEngineId: options['agent_engine_id'],
-              minInstances:
-                options['min_instances'] !== undefined
-                  ? parseInt(options['min_instances'], 10)
-                  : undefined,
-              maxInstances:
-                options['max_instances'] !== undefined
-                  ? parseInt(options['max_instances'], 10)
-                  : undefined,
+              minInstances: parseStrictOptionalNumber(options['min_instances']),
+              maxInstances: parseStrictOptionalNumber(options['max_instances']),
+              agentEngineConfigFile: options['agent_engine_config_file'],
             });
           } catch (error) {
             logger.error('Error deploying agent:', (error as Error).message);
