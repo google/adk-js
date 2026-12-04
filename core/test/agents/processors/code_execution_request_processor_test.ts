@@ -555,6 +555,133 @@ print(json.dumps(ast.literal_eval(calls[0].args[0])))`,
         expect(JSON.parse(parsedArg)).toBe(fileName);
       },
     );
+
+    it.each([
+      ['pd.csv', '_pd'],
+      ['crop.csv', '_crop'],
+      ['explore_df.csv', '_explore_df'],
+      ['len.csv', '_len'],
+      ['str.csv', '_str'],
+      ['list.csv', '_list'],
+      ['print.csv', '_print'],
+      ['__builtins__.csv', '___builtins__'],
+      ['__debug__.csv', '___debug__'],
+    ])(
+      'prefixes reserved helper, builtin, or dunder symbol %j as %j without shadowing helpers',
+      async (fileName, expectedVarName) => {
+        const executor = new RecordingCodeExecutor({
+          stdout: '',
+          stderr: '',
+          outputFiles: [],
+        });
+        const {ctx} = createContextWithArtifacts(createAgent(executor));
+        ctx.session.state[INPUT_FILE_KEY] = [
+          {
+            name: fileName,
+            content: CSV_TEXT,
+            mimeType: 'text/csv',
+          },
+        ];
+        const llmRequest = createLlmRequest({
+          contents: [{role: 'user', parts: [{text: 'explore'}]}],
+        });
+
+        await collectEvents(
+          CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+        );
+
+        expect(executor.inputs).toHaveLength(1);
+        const output = execFileSync(
+          process.env.PYTHON ??
+            (process.platform === 'win32' ? 'python' : 'python3'),
+          [
+            '-c',
+            `import ast, contextlib, json, sys, types
+
+code = sys.stdin.read()
+expected_var = sys.argv[1]
+expected_file = sys.argv[2]
+
+tree = ast.parse(code)
+assigns = [node for node in tree.body if isinstance(node, ast.Assign)]
+assert len(assigns) == 1, f'Expected 1 top-level assignment, got {len(assigns)}'
+assert len(assigns[0].targets) == 1 and isinstance(assigns[0].targets[0], ast.Name)
+assert assigns[0].targets[0].id == expected_var, (
+    f'Expected target {expected_var!r}, got {assigns[0].targets[0].id!r}'
+)
+
+explore_calls = [
+    node.value for node in tree.body
+    if isinstance(node, ast.Expr)
+    and isinstance(node.value, ast.Call)
+    and isinstance(node.value.func, ast.Name)
+    and node.value.func.id == 'explore_df'
+]
+assert len(explore_calls) == 1, f'Expected 1 explore_df call, got {len(explore_calls)}'
+assert len(explore_calls[0].args) == 1 and isinstance(explore_calls[0].args[0], ast.Name)
+assert explore_calls[0].args[0].id == expected_var, (
+    f'Expected explore_df({expected_var}), got explore_df({explore_calls[0].args[0].id})'
+)
+
+loaded_files = []
+
+class StubSeries:
+  def __init__(self, values):
+    self._values = values
+  def unique(self):
+    return self._values
+  def apply(self, fn):
+    return StubSeries([fn(v) for v in self._values])
+  def rename(self, _name):
+    return self
+  def __rsub__(self, other):
+    return StubSeries([other - v for v in self._values])
+
+class StubNulls:
+  def sum(self):
+    return StubSeries([0])
+
+class StubIndex:
+  name = None
+
+class StubDataFrame:
+  def __init__(self):
+    self.dtypes = StubSeries(['int64'])
+    self.shape = (1, 1)
+    self.index = StubIndex()
+  def __len__(self):
+    return 1
+  def isnull(self):
+    return StubNulls()
+  def apply(self, fn):
+    return StubSeries([fn(StubSeries([1]))])
+
+pandas_stub = types.ModuleType('pandas')
+pandas_stub.DataFrame = StubDataFrame
+pandas_stub.option_context = lambda *args: contextlib.nullcontext()
+pandas_stub.concat = lambda parts, axis=1: StubDataFrame()
+def read_csv(name):
+  loaded_files.append(name)
+  return StubDataFrame()
+pandas_stub.read_csv = read_csv
+sys.modules['pandas'] = pandas_stub
+
+namespace = {}
+exec(compile(code, '<generated-preprocess>', 'exec'), namespace)
+assert expected_var in namespace
+assert loaded_files == [expected_file]
+print(json.dumps({'var': expected_var, 'loaded': loaded_files}))`,
+            expectedVarName,
+            fileName,
+          ],
+          {input: executor.inputs[0].code, encoding: 'utf8'},
+        );
+        expect(JSON.parse(output.trim().split('\n').pop() ?? '')).toEqual({
+          var: expectedVarName,
+          loaded: [fileName],
+        });
+      },
+    );
   });
 
   it('stops without invoking executeCode when consumer breaks after the first preprocessed event', async () => {

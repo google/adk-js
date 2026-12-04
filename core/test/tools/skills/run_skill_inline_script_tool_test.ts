@@ -9,11 +9,13 @@ import {
   CodeExecutionLanguage,
   CodeExecutionResult,
   Context,
+  createSession,
   ExecuteCodeParams,
   File,
   FileContentEncoding,
   InvocationContext,
   LlmAgent,
+  PluginManager,
   RunSkillInlineScriptErrorCode,
   RunSkillInlineScriptTool,
   SkillToolset,
@@ -118,6 +120,104 @@ describe('RunSkillInlineScriptTool', () => {
       errorCode: RunSkillInlineScriptErrorCode.MISSING_SCRIPT_CONTENT,
     });
   });
+
+  function createToolContext({
+    functionCallId,
+    toolConfirmation,
+  }: {
+    functionCallId?: string;
+    toolConfirmation?: ToolConfirmation;
+  } = {}): Context {
+    return new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-inline-script',
+        agent: new LlmAgent({
+          name: 'inlineScriptAgent',
+          model: 'gemini-flash-latest',
+        }),
+        session: createSession({
+          id: 'session-inline-script',
+          appName: 'test-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      }),
+      functionCallId,
+      toolConfirmation,
+    });
+  }
+
+  it.each([
+    {label: 'empty string', value: ''},
+    {label: 'number', value: 123},
+    {label: 'boolean', value: true},
+    {label: 'array', value: ['print(1)']},
+    {label: 'object with toString', value: {toString: () => 'print(1)'}},
+    {label: 'null-prototype object', value: Object.create(null)},
+    {label: 'null', value: null},
+    {label: 'undefined', value: undefined},
+  ])(
+    'rejects invalid script_content ($label) with MISSING_SCRIPT_CONTENT before requesting confirmation',
+    async ({value}) => {
+      const mockExecutor = new MockCodeExecutor();
+      const toolset = new SkillToolset([], {
+        codeExecutor: mockExecutor,
+        scriptOutputDir: outputDir,
+      });
+      const tool = new RunSkillInlineScriptTool(toolset);
+      const toolContext = createToolContext({
+        functionCallId: 'fc-invalid-script',
+      });
+
+      const result = await tool.runAsync({
+        args: {
+          script_content: value,
+          language: CodeExecutionLanguage.PYTHON,
+        },
+        toolContext,
+      });
+
+      expect(result).toEqual({
+        error: 'Script content is required.',
+        errorCode: RunSkillInlineScriptErrorCode.MISSING_SCRIPT_CONTENT,
+      });
+      expect(toolContext.actions.requestedToolConfirmations).toEqual({});
+      expect(mockExecutor.executeCodeParams).toBeUndefined();
+    },
+  );
+
+  it.each([
+    {label: 'number', value: 123},
+    {label: 'null-prototype object', value: Object.create(null)},
+  ])(
+    'rejects non-string script_content ($label) even when confirmation is already granted',
+    async ({value}) => {
+      const mockExecutor = new MockCodeExecutor();
+      const toolset = new SkillToolset([], {
+        codeExecutor: mockExecutor,
+        scriptOutputDir: outputDir,
+      });
+      const tool = new RunSkillInlineScriptTool(toolset);
+      const toolContext = createToolContext({
+        functionCallId: 'fc-confirmed-invalid',
+        toolConfirmation: confirmed(),
+      });
+
+      const result = await tool.runAsync({
+        args: {
+          script_content: value,
+          language: CodeExecutionLanguage.PYTHON,
+        },
+        toolContext,
+      });
+
+      expect(result).toEqual({
+        error: 'Script content is required.',
+        errorCode: RunSkillInlineScriptErrorCode.MISSING_SCRIPT_CONTENT,
+      });
+      expect(mockExecutor.executeCodeParams).toBeUndefined();
+    },
+  );
 
   it('returns error if language is missing', async () => {
     const toolset = new SkillToolset([]);

@@ -97,6 +97,7 @@ import {
   getToolResponseErrorType,
   resolveErrorType,
 } from '../../src/telemetry/api/internal/common/error.js';
+import {buildRequestOperationDetails} from '../../src/telemetry/api/internal/common/genai_messages.js';
 import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
@@ -671,6 +672,122 @@ describe('content capture', () => {
         }
       ).inlineData.mimeType,
     ).toBe('application/octet-stream');
+  });
+
+  it('preserves own __proto__ keys without mutating prototypes when capturing tool call payloads', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+    const params = inferenceParams();
+    const callArgs: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"nested":{"__proto__":null,"ok":1}}',
+    );
+    const responsePayload: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"leaked":1},"safe":"ok"}',
+    );
+    params.llmRequest.contents = [
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'call-proto',
+              name: 'inspectPayload',
+              args: callArgs,
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-proto',
+              name: 'inspectPayload',
+              response: responsePayload,
+            },
+          },
+        ],
+      },
+    ];
+
+    const details = buildRequestOperationDetails(params.llmRequest);
+    const detailMessages = details['gen_ai.input.messages'] as Array<{
+      parts: Array<{
+        arguments?: Record<string, unknown>;
+        response?: Record<string, unknown>;
+      }>;
+    }>;
+    const detailArgs = detailMessages[0].parts[0].arguments;
+    const detailResponse = detailMessages[1].parts[0].response;
+    if (!detailArgs || !detailResponse) {
+      expect.fail('expected built arguments and response objects');
+    }
+
+    expect(Object.getPrototypeOf(detailArgs)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailArgs, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailArgs, '__proto__')?.value,
+    ).toEqual({polluted: true});
+    expect('polluted' in detailArgs).toBe(false);
+
+    const detailNested = detailArgs['nested'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(detailNested)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailNested, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailNested, '__proto__')?.value,
+    ).toBeNull();
+    expect(detailNested['ok']).toBe(1);
+
+    expect(Object.getPrototypeOf(detailResponse)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailResponse, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailResponse, '__proto__')?.value,
+    ).toEqual({leaked: 1});
+    expect('leaked' in detailResponse).toBe(false);
+    expect(detailResponse['safe']).toBe('ok');
+
+    await drain(
+      recordInference(params, () =>
+        streamOf([textResponse('done', {finishReason: FinishReason.STOP})]),
+      ),
+    );
+
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'leaked')).toBe(false);
+
+    // OpenTelemetry's SDK accepts the log attribute because `toAnyValue` keeps
+    // `Object.prototype` intact rather than replacing the object prototype.
+    const [record] = inferenceLogs();
+    expect(record.attributes?.['gen_ai.input.messages']).toBeDefined();
+
+    const span = onlySpan(`generate_content ${MODEL}`);
+    const spanMessages = parseJsonAttribute(
+      span,
+      'gen_ai.input.messages',
+    ) as Array<{
+      parts: Array<{
+        arguments?: Record<string, unknown>;
+        response?: Record<string, unknown>;
+      }>;
+    }>;
+    const spanArgs = spanMessages[0].parts[0].arguments;
+    const spanResponse = spanMessages[1].parts[0].response;
+    if (!spanArgs || !spanResponse) {
+      expect.fail('expected span arguments and response objects');
+    }
+    expect(Object.hasOwn(spanArgs, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanArgs, '__proto__')?.value,
+    ).toEqual({polluted: true});
+    const spanNested = spanArgs['nested'] as Record<string, unknown>;
+    expect(Object.hasOwn(spanNested, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanNested, '__proto__')?.value,
+    ).toBeNull();
+    expect(Object.hasOwn(spanResponse, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanResponse, '__proto__')?.value,
+    ).toEqual({leaked: 1});
   });
 
   it('does not copy inline data bytes into the messages', async () => {
