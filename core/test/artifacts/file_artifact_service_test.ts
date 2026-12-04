@@ -9,7 +9,7 @@ import {Part} from '@google/genai';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
 import {
   assertInsideRoot,
   assertSafeSegment,
@@ -17,6 +17,7 @@ import {
   getUserRoot,
 } from '../../src/artifacts/file_artifact_service.js';
 import {InputValidationError} from '../../src/errors/input_validation_error.js';
+import {logger} from '../../src/utils/logger.js';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
 describe('FileArtifactService', () => {
@@ -186,6 +187,210 @@ describe('FileArtifactService', () => {
         expect((e as Error).message).toContain('escapes storage directory');
       } finally {
         await fs.rm(rootDir, {recursive: true, force: true});
+      }
+    });
+
+    it.runIf(process.platform === 'win32')(
+      'stores names with characters Windows rejects without percent-encoding collisions',
+      async () => {
+        const tempDir = await fs.mkdtemp(
+          path.join(os.tmpdir(), 'adk-artifacts-test-'),
+        );
+        const service = new FileArtifactService(tempDir);
+        const request = {appName: 'app', userId: 'user', sessionId: 'session'};
+        const names = [
+          'report_2026-10-30T11:22:32.txt',
+          'a?b<c>d|e*f".txt',
+          'foo:bar.txt',
+          'foo%3Abar.txt',
+          'a?b.txt',
+          'a%3Fb.txt',
+        ];
+
+        try {
+          for (const filename of names) {
+            const version = await service.saveArtifact({
+              ...request,
+              filename,
+              artifact: {text: filename},
+            });
+            expect(version).toBe(0);
+            const loaded = await service.loadArtifact({...request, filename});
+            expect(loaded?.text).toBe(filename);
+          }
+          expect(await service.listArtifactKeys(request)).toEqual(
+            [...names].sort(),
+          );
+        } finally {
+          await fs.rm(tempDir, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it.runIf(process.platform === 'win32')(
+      'rejects Windows absolute and drive-qualified filenames',
+      async () => {
+        const tempDir = await fs.mkdtemp(
+          path.join(os.tmpdir(), 'adk-artifacts-test-'),
+        );
+        const service = new FileArtifactService(tempDir);
+        const request = {appName: 'app', userId: 'user', sessionId: 'session'};
+
+        try {
+          for (const filename of ['C:\\x', 'C:x', 'user:C:\\x', 'user:C:x']) {
+            await expect(
+              service.saveArtifact({
+                ...request,
+                filename,
+                artifact: {text: '.'},
+              }),
+            ).rejects.toThrow(/Absolute artifact filename .* is not permitted/);
+          }
+        } finally {
+          await fs.rm(tempDir, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it('rejects drive-qualified paths and escapes % under win32 mode', async () => {
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-artifacts-test-'),
+      );
+      const service = new FileArtifactService(tempDir);
+      const request = {appName: 'app', userId: 'user', sessionId: 'session'};
+      const originalPlatform = process.platform;
+      // On POSIX, path.isAbsolute stays bound to path.posix; the explicit
+      // /^[a-zA-Z]:/ guard still handles C:\x and C:x here while real win32 CI
+      // covers path.win32 above.
+      Object.defineProperty(process, 'platform', {value: 'win32'});
+
+      try {
+        for (const filename of ['C:\\x', 'C:x', 'user:C:\\x', 'user:C:x']) {
+          await expect(
+            service.saveArtifact({
+              ...request,
+              filename,
+              artifact: {text: '.'},
+            }),
+          ).rejects.toThrow(/Absolute artifact filename .* is not permitted/);
+        }
+
+        expect(
+          await service.saveArtifact({
+            ...request,
+            filename: 'foo:bar.txt',
+            artifact: {text: 'colon'},
+          }),
+        ).toBe(0);
+        expect(
+          await service.saveArtifact({
+            ...request,
+            filename: 'foo%3Abar.txt',
+            artifact: {text: 'percent'},
+          }),
+        ).toBe(0);
+
+        const loadedColon = await service.loadArtifact({
+          ...request,
+          filename: 'foo:bar.txt',
+        });
+        const loadedPercent = await service.loadArtifact({
+          ...request,
+          filename: 'foo%3Abar.txt',
+        });
+        expect(loadedColon?.text).toBe('colon');
+        expect(loadedPercent?.text).toBe('percent');
+      } finally {
+        Object.defineProperty(process, 'platform', {value: originalPlatform});
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('does not collide across save, load, list, or delete for names differing only in case', async () => {
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-artifacts-test-'),
+      );
+      const service = new FileArtifactService(tempDir);
+      const request = {appName: 'app', userId: 'user', sessionId: 'session'};
+
+      try {
+        await service.saveArtifact({
+          ...request,
+          filename: 'Report.txt',
+          artifact: {text: 'upper'},
+        });
+        const caseInsensitive = await fs
+          .access(path.join(tempDir, 'USERS'))
+          .then(() => true)
+          .catch(() => false);
+
+        const saveLower = service.saveArtifact({
+          ...request,
+          filename: 'report.txt',
+          artifact: {text: 'lower'},
+        });
+        if (caseInsensitive) {
+          await expect(saveLower).rejects.toThrow(/same location/);
+          expect(
+            await service.loadArtifact({...request, filename: 'report.txt'}),
+          ).toBeUndefined();
+          expect(
+            await service.listVersions({...request, filename: 'report.txt'}),
+          ).toEqual([]);
+          expect(
+            await service.listArtifactVersions({
+              ...request,
+              filename: 'report.txt',
+            }),
+          ).toEqual([]);
+          expect(
+            await service.getArtifactVersion({
+              ...request,
+              filename: 'report.txt',
+            }),
+          ).toBeUndefined();
+
+          await service.deleteArtifact({...request, filename: 'report.txt'});
+        } else {
+          expect(await saveLower).toBe(0);
+        }
+        const loaded = await service.loadArtifact({
+          ...request,
+          filename: 'Report.txt',
+        });
+        expect(loaded?.text).toBe('upper');
+        expect(
+          await service.listVersions({...request, filename: 'Report.txt'}),
+        ).toEqual([0]);
+        expect(
+          await service.listArtifactVersions({
+            ...request,
+            filename: 'Report.txt',
+          }),
+        ).toHaveLength(1);
+      } finally {
+        await fs.rm(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('deletes a non-existent artifact quietly without logging a warning', async () => {
+      const tempDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-artifacts-test-'),
+      );
+      const service = new FileArtifactService(tempDir);
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      try {
+        await service.deleteArtifact({
+          appName: 'app',
+          userId: 'user',
+          sessionId: 'session',
+          filename: 'does-not-exist.txt',
+        });
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+        await fs.rm(tempDir, {recursive: true, force: true});
       }
     });
 
