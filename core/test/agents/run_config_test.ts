@@ -4,8 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {Modality} from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
-import {createRunConfig, StreamingMode} from '../../src/agents/run_config.js';
+import {
+  createRunConfig,
+  type RunConfig,
+  StreamingMode,
+} from '../../src/agents/run_config.js';
 import {logger} from '../../src/utils/logger.js';
 
 describe('StreamingMode', () => {
@@ -78,10 +83,124 @@ describe('createRunConfig', () => {
     ).toThrow();
   });
 
-  describe('inputAudioTranscription', () => {
-    it('defaults inputAudioTranscription to undefined', () => {
+  describe('audio transcription defaults', () => {
+    it('defaults inputAudioTranscription and outputAudioTranscription to empty objects', () => {
       const config = createRunConfig();
+      expect(config.inputAudioTranscription).toEqual({});
+      expect(config.outputAudioTranscription).toEqual({});
+    });
+
+    it('creates distinct audio transcription config instances per call', () => {
+      const config1 = createRunConfig();
+      const config2 = createRunConfig();
+
+      expect(config1.outputAudioTranscription).toEqual({});
+      expect(config2.outputAudioTranscription).toEqual({});
+      expect(config1.outputAudioTranscription).not.toBe(
+        config2.outputAudioTranscription,
+      );
+
+      expect(config1.inputAudioTranscription).toEqual({});
+      expect(config2.inputAudioTranscription).toEqual({});
+      expect(config1.inputAudioTranscription).not.toBe(
+        config2.inputAudioTranscription,
+      );
+    });
+
+    it('honors explicit undefined overrides for audio transcription configs', () => {
+      const config = createRunConfig({
+        inputAudioTranscription: undefined,
+        outputAudioTranscription: undefined,
+      });
       expect(config.inputAudioTranscription).toBeUndefined();
+      expect(config.outputAudioTranscription).toBeUndefined();
+    });
+
+    it('normalizes runtime null overrides to undefined for audio transcription configs', () => {
+      const jsonNullOverrides: Partial<RunConfig> = JSON.parse(
+        '{"inputAudioTranscription": null, "outputAudioTranscription": null}',
+      );
+      const config = createRunConfig(jsonNullOverrides);
+      expect(config.inputAudioTranscription).toBeUndefined();
+      expect(config.outputAudioTranscription).toBeUndefined();
+      expect('inputAudioTranscription' in config).toBe(true);
+      expect('outputAudioTranscription' in config).toBe(true);
+    });
+
+    it('omits default outputAudioTranscription when supportCfc is true or responseModalities excludes AUDIO', () => {
+      const cfcConfig = createRunConfig({supportCfc: true});
+      expect(cfcConfig.outputAudioTranscription).toBeUndefined();
+      expect(cfcConfig.inputAudioTranscription).toEqual({});
+
+      const textOnlyConfig = createRunConfig({
+        responseModalities: [Modality.TEXT],
+      });
+      expect(textOnlyConfig.outputAudioTranscription).toBeUndefined();
+      expect(textOnlyConfig.inputAudioTranscription).toEqual({});
+    });
+
+    it('preserves explicit outputAudioTranscription even when supportCfc is true or responseModalities excludes AUDIO', () => {
+      const cfcExplicit = {};
+      const cfcConfig = createRunConfig({
+        supportCfc: true,
+        outputAudioTranscription: cfcExplicit,
+      });
+      expect(cfcConfig.outputAudioTranscription).toBe(cfcExplicit);
+
+      const textExplicit = {};
+      const textOnlyConfig = createRunConfig({
+        responseModalities: [Modality.TEXT],
+        outputAudioTranscription: textExplicit,
+      });
+      expect(textOnlyConfig.outputAudioTranscription).toBe(textExplicit);
+    });
+
+    it('drops defaulted outputAudioTranscription when spread with supportCfc or TEXT modality and restores default when AUDIO is re-enabled', () => {
+      const base = createRunConfig();
+      expect(base.outputAudioTranscription).toEqual({});
+
+      const cfcFromBase = createRunConfig({...base, supportCfc: true});
+      expect(cfcFromBase.outputAudioTranscription).toBeUndefined();
+      expect('outputAudioTranscription' in cfcFromBase).toBe(false);
+
+      const textFromBase = createRunConfig({
+        ...base,
+        responseModalities: [Modality.TEXT],
+      });
+      expect(textFromBase.outputAudioTranscription).toBeUndefined();
+      expect('outputAudioTranscription' in textFromBase).toBe(false);
+      expect(base.outputAudioTranscription).toEqual({});
+
+      const reEnabledAudio = createRunConfig({
+        ...textFromBase,
+        responseModalities: [Modality.AUDIO],
+      });
+      expect(reEnabledAudio.outputAudioTranscription).toEqual({});
+      expect(reEnabledAudio.outputAudioTranscription).not.toBe(
+        base.outputAudioTranscription,
+      );
+
+      const optedOut = createRunConfig({outputAudioTranscription: undefined});
+      const textOptedOut = createRunConfig({
+        ...optedOut,
+        responseModalities: [Modality.TEXT],
+      });
+      expect('outputAudioTranscription' in textOptedOut).toBe(true);
+      expect(
+        createRunConfig({
+          ...textOptedOut,
+          responseModalities: [Modality.AUDIO],
+        }).outputAudioTranscription,
+      ).toBeUndefined();
+
+      expect(
+        createRunConfig({responseModalities: []}).outputAudioTranscription,
+      ).toEqual({});
+      expect(
+        createRunConfig({
+          responseModalities: [Modality.TEXT, Modality.AUDIO],
+        }).outputAudioTranscription,
+      ).toEqual({});
     });
 
     it('preserves a custom inputAudioTranscription configuration', () => {

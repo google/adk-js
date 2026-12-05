@@ -114,7 +114,7 @@ export class SequentialAgent extends BaseAgent {
           subAgent.tools.push(
             new FunctionTool({
               name: TASK_COMPLETED_TOOL_NAME,
-              description: `Signals that the model has successfully completed the user's question or task.`,
+              description: `Signals that the agent has successfully completed the user's question or task.`,
               execute: () => 'Task completion signaled.',
             }),
           );

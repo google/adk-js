@@ -153,10 +153,14 @@ back after the generator finishes.
 `runLive` differs from `runAsync` in four ways:
 
 - It creates the session when it does not exist (`getOrCreateSession`).
-- It defaults `runConfig.responseModalities` to `[Modality.AUDIO]`. For an
-  agent that has sub-agents it also sets `outputAudioTranscription` when the
-  modalities include audio, and always sets `inputAudioTranscription`, because
-  a transferred agent needs the text of the conversation as context.
+- It defaults `runConfig.responseModalities` to `[Modality.AUDIO]` when unset or
+  empty. `createRunConfig()` defaults `inputAudioTranscription` to a fresh `{}`
+  object and defaults `outputAudioTranscription` to a fresh `{}` object when
+  audio output is enabled (`supportCfc` is not `true` and `responseModalities`
+  is unset, empty, or includes `Modality.AUDIO`); pass `undefined` explicitly
+  to opt out. When the root agent has `subAgents`, `runLive` preserves explicit
+  `undefined` opt-outs and logs a warning instead of overwriting `runConfig`,
+  because a transferred agent may lack spoken context without transcription.
 - It does not store model media events carrying raw inline bytes (`audio/`,
   `video/` or `image/` MIME types). They are yielded, but kept out of the
   session so it does not fill with audio. Transcriptions, tool calls and
@@ -248,12 +252,7 @@ the parts separately, not an addition to them.
 | `resumabilityConfig` | `ResumabilityConfig`                            | none     | Whether an invocation can pause on a long-running call and resume later.         |
 | `autoCreateSession`  | `boolean`                                       | `false`  | Whether `runAsync` creates a missing session instead of throwing.                |
 
-`app` wins over the individual fields: the runner reads `app.name`,
-`app.rootAgent` and `app.resumabilityConfig` first and falls back to `appName`,
-`agent` and `resumabilityConfig`. Plugins are the exception: the runner
-concatenates the plugins of the app with the plugins of the configuration
-rather than choosing between them. A runner built with neither `app.rootAgent`
-nor `agent` throws at construction.
+When both `app` and individual fields are provided, an explicit `appName` overrides `app.name`, while `app.rootAgent` and `app.resumabilityConfig` take precedence over `agent` and `resumabilityConfig`. Plugins are concatenated: the runner registers `app.plugins` first, followed by `plugins` from the runner configuration. A runner built with neither `app.rootAgent` nor `agent` throws at construction. See the [Apps guide](../apps/index.md) for `App` validation and CLI discovery rules.
 
 `sessionService` is the one service a run cannot proceed without. `runAsync`
 calls `getSession` before anything else and `appendEvent` after every
@@ -353,3 +352,8 @@ streaming tool that expects its own `LiveRequestQueue` is not tracked.
 - [`samples/runners/`](../../../samples/runners/README.md) - Archiving a
   finished conversation with `addSessionToMemory` and reading it back through a
   memory-search tool.
+
+## Related guides
+
+- [Apps](../apps/index.md) - `App`, `validateAppName`, `ResumabilityConfig`,
+  and `Runner` / `InMemoryRunner` integration.

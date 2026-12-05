@@ -1719,6 +1719,19 @@ describe('Runner error handling', () => {
     );
   });
 
+  it('throws when neither agent nor app is provided to Runner constructor', () => {
+    expect(
+      () =>
+        new Runner({
+          appName: 'missingAgentApp',
+          sessionService,
+          artifactService,
+        }),
+    ).toThrow(
+      'agent must be provided in runner constructor (or via app.rootAgent)',
+    );
+  });
+
   it('should throw session not found error when session does not exist', async () => {
     const agent = new MockLlmAgent('test_agent');
 

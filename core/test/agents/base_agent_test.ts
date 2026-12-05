@@ -29,6 +29,7 @@ import {
   createEvent,
   createSession,
   isLlmAgent,
+  validateAgentName,
 } from '@google/adk';
 import {Content} from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
@@ -1785,5 +1786,40 @@ describe('BaseAgent', () => {
         expect(returnSpy).toHaveBeenCalledWith(undefined);
       },
     );
+  });
+
+  describe('validateAgentName', () => {
+    it('returns valid identifier names unchanged', () => {
+      expect(validateAgentName('validAgent')).toBe('validAgent');
+      expect(validateAgentName('agent-2')).toBe('agent-2');
+      expect(validateAgentName('User')).toBe('User');
+    });
+
+    it('throws when the name is not a valid identifier', () => {
+      expect(() => validateAgentName('123invalid')).toThrow(
+        /Found invalid agent name: "123invalid"/,
+      );
+      expect(() => validateAgentName('invalid name')).toThrow(
+        /Found invalid agent name: "invalid name"/,
+      );
+      expect(() => validateAgentName('')).toThrow(
+        /Found invalid agent name: ""/,
+      );
+    });
+
+    it.each([undefined, null, true, 123])(
+      'throws when a non-string value (%s) is passed at runtime',
+      (invalidName) => {
+        expect(() =>
+          Reflect.apply(validateAgentName, undefined, [invalidName]),
+        ).toThrow(/Found invalid agent name:/);
+      },
+    );
+
+    it("throws when the name is the reserved 'user' identifier", () => {
+      expect(() => validateAgentName('user')).toThrow(
+        "Agent name cannot be 'user'. 'user' is reserved for end-user's input.",
+      );
+    });
   });
 });

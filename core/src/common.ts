@@ -6,7 +6,11 @@
 
 export {ActiveStreamingTool} from './agents/active_streaming_tool.js';
 export type {ActiveStreamingToolParams} from './agents/active_streaming_tool.js';
-export {BaseAgent, isBaseAgent} from './agents/base_agent.js';
+export {
+  BaseAgent,
+  isBaseAgent,
+  validateAgentName,
+} from './agents/base_agent.js';
 export type {
   AfterAgentCallback,
   BaseAgentConfig,
@@ -57,7 +61,12 @@ export type {
 } from './agents/langgraph_agent.js';
 export {LiveRequestQueue} from './agents/live_request_queue.js';
 export type {LiveRequest} from './agents/live_request_queue.js';
-export {LlmAgent as Agent, LlmAgent, isLlmAgent} from './agents/llm_agent.js';
+export {
+  LlmAgent as Agent,
+  LlmAgent,
+  isLlmAgent,
+  validateGenerateContentConfig,
+} from './agents/llm_agent.js';
 export type {
   AfterModelCallback,
   AfterToolCallback,

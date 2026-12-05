@@ -57,6 +57,7 @@ import {
   StreamingMode,
   tempInternalStateKey,
   ToolProcessLlmRequest,
+  validateGenerateContentConfig,
 } from '@google/adk';
 import {
   Content,
@@ -3457,6 +3458,106 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     ).not.toBe(sessionResumption);
   });
 
+  it('omits undefined and runtime null audio transcription configs and defaulted outputAudioTranscription on supportCfc and TEXT-only live runs in applyLiveRunConfig', async () => {
+    const makeConnection = () =>
+      new ScriptedLiveConnection([
+        {
+          content: {role: 'model', parts: [{text: 'done'}]},
+          turnComplete: true,
+        },
+      ]);
+
+    const runWithConfig = async (
+      runConfig: ReturnType<typeof createRunConfig>,
+      customProcessors = false,
+    ) => {
+      const llm = new ScriptedLiveLlm(makeConnection());
+      const agent = new LlmAgent({
+        name: 'liveConfigAgent',
+        model: llm,
+        ...(customProcessors ? {requestProcessors: []} : {}),
+      });
+      const liveRequestQueue = new LiveRequestQueue();
+      liveRequestQueue.close();
+      const ctx = new InvocationContext({
+        invocationId: 'inv-live-config',
+        session: createSession({
+          id: 'sess-live-config',
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        agent,
+        liveRequestQueue,
+        runConfig,
+        pluginManager: new PluginManager(),
+      });
+      for await (const _ of agent.runLive(ctx)) {
+        // drain
+      }
+      return llm.lastConnectedRequest?.liveConnectConfig;
+    };
+
+    const explicitOptOut = await runWithConfig(
+      createRunConfig({
+        outputAudioTranscription: undefined,
+        inputAudioTranscription: undefined,
+      }),
+      true,
+    );
+    expect(explicitOptOut?.outputAudioTranscription).toBeUndefined();
+    expect(explicitOptOut?.inputAudioTranscription).toBeUndefined();
+    expect(
+      explicitOptOut ? 'outputAudioTranscription' in explicitOptOut : false,
+    ).toBe(false);
+    expect(
+      explicitOptOut ? 'inputAudioTranscription' in explicitOptOut : false,
+    ).toBe(false);
+
+    const rawJsonOptOut: ReturnType<typeof createRunConfig> = JSON.parse(
+      '{"saveInputBlobsAsArtifacts":false,"supportCfc":false,"enableAffectiveDialog":false,"streamingMode":"none","pauseOnToolCalls":false,"saveLiveBlob":false,"maxLlmCalls":500,"outputAudioTranscription":null,"inputAudioTranscription":null}',
+    );
+    const jsonNullOptOut = await runWithConfig(rawJsonOptOut, true);
+    expect(jsonNullOptOut?.outputAudioTranscription).toBeUndefined();
+    expect(jsonNullOptOut?.inputAudioTranscription).toBeUndefined();
+    expect(
+      jsonNullOptOut ? 'outputAudioTranscription' in jsonNullOptOut : false,
+    ).toBe(false);
+    expect(
+      jsonNullOptOut ? 'inputAudioTranscription' in jsonNullOptOut : false,
+    ).toBe(false);
+
+    const mutatedDefault = createRunConfig();
+    mutatedDefault.supportCfc = true;
+    const cfcLiveConfig = await runWithConfig(mutatedDefault, true);
+    expect(cfcLiveConfig?.responseModalities).toEqual([Modality.TEXT]);
+    expect(cfcLiveConfig?.outputAudioTranscription).toBeUndefined();
+
+    const textOnlyConfig = await runWithConfig(
+      createRunConfig({responseModalities: [Modality.TEXT]}),
+    );
+    expect(textOnlyConfig?.responseModalities).toEqual([Modality.TEXT]);
+    expect(textOnlyConfig?.outputAudioTranscription).toBeUndefined();
+    expect(textOnlyConfig?.inputAudioTranscription).toEqual({});
+
+    const explicitTextOnlyConfig = await runWithConfig(
+      createRunConfig({
+        responseModalities: [Modality.TEXT],
+        outputAudioTranscription: {},
+      }),
+    );
+    expect(explicitTextOnlyConfig?.outputAudioTranscription).toEqual({});
+
+    const explicitCfcConfig = await runWithConfig(
+      createRunConfig({
+        supportCfc: true,
+        outputAudioTranscription: {},
+      }),
+      true,
+    );
+    expect(explicitCfcConfig?.responseModalities).toEqual([Modality.TEXT]);
+    expect(explicitCfcConfig?.outputAudioTranscription).toEqual({});
+  });
+
   it('keeps one event id across partial chunks and final event of a streamed response, minting a fresh id only after a complete event', async () => {
     class MultiResponseLlm extends BaseLlm {
       constructor(private readonly responses: LlmResponse[]) {
@@ -4891,6 +4992,67 @@ describe('LlmAgent canonical fields and config validation', () => {
           },
         }),
     ).toThrow('Response schema must be set via LlmAgent.outputSchema.');
+  });
+
+  it('allows generateContentConfig with httpOptions including headers and baseUrl', () => {
+    const agent = new LlmAgent({
+      name: 'customHttpOptionsAgent',
+      generateContentConfig: {
+        httpOptions: {
+          baseUrl: 'https://example.invalid',
+          headers: {'x-custom-header': 'value'},
+        },
+      },
+    });
+
+    expect(agent.generateContentConfig?.httpOptions?.baseUrl).toBe(
+      'https://example.invalid',
+    );
+    expect(agent.generateContentConfig?.httpOptions?.headers).toEqual({
+      'x-custom-header': 'value',
+    });
+  });
+
+  describe('validateGenerateContentConfig', () => {
+    it('returns an empty object when config is omitted', () => {
+      expect(validateGenerateContentConfig(undefined)).toEqual({});
+    });
+
+    it('returns a valid config unchanged including httpOptions', () => {
+      const config = {
+        temperature: 0.2,
+        httpOptions: {
+          baseUrl: 'https://example.invalid',
+          headers: {'x-request-id': 'req-1'},
+        },
+      };
+
+      expect(validateGenerateContentConfig(config)).toBe(config);
+    });
+
+    it('throws when tools is set', () => {
+      expect(() =>
+        validateGenerateContentConfig({
+          tools: [{functionDeclarations: []}],
+        }),
+      ).toThrow('All tools must be set via LlmAgent.tools.');
+    });
+
+    it('throws when systemInstruction is set', () => {
+      expect(() =>
+        validateGenerateContentConfig({
+          systemInstruction: 'custom system instruction',
+        }),
+      ).toThrow('System instruction must be set via LlmAgent.instruction.');
+    });
+
+    it('throws when responseSchema is set', () => {
+      expect(() =>
+        validateGenerateContentConfig({
+          responseSchema: {type: Type.OBJECT},
+        }),
+      ).toThrow('Response schema must be set via LlmAgent.outputSchema.');
+    });
   });
 
   it('allows transfer to parent and peers by default', () => {

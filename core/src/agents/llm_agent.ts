@@ -118,7 +118,11 @@ import {
   cacheRealtimeAudio,
   flushRealtimeCachesOnControlEvent,
 } from './realtime_cache_manager.js';
-import {StreamingMode} from './run_config.js';
+import {
+  isDefaultOutputAudioTranscription,
+  shouldIncludeOutputAudioTranscription,
+  StreamingMode,
+} from './run_config.js';
 
 /**
  * Maximum number of reconnect attempts on transient live connection failure
@@ -229,8 +233,6 @@ function inheritUnsetModelFields(
 const LIVE_KEYS = [
   'responseModalities',
   'speechConfig',
-  'outputAudioTranscription',
-  'inputAudioTranscription',
   'realtimeInputConfig',
   'contextWindowCompression',
   'proactivity',
@@ -244,11 +246,34 @@ function applyLiveRunConfig(
   if (!runConfig) return;
   const liveConfig = (llmRequest.liveConnectConfig ??= {});
   for (const k of LIVE_KEYS) {
-    if (runConfig[k] !== undefined) {
+    if (runConfig[k] != null) {
       (liveConfig as Record<string, unknown>)[k] = runConfig[k];
     }
   }
-  if (runConfig.sessionResumption !== undefined) {
+  if (
+    runConfig.outputAudioTranscription != null &&
+    shouldIncludeOutputAudioTranscription(
+      runConfig,
+      liveConfig.responseModalities,
+    )
+  ) {
+    liveConfig.outputAudioTranscription = runConfig.outputAudioTranscription;
+  } else if (
+    ('outputAudioTranscription' in runConfig &&
+      runConfig.outputAudioTranscription == null) ||
+    isDefaultOutputAudioTranscription(runConfig.outputAudioTranscription)
+  ) {
+    delete liveConfig.outputAudioTranscription;
+  }
+  if (runConfig.inputAudioTranscription != null) {
+    liveConfig.inputAudioTranscription = runConfig.inputAudioTranscription;
+  } else if (
+    'inputAudioTranscription' in runConfig &&
+    runConfig.inputAudioTranscription == null
+  ) {
+    delete liveConfig.inputAudioTranscription;
+  }
+  if (runConfig.sessionResumption != null) {
     liveConfig.sessionResumption = {...runConfig.sessionResumption};
   }
   if (runConfig.supportCfc) {
@@ -405,9 +430,9 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * The additional content generation configurations.
    *
-   * Three fields are rejected by the constructor, because the agent owns them:
-   * `tools` (set them through `tools`), `systemInstruction` (through
-   * `instruction`) and `responseSchema` (through `outputSchema`). Every other
+   * Three fields are rejected by {@link validateGenerateContentConfig}: `tools`
+   * (set them through `tools`), `systemInstruction` (through `instruction`),
+   * and `responseSchema` (through `outputSchema`). Every other
    * field is forwarded to the model as given. That includes `thinkingConfig`,
    * unless `planner` is a `BuiltInPlanner` with its own `thinkingConfig`: the
    * planner's `thinkingConfig` then takes precedence.
@@ -621,6 +646,33 @@ export function isLlmAgent(obj: unknown): obj is LlmAgent {
 }
 
 /**
+ * Validates a `GenerateContentConfig` for use with {@link LlmAgent}.
+ *
+ * Rejects `tools`, `systemInstruction`, and `responseSchema`, which must be
+ * configured on `LlmAgent` instead.
+ *
+ * @param generateContentConfig Optional generation configuration to validate.
+ * @returns The validated configuration, or an empty object when omitted.
+ */
+export function validateGenerateContentConfig(
+  generateContentConfig?: GenerateContentConfig,
+): GenerateContentConfig {
+  if (!generateContentConfig) {
+    return {};
+  }
+  if (generateContentConfig.tools) {
+    throw new Error('All tools must be set via LlmAgent.tools.');
+  }
+  if (generateContentConfig.systemInstruction) {
+    throw new Error('System instruction must be set via LlmAgent.instruction.');
+  }
+  if (generateContentConfig.responseSchema) {
+    throw new Error('Response schema must be set via LlmAgent.outputSchema.');
+  }
+  return generateContentConfig;
+}
+
+/**
  * An agent that uses a large language model to generate responses.
  */
 export class LlmAgent extends BaseAgent<LlmAgentConfig> {
@@ -688,7 +740,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     this.instruction = config.instruction ?? '';
     this.globalInstruction = config.globalInstruction ?? '';
     this.tools = config.tools ?? [];
-    this.generateContentConfig = config.generateContentConfig;
     this.disallowTransferToParent = config.disallowTransferToParent ?? false;
     this.disallowTransferToPeers = config.disallowTransferToPeers ?? false;
     this.includeContents = config.includeContents ?? 'default';
@@ -774,31 +825,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     // Validate generateContentConfig.
-    if (config.generateContentConfig) {
-      if (config.generateContentConfig.tools) {
-        throw new Error('All tools must be set via LlmAgent.tools.');
-      }
-      if (config.generateContentConfig.systemInstruction) {
-        throw new Error(
-          'System instruction must be set via LlmAgent.instruction.',
-        );
-      }
-      if (config.generateContentConfig.responseSchema) {
-        throw new Error(
-          'Response schema must be set via LlmAgent.outputSchema.',
-        );
-      }
-      if (
-        config.generateContentConfig.thinkingConfig &&
-        isBuiltInPlanner(this.planner) &&
-        this.planner.thinkingConfig
-      ) {
-        logger.warn(
-          `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
-        );
-      }
-    } else {
-      this.generateContentConfig = {};
+    this.generateContentConfig = validateGenerateContentConfig(
+      config.generateContentConfig,
+    );
+    if (
+      this.generateContentConfig.thinkingConfig &&
+      isBuiltInPlanner(this.planner) &&
+      this.planner.thinkingConfig
+    ) {
+      logger.warn(
+        `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
+      );
     }
 
     // Validate output schema related configurations.

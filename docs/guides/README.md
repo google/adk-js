@@ -16,9 +16,15 @@ Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRe
 
 ### Agents
 
-Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), along with invocation contexts and `RunConfig`.
+Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), validation helpers (`validateAgentName`, `validateGenerateContentConfig`), invocation contexts, and `RunConfig`.
 
-- [Agents](agents/index.md) - `BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `RunConfig`, and `LlmCallsLimitExceededError`.
+- [Agents](agents/index.md) - `BaseAgent`, `validateAgentName`, `LlmAgent`, `validateGenerateContentConfig`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `RunConfig`, and `LlmCallsLimitExceededError`.
+
+### Apps
+
+Top-level application container (`App`) bundling a validated name, root agent or workflow, plugins, and resumability settings (`ResumabilityConfig`).
+
+- [Apps](apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ResumabilityConfig`, `createResumabilityConfig`, `Runner` integration, and CLI discovery.
 
 ### Artifacts
 

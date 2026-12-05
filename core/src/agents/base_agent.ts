@@ -174,11 +174,12 @@ export abstract class BaseAgent<
   constructor(config: BaseAgentConfig) {
     // An agent name is stricter than a node name (a JS identifier, and never
     // "user"), so it is validated here and handed to BaseNode already checked.
-    super({...config, name: validateAgentName(config.name)});
+    const validatedName = validateAgentName(config.name);
+    super({...config, name: validatedName});
     // Captures every field the concrete subclass passed to super(...), even
     // though the parameter is typed BaseAgentConfig, so clone() can rebuild it.
     this.config = {...config} as TConfig;
-    this.name = validateAgentName(config.name);
+    this.name = validatedName;
     this.parentAgent = config.parentAgent;
     this.subAgents = config.subAgents || [];
     this.beforeAgentCallback = getCannonicalCallback(
@@ -626,13 +627,14 @@ export abstract class BaseAgent<
 }
 
 /**
- * Validates the agent name.
+ * Validates that an agent name is an identifier (letters, digits, `_`, `$`, and
+ * `-`, starting with a letter, `_`, or `$`) and not the reserved name `'user'`.
  *
  * @param name The name of the agent.
- * @return The validated agent name.
+ * @returns The validated agent name.
  */
-function validateAgentName(name: string): string {
-  if (!isIdentifier(name)) {
+export function validateAgentName(name: string): string {
+  if (typeof name !== 'string' || !isIdentifier(name)) {
     throw new Error(
       `Found invalid agent name: "${
         name
