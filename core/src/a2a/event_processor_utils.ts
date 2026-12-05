@@ -27,7 +27,12 @@ import {
   getA2AEventMetadataFromActions,
   getA2ASessionMetadata,
 } from './metadata_converter_utils.js';
-import {toA2AParts, toGenAIParts} from './part_converter_utils.js';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  toA2AParts,
+  toGenAIParts,
+} from './part_converter_utils.js';
 
 /**
  * Processes a list of ADK events and determines the final task status update event.
@@ -38,11 +43,13 @@ import {toA2AParts, toGenAIParts} from './part_converter_utils.js';
  *
  * @param adkEvents - The list of ADK events to process.
  * @param context - The executor context containing relevant information for processing the events.
+ * @param options - Optional conversion settings, including a custom `GenAIPartToA2APartConverter`.
  * @returns A TaskStatusUpdateEvent representing the final status of the task after processing the ADK events.
  */
 export function getFinalTaskStatusUpdate(
   adkEvents: AdkEvent[],
   context: ExecutorContext,
+  options?: {partConverter?: GenAIPartToA2APartConverter},
 ): TaskStatusUpdateEvent {
   const finalEventActions = createEventActions();
 
@@ -67,7 +74,11 @@ export function getFinalTaskStatusUpdate(
     }
   }
 
-  const pausedEvent = scanForPausedTaskEvent(adkEvents, context);
+  const pausedEvent = scanForPausedTaskEvent(
+    adkEvents,
+    context,
+    options?.partConverter,
+  );
   if (pausedEvent) {
     return {
       ...pausedEvent,
@@ -91,6 +102,7 @@ export function getFinalTaskStatusUpdate(
 function scanForPausedTaskEvent(
   adkEvents: AdkEvent[],
   context: ExecutorContext,
+  partConverter?: GenAIPartToA2APartConverter,
 ): TaskStatusUpdateEvent | undefined {
   const pendingParts: GenAIPart[] = [];
   const pendingFunctionCallIds = new Set<string>();
@@ -135,7 +147,7 @@ function scanForPausedTaskEvent(
   return createPausedEvent({
     taskId: context.requestContext.taskId,
     contextId: context.requestContext.contextId,
-    parts: toA2AParts(pendingParts, [...pendingFunctionCallIds]),
+    parts: toA2AParts(pendingParts, [...pendingFunctionCallIds], partConverter),
     metadata: getA2ASessionMetadata(context),
   });
 }
@@ -186,9 +198,19 @@ export function getUnansweredRequestEvent(options: {
   task?: Task;
   sessionEvents: AdkEvent[];
   genAIContent: GenAIContent;
+  a2aPartConverter?: A2APartToGenAIPartConverter;
+  genAIPartConverter?: GenAIPartToA2APartConverter;
 }): TaskStatusUpdateEvent | undefined {
-  const {taskId, contextId, task, sessionEvents, genAIContent} = options;
-  const pending = pendingRequestParts(task, sessionEvents);
+  const {
+    taskId,
+    contextId,
+    task,
+    sessionEvents,
+    genAIContent,
+    a2aPartConverter,
+    genAIPartConverter,
+  } = options;
+  const pending = pendingRequestParts(task, sessionEvents, a2aPartConverter);
 
   const answered = new Set(
     (genAIContent?.parts ?? [])
@@ -204,7 +226,7 @@ export function getUnansweredRequestEvent(options: {
     taskId: task?.id ?? taskId,
     contextId: task?.contextId ?? contextId,
     parts: [
-      ...toA2AParts([...pending.values()]),
+      ...toA2AParts([...pending.values()], undefined, genAIPartConverter),
       {
         kind: 'text',
         text: `No input provided for function call id ${missingId}`,
@@ -230,6 +252,7 @@ export function getUnansweredRequestEvent(options: {
 function pendingRequestParts(
   task: Task | undefined,
   sessionEvents: AdkEvent[],
+  a2aPartConverter?: A2APartToGenAIPartConverter,
 ): Map<string, GenAIPart> {
   const pending = new Map<string, GenAIPart>();
 
@@ -239,7 +262,10 @@ function pendingRequestParts(
       isAuthRequiredTaskStatusUpdateEvent(task)) &&
     task.status.message
   ) {
-    for (const part of toGenAIParts(task.status.message.parts)) {
+    for (const part of toGenAIParts(
+      task.status.message.parts,
+      a2aPartConverter,
+    )) {
       if (part.functionCall?.id) {
         pending.set(part.functionCall.id, part);
       }
