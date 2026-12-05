@@ -442,6 +442,29 @@ describe('GoogleApiToOpenApiConverter', () => {
         paramData: {type: 'string', enum: ['option1', 'option2']},
         expectedResult: {type: 'string', enum: ['option1', 'option2']},
       },
+      {
+        paramData: {type: 'integer', format: 'int32', repeated: true},
+        expectedResult: {
+          type: 'array',
+          items: {type: 'integer', format: 'int32'},
+        },
+      },
+      {
+        paramData: {
+          type: 'string',
+          enum: ['default', 'outOfOffice'],
+          pattern: '^[a-zA-Z]+$',
+          repeated: true,
+        },
+        expectedResult: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['default', 'outOfOffice'],
+            pattern: '^[a-zA-Z]+$',
+          },
+        },
+      },
     ];
 
     for (const {paramData, expectedResult} of cases) {
@@ -449,9 +472,7 @@ describe('GoogleApiToOpenApiConverter', () => {
         string,
         unknown
       >;
-      for (const [key, value] of Object.entries(expectedResult)) {
-        expect(converted[key]).toEqual(value);
-      }
+      expect(converted).toEqual(expectedResult);
     }
   });
 
