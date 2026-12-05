@@ -1799,4 +1799,113 @@ describe('RemoteA2AAgent', () => {
       ]);
     });
   });
+
+  describe('foreign-agent thought filtering', () => {
+    it('omits foreign-agent thought parts and thought-only events from outgoing requests', async () => {
+      const sentParts: unknown[] = [];
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: false}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {
+            id: string | number;
+            params: {message: {parts: unknown[]}};
+          };
+          sentParts.push(...body.params.message.parts);
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'message',
+                messageId: 'reply-thought-1',
+                role: 'agent',
+                parts: [{kind: 'text', text: 'pong'}],
+              },
+            }),
+            {status: 200, headers: {'content-type': 'application/json'}},
+          );
+        }),
+      });
+
+      const thoughtOnlyEvent = createEvent({
+        invocationId: 'invocation-0',
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [{text: 'hidden thought', thought: true}],
+        },
+      });
+      const mixedEvent = createEvent({
+        invocationId: 'invocation-0',
+        author: 'agentBeta',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'draft thought', thought: true},
+            {functionCall: {name: 'internalTool', args: {}}, thought: true},
+            {text: 'public reply'},
+          ],
+        },
+      });
+
+      const events = await collect(
+        agent.runAsync(
+          buildContext({
+            agent,
+            events: [thoughtOnlyEvent, mixedEvent, USER_PING],
+          }),
+        ),
+      );
+
+      expect(sentParts).toEqual([
+        {kind: 'text', text: 'For context:'},
+        {kind: 'text', text: '[agentBeta] said: public reply'},
+        {kind: 'text', text: 'ping'},
+      ]);
+      expect(events).toHaveLength(1);
+      expect(events[0].content?.parts).toEqual([
+        {text: 'pong', thought: false},
+      ]);
+    });
+
+    it('skips sending an outgoing request when the session contains only a foreign thought-only event', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi.fn<typeof fetch>();
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: false}}),
+        clientFactory: clientFactoryWithFetch(fetchSpy),
+      });
+      const thoughtOnlyEvent = createEvent({
+        invocationId: 'invocation-0',
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [{text: 'only thoughts', thought: true}],
+        },
+      });
+
+      const events = await collect(
+        agent.runAsync(
+          buildContext({
+            agent,
+            events: [thoughtOnlyEvent],
+          }),
+        ),
+      );
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+      expect(events[0].errorMessage).toBeUndefined();
+      expect(events[0].content).toBeUndefined();
+      expect(events[0]).toMatchObject({
+        author: AGENT_NAME,
+        invocationId: 'invocation-1',
+        branch: 'root_agent.remote_peer',
+        turnComplete: true,
+      });
+    });
+  });
 });
