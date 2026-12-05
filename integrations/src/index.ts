@@ -209,6 +209,7 @@ export type {
   SpannerDatabaseQueryOptions,
   SpannerDatabaseTarget,
   SpannerQueryOptions,
+  SpannerQueryParameterType,
   SpannerSnapshotContext,
 } from './spanner/client.js';
 export {
@@ -257,6 +258,19 @@ export type {
   ExecuteSpannerSqlResult,
   ExecuteSpannerSqlSuccessResult,
 } from './spanner/query_tool.js';
+export {
+  similaritySearch,
+  similaritySearchParameters,
+} from './spanner/search_tool.js';
+export type {
+  SimilaritySearchArgs,
+  SimilaritySearchDistanceType,
+  SimilaritySearchEmbeddingOptions,
+  SimilaritySearchNearestNeighborsAlgorithm,
+  SimilaritySearchOptions,
+  SimilaritySearchResult,
+  SimilaritySearchSuccessResult,
+} from './spanner/search_tool.js';
 export {
   SpannerCapabilities,
   SpannerToolSettings,

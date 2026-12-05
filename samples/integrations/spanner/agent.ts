@@ -9,7 +9,8 @@
  * ../../../docs/guides/integrations/spanner/index.md
  *
  * An `LlmAgent` equipped with `SpannerToolset` from `@google/adk-integrations`
- * for inspecting Cloud Spanner database schemas and running read-only SQL queries.
+ * for inspecting Cloud Spanner database schemas, running read-only SQL
+ * queries, and performing vector similarity search.
  *
  * Prerequisites:
  *   npm install @google-cloud/spanner
@@ -50,9 +51,9 @@ export const rootAgent = new LlmAgent({
   name: 'spannerDataAssistant',
   model: 'gemini-flash-latest',
   description:
-    'Explores Cloud Spanner schemas, indexes, and tables and runs read-only SQL queries using SpannerToolset.',
+    'Explores Cloud Spanner schemas, indexes, and tables, runs read-only SQL queries, and performs vector similarity search using SpannerToolset.',
   instruction:
     'You are a Cloud Spanner data assistant. Inspect table schemas and ' +
-    'indexes before executing read-only SQL queries.',
+    'indexes before executing read-only SQL queries or similarity searches.',
   tools: [spannerToolset],
 });

@@ -29,6 +29,7 @@ import {
   executeSpannerSqlParameters,
   getExecuteSpannerSqlDescription,
 } from './query_tool.js';
+import {similaritySearch, similaritySearchParameters} from './search_tool.js';
 import {
   SpannerCapabilities,
   SpannerToolSettings,
@@ -161,6 +162,18 @@ function createSpannerTools(
         credentialsConfig,
         toolSettings,
       }),
+      new GoogleTool({
+        name: 'similarity_search',
+        description:
+          'Perform vector similarity search in a Cloud Spanner table using a text query. ' +
+          'Embeds the query with the model or endpoint configured in embedding_options and ' +
+          "returns {status: 'SUCCESS', rows} with selected columns followed by similarity distance, " +
+          "or {status: 'ERROR', error_details} on failure.",
+        parameters: similaritySearchParameters,
+        execute: similaritySearch,
+        credentialsConfig,
+        toolSettings,
+      }),
     );
   }
 
@@ -168,10 +181,10 @@ function createSpannerTools(
 }
 
 /**
- * Toolset providing first-party Cloud Spanner schema inspection and read-only
- * SQL query tools (`list_table_names`, `list_table_indexes`,
- * `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, and
- * `execute_sql`).
+ * Toolset providing first-party Cloud Spanner schema inspection, read-only
+ * SQL query, and vector similarity search tools (`list_table_names`,
+ * `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`,
+ * `get_table_schema`, `execute_sql`, and `similarity_search`).
  */
 export class SpannerToolset extends BaseToolset {
   readonly [SPANNER_TOOLSET_SIGNATURE_SYMBOL] = true;

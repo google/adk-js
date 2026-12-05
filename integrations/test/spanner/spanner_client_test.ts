@@ -9,6 +9,7 @@ import {
   type GetSpannerClientOptions,
   SPANNER_USER_AGENT,
   SpannerClient,
+  type SpannerQueryParameterType,
   getSpannerClient,
   isSpannerClient,
 } from '@google/adk-integrations';
@@ -1615,5 +1616,128 @@ describe('getSpannerClient and SpannerClient', () => {
       ),
     ).rejects.toBe(preAbortReason);
     expect(preAbortSdkSpy).not.toHaveBeenCalled();
+  });
+
+  it('wraps finite float64 and float32 scalar and array params via Spanner.float/float32 without mutating caller inputs', async () => {
+    const actualSpanner = await vi.importActual<
+      typeof import('@google-cloud/spanner')
+    >('@google-cloud/spanner');
+    const capturedRequests: Array<{
+      sql: string;
+      params?: Record<string, unknown>;
+      types?: Record<string, SpannerQueryParameterType>;
+    }> = [];
+
+    const setup = createFakeSpannerModule({
+      runStream: (request: unknown) => {
+        if (
+          typeof request === 'object' &&
+          request !== null &&
+          'sql' in request &&
+          typeof request.sql === 'string'
+        ) {
+          capturedRequests.push(
+            request as {
+              sql: string;
+              params?: Record<string, unknown>;
+              types?: Record<string, SpannerQueryParameterType>;
+            },
+          );
+        }
+        const stream = new PassThrough({objectMode: true});
+        queueMicrotask(() => {
+          stream.end();
+        });
+        return stream;
+      },
+    });
+    const SpannerWithFloats = Object.assign(setup.fakeModule.Spanner, {
+      float: actualSpanner.Spanner.float,
+      float32: actualSpanner.Spanner.float32,
+    });
+    const client = createClientWithSdk({projectId: 'proj'}, async () => ({
+      Spanner: SpannerWithFloats,
+    }));
+
+    const originalVec64 = [0, 1, 0.5];
+    const originalVec32 = [0, 0.25, -1];
+    const originalParams = {
+      vec64: originalVec64,
+      vec32: originalVec32,
+      scalar64: 0,
+      scalar32: 1,
+      nanVal: Number.NaN,
+      label: 'keep',
+    };
+    await client.runReadOnlyQuery({
+      instanceId: 'inst',
+      databaseId: 'db',
+      sql: 'SELECT @vec64, @vec32, @scalar64, @scalar32, @nanVal, @label',
+      params: originalParams,
+      types: {
+        vec64: {type: 'array', child: {type: 'float64'}},
+        vec32: {type: 'array', child: {type: 'float32'}},
+        scalar64: 'float64',
+        scalar32: {type: 'float32'},
+        nanVal: 'float64',
+        label: 'string',
+      },
+    });
+
+    expect(originalParams.vec64).toBe(originalVec64);
+    expect(originalVec64).toEqual([0, 1, 0.5]);
+    expect(originalVec32).toEqual([0, 0.25, -1]);
+    expect(originalParams.scalar64).toBe(0);
+    expect(originalParams.scalar32).toBe(1);
+
+    expect(capturedRequests).toHaveLength(1);
+    const encoded = actualSpanner.Snapshot.encodeParams(capturedRequests[0]);
+    expect(encoded.params.fields?.['vec64']?.listValue?.values).toEqual([
+      {numberValue: 0},
+      {numberValue: 1},
+      {numberValue: 0.5},
+    ]);
+    expect(encoded.params.fields?.['vec32']?.listValue?.values).toEqual([
+      {numberValue: 0},
+      {numberValue: 0.25},
+      {numberValue: -1},
+    ]);
+    expect(encoded.params.fields?.['scalar64']).toEqual({numberValue: 0});
+    expect(encoded.params.fields?.['scalar32']).toEqual({numberValue: 1});
+    expect(encoded.params.fields?.['nanVal']).toEqual({stringValue: 'NaN'});
+    expect(encoded.params.fields?.['label']).toEqual({stringValue: 'keep'});
+    expect(encoded.paramTypes?.['vec64']).toEqual({
+      code: 'ARRAY',
+      arrayElementType: {code: 'FLOAT64'},
+    });
+    expect(encoded.paramTypes?.['vec32']).toEqual({
+      code: 'ARRAY',
+      arrayElementType: {code: 'FLOAT32'},
+    });
+    expect(encoded.paramTypes?.['scalar64']).toEqual({code: 'FLOAT64'});
+    expect(encoded.paramTypes?.['scalar32']).toEqual({code: 'FLOAT32'});
+
+    const preEncodedParams = {
+      fields: {
+        embedding: {
+          listValue: {
+            values: [{numberValue: 0}, {numberValue: 1}],
+          },
+        },
+      },
+    };
+    await client.runReadOnlyQuery({
+      instanceId: 'inst',
+      databaseId: 'db',
+      sql: 'SELECT @embedding',
+      params: preEncodedParams,
+    });
+    expect(capturedRequests).toHaveLength(2);
+    const encodedPre = actualSpanner.Snapshot.encodeParams(capturedRequests[1]);
+    expect(encodedPre.paramTypes).toEqual({});
+    expect(encodedPre.params.fields?.['embedding']?.listValue?.values).toEqual([
+      {numberValue: 0},
+      {numberValue: 1},
+    ]);
   });
 });

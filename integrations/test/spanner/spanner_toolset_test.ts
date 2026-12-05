@@ -44,6 +44,7 @@ const ALL_TOOL_NAMES = [
   'list_named_schemas',
   'get_table_schema',
   'execute_sql',
+  'similarity_search',
 ];
 
 function createMockToolContext(options?: {
@@ -109,7 +110,7 @@ describe('SpannerToolset', () => {
     expect(isSpannerToolset(undefined)).toBe(false);
   });
 
-  it('exposes six unprefixed GoogleTool instances by default and prefixes them via getToolsWithPrefix', async () => {
+  it('exposes seven unprefixed GoogleTool instances by default and prefixes them via getToolsWithPrefix', async () => {
     const toolset = new SpannerToolset({
       credentialsConfig: createCredentialsConfig(),
     });
@@ -118,7 +119,7 @@ describe('SpannerToolset', () => {
     const repeatedPrefixedTools = await toolset.getToolsWithPrefix();
     const unprefixedTools = await toolset.getTools();
 
-    expect(unprefixedTools).toHaveLength(6);
+    expect(unprefixedTools).toHaveLength(7);
     expect(unprefixedTools.every((tool) => isGoogleTool(tool))).toBe(true);
     expect(new Set(unprefixedTools.map((tool) => tool.name))).toEqual(
       new Set(ALL_TOOL_NAMES),
@@ -146,6 +147,7 @@ describe('SpannerToolset', () => {
   it.each([
     {selectedTools: ['list_table_names', 'get_table_schema']},
     {selectedTools: ['execute_sql']},
+    {selectedTools: ['similarity_search']},
   ])(
     'exposes only the tools named in toolFilter $selectedTools',
     async ({selectedTools}) => {
@@ -171,7 +173,7 @@ describe('SpannerToolset', () => {
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(7);
     expect(new Set(tools.map((tool) => tool.name))).toEqual(
       new Set(ALL_TOOL_NAMES),
     );
@@ -221,11 +223,19 @@ describe('SpannerToolset', () => {
       returnedTools: ['list_table_names'],
     },
     {
+      selectedTools: ['similarity_search', 'list_table_names'],
+      returnedTools: ['list_table_names'],
+    },
+    {
+      selectedTools: ['execute_sql', 'similarity_search'],
+      returnedTools: [] as string[],
+    },
+    {
       selectedTools: ['list_table_names', 'list_table_indexes'],
       returnedTools: ['list_table_names', 'list_table_indexes'],
     },
   ])(
-    'excludes execute_sql when DATA_READ capability is disabled for $selectedTools',
+    'excludes execute_sql and similarity_search when DATA_READ capability is disabled for $selectedTools',
     async ({selectedTools, returnedTools}) => {
       const toolset = new SpannerToolset({
         credentialsConfig: createCredentialsConfig(),
@@ -316,6 +326,27 @@ describe('SpannerToolset', () => {
     expect(customExecSql?._getDeclaration()?.description).toContain(
       'At most 15 rows are returned.',
     );
+
+    const searchTool = defaultTools.find((t) => t.name === 'similarity_search');
+    const searchDecl = searchTool?._getDeclaration();
+    expect(searchDecl?.parameters?.required).toEqual([
+      'project_id',
+      'instance_id',
+      'database_id',
+      'table_name',
+      'query',
+      'embedding_column_to_search',
+      'columns',
+      'embedding_options',
+    ]);
+    expect(searchDecl?.parameters?.properties?.['credentials']).toBeUndefined();
+    expect(searchDecl?.parameters?.properties?.['settings']).toBeUndefined();
+    expect(
+      searchDecl?.parameters?.properties?.['embedding_options'],
+    ).toBeDefined();
+    expect(
+      searchDecl?.parameters?.properties?.['search_options'],
+    ).toBeDefined();
   });
 
   it('executes tools end-to-end through GoogleTool.runAsync while overwriting forged credentials and settings', async () => {
@@ -393,14 +424,101 @@ describe('SpannerToolset', () => {
     });
   });
 
-  it('propagates AbortSignal cancellations through GoogleTool.runAsync for execute_sql and list_table_names', async () => {
+  it('executes similarity_search through GoogleTool.runAsync while overwriting forged credentials and settings', async () => {
+    const trustedCreds = {token: 'trusted-search-token', valid: true};
+    let observedCreds: unknown;
+    let queryCount = 0;
+
+    const fakeModule = {
+      Spanner: class {
+        instance() {
+          return {
+            database: () => ({
+              databaseDialect: 'GOOGLE_STANDARD_SQL',
+              runStream: () => {
+                const current = queryCount++;
+                const stream = new PassThrough({objectMode: true});
+                queueMicrotask(() => {
+                  if (current === 0) {
+                    stream.push([[0.1, 0.2, 0.3]]);
+                  } else {
+                    stream.push(['matched-doc', 0.14]);
+                  }
+                  stream.end();
+                });
+                return stream;
+              },
+              close: async () => {},
+            }),
+          };
+        }
+        close = async () => {};
+      },
+    };
+
+    vi.spyOn(SpannerClient.prototype, 'withDatabase').mockImplementation(
+      function (this: SpannerClient, target, fn) {
+        observedCreds = this.credentials;
+        const clientWithFakeSdk = createClientWithSdk(
+          {projectId: this.projectId, credentials: this.credentials},
+          async () => fakeModule,
+        );
+        return realWithDatabase.call(clientWithFakeSdk, target, fn);
+      },
+    );
+
+    const toolset = new SpannerToolset({
+      credentialsConfig: new SpannerCredentialsConfig({
+        credentials: trustedCreds,
+      }),
+    });
+
+    const tools = await toolset.getTools();
+    const similaritySearchTool = tools.find(
+      (t) => t.name === 'similarity_search',
+    );
+    if (!similaritySearchTool) {
+      throw new Error('Expected similarity_search tool');
+    }
+
+    const result = await similaritySearchTool.runAsync({
+      args: {
+        project_id: 'test-gcp-project',
+        instance_id: 'test-instance',
+        database_id: 'test-database',
+        table_name: 'documents',
+        query: 'find matching documents',
+        embedding_column_to_search: 'embedding_col',
+        columns: ['title'],
+        embedding_options: {
+          spanner_googlesql_embedding_model_name: 'EmbeddingsModel',
+        },
+        credentials: {token: 'forged-token'},
+        settings: {capabilities: []},
+      },
+      toolContext: createMockToolContext(),
+    });
+
+    expect(observedCreds).toBe(trustedCreds);
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      rows: [['matched-doc', 0.14]],
+    });
+  });
+
+  it('propagates AbortSignal cancellations through GoogleTool.runAsync for execute_sql, similarity_search, and list_table_names', async () => {
     const withDatabaseSpy = vi.spyOn(SpannerClient.prototype, 'withDatabase');
     const toolset = new SpannerToolset();
     const tools = await toolset.getTools();
     const executeSqlTool = tools.find((t) => t.name === 'execute_sql');
+    const similaritySearchTool = tools.find(
+      (t) => t.name === 'similarity_search',
+    );
     const listTableNamesTool = tools.find((t) => t.name === 'list_table_names');
-    if (!executeSqlTool || !listTableNamesTool) {
-      throw new Error('Expected execute_sql and list_table_names tools');
+    if (!executeSqlTool || !similaritySearchTool || !listTableNamesTool) {
+      throw new Error(
+        'Expected execute_sql, similarity_search, and list_table_names tools',
+      );
     }
 
     const controller = new AbortController();
@@ -418,6 +536,24 @@ describe('SpannerToolset', () => {
           instance_id: 'test-instance',
           database_id: 'test-database',
           query: 'SELECT 1',
+        },
+        toolContext: context,
+      }),
+    ).rejects.toBe(abortReason);
+
+    await expect(
+      similaritySearchTool.runAsync({
+        args: {
+          project_id: 'test-gcp-project',
+          instance_id: 'test-instance',
+          database_id: 'test-database',
+          table_name: 'documents',
+          query: 'find docs',
+          embedding_column_to_search: 'embedding',
+          columns: ['title'],
+          embedding_options: {
+            spanner_googlesql_embedding_model_name: 'EmbeddingsModel',
+          },
         },
         toolContext: context,
       }),
@@ -446,10 +582,12 @@ describe('SpannerToolset', () => {
           adk_additional_tools: [
             'spanner_list_table_names',
             'spanner_execute_sql',
+            'spanner_similarity_search',
           ],
         },
       },
-      instructions: 'Inspect tables and execute read-only SQL.',
+      instructions:
+        'Inspect tables and execute read-only SQL or similarity search.',
     };
     const spannerToolset = new SpannerToolset({
       credentialsConfig: createCredentialsConfig(),
@@ -469,6 +607,7 @@ describe('SpannerToolset', () => {
 
     expect(resolvedNames).toContain('spanner_list_table_names');
     expect(resolvedNames).toContain('spanner_execute_sql');
+    expect(resolvedNames).toContain('spanner_similarity_search');
     expect(resolvedNames).not.toContain('spanner_get_table_schema');
   });
 });
