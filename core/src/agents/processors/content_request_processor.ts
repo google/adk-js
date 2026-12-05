@@ -13,6 +13,7 @@ import {isGemini} from '../../models/google_llm.js';
 import {
   getStaticInstructionPrefixState,
   LlmRequest,
+  markTransientUserContents,
 } from '../../models/llm_request.js';
 import {BaseAgent} from '../base_agent.js';
 import {InvocationContext} from '../invocation_context.js';
@@ -48,6 +49,7 @@ export function addInstructionsToUserContent(
   ) {
     llmRequest.contents.splice(0, 0, ...instructionContents);
     prefixState.staticPrefixEndIndex = instructionContents.length;
+    markTransientUserContents(llmRequest, instructionContents);
     return;
   }
 
@@ -73,6 +75,7 @@ export function addInstructionsToUserContent(
   }
 
   llmRequest.contents.splice(insertIndex, 0, ...instructionContents);
+  markTransientUserContents(llmRequest, instructionContents);
 }
 
 function isClaudeModelName(model: string): boolean {

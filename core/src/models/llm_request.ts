@@ -111,6 +111,45 @@ export function getStaticInstructionPrefixState(
   return staticInstructionPrefixStates.get(llmRequest);
 }
 
+const transientUserContents = new WeakMap<LlmRequest, WeakSet<Content>>();
+
+/**
+ * Marks `contents` as transient instruction user messages for `llmRequest`
+ * so filters (such as {@link ContextFilterPlugin}) do not count them as
+ * conversational user turns.
+ *
+ * @internal
+ */
+export function markTransientUserContents(
+  llmRequest: LlmRequest,
+  contents: readonly Content[],
+): void {
+  if (contents.length === 0) {
+    return;
+  }
+  let tracked = transientUserContents.get(llmRequest);
+  if (!tracked) {
+    tracked = new WeakSet<Content>();
+    transientUserContents.set(llmRequest, tracked);
+  }
+  for (const content of contents) {
+    tracked.add(content);
+  }
+}
+
+/**
+ * Returns whether `content` was injected into `llmRequest` as a transient
+ * user instruction rather than a user conversation turn.
+ *
+ * @internal
+ */
+export function isTransientUserContent(
+  llmRequest: LlmRequest,
+  content: Content,
+): boolean {
+  return transientUserContents.get(llmRequest)?.has(content) ?? false;
+}
+
 /**
  * Distinguishes a `Content` object from a `Part` within `ContentUnion`.
  * Neither `parts` nor `role` exists on `@google/genai`'s `Part`.

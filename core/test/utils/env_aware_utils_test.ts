@@ -15,6 +15,7 @@ import {
 } from 'vitest';
 import {randomUUID as shimRandomUUID} from '../../src/utils/crypto_shim.js';
 import {
+  base64ByteLength,
   base64Decode,
   base64DecodeToBytes,
   base64Encode,
@@ -688,6 +689,16 @@ describe('env_aware_utils', () => {
       stubBrowser();
 
       expect(isBase64Encoded('Y2Fmw6kg4pyT')).toBe(true);
+    });
+  });
+
+  describe('base64ByteLength', () => {
+    it('returns decoded byte length ignoring padding and whitespace', () => {
+      expect(base64ByteLength('')).toBe(0);
+      expect(base64ByteLength('YQ==')).toBe(1);
+      expect(base64ByteLength('YWI=')).toBe(2);
+      expect(base64ByteLength('YWJj')).toBe(3);
+      expect(base64ByteLength('YW Jj\n')).toBe(3);
     });
   });
 });
