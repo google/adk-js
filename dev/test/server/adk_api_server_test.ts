@@ -69,6 +69,7 @@ import {
   beforeEach,
   describe,
   expect,
+  expectTypeOf,
   it,
   onTestFinished,
   vi,
@@ -78,9 +79,11 @@ import {z} from 'zod';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
 } from '../../src/server/adk_api_server.js';
+import type {CreateSessionBody} from '../../src/server/session_event_utils.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
 import {
@@ -996,6 +999,34 @@ describe('AdkWebServer', () => {
       });
       expect(stored).toBeUndefined();
     });
+
+    it('creates a session from an ApiCreateSessionRequest body with sessionId, state, and events', async () => {
+      expectTypeOf<
+        Partial<CreateSessionBody>
+      >().toEqualTypeOf<ApiCreateSessionRequest>();
+
+      const body: ApiCreateSessionRequest = {
+        sessionId: 'typed-session-id',
+        state: {theme: 'dark'},
+        events: [
+          createEvent({
+            author: 'user',
+            invocationId: 'init-req-inv',
+            content: {role: 'user', parts: [{text: 'hello'}]},
+          }),
+        ],
+      };
+
+      const response = await client.post<Session>(
+        '/apps/testApp/users/testUser/sessions',
+        body,
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.data?.id).toBe('typed-session-id');
+      expect(response.data?.state).toEqual({theme: 'dark'});
+      expect(response.data?.events).toHaveLength(1);
+    });
   });
 
   describe('Artifacts', () => {
@@ -1306,6 +1337,50 @@ describe('AdkWebServer', () => {
       // The state should be merged or updated. Assuming deep merge or at least key addition.
       // If Runner does shallow merge of stateDelta:
       expect(session?.state).toEqual({foo: 'bar', baz: 'qux'});
+    });
+
+    it('forwards stateDelta directly to Runner.runAsync on POST /run', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'stateDeltaRunSession',
+        state: {existing: 'kept'},
+      });
+
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      try {
+        const response = await client.post<Event[]>('/run', {
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'stateDeltaRunSession',
+          newMessage: {
+            parts: [{text: 'Apply delta'}],
+            role: 'user',
+          },
+          stateDelta: {key: 'value', count: 1},
+        });
+
+        expect(response.status).toBe(200);
+        expect(runAsyncSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            userId: 'testUser',
+            sessionId: 'stateDeltaRunSession',
+            stateDelta: {key: 'value', count: 1},
+          }),
+        );
+        const session = await sessionService.getSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'stateDeltaRunSession',
+        });
+        expect(session?.state).toEqual({
+          existing: 'kept',
+          key: 'value',
+          count: 1,
+        });
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
     });
 
     it('should return 404 if session not found', async () => {

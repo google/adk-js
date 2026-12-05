@@ -7,7 +7,7 @@ The CLI utilities in `@google/adk` prepare an agent's environment, state, loggin
 - `setupAdkLogger` and `logToTmpFolder` - Route the global ADK logger to `stderr` or to a timestamped log file in the system temporary folder with a `.latest.log` symlink.
 - `closeRunners` - Close multiple `Runner` instances concurrently with a 30-second timeout (`RUNNER_CLEANUP_TIMEOUT_MS`).
 - `runEvals`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `convertEvalSetToSchema`, `loadEvalSetFromFile`, `getEvaluationCriteriaOrDefault`, and `parseAndGetEvalsToRun` - Manage local `.evalset.json` datasets (`EvalSet` and `EvalCase`), inspect registered `MetricInfo` descriptors, run multi-turn evaluation cases against an agent, score tool trajectory accuracy and ROUGE-1 response match, and persist `EvalSetResult` records on disk.
-- `AdkApiServer`, `ServerOptions`, `AdkApiClient` (`AdkApiClientConfig.authToken`), `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `BaseAgentLoader`, `AgentLoader`, `AgentChangeEventHandler`, `SharedValue`, and re-exported server authenticators (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `toA2aUserBuilder`) in `@google/adk-devtools` - Configure server authentication, caller authorization, dev/eval route gating, custom agent loaders, active-app tracking with `SharedValue`, and cached-runner invalidation on file reload.
+- `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `AdkApiClient` (`AdkApiClientConfig.authToken`), `AdkWebServerClient` (`AdkWebServerClientOptions`), `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `BaseAgentLoader`, `AgentLoader`, `AgentChangeEventHandler`, `SharedValue`, and re-exported server authenticators (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `toA2aUserBuilder`) in `@google/adk-devtools` - Configure server authentication, caller authorization, dev/eval route gating, typed session creation, conformance HTTP/SSE testing (`AdkWebServerClient`), custom agent loaders, active-app tracking with `SharedValue`, and cached-runner invalidation on file reload.
 
 ## Introduction
 
@@ -163,7 +163,7 @@ In TypeScript, `ServerOptions` accepts:
 - `a2aAuthToken?: string`: Shared bearer token for `/a2a/*` only (falls back to `ADK_A2A_AUTH_TOKEN`, then to `authentication` / `authToken` / `ADK_AUTH_TOKEN`). Passing an explicit empty or whitespace-only string throws, whereas an empty `ADK_A2A_AUTH_TOKEN` counts as unset.
 - `allowUnauthenticated?: boolean` (default `false`): Escape hatch for non-loopback binds without authentication.
 
-On the client side, `AdkApiClient` (`new AdkApiClient({backendUrl, authToken})`) attaches `Authorization: Bearer <token>` on all HTTP and SSE requests when `AdkApiClientConfig.authToken` is set.
+On the client side, `AdkApiClient` (`new AdkApiClient({backendUrl, authToken})`) attaches `Authorization: Bearer <token>` on all HTTP and SSE requests when `AdkApiClientConfig.authToken` is set. `AdkApiClient.createSession` accepts `ApiCreateSessionRequest` (`{sessionId?, state?, events?}`) alongside `appName` and `userId` and sends them in the JSON body of `POST /apps/:appName/users/:userId/sessions` (`POST /apps/:appName/users/:userId/sessions/:sessionId` on `AdkApiServer` is deprecated). For conformance testing, `AdkWebServerClient` (`new AdkWebServerClient({baseUrl, timeoutMs, authToken}: AdkWebServerClientOptions)` implementing `AsyncDisposable`) provides `getSession`, `createSession`, `deleteSession`, streaming `runAgent(request: RunAgentRequest)` over `POST /run_sse`, and `close()`, applying `timeoutMs` per HTTP request and per header/chunk read phase in `runAgent`.
 
 #### Loopback compatibility, fail-closed non-loopback binds, and public routes
 
@@ -237,7 +237,7 @@ When authentication is active and `enableDevRoutes` is `true`, all debug trace, 
 - A change to any other JavaScript or TypeScript file, such as a new agent or a helper that several agents share, reloads every agent.
 - A change to any other file is ignored.
 
-An agent that imports a file from the directory of another agent is not reloaded when that file changes. Keep shared code inside `<agents dir>` outside individual `<agents dir>/<name>/` subdirectories (for example, in `<agents dir>/shared/`), or restart the server. `adk run` with `--reload_agents` watches the one agent file that it runs and uses the new agent for the next turn.
+An agent that imports a file from the directory of another agent is not reloaded when that file changes. Keep shared code inside `<agents dir>` outside individual `<agents dir>/<name>/` subdirectories (for example, in `<agents dir>/shared/`), or restart the server. `adk run` with `--reload_agents` watches the one agent file that it runs and uses the reloaded agent or `App` (applying `plugins` and `resumabilityConfig` while keeping the active session's `appName`) for the next turn; `adk run --replay` also preserves an exported `App` (`app.name`, `plugins`, and `resumabilityConfig`) when constructing its `Runner`.
 
 ```bash
 adk web path/to/agents --reload_agents
