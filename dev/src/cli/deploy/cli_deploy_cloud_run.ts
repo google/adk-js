@@ -15,6 +15,7 @@ import {AgentLoader} from '../../utils/agent_loader.js';
 import {createTempDir, isFile, isFolderExists} from '../../utils/file_utils.js';
 import {
   assertSafeDockerfileToken,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   BaseDeployOptions,
   copyAgentFiles,
@@ -22,6 +23,7 @@ import {
   createDockerFileContent,
   CreateDockerFileContentOptions,
   createPackageJson,
+  hasAsciiControlChar,
   resolveDefaultFromGcloudConfig,
   spawnAsync,
   warnIfWithUi,
@@ -74,22 +76,57 @@ function assertValidCloudRunAuthToken(token: string, flagName: string): void {
   }
 }
 
+interface WindowsCmdValueCheck {
+  readonly value: string;
+  readonly label: string;
+  readonly subject: string;
+  readonly whenClause: string;
+  readonly metacharNote?: string;
+}
+
+function assertSafeWindowsCmdValue({
+  value,
+  label,
+  subject,
+  whenClause,
+  metacharNote = '',
+}: WindowsCmdValueCheck): void {
+  if (hasAsciiControlChar(value)) {
+    throw new Error(
+      `Invalid ${label}: ${subject} must not contain newlines or control characters ${whenClause}.`,
+    );
+  }
+  if (/\s/.test(value)) {
+    throw new Error(
+      `Invalid ${label}: ${subject} must not contain whitespace (including leading or trailing whitespace) ${whenClause}.`,
+    );
+  }
+  if (WINDOWS_CMD_METACHAR_RE.test(value)) {
+    throw new Error(
+      `Invalid ${label}: ${subject} must not contain Windows cmd.exe metacharacters (% ^ & | < > ")${metacharNote} ${whenClause}.`,
+    );
+  }
+}
+
+function assertValidWindowsCloudRunEnvToken(
+  token: string,
+  envVarName: string,
+): void {
+  assertSafeWindowsCmdValue({
+    value: token,
+    label: envVarName,
+    subject: 'token',
+    whenClause: 'when passed via Cloud Run env-var flags on Windows',
+  });
+}
+
 function assertValidExternalCloudRunEnvToken(
   token: string,
   envVarName: string,
 ): void {
   assertValidDeployAuthToken(token, envVarName);
   if (process.platform === 'win32') {
-    if (token !== token.trim()) {
-      throw new Error(
-        `Invalid ${envVarName}: token must not have leading or trailing whitespace when passed via Cloud Run env-var flags on Windows.`,
-      );
-    }
-    if (WINDOWS_CMD_METACHAR_RE.test(token)) {
-      throw new Error(
-        `Invalid ${envVarName}: token must not contain Windows cmd.exe metacharacters (% ^ & | < > ") when passed via Cloud Run env-var flags.`,
-      );
-    }
+    assertValidWindowsCloudRunEnvToken(token, envVarName);
   }
 }
 
@@ -118,22 +155,28 @@ function splitGcloudDelimitedList(rawValue: string): string[] {
   return payload.split(delimiter);
 }
 
-function parseEnvVarAssignment(
+function parseEnvVarAssignments(
   rawValue: string,
   envVarName: string,
-): string | undefined {
-  let value: string | undefined;
+): string[] {
+  const values: string[] = [];
   for (const entry of splitGcloudDelimitedList(rawValue)) {
     const eqIndex = entry.indexOf('=');
     if (eqIndex === -1) {
       continue;
     }
-    const key = entry.slice(0, eqIndex);
-    if (key === envVarName) {
-      value = entry.slice(eqIndex + 1);
+    if (entry.slice(0, eqIndex) === envVarName) {
+      values.push(entry.slice(eqIndex + 1));
     }
   }
-  return value;
+  return values;
+}
+
+function parseEnvVarAssignment(
+  rawValue: string,
+  envVarName: string,
+): string | undefined {
+  return parseEnvVarAssignments(rawValue, envVarName).at(-1);
 }
 
 function hasEnvVarKeyInList(rawValue: string, envVarName: string): boolean {
@@ -151,6 +194,46 @@ const VALUE_TRACKED_AUTH_GCLOUD_FLAGS = new Set([
   '--remove-secrets',
 ]);
 
+interface ObservedAuthEnvRawValue {
+  readonly envVarName: string;
+  readonly rawValue: string;
+}
+
+interface ObservedEnvFlagState {
+  hasObservedInlineAuthTokens: boolean;
+  readonly observedEnvAuthTokens: string[];
+  readonly observedEnvA2aAuthTokens: string[];
+  readonly observedAuthEnvRawValues: ObservedAuthEnvRawValue[];
+}
+
+interface RecordObservedEnvTokensParams {
+  readonly flagValue: string;
+  readonly envVarName: string;
+  readonly observedTokens: string[];
+  readonly state: ObservedEnvFlagState;
+}
+
+function recordObservedEnvTokens({
+  flagValue,
+  envVarName,
+  observedTokens,
+  state,
+}: RecordObservedEnvTokensParams): string | undefined {
+  const assignments = parseEnvVarAssignments(flagValue, envVarName);
+  let hasNonEmpty = false;
+  for (const value of assignments) {
+    if (value !== '') {
+      state.hasObservedInlineAuthTokens = true;
+      observedTokens.push(value);
+      hasNonEmpty = true;
+    }
+  }
+  if (hasNonEmpty) {
+    state.observedAuthEnvRawValues.push({envVarName, rawValue: flagValue});
+  }
+  return assignments.at(-1);
+}
+
 interface ExternalGcloudAuth {
   readonly envAuthToken?: string;
   readonly envA2aAuthToken?: string;
@@ -158,6 +241,10 @@ interface ExternalGcloudAuth {
   readonly hasSecretA2aAuthToken: boolean;
   readonly hasSecretAuthTokenAssignment: boolean;
   readonly hasSecretA2aAuthTokenAssignment: boolean;
+  readonly hasObservedInlineAuthTokens: boolean;
+  readonly observedEnvAuthTokens: readonly string[];
+  readonly observedEnvA2aAuthTokens: readonly string[];
+  readonly observedAuthEnvRawValues: readonly ObservedAuthEnvRawValue[];
 }
 
 function resolveExternalAuthInGcloudArgs(
@@ -169,6 +256,10 @@ function resolveExternalAuthInGcloudArgs(
       hasSecretA2aAuthToken: false,
       hasSecretAuthTokenAssignment: false,
       hasSecretA2aAuthTokenAssignment: false,
+      hasObservedInlineAuthTokens: false,
+      observedEnvAuthTokens: [],
+      observedEnvA2aAuthTokens: [],
+      observedAuthEnvRawValues: [],
     };
   }
   // Track --set-* and --update-* separately: gcloud merges repeated UpdateAction
@@ -181,6 +272,14 @@ function resolveExternalAuthInGcloudArgs(
   let updateSecretAuthToken: string | undefined;
   let setSecretA2aAuthToken: string | undefined;
   let updateSecretA2aAuthToken: string | undefined;
+  // Sticky tracking across flags: --clear-env-vars or --remove-env-vars clears
+  // the deployed env var, not the plaintext token still present on gcloud's argv.
+  const observedState: ObservedEnvFlagState = {
+    hasObservedInlineAuthTokens: false,
+    observedEnvAuthTokens: [],
+    observedEnvA2aAuthTokens: [],
+    observedAuthEnvRawValues: [],
+  };
 
   for (let i = 0; i < extraGcloudArgs.length; i++) {
     const arg = extraGcloudArgs[i];
@@ -223,34 +322,42 @@ function resolveExternalAuthInGcloudArgs(
 
     switch (flagName) {
       case '--set-env-vars': {
-        const authAssignment = parseEnvVarAssignment(
+        const authAssignment = recordObservedEnvTokens({
           flagValue,
-          AUTH_TOKEN_ENV_VAR,
-        );
+          envVarName: AUTH_TOKEN_ENV_VAR,
+          observedTokens: observedState.observedEnvAuthTokens,
+          state: observedState,
+        });
         if (authAssignment !== undefined) {
           setEnvAuthToken = authAssignment;
         }
-        const a2aAssignment = parseEnvVarAssignment(
+        const a2aAssignment = recordObservedEnvTokens({
           flagValue,
-          A2A_AUTH_TOKEN_ENV_VAR,
-        );
+          envVarName: A2A_AUTH_TOKEN_ENV_VAR,
+          observedTokens: observedState.observedEnvA2aAuthTokens,
+          state: observedState,
+        });
         if (a2aAssignment !== undefined) {
           setEnvA2aAuthToken = a2aAssignment;
         }
         break;
       }
       case '--update-env-vars': {
-        const authAssignment = parseEnvVarAssignment(
+        const authAssignment = recordObservedEnvTokens({
           flagValue,
-          AUTH_TOKEN_ENV_VAR,
-        );
+          envVarName: AUTH_TOKEN_ENV_VAR,
+          observedTokens: observedState.observedEnvAuthTokens,
+          state: observedState,
+        });
         if (authAssignment !== undefined) {
           updateEnvAuthToken = authAssignment;
         }
-        const a2aAssignment = parseEnvVarAssignment(
+        const a2aAssignment = recordObservedEnvTokens({
           flagValue,
-          A2A_AUTH_TOKEN_ENV_VAR,
-        );
+          envVarName: A2A_AUTH_TOKEN_ENV_VAR,
+          observedTokens: observedState.observedEnvA2aAuthTokens,
+          state: observedState,
+        });
         if (a2aAssignment !== undefined) {
           updateEnvA2aAuthToken = a2aAssignment;
         }
@@ -319,6 +426,10 @@ function resolveExternalAuthInGcloudArgs(
       secretA2aAuthToken !== undefined && secretA2aAuthToken.trim().length > 0,
     hasSecretAuthTokenAssignment: secretAuthToken !== undefined,
     hasSecretA2aAuthTokenAssignment: secretA2aAuthToken !== undefined,
+    hasObservedInlineAuthTokens: observedState.hasObservedInlineAuthTokens,
+    observedEnvAuthTokens: observedState.observedEnvAuthTokens,
+    observedEnvA2aAuthTokens: observedState.observedEnvA2aAuthTokens,
+    observedAuthEnvRawValues: observedState.observedAuthEnvRawValues,
   };
 }
 
@@ -367,6 +478,26 @@ function validateCloudRunAuthOptions(
       externalAuth.envA2aAuthToken,
       A2A_AUTH_TOKEN_ENV_VAR,
     );
+  }
+  if (process.platform === 'win32') {
+    for (const token of externalAuth.observedEnvAuthTokens) {
+      assertValidWindowsCloudRunEnvToken(token, AUTH_TOKEN_ENV_VAR);
+    }
+    for (const token of externalAuth.observedEnvA2aAuthTokens) {
+      assertValidWindowsCloudRunEnvToken(token, A2A_AUTH_TOKEN_ENV_VAR);
+    }
+    for (const {
+      envVarName,
+      rawValue,
+    } of externalAuth.observedAuthEnvRawValues) {
+      assertSafeWindowsCmdValue({
+        value: rawValue,
+        label: envVarName,
+        subject: 'env-var flag value',
+        whenClause: 'when passed via Cloud Run env-var flags on Windows',
+        metacharNote: ', including ^<delim>^ custom delimiters,',
+      });
+    }
   }
 
   if (
@@ -425,8 +556,26 @@ function validateCloudRunAuthOptions(
   const hasInlineAuthTokens =
     options.authToken !== undefined ||
     options.a2aAuthToken !== undefined ||
-    hasExternalEnvAuthToken ||
-    hasExternalEnvA2aAuthToken;
+    externalAuth.hasObservedInlineAuthTokens;
+
+  if (
+    process.platform === 'win32' &&
+    hasInlineAuthTokens &&
+    options.extraGcloudArgs !== undefined
+  ) {
+    // Reject whitespace, control characters, and cmd.exe metacharacters across
+    // all extra gcloud args on Windows because spawnAsync uses shell: true and
+    // cmd.exe can expand env vars, chain commands, or split an arg into an
+    // injected --log-http or --verbosity flag.
+    for (const arg of options.extraGcloudArgs) {
+      assertSafeWindowsCmdValue({
+        value: arg,
+        label: 'extra gcloud arguments',
+        subject: 'argument',
+        whenClause: 'when passing inline auth tokens on Windows',
+      });
+    }
+  }
 
   return {hasApiAuth, hasA2aAuth, hasInlineAuthTokens};
 }
@@ -475,6 +624,11 @@ function prepareGCloudArguments(
   ];
   if (options.region) {
     adkManagedArgs.push('--region');
+  }
+  if (hasInlineAuthTokens) {
+    // --log-http logs request headers/bodies and CLI invocations, which can
+    // expose inline auth tokens passed on argv.
+    adkManagedArgs.push('--log-http');
   }
   const envVars: string[] = [];
   if (options.authToken !== undefined) {
@@ -634,6 +788,13 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
       : path.basename(options.agentPath));
   validatePathSegment(appName, 'appName');
   assertSafeDockerfileToken(appName, 'appName');
+  if (options.tempFolder !== undefined) {
+    await assertSafeTempFolder({
+      tempFolder: options.tempFolder,
+      agentDir,
+      agentPath: options.agentPath,
+    });
+  }
 
   // Request to bundle any js or ts file into a single cjs file to be able to
   // copy file with all it's dependencies correctly.
@@ -682,12 +843,16 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     });
 
     console.info('Deploying to Cloud Run...');
-    // Disable gcloud's default DEBUG file log (~/.config/gcloud/logs) whenever
-    // plaintext bearer tokens are passed on argv.
+    // Disable gcloud's default DEBUG file log (~/.config/gcloud/logs) and HTTP
+    // trace logging whenever plaintext bearer tokens are passed on argv.
     const spawnOptions = hasInlineAuthTokens
       ? {
           stdio: 'inherit' as const,
-          env: {...process.env, CLOUDSDK_CORE_DISABLE_FILE_LOGGING: '1'},
+          env: {
+            ...process.env,
+            CLOUDSDK_CORE_DISABLE_FILE_LOGGING: '1',
+            CLOUDSDK_CORE_LOG_HTTP: '0',
+          },
         }
       : {stdio: 'inherit' as const};
     await spawnAsync('gcloud', gcloudCommands, spawnOptions);

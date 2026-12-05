@@ -2182,4 +2182,82 @@ describe('deployToAgentEngine', () => {
       );
     });
   });
+
+  describe('tempFolder safety guard', () => {
+    it.each([
+      {
+        label: 'current working directory',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: process.cwd(),
+      },
+      {
+        label: 'agentDir when agentPath is a file',
+        agentPath: '/workspace/agents/agent.ts',
+        isAgentFile: true,
+        tempFolder: '/workspace/agents',
+      },
+      {
+        label: 'empty string resolving to cwd',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: '',
+      },
+    ])(
+      'rejects unsafe --temp_folder ($label) before AgentLoader or fs.rm',
+      async ({agentPath, isAgentFile, tempFolder: dangerousTempFolder}) => {
+        // node:fs/promises wraps real fs.rm in this file; intercept fs.rm so a
+        // broken guard can never touch host directories.
+        const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+        try {
+          (isFile as Mock).mockResolvedValue(isAgentFile);
+          (isFolderExists as Mock).mockResolvedValue(true);
+
+          await expect(
+            deployToAgentEngine({
+              ...defaultOptions,
+              agentPath,
+              appName: 'my-agent',
+              tempFolder: dangerousTempFolder,
+            }),
+          ).rejects.toBeInstanceOf(InputValidationError);
+
+          expect(AgentLoader).not.toHaveBeenCalled();
+          expect(createTempDir).not.toHaveBeenCalled();
+          expect(isFolderExists).not.toHaveBeenCalled();
+          expect(rmSpy).not.toHaveBeenCalled();
+          expect(spawnMock).not.toHaveBeenCalled();
+          expect(mockCreateInternal).not.toHaveBeenCalled();
+        } finally {
+          rmSpy.mockRestore();
+        }
+      },
+    );
+
+    it('accepts a normal pre-existing staging directory outside protected targets', async () => {
+      const stagingParent = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-ae-safe-staging-'),
+      );
+      const customStaging = path.join(stagingParent, 'staging');
+      await fs.mkdir(customStaging, {recursive: true});
+      globalThis.fsMockTempFolder = customStaging;
+      (isFolderExists as Mock).mockResolvedValue(true);
+      const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+      try {
+        await deployToAgentEngine({
+          ...defaultOptions,
+          tempFolder: customStaging,
+        });
+
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+        expect(rmSpy).toHaveBeenCalledWith(customStaging, {
+          recursive: true,
+          force: true,
+        });
+      } finally {
+        rmSpy.mockRestore();
+        await fs.rm(stagingParent, {recursive: true, force: true});
+      }
+    });
+  });
 });

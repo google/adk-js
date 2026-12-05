@@ -75,14 +75,15 @@ export function parseAllowedOrigins(raw: string | undefined): {
 
 /**
  * Returns true if the `Origin` header is allowed: it is on the allowlist, the
- * allowlist is the `*` wildcard, or it is same-origin with the request's `Host`.
+ * allowlist is the `*` wildcard, or it is a canonical `http:`/`https:` origin
+ * that is same-origin with the request's `Host`.
  *
  * Same-origin compares authorities, not full URLs. A TLS-terminating front end
  * (Cloud Run, ngrok, Codespaces) serves the UI over https while the container
  * sees a plain-http `Host`, so the scheme differs but the host is identical. The
- * browser cannot forge `Host`, so a matching authority is a real same-origin
- * request. Forwarding headers stay ignored, as `X-Forwarded-Host` is
- * attacker-controlled.
+ * browser cannot forge `Host`, so a matching authority on a canonical
+ * `http:`/`https:` origin is a real same-origin request. Forwarding headers
+ * stay ignored, as `X-Forwarded-Host` is attacker-controlled.
  */
 export function isRequestOriginAllowed(
   origin: string,
@@ -96,7 +97,12 @@ export function isRequestOriginAllowed(
     return false;
   }
   try {
-    return new URL(origin).host === headers.host.toLowerCase();
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.origin === origin &&
+      parsed.host === headers.host.toLowerCase()
+    );
   } catch {
     return false;
   }
