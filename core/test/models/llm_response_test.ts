@@ -10,6 +10,7 @@ import {
   FinishReason,
   GenerateContentResponse,
   GenerateContentResponseUsageMetadata,
+  type LogprobsResult,
 } from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {createLlmResponse} from '../../src/models/llm_response.js';
@@ -332,5 +333,179 @@ describe('createLlmResponse from the package entry point', () => {
     );
     expect(result.errorCode).toBe(BlockedReason.SAFETY);
     expect(result.errorMessage).toBe('Blocked.');
+  });
+});
+
+describe('createLlmResponse logprobs', () => {
+  it('extracts avgLogprobs and logprobsResult from the first candidate', () => {
+    const avgLogprobs = -0.75;
+    const logprobsResult: LogprobsResult = {
+      chosenCandidates: [],
+      topCandidates: [],
+    };
+    const response = makeResponse({
+      candidates: [
+        {
+          content: {parts: [{text: 'Response text'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs,
+          logprobsResult,
+        },
+      ],
+    });
+
+    const result = createLlmResponse(response);
+
+    expect(result.avgLogprobs).toBe(avgLogprobs);
+    expect(result.logprobsResult).toEqual(logprobsResult);
+    expect(result.content?.parts?.[0]?.text).toBe('Response text');
+    expect(result.finishReason).toBe(FinishReason.STOP);
+  });
+
+  it('leaves avgLogprobs and logprobsResult undefined when absent', () => {
+    const response = makeResponse({
+      candidates: [
+        {
+          content: {parts: [{text: 'Response text'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: undefined,
+          logprobsResult: undefined,
+        },
+      ],
+    });
+
+    const result = createLlmResponse(response);
+
+    expect(result.avgLogprobs).toBeUndefined();
+    expect(result.logprobsResult).toBeUndefined();
+    expect(result.content?.parts?.[0]?.text).toBe('Response text');
+  });
+
+  it('preserves avgLogprobs on candidate error responses without content', () => {
+    const avgLogprobs = -2.1;
+    const response = makeResponse({
+      candidates: [
+        {
+          content: undefined,
+          finishReason: FinishReason.SAFETY,
+          finishMessage: 'Safety filter triggered',
+          avgLogprobs,
+          logprobsResult: undefined,
+        },
+      ],
+    });
+
+    const result = createLlmResponse(response);
+
+    expect(result.avgLogprobs).toBe(avgLogprobs);
+    expect(result.logprobsResult).toBeUndefined();
+    expect(result.errorCode).toBe(FinishReason.SAFETY);
+    expect(result.errorMessage).toBe('Safety filter triggered');
+  });
+
+  it('leaves avgLogprobs and logprobsResult undefined when no candidates exist', () => {
+    const response = makeResponse({
+      candidates: [],
+      promptFeedback: {
+        blockReason: BlockedReason.SAFETY,
+        blockReasonMessage: 'Prompt blocked for safety',
+      },
+    });
+
+    const result = createLlmResponse(response);
+
+    expect(result.avgLogprobs).toBeUndefined();
+    expect(result.logprobsResult).toBeUndefined();
+    expect(result.errorCode).toBe(BlockedReason.SAFETY);
+    expect(result.errorMessage).toBe('Prompt blocked for safety');
+  });
+
+  it('preserves detailed chosenCandidates and topCandidates in logprobsResult', () => {
+    const avgLogprobs = -0.27;
+    const logprobsResult: LogprobsResult = {
+      chosenCandidates: [
+        {token: 'The', logProbability: -0.1, tokenId: 123},
+        {token: ' capital', logProbability: -0.5, tokenId: 456},
+        {token: ' of', logProbability: -0.2, tokenId: 789},
+      ],
+      topCandidates: [
+        {
+          candidates: [
+            {token: 'The', logProbability: -0.1, tokenId: 123},
+            {token: 'A', logProbability: -2.3, tokenId: 124},
+            {token: 'This', logProbability: -3.1, tokenId: 125},
+          ],
+        },
+        {
+          candidates: [
+            {token: ' capital', logProbability: -0.5, tokenId: 456},
+            {token: ' city', logProbability: -1.2, tokenId: 457},
+            {token: ' main', logProbability: -2.8, tokenId: 458},
+          ],
+        },
+      ],
+    };
+    const response = makeResponse({
+      candidates: [
+        {
+          content: {parts: [{text: 'The capital of France is Paris.'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs,
+          logprobsResult,
+        },
+      ],
+    });
+
+    const result = createLlmResponse(response);
+
+    expect(result.avgLogprobs).toBe(avgLogprobs);
+    expect(result.logprobsResult?.chosenCandidates).toHaveLength(3);
+    expect(result.logprobsResult?.chosenCandidates?.[0]).toEqual({
+      token: 'The',
+      logProbability: -0.1,
+      tokenId: 123,
+    });
+    expect(result.logprobsResult?.chosenCandidates?.[1]).toEqual({
+      token: ' capital',
+      logProbability: -0.5,
+      tokenId: 456,
+    });
+    expect(result.logprobsResult?.topCandidates).toHaveLength(2);
+    expect(result.logprobsResult?.topCandidates?.[0]?.candidates).toHaveLength(
+      3,
+    );
+    expect(result.logprobsResult?.topCandidates?.[0]?.candidates?.[2]).toEqual({
+      token: 'This',
+      logProbability: -3.1,
+      tokenId: 125,
+    });
+  });
+
+  it('preserves logprobsResult when topCandidates is empty', () => {
+    const logprobsResult: LogprobsResult = {
+      chosenCandidates: [
+        {token: 'Hello', logProbability: -0.05, tokenId: 111},
+        {token: ' world', logProbability: -0.8, tokenId: 222},
+      ],
+      topCandidates: [],
+    };
+    const response = makeResponse({
+      candidates: [
+        {
+          content: {parts: [{text: 'Hello world'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: -0.425,
+          logprobsResult,
+        },
+      ],
+    });
+
+    const result = createLlmResponse(response);
+
+    expect(result.avgLogprobs).toBe(-0.425);
+    expect(result.logprobsResult?.chosenCandidates).toHaveLength(2);
+    expect(result.logprobsResult?.topCandidates).toEqual([]);
+    expect(result.logprobsResult?.chosenCandidates?.[0]?.token).toBe('Hello');
+    expect(result.logprobsResult?.chosenCandidates?.[1]?.token).toBe(' world');
   });
 });
