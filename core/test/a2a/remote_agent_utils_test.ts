@@ -220,6 +220,49 @@ describe('remote_agent_utils', () => {
       expect(result.content?.parts![1].text).toContain('tool returned result');
       expect(result.content?.parts![1].text).toContain('{"y":2}');
     });
+
+    it('excludes thought parts when formatting another agent event', () => {
+      const agentEvent = createEvent({
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'internal reasoning', thought: true},
+            {functionCall: {name: 'secretTool', args: {x: 1}}, thought: true},
+            {text: 'final answer'},
+          ],
+        },
+      });
+
+      const result = presentAsUserMessage(mockCtx, agentEvent);
+
+      expect(result.author).toBe('user');
+      expect(result.content).toEqual({
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[agentAlpha] said: final answer'},
+        ],
+      });
+    });
+
+    it('omits content when all parts from another agent are thoughts', () => {
+      const agentEvent = createEvent({
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'only thinking', thought: true},
+            {functionCall: {name: 'thoughtTool', args: {}}, thought: true},
+          ],
+        },
+      });
+
+      const result = presentAsUserMessage(mockCtx, agentEvent);
+
+      expect(result.author).toBe('user');
+      expect(result.content).toBeUndefined();
+    });
   });
 
   describe('toMissingRemoteSessionParts', () => {
@@ -684,6 +727,45 @@ describe('remote_agent_utils', () => {
         {kind: 'text', text: 'custom:hello'},
         {kind: 'text', text: 'extra'},
       ]);
+    });
+
+    it('omits thought parts and thought-only events from other agents', () => {
+      const thoughtOnlyEvent = createEvent({
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [{text: 'hidden thought', thought: true}],
+        },
+      });
+      const mixedEvent = createEvent({
+        author: 'agentBeta',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'private reasoning', thought: true},
+            {functionCall: {name: 'planTool', args: {step: 1}}, thought: true},
+            {text: 'visible summary'},
+          ],
+        },
+      });
+      const userEvent = createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'follow up'}]},
+      });
+      const session = createSession({
+        id: 'session-thought-1',
+        appName: 'test-app',
+        events: [thoughtOnlyEvent, mixedEvent, userEvent],
+      });
+
+      const result = toMissingRemoteSessionParts(mockCtx, session);
+
+      expect(result.parts).toEqual([
+        {kind: 'text', text: 'For context:'},
+        {kind: 'text', text: '[agentBeta] said: visible summary'},
+        {kind: 'text', text: 'follow up'},
+      ]);
+      expect(result.contextId).toBeUndefined();
     });
   });
 
