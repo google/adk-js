@@ -329,7 +329,10 @@ export interface RecordInferenceParams {
 interface Inference {
   /** The context carrying the `generate_content` span. */
   readonly context: Context;
-  /** Records a response; ends the span when it reports a finish reason. */
+  /**
+   * Records a response; ends the span when a non-partial response reports a
+   * finish reason.
+   */
   record(llmResponse: LlmResponse): void;
   /** Ends the call, once: ends the span if still open and accumulates totals. */
   finish(failure?: {error: unknown}): void;
@@ -354,8 +357,10 @@ function startInference({
   notifyInferenceStart();
   const requestDetails = buildRequestOperationDetails(llmRequest);
   const outputMessages: AnyValueMap[] = [];
+  const partialOutputMessages: AnyValueMap[] = [];
   let responseAttributes: Attributes = {};
   let newestUsage: GenerateContentResponseUsageMetadata | undefined;
+  let newestCacheCreation: number | undefined;
   let spanEnded = false;
   let finished = false;
 
@@ -367,9 +372,11 @@ function startInference({
     if (failure) {
       setSpanError(span, failure.error);
     }
+    const finalOutputMessages =
+      outputMessages.length > 0 ? outputMessages : partialOutputMessages;
     const details: OperationDetails =
-      outputMessages.length > 0
-        ? {...requestDetails, [GenAiAttr.OUTPUT_MESSAGES]: outputMessages}
+      finalOutputMessages.length > 0
+        ? {...requestDetails, [GenAiAttr.OUTPUT_MESSAGES]: finalOutputMessages}
         : requestDetails;
     const captureContent = shouldAddContentToLogs(config);
     emitInferenceOperationDetails(span, {
@@ -388,6 +395,8 @@ function startInference({
     context: trace.setSpan(context.active(), span),
     record(llmResponse: LlmResponse): void {
       newestUsage = llmResponse.usageMetadata ?? newestUsage;
+      newestCacheCreation =
+        llmResponse.cacheCreationTokenCount ?? newestCacheCreation;
       if (spanEnded) {
         return;
       }
@@ -398,13 +407,21 @@ function startInference({
       };
       const outputMessage = buildOutputMessage(llmResponse);
       if (outputMessage) {
-        outputMessages.push(outputMessage);
+        if (llmResponse.partial === true) {
+          partialOutputMessages.push(outputMessage);
+        } else {
+          outputMessages.push(outputMessage);
+        }
       }
-      // The call ends at the response that says why generation stopped, which
-      // the model sets on its last response. Ending here, before the response
-      // reaches the caller, keeps what the caller does with it (such as
-      // running the tool the model asked for) outside the span.
-      if (isReportedFinishReason(llmResponse.finishReason)) {
+      // The call ends at the first non-partial response that says why
+      // generation stopped, which closes the span after aggregated content and
+      // usage arrive and before the response reaches the caller (keeping
+      // downstream tool execution outside the span). Partial chunks never run
+      // tools and are often followed by a final non-partial aggregate.
+      if (
+        llmResponse.partial !== true &&
+        isReportedFinishReason(llmResponse.finishReason)
+      ) {
         endSpan();
       }
     },
@@ -416,7 +433,7 @@ function startInference({
       endSpan(failure);
       accumulators.addInferenceCall();
       if (newestUsage !== undefined) {
-        const usage = new TokenUsage(newestUsage);
+        const usage = new TokenUsage(newestUsage, newestCacheCreation);
         if (usage.input !== undefined || usage.output !== undefined) {
           accumulators.addTokens(usage);
         }
@@ -431,9 +448,9 @@ function startInference({
  *
  * Returns the model's responses unchanged. The span is current only while the
  * model stream is being pulled, never while the caller handles a response, and
- * it ends at the first response that reports a finish reason, before that
- * response is returned. If the stream ends, fails or is closed before one
- * arrives, the span ends then. Each call emits exactly one log record, while
+ * it ends at the first non-partial response that reports a finish reason,
+ * before that response is returned. If the stream ends, fails or is closed before
+ * one arrives, the span ends then. Each call emits exactly one log record, while
  * the span is still open.
  */
 export function recordInference(
