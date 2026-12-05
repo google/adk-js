@@ -18,7 +18,7 @@ Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRe
 
 Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), validation helpers (`validateAgentName`, `validateGenerateContentConfig`), invocation contexts, and `RunConfig`.
 
-- [Agents](agents/index.md) - `BaseAgent`, `validateAgentName`, `LlmAgent`, `validateGenerateContentConfig`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `RunConfig`, and `LlmCallsLimitExceededError`.
+- [Agents](agents/index.md) - `BaseAgent`, `BaseAgentState`, `createBaseAgentState`, `validateAgentName`, `LlmAgent`, `validateGenerateContentConfig`, `SequentialAgent`, `SequentialAgentState`, `createSequentialAgentState`, `ParallelAgent`, `LoopAgent`, `LoopAgentState`, `createLoopAgentState`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `RunConfig`, and `LlmCallsLimitExceededError`.
 
 ### Apps
 
@@ -102,7 +102,7 @@ Planning for an `LlmAgent` through its `planner` option: the model's built-in th
 
 Runner-wide callbacks: a plugin observes or changes the user message, the run, each agent, each model request, each tool call and each event of a runner.
 
-- [Plugins](plugins/index.md) - `BasePlugin`, `PluginManager`, `PluginCallbackName`, `LoggingPlugin`, `LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`, registration through `Runner`, `InMemoryRunner` and `App`, and the order, early exit and error handling of plugin callbacks.
+- [Plugins](plugins/index.md) - `BasePlugin`, `PluginManager`, `PluginCallbackName`, `ContextFilterPlugin`, `ContextFilterPluginOptions`, `LoggingPlugin`, `LoggingPluginOptions`, `SaveFilesAsArtifactsPlugin`, `SaveFilesAsArtifactsPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`, registration through `Runner`, `InMemoryRunner` and `App`, and the order, early exit and error handling of plugin callbacks.
 
 ### Runners
 

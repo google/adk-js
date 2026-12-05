@@ -9,6 +9,7 @@ import {
   BasePlanner,
   BuiltInPlanner,
   Context,
+  ContextFilterPlugin,
   createEvent,
   createSession,
   Event,
@@ -22,10 +23,13 @@ import {
 } from '@google/adk';
 import {Part} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {CONTENT_REQUEST_PROCESSOR} from '../../../src/agents/processors/content_request_processor.js';
+import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/instructions_llm_request_processor.js';
 import {
   NL_PLANNING_REQUEST_PROCESSOR,
   NL_PLANNING_RESPONSE_PROCESSOR,
 } from '../../../src/agents/processors/nl_planning_processor.js';
+import {isTransientUserContent} from '../../../src/models/llm_request.js';
 
 class MockBaseAgent extends BaseAgent {
   constructor(name: string) {
@@ -337,6 +341,83 @@ describe('NlPlanningRequestProcessor', () => {
       {text: 'answer'},
     ]);
     expect(ctx.session.events[0].content?.parts?.[0].thought).toBe(true);
+  });
+
+  it('preserves transient user instruction markers across copied contents so ContextFilterPlugin keeps them', async () => {
+    const agent = new LlmAgent({
+      name: 'plannedFilterAgent',
+      planner: new PlanReActPlanner(),
+      staticInstruction: {
+        parts: [
+          {inlineData: {data: 'AQID', mimeType: 'application/octet-stream'}},
+        ],
+      },
+      instruction: 'Follow dynamic rules.',
+    });
+    const ctx = createInvocationContext(agent, [
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'first prompt'}]},
+      }),
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'plannedFilterAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {text: '/*PLANNING*/plan', thought: true},
+            {text: 'first reply'},
+          ],
+        },
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'second prompt'}]},
+      }),
+    ]);
+    const llmRequest = createLlmRequest();
+
+    await collectEvents(
+      INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+    );
+    await collectEvents(CONTENT_REQUEST_PROCESSOR.runAsync(ctx, llmRequest));
+    await collectEvents(
+      NL_PLANNING_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+    );
+
+    expect(llmRequest.contents).toHaveLength(5);
+    expect(isTransientUserContent(llmRequest, llmRequest.contents[0])).toBe(
+      true,
+    );
+    expect(isTransientUserContent(llmRequest, llmRequest.contents[1])).toBe(
+      true,
+    );
+    expect(isTransientUserContent(llmRequest, llmRequest.contents[2])).toBe(
+      false,
+    );
+    expect(isTransientUserContent(llmRequest, llmRequest.contents[4])).toBe(
+      false,
+    );
+
+    const filterPlugin = new ContextFilterPlugin({numInvocationsToKeep: 1});
+    await filterPlugin.beforeModelCallback({
+      callbackContext: new Context({invocationContext: ctx}),
+      llmRequest,
+    });
+
+    expect(llmRequest.contents).toHaveLength(3);
+    expect(llmRequest.contents[0]?.parts?.[0]?.text).toBe(
+      'Referenced inline data: inline_data_0',
+    );
+    expect(llmRequest.contents[1]?.parts?.[0]?.text).toContain(
+      'Follow dynamic rules.',
+    );
+    expect(llmRequest.contents[2]).toEqual({
+      role: 'user',
+      parts: [{text: 'second prompt'}],
+    });
   });
 });
 
