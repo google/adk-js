@@ -191,8 +191,18 @@ export class UnsafeLocalCodeExecutor extends BaseCodeExecutor {
       const filePath = res.filePath;
       tempDir = res.tempDir;
 
+      // Compare against the names materializeFiles actually wrote: they are
+      // canonical and `/`-separated (`./a.txt`, `sub/../a.txt` and `a\b.txt`
+      // on Windows all normalize) and include `_2`-style renames of duplicates.
+      const inputFileNames = new Set<string>();
       if (params.codeExecutionInput.inputFiles) {
-        await materializeFiles(params.codeExecutionInput.inputFiles, tempDir);
+        const createdInputFiles = await materializeFiles(
+          params.codeExecutionInput.inputFiles,
+          tempDir,
+        );
+        for (const file of createdInputFiles) {
+          inputFileNames.add(file.name);
+        }
       }
 
       let command = this.nodeCommandPath;
@@ -285,8 +295,11 @@ export class UnsafeLocalCodeExecutor extends BaseCodeExecutor {
       const outputFiles: File[] = [];
       try {
         const allFiles = await fs.readdir(tempDir, {recursive: true});
-        for (const relativeFilePath of allFiles) {
-          const fullPath = path.join(tempDir, relativeFilePath);
+        for (const nativeRelativePath of allFiles) {
+          const fullPath = path.join(tempDir, nativeRelativePath);
+          // `readdir` yields native separators (`a\b` on Windows), while
+          // input file names, and the names callers get back, use `/`.
+          const relativeFilePath = nativeRelativePath.split(path.sep).join('/');
           const stat = await fs.lstat(fullPath);
 
           if (!stat.isFile()) {
@@ -299,10 +312,7 @@ export class UnsafeLocalCodeExecutor extends BaseCodeExecutor {
           }
 
           // Skip input files
-          const isInputFile = params.codeExecutionInput.inputFiles?.some(
-            (f) => f.name === relativeFilePath,
-          );
-          if (isInputFile) {
+          if (inputFileNames.has(relativeFilePath)) {
             continue;
           }
 
