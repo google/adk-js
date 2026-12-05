@@ -18,13 +18,11 @@
  *     alongside a `list_incidents` tool and an `oncall_runbook` resource.
  *   - `tools: [mcpToolset, loadMcpResource]` gives `rootAgent` every tool on the
  *     server plus `LoadMcpResourceTool` to read `oncall_runbook` into the prompt.
- *   - `statusToolset` applies `prefix: 'ops'` and `toolFilter:
- *     ['ops_lookup_service_status']` so `status_agent` can call only the prefixed
- *     status tool.
- *
- * When combining `prefix` with a string-array `toolFilter`, the filter matches
- * the prefixed name (`ops_lookup_service_status`) because `McpToolset` applies
- * `prefix` before filtering.
+ *   - `statusToolset` applies `toolNamePrefix: 'ops'` and `toolFilter:
+ *     ['lookup_service_status']` so `toolFilter` matches the unprefixed server
+ *     name (`McpTool.rawMcpTool` keeps the server's `Tool` definition), while
+ *     `LlmAgent` resolves `getToolsWithPrefix()` so `status_agent` calls
+ *     `ops_lookup_service_status`.
  *
  * REQUIRES an API key. Set GEMINI_API_KEY, then:
  *   npm run sample -- samples/tools/mcp_tool/agent.ts
@@ -71,14 +69,14 @@ const mcpToolset = new McpToolset(connectionParams);
 const loadMcpResource = new LoadMcpResourceTool(mcpToolset);
 
 /**
- * A second toolset over the same transport, restricted to the status tool under
- * the `ops_` namespace.
+ * A second toolset over the same transport, restricted to the status tool and
+ * exposed to `status_agent` under the `ops_` prefix via `getToolsWithPrefix()`.
  */
-const statusToolset = new McpToolset(
+const statusToolset = new McpToolset({
   connectionParams,
-  ['ops_lookup_service_status'],
-  'ops',
-);
+  toolFilter: ['lookup_service_status'],
+  toolNamePrefix: 'ops',
+});
 
 const statusAgent = new LlmAgent({
   name: 'status_agent',

@@ -21,6 +21,10 @@ import {
 import {CredentialExchangerRegistry} from './exchanger/credential_exchanger_registry.js';
 import {OAuth2CredentialExchanger} from './oauth2/oauth2_credential_exchanger.js';
 import {OAuth2CredentialRefresher} from './oauth2/oauth2_credential_refresher.js';
+import {
+  OAuth2DiscoveryManager,
+  validateDiscoveredEndpointUrl,
+} from './oauth2/oauth2_discovery.js';
 import {BaseCredentialRefresher} from './refresher/base_credential_refresher.js';
 import {CredentialRefresherRegistry} from './refresher/credential_refresher_registry.js';
 
@@ -75,10 +79,135 @@ function isClientCredentialsFlow(authScheme: AuthScheme): boolean {
 }
 
 /**
- * Validates that `authConfig` carries the required raw credential fields for
- * OAuth2 and OpenID Connect schemes.
+ * Reports whether an OAuth2 scheme is missing an authorization or token URL
+ * needed by its configured flows.
  */
-function validateAuthConfig(authConfig: AuthConfig): void {
+function hasMissingOAuthInfo(authScheme: AuthScheme): boolean {
+  if (authScheme.type !== AuthSchemeType.OAUTH2 || !authScheme.flows) {
+    return false;
+  }
+  const {flows} = authScheme;
+  return Boolean(
+    (flows.implicit && !flows.implicit.authorizationUrl?.trim()) ||
+    (flows.password && !flows.password.tokenUrl?.trim()) ||
+    (flows.clientCredentials && !flows.clientCredentials.tokenUrl?.trim()) ||
+    (flows.authorizationCode &&
+      !flows.authorizationCode.authorizationUrl?.trim()) ||
+    (flows.authorizationCode && !flows.authorizationCode.tokenUrl?.trim()),
+  );
+}
+
+/**
+ * Discovers authorization server metadata for `authScheme.issuerUrl` and fills
+ * in any missing OAuth2 flow endpoints.
+ */
+async function populateAuthScheme(
+  authScheme: AuthScheme,
+  discoveryManager: OAuth2DiscoveryManager,
+): Promise<boolean> {
+  if (
+    authScheme.type !== AuthSchemeType.OAUTH2 ||
+    !('issuerUrl' in authScheme) ||
+    typeof authScheme.issuerUrl !== 'string' ||
+    !authScheme.issuerUrl.trim()
+  ) {
+    logger.warn('No issuerUrl was provided for auto-discovery.');
+    return false;
+  }
+
+  const metadata = await discoveryManager.discoverAuthServerMetadata(
+    authScheme.issuerUrl.trim(),
+  );
+  if (!metadata) {
+    logger.warn('Auto-discovery has failed to populate OAuth scheme info.');
+    return false;
+  }
+
+  const {flows} = authScheme;
+  if (!flows) {
+    return true;
+  }
+
+  const needsAuthEndpoint = Boolean(
+    (flows.implicit && !flows.implicit.authorizationUrl?.trim()) ||
+    (flows.authorizationCode &&
+      !flows.authorizationCode.authorizationUrl?.trim()),
+  );
+  const needsTokenEndpoint = Boolean(
+    (flows.password && !flows.password.tokenUrl?.trim()) ||
+    (flows.clientCredentials && !flows.clientCredentials.tokenUrl?.trim()) ||
+    (flows.authorizationCode && !flows.authorizationCode.tokenUrl?.trim()),
+  );
+
+  let validatedAuthEndpoint: string | undefined;
+  if (needsAuthEndpoint) {
+    validatedAuthEndpoint = await validateDiscoveredEndpointUrl({
+      fieldName: 'authorization_endpoint',
+      value: metadata.authorization_endpoint,
+    });
+    if (!validatedAuthEndpoint) {
+      return false;
+    }
+  }
+
+  let validatedTokenEndpoint: string | undefined;
+  if (needsTokenEndpoint) {
+    validatedTokenEndpoint = await validateDiscoveredEndpointUrl({
+      fieldName: 'token_endpoint',
+      value: metadata.token_endpoint,
+    });
+    if (!validatedTokenEndpoint) {
+      return false;
+    }
+  }
+
+  if (
+    flows.implicit &&
+    !flows.implicit.authorizationUrl?.trim() &&
+    validatedAuthEndpoint
+  ) {
+    flows.implicit.authorizationUrl = validatedAuthEndpoint;
+  }
+  if (
+    flows.password &&
+    !flows.password.tokenUrl?.trim() &&
+    validatedTokenEndpoint
+  ) {
+    flows.password.tokenUrl = validatedTokenEndpoint;
+  }
+  if (
+    flows.clientCredentials &&
+    !flows.clientCredentials.tokenUrl?.trim() &&
+    validatedTokenEndpoint
+  ) {
+    flows.clientCredentials.tokenUrl = validatedTokenEndpoint;
+  }
+  if (
+    flows.authorizationCode &&
+    !flows.authorizationCode.authorizationUrl?.trim() &&
+    validatedAuthEndpoint
+  ) {
+    flows.authorizationCode.authorizationUrl = validatedAuthEndpoint;
+  }
+  if (
+    flows.authorizationCode &&
+    !flows.authorizationCode.tokenUrl?.trim() &&
+    validatedTokenEndpoint
+  ) {
+    flows.authorizationCode.tokenUrl = validatedTokenEndpoint;
+  }
+  return true;
+}
+
+/**
+ * Validates that `authConfig` carries the required raw credential fields for
+ * OAuth2 and OpenID Connect schemes and populates missing OAuth2 endpoints via
+ * discovery when an `issuerUrl` is provided.
+ */
+async function validateAuthConfig(
+  authConfig: AuthConfig,
+  discoveryManager: OAuth2DiscoveryManager,
+): Promise<void> {
   const rawCredential = authConfig.rawAuthCredential;
   if (!rawCredential) {
     if (
@@ -99,6 +228,15 @@ function validateAuthConfig(authConfig: AuthConfig): void {
   ) {
     throw new Error(
       `authConfig.rawAuthCredential.oauth2 is required for credential type ${rawCredential.authType}`,
+    );
+  }
+
+  if (
+    hasMissingOAuthInfo(authConfig.authScheme) &&
+    !(await populateAuthScheme(authConfig.authScheme, discoveryManager))
+  ) {
+    throw new Error(
+      'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
     );
   }
 }
@@ -143,6 +281,7 @@ export class CredentialManager {
   private readonly authConfig: AuthConfig;
   private readonly exchangerRegistry = new CredentialExchangerRegistry();
   private readonly refresherRegistry = new CredentialRefresherRegistry();
+  private readonly discoveryManager = new OAuth2DiscoveryManager();
 
   /**
    * @param authConfig The {@link AuthConfig} containing the authentication
@@ -224,7 +363,7 @@ export class CredentialManager {
   private async loadAndPrepareCredential(
     toolContext: Context,
   ): Promise<AuthCredential | undefined> {
-    validateAuthConfig(this.authConfig);
+    await validateAuthConfig(this.authConfig, this.discoveryManager);
 
     const rawAuthCredential = this.authConfig.rawAuthCredential;
     if (rawAuthCredential && isSimpleCredential(rawAuthCredential)) {
