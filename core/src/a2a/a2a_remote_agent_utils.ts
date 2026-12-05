@@ -16,7 +16,10 @@ import {
   A2A_METADATA_KEY_PREFIX,
   AdkMetadataKeys,
 } from './metadata_converter_utils.js';
-import {toA2AParts} from './part_converter_utils.js';
+import {
+  type GenAIPartToA2APartConverter,
+  toA2AParts,
+} from './part_converter_utils.js';
 
 export interface UserFunctionCall {
   response: AdkEvent;
@@ -296,14 +299,15 @@ function withoutCredentialParts(
  */
 export function toForwardableA2AParts(
   content: Content | undefined,
-  longRunningToolIds: string[] | undefined,
+  longRunningToolIds: readonly string[] | undefined,
   peerRequestedIds: ReadonlySet<string>,
+  partConverter?: GenAIPartToA2APartConverter,
 ): A2APart[] {
   const scrubbed = withoutCredentialParts(content, peerRequestedIds);
   if (!scrubbed?.parts) {
     return [];
   }
-  return toA2AParts(scrubbed.parts, longRunningToolIds);
+  return toA2AParts(scrubbed.parts, longRunningToolIds, partConverter);
 }
 
 /**
@@ -324,11 +328,14 @@ function isLocalErrorEvent(event: AdkEvent): boolean {
  * @param ctx - The current invocation context, used to identify the remote
  *   agent's authored events.
  * @param session - The local session whose event history to diff.
+ * @param partConverter - Optional converter from a GenAI `Part` to one or more
+ *   A2A `Part` values.
  * @returns An object with the missing `parts` and an optional `contextId`.
  */
 export function toMissingRemoteSessionParts(
   ctx: InvocationContext,
   session: Session,
+  partConverter?: GenAIPartToA2APartConverter,
 ): {parts: A2APart[]; contextId?: string} {
   const events = session.events;
   const peerName = requireAgent(ctx).name;
@@ -374,7 +381,11 @@ export function toMissingRemoteSessionParts(
       continue;
     }
 
-    const parts = toA2AParts(event.content.parts, event.longRunningToolIds);
+    const parts = toA2AParts(
+      event.content.parts,
+      event.longRunningToolIds,
+      partConverter,
+    );
     missingParts.push(...parts);
   }
 

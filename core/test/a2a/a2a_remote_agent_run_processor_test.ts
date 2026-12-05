@@ -149,6 +149,7 @@ describe('A2ARemoteAgentRunProcessor', () => {
       contextId: 'c1',
     };
     const adkEvent1 = createEvent({
+      content: {role: 'model', parts: [{text: 'part 1'}]},
       customMetadata: {foo: 'bar'},
     });
 
@@ -161,6 +162,7 @@ describe('A2ARemoteAgentRunProcessor', () => {
       contextId: 'c1',
     };
     const adkEvent2 = createEvent({
+      content: {role: 'model', parts: [{text: 'part 2'}]},
       customMetadata: {baz: 'qux'},
     });
 
@@ -277,6 +279,483 @@ describe('A2ARemoteAgentRunProcessor', () => {
     expect(result[0].content?.parts?.[0].text).toBe('art 1');
     expect(result[1].content?.parts?.[0].text).toBe('art 2');
     expect(result[2]).toBe(finalAdkEvent);
+  });
+
+  describe('contentless TaskArtifactUpdateEvent handling', () => {
+    it.each([true, false])(
+      'removes prior aggregation and returns empty when append is false and lastChunk is %s',
+      (lastChunk) => {
+        const processor = new A2ARemoteAgentRunProcessor();
+        const context = createMockContext();
+
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: true,
+            lastChunk: false,
+            artifact: {artifactId: 'art-1', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          createEvent({content: {role: 'model', parts: [{text: 'draft'}]}}),
+        );
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: true,
+            lastChunk: false,
+            artifact: {artifactId: 'art-2', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          createEvent({content: {role: 'model', parts: [{text: 'kept'}]}}),
+        );
+
+        const emptyReplaceResult = processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: false,
+            lastChunk,
+            artifact: {artifactId: 'art-1', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          createEvent({}),
+        );
+        expect(emptyReplaceResult).toEqual([]);
+
+        const finalAdkEvent = createEvent({turnComplete: true});
+        const flushed = processor.aggregatePartial(
+          context,
+          {
+            kind: 'status-update',
+            final: true,
+            status: {state: 'completed'},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          finalAdkEvent,
+        );
+        expect(flushed).toHaveLength(2);
+        expect(flushed[0].content?.parts).toEqual([{text: 'kept'}]);
+        expect(flushed[1]).toBe(finalAdkEvent);
+      },
+    );
+
+    it('returns empty without buffering when append is true and lastChunk is false without parts or citations', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const context = createMockContext();
+
+      const chunkResult = processor.aggregatePartial(
+        context,
+        {
+          kind: 'artifact-update',
+          append: true,
+          lastChunk: false,
+          artifact: {artifactId: 'art-1', parts: []},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        createEvent({}),
+      );
+      expect(chunkResult).toEqual([]);
+
+      const finalAdkEvent = createEvent({turnComplete: true});
+      const flushed = processor.aggregatePartial(
+        context,
+        {
+          kind: 'status-update',
+          final: true,
+          status: {state: 'completed'},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        finalAdkEvent,
+      );
+      expect(flushed).toEqual([finalAdkEvent]);
+    });
+
+    it('keeps an existing aggregation open when an append non-closing chunk has no parts', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const context = createMockContext();
+
+      processor.aggregatePartial(
+        context,
+        {
+          kind: 'artifact-update',
+          append: true,
+          lastChunk: false,
+          artifact: {artifactId: 'art-1', parts: []},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        createEvent({content: {role: 'model', parts: [{text: 'draft'}]}}),
+      );
+
+      const chunkResult = processor.aggregatePartial(
+        context,
+        {
+          kind: 'artifact-update',
+          append: true,
+          lastChunk: false,
+          artifact: {artifactId: 'art-1', parts: []},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        createEvent({}),
+      );
+      expect(chunkResult).toEqual([]);
+
+      const finalAdkEvent = createEvent({turnComplete: true});
+      const flushed = processor.aggregatePartial(
+        context,
+        {
+          kind: 'status-update',
+          final: true,
+          status: {state: 'completed'},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        finalAdkEvent,
+      );
+      expect(flushed).toHaveLength(2);
+      expect(flushed[0].content?.parts).toEqual([{text: 'draft'}]);
+      expect(flushed[1]).toBe(finalAdkEvent);
+    });
+
+    it.each([
+      {label: 'only transport metadata', extra: {}},
+      {
+        label: 'peer customMetadata, usageMetadata, and groundingMetadata',
+        extra: {
+          customMetadata: {peerTag: 'ignored-unbuffered'},
+          usageMetadata: {totalTokenCount: 5},
+          groundingMetadata: {webSearchQueries: ['adk']},
+        },
+      },
+    ])(
+      'returns empty when append and lastChunk are true with $label and nothing was buffered',
+      ({extra}) => {
+        const processor = new A2ARemoteAgentRunProcessor();
+        const context = createMockContext();
+        const closingA2aEvent: A2AEvent = {
+          kind: 'artifact-update',
+          append: true,
+          lastChunk: true,
+          artifact: {artifactId: 'art-1', parts: []},
+          taskId: 't1',
+          contextId: 'c1',
+        };
+        const closingAdkEvent = createEvent(extra);
+        processor.updateCustomMetadata(closingAdkEvent, closingA2aEvent);
+
+        const closingResult = processor.aggregatePartial(
+          context,
+          closingA2aEvent,
+          closingAdkEvent,
+        );
+        expect(closingResult).toEqual([]);
+
+        const finalAdkEvent = createEvent({turnComplete: true});
+        expect(
+          processor.aggregatePartial(
+            context,
+            {
+              kind: 'status-update',
+              final: true,
+              status: {state: 'completed'},
+              taskId: 't1',
+              contextId: 'c1',
+            },
+            finalAdkEvent,
+          ),
+        ).toEqual([finalAdkEvent]);
+      },
+    );
+
+    it('flushes existing aggregation once and retains closing metadata when append closing chunk has no parts', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const context = createMockContext();
+      const firstA2aEvent: A2AEvent = {
+        kind: 'artifact-update',
+        append: true,
+        lastChunk: false,
+        artifact: {artifactId: 'art-1', parts: []},
+        taskId: 't1',
+        contextId: 'c1',
+      };
+      const firstAdkEvent = createEvent({
+        content: {role: 'model', parts: [{text: 'Hello '}]},
+        customMetadata: {firstKey: 'firstValue'},
+      });
+      processor.updateCustomMetadata(firstAdkEvent, firstA2aEvent);
+
+      const first = processor.aggregatePartial(
+        context,
+        firstA2aEvent,
+        firstAdkEvent,
+      );
+      expect(first).toHaveLength(1);
+
+      const closingA2aEvent: A2AEvent = {
+        kind: 'artifact-update',
+        append: true,
+        lastChunk: true,
+        artifact: {artifactId: 'art-1', parts: []},
+        taskId: 't1',
+        contextId: 'c1',
+      };
+      const closingAdkEvent = createEvent({
+        customMetadata: {closingKey: 'closingValue'},
+        groundingMetadata: {webSearchQueries: ['adk']},
+        usageMetadata: {totalTokenCount: 12},
+        actions: {escalate: true},
+      });
+      processor.updateCustomMetadata(closingAdkEvent, closingA2aEvent);
+
+      const closing = processor.aggregatePartial(
+        context,
+        closingA2aEvent,
+        closingAdkEvent,
+      );
+      expect(closing).toHaveLength(1);
+      expect(closing[0].partial).toBe(false);
+      expect(closing[0].content?.parts).toEqual([{text: 'Hello '}]);
+      expect(closing[0].groundingMetadata).toEqual({
+        webSearchQueries: ['adk'],
+      });
+      expect(closing[0].usageMetadata).toEqual({totalTokenCount: 12});
+      expect(closing[0].actions.escalate).toBe(true);
+      expect(closing[0].customMetadata).toEqual({
+        firstKey: 'firstValue',
+        closingKey: 'closingValue',
+        'a2a:response': closingA2aEvent,
+        'a2a:task_id': 't1',
+        'a2a:context_id': 'c1',
+      });
+
+      const finalAdkEvent = createEvent({turnComplete: true});
+      expect(
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'status-update',
+            final: true,
+            status: {state: 'completed'},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          finalAdkEvent,
+        ),
+      ).toEqual([finalAdkEvent]);
+    });
+
+    it.each([
+      {
+        field: 'citationMetadata',
+        eventInit: {
+          citationMetadata: {citations: [{uri: 'http://example.com'}]},
+        },
+      },
+      {
+        field: 'actions.escalate',
+        eventInit: {actions: {escalate: true}},
+      },
+    ])(
+      'preserves a non-append closing artifact update carrying $field without parts and clears prior aggregation',
+      ({eventInit}) => {
+        const processor = new A2ARemoteAgentRunProcessor();
+        const context = createMockContext();
+
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: true,
+            lastChunk: false,
+            artifact: {artifactId: 'art-1', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          createEvent({content: {role: 'model', parts: [{text: 'draft'}]}}),
+        );
+
+        const closingEvent = createEvent(eventInit);
+        const result = processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: false,
+            lastChunk: true,
+            artifact: {artifactId: 'art-1', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          closingEvent,
+        );
+
+        expect(result).toEqual([closingEvent]);
+        expect(result[0].partial).toBe(false);
+
+        const finalAdkEvent = createEvent({turnComplete: true});
+        expect(
+          processor.aggregatePartial(
+            context,
+            {
+              kind: 'status-update',
+              final: true,
+              status: {state: 'completed'},
+              taskId: 't1',
+              contextId: 'c1',
+            },
+            finalAdkEvent,
+          ),
+        ).toEqual([finalAdkEvent]);
+      },
+    );
+
+    it.each([
+      {
+        field: 'groundingMetadata',
+        eventInit: {groundingMetadata: {webSearchQueries: ['adk']}},
+      },
+      {
+        field: 'usageMetadata',
+        eventInit: {usageMetadata: {totalTokenCount: 9}},
+      },
+      {
+        field: 'peer customMetadata',
+        eventInit: {customMetadata: {traceTag: 'closing'}},
+      },
+    ])(
+      'drops a non-append closing artifact update carrying only $field without parts and clears prior aggregation',
+      ({eventInit}) => {
+        const processor = new A2ARemoteAgentRunProcessor();
+        const context = createMockContext();
+
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: true,
+            lastChunk: false,
+            artifact: {artifactId: 'art-1', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          createEvent({content: {role: 'model', parts: [{text: 'draft'}]}}),
+        );
+
+        const result = processor.aggregatePartial(
+          context,
+          {
+            kind: 'artifact-update',
+            append: false,
+            lastChunk: true,
+            artifact: {artifactId: 'art-1', parts: []},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          createEvent(eventInit),
+        );
+
+        expect(result).toEqual([]);
+
+        const finalAdkEvent = createEvent({turnComplete: true});
+        expect(
+          processor.aggregatePartial(
+            context,
+            {
+              kind: 'status-update',
+              final: true,
+              status: {state: 'completed'},
+              taskId: 't1',
+              contextId: 'c1',
+            },
+            finalAdkEvent,
+          ),
+        ).toEqual([finalAdkEvent]);
+      },
+    );
+
+    it('emits an append closing chunk carrying actions.escalate alone and non-partial when nothing was buffered', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const context = createMockContext();
+      const closingEvent = createEvent({
+        partial: true,
+        actions: {escalate: true},
+      });
+
+      const result = processor.aggregatePartial(
+        context,
+        {
+          kind: 'artifact-update',
+          append: true,
+          lastChunk: true,
+          artifact: {artifactId: 'art-1', parts: []},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        closingEvent,
+      );
+
+      expect(result).toEqual([closingEvent]);
+      expect(result[0].partial).toBe(false);
+      expect(result[0].content).toBeUndefined();
+
+      const finalAdkEvent = createEvent({turnComplete: true});
+      expect(
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'status-update',
+            final: true,
+            status: {state: 'completed'},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          finalAdkEvent,
+        ),
+      ).toEqual([finalAdkEvent]);
+    });
+
+    it('clears a buffered aggregation when removeAggregation is called directly', () => {
+      const processor = new A2ARemoteAgentRunProcessor();
+      const context = createMockContext();
+
+      processor.aggregatePartial(
+        context,
+        {
+          kind: 'artifact-update',
+          append: true,
+          lastChunk: false,
+          artifact: {artifactId: 'art-1', parts: []},
+          taskId: 't1',
+          contextId: 'c1',
+        },
+        createEvent({content: {role: 'model', parts: [{text: 'draft'}]}}),
+      );
+
+      processor.removeAggregation('art-1');
+
+      const finalAdkEvent = createEvent({turnComplete: true});
+      expect(
+        processor.aggregatePartial(
+          context,
+          {
+            kind: 'status-update',
+            final: true,
+            status: {state: 'completed'},
+            taskId: 't1',
+            contextId: 'c1',
+          },
+          finalAdkEvent,
+        ),
+      ).toEqual([finalAdkEvent]);
+    });
   });
 
   describe('updateCustomMetadata', () => {
