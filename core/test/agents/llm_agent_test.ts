@@ -43,6 +43,7 @@ import {
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   RunAsyncToolRequest,
   Runner,
   Session,
@@ -2561,10 +2562,10 @@ describe('LlmAgent planning processor positions', () => {
   const DEFAULT_REQUEST_PROCESSORS = [
     BASIC_LLM_REQUEST_PROCESSOR,
     AUTH_PREPROCESSOR,
-    IDENTITY_LLM_REQUEST_PROCESSOR,
-    INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
     REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR,
     REQUEST_INPUT_LLM_REQUEST_PROCESSOR,
+    IDENTITY_LLM_REQUEST_PROCESSOR,
+    INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
     CONTENT_REQUEST_PROCESSOR,
     NL_PLANNING_REQUEST_PROCESSOR,
     INTERACTIONS_REQUEST_PROCESSOR,
@@ -7050,5 +7051,959 @@ describe('LlmAgent live outputSchema warning and Aclosing cleanup', () => {
     expect(processLlmRequestSpy).toHaveBeenCalledTimes(1);
     expect(events).toHaveLength(1);
     expect(events[0].content?.parts?.[0]?.functionCall?.name).toBe('abortStep');
+  });
+});
+
+describe('LlmAgent preprocess transfer, short-circuit, and confirmation ordering', () => {
+  it('places confirmation and input request processors before instructions in the default chain', () => {
+    const agent = new LlmAgent({name: 'orderedAgent'});
+    const processors = agent.requestProcessors;
+
+    expect(processors.indexOf(REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR)).toBe(
+      processors.indexOf(AUTH_PREPROCESSOR) + 1,
+    );
+    expect(processors.indexOf(REQUEST_INPUT_LLM_REQUEST_PROCESSOR)).toBe(
+      processors.indexOf(REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR) + 1,
+    );
+    expect(
+      processors.indexOf(REQUEST_INPUT_LLM_REQUEST_PROCESSOR),
+    ).toBeLessThan(processors.indexOf(INSTRUCTIONS_LLM_REQUEST_PROCESSOR));
+  });
+
+  it('dispatches a confirmed transfer_to_agent call directly to the target agent in Runner.runAsync', async () => {
+    const specialistModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Handled by specialist'}]}}],
+    ]);
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'transfer-call-1',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'specialistAgent'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+
+    const specialistAgent = new LlmAgent({
+      name: 'specialistAgent',
+      description: 'Handles specialist inquiries.',
+      model: specialistModel,
+    });
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [specialistAgent],
+      beforeToolCallback: ({tool, context}) => {
+        if (tool.name === 'transfer_to_agent' && !context.toolConfirmation) {
+          context.requestConfirmation({hint: 'Approve transfer?'});
+          return {error: 'Transfer requires user confirmation.'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'transferConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'transferConfirmApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Route me to a specialist'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(specialistModel.callCount).toBe(1);
+    expect(turnTwoEvents).toHaveLength(2);
+    expect(turnTwoEvents[0].author).toBe('coordinatorAgent');
+    expect(turnTwoEvents[0].actions.transferToAgent).toBe('specialistAgent');
+    expect(getFunctionResponses(turnTwoEvents[0])).toEqual([
+      {
+        id: 'transfer-call-1',
+        name: 'transfer_to_agent',
+        response: {result: 'Transfer queued'},
+      },
+    ]);
+    expect(turnTwoEvents[1].author).toBe('specialistAgent');
+    expect(turnTwoEvents[1].content?.parts?.[0]?.text).toBe(
+      'Handled by specialist',
+    );
+  });
+
+  it('short-circuits before calling the model when a confirmed tool sets skipSummarization', async () => {
+    const downstreamSpy = vi.fn();
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const directTool = new FunctionTool({
+      name: 'completeDirectly',
+      description: 'Completes the turn without model summarization.',
+      parameters: z4.object({item: z4.string()}),
+      requireConfirmation: true,
+      execute: ({item}, toolContext) => {
+        if (toolContext) {
+          toolContext.actions.skipSummarization = true;
+        }
+        return {result: `Done: ${item}`};
+      },
+    });
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'skip-call-1',
+                  name: 'completeDirectly',
+                  args: {item: 'order-7'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [{content: {role: 'model', parts: [{text: 'Unexpected summary'}]}}],
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'skipSummarizationAgent',
+      model,
+      tools: [directTool],
+    });
+    agent.requestProcessors.push(new DownstreamProbeProcessor());
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'skipApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'skipApp',
+      agent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Complete order-7'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(model.callCount).toBe(1);
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+    expect(turnTwoEvents).toHaveLength(1);
+    expect(turnTwoEvents[0].actions.skipSummarization).toBe(true);
+    expect(getFunctionResponses(turnTwoEvents[0])).toEqual([
+      {
+        id: 'skip-call-1',
+        name: 'completeDirectly',
+        response: {result: 'Done: order-7'},
+      },
+    ]);
+  });
+
+  it('short-circuits remaining processors and the model call when a request processor sets endInvocation', async () => {
+    const downstreamSpy = vi.fn();
+    let endingProcessorRuns = 0;
+    class EndingRequestProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        endingProcessorRuns += 1;
+        if (endingProcessorRuns > 2) {
+          return;
+        }
+        invocationContext.endInvocation = true;
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'ended-call-1',
+                  name: 'checkGate',
+                  response: {status: 'halted'},
+                },
+              },
+            ],
+          },
+        });
+      }
+    }
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const model = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Unexpected response'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'endingPreprocessAgent',
+      model,
+      requestProcessors: [
+        new EndingRequestProcessor(),
+        new DownstreamProbeProcessor(),
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'endInvocationApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'endInvocationApp',
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Proceed'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(endingProcessorRuns).toBe(1);
+    expect(model.callCount).toBe(0);
+    expect(downstreamSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(getFunctionResponses(events[0])).toEqual([
+      {
+        id: 'ended-call-1',
+        name: 'checkGate',
+        response: {status: 'halted'},
+      },
+    ]);
+  });
+
+  it('exposes stateDelta written by a confirmed tool to instruction placeholders on the resumption turn', async () => {
+    const capturedSystemInstructions: Array<ContentUnion | undefined> = [];
+    const approveTool = new FunctionTool({
+      name: 'issueApproval',
+      description: 'Writes approval state after user confirmation.',
+      parameters: z4.object({code: z4.string()}),
+      requireConfirmation: true,
+      execute: ({code}, toolContext) => {
+        toolContext?.state.set('approvalCode', code);
+        if (toolContext) {
+          toolContext.actions.stateDelta['ticketId'] = 'T-99';
+        }
+        return {status: 'approved'};
+      },
+    });
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'approve-call-1',
+                  name: 'issueApproval',
+                  args: {code: 'OK-42'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [{content: {role: 'model', parts: [{text: 'Approval recorded'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'statefulConfirmAgent',
+      model,
+      instruction: 'Approval code: {approvalCode?}, Ticket: {ticketId?}.',
+      tools: [approveTool],
+      beforeModelCallback: ({request}) => {
+        capturedSystemInstructions.push(request.config?.systemInstruction);
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'stateDeltaConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'stateDeltaConfirmApp',
+      agent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Issue approval OK-42'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(model.callCount).toBe(2);
+    expect(
+      systemInstructionIncludes(
+        capturedSystemInstructions[0],
+        'Approval code: , Ticket: .',
+      ),
+    ).toBe(true);
+    expect(
+      systemInstructionIncludes(
+        capturedSystemInstructions[1],
+        'Approval code: OK-42, Ticket: T-99.',
+      ),
+    ).toBe(true);
+    expect(
+      turnTwoEvents[turnTwoEvents.length - 1].content?.parts?.[0]?.text,
+    ).toBe('Approval recorded');
+  });
+
+  it('continues to the model call when a request processor yields a non-function-response event', async () => {
+    class MetadataRequestProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          actions: {stateDelta: {preprocessReady: true}},
+        });
+      }
+    }
+
+    const model = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Model answered'}]}}],
+    ]);
+    const agent = new LlmAgent({
+      name: 'metadataPreprocessAgent',
+      model,
+      requestProcessors: [
+        new MetadataRequestProcessor(),
+        CONTENT_REQUEST_PROCESSOR,
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'metadataPreprocessApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'metadataPreprocessApp',
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(model.callCount).toBe(1);
+    expect(events).toHaveLength(2);
+    expect(events[0].actions.stateDelta).toEqual({preprocessReady: true});
+    expect(events[1].content?.parts?.[0]?.text).toBe('Model answered');
+  });
+
+  it('ignores foreign-author and child-branch transferToAgent events yielded during preprocess', async () => {
+    const downstreamSpy = vi.fn();
+    let processorCompleted = false;
+
+    class NestedTransferRequestProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'nestedWorkflowAgent',
+          branch: invocationContext.branch,
+          actions: {transferToAgent: 'missingNestedSubAgent'},
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          branch: 'nestedWorkflow@call-1',
+          actions: {transferToAgent: 'outerSubAgent'},
+        });
+        processorCompleted = true;
+      }
+    }
+
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const subAgentModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Unexpected sub-agent'}]}}],
+    ]);
+    const outerModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Outer model answered'}]}}],
+    ]);
+    const subAgent = new LlmAgent({
+      name: 'outerSubAgent',
+      description: 'Sub-agent in outer tree.',
+      model: subAgentModel,
+    });
+    const outerAgent = new LlmAgent({
+      name: 'outerAgent',
+      model: outerModel,
+      subAgents: [subAgent],
+      requestProcessors: [
+        new NestedTransferRequestProcessor(),
+        new DownstreamProbeProcessor(),
+        CONTENT_REQUEST_PROCESSOR,
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'nestedTransferPreprocessApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'nestedTransferPreprocessApp',
+      agent: outerAgent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Resume nested workflow'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(processorCompleted).toBe(true);
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+    expect(subAgentModel.callCount).toBe(0);
+    expect(outerModel.callCount).toBe(1);
+    expect(events).toHaveLength(3);
+    expect(events[2].author).toBe('outerAgent');
+    expect(events[2].content?.parts?.[0]?.text).toBe('Outer model answered');
+  });
+
+  it('ignores foreign-author and child-branch skipSummarization events yielded during preprocess', async () => {
+    const downstreamSpy = vi.fn();
+
+    class NestedFinalResponseProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'nestedWorkflowAgent',
+          branch: invocationContext.branch,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'nested-call-1',
+                  name: 'nestedTool',
+                  args: {},
+                },
+              },
+            ],
+          },
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: 'nestedWorkflowAgent',
+          branch: invocationContext.branch,
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'nested-call-1',
+                  name: 'nestedTool',
+                  response: {result: 'foreign done'},
+                },
+              },
+            ],
+          },
+          actions: {skipSummarization: true},
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          branch: 'nestedWorkflow@call-2',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'nested-call-2',
+                  name: 'nestedTool',
+                  args: {},
+                },
+              },
+            ],
+          },
+        });
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name,
+          branch: 'nestedWorkflow@call-2',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'nested-call-2',
+                  name: 'nestedTool',
+                  response: {result: 'child branch done'},
+                },
+              },
+            ],
+          },
+          actions: {skipSummarization: true},
+        });
+      }
+    }
+
+    class DownstreamProbeProcessor extends BaseLlmRequestProcessor {
+      // eslint-disable-next-line require-yield -- probe processor emits no events
+      override async *runAsync(): AsyncGenerator<Event, void, void> {
+        downstreamSpy();
+      }
+    }
+
+    const outerModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Outer model continued'}]}}],
+    ]);
+    const outerAgent = new LlmAgent({
+      name: 'outerSkipAgent',
+      model: outerModel,
+      requestProcessors: [
+        new NestedFinalResponseProcessor(),
+        new DownstreamProbeProcessor(),
+        CONTENT_REQUEST_PROCESSOR,
+      ],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'nestedSkipPreprocessApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'nestedSkipPreprocessApp',
+      agent: outerAgent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Continue after nested tool'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(downstreamSpy).toHaveBeenCalledTimes(1);
+    expect(outerModel.callCount).toBe(1);
+    expect(events).toHaveLength(5);
+    expect(events[4].author).toBe('outerSkipAgent');
+    expect(events[4].content?.parts?.[0]?.text).toBe('Outer model continued');
+  });
+
+  it('does not call the source model again when a confirmed transfer target yields zero events', async () => {
+    class SilentTargetAgent extends BaseAgent {
+      runCount = 0;
+
+      // eslint-disable-next-line require-yield -- silent test target performs side effects without emitting events
+      protected override async *runAsyncImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        this.runCount += 1;
+      }
+
+      // eslint-disable-next-line require-yield -- silent test target emits no live events
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        this.runCount += 1;
+      }
+    }
+
+    const silentTarget = new SilentTargetAgent({
+      name: 'silentTarget',
+      description: 'Performs background work without emitting events.',
+    });
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'silent-transfer-1',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'silentTarget'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [silentTarget],
+      beforeToolCallback: ({tool, context}) => {
+        if (tool.name === 'transfer_to_agent' && !context.toolConfirmation) {
+          context.requestConfirmation({hint: 'Approve silent transfer?'});
+          return {error: 'Transfer requires user confirmation.'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'silentTransferConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'silentTransferConfirmApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hand off silently'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(silentTarget.runCount).toBe(1);
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(turnTwoEvents).toHaveLength(1);
+    expect(turnTwoEvents[0].author).toBe('coordinatorAgent');
+    expect(turnTwoEvents[0].actions.transferToAgent).toBe('silentTarget');
+    expect(getFunctionResponses(turnTwoEvents[0])).toEqual([
+      {
+        id: 'silent-transfer-1',
+        name: 'transfer_to_agent',
+        response: {result: 'Transfer queued'},
+      },
+    ]);
+  });
+
+  it('does not call the source model again when a confirmed transfer target pauses on pauseOnToolCalls', async () => {
+    const targetToolSpy = vi.fn(() => ({status: 'executed'}));
+    const targetTool = new FunctionTool({
+      name: 'targetAction',
+      description: 'Runs a target action.',
+      parameters: z4.object({}),
+      execute: targetToolSpy,
+    });
+    const targetModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'target-tool-1',
+                  name: 'targetAction',
+                  args: {},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected target follow-up'}],
+          },
+        },
+      ],
+    ]);
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'pause-transfer-1',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'pausedTarget'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+
+    const pausedTarget = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Calls a tool that pauses on pauseOnToolCalls.',
+      model: targetModel,
+      tools: [targetTool],
+    });
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [pausedTarget],
+      beforeToolCallback: ({tool, context}) => {
+        if (tool.name === 'transfer_to_agent' && !context.toolConfirmation) {
+          context.requestConfirmation({hint: 'Approve transfer?'});
+          return {error: 'Transfer requires user confirmation.'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'pauseTransferConfirmApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'pauseTransferConfirmApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Transfer to pausedTarget'}]},
+    })) {
+      turnOneEvents.push(event);
+    }
+
+    const confirmationCall = turnOneEvents
+      .flatMap((event) => getFunctionCalls(event))
+      .find((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(confirmationCall?.id).toBeDefined();
+
+    const turnTwoEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+      runConfig: {pauseOnToolCalls: true},
+    })) {
+      turnTwoEvents.push(event);
+    }
+
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(targetModel.callCount).toBe(1);
+    expect(targetToolSpy).not.toHaveBeenCalled();
+    expect(turnTwoEvents).toHaveLength(2);
+    expect(turnTwoEvents[0].author).toBe('coordinatorAgent');
+    expect(turnTwoEvents[0].actions.transferToAgent).toBe('pausedTarget');
+    expect(turnTwoEvents[1].author).toBe('pausedTarget');
+    expect(getFunctionCalls(turnTwoEvents[1])).toEqual([
+      {
+        id: 'target-tool-1',
+        name: 'targetAction',
+        args: {},
+      },
+    ]);
   });
 });

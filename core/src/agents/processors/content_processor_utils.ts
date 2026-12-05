@@ -133,14 +133,6 @@ function isTranscriptionEvent(event: Event): boolean {
 }
 
 /**
- * Whether every part of the content references an artifact that a live
- * session saved for its own record.
- */
-function hasOnlyLiveArtifactParts(content: Content): boolean {
-  return !!content.parts?.length && content.parts.every(isLiveArtifactPart);
-}
-
-/**
  * Returns the event without the parts that reference an artifact which a live
  * session saved for its own record. A model cannot resolve these references.
  * The same event is returned when it has no such part.
@@ -219,6 +211,31 @@ function mergeTranscriptionEvents(events: Event[]): Event[] {
 }
 
 /**
+ * Whether a part carries no visible context for the model.
+ *
+ * `functionCall`, `functionResponse`, server-side `toolCall`/`toolResponse`,
+ * and `thoughtSignature` parts stay visible so tool pairings, server tool
+ * records, and opaque reasoning signatures survive history rebuilds. Standalone
+ * `thought` parts and parts with neither text nor non-text payloads are
+ * invisible.
+ */
+function isInvisibleContextPart(part: Part): boolean {
+  if (
+    part.functionCall ||
+    part.functionResponse ||
+    part.thoughtSignature ||
+    part.toolCall ||
+    part.toolResponse
+  ) {
+    return false;
+  }
+  if (part.thought) {
+    return true;
+  }
+  return !part.text && !hasNonTextPayload(part);
+}
+
+/**
  * Whether an event may appear in an LLM request at all: it carries content or
  * a transcription, belongs to the current branch and isolation scope, and is
  * not an internal auth/confirmation event or a reference to audio that a live
@@ -236,8 +253,10 @@ function shouldIncludeEventInContext(
   if (
     !isTranscriptionEvent(event) &&
     (!event.content?.role ||
-      event.content.parts?.[0]?.text === '' ||
-      hasOnlyLiveArtifactParts(event.content))
+      !event.content.parts?.length ||
+      event.content.parts.every(
+        (part) => isLiveArtifactPart(part) || isInvisibleContextPart(part),
+      ))
   ) {
     return false;
   }
@@ -480,13 +499,11 @@ function withoutTextAndThought(part: Part): Part {
 }
 
 /**
- * Whether the part has a defined field other than `text`, `thought` and
+ * Whether the part has a non-nullish field other than `text`, `thought` and
  * `thoughtSignature`, such as `inlineData` or `fileData`.
  */
 function hasNonTextPayload(part: Part): boolean {
-  return Object.values(withoutTextAndThought(part)).some(
-    (v) => v !== undefined,
-  );
+  return Object.values(withoutTextAndThought(part)).some((v) => v != null);
 }
 
 /**

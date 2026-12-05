@@ -29,6 +29,10 @@ import {
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
+import {
+  buildTransferTool,
+  getTransferTargets,
+} from './agent_transfer_llm_request_processor.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
 
 /** A pinned tool call an approval unlocked, with the decision it carries. */
@@ -115,6 +119,18 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
       new ReadonlyContext(invocationContext),
     );
     const toolsDict: Record<string, BaseTool> = Object.create(null);
+
+    // Register `transfer_to_agent` before canonical tools when transfer targets
+    // exist so a confirmed or denied transfer passes intent binding while
+    // keeping user-defined tool precedence consistent with
+    // `LlmAgent.runOneStepAsync`. When confirmed, the emitted function response
+    // carries `actions.transferToAgent`, which `LlmAgent.runOneStepAsync`
+    // dispatches to the target agent during preprocess.
+    const transferTargets = getTransferTargets(agent);
+    if (transferTargets.length > 0) {
+      registerTool(toolsDict, buildTransferTool(transferTargets));
+    }
+
     for (const tool of toolsList) {
       registerTool(toolsDict, tool);
     }

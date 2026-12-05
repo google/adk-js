@@ -556,6 +556,20 @@ function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
   );
 }
 
+function isOwnBranchEvent({
+  event,
+  agentName,
+  branch,
+}: {
+  event: Event;
+  agentName: string;
+  branch?: string;
+}): boolean {
+  return (
+    event.author === agentName && (!event.branch || event.branch === branch)
+  );
+}
+
 function getStructuredModelResponse(
   functionResponseEvent: Event,
 ): string | undefined {
@@ -708,10 +722,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     this.requestProcessors = config.requestProcessors ?? [
       BASIC_LLM_REQUEST_PROCESSOR,
       AUTH_PREPROCESSOR,
-      IDENTITY_LLM_REQUEST_PROCESSOR,
-      INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR,
       REQUEST_INPUT_LLM_REQUEST_PROCESSOR,
+      IDENTITY_LLM_REQUEST_PROCESSOR,
+      INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       CONTENT_REQUEST_PROCESSOR,
       // Planning clears the thought flags that the planning response
       // processor sets, so it must run after the contents are built and
@@ -1116,21 +1130,27 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         if (!isEmptyMetadataEvent(event, this.name)) {
           lastMeaningfulEvent = event;
         }
-        if (event.author === this.name && event.actions.transferToAgent) {
+        if (
+          isOwnBranchEvent({
+            event,
+            agentName: this.name,
+            branch: context.branch,
+          }) &&
+          event.actions.transferToAgent
+        ) {
           stepTransferred = true;
         }
         this.maybeSaveOutputToState(event);
         yield event;
       }
 
-      if (!lastEvent) {
+      if (!lastEvent || context.endInvocation) {
         break;
       }
 
-      const emptyMetadataEvent = isEmptyMetadataEvent(lastEvent, this.name);
       if (
-        isFinalResponse(lastMeaningfulEvent ?? lastEvent) ||
-        (emptyMetadataEvent && stepTransferred)
+        stepTransferred ||
+        isFinalResponse(lastMeaningfulEvent ?? lastEvent)
       ) {
         break;
       }
@@ -1403,6 +1423,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           return;
         }
         yield event;
+      }
+      if (
+        invocationContext.endInvocation ||
+        invocationContext.abortSignal?.aborted
+      ) {
+        return;
       }
     }
     for (const toolUnion of this.tools) {
@@ -1834,6 +1860,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Preprocess before calling the LLM
     // =========================================================================
     // Runs request processors.
+    let preprocessYieldedFinalResponse = false;
     for (const processor of this.requestProcessors) {
       for await (const event of new Aclosing(
         processor.runAsync(invocationContext, llmRequest),
@@ -1842,7 +1869,49 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           return;
         }
 
+        const ownEvent = isOwnBranchEvent({
+          event,
+          agentName: this.name,
+          branch: invocationContext.branch,
+        });
+
+        if (
+          ownEvent &&
+          getFunctionResponses(event).length > 0 &&
+          isFinalResponse(event)
+        ) {
+          preprocessYieldedFinalResponse = true;
+        }
+
         yield event;
+
+        const nextAgentName = ownEvent
+          ? event.actions.transferToAgent
+          : undefined;
+        if (nextAgentName) {
+          const nextAgent = this.getAgentByName(
+            invocationContext,
+            nextAgentName,
+          );
+          for await (const transferEvent of new Aclosing(
+            nextAgent.runAsync(invocationContext),
+          )) {
+            if (invocationContext.abortSignal?.aborted) {
+              return;
+            }
+
+            yield transferEvent;
+          }
+          return;
+        }
+      }
+
+      if (
+        preprocessYieldedFinalResponse ||
+        invocationContext.endInvocation ||
+        invocationContext.abortSignal?.aborted
+      ) {
+        return;
       }
     }
     // TODO - b/425992518: check if tool preprocessors can be simplified.

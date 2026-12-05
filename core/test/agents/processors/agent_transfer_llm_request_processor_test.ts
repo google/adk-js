@@ -17,6 +17,7 @@ import {
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {
+  buildTransferTool,
   getTransferTargets,
   hasTransferTargets,
 } from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
@@ -372,5 +373,261 @@ describe('AgentTransferLlmRequestProcessor', () => {
     });
     expect(getTransferTargets(parentAgent)).toEqual([childAgent]);
     expect(hasTransferTargets(parentAgent)).toBe(true);
+  });
+
+  it('includes sorted backticked available agent names in the NOTE paragraph across sub-agents, parent, and peers', async () => {
+    const zAgent = new LlmAgent({
+      name: 'zAgent',
+      model: 'gemini-flash-latest',
+      description: 'Last agent',
+    });
+    const aAgent = new LlmAgent({
+      name: 'aAgent',
+      model: 'gemini-flash-latest',
+      description: 'First agent',
+    });
+    const mAgent = new LlmAgent({
+      name: 'mAgent',
+      model: 'gemini-flash-latest',
+      description: 'Middle agent',
+    });
+    const peerAgent = new LlmAgent({
+      name: 'peerAgent',
+      model: 'gemini-flash-latest',
+      description: 'Peer agent',
+    });
+    const mainAgent = new LlmAgent({
+      name: 'mainAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [zAgent, aAgent, mAgent],
+      description: 'Main coordinating agent',
+    });
+    const parent = new LlmAgent({
+      name: 'parentAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [mainAgent, peerAgent],
+      description: 'Parent agent',
+    });
+    expect(mainAgent.parentAgent).toBe(parent);
+
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    for await (const _ of AGENT_TRANSFER_LLM_REQUEST_PROCESSOR.runAsync(
+      createMockInvocationContext(mainAgent),
+      llmRequest,
+    )) {
+      // Do nothing
+    }
+
+    const instructions = llmRequest.config?.systemInstruction;
+    expect(instructions).toContain(
+      '**NOTE**: the only available agents for `transfer_to_agent` function are\n`aAgent`, `mAgent`, `parentAgent`, `peerAgent`, `zAgent`.',
+    );
+    expect(instructions).toContain(
+      'If neither you nor the other agents are best for the question, transfer to your parent agent parentAgent.',
+    );
+  });
+
+  it('includes the available-agents NOTE without parent instructions when the agent has no parent', async () => {
+    const mainAgent = new LlmAgent({
+      name: 'mainAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [
+        new LlmAgent({
+          name: 'betaAgent',
+          model: 'gemini-flash-latest',
+          description: 'Beta sub-agent',
+        }),
+        new LlmAgent({
+          name: 'alphaAgent',
+          model: 'gemini-flash-latest',
+          description: 'Alpha sub-agent',
+        }),
+      ],
+      description: 'Main agent without parent',
+    });
+
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    for await (const _ of AGENT_TRANSFER_LLM_REQUEST_PROCESSOR.runAsync(
+      createMockInvocationContext(mainAgent),
+      llmRequest,
+    )) {
+      // Do nothing
+    }
+
+    const instructions = llmRequest.config?.systemInstruction;
+    expect(instructions).toContain(
+      '**NOTE**: the only available agents for `transfer_to_agent` function are\n`alphaAgent`, `betaAgent`.',
+    );
+    expect(instructions).not.toContain('transfer to your parent agent');
+  });
+
+  it('uses the concise parent transfer instruction when a parent agent is reachable', async () => {
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: 'gemini-flash-latest',
+      description: 'Sub agent',
+    });
+    const mainAgent = new LlmAgent({
+      name: 'mainAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [subAgent],
+      description: 'Main agent with parent',
+    });
+    new LlmAgent({
+      name: 'parentAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [mainAgent],
+      description: 'Parent agent',
+    });
+
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    for await (const _ of AGENT_TRANSFER_LLM_REQUEST_PROCESSOR.runAsync(
+      createMockInvocationContext(mainAgent),
+      llmRequest,
+    )) {
+      // Do nothing
+    }
+
+    const expected = `
+You have a list of other agents to transfer to:
+
+
+Agent name: subAgent
+Agent description: Sub agent
+
+
+Agent name: parentAgent
+Agent description: Parent agent
+
+
+If you are the best to answer the question according to your description, you
+can answer it.
+
+If another agent is better for answering the question according to its
+description, call \`transfer_to_agent\` function to transfer the
+question to that agent. When transferring, do not generate any text other than
+the function call.
+
+**NOTE**: the only available agents for \`transfer_to_agent\` function are
+\`parentAgent\`, \`subAgent\`.
+
+If neither you nor the other agents are best for the question, transfer to your parent agent parentAgent.
+`;
+    expect(llmRequest.config?.systemInstruction).toContain(expected);
+  });
+
+  it('omits parent transfer instructions when the parent agent is not an LlmAgent', async () => {
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: 'gemini-flash-latest',
+      description: 'Sub agent',
+    });
+    const mainAgent = new LlmAgent({
+      name: 'mainAgent',
+      model: 'gemini-flash-latest',
+      subAgents: [subAgent],
+      description: 'Main agent under a non-LLM parent',
+    });
+    new MockRootAgent('workflowParent', 'Workflow parent', [mainAgent]);
+
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    for await (const _ of AGENT_TRANSFER_LLM_REQUEST_PROCESSOR.runAsync(
+      createMockInvocationContext(mainAgent),
+      llmRequest,
+    )) {
+      // Do nothing
+    }
+
+    const instructions = llmRequest.config?.systemInstruction;
+    expect(instructions).toContain(
+      '**NOTE**: the only available agents for `transfer_to_agent` function are\n`subAgent`.',
+    );
+    expect(instructions).not.toContain('transfer to your parent agent');
+    expect(instructions).not.toContain('workflowParent');
+  });
+
+  it('adds neither NOTE nor transfer instructions when there are no transfer targets', async () => {
+    const isolatedAgent = new LlmAgent({
+      name: 'isolatedAgent',
+      model: 'gemini-flash-latest',
+      description: 'Isolated agent',
+    });
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+      config: {systemInstruction: 'Stay focused.'},
+    };
+
+    for await (const _ of AGENT_TRANSFER_LLM_REQUEST_PROCESSOR.runAsync(
+      createMockInvocationContext(isolatedAgent),
+      llmRequest,
+    )) {
+      // Do nothing
+    }
+
+    expect(llmRequest.config?.systemInstruction).toBe('Stay focused.');
+    expect(llmRequest.config?.systemInstruction).not.toContain('**NOTE**:');
+    expect(llmRequest.config?.systemInstruction).not.toContain(
+      'transfer_to_agent',
+    );
+    expect(llmRequest.toolsDict['transfer_to_agent']).toBeUndefined();
+  });
+
+  it('builds a transfer_to_agent tool that queues valid transfers and rejects empty targets, missing toolContext, or unknown targets', async () => {
+    expect(() => buildTransferTool([])).toThrow(
+      'transferTargets must contain at least one agent.',
+    );
+
+    const alphaAgent = new LlmAgent({
+      name: 'alphaAgent',
+      model: 'gemini-flash-latest',
+    });
+    const betaAgent = new LlmAgent({
+      name: 'betaAgent',
+      model: 'gemini-flash-latest',
+    });
+    const agent = new LlmAgent({
+      name: 'rootAgent',
+      model: 'gemini-flash-latest',
+    });
+    const invocationContext = createMockInvocationContext(agent);
+    const toolContext = new Context({invocationContext});
+    const tool = buildTransferTool([alphaAgent, betaAgent]);
+
+    expect(tool.name).toBe('transfer_to_agent');
+    expect(
+      await tool.runAsync({args: {agent_name: 'betaAgent'}, toolContext}),
+    ).toBe('Transfer queued');
+    expect(toolContext.actions.transferToAgent).toBe('betaAgent');
+
+    await expect(
+      tool.runAsync({args: {agent_name: 'gammaAgent'}, toolContext}),
+    ).rejects.toThrow();
+
+    const missingContextCall: Promise<unknown> = Reflect.apply(
+      tool.runAsync,
+      tool,
+      [{args: {agent_name: 'alphaAgent'}}],
+    );
+    await expect(missingContextCall).rejects.toThrow(
+      'toolContext is required.',
+    );
   });
 });
