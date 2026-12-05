@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {JsonPathTracker} from '@google/adk';
 import {
   Candidate,
   FinishReason,
@@ -1134,5 +1135,143 @@ describe('GeminiStreamingResponseAggregator close', () => {
     expect(closed?.content?.parts).toEqual([{text: 'Error'}]);
     expect(closed?.errorCode).toBe(FinishReason.RECITATION);
     expect(closed?.errorMessage).toBe('Recitation error');
+  });
+});
+
+describe('ProgressiveStrategy path assembly', () => {
+  it('assembles array elements, nested matrices, sparse indices, and escaped keys', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: true,
+    });
+
+    const response1 = createResponse({
+      content: {
+        parts: [
+          {
+            functionCall: {
+              name: 'complexArgs',
+              partialArgs: [
+                {jsonPath: '$.items[0]', stringValue: 'first'},
+                {jsonPath: '$.items[2]', stringValue: 'third'},
+                {jsonPath: '$.items[20000]', stringValue: 'ignored'},
+                {
+                  jsonPath: '$.excessive' + '[10000]'.repeat(50),
+                  stringValue: 'ignored',
+                },
+                {jsonPath: '$.matrix[0][1]', numberValue: 42},
+                {jsonPath: "$['a\\'b']", stringValue: 'singleQuote'},
+                {jsonPath: "$['x[0]']", boolValue: true},
+                {jsonPath: "$['0']", stringValue: 'numericKey'},
+                {jsonPath: "$['a\\\\b']", nullValue: 'NULL_VALUE'},
+              ],
+              willContinue: false,
+            },
+          },
+        ],
+      },
+      finishReason: FinishReason.STOP,
+    });
+
+    for await (const _ of aggregator.processResponse(response1)) {
+      // consume
+    }
+
+    const finalResponse = aggregator.close();
+    expect(finalResponse?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'complexArgs',
+          args: {
+            items: ['first', null, 'third'],
+            matrix: [[null, 42]],
+            "a'b": 'singleQuote',
+            'x[0]': true,
+            '0': 'numericKey',
+            'a\\b': null,
+          },
+          id: 'mocked-fc-id',
+        },
+      },
+    ]);
+  });
+});
+
+describe('JsonPathTracker and GeminiStreamingResponseAggregator interoperability', () => {
+  async function aggregateTrackedJson(
+    toolName: string,
+    chunks: string[],
+  ): Promise<Record<string, unknown> | undefined> {
+    const tracker = new JsonPathTracker();
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: true,
+    });
+
+    let sentName = false;
+    for (let i = 0; i < chunks.length; i++) {
+      const partialArgs = tracker.handleChunk(chunks[i]);
+      const isLast = i === chunks.length - 1;
+      if (partialArgs.length === 0 && !isLast) {
+        continue;
+      }
+
+      const functionCall: FunctionCall = {
+        name: sentName ? undefined : toolName,
+        partialArgs,
+        willContinue: !isLast,
+      };
+      sentName = true;
+      const response = createResponse({
+        content: {parts: [{functionCall}]},
+        finishReason: isLast ? FinishReason.STOP : undefined,
+      });
+
+      for await (const _ of aggregator.processResponse(response)) {
+        // consume
+      }
+    }
+
+    return aggregator.close()?.content?.parts?.[0]?.functionCall?.args;
+  }
+
+  it('reconstructs nested objects, arrays, escaped keys, scalars, and surrogate pairs', async () => {
+    const chunks = [
+      '{"location": ',
+      '"San ',
+      'Francisco", "items": ["a',
+      'bc", "def"], "matrix": [[1, ',
+      '-2.5]], "a\'b": "qu',
+      'ote", "x[0]": true, "0": null, "a\\\\b": "slash", "emoji": "hi \\ud83d',
+      '\\ude00!"}',
+    ];
+    const fullJson = chunks.join('');
+
+    const args = await aggregateTrackedJson('searchPlaces', chunks);
+
+    expect(args).toEqual(JSON.parse(fullJson));
+    expect(Array.isArray(args?.['items'])).toBe(true);
+    expect(Array.isArray(args?.['matrix'])).toBe(true);
+  });
+
+  it('drops valueless empty containers and float64 overflow values during aggregation', async () => {
+    const emptyArgs = await aggregateTrackedJson('noopTool', [
+      '{"emptyObj": {}, "emptyArr": []}',
+    ]);
+    expect(emptyArgs).toEqual({});
+
+    const overflowArgs = await aggregateTrackedJson('overflowTool', [
+      '{"huge": 1e309}',
+    ]);
+    expect(overflowArgs).toEqual({});
+  });
+
+  it('reconstructs objects with numeric-string keys without cross-field corruption', async () => {
+    const chunks = [
+      '{"summary": "Q1 report", "2026": "Revenue ',
+      'grew 20%',
+      '"}',
+    ];
+    const args = await aggregateTrackedJson('reportTool', chunks);
+
+    expect(args).toEqual(JSON.parse(chunks.join('')));
   });
 });
