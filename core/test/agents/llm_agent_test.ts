@@ -19,7 +19,9 @@ import {
   BuiltInPlanner,
   CONTENT_REQUEST_PROCESSOR,
   Context,
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
   ContextCompactorRequestProcessor,
+  createCacheMetadata,
   createEvent,
   createRunConfig,
   createSession,
@@ -2567,6 +2569,7 @@ describe('LlmAgent planning processor positions', () => {
     IDENTITY_LLM_REQUEST_PROCESSOR,
     INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
     CONTENT_REQUEST_PROCESSOR,
+    CONTEXT_CACHE_REQUEST_PROCESSOR,
     NL_PLANNING_REQUEST_PROCESSOR,
     INTERACTIONS_REQUEST_PROCESSOR,
     CODE_EXECUTION_REQUEST_PROCESSOR,
@@ -2574,14 +2577,15 @@ describe('LlmAgent planning processor positions', () => {
     AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
   ];
 
-  it('places the planning request processor right after the content processor', () => {
+  it('places the context cache and planning request processors right after the content processor', () => {
     const agent = new LlmAgent({name: 'test_agent'});
     const processors = agent.requestProcessors;
+    const contentIndex = processors.indexOf(CONTENT_REQUEST_PROCESSOR);
+    const cacheIndex = processors.indexOf(CONTEXT_CACHE_REQUEST_PROCESSOR);
     const planningIndex = processors.indexOf(NL_PLANNING_REQUEST_PROCESSOR);
 
-    expect(processors[processors.indexOf(CONTENT_REQUEST_PROCESSOR) + 1]).toBe(
-      NL_PLANNING_REQUEST_PROCESSOR,
-    );
+    expect(cacheIndex).toBe(contentIndex + 1);
+    expect(planningIndex).toBe(cacheIndex + 1);
     expect(processors.indexOf(INTERACTIONS_REQUEST_PROCESSOR)).toBe(
       planningIndex + 1,
     );
@@ -4575,6 +4579,111 @@ describe('LlmAgent model callbacks', () => {
         [false, 'HELLO WORLD'],
       ]);
       expect(saved.map((e) => e.turnComplete)).toEqual([false, false, false]);
+    });
+
+    it('preserves modelVersion, cacheCreationTokenCount, and cacheMetadata when unset on replacement', async () => {
+      const originalCacheMetadata = createCacheMetadata({
+        fingerprint: 'orig-fp',
+        contentsCount: 2,
+      });
+      const model = new CountingMockLlm([
+        [
+          {
+            content: text('Hello'),
+            partial: false,
+            usageMetadata: usage,
+            turnComplete: true,
+            modelVersion: 'claude-sonnet-4-5-20250929',
+            cacheCreationTokenCount: 512,
+            cacheMetadata: originalCacheMetadata,
+          },
+        ],
+      ]);
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'testApp',
+        agent: new LlmAgent({
+          name: 'testAgent',
+          model,
+          afterModelCallback: ({response}) => upperCase(response),
+        }),
+        sessionService,
+      });
+      const session = await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'user',
+      });
+
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      })) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].modelVersion).toBe('claude-sonnet-4-5-20250929');
+      expect(events[0].cacheCreationTokenCount).toBe(512);
+      expect(events[0].cacheMetadata).toEqual(originalCacheMetadata);
+    });
+
+    it('honors modelVersion, cacheCreationTokenCount, and cacheMetadata overrides set by replacement', async () => {
+      const originalCacheMetadata = createCacheMetadata({
+        fingerprint: 'orig-fp',
+        contentsCount: 2,
+      });
+      const overrideCacheMetadata = createCacheMetadata({
+        fingerprint: 'override-fp',
+        contentsCount: 4,
+      });
+      const model = new CountingMockLlm([
+        [
+          {
+            content: text('Hello'),
+            partial: false,
+            usageMetadata: usage,
+            turnComplete: true,
+            modelVersion: 'model-v1',
+            cacheCreationTokenCount: 512,
+            cacheMetadata: originalCacheMetadata,
+          },
+        ],
+      ]);
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'testApp',
+        agent: new LlmAgent({
+          name: 'testAgent',
+          model,
+          afterModelCallback: ({response}) => ({
+            ...upperCase(response),
+            modelVersion: 'model-v2',
+            cacheCreationTokenCount: 0,
+            cacheMetadata: overrideCacheMetadata,
+          }),
+        }),
+        sessionService,
+      });
+      const session = await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'user',
+      });
+
+      const events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: 'hi'}]},
+      })) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].modelVersion).toBe('model-v2');
+      expect(events[0].cacheCreationTokenCount).toBe(0);
+      expect(events[0].cacheMetadata).toEqual(overrideCacheMetadata);
     });
   });
 
