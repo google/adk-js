@@ -54,7 +54,7 @@ Executors that let an agent answer by writing code and running it, either server
 
 The record of everything that happens during an invocation, and the side effects attached to it.
 
-- [Event](events/event/index.md) - The `Event` and `EventActions` shapes, `isFinalResponse`, and the fields that diverge from adk-python.
+- [Event](events/event/index.md) - The `Event` and `EventActions` shapes (including `agentState` and `endOfAgent`), `CompactedEvent` (`isCompactedEvent` and `isScratchpadEvent`), `isFinalResponse`, and the fields that diverge from adk-python.
 
 ### Examples
 
@@ -64,9 +64,9 @@ Few-shot example structures (`Example`), dynamic example providers (`BaseExample
 
 ### Flows
 
-The `LlmAgent` request/response processor pipeline, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
+The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`) and `staticInstruction` prefix-stable routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
 
-- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
+- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
 
 ### Integrations
 
@@ -90,7 +90,7 @@ Cross-session memory ingestion (`addSessionToMemory`) and retrieval (`searchMemo
 
 The model an `LlmAgent` calls: the `BaseLlm` contract, the request and response shapes, and how a model name resolves to a class.
 
-- [Models](models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `LLMRegistry`, and `Gemini`.
+- [Models](models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `ContextCacheConfig`, `GeminiContextCacheManager`, `LLMRegistry`, and `Gemini`.
 
 ### Planners
 
