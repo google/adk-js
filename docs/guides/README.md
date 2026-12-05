@@ -90,7 +90,7 @@ Cross-session memory ingestion (`addSessionToMemory`) and retrieval (`searchMemo
 
 The model an `LlmAgent` calls: the `BaseLlm` contract, the request and response shapes, and how a model name resolves to a class.
 
-- [Models](models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `LLMRegistry`, and `Gemini`.
+- [Models](models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `ContextCacheConfig`, `GeminiContextCacheManager`, `LLMRegistry`, and `Gemini`.
 
 ### Planners
 

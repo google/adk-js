@@ -6,10 +6,10 @@ This sample demonstrates how to drive a model directly from a custom `BaseAgent`
 
 `models_showcase_agent` is a `BaseAgent` subclass. For each user message, its `runAsyncImpl`:
 
-1. Builds an `LlmRequest` from `ctx.userContent`.
-2. Adds a two-part system instruction with `appendInstructions`, which joins the parts with a blank line.
+1. Builds an `LlmRequest` and appends both a two-part string instruction and a multimodal `Content` instruction (with an inline text attachment reference) via `appendInstructions`.
+2. Appends `ctx.userContent` so the user message remains the final request content.
 3. Creates the model with `LLMRegistry.newLlm(modelName)`.
-4. Yields each `LlmResponse` from `generateContentAsync` as an event built with `createEvent`.
+4. Yields each `LlmResponse` from `generateContentAsync` as an event built with `createEvent`, preserving `avgLogprobs` and `logprobsResult`.
 
 `runLiveImpl` delegates to `runAsyncImpl`.
 
@@ -58,4 +58,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Models](../../docs/guides/models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `LLMRegistry`, and `Gemini`.
+- [Models](../../docs/guides/models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, `LLMRegistry`, and `Gemini`.
