@@ -6,6 +6,8 @@
 
 import {
   assertCallerAllowedStateKeys,
+  type CacheMetadata,
+  createCacheMetadata,
   createEvent,
   createEventActions,
   CreateEventParams,
@@ -74,6 +76,7 @@ const SDK_OBJECT_EVENT_FIELDS: ReadonlySet<string> = new Set([
   'outputTranscription',
   'liveSessionResumptionUpdate',
   'goAway',
+  'cacheMetadata',
 ]);
 
 /**
@@ -150,6 +153,22 @@ function camelCaseEntries(
 
 function isAbsent(value: unknown): value is undefined | null {
   return value === undefined || value === null;
+}
+
+function omitAbsentEntries(
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    // Assigning `__proto__` would replace the prototype of the new object.
+    if (key === '__proto__') {
+      continue;
+    }
+    if (!isAbsent(value)) {
+      cleaned[key] = value;
+    }
+  }
+  return cleaned;
 }
 
 /**
@@ -281,7 +300,29 @@ function normalizeSessionEvent(rawEvent: unknown, eventIndex: number): Event {
       if (!isPlainRecord(value)) {
         throw invalidEventError(eventIndex, `${key} must be an object`);
       }
-      params[key] = camelCaseKeysDeep(value);
+      if (key === 'cacheMetadata') {
+        const normalized = camelCaseKeysDeep(omitAbsentEntries(value));
+        try {
+          // Validated at runtime immediately below since HTTP payloads are untyped.
+          params[key] = createCacheMetadata(normalized as CacheMetadata);
+        } catch (err: unknown) {
+          throw invalidEventError(
+            eventIndex,
+            err instanceof Error ? err.message : 'invalid cacheMetadata',
+            {cause: err},
+          );
+        }
+      } else {
+        params[key] = camelCaseKeysDeep(value);
+      }
+    } else if (key === 'cacheCreationTokenCount') {
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+        throw invalidEventError(
+          eventIndex,
+          'cacheCreationTokenCount must be a non-negative integer',
+        );
+      }
+      params[key] = value;
     } else if (USER_VALUE_EVENT_FIELDS.has(key)) {
       params[key] = value;
     }
@@ -429,8 +470,11 @@ function normalizeFunctionPayload(
 function invalidEventError(
   eventIndex: number,
   reason: string,
+  options?: ErrorOptions,
 ): InputValidationError {
+  const trimmedReason = reason.replace(/\.+$/, '');
   return new InputValidationError(
-    `Invalid session initialization event ${eventIndex}: ${reason}.`,
+    `Invalid session initialization event ${eventIndex}: ${trimmedReason}.`,
+    options,
   );
 }
