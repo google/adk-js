@@ -19,6 +19,8 @@ export type {
   GoogleIapAuthenticatorOptions,
   GoogleIdTokenAuthenticatorOptions,
 } from '@google/adk';
+export {AdkWebServerClient} from './conformance/adk_web_server_client.js';
+export type {AdkWebServerClientOptions} from './conformance/adk_web_server_client.js';
 export {AdkApiClient} from './server/adk_api_client.js';
 export type {
   AdkApiClientConfig,
@@ -29,7 +31,10 @@ export {
   AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
 } from './server/adk_api_server.js';
-export type {ServerOptions} from './server/adk_api_server.js';
+export type {
+  ApiCreateSessionRequest,
+  ServerOptions,
+} from './server/adk_api_server.js';
 export {AgentChangeEventHandler} from './utils/agent_change_handler.js';
 export type {
   AgentChangeEventHandlerOptions,
