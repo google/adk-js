@@ -5,6 +5,7 @@
  */
 
 import {
+  assertSafeGcpLocation,
   assertSafeGcpProjectId,
   type GoogleAuthClient,
   type GoogleOAuthCredentials,
@@ -96,6 +97,27 @@ export function assertSafeBigQueryTableId(
   return value;
 }
 
+function resolveValidatedOptionalIdentifier(
+  value: unknown,
+  fallbackValue: string | undefined,
+  label: string,
+  validator: (candidate: unknown, fieldLabel: string) => string,
+): string | undefined {
+  if (value !== undefined && typeof value !== 'string') {
+    return validator(value, label);
+  }
+  const primary = value !== undefined && value.length > 0 ? value : undefined;
+  const fallback =
+    fallbackValue !== undefined && fallbackValue.length > 0
+      ? fallbackValue
+      : undefined;
+  const resolved = primary ?? fallback;
+  if (resolved === undefined) {
+    return undefined;
+  }
+  return validator(resolved, label);
+}
+
 /**
  * Resolves and validates an optional Google Cloud project ID with an optional
  * fallback, preserving `undefined` when both are omitted or empty so
@@ -109,20 +131,32 @@ export function resolveValidatedProjectId(
   fallbackProjectId?: string,
   label = 'projectId',
 ): string | undefined {
-  if (projectId !== undefined && typeof projectId !== 'string') {
-    return assertSafeGcpProjectId(projectId, label);
-  }
-  const primary =
-    projectId !== undefined && projectId.length > 0 ? projectId : undefined;
-  const fallback =
-    fallbackProjectId !== undefined && fallbackProjectId.length > 0
-      ? fallbackProjectId
-      : undefined;
-  const resolved = primary ?? fallback;
-  if (resolved === undefined) {
-    return undefined;
-  }
-  return assertSafeGcpProjectId(resolved, label);
+  return resolveValidatedOptionalIdentifier(
+    projectId,
+    fallbackProjectId,
+    label,
+    assertSafeGcpProjectId,
+  );
+}
+
+/**
+ * Resolves and validates an optional BigQuery geographic location with an
+ * optional fallback, normalizing empty strings to `undefined`.
+ *
+ * @throws {InputValidationError} If a supplied `location` is not a string or
+ *     if the resolved location fails {@link assertSafeGcpLocation}.
+ */
+export function resolveValidatedLocation(
+  location: unknown,
+  fallbackLocation?: string,
+  label = 'location',
+): string | undefined {
+  return resolveValidatedOptionalIdentifier(
+    location,
+    fallbackLocation,
+    label,
+    assertSafeGcpLocation,
+  );
 }
 
 /**
@@ -432,7 +466,11 @@ export class BigQueryClient {
       options.credentials !== undefined
         ? normalizeBigQueryCredentials(options.credentials)
         : undefined;
-    this.location = options.location;
+    this.location = resolveValidatedLocation(
+      options.location,
+      undefined,
+      'location',
+    );
     this.userAgent = buildUserAgent(options.userAgent);
     this.sdkLoader =
       (options as InternalGetBigQueryClientOptions).sdkLoader ??
@@ -541,11 +579,16 @@ export class BigQueryClient {
       options.projectId,
       this.projectId,
     );
+    const effectiveLocation = resolveValidatedLocation(
+      options.location,
+      this.location,
+      'location',
+    );
     const sdk = await this.getSdkClient(effectiveProjectId);
     const queryOptions: BigQueryQueryOptions = {
       ...options,
       projectId: effectiveProjectId,
-      location: options.location ?? this.location,
+      location: effectiveLocation,
     };
     const resultsOptions: BigQueryQueryResultsOptions | undefined =
       options.maxResults !== undefined
@@ -576,12 +619,16 @@ export class BigQueryClient {
       options.projectId,
       this.projectId,
     );
+    const effectiveLocation = resolveValidatedLocation(
+      options.location,
+      this.location,
+      'location',
+    );
     const sdk = await this.getSdkClient(effectiveProjectId);
     const jobOptions: Record<string, unknown> = {
       query: options.query,
       dryRun: true,
     };
-    const effectiveLocation = options.location ?? this.location;
     if (effectiveLocation !== undefined) {
       jobOptions['location'] = effectiveLocation;
     }

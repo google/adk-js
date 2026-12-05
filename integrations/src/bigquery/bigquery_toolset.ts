@@ -35,6 +35,9 @@ import {
 } from './metadata_tool.js';
 import {
   executeSqlParameters,
+  forecast,
+  FORECAST_DESCRIPTION,
+  forecastParameters,
   getExecuteSql,
   getExecuteSqlDescription,
 } from './query_tool.js';
@@ -56,7 +59,9 @@ export interface BigQueryToolsetOptions {
   credentialsConfig?: BigQueryCredentialsConfig;
 
   /**
-   * Optional BigQuery tool configuration (such as write mode) shared across all tools in the toolset.
+   * Optional BigQuery tool configuration (such as write mode, query row
+   * limits, application name, compute project ID, and location) shared across
+   * all tools in the toolset.
    */
   toolConfig?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
@@ -143,6 +148,14 @@ function createBigQueryTools(
       toolSettings,
     }),
     new BigQueryTool({
+      name: 'forecast',
+      description: FORECAST_DESCRIPTION,
+      parameters: forecastParameters,
+      execute: forecast,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
       name: 'ask_data_insights',
       description: ASK_DATA_INSIGHTS_DESCRIPTION,
       parameters: askDataInsightsParameters,
@@ -154,9 +167,10 @@ function createBigQueryTools(
 }
 
 /**
- * Toolset providing first-party BigQuery metadata, SQL execution, and data
- * insights tools: `get_dataset_info`, `get_table_info`, `list_dataset_ids`,
- * `list_table_ids`, `execute_sql`, and `ask_data_insights`.
+ * Toolset providing first-party BigQuery metadata, SQL execution, time-series
+ * forecasting, and data insights tools: `get_dataset_info`, `get_table_info`,
+ * `list_dataset_ids`, `list_table_ids`, `execute_sql`, `forecast`, and
+ * `ask_data_insights`.
  *
  * In default read-only mode, `execute_sql` verifies that queries are SELECT
  * statements before running. Configure `toolConfig` with

@@ -13,6 +13,7 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
+  BIGQUERY_USER_AGENT,
   BigQueryCredentialsConfig,
   BigQueryTool,
   BigQueryToolConfig,
@@ -21,6 +22,7 @@ import {
   isBigQueryToolset,
   WriteMode,
 } from '@google/adk-integrations';
+import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {BigQueryClient} from '../../src/bigquery/client.js';
@@ -60,6 +62,7 @@ const ALL_TOOL_NAMES = [
   'list_table_ids',
   'get_table_info',
   'execute_sql',
+  'forecast',
   'ask_data_insights',
 ];
 
@@ -88,13 +91,13 @@ describe('BigQueryToolset', () => {
     expect(toolset.toolConfig.writeMode).toBe(WriteMode.BLOCKED);
   });
 
-  it('exposes all six BigQuery tools by default', async () => {
+  it('exposes all seven BigQuery tools by default', async () => {
     const toolset = new BigQueryToolset({
       credentialsConfig: createCredentialsConfig(),
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(7);
     expect(
       tools.every(
         (tool) =>
@@ -121,7 +124,7 @@ describe('BigQueryToolset', () => {
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(6);
+    expect(tools).toHaveLength(7);
     for (const tool of tools) {
       expect(isGoogleTool(tool)).toBe(true);
       expect(isBigQueryTool(tool)).toBe(true);
@@ -136,6 +139,7 @@ describe('BigQueryToolset', () => {
     {selectedTools: ['list_dataset_ids', 'get_dataset_info']},
     {selectedTools: ['list_table_ids', 'get_table_info']},
     {selectedTools: ['execute_sql']},
+    {selectedTools: ['forecast']},
     {selectedTools: ['ask_data_insights']},
   ])(
     'exposes only the tools named in toolFilter $selectedTools',
@@ -622,5 +626,128 @@ describe('BigQueryToolset', () => {
       }),
     ).rejects.toBe(abortReason);
     expect(listDatasetsSpy).toHaveBeenCalledOnce();
+  });
+
+  it('declares forecast parameters with required fields, optional horizon and id_cols, and no internal fields', async () => {
+    const toolset = new BigQueryToolset({toolFilter: ['forecast']});
+    const [forecastTool] = await toolset.getTools();
+    const declaration = forecastTool?._getDeclaration();
+
+    expect(declaration?.name).toBe('forecast');
+    expect(declaration?.parameters?.required).toEqual([
+      'project_id',
+      'history_data',
+      'timestamp_col',
+      'data_col',
+    ]);
+    const properties = declaration?.parameters?.properties ?? {};
+    expect(properties['horizon']?.type).toBe(Type.INTEGER);
+    expect(properties['horizon']?.minimum).toBe(1);
+    expect(properties['id_cols']?.type).toBe(Type.ARRAY);
+    expect(properties['credentials']).toBeUndefined();
+    expect(properties['config']).toBeUndefined();
+    expect(properties['settings']).toBeUndefined();
+  });
+
+  it('validates plain toolConfig options on BigQueryToolset construction', () => {
+    expect(
+      () =>
+        new BigQueryToolset({
+          toolConfig: {applicationName: 'my agent'},
+        }),
+    ).toThrow('Application name should not contain spaces.');
+  });
+
+  it('forwards applicationName, location, and computeProjectId across tools returned by BigQueryToolset', async () => {
+    const listDatasetsSpy = vi
+      .spyOn(BigQueryClient.prototype, 'listDatasets')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} my-agent list_dataset_ids`,
+        );
+        return [{datasetId: 'ds1'}];
+      });
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(`${BIGQUERY_USER_AGENT} my-agent forecast`);
+        return {statementType: 'SELECT'};
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementation(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(`${BIGQUERY_USER_AGENT} my-agent forecast`);
+        return [{forecast_value: 42}];
+      });
+
+    const toolset = new BigQueryToolset({
+      toolConfig: {
+        applicationName: 'my-agent',
+        computeProjectId: 'allowed-compute-project',
+        location: 'us-central1',
+      },
+    });
+    const tools = await toolset.getTools();
+    const listTool = tools.find((tool) => tool.name === 'list_dataset_ids');
+    const executeSqlTool = tools.find((tool) => tool.name === 'execute_sql');
+    const forecastTool = tools.find((tool) => tool.name === 'forecast');
+    if (!listTool || !executeSqlTool || !forecastTool) {
+      throw new Error(
+        'Expected list_dataset_ids, execute_sql, and forecast tools.',
+      );
+    }
+
+    const listResult = await listTool.runAsync({
+      args: {project_id: 'data-project'},
+      toolContext: createRealContext(),
+    });
+    expect(listResult).toEqual(['ds1']);
+    expect(listDatasetsSpy).toHaveBeenCalledOnce();
+
+    const blockedSqlResult = await executeSqlTool.runAsync({
+      args: {project_id: 'other-project', query: 'SELECT 1'},
+      toolContext: createRealContext(),
+    });
+    expect(blockedSqlResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project other-project, as the tool is restricted to execute queries only in the project allowed-compute-project.',
+    });
+
+    const blockedForecastResult = await forecastTool.runAsync({
+      args: {
+        project_id: 'other-project',
+        history_data: 'SELECT * FROM ds.tbl',
+        timestamp_col: 'ts',
+        data_col: 'val',
+      },
+      toolContext: createRealContext(),
+    });
+    expect(blockedForecastResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project other-project, as the tool is restricted to execute queries only in the project allowed-compute-project.',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const forecastResult = await forecastTool.runAsync({
+      args: {
+        project_id: 'allowed-compute-project',
+        history_data: 'ds.tbl',
+        timestamp_col: 'ts',
+        data_col: 'val',
+      },
+      toolContext: createRealContext(),
+    });
+    expect(forecastResult).toEqual({
+      status: 'SUCCESS',
+      rows: [{forecast_value: 42}],
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).toHaveBeenCalledOnce();
   });
 });
