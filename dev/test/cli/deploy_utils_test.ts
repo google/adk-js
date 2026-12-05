@@ -4,9 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
+import {statSync} from 'node:fs';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   assertSafeDockerfileToken,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   createDockerFileContent,
   type CreateDockerFileContentOptions,
@@ -16,6 +22,38 @@ import {
 } from '../../src/cli/deploy/deploy_utils.js';
 
 const spawnMock = vi.fn();
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  const homedir = vi.fn(() => actual.homedir());
+  const mockedOs = {
+    ...actual,
+    homedir,
+  };
+  return {
+    ...mockedOs,
+    default: mockedOs,
+  };
+});
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const lstat = vi.fn((...args: Parameters<typeof actual.lstat>) =>
+    actual.lstat(...args),
+  );
+  const realpath = vi.fn((...args: Parameters<typeof actual.realpath>) =>
+    actual.realpath(...args),
+  );
+  const mockedFs = {
+    ...actual,
+    lstat,
+    realpath,
+  };
+  return {
+    ...mockedFs,
+    default: mockedFs,
+  };
+});
 
 vi.mock('node:child_process', () => ({
   exec: vi.fn(),
@@ -201,5 +239,336 @@ describe('warnIfWithUi', () => {
     warnIfWithUi(true, customWarn);
     expect(customWarn).toHaveBeenCalledTimes(1);
     expect(customWarn).toHaveBeenCalledWith(WITH_UI_WARNING_MESSAGE);
+  });
+});
+
+describe('assertSafeTempFolder', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    {
+      label: 'filesystem root',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: path.parse(process.cwd()).root,
+    },
+    {
+      label: 'home directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: os.homedir(),
+    },
+    {
+      label: 'ancestor of home directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: path.dirname(os.homedir()),
+    },
+    {
+      label: 'system temp directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: os.tmpdir(),
+    },
+    {
+      label: 'ancestor of system temp directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: path.dirname(os.tmpdir()),
+    },
+    {
+      label: 'current working directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: process.cwd(),
+    },
+    {
+      label: 'ancestor of current working directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: path.dirname(process.cwd()),
+    },
+    {
+      label: 'agentDir when agentPath is a directory',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: '/workspace/agents/my-agent',
+    },
+    {
+      label: 'agentDir when agentPath is a file',
+      agentDir: '/workspace/agents',
+      agentPath: '/workspace/agents/agent.ts',
+      tempFolder: '/workspace/agents',
+    },
+    {
+      label: 'agentPath itself when agentPath is a file',
+      agentDir: '/workspace/agents',
+      agentPath: '/workspace/agents/agent.ts',
+      tempFolder: '/workspace/agents/agent.ts',
+    },
+    {
+      label: 'ancestor of agentDir',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: '/workspace/agents',
+    },
+    {
+      label: 'empty string resolving to cwd',
+      agentDir: '/workspace/agents/my-agent',
+      agentPath: '/workspace/agents/my-agent',
+      tempFolder: '',
+    },
+  ])(
+    'rejects catastrophic --temp_folder ($label) with InputValidationError',
+    async ({agentDir, agentPath, tempFolder}) => {
+      await expect(
+        assertSafeTempFolder({tempFolder, agentDir, agentPath}),
+      ).rejects.toBeInstanceOf(InputValidationError);
+    },
+  );
+
+  it('rejects a non-root ancestor of os.homedir() outside cwd', async () => {
+    const root = path.parse(process.cwd()).root;
+    const customHomeDir = path.join(root, 'adk-custom-home-parent', 'user');
+    vi.stubEnv('HOME', customHomeDir);
+    vi.stubEnv('USERPROFILE', customHomeDir);
+
+    await expect(
+      assertSafeTempFolder({
+        tempFolder: path.dirname(os.homedir()),
+        agentDir: '/workspace/agents/my-agent',
+        agentPath: '/workspace/agents/my-agent',
+      }),
+    ).rejects.toThrow(/home directory or its ancestor/);
+  });
+
+  it('rejects a non-root ancestor of os.tmpdir()', async () => {
+    const root = path.parse(process.cwd()).root;
+    const nestedTmpDir = path.join(root, 'adk-custom-tmp-parent', 'nested');
+    vi.stubEnv('TMPDIR', nestedTmpDir);
+    vi.stubEnv('TEMP', nestedTmpDir);
+    vi.stubEnv('TMP', nestedTmpDir);
+
+    await expect(
+      assertSafeTempFolder({
+        tempFolder: path.dirname(os.tmpdir()),
+        agentDir: '/workspace/agents/my-agent',
+        agentPath: '/workspace/agents/my-agent',
+      }),
+    ).rejects.toThrow(/system temp directory or its ancestor/);
+  });
+
+  it.each([
+    {
+      label: 'sibling directory with shared prefix',
+      tempFolder: '/workspace/agents-staging',
+    },
+    {
+      label: 'sibling directory whose name starts with ..',
+      tempFolder: '/workspace/agents/..staging',
+    },
+    {
+      label: 'non-existent subdirectory inside os.tmpdir()',
+      tempFolder: path.join(os.tmpdir(), 'adk-safe-staging-nonexistent'),
+    },
+  ])('accepts non-ancestor $label', async ({tempFolder}) => {
+    await expect(
+      assertSafeTempFolder({
+        tempFolder,
+        agentDir: '/workspace/agents/my-agent',
+        agentPath: '/workspace/agents/my-agent',
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('accepts an existing directory inside os.tmpdir()', async () => {
+    const stagingParent = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adk-safe-staging-'),
+    );
+    const customStaging = path.join(stagingParent, 'staging');
+    await fs.mkdir(customStaging, {recursive: true});
+    try {
+      await expect(
+        assertSafeTempFolder({
+          tempFolder: customStaging,
+          agentDir: '/workspace/agents/my-agent',
+          agentPath: '/workspace/agents/my-agent',
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      await fs.rm(stagingParent, {recursive: true, force: true});
+    }
+  });
+
+  it('rejects an existing regular file on disk', async () => {
+    const stagingParent = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adk-file-target-'),
+    );
+    const existingFile = path.join(stagingParent, 'agent.ts');
+    await fs.writeFile(existingFile, 'export const x = 1;');
+    try {
+      await expect(
+        assertSafeTempFolder({
+          tempFolder: existingFile,
+          agentDir: '/workspace/agents/my-agent',
+          agentPath: '/workspace/agents/my-agent',
+        }),
+      ).rejects.toThrow(/existing non-directory file/);
+      expect((await fs.lstat(existingFile)).isFile()).toBe(true);
+    } finally {
+      await fs.rm(stagingParent, {recursive: true, force: true});
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'rejects a real symlink --temp_folder target without deleting it',
+    async () => {
+      const stagingParent = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-symlink-target-'),
+      );
+      const realDir = path.join(stagingParent, 'real-dir');
+      const symlinkPath = path.join(stagingParent, 'link-dir');
+      await fs.mkdir(realDir);
+      await fs.symlink(realDir, symlinkPath);
+      try {
+        await expect(
+          assertSafeTempFolder({
+            tempFolder: symlinkPath,
+            agentDir: '/workspace/agents/my-agent',
+            agentPath: '/workspace/agents/my-agent',
+          }),
+        ).rejects.toThrow(/existing non-directory file/);
+        expect((await fs.lstat(symlinkPath)).isSymbolicLink()).toBe(true);
+      } finally {
+        await fs.rm(stagingParent, {recursive: true, force: true});
+      }
+    },
+  );
+
+  it('rejects a symlink lstat entry across all platforms', async () => {
+    const symlinkStat = Object.assign(statSync(process.execPath), {
+      isDirectory: () => false,
+      isSymbolicLink: () => true,
+    });
+    vi.mocked(fs.lstat).mockResolvedValueOnce(symlinkStat);
+
+    await expect(
+      assertSafeTempFolder({
+        tempFolder: path.join(os.tmpdir(), 'adk-symlink-stat'),
+        agentDir: '/workspace/agents/my-agent',
+        agentPath: '/workspace/agents/my-agent',
+      }),
+    ).rejects.toThrow(/existing non-directory file/);
+  });
+
+  it('rejects --temp_folder traversing an existing non-directory file (ENOTDIR)', async () => {
+    vi.mocked(fs.lstat).mockRejectedValueOnce(
+      Object.assign(new Error('ENOTDIR'), {code: 'ENOTDIR'}),
+    );
+
+    await expect(
+      assertSafeTempFolder({
+        tempFolder: path.join(os.tmpdir(), 'existing-file', 'child'),
+        agentDir: '/workspace/agents/my-agent',
+        agentPath: '/workspace/agents/my-agent',
+      }),
+    ).rejects.toThrow(/must not traverse an existing non-directory file/);
+  });
+
+  it('rethrows unexpected fs.lstat errors', async () => {
+    const permissionError = Object.assign(new Error('EACCES'), {
+      code: 'EACCES',
+    });
+    vi.mocked(fs.lstat).mockRejectedValueOnce(permissionError);
+
+    await expect(
+      assertSafeTempFolder({
+        tempFolder: path.join(os.tmpdir(), 'unreadable-staging'),
+        agentDir: '/workspace/agents/my-agent',
+        agentPath: '/workspace/agents/my-agent',
+      }),
+    ).rejects.toBe(permissionError);
+  });
+
+  it('rejects a realpath alias of os.tmpdir() when target directory exists', async () => {
+    const dirStat = statSync(os.tmpdir());
+    const prevRealpath = vi.mocked(fs.realpath).getMockImplementation();
+    vi.mocked(fs.lstat).mockResolvedValueOnce(dirStat);
+    vi.mocked(fs.realpath).mockImplementation(async (targetPath) => {
+      const resolvedTarget = path.resolve(String(targetPath));
+      if (resolvedTarget === path.resolve('/alias/tmp-root')) {
+        return path.resolve(os.tmpdir());
+      }
+      return resolvedTarget;
+    });
+    try {
+      await expect(
+        assertSafeTempFolder({
+          tempFolder: '/alias/tmp-root',
+          agentDir: '/workspace/agents/my-agent',
+          agentPath: '/workspace/agents/my-agent',
+        }),
+      ).rejects.toThrow(/system temp directory or its ancestor/);
+    } finally {
+      if (prevRealpath) {
+        vi.mocked(fs.realpath).mockImplementation(prevRealpath);
+      }
+    }
+  });
+
+  it.each(['darwin', 'win32'] as const)(
+    'rejects case-insensitive home directory match on %s',
+    async (platform) => {
+      const root = path.parse(process.cwd()).root;
+      const customHomeDir = path.join(root, 'Users', 'Alice');
+      vi.stubEnv('HOME', customHomeDir);
+      vi.stubEnv('USERPROFILE', customHomeDir);
+      const originalPlatform = process.platform;
+      setPlatform(platform);
+      try {
+        await expect(
+          assertSafeTempFolder({
+            tempFolder: path.join(root, 'users', 'alice'),
+            agentDir: '/workspace/agents/my-agent',
+            agentPath: '/workspace/agents/my-agent',
+          }),
+        ).rejects.toThrow(/home directory or its ancestor/);
+      } finally {
+        setPlatform(originalPlatform);
+      }
+    },
+  );
+
+  it('ignores os.homedir() errors in $HOME-less environments while enforcing remaining guards', async () => {
+    const prevHomedir = vi.mocked(os.homedir).getMockImplementation();
+    vi.mocked(os.homedir).mockImplementation(() => {
+      throw Object.assign(new Error('homedir failed'), {
+        code: 'ERR_SYSTEM_ERROR',
+      });
+    });
+    try {
+      await expect(
+        assertSafeTempFolder({
+          tempFolder: process.cwd(),
+          agentDir: '/workspace/agents/my-agent',
+          agentPath: '/workspace/agents/my-agent',
+        }),
+      ).rejects.toThrow(/current working directory or its ancestor/);
+
+      await expect(
+        assertSafeTempFolder({
+          tempFolder: path.join(os.tmpdir(), 'safe-homeless-staging'),
+          agentDir: '/workspace/agents/my-agent',
+          agentPath: '/workspace/agents/my-agent',
+        }),
+      ).resolves.toBeUndefined();
+    } finally {
+      if (prevHomedir) {
+        vi.mocked(os.homedir).mockImplementation(prevHomedir);
+      }
+    }
   });
 });

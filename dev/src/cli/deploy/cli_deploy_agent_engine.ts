@@ -31,6 +31,7 @@ import {
 } from './agent_engine_config.js';
 import {
   assertSafeDockerfileToken,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   BaseDeployOptions,
   copyAgentFiles,
@@ -489,6 +490,13 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
     throw new Error(
       `Cannot combine --allow_unauthenticated_api with ${AUTH_TOKEN_ENV_VAR}.`,
     );
+  }
+  if (options.tempFolder !== undefined) {
+    await assertSafeTempFolder({
+      tempFolder: options.tempFolder,
+      agentDir,
+      agentPath: options.agentPath,
+    });
   }
 
   const agentLoader = new AgentLoader(

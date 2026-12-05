@@ -159,4 +159,42 @@ describe('isRequestOriginAllowed', () => {
       ),
     ).toBe(true);
   });
+
+  it.each([
+    `ws://localhost:${PORT}`,
+    `wss://localhost:${PORT}`,
+    `ftp://localhost:${PORT}`,
+  ])(
+    'blocks non-http(s) Origin %s in same-origin fallback even when host matches',
+    (origin) => {
+      expect(
+        isRequestOriginAllowed(origin, headers(`localhost:${PORT}`), []),
+      ).toBe(false);
+    },
+  );
+
+  it.each([
+    `http://localhost:${PORT}/`,
+    `http://localhost:${PORT}/path`,
+    `http://user:pass@localhost:${PORT}`,
+    `http://localhost:${PORT}?q=1`,
+    `http://localhost:${PORT}#frag`,
+  ])(
+    'blocks non-canonical Origin %s in same-origin fallback even when host matches',
+    (origin) => {
+      expect(
+        isRequestOriginAllowed(origin, headers(`localhost:${PORT}`), []),
+      ).toBe(false);
+    },
+  );
+
+  it('allows canonical http(s) same-origin with case-insensitive Host comparison', () => {
+    expect(
+      isRequestOriginAllowed(
+        `http://localhost:${PORT}`,
+        headers(`LOCALHOST:${PORT}`),
+        [],
+      ),
+    ).toBe(true);
+  });
 });

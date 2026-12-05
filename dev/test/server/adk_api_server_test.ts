@@ -60,6 +60,7 @@ import {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace-base';
 import express from 'express';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
@@ -487,6 +488,52 @@ describe('AdkWebServer', () => {
     });
   }
 
+  /**
+   * Sends a raw HTTP/1.1 request over TCP and resolves with the response status
+   * line. Needed to deliver duplicate `Host:` lines, which `http.request`
+   * collapses before writing to the socket.
+   */
+  function sendRawHttpStatusLine(
+    url: string,
+    rawRequest: string,
+  ): Promise<string> {
+    const target = new URL(url);
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(
+        {host: target.hostname, port: Number(target.port)},
+        () => {
+          socket.write(rawRequest);
+        },
+      );
+      let buffer = '';
+      let settled = false;
+      const finish = (statusLine: string) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        socket.destroy();
+        resolve(statusLine);
+      };
+      socket.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+        const lineEnd = buffer.indexOf('\r\n');
+        if (lineEnd !== -1) {
+          finish(buffer.slice(0, lineEnd));
+        }
+      });
+      socket.on('end', () => {
+        finish(buffer.split('\r\n')[0] ?? '');
+      });
+      socket.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+    });
+  }
+
   describe('DNS-rebinding guard', () => {
     // Regression tests for a missing DNS-rebinding guard: the server bound
     // to loopback with no --allow_origins configured accepted requests
@@ -533,6 +580,40 @@ describe('AdkWebServer', () => {
         'evil.attacker.example',
       );
       expect(status).toBe(403);
+    });
+
+    it('rejects HTTP GET with duplicate Host headers', async () => {
+      const statusLine = await sendRawHttpStatusLine(
+        guardServer.url,
+        [
+          'GET /version HTTP/1.1',
+          'Host: localhost',
+          'Host: evil.attacker.example',
+          'Connection: close',
+          '',
+          '',
+        ].join('\r\n'),
+      );
+      expect(statusLine).toContain('403 Forbidden');
+    });
+
+    it('rejects /run_live WebSocket upgrade with duplicate Host headers', async () => {
+      const wsKey = Buffer.from('1234567890123456').toString('base64');
+      const statusLine = await sendRawHttpStatusLine(
+        guardServer.url,
+        [
+          'GET /run_live?app_name=testApp&user_id=user1&session_id=session1 HTTP/1.1',
+          'Host: localhost',
+          'Host: evil.attacker.example',
+          'Connection: Upgrade',
+          'Upgrade: websocket',
+          `Sec-WebSocket-Key: ${wsKey}`,
+          'Sec-WebSocket-Version: 13',
+          '',
+          '',
+        ].join('\r\n'),
+      );
+      expect(statusLine).toContain('403 Forbidden');
     });
   });
 
