@@ -32,6 +32,98 @@ export function validateRequestPathSegment(
   }
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 0x2f /* '/' */) {
+    end--;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
+ * Validates that `url` is a non-empty `http:` or `https:` base URL without
+ * control characters, backslashes, embedded credentials, query strings, or
+ * fragments, and strips any trailing slashes.
+ *
+ * @param url Caller-supplied server URL.
+ * @param fieldName Human-readable field name used in error messages.
+ * @returns The canonicalized URL string without trailing slashes.
+ * @throws {InputValidationError} If `url` fails validation.
+ */
+export function validateServerUrl(
+  url: unknown,
+  fieldName = 'serverUrl',
+): string {
+  if (typeof url !== 'string' || url.trim().length === 0) {
+    throw new InputValidationError(
+      `${fieldName} must be a non-empty http or https URL.`,
+    );
+  }
+  if (hasControlChar(url)) {
+    throw new InputValidationError(
+      `${fieldName} must not contain control characters.`,
+    );
+  }
+  if (url.includes('\\')) {
+    throw new InputValidationError(
+      `${fieldName} must not contain backslashes.`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new InputValidationError(
+      `${fieldName} must be a valid http or https URL.`,
+    );
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new InputValidationError(
+      `${fieldName} must use the http: or https: protocol.`,
+    );
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw new InputValidationError(
+      `${fieldName} must not contain embedded credentials.`,
+    );
+  }
+  if (
+    parsed.search !== '' ||
+    parsed.hash !== '' ||
+    parsed.href.includes('?') ||
+    parsed.href.includes('#')
+  ) {
+    throw new InputValidationError(
+      `${fieldName} must not include a query string or fragment.`,
+    );
+  }
+  return stripTrailingSlashes(parsed.href);
+}
+
+/**
+ * Validates that `value` is a safe single path segment and percent-encodes it
+ * for interpolation into a request URL path.
+ *
+ * @param value Caller-supplied path segment.
+ * @param fieldName Human-readable field name used in error messages.
+ * @returns The URI-encoded path segment.
+ * @throws {InputValidationError} If `value` fails path-segment validation.
+ */
+export function encodePathSegment(value: string, fieldName: string): string {
+  validateRequestPathSegment(value, fieldName);
+  return encodeURIComponent(value);
+}
+
 /**
  * Validates that a caller-supplied artifact name is a safe relative path of
  * `/`-separated segments, allowing at most one leading `user:` namespace

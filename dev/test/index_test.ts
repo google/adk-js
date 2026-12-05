@@ -6,12 +6,15 @@
 
 // Imported by package specifier: resolves through the workspace alias in
 // `tsconfig.json` and `vitest.config.ts` to `dev/src/index.ts`.
+import type {CreateSessionRequest} from '@google/adk';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiClient,
   type AdkApiClientConfig,
   AdkApiServer,
   type AdkRequestAuthenticator,
+  AdkWebServerClient,
+  type AdkWebServerClientOptions,
   AgentChangeEventHandler,
   type AgentChangeEventHandlerOptions,
   AgentFile,
@@ -19,6 +22,7 @@ import {
   type AgentFileOptions,
   AgentLoader,
   type AgentLoadFailure,
+  type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type AuthenticatedCaller,
   type AuthRequestLike,
@@ -163,5 +167,31 @@ describe('@google/adk-devtools entry point', () => {
     expect(iapOpts).toBeUndefined();
     expect(clientConfig.authToken).toBe('secret-token');
     expect(runReq).toBeUndefined();
+  });
+
+  it('exports AdkWebServerClient, AdkWebServerClientOptions, and ApiCreateSessionRequest without colliding with @google/adk', async () => {
+    expect(AdkWebServerClient).toBeDefined();
+    const webClientOptions: AdkWebServerClientOptions = {
+      baseUrl: 'http://127.0.0.1:8000',
+      timeoutMs: 5000,
+      authToken: 'test-token',
+    };
+    const webClient = new AdkWebServerClient(webClientOptions);
+    expect(webClient.baseUrl).toBe('http://127.0.0.1:8000');
+    expect(webClient.timeoutMs).toBe(5000);
+    await webClient.close();
+
+    const createSessionBody: ApiCreateSessionRequest = {
+      sessionId: 'sess-1',
+      state: {count: 1},
+    };
+    const serviceRequest: CreateSessionRequest = {
+      appName: 'app-1',
+      userId: 'user-1',
+      sessionId: createSessionBody.sessionId,
+      state: createSessionBody.state,
+    };
+    expect(createSessionBody.sessionId).toBe('sess-1');
+    expect(serviceRequest.appName).toBe('app-1');
   });
 });
