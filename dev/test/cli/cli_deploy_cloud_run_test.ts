@@ -6,6 +6,7 @@
 
 import {InputValidationError} from '@google/adk';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {
@@ -50,7 +51,13 @@ vi.mock('node:child_process', () => ({
 vi.mock('node:fs/promises', () => {
   const mockFs = {
     cp: vi.fn().mockResolvedValue(undefined),
+    lstat: vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error('ENOENT'), {code: 'ENOENT'})),
     mkdir: vi.fn().mockResolvedValue(undefined),
+    realpath: vi.fn((targetPath: string) =>
+      Promise.resolve(path.resolve(targetPath)),
+    ),
     rm: vi.fn().mockResolvedValue(undefined),
   };
   return {
@@ -440,6 +447,12 @@ describe('deployToCloudRun', () => {
     // Default mock behavior
     (isFile as Mock).mockResolvedValue(false);
     (isFolderExists as Mock).mockResolvedValue(false);
+    (fs.lstat as Mock).mockRejectedValue(
+      Object.assign(new Error('ENOENT'), {code: 'ENOENT'}),
+    );
+    (fs.realpath as Mock).mockImplementation((targetPath: string) =>
+      Promise.resolve(path.resolve(targetPath)),
+    );
     (tryToFindFileRecursively as Mock).mockResolvedValue(
       'path/to/package.json',
     );
@@ -480,6 +493,7 @@ describe('deployToCloudRun', () => {
 
   afterEach(() => {
     process.exitCode = originalExitCode;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -1167,7 +1181,11 @@ describe('deployToCloudRun', () => {
       expect(spawnMock).not.toHaveBeenCalled();
     });
 
-    it.each([
+    it.each<{
+      label: string;
+      extraGcloudArgs: string[];
+      platform?: typeof process.platform;
+    }>([
       {
         label: '--set-env-vars= form',
         extraGcloudArgs: ['--set-env-vars=FOO=1,ADK_AUTH_TOKEN=ext-token'],
@@ -1182,6 +1200,7 @@ describe('deployToCloudRun', () => {
         extraGcloudArgs: [
           '--update-env-vars=^:^FOO=a,b:ADK_AUTH_TOKEN=ext,token',
         ],
+        platform: 'linux',
       },
       {
         label:
@@ -1243,17 +1262,33 @@ describe('deployToCloudRun', () => {
       },
     ])(
       'accepts external ADK_AUTH_TOKEN supplied via $label',
-      async ({extraGcloudArgs}) => {
-        await deployToCloudRun({
-          ...defaultOptions,
-          allowUnauthenticated: undefined,
-          extraGcloudArgs,
-        });
+      async ({extraGcloudArgs, platform}) => {
+        const originalPlatform = process.platform;
+        if (platform !== undefined) {
+          Object.defineProperty(process, 'platform', {
+            value: platform,
+            configurable: true,
+          });
+        }
+        try {
+          await deployToCloudRun({
+            ...defaultOptions,
+            allowUnauthenticated: undefined,
+            extraGcloudArgs,
+          });
 
-        expect(spawnMock).toHaveBeenCalledTimes(1);
-        const gcloudArgs = spawnMock.mock.calls[0][1];
-        for (const arg of extraGcloudArgs) {
-          expect(gcloudArgs).toContain(arg);
+          expect(spawnMock).toHaveBeenCalledTimes(1);
+          const gcloudArgs = spawnMock.mock.calls[0][1];
+          for (const arg of extraGcloudArgs) {
+            expect(gcloudArgs).toContain(arg);
+          }
+        } finally {
+          if (platform !== undefined) {
+            Object.defineProperty(process, 'platform', {
+              value: originalPlatform,
+              configurable: true,
+            });
+          }
         }
       },
     );
@@ -1858,6 +1893,650 @@ describe('deployToCloudRun', () => {
         }
       },
     );
+
+    it.each([
+      {
+        label: 'authToken',
+        overrides: {allowUnauthenticated: undefined, authToken: 'inline-tok'},
+      },
+      {
+        label: 'a2aAuthToken',
+        overrides: {a2a: true, a2aAuthToken: 'inline-a2a-tok'},
+      },
+      {
+        label: 'external --set-env-vars ADK_AUTH_TOKEN',
+        overrides: {
+          allowUnauthenticated: undefined,
+          extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok'],
+        },
+      },
+      {
+        label: 'ADK_AUTH_TOKEN followed by --clear-env-vars',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-secret',
+            '--clear-env-vars',
+          ],
+        },
+      },
+      {
+        label: 'ADK_AUTH_TOKEN followed by --remove-env-vars',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-secret',
+            '--remove-env-vars=ADK_AUTH_TOKEN',
+          ],
+        },
+      },
+      {
+        label: 'ADK_AUTH_TOKEN overwritten by empty assignment',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--update-env-vars=ADK_AUTH_TOKEN=inline-secret,ADK_AUTH_TOKEN=',
+          ],
+        },
+      },
+      {
+        label: 'ADK_A2A_AUTH_TOKEN followed by --clear-env-vars',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_A2A_AUTH_TOKEN=inline-a2a-secret',
+            '--clear-env-vars',
+          ],
+        },
+      },
+    ])(
+      'sets CLOUDSDK_CORE_LOG_HTTP=0 and caps --verbosity at info even when CLOUDSDK_CORE_LOG_HTTP is pre-set for $label',
+      async ({overrides}) => {
+        vi.stubEnv('CLOUDSDK_CORE_LOG_HTTP', 'true');
+
+        await deployToCloudRun({
+          ...defaultOptions,
+          logLevel: 'debug',
+          ...overrides,
+        });
+
+        const [, gcloudArgs, spawnOpts] = spawnMock.mock.calls[0];
+        const verbosityIdx = gcloudArgs.indexOf('--verbosity');
+        expect(gcloudArgs[verbosityIdx + 1]).toBe('info');
+        expect(spawnOpts).toMatchObject({
+          stdio: 'inherit',
+          env: expect.objectContaining({
+            CLOUDSDK_CORE_DISABLE_FILE_LOGGING: '1',
+            CLOUDSDK_CORE_LOG_HTTP: '0',
+          }),
+        });
+      },
+    );
+
+    it.each([
+      {
+        label: 'authToken with --log-http',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--log-http'],
+        },
+      },
+      {
+        label: 'a2aAuthToken with --log-http=true',
+        overrides: {
+          a2a: true,
+          a2aAuthToken: 'inline-a2a-tok',
+          extraGcloudArgs: ['--log-http=true'],
+        },
+      },
+      {
+        label: 'external inline ADK_AUTH_TOKEN with --log-http=true',
+        overrides: {
+          allowUnauthenticated: undefined,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--log-http=true',
+          ],
+        },
+      },
+      {
+        label:
+          'sticky inline ADK_AUTH_TOKEN cleared by --clear-env-vars with --log-http',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-secret',
+            '--clear-env-vars',
+            '--log-http',
+          ],
+        },
+      },
+      {
+        label:
+          'sticky inline ADK_AUTH_TOKEN removed by --remove-env-vars with --log-http=true',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-secret',
+            '--remove-env-vars=ADK_AUTH_TOKEN',
+            '--log-http=true',
+          ],
+        },
+      },
+    ])(
+      'rejects --log-http when inline auth tokens are present ($label)',
+      async ({overrides}) => {
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            tempFolder: undefined,
+            ...overrides,
+          }),
+        ).rejects.toThrow(
+          /--log-http.*conflict with ADK's automatic configuration/,
+        );
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {
+        label: 'authTokenSecret',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authTokenSecret: 'my-secret:latest',
+          extraGcloudArgs: ['--log-http'],
+        },
+      },
+      {
+        label: 'unauthenticated deploy without inline tokens',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: ['--log-http=true'],
+        },
+      },
+      {
+        label: 'empty ADK_AUTH_TOKEN clear without inline tokens',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN=', '--log-http'],
+        },
+      },
+    ])('allows --log-http when $label', async ({overrides}) => {
+      await deployToCloudRun({
+        ...defaultOptions,
+        ...overrides,
+      });
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      {
+        label: 'shadowed ADK_AUTH_TOKEN with metacharacter',
+        allowUnauthenticated: undefined,
+        extraGcloudArgs: [
+          '--update-env-vars=ADK_AUTH_TOKEN=win-ext%tok,ADK_AUTH_TOKEN=valid',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'shadowed ADK_A2A_AUTH_TOKEN with metacharacter',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_A2A_AUTH_TOKEN=win-ext&tok,ADK_A2A_AUTH_TOKEN=valid',
+        ],
+        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'removed ADK_AUTH_TOKEN with metacharacter',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_AUTH_TOKEN=win-ext|tok',
+          '--remove-env-vars=ADK_AUTH_TOKEN',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'cleared ADK_AUTH_TOKEN with surrounding whitespace',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_AUTH_TOKEN= win-ext-tok ',
+          '--clear-env-vars',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /leading or trailing whitespace/,
+      },
+      {
+        label: 'overwritten ADK_AUTH_TOKEN with newline control character',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--update-env-vars=ADK_AUTH_TOKEN=win-ext\ntok,ADK_AUTH_TOKEN=',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /newlines or control characters/,
+      },
+      {
+        label: 'removed ADK_A2A_AUTH_TOKEN with null control character',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_A2A_AUTH_TOKEN=win-ext\x00tok',
+          '--remove-env-vars=ADK_A2A_AUTH_TOKEN',
+        ],
+        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
+        expectedReason: /newlines or control characters/,
+      },
+      {
+        label: 'raw ^<delim>^ --update-env-vars carrying ADK_AUTH_TOKEN',
+        allowUnauthenticated: undefined,
+        extraGcloudArgs: [
+          '--update-env-vars=^:^FOO=a,b:ADK_AUTH_TOKEN=win-ext,token',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'raw ^<delim>^ --set-env-vars carrying ADK_A2A_AUTH_TOKEN',
+        allowUnauthenticated: true,
+        extraGcloudArgs: ['--set-env-vars=^:^ADK_A2A_AUTH_TOKEN=win-ext:token'],
+        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label:
+          'raw --set-env-vars metacharacter in sibling var alongside ADK_AUTH_TOKEN',
+        allowUnauthenticated: undefined,
+        extraGcloudArgs: ['--set-env-vars=FOO=a&b,ADK_AUTH_TOKEN=win-ext-tok'],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'shadowed ADK_AUTH_TOKEN with internal space',
+        allowUnauthenticated: undefined,
+        extraGcloudArgs: [
+          '--update-env-vars=ADK_AUTH_TOKEN=win-ext --log-http,ADK_AUTH_TOKEN=valid',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /whitespace/,
+      },
+      {
+        label: 'removed ADK_AUTH_TOKEN with internal space',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_AUTH_TOKEN=win-ext --log-http',
+          '--remove-env-vars=ADK_AUTH_TOKEN',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /whitespace/,
+      },
+      {
+        label: 'cleared ADK_A2A_AUTH_TOKEN with internal space',
+        allowUnauthenticated: true,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_A2A_AUTH_TOKEN=win-ext --log-http',
+          '--clear-env-vars',
+        ],
+        expectedVar: A2A_AUTH_TOKEN_ENV_VAR,
+        expectedReason: /whitespace/,
+      },
+      {
+        label:
+          'raw --set-env-vars space in sibling var alongside ADK_AUTH_TOKEN',
+        allowUnauthenticated: undefined,
+        extraGcloudArgs: [
+          '--set-env-vars=ADK_AUTH_TOKEN=win-ext-tok,FOO=a --log-http',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /whitespace/,
+      },
+      {
+        label:
+          'raw --update-env-vars space in sibling greeting alongside ADK_AUTH_TOKEN',
+        allowUnauthenticated: undefined,
+        extraGcloudArgs: [
+          '--update-env-vars=FOO=a world,ADK_AUTH_TOKEN=win-ext-tok',
+        ],
+        expectedVar: AUTH_TOKEN_ENV_VAR,
+        expectedReason: /whitespace/,
+      },
+    ])(
+      'rejects $label on win32 without echoing secrets',
+      async ({
+        allowUnauthenticated,
+        extraGcloudArgs,
+        expectedVar,
+        expectedReason,
+      }) => {
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', {
+          value: 'win32',
+          configurable: true,
+        });
+        try {
+          let errorMessage = '';
+          try {
+            await deployToCloudRun({
+              ...defaultOptions,
+              tempFolder: undefined,
+              allowUnauthenticated,
+              extraGcloudArgs,
+            });
+          } catch (error: unknown) {
+            if (error instanceof Error) {
+              errorMessage = error.message;
+            }
+          }
+
+          expect(errorMessage).toContain(`Invalid ${expectedVar}`);
+          expect(errorMessage).toMatch(expectedReason);
+          expect(errorMessage).not.toContain('win-ext');
+          expect(errorMessage).not.toContain('FOO=a');
+          expect(createTempDir).not.toHaveBeenCalled();
+          expect(spawnMock).not.toHaveBeenCalled();
+        } finally {
+          Object.defineProperty(process, 'platform', {
+            value: originalPlatform,
+            configurable: true,
+          });
+        }
+      },
+    );
+
+    it.each([
+      {
+        label: 'empty-string ADK_AUTH_TOKEN clear',
+        extraGcloudArgs: ['--set-env-vars=ADK_AUTH_TOKEN='],
+      },
+      {
+        label: '^:^ custom delimiter empty-string ADK_AUTH_TOKEN clear',
+        extraGcloudArgs: ['--update-env-vars=^:^ADK_AUTH_TOKEN='],
+      },
+      {
+        label: '^:^ custom delimiter on --labels',
+        extraGcloudArgs: ['--labels=^:^env=prod:team=core'],
+      },
+      {
+        label: '^:^ custom delimiter on --update-env-vars without auth tokens',
+        extraGcloudArgs: ['--update-env-vars=^:^FOO=a,b'],
+      },
+    ])('allows $label on win32', async ({extraGcloudArgs}) => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', {
+        value: 'win32',
+        configurable: true,
+      });
+      try {
+        await deployToCloudRun({
+          ...defaultOptions,
+          allowUnauthenticated: true,
+          extraGcloudArgs,
+        });
+
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+      } finally {
+        Object.defineProperty(process, 'platform', {
+          value: originalPlatform,
+          configurable: true,
+        });
+      }
+    });
+
+    it.each([
+      {
+        label: 'authToken with space-injected --log-http inside --labels',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--labels=env=prod --log-http'],
+        },
+        forbiddenFragment: 'env=prod',
+        expectedReason: /whitespace/,
+      },
+      {
+        label: 'a2aAuthToken with space-injected --verbosity inside extra flag',
+        overrides: {
+          a2a: true,
+          a2aAuthToken: 'inline-a2a-tok',
+          extraGcloudArgs: ['--foo --verbosity=debug'],
+        },
+        forbiddenFragment: '--foo',
+        expectedReason: /whitespace/,
+      },
+      {
+        label:
+          'external inline ADK_AUTH_TOKEN with space-injected --log-http in sibling --update-env-vars',
+        overrides: {
+          allowUnauthenticated: undefined,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--update-env-vars=FOO=a --log-http',
+          ],
+        },
+        forbiddenFragment: 'FOO=a',
+        expectedReason: /whitespace/,
+      },
+      {
+        label:
+          'sticky cleared inline ADK_AUTH_TOKEN with space-injected --log-http in extra flag',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--clear-env-vars',
+            '--description=hello --log-http',
+          ],
+        },
+        forbiddenFragment: 'hello',
+        expectedReason: /whitespace/,
+      },
+      {
+        label: 'authToken with tab control character in extra flag',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--description=hello\t--log-http'],
+        },
+        forbiddenFragment: 'hello',
+        expectedReason: /newlines or control characters/,
+      },
+      {
+        label: 'authToken with null control byte in extra flag',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--description=hello\x00--log-http'],
+        },
+        forbiddenFragment: 'hello',
+        expectedReason: /newlines or control characters/,
+      },
+      {
+        label: 'authToken with %VAR% expansion metacharacter in extra flag',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--description=%LOG_HTTP_VAR%'],
+        },
+        forbiddenFragment: 'LOG_HTTP_VAR',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'authToken with & command separator metacharacter in --labels',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--labels=env=prod&--log-http'],
+        },
+        forbiddenFragment: 'env=prod',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'authToken with ^:^ custom delimiter on --labels',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--labels=^:^env=prod:team=core'],
+        },
+        forbiddenFragment: 'env=prod',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label:
+          'inline ADK_AUTH_TOKEN with ^:^ custom delimiter on sibling --update-env-vars',
+        overrides: {
+          allowUnauthenticated: undefined,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--update-env-vars=^:^FOO=a,b',
+          ],
+        },
+        forbiddenFragment: 'FOO=a',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label:
+          'sticky cleared inline ADK_AUTH_TOKEN with | pipe metacharacter in extra flag',
+        overrides: {
+          allowUnauthenticated: true,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--clear-env-vars',
+            '--update-env-vars=FOO=a|b',
+          ],
+        },
+        forbiddenFragment: 'FOO=a',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'a2aAuthToken with quote metacharacter in extra flag',
+        overrides: {
+          a2a: true,
+          a2aAuthToken: 'inline-a2a-tok',
+          extraGcloudArgs: ['--description="quoted"'],
+        },
+        forbiddenFragment: 'quoted',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+      {
+        label: 'authToken with redirection metacharacter in extra flag',
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--description=a>b'],
+        },
+        forbiddenFragment: 'a>b',
+        expectedReason: /Windows cmd\.exe metacharacters/,
+      },
+    ])(
+      'rejects $label on win32 without echoing arguments',
+      async ({overrides, forbiddenFragment, expectedReason}) => {
+        const originalPlatform = process.platform;
+        Object.defineProperty(process, 'platform', {
+          value: 'win32',
+          configurable: true,
+        });
+        try {
+          let errorMessage = '';
+          try {
+            await deployToCloudRun({
+              ...defaultOptions,
+              tempFolder: undefined,
+              ...overrides,
+            });
+          } catch (error: unknown) {
+            if (error instanceof Error) {
+              errorMessage = error.message;
+            }
+          }
+
+          expect(errorMessage).toContain('Invalid extra gcloud arguments');
+          expect(errorMessage).toMatch(expectedReason);
+          expect(errorMessage).not.toContain(forbiddenFragment);
+          expect(createTempDir).not.toHaveBeenCalled();
+          expect(spawnMock).not.toHaveBeenCalled();
+        } finally {
+          Object.defineProperty(process, 'platform', {
+            value: originalPlatform,
+            configurable: true,
+          });
+        }
+      },
+    );
+
+    it.each([
+      {
+        label: 'win32 with authToken and safe extraGcloudArgs',
+        platform: 'win32' as const,
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: ['--labels=env=prod,team=core', '--memory=1Gi'],
+        },
+      },
+      {
+        label:
+          'win32 without inline tokens when extraGcloudArgs contains whitespace and ^:^ delimiters',
+        platform: 'win32' as const,
+        overrides: {
+          allowUnauthenticated: undefined,
+          authTokenSecret: 'my-secret:latest',
+          extraGcloudArgs: [
+            '--description=hello world',
+            '--labels=^:^env=prod:team=core',
+            '--update-env-vars=^:^FOO=a,b',
+          ],
+        },
+      },
+      {
+        label:
+          'linux with inline authToken when extraGcloudArgs contains whitespace and ^:^ labels delimiter',
+        platform: 'linux' as const,
+        overrides: {
+          allowUnauthenticated: undefined,
+          authToken: 'inline-tok',
+          extraGcloudArgs: [
+            '--description=hello world',
+            '--labels=^:^env=prod:team=core',
+          ],
+        },
+      },
+      {
+        label:
+          'linux with inline ADK_AUTH_TOKEN and ^:^ custom delimiter on sibling --update-env-vars',
+        platform: 'linux' as const,
+        overrides: {
+          allowUnauthenticated: undefined,
+          extraGcloudArgs: [
+            '--set-env-vars=ADK_AUTH_TOKEN=inline-ext-tok',
+            '--update-env-vars=^:^FOO=a,b',
+          ],
+        },
+      },
+    ])('allows $label', async ({platform, overrides}) => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, 'platform', {
+        value: platform,
+        configurable: true,
+      });
+      try {
+        await deployToCloudRun({
+          ...defaultOptions,
+          ...overrides,
+        });
+
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+      } finally {
+        Object.defineProperty(process, 'platform', {
+          value: originalPlatform,
+          configurable: true,
+        });
+      }
+    });
   });
 
   describe('extra gcloud arguments and label merging', () => {
@@ -2023,5 +2702,67 @@ describe('deployToCloudRun', () => {
         expect(spawnMock).not.toHaveBeenCalled();
       },
     );
+  });
+
+  describe('tempFolder safety guard', () => {
+    it.each([
+      {
+        label: 'current working directory',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: process.cwd(),
+      },
+      {
+        label: 'agentDir when agentPath is a file',
+        agentPath: '/workspace/agents/agent.ts',
+        isAgentFile: true,
+        tempFolder: '/workspace/agents',
+      },
+      {
+        label: 'empty string resolving to cwd',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: '',
+      },
+    ])(
+      'rejects unsafe --temp_folder ($label) before AgentLoader or fs.rm',
+      async ({agentPath, isAgentFile, tempFolder}) => {
+        (isFile as Mock).mockResolvedValue(isAgentFile);
+        (isFolderExists as Mock).mockResolvedValue(true);
+
+        await expect(
+          deployToCloudRun({
+            ...defaultOptions,
+            agentPath,
+            appName: 'my-agent',
+            tempFolder,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(isFolderExists).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts a normal staging directory inside os.tmpdir()', async () => {
+      const tempFolder = path.join(os.tmpdir(), 'adk-cr-safe-staging');
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await deployToCloudRun({
+        ...defaultOptions,
+        agentPath: '/workspace/agents/my-agent',
+        appName: 'my-agent',
+        tempFolder,
+      });
+
+      expect(spawnMock).toHaveBeenCalledTimes(1);
+      expect(fs.rm).toHaveBeenCalledWith(tempFolder, {
+        recursive: true,
+        force: true,
+      });
+    });
   });
 });

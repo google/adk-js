@@ -16,6 +16,7 @@ import {
   FunctionTool,
   InMemoryCredentialService,
   InMemorySessionService,
+  InputValidationError,
   INTERNAL_METADATA_PREFIX,
   isApp,
   LlmAgent,
@@ -1104,6 +1105,78 @@ describe('cli_run', () => {
       expect.anything(),
     );
   });
+
+  it.each([
+    '../escape',
+    'sub/dir',
+    'sub\\dir',
+    '..',
+    '.',
+    'C:evil',
+    'bad\x00id',
+    '',
+  ])(
+    'fails fast on invalid sessionId %j from options when saveSession is enabled',
+    async (sessionId) => {
+      const mockSessionService = createMockSessionService();
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        saveSession: true,
+        sessionId,
+        sessionService: mockSessionService,
+      });
+
+      expect(AgentFile).not.toHaveBeenCalled();
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+      expect(readline.createInterface).not.toHaveBeenCalled();
+      expect(mockRl.question).not.toHaveBeenCalled();
+      expect(mockSessionService.getSession).not.toHaveBeenCalled();
+      expect(saveToFile).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.any(InputValidationError));
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it('ignores sessionId when saveSession is not enabled', async () => {
+    await runAgent({
+      agentPath: 'agent.ts',
+      saveSession: false,
+      sessionId: '../unused',
+      sessionService: createMockSessionService(),
+    });
+
+    expect(AgentFile).toHaveBeenCalled();
+    expect(saveToFile).not.toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it.each(['../../escape', ''])(
+    'rejects invalid prompted sessionId %j before saving the session',
+    async (promptedSessionId) => {
+      (mockRl.question as Mock)
+        .mockImplementationOnce((_prompt: string, cb: (a: string) => void) =>
+          cb('exit'),
+        )
+        .mockImplementationOnce((_prompt: string, cb: (a: string) => void) =>
+          cb(promptedSessionId),
+        );
+      const mockSessionService = createMockSessionService();
+
+      await runAgent({
+        agentPath: 'agent.ts',
+        saveSession: true,
+        sessionService: mockSessionService,
+      });
+
+      expect(mockSessionService.getSession).not.toHaveBeenCalled();
+      expect(saveToFile).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledWith(expect.any(InputValidationError));
+      expect(process.exitCode).toBe(1);
+      expect(mockRl.close as Mock).toHaveBeenCalledTimes(1);
+    },
+  );
 
   /**
    * An interrupt has no `text` part, so without explicit rendering the REPL

@@ -25,6 +25,7 @@ import {version} from '../../version.js';
 import {
   assertSafeDockerfileToken,
   assertSafeNpmVersion,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   type BaseDeployOptions,
   copyAgentFiles,
@@ -583,6 +584,14 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
         'so any caller that can reach the service can invoke the agent and ' +
         'its tools.',
     );
+  }
+
+  if (options.tempFolder !== undefined) {
+    await assertSafeTempFolder({
+      tempFolder: options.tempFolder,
+      agentDir,
+      agentPath: normalizedAgentPath,
+    });
   }
 
   logger.info('Starting deployment to GKE...');
