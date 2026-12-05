@@ -16,6 +16,7 @@ import {
   PluginManager,
   SequentialAgent,
   createEvent,
+  createResumabilityConfig,
   createSession,
   isParallelAgent,
 } from '@google/adk';
@@ -1303,5 +1304,127 @@ describe('ParallelAgent cooperative cancellation and stream cleanup', () => {
       expect(infiniteFinalized).toBe(true);
       expect(unhandled).toEqual([]);
     });
+  });
+
+  it('returns immediately when subAgents is empty and lets sibling branches finish when another branch pauses', async () => {
+    const emptyParallel = new ParallelAgent({
+      name: 'emptyParallel',
+      subAgents: [],
+    });
+    const emptyCtx = new InvocationContext({
+      invocationId: 'inv-parallel-empty',
+      agent: emptyParallel,
+      session: createSession({id: 'sess-parallel-empty', appName: 'test-app'}),
+      pluginManager: new PluginManager(),
+    });
+
+    const emptyEvents: Event[] = [];
+    for await (const event of emptyParallel.runAsync(emptyCtx)) {
+      emptyEvents.push(event);
+    }
+    expect(emptyEvents).toHaveLength(0);
+
+    class BranchAgent extends BaseAgent {
+      constructor(
+        name: string,
+        private readonly emitEvent: (ctx: InvocationContext) => Event,
+      ) {
+        super({name});
+      }
+
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield this.emitEvent(ctx);
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const parallelWithPause = new ParallelAgent({
+      name: 'parallelWithPause',
+      subAgents: [
+        new BranchAgent('pausingBranch', (ctx) =>
+          createEvent({
+            invocationId: ctx.invocationId,
+            author: 'pausingBranch',
+            branch: ctx.branch,
+            longRunningToolIds: ['lro-par-1'],
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'lro-par-1',
+                    name: 'pauseBranchTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+        ),
+        new BranchAgent('completingBranch', (ctx) =>
+          createEvent({
+            invocationId: ctx.invocationId,
+            author: 'completingBranch',
+            branch: ctx.branch,
+            content: {role: 'model', parts: [{text: 'sibling finished'}]},
+          }),
+        ),
+      ],
+    });
+
+    let downstreamRan = false;
+    const seqParent = new SequentialAgent({
+      name: 'seqAfterParallel',
+      subAgents: [
+        parallelWithPause,
+        new (class extends BaseAgent {
+          protected override async *runAsyncImpl(
+            branchCtx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            downstreamRan = true;
+            yield createEvent({
+              invocationId: branchCtx.invocationId,
+              author: 'downstreamAfterParallel',
+              content: {role: 'model', parts: [{text: 'should not run'}]},
+            });
+          }
+          protected override async *runLiveImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {
+            yield* [];
+          }
+        })({name: 'downstreamAfterParallel'}),
+      ],
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-parallel-pause',
+      agent: seqParent,
+      session: createSession({id: 'sess-parallel-pause', appName: 'test-app'}),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of seqParent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events.map((e) => e.author).sort()).toEqual([
+      'completingBranch',
+      'pausingBranch',
+    ]);
+    expect(downstreamRan).toBe(false);
   });
 });

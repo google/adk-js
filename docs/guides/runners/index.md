@@ -192,6 +192,12 @@ agent runs, the runner reads the session and picks, in order:
 The same logic is exported as `determineAgentForResumption` and
 `isRoutableLlmAgent`, for a caller that needs to predict the choice.
 
+When `resumabilityConfig.isResumable` is `true`, `SequentialAgent` and
+`LoopAgent` pause on unresolved long-running function calls. On the resumed
+turn, `determineAgentForResumption` routes directly to the paused sub-agent
+without resuming remaining `SequentialAgent` or `LoopAgent` siblings until
+orchestrator checkpointing is wired.
+
 ### Archiving a finished conversation
 
 The runner has no archiving method of its own. Hand the finished session to the
@@ -261,13 +267,14 @@ and what survives the call.
 
 `artifactService` is what makes a binary part of a message storable. A
 `BaseArtifactService` is wrapped per run so the agent sees it scoped to the
-current app, user and session. With `runConfig.saveInputBlobsAsArtifacts` set
-(it defaults to `false`), each `inlineData` part of the incoming message is
-saved under its `displayName`, or `artifact_<invocationId>_<index>` when it has
-none, and replaced in the stored message by the text
-`[Uploaded Artifact: "<name>"]`. When the saved version has a `gs:`, `http:` or
-`https:` canonical URI, a `fileData` part pointing at it is added as well. A
-part that fails to save is logged and kept inline.
+current app, user and session. Prefer registering `SaveFilesAsArtifactsPlugin`
+over setting `runConfig.saveInputBlobsAsArtifacts` (now deprecated; default
+`false`): each `inlineData` part of the incoming message is saved under its
+`displayName` (or `artifact_<invocationId>_<index>` when unset) and replaced in
+the stored message by `[Uploaded Artifact: "<name>"]`, with an optional
+`fileData` part when a `gs:`, `http:`, or `https:` canonical URI exists. A part
+that fails to save is logged and kept inline. Both `runAsync` and `runLive`
+forward `resumabilityConfig` onto the `InvocationContext`.
 
 `memoryService` is passed to the invocation context, so a memory tool the agent
 calls searches the same store you archive a finished session to with

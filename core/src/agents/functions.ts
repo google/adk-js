@@ -41,6 +41,7 @@ import {Aclosing} from '../utils/context_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {Task} from '../utils/task.js';
+import {hasNodeToolBrand} from '../workflow/nodes/node_tool_symbol.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
 import {Context} from './context.js';
 import {
@@ -741,6 +742,10 @@ async function executeSingleFunctionCall({
       });
     }
     return null;
+  }
+
+  if (hasNodeToolBrand(tool) && toolContext.functionCallId) {
+    invocationContext.markCompletedNodeToolCall?.(toolContext.functionCallId);
   }
 
   return createEvent({

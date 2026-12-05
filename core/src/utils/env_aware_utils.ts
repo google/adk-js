@@ -207,6 +207,18 @@ export function base64DecodeToBytes(data: string): Uint8Array {
 }
 
 /**
+ * Returns the number of decoded bytes represented by the given base64 string.
+ * Padding (`=`) and whitespace are ignored.
+ *
+ * @param data The base64-encoded string.
+ * @return The byte length of the decoded payload.
+ */
+export function base64ByteLength(data: string): number {
+  const digits = data.replace(/[=\s]/g, '').length;
+  return Math.floor((digits * 3) / 4);
+}
+
+/**
  * Checks if the given string is base64-encoded.
  *
  * @param data The string to check.

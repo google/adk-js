@@ -153,6 +153,30 @@ A callback can also change its input in place, for example add text to `llmReque
 
 Build a verdict with `toolResultClassification({status: 'ERROR' | 'OK', errorMessage?: string | null})`. Returning `'ERROR'` logs the call as `TOOL ERROR`, returning `'OK'` logs it as `TOOL COMPLETED` (overriding the built-in MCP `isError` check), and returning `null` or `undefined` leaves the result to the built-in rules.
 
+### `ContextFilterPluginOptions`
+
+`new ContextFilterPlugin(options?)` trims `llmRequest.contents` in `beforeModelCallback` before requests reach the model:
+
+| Option                | Type                              | Default                   | Description                                                                                                                                    |
+| :-------------------- | :-------------------------------- | :------------------------ | :--------------------------------------------------------------------------------------------------------------------------------------------- |
+| `numInvocationsToKeep`| `number`                          | `undefined`               | Maximum recent user-started invocations to retain before trimming. Consecutive non-tool user messages count as one invocation.                 |
+| `removeAmount`        | `number`                          | `1`                       | Number of invocations removed at once when the retained history reaches `numInvocationsToKeep + removeAmount`. Must be an integer `>= 1`.      |
+| `customFilter`        | `(contents: Content[]) => Content[]` | `undefined`            | Custom filter function run after `numInvocationsToKeep` trimming.                                                                              |
+| `name`                | `string`                          | `'context_filter_plugin'` | The name of the plugin instance.                                                                                                               |
+
+When `numInvocationsToKeep` trims history, `ContextFilterPlugin` preserves transient framework-injected user instructions immediately preceding the kept turn, static instruction prefixes at the front of `contents`, and `functionCall` entries paired with any kept `functionResponse`.
+
+### `SaveFilesAsArtifactsPluginOptions`
+
+`new SaveFilesAsArtifactsPlugin(options?)` saves `inlineData` parts in incoming user messages to `artifactService` during `onUserMessageCallback` and flushes their version deltas in `beforeAgentCallback`:
+
+| Option                | Type      | Default                          | Description                                                                                                                   |
+| :-------------------- | :-------- | :------------------------------- | :----------------------------------------------------------------------------------------------------------------------------- |
+| `attachFileReference` | `boolean` | `true`                           | Attaches a `fileData` part when the saved artifact version exposes a `gs:`, `http:`, or `https:` `canonicalUri`.               |
+| `name`                | `string`  | `'save_files_as_artifacts_plugin'` | The name of the plugin instance.                                                                                            |
+
+Inline payloads larger than 20 MB are rejected with an `[Upload Error: ...]` text part instead of being saved, while saved parts are replaced by `[Uploaded Artifact: "<name>"]` using `inlineData.displayName` (or `artifact_<invocationId>_<index>` when unset).
+
 ## Advanced applications
 
 ### Registering plugins on an `App`
@@ -230,8 +254,10 @@ countCall('beforeToolCallback');
 
 - `LoggingPlugin` (`LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`) - Logs the user message, the agent runs, the model requests and responses (including `finishReason`), the tool calls and tool result errors, and the events (including workflow `nodeInfo` paths, outputs and node errors).
 - `DebugLoggingPlugin` - Records the same interactions in detail for each invocation. It is in the Node.js entry point only.
+- `ContextFilterPlugin` (`ContextFilterPluginOptions`) - Trims `llmRequest.contents` to the most recent `numInvocationsToKeep` user invocations (evicting in batches of `removeAmount`) and/or applies a `customFilter`, while preserving paired `functionCall`/`functionResponse` entries and framework-injected instruction contents.
 - `GlobalInstructionPlugin` - Adds one instruction to the model requests of every agent.
 - `ReflectAndRetryToolPlugin` and `ReflectAndRetryModelPlugin` - Make the model reflect on a failed tool call or a failed model response and try again, up to a limit.
+- `SaveFilesAsArtifactsPlugin` (`SaveFilesAsArtifactsPluginOptions`) - Replaces incoming `inlineData` attachments in user messages with saved session artifacts (`[Uploaded Artifact: "<name>"]`), optionally attaches `canonicalUri` `fileData` references, enforces the 20 MB inline limit, and records `actions.artifactDelta` on agent start.
 - `SecurityPlugin` - Checks each tool call against a policy engine.
 - `ToolCallIntegrityPlugin` - Stamps function calls and rejects a function call in the session that fails its integrity check.
 
