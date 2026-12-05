@@ -52,6 +52,9 @@ export interface RunConfig {
 
   /**
    * Whether or not to save the input blobs as artifacts.
+   *
+   * @deprecated Use {@link SaveFilesAsArtifactsPlugin} instead for better
+   * control and flexibility.
    */
   saveInputBlobsAsArtifacts?: boolean;
 
