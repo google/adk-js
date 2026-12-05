@@ -46,8 +46,9 @@ describe('MCPTool', () => {
     } as unknown as Client;
 
     const mockSessionManager = {
-      createSession: vi.fn().mockResolvedValue(mockClient),
-      closeSession: vi.fn().mockResolvedValue(undefined),
+      acquireSession: vi.fn().mockResolvedValue(mockClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
       getRequestOptions: vi.fn((signal?: AbortSignal) =>
         signal ? {signal} : {},
       ),
@@ -67,11 +68,14 @@ describe('MCPTool', () => {
 
     await tool.runAsync({args: {}, toolContext});
 
+    expect(mockSessionManager.acquireSession).toHaveBeenCalledWith(undefined);
     expect(mockClient.callTool).toHaveBeenCalledWith(
       {name: 'test-tool', arguments: {}},
       undefined,
       {signal: signal},
     );
+    expect(mockSessionManager.evictSession).not.toHaveBeenCalled();
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledWith(mockClient);
   });
 
   it('uses originalName for callTool when provided', async () => {
@@ -87,8 +91,9 @@ describe('MCPTool', () => {
     } as unknown as Client;
 
     const mockSessionManager = {
-      createSession: vi.fn().mockResolvedValue(mockClient),
-      closeSession: vi.fn().mockResolvedValue(undefined),
+      acquireSession: vi.fn().mockResolvedValue(mockClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
       getRequestOptions: vi.fn((signal?: AbortSignal) =>
         signal ? {signal} : {},
       ),
@@ -115,6 +120,48 @@ describe('MCPTool', () => {
     );
   });
 
+  it('reuses the shared session across sequential runAsync calls', async () => {
+    const mockTool: Tool = {
+      name: 'stateful-tool',
+      description: 'Stateful tool',
+      inputSchema: {type: 'object', properties: {}},
+    };
+
+    const mockClient = {
+      callTool: vi
+        .fn()
+        .mockResolvedValueOnce({content: [{type: 'text', text: 'step-1'}]})
+        .mockResolvedValueOnce({content: [{type: 'text', text: 'step-2'}]}),
+    } as unknown as Client;
+
+    const mockSessionManager = {
+      acquireSession: vi.fn().mockResolvedValue(mockClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
+      getRequestOptions: vi.fn((signal?: AbortSignal) =>
+        signal ? {signal} : {},
+      ),
+    } as unknown as MCPSessionManager;
+
+    const tool = new MCPTool(mockTool, mockSessionManager);
+    const toolContext = new Context({
+      invocationContext: {
+        abortSignal: new AbortController().signal,
+        session: {state: {}},
+      } as unknown as InvocationContext,
+    });
+
+    const first = await tool.runAsync({args: {step: 1}, toolContext});
+    const second = await tool.runAsync({args: {step: 2}, toolContext});
+
+    expect(first).toEqual({content: [{type: 'text', text: 'step-1'}]});
+    expect(second).toEqual({content: [{type: 'text', text: 'step-2'}]});
+    expect(mockSessionManager.acquireSession).toHaveBeenCalledTimes(2);
+    expect(mockClient.callTool).toHaveBeenCalledTimes(2);
+    expect(mockSessionManager.evictSession).not.toHaveBeenCalled();
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledTimes(2);
+  });
+
   it('respects abort signal when callTool rejects', async () => {
     const mockTool: Tool = {
       name: 'test-tool',
@@ -132,8 +179,9 @@ describe('MCPTool', () => {
     } as unknown as Client;
 
     const mockSessionManager = {
-      createSession: vi.fn().mockResolvedValue(mockClient),
-      closeSession: vi.fn().mockResolvedValue(undefined),
+      acquireSession: vi.fn().mockResolvedValue(mockClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
       getRequestOptions: vi.fn((signal?: AbortSignal) =>
         signal ? {signal} : {},
       ),
@@ -155,9 +203,10 @@ describe('MCPTool', () => {
     await expect(tool.runAsync({args: {}, toolContext})).rejects.toThrow(
       'Aborted',
     );
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledWith(mockClient);
   });
 
-  it('closes session even when callTool throws an error', async () => {
+  it('keeps the shared session open when callTool throws a regular error', async () => {
     const mockTool: Tool = {
       name: 'test-tool',
       description: 'A test tool',
@@ -169,8 +218,9 @@ describe('MCPTool', () => {
     } as unknown as Client;
 
     const mockSessionManager = {
-      createSession: vi.fn().mockResolvedValue(mockClient),
-      closeSession: vi.fn().mockResolvedValue(undefined),
+      acquireSession: vi.fn().mockResolvedValue(mockClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
       getRequestOptions: vi.fn((signal?: AbortSignal) =>
         signal ? {signal} : {},
       ),
@@ -189,8 +239,144 @@ describe('MCPTool', () => {
       'Call failed',
     );
 
-    // Assert that closeSession was still called despite the error
-    expect(mockSessionManager.closeSession).toHaveBeenCalledWith(mockClient);
+    expect(mockSessionManager.evictSession).not.toHaveBeenCalled();
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledWith(mockClient);
+  });
+
+  it('evicts the stale session and logs when eviction fails on a disconnected session error', async () => {
+    const mockTool: Tool = {
+      name: 'test-tool',
+      description: 'A test tool',
+      inputSchema: {type: 'object', properties: {}},
+    };
+
+    const disconnectedError = Object.assign(
+      new Error('MCP error -32000: Connection closed'),
+      {code: -32000},
+    );
+    const mockClient = {
+      callTool: vi.fn().mockRejectedValue(disconnectedError),
+    } as unknown as Client;
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const mockSessionManager = {
+      acquireSession: vi.fn().mockResolvedValue(mockClient),
+      evictSession: vi.fn().mockRejectedValue(new Error('already closed')),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
+      getRequestOptions: vi.fn((signal?: AbortSignal) =>
+        signal ? {signal} : {},
+      ),
+    } as unknown as MCPSessionManager;
+
+    const tool = new MCPTool(mockTool, mockSessionManager);
+    const toolContext = new Context({
+      invocationContext: {
+        abortSignal: new AbortController().signal,
+        session: {state: {}},
+      } as unknown as InvocationContext,
+    });
+
+    await expect(tool.runAsync({args: {}, toolContext})).rejects.toBe(
+      disconnectedError,
+    );
+    expect(mockSessionManager.evictSession).toHaveBeenCalledWith(mockClient);
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledWith(mockClient);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('already closed'),
+    );
+    warnSpy.mockRestore();
+  });
+
+  it('retries once on a fresh session when callTool throws a session-terminated error', async () => {
+    const mockTool: Tool = {
+      name: 'test-tool',
+      description: 'A test tool',
+      inputSchema: {type: 'object', properties: {}},
+    };
+
+    const expiredError = Object.assign(new Error('Session not found'), {
+      code: 404,
+    });
+    const staleClient = {
+      callTool: vi.fn().mockRejectedValue(expiredError),
+    } as unknown as Client;
+    const freshClient = {
+      callTool: vi
+        .fn()
+        .mockResolvedValue({content: [{type: 'text', text: 'recovered'}]}),
+    } as unknown as Client;
+
+    const mockSessionManager = {
+      acquireSession: vi
+        .fn()
+        .mockResolvedValueOnce(staleClient)
+        .mockResolvedValueOnce(freshClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
+      getRequestOptions: vi.fn((signal?: AbortSignal) =>
+        signal ? {signal} : {},
+      ),
+    } as unknown as MCPSessionManager;
+
+    const tool = new MCPTool(mockTool, mockSessionManager);
+    const toolContext = new Context({
+      invocationContext: {
+        abortSignal: new AbortController().signal,
+        session: {state: {}},
+      } as unknown as InvocationContext,
+    });
+
+    const result = await tool.runAsync({args: {x: 1}, toolContext});
+    expect(result).toEqual({content: [{type: 'text', text: 'recovered'}]});
+    expect(mockSessionManager.evictSession).toHaveBeenCalledOnce();
+    expect(mockSessionManager.evictSession).toHaveBeenCalledWith(staleClient);
+    expect(mockSessionManager.acquireSession).toHaveBeenCalledTimes(2);
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledTimes(2);
+    expect(freshClient.callTool).toHaveBeenCalledOnce();
+  });
+
+  it('does not retry a session-terminated error when abortSignal is already aborted', async () => {
+    const mockTool: Tool = {
+      name: 'test-tool',
+      description: 'A test tool',
+      inputSchema: {type: 'object', properties: {}},
+    };
+
+    const controller = new AbortController();
+    const expiredError = Object.assign(new Error('Session not found'), {
+      code: 404,
+    });
+    const staleClient = {
+      callTool: vi.fn().mockImplementation(async () => {
+        controller.abort();
+        throw expiredError;
+      }),
+    } as unknown as Client;
+
+    const mockSessionManager = {
+      acquireSession: vi.fn().mockResolvedValue(staleClient),
+      evictSession: vi.fn().mockResolvedValue(undefined),
+      releaseSession: vi.fn().mockResolvedValue(undefined),
+      getRequestOptions: vi.fn((signal?: AbortSignal) =>
+        signal ? {signal} : {},
+      ),
+    } as unknown as MCPSessionManager;
+
+    const tool = new MCPTool(mockTool, mockSessionManager);
+    const toolContext = new Context({
+      invocationContext: {
+        abortSignal: controller.signal,
+        session: {state: {}},
+      } as unknown as InvocationContext,
+    });
+
+    await expect(tool.runAsync({args: {x: 1}, toolContext})).rejects.toBe(
+      expiredError,
+    );
+    expect(mockSessionManager.evictSession).toHaveBeenCalledOnce();
+    expect(mockSessionManager.evictSession).toHaveBeenCalledWith(staleClient);
+    expect(mockSessionManager.acquireSession).toHaveBeenCalledTimes(1);
+    expect(mockSessionManager.releaseSession).toHaveBeenCalledTimes(1);
   });
 
   it('passes stdio timeout and abort signal from sessionManager.getRequestOptions to callTool', async () => {
@@ -228,6 +414,7 @@ describe('MCPTool', () => {
       undefined,
       {signal: controller.signal, timeout: 8000},
     );
+    await sessionManager.close();
   });
 
   describe('initialization and declaration', () => {
@@ -375,8 +562,9 @@ describe('MCPTool', () => {
         close: vi.fn().mockResolvedValue(undefined),
       };
       const sessionManager = {
-        createSession: vi.fn().mockResolvedValue(client),
-        closeSession: vi.fn().mockResolvedValue(undefined),
+        acquireSession: vi.fn().mockResolvedValue(client),
+        evictSession: vi.fn().mockResolvedValue(undefined),
+        releaseSession: vi.fn().mockResolvedValue(undefined),
         getRequestOptions: vi.fn(() => ({})),
       };
       return {
@@ -423,19 +611,20 @@ describe('MCPTool', () => {
       vi.restoreAllMocks();
     });
 
-    it('opens the session without headers when the tool has no authConfig', async () => {
+    it('acquires the shared session without headers when the tool has no authConfig', async () => {
       const {client, sessionManager, mcpSessionManager} = createMocks();
       const tool = new MCPTool({mcpTool: authTool, mcpSessionManager});
 
       await tool.runAsync({args: {q: 'x'}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith(undefined);
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith(undefined);
       expect(client.callTool).toHaveBeenCalledWith(
         {name: 'auth-tool', arguments: {q: 'x'}},
         undefined,
         {},
       );
-      expect(sessionManager.closeSession).toHaveBeenCalledWith(client);
+      expect(sessionManager.evictSession).not.toHaveBeenCalled();
+      expect(sessionManager.releaseSession).toHaveBeenCalledWith(client);
     });
 
     it('requests a credential and opens no session when none is available', async () => {
@@ -453,7 +642,7 @@ describe('MCPTool', () => {
       expect(isBaseTool(tool)).toBe(true);
       expect(result).toBe('Pending User Authorization.');
       expect(requestedCredentialKey(toolContext)).toBe('mcp-oauth2-key');
-      expect(sessionManager.createSession).not.toHaveBeenCalled();
+      expect(sessionManager.acquireSession).not.toHaveBeenCalled();
     });
 
     it('sends a stored OAuth2 access token as a Bearer header', async () => {
@@ -479,7 +668,7 @@ describe('MCPTool', () => {
       await tool.runAsync({args: {q: 'x'}, toolContext});
 
       expect(requestedCredentialKey(toolContext)).toBeUndefined();
-      expect(sessionManager.createSession).toHaveBeenCalledWith({
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith({
         Authorization: 'Bearer oauth-token',
       });
       expect(client.callTool).toHaveBeenCalledWith(
@@ -509,7 +698,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith(undefined);
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith(undefined);
     });
 
     it.each([
@@ -544,7 +733,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith(expected);
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith(expected);
     });
 
     it('sends no header for basic auth without a password', async () => {
@@ -560,7 +749,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith(undefined);
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith(undefined);
     });
 
     it('sends only the additionalHeaders of an HTTP credential with no credentials field', async () => {
@@ -581,7 +770,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith({
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith({
         'X-Tenant': 't-1',
       });
     });
@@ -603,7 +792,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith({
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith({
         'Authorization': 'Bearer bearer-token',
         'X-Tenant': 'tenant-1',
       });
@@ -626,7 +815,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith({
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith({
         authorization: 'Custom override',
       });
     });
@@ -645,7 +834,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith({
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith({
         'X-Custom-Key': 'api-key-1',
       });
     });
@@ -667,7 +856,7 @@ describe('MCPTool', () => {
       ).rejects.toThrow(
         "MCPTool only supports header-based API key authentication. Configured location: 'query'.",
       );
-      expect(sessionManager.createSession).not.toHaveBeenCalled();
+      expect(sessionManager.acquireSession).not.toHaveBeenCalled();
     });
 
     it('rejects an API key sent in a cookie and opens no session', async () => {
@@ -687,7 +876,7 @@ describe('MCPTool', () => {
       ).rejects.toThrow(
         "MCPTool only supports header-based API key authentication. Configured location: 'cookie'.",
       );
-      expect(sessionManager.createSession).not.toHaveBeenCalled();
+      expect(sessionManager.acquireSession).not.toHaveBeenCalled();
     });
 
     it('rejects an apiKey scheme with a blank header name and opens no session', async () => {
@@ -707,7 +896,7 @@ describe('MCPTool', () => {
       ).rejects.toThrow(
         'MCPTool needs a header name in the apiKey auth scheme to send an API key credential.',
       );
-      expect(sessionManager.createSession).not.toHaveBeenCalled();
+      expect(sessionManager.acquireSession).not.toHaveBeenCalled();
     });
 
     it('rejects an API key credential without an apiKey scheme', async () => {
@@ -723,7 +912,7 @@ describe('MCPTool', () => {
       ).rejects.toThrow(
         "MCPTool needs an apiKey auth scheme to send an API key credential, but the auth scheme type is 'http'.",
       );
-      expect(sessionManager.createSession).not.toHaveBeenCalled();
+      expect(sessionManager.acquireSession).not.toHaveBeenCalled();
     });
 
     it('warns and sends no header for a service account credential', async () => {
@@ -752,7 +941,7 @@ describe('MCPTool', () => {
 
       await tool.runAsync({args: {}, toolContext: createToolContext()});
 
-      expect(sessionManager.createSession).toHaveBeenCalledWith(undefined);
+      expect(sessionManager.acquireSession).toHaveBeenCalledWith(undefined);
       expect(warnSpy).toHaveBeenCalledWith(
         'Service account credentials should be exchanged before MCP session creation.',
       );
@@ -771,7 +960,7 @@ describe('MCPTool', () => {
         await tool.runAsync({args: {}, toolContext: createToolContext()});
 
         expect(isBaseAuthenticatedTool(tool)).toBe(true);
-        expect(sessionManager.createSession).toHaveBeenCalledWith({
+        expect(sessionManager.acquireSession).toHaveBeenCalledWith({
           'X-Custom-Key': 'api-key-1',
         });
       });
