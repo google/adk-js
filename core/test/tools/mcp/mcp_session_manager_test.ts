@@ -909,4 +909,136 @@ describe('MCPSessionManager', () => {
       );
     });
   });
+
+  describe('connect failure cleanup', () => {
+    it.each([
+      {
+        name: 'stdio',
+        params: {
+          type: 'StdioConnectionParams',
+          serverParams: {command: 'test-command'},
+        } satisfies MCPConnectionParams,
+        transportCtor: StdioClientTransport,
+      },
+      {
+        name: 'streamable HTTP',
+        params: {
+          type: 'StreamableHTTPConnectionParams',
+          url: 'http://test-url',
+        } satisfies MCPConnectionParams,
+        transportCtor: StreamableHTTPClientTransport,
+      },
+      {
+        name: 'SSE',
+        params: {
+          type: 'SseConnectionParams',
+          url: 'http://test-url',
+        } satisfies MCPConnectionParams,
+        transportCtor: SSEClientTransport,
+      },
+    ])(
+      'closes client and $name transport when client.connect rejects',
+      async ({params, transportCtor}) => {
+        const transportClose = vi.fn().mockResolvedValue(undefined);
+        const clientClose = vi.fn().mockResolvedValue(undefined);
+        vi.mocked(transportCtor).mockImplementationOnce(function () {
+          return {close: transportClose};
+        } as never);
+        vi.mocked(Client).mockImplementationOnce(function () {
+          return {
+            connect: vi.fn().mockRejectedValue(new Error('connect failed')),
+            close: clientClose,
+          };
+        } as never);
+
+        const manager = new MCPSessionManager(params);
+
+        await expect(manager.createSession()).rejects.toThrow(
+          'Failed to create MCP session: connect failed',
+        );
+        expect(clientClose).toHaveBeenCalledTimes(1);
+        expect(transportClose).toHaveBeenCalledTimes(1);
+        expect(manager.getActiveSessions()).toEqual([]);
+      },
+    );
+
+    it('preserves the original connect error when cleanup close rejects', async () => {
+      const transportClose = vi
+        .fn()
+        .mockRejectedValue(new Error('transport close failed'));
+      const clientClose = vi
+        .fn()
+        .mockRejectedValue(new Error('client close failed'));
+      vi.mocked(StdioClientTransport).mockImplementationOnce(function () {
+        return {close: transportClose};
+      } as never);
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockRejectedValue(new Error('handshake timed out')),
+          close: clientClose,
+        };
+      } as never);
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      await expect(manager.createSession()).rejects.toThrow(
+        'Failed to create MCP session: handshake timed out',
+      );
+      expect(clientClose).toHaveBeenCalledTimes(1);
+      expect(transportClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for an in-flight background close started during connect before rejecting', async () => {
+      let resolveClose!: () => void;
+      const closeInFlight = new Promise<void>((resolve) => {
+        resolveClose = resolve;
+      });
+      let closeFinished = false;
+      const clientClose = vi.fn().mockImplementation(() =>
+        closeInFlight.then(() => {
+          closeFinished = true;
+        }),
+      );
+      vi.mocked(StdioClientTransport).mockImplementationOnce(function () {
+        return {close: vi.fn().mockResolvedValue(undefined)};
+      } as never);
+      vi.mocked(Client).mockImplementationOnce(function () {
+        const mockClient = {
+          connect: vi.fn().mockImplementation(async () => {
+            // Simulate MCP SDK's `void this.close()` before rethrowing.
+            void mockClient.close();
+            throw new Error('handshake timed out');
+          }),
+          close: clientClose,
+        };
+        return mockClient;
+      } as never);
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      let settled = false;
+      const sessionPromise = manager.createSession().catch((err) => {
+        settled = true;
+        throw err;
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      expect(closeFinished).toBe(false);
+
+      resolveClose();
+      await expect(sessionPromise).rejects.toThrow(
+        'Failed to create MCP session: handshake timed out',
+      );
+      expect(closeFinished).toBe(true);
+      expect(clientClose).toHaveBeenCalledTimes(1);
+    });
+  });
 });

@@ -9,6 +9,7 @@ import type {SSEClientTransportOptions} from '@modelcontextprotocol/sdk/client/s
 import type {StdioServerParameters} from '@modelcontextprotocol/sdk/client/stdio.js';
 import type {StreamableHTTPClientTransportOptions} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type {RequestOptions} from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type {Transport} from '@modelcontextprotocol/sdk/shared/transport.js';
 
 import {instrumentMcpFetch} from '../../telemetry/api/instrumentation.js';
 import {
@@ -261,6 +262,29 @@ export class MCPSessionManager {
       () => import('@modelcontextprotocol/sdk/client/index.js'),
     );
     const client = new Client({name: 'MCPClient', version: '1.0.0'});
+    let transport: Transport | undefined;
+    // The MCP SDK's Client.connect() fires `void this.close()` on handshake
+    // failure before rethrowing. Coalesce close() calls during connect so the
+    // catch block awaits that in-flight teardown instead of returning early
+    // after StdioClientTransport clears `this._process`.
+    const originalClientClose = client.close.bind(client);
+    let inFlightClientClose: Promise<void> | undefined;
+    client.close = () => {
+      inFlightClientClose ??= originalClientClose();
+      return inFlightClientClose;
+    };
+
+    const trackTransportClose = (t: Transport): Transport => {
+      const originalTransportClose = t.close?.bind(t);
+      if (originalTransportClose) {
+        let inFlightTransportClose: Promise<void> | undefined;
+        t.close = () => {
+          inFlightTransportClose ??= originalTransportClose();
+          return inFlightTransportClose;
+        };
+      }
+      return t;
+    };
 
     try {
       switch (this.connectionParams.type) {
@@ -269,8 +293,8 @@ export class MCPSessionManager {
             MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/stdio.js'),
           );
-          const transport = new StdioClientTransport(
-            this.connectionParams.serverParams,
+          transport = trackTransportClose(
+            new StdioClientTransport(this.connectionParams.serverParams),
           );
           transport.onerror = logTransportError;
           await client.connect(transport, this.getRequestOptions());
@@ -281,9 +305,11 @@ export class MCPSessionManager {
             MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
           );
-          const transport = new StreamableHTTPClientTransport(
-            new URL(this.connectionParams.url),
-            buildTransportOptions(this.connectionParams, headers),
+          transport = trackTransportClose(
+            new StreamableHTTPClientTransport(
+              new URL(this.connectionParams.url),
+              buildTransportOptions(this.connectionParams, headers),
+            ),
           );
           transport.onerror = logTransportError;
           await client.connect(transport);
@@ -294,9 +320,11 @@ export class MCPSessionManager {
             MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/sse.js'),
           );
-          const transport = new SSEClientTransport(
-            new URL(this.connectionParams.url),
-            buildSseTransportOptions(this.connectionParams, headers),
+          transport = trackTransportClose(
+            new SSEClientTransport(
+              new URL(this.connectionParams.url),
+              buildSseTransportOptions(this.connectionParams, headers),
+            ),
           );
           transport.onerror = logTransportError;
           await client.connect(transport);
@@ -309,9 +337,12 @@ export class MCPSessionManager {
         }
       }
     } catch (err) {
+      await Promise.allSettled([client.close(), transport?.close?.()]);
       throw new Error('Failed to create MCP session: ' + formatError(err), {
         cause: err,
       });
+    } finally {
+      client.close = originalClientClose;
     }
 
     this.activeSessions.add(client);
