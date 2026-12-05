@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {createEvent, Event} from '../events/event.js';
+import {
+  isDangerousPrototypeKey,
+  isInternalStateKey,
+} from '../sessions/internal_state.js';
 import {carryDeltaStamp} from '../sessions/state_write_order.js';
 import {experimental} from '../utils/experimental.js';
 import {BaseNode, BaseNodeConfig} from '../workflow/base_node.js';
@@ -84,6 +89,24 @@ export function isClassifierNode(obj: unknown): obj is ClassifierNode {
 function formatRoutes(routes: Iterable<RouteValue>): string {
   const formatted = [...routes].map((route) => JSON.stringify(route)).sort();
   return `[${formatted.join(', ')}]`;
+}
+
+function validateAnswerKey(nodeName: string, answerKey: string): void {
+  if (typeof answerKey !== 'string' || answerKey.trim().length === 0) {
+    throw new InputValidationError(
+      `ClassifierNode '${nodeName}' answerKey must not be empty when set.`,
+    );
+  }
+  if (isInternalStateKey(answerKey)) {
+    throw new InputValidationError(
+      `ClassifierNode '${nodeName}' cannot use ADK-internal state key ${JSON.stringify(answerKey)} as answerKey.`,
+    );
+  }
+  if (isDangerousPrototypeKey(answerKey)) {
+    throw new InputValidationError(
+      `ClassifierNode '${nodeName}' cannot use disallowed prototype key ${JSON.stringify(answerKey)} as answerKey.`,
+    );
+  }
 }
 
 function isNonDataObjectInstance(value: object): boolean {
@@ -256,13 +279,8 @@ export class ClassifierNode extends BaseNode {
         `ClassifierNode '${this.name}' needs a threshold in [0, 1].`,
       );
     }
-    if (
-      config.answerKey !== undefined &&
-      config.answerKey.trim().length === 0
-    ) {
-      throw new Error(
-        `ClassifierNode '${this.name}' answerKey must not be empty when set.`,
-      );
+    if (config.answerKey !== undefined) {
+      validateAnswerKey(this.name, config.answerKey);
     }
 
     this.classifier = config.classifier;
@@ -408,6 +426,7 @@ export class ClassifierNode extends BaseNode {
 
     const route = this.routeFor(answer);
     if (this.answerKey !== undefined) {
+      validateAnswerKey(this.name, this.answerKey);
       ctx.state.set(this.answerKey, serializeAnswer(answer));
     }
     let stateDelta: Record<string, unknown> | undefined;

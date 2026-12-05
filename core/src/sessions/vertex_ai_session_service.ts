@@ -33,8 +33,10 @@ import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
+  matchesConfiguredProject,
   parseReasoningEngineResourceName,
   validateGcpResourcePath,
+  validateScopedOperationName,
   type ReasoningEngineResourceName,
 } from '../utils/resource_name_validation.js';
 import {
@@ -107,57 +109,6 @@ function formatOperationError(error: Record<string, unknown>): string {
   } catch {
     return formatted;
   }
-}
-
-function matchesConfiguredProject(
-  candidateProjectId: string,
-  configuredProjectId: string,
-): boolean {
-  return (
-    candidateProjectId === configuredProjectId ||
-    (!NUMERIC_ID_RE.test(configuredProjectId) &&
-      NUMERIC_ID_RE.test(candidateProjectId))
-  );
-}
-
-function validateScopedOperationName(
-  rawName: unknown,
-  configuredProjectId?: string,
-  configuredLocation?: string,
-): string {
-  const operationName = validateGcpResourcePath(rawName);
-  if (operationName.startsWith('projects/')) {
-    const parts = operationName.split('/');
-    if (
-      parts.length < 6 ||
-      parts[0] !== 'projects' ||
-      parts[2] !== 'locations' ||
-      parts[parts.length - 2] !== 'operations'
-    ) {
-      throw new InputValidationError(
-        "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
-      );
-    }
-    const projectId = assertSafeGcpProjectId(parts[1], 'projectId');
-    const location = assertSafeGcpLocation(parts[3], 'location');
-    assertSafeGcpResourceId(parts[parts.length - 1], 'operationId', {
-      allowDot: true,
-    });
-    if (configuredLocation && location !== configuredLocation) {
-      throw new InputValidationError(
-        `Operation location '${location}' does not match configured location '${configuredLocation}'.`,
-      );
-    }
-    if (
-      configuredProjectId &&
-      !matchesConfiguredProject(projectId, configuredProjectId)
-    ) {
-      throw new InputValidationError(
-        `Operation project '${projectId}' does not match configured project '${configuredProjectId}'.`,
-      );
-    }
-  }
-  return operationName;
 }
 
 /**
@@ -414,11 +365,12 @@ export class VertexAiSessionService extends BaseSessionService {
     });
 
     if (!apiResponse.done) {
-      const operationName = validateScopedOperationName(
-        apiResponse.name,
-        this.projectId,
-        this.location,
-      );
+      const operationName = validateScopedOperationName({
+        rawName: apiResponse.name,
+        configuredProjectId: this.projectId,
+        configuredLocation: this.location,
+        configuredReasoningEngineId: reasoningEngineId,
+      });
       let attempts = 0;
       while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
         const [nextResponse] = await Promise.all([

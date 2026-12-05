@@ -23,6 +23,10 @@ import {
   validatePathSegment,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  matchesConfiguredProject,
+  validateScopedOperationName,
+} from '../../src/utils/resource_name_validation.js';
 
 const {lookupMock} = vi.hoisted(() => ({
   lookupMock:
@@ -1026,5 +1030,97 @@ describe('assertSafeOutboundUrl', () => {
       assertSafeOutboundUrl('https://[::1]/token', {requireHttps: true}),
     ).rejects.toThrow(InputValidationError);
     expect(lookupMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('matchesConfiguredProject', () => {
+  it('matches equal IDs and allows numeric project numbers for named projects only', () => {
+    expect(matchesConfiguredProject('my-project', 'my-project')).toBe(true);
+    expect(matchesConfiguredProject('123456789', '123456789')).toBe(true);
+    expect(matchesConfiguredProject('123456789', 'my-project')).toBe(true);
+
+    expect(matchesConfiguredProject('my-project', '123456789')).toBe(false);
+    expect(matchesConfiguredProject('987654321', '123456789')).toBe(false);
+    expect(matchesConfiguredProject('other-project', 'my-project')).toBe(false);
+  });
+});
+
+describe('validateScopedOperationName', () => {
+  it('accepts exact two-segment operations/{id} and scoped projects/ paths', () => {
+    expect(
+      validateScopedOperationName({
+        rawName: 'operations/op-1.2_3',
+        configuredProjectId: 'my-project',
+        configuredLocation: 'us-central1',
+        configuredReasoningEngineId: '12345',
+      }),
+    ).toBe('operations/op-1.2_3');
+
+    expect(
+      validateScopedOperationName({
+        rawName: 'projects/my-project/locations/us-central1/operations/op-1',
+        configuredProjectId: 'my-project',
+        configuredLocation: 'us-central1',
+        configuredReasoningEngineId: '12345',
+      }),
+    ).toBe('projects/my-project/locations/us-central1/operations/op-1');
+
+    expect(
+      validateScopedOperationName({
+        rawName:
+          'projects/123456789/locations/us-central1/reasoningEngines/12345/operations/op-1',
+        configuredProjectId: 'my-project',
+        configuredLocation: 'us-central1',
+        configuredReasoningEngineId: '12345',
+      }),
+    ).toBe(
+      'projects/123456789/locations/us-central1/reasoningEngines/12345/operations/op-1',
+    );
+
+    expect(
+      validateScopedOperationName({
+        rawName:
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
+        configuredProjectId: 'my-project',
+        configuredLocation: 'us-central1',
+        configuredReasoningEngineId: '12345',
+      }),
+    ).toBe(
+      'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
+    );
+  });
+
+  it.each([
+    'operation-123',
+    'operations/a/b',
+    'locations/us-central1/operations/op-1',
+    'reasoningEngines/12345/operations/op-1',
+    'projects/other-project/locations/us-central1/operations/op-1',
+    'projects/my-project/locations/europe-west4/operations/op-1',
+    'projects/my-project/locations/us-central1/reasoningEngines/operations/op-1',
+    'projects/my-project/locations/us-central1/reasoningEngines/99999/operations/op-1',
+    'projects/my-project/locations/us-central1/endpoints/99999/operations/op-1',
+    'projects/my-project/locations/us-central1/models/99999/operations/op-1',
+    'projects/my-project/locations/us-central1/reasoningEngines/12345/extra/operations/op-1',
+    'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1',
+  ])('rejects invalid or out-of-scope operation name %j', (rawName) => {
+    expect(() =>
+      validateScopedOperationName({
+        rawName,
+        configuredProjectId: 'my-project',
+        configuredLocation: 'us-central1',
+        configuredReasoningEngineId: '12345',
+      }),
+    ).toThrow(InputValidationError);
+  });
+
+  it('rejects a named project in operation name when configuredProjectId is numeric', () => {
+    expect(() =>
+      validateScopedOperationName({
+        rawName: 'projects/my-project/locations/us-central1/operations/op-1',
+        configuredProjectId: '123456789',
+        configuredLocation: 'us-central1',
+      }),
+    ).toThrow(InputValidationError);
   });
 });

@@ -9,12 +9,16 @@ import {Part} from '@google/genai';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
+import {pathToFileURL} from 'url';
 import {describe, expect, it} from 'vitest';
 import {
   assertInsideRoot,
   assertSafeSegment,
   getSessionArtifactsDir,
   getUserRoot,
+  normalizeRelativeSymlinkTarget,
+  resolveWithNearestExistingAncestor,
+  stripWin32NamespacePrefix,
 } from '../../src/artifacts/file_artifact_service.js';
 import {InputValidationError} from '../../src/errors/input_validation_error.js';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
@@ -331,6 +335,764 @@ describe('FileArtifactService', () => {
         expect(() =>
           assertInsideRoot('/tmp/root/users/alice', '/tmp/root', 'test'),
         ).not.toThrow();
+      });
+    });
+
+    describe('realpath symlink containment and canonicalUri validation', () => {
+      const key = {appName: 'app', userId: 'alice', sessionId: 'sess-1'};
+
+      async function createSandboxDirs() {
+        const base = await fs.mkdtemp(
+          path.join(os.tmpdir(), 'adk-artifacts-symlink-'),
+        );
+        const root = path.join(base, 'root');
+        const outside = path.join(base, 'outside');
+        await fs.mkdir(root, {recursive: true});
+        await fs.mkdir(outside, {recursive: true});
+        const artifactsDir = getSessionArtifactsDir(
+          getUserRoot(root, key.userId),
+          key.sessionId,
+        );
+        await fs.mkdir(artifactsDir, {recursive: true});
+        return {base, root, outside, artifactsDir};
+      }
+
+      it('rejects symlinks escaping rootDir across save, load, list, version, and delete operations', async () => {
+        const {base, root, outside, artifactsDir} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+          const outsideSecret = path.join(outside, 'secret.txt');
+          await fs.writeFile(outsideSecret, 'top-secret', 'utf-8');
+
+          // 1. Existing target directory symlink outside root.
+          const existingDirLink = path.join(artifactsDir, 'escape-dir');
+          await fs.symlink(outside, existingDirLink);
+
+          for (const op of [
+            () =>
+              service.saveArtifact({
+                ...key,
+                filename: 'escape-dir/pwned.txt',
+                artifact: {text: 'bad'},
+              }),
+            () =>
+              service.loadArtifact({...key, filename: 'escape-dir/pwned.txt'}),
+            () =>
+              service.deleteArtifact({
+                ...key,
+                filename: 'escape-dir',
+              }),
+            () =>
+              service.listVersions({...key, filename: 'escape-dir/pwned.txt'}),
+            () =>
+              service.listArtifactVersions({
+                ...key,
+                filename: 'escape-dir/pwned.txt',
+              }),
+            () =>
+              service.getArtifactVersion({
+                ...key,
+                filename: 'escape-dir/pwned.txt',
+              }),
+          ]) {
+            await expect(op()).rejects.toThrow(InputValidationError);
+          }
+
+          // Outside directory and secret file must remain untouched.
+          expect(await fs.readFile(outsideSecret, 'utf-8')).toBe('top-secret');
+          expect(await fs.readdir(outside)).toEqual(['secret.txt']);
+
+          // 2. Dangling symlink and uncreated descendant under symlinked dir.
+          const danglingTarget = path.join(outside, 'nonexistent-dir');
+          await fs.symlink(danglingTarget, path.join(artifactsDir, 'dangling'));
+          await expect(
+            service.saveArtifact({
+              ...key,
+              filename: 'dangling/new-file.txt',
+              artifact: {text: 'bad'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+          expect(await fs.readdir(outside)).toEqual(['secret.txt']);
+
+          // 3. Symlinked metadata.json and content file pointing outside root.
+          await service.saveArtifact({
+            ...key,
+            filename: 'normal.txt',
+            artifact: {text: 'ok'},
+          });
+          const normalVersionDir = path.join(
+            artifactsDir,
+            'normal.txt',
+            'versions',
+            '0',
+          );
+          await fs.rm(path.join(normalVersionDir, 'normal.txt'));
+          await fs.symlink(
+            outsideSecret,
+            path.join(normalVersionDir, 'normal.txt'),
+          );
+          await expect(
+            service.loadArtifact({...key, filename: 'normal.txt'}),
+          ).rejects.toThrow(InputValidationError);
+
+          const outsideMetadata = path.join(outside, 'meta.json');
+          await fs.writeFile(
+            outsideMetadata,
+            JSON.stringify({fileName: 'normal.txt', version: 0}),
+            'utf-8',
+          );
+          await fs.rm(path.join(normalVersionDir, 'metadata.json'));
+          await fs.symlink(
+            outsideMetadata,
+            path.join(normalVersionDir, 'metadata.json'),
+          );
+          await expect(
+            service.getArtifactVersion({...key, filename: 'normal.txt'}),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.listArtifactVersions({...key, filename: 'normal.txt'}),
+          ).rejects.toThrow(InputValidationError);
+
+          // 4. Symlink pointing back to rootDir must be rejected (never rm root).
+          await fs.symlink(root, path.join(artifactsDir, 'back-to-root'));
+          await expect(
+            service.deleteArtifact({...key, filename: 'back-to-root'}),
+          ).rejects.toThrow(InputValidationError);
+          expect(
+            await fs.stat(path.join(artifactsDir, 'normal.txt')),
+          ).toBeDefined();
+
+          // 5. Symlink loop must reject with InputValidationError.
+          const loopA = path.join(artifactsDir, 'loop-a');
+          const loopB = path.join(artifactsDir, 'loop-b');
+          await fs.symlink(loopB, loopA);
+          await fs.symlink(loopA, loopB);
+          await expect(
+            service.saveArtifact({
+              ...key,
+              filename: 'loop-a',
+              artifact: {text: 'bad'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.loadArtifact({...key, filename: 'loop-a'}),
+          ).rejects.toThrow(InputValidationError);
+
+          // 6. Intermediate symlinked directory followed by '..' inside a dangling target.
+          await service.saveArtifact({
+            ...key,
+            filename: 'n.txt',
+            artifact: {text: 'v0'},
+          });
+          const outsideSub = path.join(outside, 'sub');
+          await fs.mkdir(outsideSub, {recursive: true});
+          await fs.symlink(outsideSub, path.join(artifactsDir, 'sd'));
+          const plantedDir = path.join(artifactsDir, 'planted');
+          await fs.mkdir(plantedDir, {recursive: true});
+          await fs.symlink(
+            plantedDir,
+            path.join(artifactsDir, 'n.txt', 'versions', '1'),
+          );
+          // Node.js on Windows passes absolute symlink targets through
+          // path.toNamespacedPath(), collapsing `sd/..` lexically before
+          // creating the reparse point.
+          if (process.platform !== 'win32') {
+            await fs.symlink(
+              `${artifactsDir}${path.sep}sd${path.sep}..${path.sep}pwned`,
+              path.join(plantedDir, 'n.txt'),
+            );
+            await expect(
+              service.saveArtifact({
+                ...key,
+                filename: 'n.txt',
+                artifact: {text: 'ESCAPED'},
+              }),
+            ).rejects.toThrow(InputValidationError);
+            await expect(
+              fs.access(path.join(outside, 'pwned')),
+            ).rejects.toThrow();
+            await fs.rm(path.join(plantedDir, 'n.txt'));
+          }
+
+          // Relative target with `sd/..` escaping on POSIX, while Windows NT
+          // `IopGraftName` collapses `..` inside relative symlink targets
+          // lexically so writes stay inside `artifactsDir`.
+          await fs.symlink(
+            ['..', 'sd', '..', 'pwned-rel'].join(path.sep),
+            path.join(plantedDir, 'n.txt'),
+          );
+          const outsideEntriesBeforeRel = (await fs.readdir(outside)).sort();
+          if (process.platform === 'win32') {
+            await expect(
+              service.saveArtifact({
+                ...key,
+                filename: 'n.txt',
+                artifact: {text: 'ESCAPED'},
+              }),
+            ).resolves.toBe(1);
+            expect(
+              await fs.readFile(path.join(artifactsDir, 'pwned-rel'), 'utf-8'),
+            ).toBe('ESCAPED');
+            expect((await fs.readdir(outside)).sort()).toEqual(
+              outsideEntriesBeforeRel,
+            );
+            expect(await fs.readdir(outsideSub)).toEqual([]);
+          } else {
+            await expect(
+              service.saveArtifact({
+                ...key,
+                filename: 'n.txt',
+                artifact: {text: 'ESCAPED'},
+              }),
+            ).rejects.toThrow(InputValidationError);
+            await expect(
+              fs.access(path.join(outside, 'pwned-rel')),
+            ).rejects.toThrow();
+          }
+
+          // Relative target escaping through an intermediate symlinked directory
+          // without a trailing `..` must reject on every platform (including Windows).
+          await service.saveArtifact({
+            ...key,
+            filename: 'escape.txt',
+            artifact: {text: 'v0'},
+          });
+          const plantedEscapeDir = path.join(artifactsDir, 'planted-escape');
+          await fs.mkdir(plantedEscapeDir, {recursive: true});
+          await fs.symlink(
+            plantedEscapeDir,
+            path.join(artifactsDir, 'escape.txt', 'versions', '1'),
+          );
+          await fs.symlink(
+            ['..', 'sd', 'pwned-escape'].join(path.sep),
+            path.join(plantedEscapeDir, 'escape.txt'),
+          );
+          await expect(
+            service.saveArtifact({
+              ...key,
+              filename: 'escape.txt',
+              artifact: {text: 'ESCAPED'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            fs.access(path.join(outsideSub, 'pwned-escape')),
+          ).rejects.toThrow();
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it('normalizes Win32 namespace prefixes and relative link .. folding deterministically', () => {
+        expect(
+          stripWin32NamespacePrefix(
+            '\\\\?\\C:\\Users\\runneradmin\\artifacts\\planted',
+            '\\',
+          ),
+        ).toBe('C:\\Users\\runneradmin\\artifacts\\planted');
+        expect(
+          stripWin32NamespacePrefix(
+            '\\??\\C:\\Users\\runneradmin\\artifacts\\planted',
+            '\\',
+          ),
+        ).toBe('C:\\Users\\runneradmin\\artifacts\\planted');
+        expect(
+          stripWin32NamespacePrefix('\\\\?\\UNC\\srv\\share\\dir', '\\'),
+        ).toBe('\\\\srv\\share\\dir');
+        expect(
+          stripWin32NamespacePrefix('\\??\\UNC\\srv\\share\\dir', '\\'),
+        ).toBe('\\\\srv\\share\\dir');
+        expect(stripWin32NamespacePrefix('\\\\?\\C:\\tmp', '/')).toBe(
+          '\\\\?\\C:\\tmp',
+        );
+
+        expect(
+          normalizeRelativeSymlinkTarget('..\\sd\\..\\pwned-rel', path.win32),
+        ).toBe('..\\pwned-rel');
+        expect(
+          normalizeRelativeSymlinkTarget('..\\sd\\pwned-escape', path.win32),
+        ).toBe('..\\sd\\pwned-escape');
+        expect(
+          normalizeRelativeSymlinkTarget('../sd/../pwned-rel', path.posix),
+        ).toBe('../sd/../pwned-rel');
+      });
+
+      it('ignores out-of-root or cross-artifact metadata.canonicalUri and falls back to in-root content across tampering and relocation', async () => {
+        const {base, root, outside, artifactsDir} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+          const outsideSecret = path.join(outside, 'secret.txt');
+          await fs.writeFile(outsideSecret, 'external-secret', 'utf-8');
+
+          await service.saveArtifact({
+            ...key,
+            filename: 'doc.txt',
+            artifact: {text: 'safe-content'},
+          });
+          const versionDir = path.join(
+            artifactsDir,
+            'doc.txt',
+            'versions',
+            '0',
+          );
+          const metadataPath = path.join(versionDir, 'metadata.json');
+
+          // Direct external file URI in metadata.canonicalUri must be ignored.
+          const directMeta = JSON.parse(
+            await fs.readFile(metadataPath, 'utf-8'),
+          ) as Record<string, unknown>;
+          directMeta['canonicalUri'] = pathToFileURL(outsideSecret).toString();
+          await fs.writeFile(metadataPath, JSON.stringify(directMeta), 'utf-8');
+
+          await expect(
+            service.loadArtifact({...key, filename: 'doc.txt'}),
+          ).resolves.toEqual({text: 'safe-content'});
+
+          // Symlink inside rootDir pointing outside rootDir via canonicalUri must also be ignored.
+          const insideLink = path.join(versionDir, 'linked-secret');
+          await fs.symlink(outsideSecret, insideLink);
+          directMeta['canonicalUri'] = pathToFileURL(insideLink).toString();
+          await fs.writeFile(metadataPath, JSON.stringify(directMeta), 'utf-8');
+
+          await expect(
+            service.loadArtifact({...key, filename: 'doc.txt'}),
+          ).resolves.toEqual({text: 'safe-content'});
+
+          // In-root canonicalUri pointing to another user's artifact must also be ignored.
+          await service.saveArtifact({
+            appName: key.appName,
+            userId: 'bob',
+            sessionId: 'bob-session',
+            filename: 'bob-secret.txt',
+            artifact: {text: 'bob-private'},
+          });
+          const bobMeta = await service.getArtifactVersion({
+            appName: key.appName,
+            userId: 'bob',
+            sessionId: 'bob-session',
+            filename: 'bob-secret.txt',
+          });
+          expect(bobMeta?.canonicalUri).toBeDefined();
+          directMeta['canonicalUri'] = bobMeta?.canonicalUri;
+          await fs.writeFile(metadataPath, JSON.stringify(directMeta), 'utf-8');
+
+          await expect(
+            service.loadArtifact({...key, filename: 'doc.txt'}),
+          ).resolves.toEqual({text: 'safe-content'});
+
+          // canonicalUri pointing to versionDir itself must also be ignored.
+          directMeta['canonicalUri'] = pathToFileURL(versionDir).toString();
+          await fs.writeFile(metadataPath, JSON.stringify(directMeta), 'utf-8');
+
+          await expect(
+            service.loadArtifact({...key, filename: 'doc.txt'}),
+          ).resolves.toEqual({text: 'safe-content'});
+
+          // Relocated artifact root still loads via the in-root content fallback.
+          const oldRoot = path.join(base, 'r2');
+          const movedRoot = path.join(base, 'r3');
+          await new FileArtifactService(oldRoot).saveArtifact({
+            ...key,
+            filename: 'm.txt',
+            artifact: {text: 'hello'},
+          });
+          await fs.rename(oldRoot, movedRoot);
+
+          const movedService = new FileArtifactService(movedRoot);
+          await expect(
+            movedService.loadArtifact({...key, filename: 'm.txt'}),
+          ).resolves.toEqual({text: 'hello'});
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it('works when rootDir is accessed through a parent symlink or does not yet exist on disk', async () => {
+        const base = await fs.mkdtemp(
+          path.join(os.tmpdir(), 'adk-artifacts-rootlink-'),
+        );
+        try {
+          const realParent = path.join(base, 'private-var');
+          const linkParent = path.join(base, 'var');
+          await fs.mkdir(realParent, {recursive: true});
+          await fs.symlink(realParent, linkParent);
+
+          // Non-existent rootDir under a symlinked parent (simulates macOS /var -> /private/var).
+          const uncreatedRoot = path.join(linkParent, 'new-artifacts-root');
+          const service = new FileArtifactService(uncreatedRoot);
+
+          const version = await service.saveArtifact({
+            ...key,
+            filename: 'hello.txt',
+            artifact: {text: 'hello through symlinked root'},
+          });
+          expect(version).toBe(0);
+
+          const loaded = await service.loadArtifact({
+            ...key,
+            filename: 'hello.txt',
+          });
+          expect(loaded).toEqual({text: 'hello through symlinked root'});
+
+          expect(await service.listArtifactKeys(key)).toEqual(['hello.txt']);
+          expect(
+            await service.listVersions({...key, filename: 'hello.txt'}),
+          ).toEqual([0]);
+          expect(
+            (await service.getArtifactVersion({...key, filename: 'hello.txt'}))
+              ?.version,
+          ).toBe(0);
+
+          await service.deleteArtifact({...key, filename: 'hello.txt'});
+          expect(await service.listArtifactKeys(key)).toEqual([]);
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it('lists and manages artifacts literally named versions and user:versions without treating scope root as an escape', async () => {
+        const {base, root, outside, artifactsDir} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+
+          await service.saveArtifact({
+            ...key,
+            filename: 'report.txt',
+            artifact: {text: 'report'},
+          });
+          await service.saveArtifact({
+            ...key,
+            filename: 'versions',
+            artifact: {text: 'session-versions-content'},
+          });
+          await service.saveArtifact({
+            ...key,
+            filename: 'user:versions',
+            artifact: {text: 'user-versions-content'},
+          });
+          await service.saveArtifact({
+            ...key,
+            filename: 'versions/nested.txt',
+            artifact: {text: 'nested-under-versions'},
+          });
+
+          expect(await service.listArtifactKeys(key)).toEqual([
+            'report.txt',
+            'user:versions',
+            'versions',
+            'versions/nested.txt',
+          ]);
+
+          expect(
+            await service.loadArtifact({...key, filename: 'versions'}),
+          ).toEqual({text: 'session-versions-content'});
+          expect(
+            await service.loadArtifact({...key, filename: 'user:versions'}),
+          ).toEqual({text: 'user-versions-content'});
+          expect(
+            await service.loadArtifact({
+              ...key,
+              filename: 'versions/nested.txt',
+            }),
+          ).toEqual({text: 'nested-under-versions'});
+
+          expect(
+            await service.listVersions({...key, filename: 'versions'}),
+          ).toEqual([0]);
+          expect(
+            await service.listVersions({...key, filename: 'user:versions'}),
+          ).toEqual([0]);
+          const sessionVersionMeta = await service.getArtifactVersion({
+            ...key,
+            filename: 'versions',
+          });
+          expect(sessionVersionMeta?.version).toBe(0);
+          expect(sessionVersionMeta?.canonicalUri).toContain(
+            '/versions/versions/0/versions',
+          );
+          const userVersionMeta = await service.getArtifactVersion({
+            ...key,
+            filename: 'user:versions',
+          });
+          expect(userVersionMeta?.version).toBe(0);
+          expect(userVersionMeta?.canonicalUri).toContain(
+            '/artifacts/versions/versions/0/versions',
+          );
+
+          await service.deleteArtifact({...key, filename: 'versions'});
+          await service.deleteArtifact({...key, filename: 'user:versions'});
+          expect(await service.listArtifactKeys(key)).toEqual(['report.txt']);
+
+          // Out-of-root symlink at scopeRoot/versions must still reject.
+          await fs.symlink(outside, path.join(artifactsDir, 'versions'));
+          await expect(
+            service.saveArtifact({
+              ...key,
+              filename: 'versions',
+              artifact: {text: 'escape'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it('rejects intra-root symlinks crossing user or session scope boundaries', async () => {
+        const {base, root} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+          const aliceKey = {
+            appName: 'app',
+            userId: 'alice',
+            sessionId: 'sess-1',
+          };
+          const mallorySessionKey = {
+            appName: 'app',
+            userId: 'mallory',
+            sessionId: 'sess-2',
+          };
+          const malloryOtherSessionKey = {
+            appName: 'app',
+            userId: 'mallory',
+            sessionId: 'sess-1',
+          };
+
+          await service.saveArtifact({
+            ...aliceKey,
+            filename: 'secret.txt',
+            artifact: {text: 'alice-secret'},
+          });
+          await service.saveArtifact({
+            ...malloryOtherSessionKey,
+            filename: 's1-secret.txt',
+            artifact: {text: 'mallory-s1-secret'},
+          });
+          await service.saveArtifact({
+            ...malloryOtherSessionKey,
+            filename: 'user:profile.txt',
+            artifact: {text: 'mallory-user-secret'},
+          });
+
+          const aliceArtifactDir = path.join(
+            getSessionArtifactsDir(
+              getUserRoot(root, aliceKey.userId),
+              aliceKey.sessionId,
+            ),
+            'secret.txt',
+          );
+          const malloryOtherSessionArtifactDir = path.join(
+            getSessionArtifactsDir(
+              getUserRoot(root, malloryOtherSessionKey.userId),
+              malloryOtherSessionKey.sessionId,
+            ),
+            's1-secret.txt',
+          );
+          const malloryUserArtifactDir = path.join(
+            getUserRoot(root, mallorySessionKey.userId),
+            'artifacts',
+            'profile.txt',
+          );
+          const malloryArtifactsDir = getSessionArtifactsDir(
+            getUserRoot(root, mallorySessionKey.userId),
+            mallorySessionKey.sessionId,
+          );
+          await fs.mkdir(malloryArtifactsDir, {recursive: true});
+
+          // 1. Cross-user symlink: mallory/sess-2/artifacts/stolen -> alice/sess-1/artifacts/secret.txt
+          await fs.symlink(
+            aliceArtifactDir,
+            path.join(malloryArtifactsDir, 'stolen'),
+          );
+          for (const op of [
+            () =>
+              service.loadArtifact({
+                ...mallorySessionKey,
+                filename: 'stolen',
+              }),
+            () =>
+              service.saveArtifact({
+                ...mallorySessionKey,
+                filename: 'stolen',
+                artifact: {text: 'overwritten'},
+              }),
+            () =>
+              service.deleteArtifact({
+                ...mallorySessionKey,
+                filename: 'stolen',
+              }),
+            () =>
+              service.listVersions({
+                ...mallorySessionKey,
+                filename: 'stolen',
+              }),
+            () =>
+              service.listArtifactVersions({
+                ...mallorySessionKey,
+                filename: 'stolen',
+              }),
+            () =>
+              service.getArtifactVersion({
+                ...mallorySessionKey,
+                filename: 'stolen',
+              }),
+          ]) {
+            await expect(op()).rejects.toThrow(InputValidationError);
+          }
+          expect(
+            await service.loadArtifact({...aliceKey, filename: 'secret.txt'}),
+          ).toEqual({text: 'alice-secret'});
+
+          // 2. Cross-session symlink within the same user.
+          await fs.symlink(
+            malloryOtherSessionArtifactDir,
+            path.join(malloryArtifactsDir, 'cross-session'),
+          );
+          await expect(
+            service.loadArtifact({
+              ...mallorySessionKey,
+              filename: 'cross-session',
+            }),
+          ).rejects.toThrow(InputValidationError);
+
+          // 3. Session-scoped artifact symlinked into user-scoped artifacts.
+          await fs.symlink(
+            malloryUserArtifactDir,
+            path.join(malloryArtifactsDir, 'cross-scope'),
+          );
+          await expect(
+            service.loadArtifact({
+              ...mallorySessionKey,
+              filename: 'cross-scope',
+            }),
+          ).rejects.toThrow(InputValidationError);
+
+          // 4. Symlinked artifact/versions dirs never leak cross-user keys, and
+          // a symlinked metadata.json inside a real versions dir rejects in listArtifactKeys.
+          expect(await service.listArtifactKeys(mallorySessionKey)).toEqual([
+            'user:profile.txt',
+          ]);
+          const sneakVersionDir = path.join(
+            malloryArtifactsDir,
+            'sneak',
+            'versions',
+            '0',
+          );
+          await fs.mkdir(sneakVersionDir, {recursive: true});
+          await fs.symlink(
+            path.join(aliceArtifactDir, 'versions', '0', 'metadata.json'),
+            path.join(sneakVersionDir, 'metadata.json'),
+          );
+          await expect(
+            service.listArtifactKeys(mallorySessionKey),
+          ).rejects.toThrow(InputValidationError);
+          await fs.rm(path.join(malloryArtifactsDir, 'sneak'), {
+            recursive: true,
+            force: true,
+          });
+
+          // 5. Symlinked scopeRoot directory itself (mallory/sess-3/artifacts -> alice/sess-1/artifacts).
+          const symlinkScopeKey = {
+            appName: 'app',
+            userId: 'mallory',
+            sessionId: 'sess-3',
+          };
+          const symlinkScopeSessionDir = path.join(
+            getUserRoot(root, symlinkScopeKey.userId),
+            'sessions',
+            symlinkScopeKey.sessionId,
+          );
+          await fs.mkdir(symlinkScopeSessionDir, {recursive: true});
+          await fs.symlink(
+            getSessionArtifactsDir(
+              getUserRoot(root, aliceKey.userId),
+              aliceKey.sessionId,
+            ),
+            path.join(symlinkScopeSessionDir, 'artifacts'),
+          );
+          await expect(
+            service.loadArtifact({
+              ...symlinkScopeKey,
+              filename: 'secret.txt',
+            }),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.listArtifactKeys(symlinkScopeKey),
+          ).rejects.toThrow(InputValidationError);
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it('resolves Windows namespace prefixes, drive-relative paths, and relative .. symlink folding via injected pathImpl', async () => {
+        const enoent = () =>
+          Object.assign(new Error('ENOENT'), {code: 'ENOENT'});
+        const symlinks = new Map<string, string>([
+          ['C:\\root\\sd', '\\??\\C:\\outside\\sub'],
+          ['C:\\root\\planted\\n.txt', '..\\sd\\..\\pwned-rel'],
+          ['C:\\root\\planted\\escape.txt', '..\\sd\\pwned-escape'],
+        ]);
+        const existingDirs = new Set<string>([
+          'C:\\',
+          'C:\\root',
+          'C:\\root\\planted',
+          'C:\\outside',
+          'C:\\outside\\sub',
+        ]);
+        const realpaths = new Map<string, string>([
+          ['C:\\root', '\\\\?\\C:\\root'],
+          ['C:\\root\\planted', '\\\\?\\C:\\root\\planted'],
+          ['C:\\outside', '\\\\?\\C:\\outside'],
+          ['C:\\outside\\sub', '\\\\?\\C:\\outside\\sub'],
+        ]);
+
+        const fakeFs = {
+          realpath: async (p: string): Promise<string> => {
+            const real = realpaths.get(p);
+            if (!real) {
+              throw enoent();
+            }
+            return real;
+          },
+          lstat: async (
+            p: string,
+          ): Promise<{isSymbolicLink: () => boolean}> => {
+            if (symlinks.has(p)) {
+              return {isSymbolicLink: () => true};
+            }
+            if (existingDirs.has(p)) {
+              return {isSymbolicLink: () => false};
+            }
+            throw enoent();
+          },
+          readlink: async (p: string): Promise<string> => {
+            const target = symlinks.get(p);
+            if (!target) {
+              throw enoent();
+            }
+            return target;
+          },
+        } as unknown as Parameters<
+          typeof resolveWithNearestExistingAncestor
+        >[0]['fsImpl'];
+
+        await expect(
+          resolveWithNearestExistingAncestor({
+            targetPath: '\\root\\planted\\n.txt',
+            label: 'winRel',
+            pathImpl: path.win32,
+            fsImpl: fakeFs,
+            cwd: 'C:\\work',
+          }),
+        ).resolves.toBe('C:\\root\\pwned-rel');
+
+        await expect(
+          resolveWithNearestExistingAncestor({
+            targetPath: '\\\\?\\C:\\root\\planted\\escape.txt',
+            label: 'winEscape',
+            pathImpl: path.win32,
+            fsImpl: fakeFs,
+            cwd: 'C:\\work',
+          }),
+        ).resolves.toBe('C:\\outside\\sub\\pwned-escape');
       });
     });
   });

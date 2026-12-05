@@ -31,7 +31,9 @@ import {
 } from '../../src/sessions/db/schema.js';
 import {
   getDeltaWriteStamp,
+  getStateWriteStamp,
   recordStateWrite,
+  shouldApplyDeltaWrite,
 } from '../../src/sessions/state_write_order.js';
 
 describe('DatabaseSessionService', () => {
@@ -256,6 +258,1181 @@ describe('DatabaseSessionService', () => {
       expect(Object.hasOwn(persistedDelta, '__proto__')).toBe(false);
       expect(Object.hasOwn(persistedDelta, 'app:__proto__')).toBe(false);
       expect(Object.hasOwn(persistedDelta, 'user:__proto__')).toBe(false);
+    });
+
+    it('skips stale stamped deltas without rolling back live or stored state and preserves write-order stamps', async () => {
+      const session = await service.createSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+        state: {
+          attempts: 0,
+          'app:version': 'v0',
+          'user:tier': 'basic',
+        },
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set('app:version', 'v1');
+      olderState.set('user:tier', 'silver');
+      olderState.set('temp:scratch', 'old-temp');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('attempts', 2);
+      newerState.set('app:version', 'v2');
+      newerState.set('user:tier', 'gold');
+      newerState.set('temp:scratch', 'new-temp');
+
+      const newerStamp = getStateWriteStamp(session.state, 'attempts');
+      expect(newerStamp).toBeDefined();
+
+      // Commit the older stamped event first: storage persists A's commit
+      // while live session.state preserves B's newer uncommitted writes.
+      const olderEvent = createEvent({
+        id: 'evt-older',
+        invocationId: 'inv-1',
+        timestamp: session.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDelta}),
+      });
+      await service.appendEvent({session, event: olderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+
+      const afterOlderStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterOlderStored?.state['attempts']).toBe(1);
+      expect(afterOlderStored?.state['app:version']).toBe('v1');
+      expect(afterOlderStored?.state['user:tier']).toBe('silver');
+
+      // An unrelated intermediate commit keeps both the uncommitted live
+      // values/stamps and the committed storage values.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-mid',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {unrelated: 'ok'}}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+
+      const afterMidStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterMidStored?.state['attempts']).toBe(1);
+      expect(afterMidStored?.state['app:version']).toBe('v1');
+      expect(afterMidStored?.state['user:tier']).toBe('silver');
+      expect(afterMidStored?.state['unrelated']).toBe('ok');
+
+      // Committing the newer stamped event updates storage to B's values.
+      const newerEvent = createEvent({
+        id: 'evt-newer',
+        invocationId: 'inv-1',
+        timestamp: session.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: newerDelta}),
+      });
+      await service.appendEvent({session, event: newerEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+
+      const afterNewerStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterNewerStored?.state['attempts']).toBe(2);
+      expect(afterNewerStored?.state['app:version']).toBe('v2');
+      expect(afterNewerStored?.state['user:tier']).toBe('gold');
+      expect(afterNewerStored?.state['unrelated']).toBe('ok');
+
+      // A late older commit arriving after B committed must be rejected in
+      // both live session.state and storage.
+      const lateOlderEvent = createEvent({
+        id: 'evt-late-older',
+        invocationId: 'inv-1',
+        timestamp: session.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDelta}),
+      });
+      await service.appendEvent({session, event: lateOlderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+
+      const afterLateOlderStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterLateOlderStored?.state['attempts']).toBe(2);
+      expect(afterLateOlderStored?.state['app:version']).toBe('v2');
+      expect(afterLateOlderStored?.state['user:tier']).toBe('gold');
+
+      // Unstamped deltas still apply unconditionally and prevent earlier
+      // stamped events from rolling them back afterwards.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-unstamped',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({
+            stateDelta: {attempts: 99, 'app:version': 'v99'},
+          }),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['app:version']).toBe('v99');
+      const finalStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(finalStored?.state['attempts']).toBe(99);
+      expect(finalStored?.state['app:version']).toBe('v99');
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-newer-after-unstamped',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: newerDelta}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['app:version']).toBe('v99');
+      const afterLateNewerStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterLateNewerStored?.state['attempts']).toBe(99);
+      expect(afterLateNewerStored?.state['app:version']).toBe('v99');
+    });
+
+    it('preserves live values and write-order stamps when session.state is non-extensible', async () => {
+      const session = await service.createSession({
+        appName: 'non-extensible-write-order-app',
+        userId: 'u1',
+        sessionId: 's-sealed',
+        state: {
+          attempts: 0,
+          'app:version': 'v0',
+          'user:tier': 'basic',
+        },
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set('app:version', 'v1');
+      olderState.set('temp:scratch', 'old-temp');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('attempts', 2);
+      newerState.set('app:version', 'v2');
+      newerState.set('temp:scratch', 'new-temp');
+      const newerStamp = getStateWriteStamp(session.state, 'attempts');
+      const newerAppVersionStamp = getStateWriteStamp(
+        session.state,
+        'app:version',
+      );
+      expect(newerStamp).toBeDefined();
+      expect(newerAppVersionStamp).toBeDefined();
+
+      Object.preventExtensions(session.state);
+
+      // An unrelated event forces replacement of non-extensible session.state;
+      // untouched stamped entries must keep their live values and stamps.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-mid',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {unrelated: 'ok'}}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(session.state['unrelated']).toBe('ok');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+      expect(getStateWriteStamp(session.state, 'app:version')).toBe(
+        newerAppVersionStamp,
+      );
+
+      // Committing A after non-extensible replacement persists A's values in
+      // storage while keeping B's newer uncommitted values in live state.
+      Object.preventExtensions(session.state);
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-older',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      const stored = await service.getSession({
+        appName: 'non-extensible-write-order-app',
+        userId: 'u1',
+        sessionId: 's-sealed',
+      });
+      expect(stored?.state['attempts']).toBe(1);
+      expect(stored?.state['app:version']).toBe('v1');
+      expect(stored?.state['unrelated']).toBe('ok');
+
+      // The preserved logical stamp must remain equal to newerDelta's original
+      // stamp so appending newerDelta after evt-sealed-mid is not rejected as stale.
+      Object.preventExtensions(session.state);
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-newer',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: newerDelta}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      const storedAfterNewer = await service.getSession({
+        appName: 'non-extensible-write-order-app',
+        userId: 'u1',
+        sessionId: 's-sealed',
+      });
+      expect(storedAfterNewer?.state['attempts']).toBe(2);
+      expect(storedAfterNewer?.state['app:version']).toBe('v2');
+      expect(storedAfterNewer?.state['unrelated']).toBe('ok');
+
+      // Replace non-extensible session.state once more and verify both live
+      // and committed write-order stamps still reject a late olderDelta commit.
+      Object.preventExtensions(session.state);
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-mid-2',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {unrelated2: 'ok'}}),
+        }),
+      });
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-late-older',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      const storedAfterLateOlder = await service.getSession({
+        appName: 'non-extensible-write-order-app',
+        userId: 'u1',
+        sessionId: 's-sealed',
+      });
+      expect(storedAfterLateOlder?.state['attempts']).toBe(2);
+      expect(storedAfterLateOlder?.state['app:version']).toBe('v2');
+
+      // A subsequent write on the replaced state supersedes the preserved
+      // logical stamp, so re-appending olderDelta remains rejected.
+      const latestDelta: Record<string, unknown> = {};
+      new State(session.state, latestDelta).set('attempts', 3);
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-older-after-write',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(3);
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-latest',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: latestDelta}),
+        }),
+      });
+      const storedFinal = await service.getSession({
+        appName: 'non-extensible-write-order-app',
+        userId: 'u1',
+        sessionId: 's-sealed',
+      });
+      expect(storedFinal?.state['attempts']).toBe(3);
+    });
+
+    it('carries exact write-order stamps across non-extensible replacements without advancing writeClock', async () => {
+      const session = await service.createSession({
+        appName: 'stamp-carry-app',
+        userId: 'u1',
+        sessionId: 's-carry',
+        state: {flag: 'v0'},
+      });
+
+      const delta1: Record<string, unknown> = {};
+      new State(session.state, delta1).set('flag', 'tick1');
+      const tick1 = getStateWriteStamp(session.state, 'flag');
+      if (tick1 === undefined) {
+        throw new Error('Expected tick1 to be defined');
+      }
+
+      // A newer delta records tick2 on the same key before an unrelated tick3
+      // event triggers a non-extensible replacement of session.state.
+      const delta2: Record<string, unknown> = {};
+      recordStateWrite({}, delta2, 'flag');
+      const tick2 = getDeltaWriteStamp(delta2, 'flag');
+      if (tick2 === undefined) {
+        throw new Error('Expected tick2 to be defined');
+      }
+      expect(tick2).toBeGreaterThan(tick1);
+
+      Object.preventExtensions(session.state);
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-unrelated-tick3',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {unrelated: 'ok'}}),
+        }),
+      });
+
+      expect(getStateWriteStamp(session.state, 'flag')).toBe(tick1);
+      expect(getStateWriteStamp(session.state, 'flag')).toBeLessThan(tick2);
+      expect(shouldApplyDeltaWrite(session.state, delta2, 'flag')).toBe(true);
+      expect(getStateWriteStamp(session.state, 'flag')).toBe(tick2);
+    });
+
+    it('records a write-order stamp for unstamped deltas across non-extensible session.state replacement', async () => {
+      const session = await service.createSession({
+        appName: 'unstamped-sealed-app',
+        userId: 'u1',
+        sessionId: 's-unstamped-sealed',
+        state: {attempts: 0},
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      new State(session.state, olderDelta).set('attempts', 1);
+      const olderTick = getDeltaWriteStamp(olderDelta, 'attempts');
+      if (olderTick === undefined) {
+        throw new Error('Expected olderTick to be defined');
+      }
+
+      Object.preventExtensions(session.state);
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-unstamped-sealed',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {attempts: 50}}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(50);
+      const unstampedTick = getStateWriteStamp(session.state, 'attempts');
+      if (unstampedTick === undefined) {
+        throw new Error('Expected unstampedTick to be defined');
+      }
+      expect(unstampedTick).toBeGreaterThan(olderTick);
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-stale-after-unstamped-sealed',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 2000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(50);
+      const stored = await service.getSession({
+        appName: 'unstamped-sealed-app',
+        userId: 'u1',
+        sessionId: 's-unstamped-sealed',
+      });
+      expect(stored?.state['attempts']).toBe(50);
+    });
+
+    it('serializes concurrent appendEvent calls on non-extensible session.state and publishes committed stamps before releasing the lock', async () => {
+      const session = await service.createSession({
+        appName: 'concurrent-sealed-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-sealed',
+        state: {attempts: 0},
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      new State(session.state, olderDelta).set('attempts', 1);
+
+      const newerDelta: Record<string, unknown> = {};
+      new State(session.state, newerDelta).set('attempts', 2);
+
+      Object.preventExtensions(session.state);
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      let concurrentOlderPromise: Promise<Event> | undefined;
+      let interceptedFirstCommit = false;
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          await origCommit(trx, eventBroadcaster, loggerContext);
+          // Once the first transaction commits on the DB, a waiter on
+          // PESSIMISTIC_WRITE can wake up before the caller resumes after
+          // `await em.transactional(...)`. Ensure committed stamps are already
+          // visible on `session.state` right at lock release.
+          if (!interceptedFirstCommit) {
+            interceptedFirstCommit = true;
+            concurrentOlderPromise = service.appendEvent({
+              session,
+              event: createEvent({
+                id: 'evt-concurrent-post-commit-older',
+                invocationId: 'inv-1',
+                timestamp: session.lastUpdateTime + 2000,
+                actions: createEventActions({stateDelta: olderDelta}),
+              }),
+            });
+          }
+        });
+
+      try {
+        await Promise.all([
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-concurrent-newer',
+              invocationId: 'inv-1',
+              timestamp: session.lastUpdateTime + 1000,
+              actions: createEventActions({stateDelta: newerDelta}),
+            }),
+          }),
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-concurrent-older',
+              invocationId: 'inv-1',
+              timestamp: session.lastUpdateTime + 1500,
+              actions: createEventActions({stateDelta: olderDelta}),
+            }),
+          }),
+        ]);
+        await concurrentOlderPromise;
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      expect(session.state['attempts']).toBe(2);
+      const stored = await service.getSession({
+        appName: 'concurrent-sealed-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-sealed',
+      });
+      expect(stored?.state['attempts']).toBe(2);
+
+      // Verify committed stamps survived across all replaced state objects.
+      Object.preventExtensions(session.state);
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-concurrent-follow-up-older',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 3000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(2);
+      const storedAfter = await service.getSession({
+        appName: 'concurrent-sealed-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-sealed',
+      });
+      expect(storedAfter?.state['attempts']).toBe(2);
+    });
+
+    it('keeps committedStamps synchronized with stateStamps when an unstamped delta encounters a concurrent write during flush', async () => {
+      const session = await service.createSession({
+        appName: 'concurrent-flush-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-flush',
+        state: {attempts: 0},
+      });
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const origFork = orm.em.fork.bind(orm.em);
+      const concurrentDelta: Record<string, unknown> = {};
+      let injectedDuringFlush = false;
+
+      const forkSpy = vi.spyOn(orm.em, 'fork').mockImplementation((...args) => {
+        const em = origFork(...args);
+        const origTransactional = em.transactional.bind(em);
+        vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+          origTransactional(async (txEm) => {
+            const origFlush = txEm.flush.bind(txEm);
+            vi.spyOn(txEm, 'flush').mockImplementation(async () => {
+              await origFlush();
+              if (!injectedDuringFlush) {
+                injectedDuringFlush = true;
+                new State(session.state, concurrentDelta).set('attempts', 77);
+              }
+            });
+            return cb(txEm);
+          }, options),
+        );
+        return em;
+      });
+
+      try {
+        await service.appendEvent({
+          session,
+          event: createEvent({
+            id: 'evt-unstamped-flush',
+            invocationId: 'inv-1',
+            timestamp: session.lastUpdateTime + 1000,
+            actions: createEventActions({stateDelta: {attempts: 50}}),
+          }),
+        });
+      } finally {
+        forkSpy.mockRestore();
+      }
+
+      expect(session.state['attempts']).toBe(50);
+
+      // The concurrent write (attempts = 77) was superseded by the unstamped
+      // flush commit (50), so committing it afterwards must be skipped in both
+      // storage and live session.state without diverging.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-concurrent-older-after-flush',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 2000,
+          actions: createEventActions({stateDelta: concurrentDelta}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(50);
+      const storedAfterConcurrent = await service.getSession({
+        appName: 'concurrent-flush-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-flush',
+      });
+      expect(storedAfterConcurrent?.state['attempts']).toBe(50);
+    });
+
+    it('rolls back in-memory session state, write-order stamps, events, and lastUpdateTime when transaction COMMIT fails after flush', async () => {
+      const session = await service.createSession({
+        appName: 'commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-commit-rollback',
+        state: {attempts: 0},
+      });
+      const initialUpdateTime = session.lastUpdateTime;
+
+      const pendingDelta: Record<string, unknown> = {};
+      new State(session.state, pendingDelta).set('attempts', 1);
+      const pendingStamp = getStateWriteStamp(session.state, 'attempts');
+      if (pendingStamp === undefined) {
+        throw new Error('Expected pendingStamp to be defined');
+      }
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      let failOnce = true;
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated commit failure');
+          }
+          return origCommit(trx, eventBroadcaster, loggerContext);
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-commit-fail',
+              invocationId: 'inv-1',
+              timestamp: initialUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {attempts: 2, addedOnFail: 'yes'},
+              }),
+            }),
+          }),
+        ).rejects.toThrow('simulated commit failure');
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      expect(session.state['attempts']).toBe(1);
+      expect(Object.hasOwn(session.state, 'addedOnFail')).toBe(false);
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(pendingStamp);
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(initialUpdateTime);
+
+      // Committed stamps were also rolled back, so pendingDelta still commits.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-after-failed-commit',
+          invocationId: 'inv-1',
+          timestamp: initialUpdateTime + 2000,
+          actions: createEventActions({stateDelta: pendingDelta}),
+        }),
+      });
+      const stored = await service.getSession({
+        appName: 'commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-commit-rollback',
+      });
+      expect(stored?.state['attempts']).toBe(1);
+    });
+
+    it('preserves concurrent State.set writes and stamps when appendEvent fails on StaleSessionError or txEm.flush()', async () => {
+      await service.createSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        sessionId: 's-stale-fail',
+        state: {existing: 'init'},
+      });
+      const otherHandle = await service.getSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        sessionId: 's-stale-fail',
+      });
+      if (!otherHandle) {
+        throw new Error('Expected otherHandle session');
+      }
+      const initialStaleUpdateTime = otherHandle.lastUpdateTime;
+      await service.appendEvent({
+        session: otherHandle,
+        event: createEvent({
+          id: 'evt-other-advance',
+          invocationId: 'inv-other',
+          timestamp: initialStaleUpdateTime + 500,
+          actions: createEventActions({stateDelta: {fromOther: 'db'}}),
+        }),
+      });
+
+      // Markerless stale handle forces sessionMatchesStorageRevision (StorageEvent
+      // lookup) to run before throwing StaleSessionError.
+      const staleSession = createSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        id: 's-stale-fail',
+        state: {existing: 'init'},
+        events: [],
+        lastUpdateTime: initialStaleUpdateTime,
+      });
+
+      const olderStaleDelta: Record<string, unknown> = {};
+      new State(staleSession.state, olderStaleDelta).set('existing', 'older');
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const origFork = orm.em.fork.bind(orm.em);
+      const concurrentStaleDelta: Record<string, unknown> = {};
+      let injectedBeforeStale = false;
+      let staleBrandNewStamp: number | undefined;
+      let staleExistingStamp: number | undefined;
+
+      const staleForkSpy = vi
+        .spyOn(orm.em, 'fork')
+        .mockImplementation((...args) => {
+          const em = origFork(...args);
+          const origTransactional = em.transactional.bind(em);
+          vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+            origTransactional(async (txEm) => {
+              const origFindOne = txEm.findOne.bind(txEm);
+              vi.spyOn(txEm, 'findOne').mockImplementation(
+                async (entityName, where, opts) => {
+                  const res = await origFindOne(entityName, where, opts);
+                  if (!injectedBeforeStale && entityName === StorageEvent) {
+                    injectedBeforeStale = true;
+                    const concurrentState = new State(
+                      staleSession.state,
+                      concurrentStaleDelta,
+                    );
+                    concurrentState.set('brandNew', 'live-stale-new');
+                    concurrentState.set('existing', 'live-stale-newer');
+                    staleBrandNewStamp = getStateWriteStamp(
+                      staleSession.state,
+                      'brandNew',
+                    );
+                    staleExistingStamp = getStateWriteStamp(
+                      staleSession.state,
+                      'existing',
+                    );
+                  }
+                  return res;
+                },
+              );
+              return cb(txEm);
+            }, options),
+          );
+          return em;
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session: staleSession,
+            event: createEvent({
+              id: 'evt-stale-fail',
+              invocationId: 'inv-1',
+              timestamp: initialStaleUpdateTime + 1000,
+              actions: createEventActions({stateDelta: olderStaleDelta}),
+            }),
+          }),
+        ).rejects.toThrow(StaleSessionError);
+      } finally {
+        staleForkSpy.mockRestore();
+      }
+
+      expect(staleSession.state['brandNew']).toBe('live-stale-new');
+      expect(staleSession.state['existing']).toBe('live-stale-newer');
+      expect(getStateWriteStamp(staleSession.state, 'brandNew')).toBe(
+        staleBrandNewStamp,
+      );
+      expect(getStateWriteStamp(staleSession.state, 'existing')).toBe(
+        staleExistingStamp,
+      );
+      expect(staleSession.lastUpdateTime).toBe(initialStaleUpdateTime);
+      expect(staleSession.events).toEqual([]);
+
+      // Test txEm.flush() failure with concurrent State.set during flush.
+      const flushSession = await service.createSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        sessionId: 's-flush-fail',
+        state: {existing: 'init'},
+      });
+      const initialFlushUpdateTime = flushSession.lastUpdateTime;
+
+      const olderFlushDelta: Record<string, unknown> = {};
+      new State(flushSession.state, olderFlushDelta).set('existing', 'older');
+
+      const concurrentFlushDelta: Record<string, unknown> = {};
+      let flushBrandNewStamp: number | undefined;
+      let flushExistingStamp: number | undefined;
+
+      const flushForkSpy = vi
+        .spyOn(orm.em, 'fork')
+        .mockImplementation((...args) => {
+          const em = origFork(...args);
+          const origTransactional = em.transactional.bind(em);
+          vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+            origTransactional(async (txEm) => {
+              vi.spyOn(txEm, 'flush').mockImplementation(async () => {
+                const concurrentState = new State(
+                  flushSession.state,
+                  concurrentFlushDelta,
+                );
+                concurrentState.set('brandNew', 'live-flush-new');
+                concurrentState.set('existing', 'live-flush-newer');
+                flushBrandNewStamp = getStateWriteStamp(
+                  flushSession.state,
+                  'brandNew',
+                );
+                flushExistingStamp = getStateWriteStamp(
+                  flushSession.state,
+                  'existing',
+                );
+                throw new Error('simulated flush failure');
+              });
+              return cb(txEm);
+            }, options),
+          );
+          return em;
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session: flushSession,
+            event: createEvent({
+              id: 'evt-flush-fail',
+              invocationId: 'inv-1',
+              timestamp: initialFlushUpdateTime + 1000,
+              actions: createEventActions({stateDelta: olderFlushDelta}),
+            }),
+          }),
+        ).rejects.toThrow('simulated flush failure');
+      } finally {
+        flushForkSpy.mockRestore();
+      }
+
+      expect(flushSession.state['brandNew']).toBe('live-flush-new');
+      expect(flushSession.state['existing']).toBe('live-flush-newer');
+      expect(getStateWriteStamp(flushSession.state, 'brandNew')).toBe(
+        flushBrandNewStamp,
+      );
+      expect(getStateWriteStamp(flushSession.state, 'existing')).toBe(
+        flushExistingStamp,
+      );
+      expect(flushSession.lastUpdateTime).toBe(initialFlushUpdateTime);
+      expect(flushSession.events).toEqual([]);
+
+      // Verify subsequent commits preserve the concurrent writes and stamps:
+      // brandNew must not be deleted and olderFlushDelta must not roll back existing.
+      await service.appendEvent({
+        session: flushSession,
+        event: createEvent({
+          id: 'evt-after-flush-fail-unrelated',
+          invocationId: 'inv-2',
+          timestamp: initialFlushUpdateTime + 2000,
+          actions: createEventActions({stateDelta: {unrelated: 'ok'}}),
+        }),
+      });
+      expect(flushSession.state['brandNew']).toBe('live-flush-new');
+      expect(flushSession.state['existing']).toBe('live-flush-newer');
+
+      await service.appendEvent({
+        session: flushSession,
+        event: createEvent({
+          id: 'evt-after-flush-fail-older',
+          invocationId: 'inv-2',
+          timestamp: initialFlushUpdateTime + 3000,
+          actions: createEventActions({stateDelta: olderFlushDelta}),
+        }),
+      });
+      expect(flushSession.state['existing']).toBe('live-flush-newer');
+    });
+
+    it('preserves concurrent State.set writes and stamps during transaction COMMIT failure while rolling back untouched failed writes', async () => {
+      const session = await service.createSession({
+        appName: 'concurrent-commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-commit-rollback',
+        state: {attempts: 0, keepBefore: 'before'},
+      });
+      const initialUpdateTime = session.lastUpdateTime;
+
+      const pendingDelta: Record<string, unknown> = {};
+      new State(session.state, pendingDelta).set('attempts', 1);
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      const concurrentDelta: Record<string, unknown> = {};
+      let concurrentNewStamp: number | undefined;
+      let concurrentAttemptsStamp: number | undefined;
+      let concurrentOverlapNewStamp: number | undefined;
+      let failOnce = true;
+
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          if (failOnce) {
+            failOnce = false;
+            const concurrentState = new State(session.state, concurrentDelta);
+            concurrentState.set('concurrentNew', 'keep-new');
+            concurrentState.set('attempts', 99);
+            concurrentState.set('addedOnFail', 'concurrent-wins');
+            concurrentNewStamp = getStateWriteStamp(
+              session.state,
+              'concurrentNew',
+            );
+            concurrentAttemptsStamp = getStateWriteStamp(
+              session.state,
+              'attempts',
+            );
+            concurrentOverlapNewStamp = getStateWriteStamp(
+              session.state,
+              'addedOnFail',
+            );
+            throw new Error('simulated commit failure');
+          }
+          return origCommit(trx, eventBroadcaster, loggerContext);
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-concurrent-commit-fail',
+              invocationId: 'inv-1',
+              timestamp: initialUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {
+                  attempts: 2,
+                  addedOnFail: 'failed-value',
+                  failedOnly: 'should-revert',
+                  keepBefore: 'failed-overwrite',
+                },
+              }),
+            }),
+          }),
+        ).rejects.toThrow('simulated commit failure');
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      // Concurrent writes during COMMIT and their stamps survive rollback.
+      expect(session.state['concurrentNew']).toBe('keep-new');
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['addedOnFail']).toBe('concurrent-wins');
+      expect(getStateWriteStamp(session.state, 'concurrentNew')).toBe(
+        concurrentNewStamp,
+      );
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(
+        concurrentAttemptsStamp,
+      );
+      expect(getStateWriteStamp(session.state, 'addedOnFail')).toBe(
+        concurrentOverlapNewStamp,
+      );
+
+      // Untouched keys changed by the failed commit are rolled back.
+      expect(Object.hasOwn(session.state, 'failedOnly')).toBe(false);
+      expect(getStateWriteStamp(session.state, 'failedOnly')).toBeUndefined();
+      expect(session.state['keepBefore']).toBe('before');
+      expect(getStateWriteStamp(session.state, 'keepBefore')).toBeUndefined();
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(initialUpdateTime);
+
+      // Committed stamps were also rolled back so pendingDelta can still write
+      // to storage without rolling back live session.state (99), and
+      // concurrentNew remains intact across a subsequent appendEvent.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-after-concurrent-commit-fail-pending',
+          invocationId: 'inv-1',
+          timestamp: initialUpdateTime + 2000,
+          actions: createEventActions({stateDelta: pendingDelta}),
+        }),
+      });
+      expect(session.state['concurrentNew']).toBe('keep-new');
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['addedOnFail']).toBe('concurrent-wins');
+      const storedAfterPending = await service.getSession({
+        appName: 'concurrent-commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-commit-rollback',
+      });
+      expect(storedAfterPending?.state['attempts']).toBe(1);
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-after-concurrent-commit-fail-concurrent',
+          invocationId: 'inv-2',
+          timestamp: initialUpdateTime + 3000,
+          actions: createEventActions({stateDelta: concurrentDelta}),
+        }),
+      });
+      const storedAfterConcurrent = await service.getSession({
+        appName: 'concurrent-commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-commit-rollback',
+      });
+      expect(storedAfterConcurrent?.state['concurrentNew']).toBe('keep-new');
+      expect(storedAfterConcurrent?.state['attempts']).toBe(99);
+      expect(storedAfterConcurrent?.state['addedOnFail']).toBe(
+        'concurrent-wins',
+      );
+    });
+
+    it('updates and rolls back non-configurable writable properties on extensible session.state without TypeError', async () => {
+      const session = await service.createSession({
+        appName: 'non-configurable-prop-app',
+        userId: 'u1',
+        sessionId: 's-non-config',
+        state: {fixedWritable: 'initial'},
+      });
+      Object.defineProperty(session.state, 'fixedWritable', {
+        value: 'initial',
+        writable: true,
+        enumerable: true,
+        configurable: false,
+      });
+      Object.defineProperty(session.state, 'fixedReadOnly', {
+        value: 'frozen',
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      let failOnce = true;
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated commit failure');
+          }
+          return origCommit(trx, eventBroadcaster, loggerContext);
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-non-config-fail',
+              invocationId: 'inv-1',
+              timestamp: session.lastUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {
+                  fixedWritable: 'rolled-back',
+                  fixedReadOnly: 'ignored',
+                },
+              }),
+            }),
+          }),
+        ).rejects.toThrow('simulated commit failure');
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      expect(session.state['fixedWritable']).toBe('initial');
+      expect(session.state['fixedReadOnly']).toBe('frozen');
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-non-config-ok',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 2000,
+          actions: createEventActions({
+            stateDelta: {
+              fixedWritable: 'updated',
+              fixedReadOnly: 'ignored',
+            },
+          }),
+        }),
+      });
+
+      expect(session.state['fixedWritable']).toBe('updated');
+      expect(session.state['fixedReadOnly']).toBe('frozen');
+    });
+
+    it('restores non-extensible session.state without polluting its stamps when COMMIT fails', async () => {
+      const session = await service.createSession({
+        appName: 'sealed-commit-fail-app',
+        userId: 'u1',
+        sessionId: 's-sealed-commit-fail',
+        state: {attempts: 0},
+      });
+      const initialUpdateTime = session.lastUpdateTime;
+
+      const pendingDelta: Record<string, unknown> = {};
+      new State(session.state, pendingDelta).set('attempts', 1);
+      const pendingStamp = getStateWriteStamp(session.state, 'attempts');
+      if (pendingStamp === undefined) {
+        throw new Error('Expected pendingStamp to be defined');
+      }
+      const originalStateObj = session.state;
+      Object.preventExtensions(originalStateObj);
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      let failOnce = true;
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated commit failure');
+          }
+          return origCommit(trx, eventBroadcaster, loggerContext);
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-sealed-commit-fail',
+              invocationId: 'inv-1',
+              timestamp: initialUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {attempts: 2, newKeyOnFail: 'nope'},
+              }),
+            }),
+          }),
+        ).rejects.toThrow('simulated commit failure');
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      expect(session.state).toBe(originalStateObj);
+      expect(session.state['attempts']).toBe(1);
+      expect(Object.hasOwn(session.state, 'newKeyOnFail')).toBe(false);
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(pendingStamp);
+      expect(getStateWriteStamp(session.state, 'newKeyOnFail')).toBeUndefined();
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(initialUpdateTime);
+
+      // Pending delta still commits cleanly afterwards.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-sealed-after-fail',
+          invocationId: 'inv-1',
+          timestamp: initialUpdateTime + 2000,
+          actions: createEventActions({stateDelta: pendingDelta}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(1);
+      const stored = await service.getSession({
+        appName: 'sealed-commit-fail-app',
+        userId: 'u1',
+        sessionId: 's-sealed-commit-fail',
+      });
+      expect(stored?.state['attempts']).toBe(1);
     });
 
     it('preserves legitimate constructor and prototype keys across createSession and appendEvent', async () => {
@@ -1766,6 +2943,215 @@ describe('DatabaseSessionService stale-session reload', () => {
       eventB.id,
     ]);
     expect(stored.state).toEqual(copyB.state);
+  });
+
+  it('reloads stored values for already-committed stamped keys while preserving uncommitted live writes', async () => {
+    const copyA = await service.getSession(key);
+    const copyB = await service.getSession(key);
+    expect(copyA).toBeDefined();
+    expect(copyB).toBeDefined();
+    if (!copyA || !copyB) {
+      throw new Error('Expected sessions copyA and copyB to be loaded');
+    }
+
+    // Create an older stamped delta on copyB first, then supersede and commit
+    // a newer stamped delta on copyB for `count`.
+    const olderDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, olderDeltaB).set('count', 1);
+
+    const committedDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, committedDeltaB).set('count', 2);
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-committed',
+        invocationId: 'inv-b',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: committedDeltaB}),
+      }),
+    });
+
+    // Another writer concurrently updates `count` in storage.
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-concurrent',
+        invocationId: 'inv-a',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {count: 99}}),
+      }),
+    });
+
+    // copyB also holds an uncommitted local write on `pending` that has not
+    // been appended yet.
+    const pendingDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, pendingDeltaB).set('pending', 'local');
+
+    // Appending an unrelated event on stale copyB must reload `count` to 99
+    // because `count`'s write stamp is already committed, while preserving the
+    // uncommitted `pending` write.
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-unrelated',
+        invocationId: 'inv-b',
+        timestamp: copyA.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {fromB: 'yes'}}),
+      }),
+    });
+
+    expect(copyB.state['count']).toBe(99);
+    expect(copyB.state['pending']).toBe('local');
+    expect(copyB.state['fromB']).toBe('yes');
+
+    // The write-order stamp for `count` remains intact so a late commit of
+    // `olderDeltaB` cannot roll `count` back to 1.
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-late-older',
+        invocationId: 'inv-b',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDeltaB}),
+      }),
+    });
+
+    expect(copyB.state['count']).toBe(99);
+    const storedAfter = await service.getSession(key);
+    expect(storedAfter?.state['count']).toBe(99);
+  });
+
+  it('carries committed state stamps across non-extensible session.state replacement on stale reload', async () => {
+    const copyA = await service.getSession(key);
+    const copyB = await service.getSession(key);
+    if (!copyA || !copyB) {
+      throw new Error('Expected sessions copyA and copyB to be loaded');
+    }
+
+    const olderDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, olderDeltaB).set('count', 1);
+
+    const committedDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, committedDeltaB).set('count', 2);
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-sealed-committed',
+        invocationId: 'inv-b',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: committedDeltaB}),
+      }),
+    });
+
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-sealed-concurrent',
+        invocationId: 'inv-a',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {count: 99}}),
+      }),
+    });
+
+    Object.preventExtensions(copyB.state);
+
+    // Replacing non-extensible copyB.state must reload committed `count` (99)
+    // and carry over its committed stamp so late `olderDeltaB` is still rejected.
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-sealed-reload',
+        invocationId: 'inv-b',
+        timestamp: copyA.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {fromB: 'yes'}}),
+      }),
+    });
+    expect(copyB.state['count']).toBe(99);
+
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-sealed-late-older',
+        invocationId: 'inv-b',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDeltaB}),
+      }),
+    });
+    expect(copyB.state['count']).toBe(99);
+    expect((await service.getSession(key))?.state['count']).toBe(99);
+  });
+
+  it('reloads stored values after an unstamped flush supersedes a concurrent live write', async () => {
+    const copyA = await service.getSession(key);
+    const copyB = await service.getSession(key);
+    if (!copyA || !copyB) {
+      throw new Error('Expected sessions copyA and copyB to be loaded');
+    }
+
+    const orm = (service as unknown as {orm: MikroORM}).orm;
+    const origFork = orm.em.fork.bind(orm.em);
+    const concurrentDelta: Record<string, unknown> = {};
+    let injectedDuringFlush = false;
+
+    const forkSpy = vi.spyOn(orm.em, 'fork').mockImplementation((...args) => {
+      const em = origFork(...args);
+      const origTransactional = em.transactional.bind(em);
+      vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+        origTransactional(async (txEm) => {
+          const origFlush = txEm.flush.bind(txEm);
+          vi.spyOn(txEm, 'flush').mockImplementation(async () => {
+            await origFlush();
+            if (!injectedDuringFlush) {
+              injectedDuringFlush = true;
+              new State(copyA.state, concurrentDelta).set('count', 77);
+            }
+          });
+          return cb(txEm);
+        }, options),
+      );
+      return em;
+    });
+
+    try {
+      await service.appendEvent({
+        session: copyA,
+        event: createEvent({
+          id: 'evt-a-unstamped-flush',
+          invocationId: 'inv-a',
+          timestamp: copyA.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {count: 50}}),
+        }),
+      });
+    } finally {
+      forkSpy.mockRestore();
+    }
+
+    expect(copyA.state['count']).toBe(50);
+
+    // Another writer updates `count` to 88 in storage. Because committedStamps
+    // on copyA matches stateStamps, copyA reloads 88 instead of keeping 50 as a
+    // false uncommitted write.
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-newer-after-flush',
+        invocationId: 'inv-b',
+        timestamp: copyA.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {count: 88}}),
+      }),
+    });
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-unrelated-reload',
+        invocationId: 'inv-a',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {fromA: 'yes'}}),
+      }),
+    });
+
+    expect(copyA.state['count']).toBe(88);
+    expect(copyA.state['fromA']).toBe('yes');
   });
 });
 

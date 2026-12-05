@@ -101,6 +101,18 @@ export interface ValidateGcpResourcePathOptions {
   allowedTrailingAction?: boolean;
 }
 
+/** Options for {@link validateScopedOperationName}. */
+export interface ValidateScopedOperationNameParams {
+  /** Raw long-running operation name returned by the service. */
+  rawName: unknown;
+  /** Configured project ID or numeric project number to enforce when set. */
+  configuredProjectId?: string;
+  /** Configured location or region to enforce when set. */
+  configuredLocation?: string;
+  /** Configured Reasoning Engine ID to enforce on engine-scoped paths. */
+  configuredReasoningEngineId?: string;
+}
+
 /** Parameters for {@link buildGcsArtifactKey}. */
 export interface BuildGcsArtifactKeyParams {
   /** Application name. */
@@ -620,6 +632,109 @@ export function validateGcpResourcePath(
   }
 
   return path;
+}
+
+/**
+ * Returns whether a resource `candidateProjectId` matches
+ * `configuredProjectId`, allowing a numeric project number returned by GCP to
+ * match a configured non-numeric project ID.
+ */
+export function matchesConfiguredProject(
+  candidateProjectId: string,
+  configuredProjectId: string,
+): boolean {
+  return (
+    candidateProjectId === configuredProjectId ||
+    (!NUMERIC_ID_RE.test(configuredProjectId) &&
+      NUMERIC_ID_RE.test(candidateProjectId))
+  );
+}
+
+/**
+ * Validates that a long-running operation name matches
+ * `operations/{operationId}`, `projects/{project}/locations/{location}/operations/{operationId}`,
+ * or `projects/{project}/locations/{location}/reasoningEngines/{reasoningEngineId}/.../operations/{operationId}`
+ * and belongs to the configured project, location, and reasoning engine.
+ *
+ * @throws {InputValidationError} If `rawName` is malformed or outside the
+ *     configured project, location, or reasoning engine scope.
+ */
+export function validateScopedOperationName({
+  rawName,
+  configuredProjectId,
+  configuredLocation,
+  configuredReasoningEngineId,
+}: ValidateScopedOperationNameParams): string {
+  const operationName = validateGcpResourcePath(rawName);
+  const parts = operationName.split('/');
+
+  if (parts[0] === 'operations') {
+    if (parts.length !== 2) {
+      throw new InputValidationError(
+        "Relative operation name must match 'operations/{operationId}'.",
+      );
+    }
+    assertSafeGcpResourceId(parts[1], 'operationId', {allowDot: true});
+    return operationName;
+  }
+
+  if (parts[0] === 'projects') {
+    if (
+      parts.length < 6 ||
+      parts[2] !== 'locations' ||
+      parts[parts.length - 2] !== 'operations'
+    ) {
+      throw new InputValidationError(
+        "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
+      );
+    }
+    const projectId = assertSafeGcpProjectId(parts[1], 'projectId');
+    const location = assertSafeGcpLocation(parts[3], 'location');
+    assertSafeGcpResourceId(parts[parts.length - 1], 'operationId', {
+      allowDot: true,
+    });
+    if (configuredLocation && location !== configuredLocation) {
+      throw new InputValidationError(
+        `Operation location '${location}' does not match configured location '${configuredLocation}'.`,
+      );
+    }
+    if (
+      configuredProjectId &&
+      !matchesConfiguredProject(projectId, configuredProjectId)
+    ) {
+      throw new InputValidationError(
+        `Operation project '${projectId}' does not match configured project '${configuredProjectId}'.`,
+      );
+    }
+    if (parts.length > 6) {
+      if (
+        parts[4] !== 'reasoningEngines' ||
+        parts.length < 8 ||
+        parts.length % 2 !== 0
+      ) {
+        throw new InputValidationError(
+          "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/operations/{operationId}' or 'projects/{project}/locations/{location}/reasoningEngines/{reasoningEngineId}/.../operations/{operationId}'.",
+        );
+      }
+      const operationEngineId = assertSafeGcpResourceId(
+        parts[5],
+        'reasoningEngineId',
+      );
+      if (
+        configuredReasoningEngineId &&
+        operationEngineId !== configuredReasoningEngineId
+      ) {
+        throw new InputValidationError(
+          `Operation reasoning engine '${operationEngineId}' does not match configured reasoning engine '${configuredReasoningEngineId}'.`,
+        );
+      }
+    }
+    return operationName;
+  }
+
+  throw new InputValidationError(
+    "Operation name must match 'operations/{operationId}' or 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
+  );
 }
 
 /**
