@@ -12,14 +12,18 @@ import {
   JsonRpcTransportFactory,
 } from '@a2a-js/sdk/client';
 import {
+  type A2APartToGenAIPartConverter,
   AgentTool,
   createEvent,
   createSession,
   Event,
+  type GenAIPartToA2APartConverter,
   InMemoryRunner,
   InvocationContext,
   PluginManager,
   RemoteA2AAgent,
+  toA2APart,
+  toGenAIPart,
 } from '@google/adk';
 import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {
@@ -650,5 +654,1149 @@ describe('RemoteA2AAgent', () => {
     await expect(collect(agent.runLive(context))).rejects.toThrow(
       'Live mode is not supported in A2ARemoteAgent yet.',
     );
+  });
+
+  describe('custom part converters', () => {
+    it('applies genAIPartConverter to session history and a2aPartConverter to streaming responses', async () => {
+      const sentParts: unknown[] = [];
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
+        if (part.text === 'drop') {
+          return undefined;
+        }
+        return [
+          {kind: 'text', text: `out:${part.text ?? ''}`},
+          {kind: 'text', text: 'out-extra'},
+        ];
+      });
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => {
+        if (part.kind === 'text' && part.text === 'skip-in') {
+          return undefined;
+        }
+        return {text: `in:${part.kind === 'text' ? part.text : ''}`};
+      });
+
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {
+            id: string | number;
+            params: {message: {parts: unknown[]}};
+          };
+          sentParts.push(...body.params.message.parts);
+          const payload = JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              kind: 'message',
+              messageId: 'reply-1',
+              role: 'agent',
+              parts: [
+                {kind: 'text', text: 'skip-in'},
+                {kind: 'text', text: 'hello'},
+              ],
+            },
+          });
+          return new Response(`data: ${payload}\n\n`, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        genAIPartConverter,
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(
+          buildContext({
+            agent,
+            events: [
+              createEvent({
+                invocationId: 'invocation-1',
+                author: 'user',
+                content: {role: 'user', parts: [{text: 'drop'}, {text: 'hi'}]},
+              }),
+            ],
+          }),
+        ),
+      );
+
+      expect(sentParts).toEqual([
+        {kind: 'text', text: 'out:hi'},
+        {kind: 'text', text: 'out-extra'},
+      ]);
+      expect(events).toHaveLength(1);
+      expect(events[0].content?.parts).toEqual([{text: 'in:hello'}]);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(2);
+      expect(a2aPartConverter).toHaveBeenCalledTimes(2);
+    });
+
+    it('applies genAIPartConverter to user function responses and a2aPartConverter to non-streaming responses', async () => {
+      const sentParts: unknown[] = [];
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {
+          id: part.functionResponse?.id,
+          name: part.functionResponse?.name,
+          customForwarded: true,
+        },
+        metadata: {adk_type: 'function_response'},
+      }));
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => ({
+        text: `nonstream:${part.kind === 'text' ? part.text : ''}`,
+      }));
+
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: false}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {
+            id: string | number;
+            params: {message: {parts: unknown[]}};
+          };
+          sentParts.push(...body.params.message.parts);
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'message',
+                messageId: 'reply-2',
+                role: 'agent',
+                parts: [{kind: 'text', text: 'done'}],
+              },
+            }),
+            {
+              status: 200,
+              headers: {'content-type': 'application/json'},
+            },
+          );
+        }),
+        genAIPartConverter,
+        a2aPartConverter,
+      });
+
+      const peerCall = createEvent({
+        invocationId: 'invocation-1',
+        author: AGENT_NAME,
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'call-1', name: 'askUser', args: {}}}],
+        },
+        customMetadata: {
+          'a2a:task_id': 'task-1',
+          'a2a:context_id': 'ctx-1',
+        },
+      });
+      const userAnswer = createEvent({
+        invocationId: 'invocation-2',
+        author: 'user',
+        longRunningToolIds: ['call-1'],
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'call-1',
+                name: 'askUser',
+                response: {answer: 'yes'},
+              },
+            },
+          ],
+        },
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [peerCall, userAnswer]})),
+      );
+
+      expect(sentParts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'call-1', name: 'askUser', customForwarded: true},
+          metadata: {adk_type: 'function_response', adk_is_long_running: true},
+        },
+      ]);
+      expect(events).toHaveLength(1);
+      expect(events[0].content?.parts).toEqual([{text: 'nonstream:done'}]);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(1);
+      expect(a2aPartConverter).toHaveBeenCalledTimes(1);
+    });
+
+    it('flushes buffered partial chunks when a closing lastChunk artifact update has all parts filtered', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'internal-closing') {
+          return undefined;
+        }
+        return toGenAIPart(part);
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const chunks = [
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'Hello '}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'world'}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: true,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'internal-closing'}],
+                },
+              },
+            },
+          ];
+          const sse = chunks
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('');
+          return new Response(sse, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(3);
+      expect(
+        events.map((event) => ({
+          partial: event.partial,
+          parts: event.content?.parts,
+        })),
+      ).toEqual([
+        {partial: true, parts: [{text: 'Hello ', thought: false}]},
+        {partial: true, parts: [{text: 'world', thought: false}]},
+        {partial: false, parts: [{text: 'Hello world'}]},
+      ]);
+    });
+
+    it('flushes buffered partial chunks and preserves metadata when a final status update has all parts filtered', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'internal-final') {
+          return undefined;
+        }
+        return toGenAIPart(part);
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const chunks = [
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'Streamed text'}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'status-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                final: true,
+                metadata: {adk_escalate: true},
+                status: {
+                  state: 'completed',
+                  message: {
+                    kind: 'message',
+                    messageId: 'msg-final',
+                    role: 'agent',
+                    parts: [{kind: 'text', text: 'internal-final'}],
+                  },
+                },
+              },
+            },
+          ];
+          const sse = chunks
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('');
+          return new Response(sse, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(3);
+      expect(events[0].partial).toBe(true);
+      expect(events[0].content?.parts).toEqual([
+        {text: 'Streamed text', thought: false},
+      ]);
+      expect(events[1].partial).toBe(false);
+      expect(events[1].content?.parts).toEqual([{text: 'Streamed text'}]);
+      expect(events[2].content).toBeUndefined();
+      expect(events[2].turnComplete).toBe(true);
+      expect(events[2].actions.escalate).toBe(true);
+    });
+
+    it.each([
+      {
+        mode: 'a non-append closing artifact',
+        chunks: [
+          {
+            kind: 'artifact-update',
+            taskId: 'task-1',
+            contextId: 'ctx-1',
+            append: false,
+            lastChunk: true,
+            artifact: {
+              artifactId: 'art-1',
+              parts: [{kind: 'text', text: 'internal-only'}],
+            },
+          },
+        ],
+      },
+      {
+        mode: 'a non-append closing artifact carrying usage metadata',
+        chunks: [
+          {
+            kind: 'artifact-update',
+            taskId: 'task-1',
+            contextId: 'ctx-1',
+            append: false,
+            lastChunk: true,
+            metadata: {adk_usage_metadata: {totalTokenCount: 7}},
+            artifact: {
+              artifactId: 'art-1',
+              parts: [{kind: 'text', text: 'internal-only'}],
+            },
+          },
+        ],
+      },
+      {
+        mode: 'an append artifact stream with nothing buffered',
+        chunks: [
+          {
+            kind: 'artifact-update',
+            taskId: 'task-1',
+            contextId: 'ctx-1',
+            append: true,
+            lastChunk: false,
+            artifact: {
+              artifactId: 'art-1',
+              parts: [{kind: 'text', text: 'internal-1'}],
+            },
+          },
+          {
+            kind: 'artifact-update',
+            taskId: 'task-1',
+            contextId: 'ctx-1',
+            append: true,
+            lastChunk: true,
+            artifact: {
+              artifactId: 'art-1',
+              parts: [{kind: 'text', text: 'internal-2'}],
+            },
+          },
+        ],
+      },
+    ])(
+      'yields no events when $mode has all parts filtered',
+      async ({chunks}) => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming: true}}),
+          clientFactory: clientFactoryWithFetch(async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as {
+              id: string | number;
+            };
+            const sse = chunks
+              .map(
+                (result) =>
+                  `data: ${JSON.stringify({jsonrpc: '2.0', id: body.id, result})}\n\n`,
+              )
+              .join('');
+            return new Response(sse, {
+              status: 200,
+              headers: {'content-type': 'text/event-stream'},
+            });
+          }),
+          a2aPartConverter: () => undefined,
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(events).toEqual([]);
+      },
+    );
+
+    it('drops prior buffered chunks when a non-append closing artifact has all parts filtered', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'internal-replace') {
+          return undefined;
+        }
+        return toGenAIPart(part);
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const chunks = [
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'draft'}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: false,
+                lastChunk: true,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'internal-replace'}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'status-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                final: true,
+                status: {state: 'completed'},
+              },
+            },
+          ];
+          const sse = chunks
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('');
+          return new Response(sse, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(1);
+      expect(events[0].partial).toBe(true);
+      expect(events[0].content?.parts).toEqual([
+        {text: 'draft', thought: false},
+      ]);
+    });
+
+    it.each([
+      {
+        reason: 'filtered by a2aPartConverter',
+        middleParts: [{kind: 'text', text: 'internal-replace'}],
+      },
+      {
+        reason: 'empty',
+        middleParts: [],
+      },
+    ])(
+      'clears a buffered draft when a non-append non-closing artifact update has parts $reason before a subsequent append closing chunk',
+      async ({middleParts}) => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.kind === 'text' && part.text === 'internal-replace') {
+            return undefined;
+          }
+          return toGenAIPart(part);
+        };
+        const agent = new RemoteA2AAgent({
+          name: AGENT_NAME,
+          agentCard: buildCard({capabilities: {streaming: true}}),
+          clientFactory: clientFactoryWithFetch(async (_url, init) => {
+            const body = JSON.parse(String(init?.body)) as {
+              id: string | number;
+            };
+            const chunks = [
+              {
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  kind: 'artifact-update',
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{kind: 'text', text: 'draft'}],
+                  },
+                },
+              },
+              {
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  kind: 'artifact-update',
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: false,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: middleParts,
+                  },
+                },
+              },
+              {
+                jsonrpc: '2.0',
+                id: body.id,
+                result: {
+                  kind: 'artifact-update',
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: true,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{kind: 'text', text: 'replacement'}],
+                  },
+                },
+              },
+            ];
+            const sse = chunks
+              .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+              .join('');
+            return new Response(sse, {
+              status: 200,
+              headers: {'content-type': 'text/event-stream'},
+            });
+          }),
+          a2aPartConverter,
+        });
+
+        const events = await collect(
+          agent.runAsync(buildContext({agent, events: [USER_PING]})),
+        );
+
+        expect(
+          events.map((event) => ({
+            partial: event.partial,
+            parts: event.content?.parts,
+          })),
+        ).toEqual([
+          {partial: true, parts: [{text: 'draft', thought: false}]},
+          {partial: true, parts: [{text: 'replacement', thought: false}]},
+          {partial: false, parts: [{text: 'replacement'}]},
+        ]);
+      },
+    );
+
+    it('keeps buffered draft when a filtered append non-closing artifact update arrives before the closing chunk', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'internal-middle') {
+          return undefined;
+        }
+        return toGenAIPart(part);
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const chunks = [
+            {text: 'draft', lastChunk: false},
+            {text: 'internal-middle', lastChunk: false},
+            {text: ' tail', lastChunk: true},
+          ].map(({text, lastChunk}) => ({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              kind: 'artifact-update',
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: true,
+              lastChunk,
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{kind: 'text', text}],
+              },
+            },
+          }));
+          const sse = chunks
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('');
+          return new Response(sse, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(
+        events.map((event) => ({
+          partial: event.partial,
+          parts: event.content?.parts,
+        })),
+      ).toEqual([
+        {partial: true, parts: [{text: 'draft', thought: false}]},
+        {partial: true, parts: [{text: ' tail', thought: false}]},
+        {partial: false, parts: [{text: 'draft tail'}]},
+      ]);
+    });
+
+    it('keeps buffered draft when a filtered non-append non-closing artifact update is marked adk_partial', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'internal-replace') {
+          return undefined;
+        }
+        return toGenAIPart(part);
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const chunks = [
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'draft'}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: false,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'internal-replace'}],
+                  metadata: {adk_partial: true},
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: true,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: ' tail'}],
+                },
+              },
+            },
+          ];
+          const sse = chunks
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('');
+          return new Response(sse, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(
+        events.map((event) => ({
+          partial: event.partial,
+          parts: event.content?.parts,
+        })),
+      ).toEqual([
+        {partial: true, parts: [{text: 'draft', thought: false}]},
+        {partial: true, parts: [{text: ' tail', thought: false}]},
+        {partial: false, parts: [{text: 'draft tail'}]},
+      ]);
+    });
+
+    it('merges peer customMetadata and escalate on a filtered append closing chunk without emitting a spurious partial event', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'internal-closing') {
+          return undefined;
+        }
+        return toGenAIPart(part);
+      };
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const chunks = [
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: false,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'Hello '}],
+                },
+              },
+            },
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'artifact-update',
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: true,
+                metadata: {
+                  adk_custom_metadata: {trace: 'done'},
+                  adk_escalate: true,
+                },
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text: 'internal-closing'}],
+                },
+              },
+            },
+          ];
+          const sse = chunks
+            .map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`)
+            .join('');
+          return new Response(sse, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(2);
+      expect(events[0].partial).toBe(true);
+      expect(events[0].content?.parts).toEqual([
+        {text: 'Hello ', thought: false},
+      ]);
+      expect(events[1].partial).toBe(false);
+      expect(events[1].content?.parts).toEqual([{text: 'Hello '}]);
+      expect(events[1].actions.escalate).toBe(true);
+      expect(events[1].customMetadata?.['trace']).toBe('done');
+    });
+
+    it('yields no events when an append closing chunk has peer customMetadata, filtered parts, and nothing buffered', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const payload = JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              kind: 'artifact-update',
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: true,
+              lastChunk: true,
+              metadata: {adk_custom_metadata: {trace: 'done'}},
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{kind: 'text', text: 'internal-only'}],
+              },
+            },
+          });
+          return new Response(`data: ${payload}\n\n`, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter: () => undefined,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toEqual([]);
+    });
+
+    it('preserves a non-append closing artifact update carrying escalate metadata when all parts are filtered', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {id: string | number};
+          const payload = JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              kind: 'artifact-update',
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: false,
+              lastChunk: true,
+              metadata: {adk_escalate: true},
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{kind: 'text', text: 'internal-only'}],
+              },
+            },
+          });
+          return new Response(`data: ${payload}\n\n`, {
+            status: 200,
+            headers: {'content-type': 'text/event-stream'},
+          });
+        }),
+        a2aPartConverter: () => undefined,
+      });
+
+      const events = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+
+      expect(events).toHaveLength(1);
+      expect(events[0].partial).toBe(false);
+      expect(events[0].content).toBeUndefined();
+      expect(events[0].actions.escalate).toBe(true);
+    });
+
+    it('skips sending an outgoing message and emits an empty turnComplete event when genAIPartConverter filters out all parts', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi.fn<typeof fetch>();
+      const beforeCallback = vi.fn();
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>(
+        () => undefined,
+      );
+
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: true}}),
+        clientFactory: clientFactoryWithFetch(fetchSpy),
+        beforeRequestCallbacks: [beforeCallback],
+        genAIPartConverter,
+      });
+
+      const sessionEvents = await collect(
+        agent.runAsync(buildContext({agent, events: [USER_PING]})),
+      );
+      expect(sessionEvents).toHaveLength(1);
+      expect(sessionEvents[0].content).toBeUndefined();
+      expect(sessionEvents[0]).toMatchObject({
+        author: AGENT_NAME,
+        invocationId: 'invocation-1',
+        branch: 'root_agent.remote_peer',
+        turnComplete: true,
+      });
+
+      const peerCall = createEvent({
+        invocationId: 'invocation-1',
+        author: AGENT_NAME,
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'call-1', name: 'askUser', args: {}}}],
+        },
+        customMetadata: {
+          'a2a:task_id': 'task-1',
+          'a2a:context_id': 'ctx-1',
+        },
+      });
+      const userAnswer = createEvent({
+        invocationId: 'invocation-2',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'call-1',
+                name: 'askUser',
+                response: {answer: 'yes'},
+              },
+            },
+          ],
+        },
+      });
+
+      const fnResponseEvents = await collect(
+        agent.runAsync(buildContext({agent, events: [peerCall, userAnswer]})),
+      );
+      expect(fnResponseEvents).toHaveLength(1);
+      expect(fnResponseEvents[0].content).toBeUndefined();
+      expect(fnResponseEvents[0].turnComplete).toBe(true);
+      expect(fnResponseEvents[0].customMetadata).toEqual({
+        'a2a:context_id': 'ctx-1',
+        'a2a:task_id': 'task-1',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(beforeCallback).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves contextId on the turn-3 request after turn-2 drops all outgoing parts', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const sentMessages: Array<{contextId?: string; parts: unknown[]}> = [];
+
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: false}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {
+            id: string | number;
+            params: {message: {contextId?: string; parts: unknown[]}};
+          };
+          sentMessages.push(body.params.message);
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'message',
+                messageId: `reply-${sentMessages.length}`,
+                contextId: 'ctx-1',
+                role: 'agent',
+                parts: [{kind: 'text', text: `ack-${sentMessages.length}`}],
+              },
+            }),
+            {status: 200, headers: {'content-type': 'application/json'}},
+          );
+        }),
+        genAIPartConverter: (part) => {
+          if (part.inlineData) {
+            return undefined;
+          }
+          return toA2APart(part);
+        },
+      });
+
+      const runner = new InMemoryRunner({agent, appName: 'caller-app'});
+      const session = await runner.sessionService.createSession({
+        appName: 'caller-app',
+        userId: 'user-1',
+      });
+
+      const turn1 = await collect(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+        }),
+      );
+      expect(turn1).toHaveLength(1);
+      expect(turn1[0].customMetadata?.['a2a:context_id']).toBe('ctx-1');
+
+      const turn2 = await collect(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {
+            role: 'user',
+            parts: [{inlineData: {data: 'abc', mimeType: 'image/png'}}],
+          },
+        }),
+      );
+      expect(turn2).toHaveLength(1);
+      expect(turn2[0].content).toBeUndefined();
+      expect(turn2[0].turnComplete).toBe(true);
+      expect(turn2[0].customMetadata?.['a2a:context_id']).toBe('ctx-1');
+      expect(sentMessages).toHaveLength(1);
+
+      const turn3 = await collect(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'continue'}]},
+        }),
+      );
+      expect(turn3).toHaveLength(1);
+      expect(sentMessages).toHaveLength(2);
+      expect(sentMessages[1]).toEqual(
+        expect.objectContaining({
+          contextId: 'ctx-1',
+          parts: [{kind: 'text', text: 'continue'}],
+        }),
+      );
+    });
+
+    it('delegates unhandled parts to exported toA2APart and toGenAIPart in custom converters', async () => {
+      const sentParts: unknown[] = [];
+      const genAIPartConverter: GenAIPartToA2APartConverter = (part) => {
+        if (part.text === 'drop') {
+          return undefined;
+        }
+        return toA2APart(part);
+      };
+      const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'data' && 'badge' in part.data) {
+          return {text: `[badge:${String(part.data['badge'])}]`};
+        }
+        return toGenAIPart(part);
+      };
+
+      const agent = new RemoteA2AAgent({
+        name: AGENT_NAME,
+        agentCard: buildCard({capabilities: {streaming: false}}),
+        clientFactory: clientFactoryWithFetch(async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {
+            id: string | number;
+            params: {message: {parts: unknown[]}};
+          };
+          sentParts.push(...body.params.message.parts);
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                kind: 'message',
+                messageId: 'reply-fallback',
+                role: 'agent',
+                parts: [
+                  {kind: 'data', data: {badge: 'verified'}},
+                  {kind: 'text', text: 'pong'},
+                ],
+              },
+            }),
+            {status: 200, headers: {'content-type': 'application/json'}},
+          );
+        }),
+        genAIPartConverter,
+        a2aPartConverter,
+      });
+
+      const events = await collect(
+        agent.runAsync(
+          buildContext({
+            agent,
+            events: [
+              createEvent({
+                invocationId: 'invocation-1',
+                author: 'user',
+                content: {
+                  role: 'user',
+                  parts: [
+                    {text: 'drop'},
+                    {inlineData: {data: 'abc', mimeType: 'text/plain'}},
+                  ],
+                },
+              }),
+            ],
+          }),
+        ),
+      );
+
+      expect(sentParts).toEqual([
+        {
+          kind: 'file',
+          file: {bytes: 'abc', mimeType: 'text/plain'},
+          metadata: {},
+        },
+      ]);
+      expect(events).toHaveLength(1);
+      expect(events[0].content?.parts).toEqual([
+        {text: '[badge:verified]'},
+        {text: 'pong', thought: false},
+      ]);
+    });
   });
 });
