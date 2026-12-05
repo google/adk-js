@@ -9,15 +9,29 @@ import {
   FilePart as A2AFilePart,
   Part as A2APart,
   TextPart as A2ATextPart,
+  Message,
 } from '@a2a-js/sdk';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  toA2APart as rootToA2APart,
+  toGenAIPart as rootToGenAIPart,
+} from '@google/adk';
 import {Part as GenAIPart, Language, Outcome} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {describe, expect, it, vi} from 'vitest';
+import {
+  type A2APartToGenAIPartConverter as SubpathA2AToGenAIConverter,
+  type GenAIPartToA2APartConverter as SubpathGenAIToA2AConverter,
+  toA2APart as subpathToA2APart,
+  toGenAIPart as subpathToGenAIPart,
+} from '../../src/a2a/index.js';
 import {
   toA2ADataPart,
   toA2AFilePart,
   toA2APart,
   toA2AParts,
   toA2ATextPart,
+  toGenAIContent,
   toGenAIPart,
   toGenAIPartData,
   toGenAIPartFile,
@@ -335,6 +349,150 @@ describe('part_converter_utils', () => {
         expected,
       );
     });
+
+    it('supports a custom GenAIPartToA2APartConverter returning single, multiple, or undefined parts', () => {
+      const customConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
+        if (part.text === 'skip') {
+          return undefined;
+        }
+        if (part.text === 'expand') {
+          return [
+            {kind: 'text', text: 'expanded-1'},
+            {kind: 'text', text: 'expanded-2'},
+          ];
+        }
+        return {kind: 'text', text: `custom:${part.text ?? ''}`};
+      });
+      const subpathConverter: SubpathGenAIToA2AConverter = customConverter;
+
+      const result = toA2AParts(
+        [{text: 'one'}, {text: 'skip'}, {text: 'expand'}],
+        [],
+        subpathConverter,
+      );
+
+      expect(result).toEqual([
+        {kind: 'text', text: 'custom:one'},
+        {kind: 'text', text: 'expanded-1'},
+        {kind: 'text', text: 'expanded-2'},
+      ]);
+      expect(customConverter).toHaveBeenCalledTimes(3);
+      expect(customConverter).toHaveBeenNthCalledWith(1, {text: 'one'});
+    });
+
+    it('marks matching custom functionCall and functionResponse data parts as long-running without mutating them', () => {
+      const frozenCallData = Object.freeze({
+        id: 'call-1',
+        name: 'approve',
+        args: {},
+      });
+      const frozenCallMeta = Object.freeze({adk_type: 'function_call'});
+      const frozenCallPart: A2APart = Object.freeze({
+        kind: 'data',
+        data: frozenCallData,
+        metadata: frozenCallMeta,
+      });
+      const frozenResponsePart: A2APart = Object.freeze({
+        kind: 'data',
+        data: Object.freeze({
+          id: 'call-2',
+          name: 'approve',
+          response: Object.freeze({ok: true}),
+        }),
+        metadata: Object.freeze({adk_type: 'function_response'}),
+      });
+      const nonMatchingCallPart: A2APart = Object.freeze({
+        kind: 'data',
+        data: Object.freeze({id: 'call-3', name: 'other', args: {}}),
+        metadata: Object.freeze({adk_type: 'function_call'}),
+      });
+      const emptyIdCallPart: A2APart = Object.freeze({
+        kind: 'data',
+        data: Object.freeze({id: '', name: 'emptyId', args: {}}),
+        metadata: Object.freeze({adk_type: 'function_call'}),
+      });
+      const nonFunctionDataPart: A2APart = Object.freeze({
+        kind: 'data',
+        data: Object.freeze({id: 'call-1'}),
+        metadata: Object.freeze({adk_type: 'executable_code'}),
+      });
+
+      const customConverter: GenAIPartToA2APartConverter = (part) => {
+        if (part.text === 'pair') {
+          return [frozenCallPart, frozenResponsePart];
+        }
+        return [nonMatchingCallPart, emptyIdCallPart, nonFunctionDataPart];
+      };
+
+      const result = toA2AParts(
+        [{text: 'pair'}, {text: 'other'}],
+        ['call-1', 'call-2', ''],
+        customConverter,
+      );
+
+      expect(result).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'call-1', name: 'approve', args: {}},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+        {
+          kind: 'data',
+          data: {id: 'call-2', name: 'approve', response: {ok: true}},
+          metadata: {adk_type: 'function_response', adk_is_long_running: true},
+        },
+        {
+          kind: 'data',
+          data: {id: 'call-3', name: 'other', args: {}},
+          metadata: {adk_type: 'function_call'},
+        },
+        {
+          kind: 'data',
+          data: {id: '', name: 'emptyId', args: {}},
+          metadata: {adk_type: 'function_call'},
+        },
+        {
+          kind: 'data',
+          data: {id: 'call-1'},
+          metadata: {adk_type: 'executable_code'},
+        },
+      ]);
+      expect(frozenCallPart.metadata).toEqual({adk_type: 'function_call'});
+    });
+
+    it('does not invoke custom GenAIPartToA2APartConverter when input parts are empty', () => {
+      const customConverter = vi.fn<GenAIPartToA2APartConverter>();
+
+      expect(toA2AParts([], [], customConverter)).toEqual([]);
+      expect(customConverter).not.toHaveBeenCalled();
+    });
+
+    it('exports toA2APart publicly so custom converters can delegate unhandled parts', () => {
+      expect(rootToA2APart).toBe(toA2APart);
+      expect(subpathToA2APart).toBe(toA2APart);
+
+      const customConverter: GenAIPartToA2APartConverter = (part) => {
+        if (part.text) {
+          return {kind: 'text', text: `custom:${part.text}`};
+        }
+        return rootToA2APart(part);
+      };
+
+      const result = toA2AParts(
+        [{text: 'hi'}, {functionCall: {id: 'lr-1', name: 'approve', args: {}}}],
+        ['lr-1'],
+        customConverter,
+      );
+
+      expect(result).toEqual([
+        {kind: 'text', text: 'custom:hi'},
+        {
+          kind: 'data',
+          data: {id: 'lr-1', name: 'approve', args: {}},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
+    });
   });
 
   // Now the backward conversions
@@ -601,6 +759,150 @@ describe('part_converter_utils', () => {
         {functionCall: {name: 'foo', args: {}}},
       ];
       expect(toGenAIParts(a2aParts)).toEqual(expected);
+    });
+
+    it('supports a custom A2APartToGenAIPartConverter returning single, multiple, or undefined parts', () => {
+      const customConverter: A2APartToGenAIPartConverter = vi.fn((part) => {
+        if (part.kind === 'text' && part.text === 'skip') {
+          return undefined;
+        }
+        if (part.kind === 'text' && part.text === 'expand') {
+          return [{text: 'first'}, {text: 'second'}];
+        }
+        return {text: 'converted'};
+      });
+      const subpathConverter: SubpathA2AToGenAIConverter = customConverter;
+
+      const result = toGenAIParts(
+        [
+          {kind: 'text', text: 'one'},
+          {kind: 'text', text: 'skip'},
+          {kind: 'text', text: 'expand'},
+        ],
+        subpathConverter,
+      );
+
+      expect(result).toEqual([
+        {text: 'converted'},
+        {text: 'first'},
+        {text: 'second'},
+      ]);
+      expect(customConverter).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not invoke custom A2APartToGenAIPartConverter when input parts are empty', () => {
+      const customConverter = vi.fn<A2APartToGenAIPartConverter>();
+
+      expect(toGenAIParts([], customConverter)).toEqual([]);
+      expect(customConverter).not.toHaveBeenCalled();
+    });
+
+    it('exports toGenAIPart publicly so custom converters can delegate unhandled parts', () => {
+      expect(rootToGenAIPart).toBe(toGenAIPart);
+      expect(subpathToGenAIPart).toBe(toGenAIPart);
+
+      const customConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'data' && 'custom' in part.data) {
+          return {text: `custom:${String(part.data['custom'])}`};
+        }
+        return rootToGenAIPart(part);
+      };
+
+      const result = toGenAIParts(
+        [
+          {kind: 'data', data: {custom: 'tag'}},
+          {kind: 'text', text: 'standard'},
+        ],
+        customConverter,
+      );
+
+      expect(result).toEqual([
+        {text: 'custom:tag'},
+        {text: 'standard', thought: false},
+      ]);
+    });
+  });
+
+  describe('toGenAIContent', () => {
+    it('preserves user and model roles from A2A message', () => {
+      const userMessage: Message = {
+        kind: 'message',
+        messageId: 'msg-user',
+        role: 'user',
+        parts: [{kind: 'text', text: 'hi'}],
+      };
+      const agentMessage: Message = {
+        kind: 'message',
+        messageId: 'msg-agent',
+        role: 'agent',
+        parts: [{kind: 'text', text: 'hello'}],
+      };
+
+      expect(toGenAIContent(userMessage)).toEqual({
+        role: 'user',
+        parts: [{text: 'hi', thought: false}],
+      });
+      expect(toGenAIContent(agentMessage)).toEqual({
+        role: 'model',
+        parts: [{text: 'hello', thought: false}],
+      });
+    });
+
+    it('forwards custom A2APartToGenAIPartConverter and flattens or skips parts', () => {
+      const customConverter: A2APartToGenAIPartConverter = (part) => {
+        if (part.kind === 'text' && part.text === 'drop') {
+          return undefined;
+        }
+        if (part.kind === 'text' && part.text === 'split') {
+          return [{text: 'a'}, {text: 'b'}];
+        }
+        return {text: 'kept'};
+      };
+      const message: Message = {
+        kind: 'message',
+        messageId: 'msg-custom',
+        role: 'user',
+        parts: [
+          {kind: 'text', text: 'drop'},
+          {kind: 'text', text: 'split'},
+          {kind: 'text', text: 'keep'},
+        ],
+      };
+
+      expect(toGenAIContent(message, customConverter)).toEqual({
+        role: 'user',
+        parts: [{text: 'a'}, {text: 'b'}, {text: 'kept'}],
+      });
+    });
+
+    it('returns empty parts without calling custom converter when message parts are empty', () => {
+      const customConverter = vi.fn<A2APartToGenAIPartConverter>();
+      const message: Message = {
+        kind: 'message',
+        messageId: 'msg-empty',
+        role: 'agent',
+        parts: [],
+      };
+
+      expect(toGenAIContent(message, customConverter)).toEqual({
+        role: 'model',
+        parts: [],
+      });
+      expect(customConverter).not.toHaveBeenCalled();
+    });
+
+    it('returns empty parts when custom converter skips all message parts', () => {
+      const message: Message = {
+        kind: 'message',
+        messageId: 'msg-all-skipped',
+        role: 'user',
+        parts: [{kind: 'text', text: 'skip-me'}],
+      };
+
+      expect(toGenAIContent(message, () => undefined)).toEqual({
+        role: 'user',
+        parts: [],
+      });
     });
   });
 

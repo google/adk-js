@@ -6,8 +6,10 @@
 
 import {DataPart, Task, TextPart} from '@a2a-js/sdk';
 import {
+  type A2APartToGenAIPartConverter,
   Event as AdkEvent,
   ExecutorContext,
+  type GenAIPartToA2APartConverter,
   createEvent,
   createEventActions,
 } from '@google/adk';
@@ -257,6 +259,40 @@ describe('event_processor_utils', () => {
       );
 
       expect(result.status.state).toBe('failed');
+    });
+
+    it('forwards options.partConverter when building paused status update parts', () => {
+      const partConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {
+          id: part.functionCall?.id,
+          name: part.functionCall?.name,
+          custom: true,
+        },
+        metadata: {adk_type: 'function_call'},
+      }));
+      const events: AdkEvent[] = [
+        createEvent({
+          longRunningToolIds: ['call-1'],
+          content: {
+            parts: [{functionCall: {id: 'call-1', name: 'askUser', args: {}}}],
+          },
+        }),
+      ];
+
+      const result = getFinalTaskStatusUpdate(events, mockContext, {
+        partConverter,
+      });
+
+      expect(partConverter).toHaveBeenCalledTimes(1);
+      expect(result.status.state).toBe('input-required');
+      expect(result.status.message?.parts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'call-1', name: 'askUser', custom: true},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
     });
   });
 
@@ -557,6 +593,56 @@ describe('event_processor_utils', () => {
           contentless,
         ]),
       ).toBeUndefined();
+    });
+
+    it('forwards a2aPartConverter and genAIPartConverter when validating unanswered requests', () => {
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>(() => ({
+        functionCall: {id: 'custom-call', name: 'askUser', args: {}},
+      }));
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {id: part.functionCall?.id, customOutgoing: true},
+        metadata: {adk_type: 'function_call'},
+      }));
+      const task = {
+        id: 'task-1',
+        contextId: 'ctx-1',
+        kind: 'task',
+        status: {
+          state: 'input-required',
+          message: {
+            kind: 'message',
+            messageId: 'msg-1',
+            role: 'agent',
+            parts: [{kind: 'text', text: 'custom-encoded-request'}],
+          },
+        },
+      } as Task;
+
+      const result = getUnansweredRequestEvent({
+        taskId: 'task-1',
+        contextId: 'ctx-1',
+        task,
+        sessionEvents: [],
+        genAIContent: {parts: [{text: 'unrelated'}]} as GenAIContent,
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      expect(a2aPartConverter).toHaveBeenCalledTimes(1);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(1);
+      expect(result?.status.message?.parts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'custom-call', customOutgoing: true},
+          metadata: {adk_type: 'function_call'},
+        },
+        {
+          kind: 'text',
+          text: 'No input provided for function call id custom-call',
+          metadata: {validation_error: true},
+        },
+      ]);
     });
   });
 });
