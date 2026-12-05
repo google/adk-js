@@ -9,6 +9,7 @@ import type {SSEClientTransportOptions} from '@modelcontextprotocol/sdk/client/s
 import type {StdioServerParameters} from '@modelcontextprotocol/sdk/client/stdio.js';
 import type {StreamableHTTPClientTransportOptions} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type {RequestOptions} from '@modelcontextprotocol/sdk/shared/protocol.js';
+import type {Transport} from '@modelcontextprotocol/sdk/shared/transport.js';
 
 import {instrumentMcpFetch} from '../../telemetry/api/instrumentation.js';
 import {
@@ -261,6 +262,7 @@ export class MCPSessionManager {
       () => import('@modelcontextprotocol/sdk/client/index.js'),
     );
     const client = new Client({name: 'MCPClient', version: '1.0.0'});
+    let transport: Transport | undefined;
 
     try {
       switch (this.connectionParams.type) {
@@ -269,7 +271,7 @@ export class MCPSessionManager {
             MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/stdio.js'),
           );
-          const transport = new StdioClientTransport(
+          transport = new StdioClientTransport(
             this.connectionParams.serverParams,
           );
           transport.onerror = logTransportError;
@@ -281,7 +283,7 @@ export class MCPSessionManager {
             MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
           );
-          const transport = new StreamableHTTPClientTransport(
+          transport = new StreamableHTTPClientTransport(
             new URL(this.connectionParams.url),
             buildTransportOptions(this.connectionParams, headers),
           );
@@ -294,7 +296,7 @@ export class MCPSessionManager {
             MCP_SDK,
             () => import('@modelcontextprotocol/sdk/client/sse.js'),
           );
-          const transport = new SSEClientTransport(
+          transport = new SSEClientTransport(
             new URL(this.connectionParams.url),
             buildSseTransportOptions(this.connectionParams, headers),
           );
@@ -309,6 +311,7 @@ export class MCPSessionManager {
         }
       }
     } catch (err) {
+      await Promise.allSettled([client.close(), transport?.close?.()]);
       throw new Error('Failed to create MCP session: ' + formatError(err), {
         cause: err,
       });
