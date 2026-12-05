@@ -14,10 +14,15 @@ import {
   Part,
   PartialArg,
 } from '@google/genai';
-import {JSONPath} from 'jsonpath-plus';
 import {generateClientFunctionCallId} from '../events/event.js';
 import {FeatureName, isFeatureEnabled} from '../features/feature_registry.js';
 import {createLlmResponse, LlmResponse} from '../models/llm_response.js';
+import {
+  getValueByJsonPath,
+  parseJsonPath,
+  setValueByJsonPath,
+  UNSAFE_PROPERTY_KEYS,
+} from './json_path_tracker.js';
 
 interface StreamingStrategy {
   processResponse(
@@ -25,12 +30,6 @@ interface StreamingStrategy {
   ): AsyncGenerator<LlmResponse, void, void>;
   close(): Part[] | undefined;
 }
-
-/**
- * Property keys that must never be written through a model-controlled JSON
- * path, to prevent prototype pollution of `Object.prototype`.
- */
-const UNSAFE_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Progressive strategy for SSE streaming mode: flushes parts as they arrive.
@@ -82,25 +81,13 @@ class ProgressiveStrategy implements StreamingStrategy {
       const stringChunk = stringValue;
       hasValue = true;
 
-      const pathParts = JSONPath.toPathArray(jsonPath).filter(
-        (p) => p !== '$' && p !== '$[',
+      const pathParts = parseJsonPath(jsonPath);
+      const [existingValue, found] = getValueByJsonPath(
+        this.currentFcArgs,
+        pathParts,
       );
 
-      let existingValue: unknown = this.currentFcArgs;
-      for (const part of pathParts) {
-        if (
-          existingValue &&
-          typeof existingValue === 'object' &&
-          part in existingValue
-        ) {
-          existingValue = (existingValue as Record<string, unknown>)[part];
-        } else {
-          existingValue = undefined;
-          break;
-        }
-      }
-
-      if (typeof existingValue === 'string') {
+      if (found && typeof existingValue === 'string') {
         value = existingValue + stringChunk;
       } else {
         value = stringChunk;
@@ -120,29 +107,20 @@ class ProgressiveStrategy implements StreamingStrategy {
   }
 
   private setValueByJsonPath(jsonPath: string, value: unknown): void {
-    const pathParts = JSONPath.toPathArray(jsonPath).filter(
-      (p) => p !== '$' && p !== '$[',
-    );
+    const pathParts = parseJsonPath(jsonPath);
 
     // Reject model-controlled paths that target prototype-chain properties,
     // which would otherwise pollute `Object.prototype` (e.g.
     // `$.__proto__.polluted`).
-    if (pathParts.some((part) => UNSAFE_PROPERTY_KEYS.has(String(part)))) {
+    if (
+      pathParts.some(
+        (part) => typeof part === 'string' && UNSAFE_PROPERTY_KEYS.has(part),
+      )
+    ) {
       return;
     }
 
-    let current = this.currentFcArgs;
-    for (let i = 0; i < pathParts.length - 1; i++) {
-      const part = pathParts[i];
-      if (!Object.prototype.hasOwnProperty.call(current, part)) {
-        current[part] = {};
-      }
-      current = current[part] as Record<string, unknown>;
-    }
-
-    if (pathParts.length > 0) {
-      current[pathParts[pathParts.length - 1]] = value;
-    }
+    setValueByJsonPath(this.currentFcArgs, pathParts, value);
   }
 
   private flushFunctionCallToSequence(): void {
