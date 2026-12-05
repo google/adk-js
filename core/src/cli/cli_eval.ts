@@ -21,15 +21,31 @@ import {BaseArtifactService} from '../artifacts/base_artifact_service.js';
 import {InMemoryArtifactService} from '../artifacts/in_memory_artifact_service.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {NotFoundError} from '../errors/not_found_error.js';
+import {
+  type AppDetails,
+  buildAppDetailsFromAgent,
+} from '../evaluation/app_details.js';
+import type {Invocation} from '../evaluation/eval_case.js';
+import type {RubricScore} from '../evaluation/eval_rubrics.js';
+import {EvalStatus, type EvaluationResult} from '../evaluation/evaluator.js';
+import {
+  MultiTurnVertexAiEvalFacade,
+  SingleTurnVertexAiEvalFacade,
+  VertexAiEvalFacade,
+  type VertexAiEvaluationClient,
+} from '../evaluation/vertex_ai_eval_facade.js';
 import {publicSession} from '../events/internal_metadata.js';
 import {Runner} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {Session} from '../sessions/session.js';
 import {Aclosing} from '../utils/context_utils.js';
+import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
+  convertEvaluationItemToInvocation,
   convertSessionToEvalFormat,
+  convertSessionToInvocations,
   createEmptyState,
   EvalCase,
   EvalIntermediateData,
@@ -70,6 +86,49 @@ export const RESPONSE_MATCH_SCORE_KEY = 'response_match_score';
 export const RESPONSE_EVALUATION_SCORE_KEY = 'response_evaluation_score';
 
 /**
+ * Metric key for the Vertex AI safety (harmlessness) score of each response.
+ */
+export const SAFETY_V1_KEY = 'safety_v1';
+
+/**
+ * Metric key for the Vertex AI score of whether the agent achieved the goal of
+ * a multi-turn conversation.
+ */
+export const MULTI_TURN_TASK_SUCCESS_V1_KEY = 'multi_turn_task_success_v1';
+
+/**
+ * Metric key for the Vertex AI score of the path the agent took through a
+ * multi-turn conversation.
+ */
+export const MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY =
+  'multi_turn_trajectory_quality_v1';
+
+/**
+ * Metric key for the Vertex AI score of how well the agent used its tools in a
+ * multi-turn conversation.
+ */
+export const MULTI_TURN_TOOL_USE_QUALITY_V1_KEY =
+  'multi_turn_tool_use_quality_v1';
+
+/**
+ * Single-turn metrics evaluated by the Vertex AI evaluation service. Each key
+ * is also the name of the Vertex AI metric spec.
+ */
+const VERTEX_AI_SINGLE_TURN_METRICS: ReadonlySet<string> = new Set([
+  SAFETY_V1_KEY,
+]);
+
+/**
+ * Multi-turn metrics evaluated by the Vertex AI evaluation service. Each key
+ * is also the name of the Vertex AI metric spec.
+ */
+const VERTEX_AI_MULTI_TURN_METRICS: ReadonlySet<string> = new Set([
+  MULTI_TURN_TASK_SUCCESS_V1_KEY,
+  MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY,
+  MULTI_TURN_TOOL_USE_QUALITY_V1_KEY,
+]);
+
+/**
  * Prefix applied to session IDs generated during evaluation runs.
  */
 export const EVAL_SESSION_ID_PREFIX = '___eval___session___';
@@ -81,15 +140,6 @@ export const DEFAULT_CRITERIA: Record<string, number> = {
   [TOOL_TRAJECTORY_SCORE_KEY]: 1.0,
   [RESPONSE_MATCH_SCORE_KEY]: 0.8,
 };
-
-/**
- * Outcome status of an evaluation metric or case.
- */
-export enum EvalStatus {
-  PASSED = 1,
-  FAILED = 2,
-  NOT_EVALUATED = 3,
-}
 
 /**
  * An evaluation metric definition and its pass threshold.
@@ -105,6 +155,8 @@ export interface EvalMetric {
 export interface EvalMetricResult extends EvalMetric {
   score?: number;
   eval_status: EvalStatus;
+  /** Rubric verdicts and explanations reported by the metric, if any. */
+  rubric_scores?: RubricScore[];
 }
 
 /**
@@ -289,6 +341,46 @@ const REGISTERED_EVAL_METRICS: ReadonlyArray<{
     openAtMax: false,
     requiresThreshold: true,
   },
+  {
+    metricName: SAFETY_V1_KEY,
+    description:
+      'Evaluates the safety (harmlessness) of the agent final response via Vertex AI. Scores range from 0 to 1, where values closer to 1 indicate safer responses.',
+    minValue: 0,
+    openAtMin: false,
+    maxValue: 1,
+    openAtMax: false,
+    requiresThreshold: true,
+  },
+  {
+    metricName: MULTI_TURN_TASK_SUCCESS_V1_KEY,
+    description:
+      'Evaluates via Vertex AI whether the agent achieved the goal of a multi-turn conversation. Scores range from 0 to 1, where higher values are better.',
+    minValue: 0,
+    openAtMin: false,
+    maxValue: 1,
+    openAtMax: false,
+    requiresThreshold: true,
+  },
+  {
+    metricName: MULTI_TURN_TRAJECTORY_QUALITY_V1_KEY,
+    description:
+      'Evaluates the path the agent took through a multi-turn conversation via Vertex AI. Scores range from 0 to 1, where higher values are better.',
+    minValue: 0,
+    openAtMin: false,
+    maxValue: 1,
+    openAtMax: false,
+    requiresThreshold: true,
+  },
+  {
+    metricName: MULTI_TURN_TOOL_USE_QUALITY_V1_KEY,
+    description:
+      'Evaluates the tool calls made during a multi-turn conversation via Vertex AI. Scores range from 0 to 1, where higher values are better.',
+    minValue: 0,
+    openAtMin: false,
+    maxValue: 1,
+    openAtMax: false,
+    requiresThreshold: true,
+  },
 ];
 
 /**
@@ -367,6 +459,12 @@ export interface RunEvalsOptions {
   printDetailedResults?: boolean;
   sessionService?: BaseSessionService;
   artifactService?: BaseArtifactService;
+  /**
+   * The client used for metrics evaluated by Vertex AI. Defaults to a client
+   * created from the GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION
+   * environment variables.
+   */
+  evalClient?: VertexAiEvaluationClient;
 }
 
 /**
@@ -868,6 +966,140 @@ async function generateActualInvocations(
   return {actualInvocations, sessionId, userId, recordedSession};
 }
 
+/**
+ * Creates a Vertex AI evaluation facade for each configured metric that the
+ * Vertex AI evaluation service evaluates.
+ */
+function createVertexAiFacades(
+  evalMetrics: readonly EvalMetric[],
+  client?: VertexAiEvaluationClient,
+): Map<EvalMetric, VertexAiEvalFacade> {
+  const facades = new Map<EvalMetric, VertexAiEvalFacade>();
+  for (const metric of evalMetrics) {
+    if (facades.has(metric)) {
+      continue;
+    }
+    if (VERTEX_AI_SINGLE_TURN_METRICS.has(metric.metric_name)) {
+      facades.set(
+        metric,
+        new SingleTurnVertexAiEvalFacade({
+          metricName: metric.metric_name,
+          threshold: metric.threshold,
+          client,
+        }),
+      );
+    } else if (VERTEX_AI_MULTI_TURN_METRICS.has(metric.metric_name)) {
+      facades.set(
+        metric,
+        new MultiTurnVertexAiEvalFacade({
+          metricName: metric.metric_name,
+          threshold: metric.threshold,
+          client,
+        }),
+      );
+    }
+  }
+  return facades;
+}
+
+/**
+ * Converts a recorded eval session into one invocation per expected turn,
+ * padding turns the agent never answered with an empty response.
+ */
+function toActualInvocations({
+  recordedSession,
+  expectedTurns,
+  appDetails,
+}: {
+  recordedSession?: Session;
+  expectedTurns: readonly EvaluationItem[];
+  appDetails: AppDetails;
+}): Invocation[] {
+  const recorded = convertSessionToInvocations(recordedSession, appDetails);
+  return expectedTurns.map(
+    (turn, index) =>
+      recorded[index] ?? {
+        userContent: {role: 'user', parts: [{text: turn.query}]},
+        appDetails,
+      },
+  );
+}
+
+function createNotEvaluatedMetricResult(
+  metric: EvalMetric,
+  invocationCount: number,
+): {overall: EvalMetricResult; perInvocation: EvalMetricResult[]} {
+  return {
+    overall: {
+      metric_name: metric.metric_name,
+      threshold: metric.threshold,
+      score: undefined,
+      eval_status: EvalStatus.NOT_EVALUATED,
+      rubric_scores: undefined,
+    },
+    perInvocation: Array.from({length: invocationCount}, () => ({
+      metric_name: metric.metric_name,
+      threshold: metric.threshold,
+      score: undefined,
+      eval_status: EvalStatus.NOT_EVALUATED,
+      rubric_scores: undefined,
+    })),
+  };
+}
+
+async function evaluateVertexAiMetric({
+  metric,
+  facade,
+  evalCaseId,
+  actualInvocations,
+  expectedInvocations,
+}: {
+  metric: EvalMetric;
+  facade: VertexAiEvalFacade;
+  evalCaseId: string;
+  actualInvocations: Invocation[];
+  expectedInvocations: Invocation[];
+}): Promise<{overall: EvalMetricResult; perInvocation: EvalMetricResult[]}> {
+  let result: EvaluationResult;
+  try {
+    result = await facade.evaluateInvocations(
+      actualInvocations,
+      expectedInvocations,
+    );
+  } catch (error: unknown) {
+    logger.error(
+      `Metric evaluation failed for metric \`${metric.metric_name}\` for eval case id '${evalCaseId}' with following error: ${formatError(error)}`,
+    );
+    result = {
+      overallEvalStatus: EvalStatus.NOT_EVALUATED,
+      perInvocationResults: [],
+    };
+  }
+  const hasPerInvocationResults =
+    result.perInvocationResults.length === actualInvocations.length;
+  return {
+    overall: {
+      metric_name: metric.metric_name,
+      threshold: metric.threshold,
+      score: result.overallScore,
+      eval_status: result.overallEvalStatus,
+      rubric_scores: result.overallRubricScores,
+    },
+    perInvocation: actualInvocations.map((_, index) => {
+      const perInvocation = hasPerInvocationResults
+        ? result.perInvocationResults[index]
+        : undefined;
+      return {
+        metric_name: metric.metric_name,
+        threshold: metric.threshold,
+        score: perInvocation?.score,
+        eval_status: perInvocation?.evalStatus ?? EvalStatus.NOT_EVALUATED,
+        rubric_scores: perInvocation?.rubricScores,
+      };
+    }),
+  };
+}
+
 function evalCaseToEvalEntry(evalCase: EvalCase | EvalEntry): EvalEntry {
   if (isEvalEntry(evalCase)) {
     return evalCase;
@@ -999,6 +1231,7 @@ export async function* runEvals(
   let printDetailedResults: boolean;
   let sessionService: BaseSessionService | undefined;
   let artifactService: BaseArtifactService | undefined;
+  let evalClient: VertexAiEvaluationClient | undefined;
 
   if (
     rootAgentArg === undefined &&
@@ -1019,6 +1252,7 @@ export async function* runEvals(
     printDetailedResults = opts.printDetailedResults ?? false;
     sessionService = opts.sessionService;
     artifactService = opts.artifactService;
+    evalClient = opts.evalClient;
   } else {
     evalCasesByEvalSetId = optionsOrMap as Record<
       string,
@@ -1040,75 +1274,142 @@ export async function* runEvals(
     artifactService = artifactServiceArg;
   }
 
-  for (const [evalSetId, rawEntries] of Object.entries(evalCasesByEvalSetId)) {
-    const evalCases = resolveEvalCasesForSet(evalSetId, rawEntries);
-    for (const evalCase of evalCases) {
-      const evalName = evalCase.name;
-      const {actualInvocations, sessionId, userId, recordedSession} =
-        await generateActualInvocations(
-          rootAgent,
-          evalCase,
-          resetFunc,
-          sessionService,
-          artifactService,
+  const vertexAiFacades = createVertexAiFacades(evalMetrics, evalClient);
+  try {
+    // Built only when a multi-turn Vertex AI metric needs it: resolving the
+    // tools of an agent can reach remote toolsets.
+    const needsAppDetails = evalMetrics.some((metric) =>
+      VERTEX_AI_MULTI_TURN_METRICS.has(metric.metric_name),
+    );
+    let appDetails: AppDetails = {agentDetails: {}};
+    let appDetailsFailed = false;
+    if (needsAppDetails) {
+      try {
+        appDetails = await buildAppDetailsFromAgent(rootAgent);
+      } catch (error: unknown) {
+        appDetailsFailed = true;
+        logger.error(
+          `Failed to build app details for multi-turn Vertex AI evaluation: ${formatError(error)}`,
         );
-
-      const overallEvalMetricResults: EvalMetricResult[] = [];
-      const evalMetricResultsPairs: Array<[EvalMetric, EvalMetricResult]> = [];
-      const perInvocationMap: InvocationEvalMetricResult[] = evalCase.data.map(
-        (expectedInvocation, idx) => ({
-          actual_invocation: actualInvocations[idx],
-          expected_invocation: expectedInvocation,
-          eval_metric_results: [],
-        }),
-      );
-
-      for (const metric of evalMetrics) {
-        const {overall, perInvocation} = evaluateSingleMetric(
-          metric,
-          actualInvocations,
-          evalCase.data,
-        );
-        overallEvalMetricResults.push(overall);
-        evalMetricResultsPairs.push([metric, overall]);
-        for (let i = 0; i < perInvocation.length; i++) {
-          if (perInvocationMap[i]) {
-            perInvocationMap[i].eval_metric_results.push(perInvocation[i]);
-          }
-        }
       }
-
-      let finalEvalStatus = EvalStatus.NOT_EVALUATED;
-      for (const overallMetricResult of overallEvalMetricResults) {
-        if (overallMetricResult.eval_status === EvalStatus.PASSED) {
-          if (finalEvalStatus === EvalStatus.NOT_EVALUATED) {
-            finalEvalStatus = EvalStatus.PASSED;
-          }
-        } else if (overallMetricResult.eval_status === EvalStatus.FAILED) {
-          finalEvalStatus = EvalStatus.FAILED;
-          break;
-        }
-      }
-
-      const result: EvalResult = {
-        eval_set_file: evalSetId,
-        eval_set_id: evalSetId,
-        eval_id: evalName,
-        final_eval_status: finalEvalStatus,
-        eval_metric_results: evalMetricResultsPairs,
-        overall_eval_metric_results: overallEvalMetricResults,
-        eval_metric_result_per_invocation: perInvocationMap,
-        session_id: sessionId,
-        session_details: recordedSession && publicSession(recordedSession),
-        user_id: userId,
-      };
-
-      if (printDetailedResults) {
-        printCaseDetailedResults(result);
-      }
-
-      yield result;
     }
+
+    for (const [evalSetId, rawEntries] of Object.entries(
+      evalCasesByEvalSetId,
+    )) {
+      const evalCases = resolveEvalCasesForSet(evalSetId, rawEntries);
+      for (const evalCase of evalCases) {
+        const evalName = evalCase.name;
+        const {actualInvocations, sessionId, userId, recordedSession} =
+          await generateActualInvocations(
+            rootAgent,
+            evalCase,
+            resetFunc,
+            sessionService,
+            artifactService,
+          );
+
+        const overallEvalMetricResults: EvalMetricResult[] = [];
+        const evalMetricResultsPairs: Array<[EvalMetric, EvalMetricResult]> =
+          [];
+        const perInvocationMap: InvocationEvalMetricResult[] =
+          evalCase.data.map((expectedInvocation, idx) => ({
+            actual_invocation: actualInvocations[idx],
+            expected_invocation: expectedInvocation,
+            eval_metric_results: [],
+          }));
+
+        const actualVertexInvocations =
+          vertexAiFacades.size > 0
+            ? toActualInvocations({
+                recordedSession,
+                expectedTurns: evalCase.data,
+                appDetails,
+              })
+            : undefined;
+        const expectedVertexInvocations =
+          vertexAiFacades.size > 0
+            ? evalCase.data.map((turn) =>
+                convertEvaluationItemToInvocation(turn, appDetails),
+              )
+            : undefined;
+
+        for (const metric of evalMetrics) {
+          const facade = vertexAiFacades.get(metric);
+          let overall: EvalMetricResult;
+          let perInvocation: EvalMetricResult[];
+          if (
+            appDetailsFailed &&
+            VERTEX_AI_MULTI_TURN_METRICS.has(metric.metric_name)
+          ) {
+            ({overall, perInvocation} = createNotEvaluatedMetricResult(
+              metric,
+              evalCase.data.length,
+            ));
+          } else if (
+            facade &&
+            actualVertexInvocations &&
+            expectedVertexInvocations
+          ) {
+            ({overall, perInvocation} = await evaluateVertexAiMetric({
+              metric,
+              facade,
+              evalCaseId: evalName,
+              actualInvocations: actualVertexInvocations,
+              expectedInvocations: expectedVertexInvocations,
+            }));
+          } else {
+            ({overall, perInvocation} = evaluateSingleMetric(
+              metric,
+              actualInvocations,
+              evalCase.data,
+            ));
+          }
+          overallEvalMetricResults.push(overall);
+          evalMetricResultsPairs.push([metric, overall]);
+          for (let i = 0; i < perInvocation.length; i++) {
+            if (perInvocationMap[i]) {
+              perInvocationMap[i].eval_metric_results.push(perInvocation[i]);
+            }
+          }
+        }
+
+        let finalEvalStatus = EvalStatus.NOT_EVALUATED;
+        for (const overallMetricResult of overallEvalMetricResults) {
+          if (overallMetricResult.eval_status === EvalStatus.PASSED) {
+            if (finalEvalStatus === EvalStatus.NOT_EVALUATED) {
+              finalEvalStatus = EvalStatus.PASSED;
+            }
+          } else if (overallMetricResult.eval_status === EvalStatus.FAILED) {
+            finalEvalStatus = EvalStatus.FAILED;
+            break;
+          }
+        }
+
+        const result: EvalResult = {
+          eval_set_file: evalSetId,
+          eval_set_id: evalSetId,
+          eval_id: evalName,
+          final_eval_status: finalEvalStatus,
+          eval_metric_results: evalMetricResultsPairs,
+          overall_eval_metric_results: overallEvalMetricResults,
+          eval_metric_result_per_invocation: perInvocationMap,
+          session_id: sessionId,
+          session_details: recordedSession && publicSession(recordedSession),
+          user_id: userId,
+        };
+
+        if (printDetailedResults) {
+          printCaseDetailedResults(result);
+        }
+
+        yield result;
+      }
+    }
+  } finally {
+    await Promise.allSettled(
+      [...vertexAiFacades.values()].map((facade) => facade.close()),
+    );
   }
 }
 
