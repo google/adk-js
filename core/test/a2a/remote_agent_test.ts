@@ -832,7 +832,8 @@ describe('A2ARemoteAgent', () => {
       // empty
     }
 
-    const dumped = JSON.stringify(capturedParts);
+    expect(mockClient.sendMessageStream).not.toHaveBeenCalled();
+    const dumped = JSON.stringify(capturedParts ?? []);
     expect(dumped).not.toContain('SUPER_SECRET_TOKEN');
   });
 
@@ -1027,7 +1028,8 @@ describe('A2ARemoteAgent', () => {
       // empty
     }
 
-    const dumped = JSON.stringify(capturedParts);
+    expect(mockClient.sendMessageStream).not.toHaveBeenCalled();
+    const dumped = JSON.stringify(capturedParts ?? []);
     expect(dumped).not.toContain('SUPER_SECRET_DO_NOT_LEAK');
   });
 
