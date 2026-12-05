@@ -40,6 +40,7 @@ import {
 import {
   bearerTokenAuthenticator,
   extractBearerToken,
+  getA2aCallerKind,
   googleIapAuthenticator,
   googleIdTokenAuthenticator,
   isUserAuthorizedForTarget,
@@ -2525,6 +2526,37 @@ describe('toA2aUserBuilder', () => {
     await expect(
       asyncRejectingBuilder(createExpressRequest({})),
     ).rejects.toThrow('async auth boom');
+  });
+
+  it('attaches a non-enumerable caller kind marker without altering Object.keys or serialization', async () => {
+    const userBuilder = toA2aUserBuilder(() => ({
+      authenticated: true,
+      kind: 'user',
+      userId: 'alice',
+    }));
+    const serviceBuilder = toA2aUserBuilder(() => ({
+      authenticated: true,
+      kind: 'service',
+      userId: 'gateway-service',
+    }));
+
+    const user = await userBuilder(createExpressRequest({}));
+    const service = await serviceBuilder(createExpressRequest({}));
+
+    expect(getA2aCallerKind(user)).toBe('user');
+    expect(getA2aCallerKind(service)).toBe('service');
+    expect(Object.keys(user)).toEqual(['isAuthenticated', 'userName']);
+    expect(Object.keys(service)).toEqual(['isAuthenticated', 'userName']);
+    expect(JSON.parse(JSON.stringify(user))).toEqual({
+      isAuthenticated: true,
+      userName: 'alice',
+    });
+    expect(
+      getA2aCallerKind({isAuthenticated: true, userName: 'bob'}),
+    ).toBeUndefined();
+    expect(getA2aCallerKind(null)).toBeUndefined();
+    expect(getA2aCallerKind(undefined)).toBeUndefined();
+    expect(getA2aCallerKind('user')).toBeUndefined();
   });
 });
 

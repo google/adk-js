@@ -6,11 +6,15 @@
 
 import {describe, expect, it} from 'vitest';
 
+import {stripTrailingDots as reexportedStripTrailingDots} from '../../src/utils/resource_name_validation.js';
 import {
   isHttpUrl,
   isIpAddress,
   isLinkLocalAddress,
+  isLocalhostHostname,
   isNonGlobalAddress,
+  normalizeHost,
+  stripTrailingDots,
 } from '../../src/utils/ssrf_guard.js';
 
 describe('isHttpUrl', () => {
@@ -147,7 +151,74 @@ describe('isNonGlobalAddress at IPv6 prefix boundaries', () => {
     ['2001:db9::1', false],
     ['100::ffff:ffff:ffff:ffff', true],
     ['100:0:0:1::', false],
+    ['::ffff:0:0:0', true],
+    ['::ffff:0:0:1', true],
+    ['::ffff:0:ffff:ffff', true],
+    ['::ffff:1:0:0', false],
+    ['2001::', true],
+    ['2001::1', true],
+    ['2001:0:ffff:ffff:ffff:ffff:ffff:ffff', true],
+    ['2001:1::1', false],
+    ['2001:2::', true],
+    ['2001:2:0:ffff::1', true],
+    ['2001:2:1::1', false],
+    ['2001:10::', true],
+    ['2001:1f:ffff::1', true],
+    ['2001:f::1', false],
+    ['2001:20::1', false],
+    ['3fff::', true],
+    ['3fff:fff:ffff::1', true],
+    ['3fff:1000::1', false],
+    ['3ffe:ffff::1', false],
+    ['fec0::', true],
+    ['fec0::1', true],
+    ['feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', true],
+    ['fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff', false],
   ])('classifies %s as non-global: %s', (address, expected) => {
     expect(isNonGlobalAddress(address)).toBe(expected);
+  });
+});
+
+describe('stripTrailingDots', () => {
+  it('strips trailing dots without altering leading or internal dots', () => {
+    expect(stripTrailingDots('')).toBe('');
+    expect(stripTrailingDots('...')).toBe('');
+    expect(stripTrailingDots('localhost.')).toBe('localhost');
+    expect(stripTrailingDots('a.b.c...')).toBe('a.b.c');
+    expect(stripTrailingDots('..a.b')).toBe('..a.b');
+    expect(stripTrailingDots(`a${'.'.repeat(60000)}`)).toBe('a');
+    expect(reexportedStripTrailingDots).toBe(stripTrailingDots);
+  });
+});
+
+describe('isLocalhostHostname', () => {
+  it.each([
+    ['localhost', true],
+    ['LOCALHOST', true],
+    ['localhost.', true],
+    ['sub.localhost', true],
+    ['sub.localhost...', true],
+    [`localhost${'.'.repeat(60000)}`, true],
+    ['example.com', false],
+    ['notlocalhost', false],
+    ['localhost.example.com', false],
+    [`a${'.'.repeat(60000)}`, false],
+  ])('classifies %s as localhost: %s', (hostname, expected) => {
+    expect(isLocalhostHostname(hostname)).toBe(expected);
+  });
+});
+
+describe('normalizeHost', () => {
+  it.each([
+    ['[::1]', '::1'],
+    ['[2001:db8::1]', '2001:db8::1'],
+    ['example.com', 'example.com'],
+    ['127.0.0.1', '127.0.0.1'],
+    ['[::1', '[::1'],
+    ['::1]', '::1]'],
+    ['[', '['],
+    [']', ']'],
+  ])('normalizes %s to %s', (input, expected) => {
+    expect(normalizeHost(input)).toBe(expected);
   });
 });

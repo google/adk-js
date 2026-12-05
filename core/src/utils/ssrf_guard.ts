@@ -72,11 +72,17 @@ const NON_GLOBAL_IPV4_CIDRS = [
 const NON_GLOBAL_IPV6_CIDRS = [
   '::/128', // unspecified
   '::1/128', // loopback
+  '::ffff:0:0:0/96', // IPv4-translated (RFC 2765)
   '64:ff9b:1::/48', // local NAT64
   '100::/64', // discard-only
+  '2001::/32', // Teredo (RFC 4380)
+  '2001:2::/48', // benchmarking (RFC 5180)
+  '2001:10::/28', // ORCHID (RFC 4843)
   '2001:db8::/32', // documentation
+  '3fff::/20', // documentation (RFC 9637)
   'fc00::/7', // unique-local (ULA, private)
   'fe80::/10', // link-local
+  'fec0::/10', // deprecated site-local (RFC 3879)
   'ff00::/8', // multicast
 ].map(parseIpv6Cidr);
 
@@ -93,17 +99,31 @@ export function isHttpUrl(url: URL): boolean {
 }
 
 /**
+ * Strips trailing dots (`.`) from `value` in linear time without regex
+ * backtracking.
+ */
+export function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 0x2e /* '.' */) {
+    end--;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
  * Returns `true` for `localhost` and any `*.localhost` name (case-insensitive,
  * ignoring a trailing dot), matching Python's `_is_blocked_hostname` helper.
  */
 export function isLocalhostHostname(hostname: string): boolean {
-  const normalized = hostname.replace(/\.+$/, '').toLowerCase();
+  const normalized = stripTrailingDots(hostname).toLowerCase();
   return normalized === 'localhost' || normalized.endsWith('.localhost');
 }
 
 /** Strips the surrounding brackets from an IPv6 URL hostname (`[::1]` → `::1`). */
 export function normalizeHost(hostname: string): string {
-  return hostname.startsWith('[') ? hostname.slice(1, -1) : hostname;
+  return hostname.startsWith('[') && hostname.endsWith(']')
+    ? hostname.slice(1, -1)
+    : hostname;
 }
 
 /**

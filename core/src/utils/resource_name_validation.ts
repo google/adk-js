@@ -22,6 +22,7 @@ import {
   isNonGlobalAddress,
   normalizeHost,
   resolveHostAddresses,
+  stripTrailingDots,
 } from './ssrf_guard.js';
 
 const DEFAULT_MAX_URL_SEGMENT_LENGTH = 256;
@@ -183,17 +184,7 @@ export function hasAuthorityBackslash(trimmedUrl: string): boolean {
   return authority.includes('\\');
 }
 
-/**
- * Strips trailing dots (`.`) from `value` in linear time without regex
- * backtracking.
- */
-export function stripTrailingDots(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 0x2e /* '.' */) {
-    end--;
-  }
-  return end === value.length ? value : value.slice(0, end);
-}
+export {stripTrailingDots};
 
 function isHostInAllowlist(
   normalizedHost: string,

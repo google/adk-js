@@ -941,6 +941,22 @@ export function googleIapAuthenticator(
   };
 }
 
+const A2A_CALLER_KIND_SYMBOL = Symbol.for('google.adk.a2aCallerKind');
+
+/**
+ * Reads the caller kind attached by {@link toA2aUserBuilder}, or `undefined`
+ * when the object was produced by another `UserBuilder`.
+ */
+export function getA2aCallerKind(
+  user: unknown,
+): AuthenticatedCaller['kind'] | undefined {
+  if (typeof user !== 'object' || user === null) {
+    return undefined;
+  }
+  const kind = Reflect.get(user, A2A_CALLER_KIND_SYMBOL);
+  return kind === 'user' || kind === 'service' ? kind : undefined;
+}
+
 /**
  * Adapts an {@link AdkRequestAuthenticator} to `@a2a-js/sdk`'s `UserBuilder`
  * hook.
@@ -970,6 +986,13 @@ export function toA2aUserBuilder(
     ) {
       throw new Error('A2A request rejected: missing or invalid credentials.');
     }
-    return {isAuthenticated: true, userName};
+    const user = {isAuthenticated: true, userName};
+    Object.defineProperty(user, A2A_CALLER_KIND_SYMBOL, {
+      value: caller.kind,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return user;
   };
 }

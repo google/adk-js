@@ -1121,11 +1121,25 @@ describe('ToolAuthHandler OpenID Connect', () => {
     });
     const result = await handler.prepareAuthCredentials();
 
+    const expectedStoredCredential: AuthCredential = {
+      authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+      oauth2: {
+        clientId: 'client-id',
+        accessToken: 'existing-token',
+        refreshToken: 'refresh-token',
+      },
+    };
     expect(isRefreshNeededSpy).toHaveBeenCalledExactlyOnceWith(
-      existingCredential,
+      expectedStoredCredential,
     );
     expect(refreshSpy).toHaveBeenCalledExactlyOnceWith(
-      existingCredential,
+      {
+        ...expectedStoredCredential,
+        oauth2: {
+          ...expectedStoredCredential.oauth2,
+          clientSecret: credential.oauth2?.clientSecret,
+        },
+      },
       scheme,
     );
     expect(result.state).toBe('done');
@@ -1136,6 +1150,41 @@ describe('ToolAuthHandler OpenID Connect', () => {
 
     isRefreshNeededSpy.mockRestore();
     refreshSpy.mockRestore();
+  });
+
+  it('omits oauth2.clientSecret from session state in storeCredential without mutating caller input', () => {
+    const context = createToolContext();
+    const credentialStore = new ToolContextCredentialStore(context);
+    const input: AuthCredential = {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'client-id',
+        clientSecret: 'super-secret-value',
+        accessToken: 'access-token',
+        refreshToken: 'refresh-token',
+      },
+    };
+    const key = credentialStore.getCredentialKey(
+      OAUTH2_SCHEME,
+      OAUTH2_CREDENTIAL,
+    );
+
+    credentialStore.storeCredential(key, input);
+
+    expect(input.oauth2?.clientSecret).toBe('super-secret-value');
+    const stored = credentialStore.getCredential(
+      OAUTH2_SCHEME,
+      OAUTH2_CREDENTIAL,
+    );
+    expect(stored).toEqual({
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'client-id',
+        accessToken: 'access-token',
+        refreshToken: 'refresh-token',
+      },
+    });
+    expect(stored?.oauth2).not.toHaveProperty('clientSecret');
   });
 
   it('persists the refreshed OAuth2 credential back to the store', async () => {
@@ -1385,9 +1434,22 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     expect(first.authCredential?.http?.credentials.token).toBe(
       'first-access-token',
     );
-    expect(
-      credentialStore.getCredential(AUTH_CODE_SCHEME, AUTH_CODE_CREDENTIAL),
-    ).toEqual(redeemed);
+    const initiallyStored = credentialStore.getCredential(
+      AUTH_CODE_SCHEME,
+      AUTH_CODE_CREDENTIAL,
+    );
+    expect(initiallyStored).toEqual({
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'client-id',
+        redirectUri: 'https://example.com/callback',
+        accessToken: 'first-access-token',
+        refreshToken: 'refresh-token',
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    expect(initiallyStored?.oauth2).not.toHaveProperty('clientSecret');
+    expect(redeemed.oauth2?.clientSecret).toBe('client-secret');
     expect(fetchMock).not.toHaveBeenCalled();
 
     vi.setSystemTime(new Date('2026-01-01T02:00:00Z'));
@@ -1401,6 +1463,7 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     const body = tokenRequestBody(fetchMock, 0);
     expect(body.get('grant_type')).toBe('refresh_token');
     expect(body.get('refresh_token')).toBe('refresh-token');
+    expect(body.get('client_secret')).toBe('client-secret');
     const stored = credentialStore.getCredential(
       AUTH_CODE_SCHEME,
       AUTH_CODE_CREDENTIAL,
@@ -1408,6 +1471,7 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     expect(stored?.oauth2?.accessToken).toBe('second-access-token');
     expect(stored?.oauth2?.refreshToken).toBe('refresh-token');
     expect(stored?.oauth2?.expiresAt).toBe(Date.now() + 3_600_000);
+    expect(stored?.oauth2).not.toHaveProperty('clientSecret');
   });
 
   it('refreshes with the configured client credentials when the store omits them', async () => {

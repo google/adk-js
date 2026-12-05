@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
 import {AuthScheme, OAuth2Auth} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
@@ -22,6 +24,17 @@ import {
   createHash as shimCreateHash,
   randomBytes as shimRandomBytes,
 } from '../../../src/utils/crypto_shim.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 describe('oauth2_utils', () => {
   describe('getTokenEndpoint', () => {
@@ -78,6 +91,8 @@ describe('oauth2_utils', () => {
 
   describe('fetchOAuth2Tokens', () => {
     beforeEach(() => {
+      vi.clearAllMocks();
+      lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
       vi.stubGlobal('fetch', vi.fn());
     });
 
@@ -172,6 +187,97 @@ describe('oauth2_utils', () => {
       await expect(
         fetchOAuth2Tokens(
           'https://169.254.169.254/token',
+          new URLSearchParams(),
+        ),
+      ).rejects.toThrow('SSRF protection');
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+      'rejects a token endpoint resolving to non-global IP %j with SSRF protection before any fetch',
+      async (ip) => {
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+
+        await expect(
+          fetchOAuth2Tokens(
+            'https://auth.example.com/token',
+            new URLSearchParams(),
+          ),
+        ).rejects.toThrow('SSRF protection');
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a token endpoint with embedded credentials without leaking the password', async () => {
+      const secretPass = ['token', 'endpoint', 'secret'].join('-');
+
+      let caught: unknown;
+      try {
+        await fetchOAuth2Tokens(
+          `https://user:${secretPass}@auth.example.com/token`,
+          new URLSearchParams(),
+        );
+      } catch (error: unknown) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain('SSRF protection');
+      expect((caught as Error).message).not.toContain(secretPass);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects a token endpoint with a username-only credential without leaking the username', async () => {
+      const secretUser = ['token', 'endpoint', 'user'].join('-');
+
+      let caught: unknown;
+      try {
+        await fetchOAuth2Tokens(
+          `https://${secretUser}@auth.example.com/token`,
+          new URLSearchParams(),
+        );
+      } catch (error: unknown) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain('SSRF protection');
+      expect((caught as Error).message).not.toContain(secretUser);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      (secret: string) => `https://example.com\\user:${secret}@127.0.0.1/token`,
+      (secret: string) => `https:\\\\user:${secret}@127.0.0.1/token`,
+      (secret: string) =>
+        `not-a-url?code=${secret}&next=https://127.0.0.1/token`,
+    ])(
+      'redacts embedded credentials in authority-backslash and unparseable token endpoints',
+      async (buildEndpoint) => {
+        const secretPass = ['backslash', 'endpoint', 'secret'].join('-');
+        let caught: unknown;
+        try {
+          await fetchOAuth2Tokens(
+            buildEndpoint(secretPass),
+            new URLSearchParams(),
+          );
+        } catch (error: unknown) {
+          caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toContain('SSRF protection');
+        expect((caught as Error).message).not.toContain(secretPass);
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a token endpoint when DNS resolution fails before any fetch', async () => {
+      lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+
+      await expect(
+        fetchOAuth2Tokens(
+          'https://auth.example.com/token',
           new URLSearchParams(),
         ),
       ).rejects.toThrow('SSRF protection');
