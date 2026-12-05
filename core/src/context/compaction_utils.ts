@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {isCompactedEvent} from '../events/compacted_event.js';
+import {CompactedEvent, isCompactedEvent} from '../events/compacted_event.js';
 import {
   Event,
   getFunctionCalls,
@@ -18,24 +18,69 @@ import {
  * @param events The full history of events.
  * @param currentIsolationScope The scope of the caller. Events tagged with a
  *   different scope are withheld.
+ * @param isCompactionMarker Predicate identifying compaction summary events.
+ *   Defaults to {@link isCompactedEvent}.
  * @returns The active events, starting with the latest CompactedEvent if present.
  */
 export function getActiveEvents(
   events: Event[],
   currentIsolationScope?: string,
+  isCompactionMarker: (
+    event: Event,
+  ) => event is CompactedEvent = isCompactedEvent,
 ): Event[] {
   const visibleEvents = events.filter((event) =>
     isEventVisibleInIsolationScope(event, currentIsolationScope),
   );
-  const latest = visibleEvents.filter(isCompactedEvent).pop();
-  return latest
-    ? [
+  let latestIndex = -1;
+  for (let i = visibleEvents.length - 1; i >= 0; i--) {
+    if (isCompactionMarker(visibleEvents[i])) {
+      latestIndex = i;
+      break;
+    }
+  }
+  if (latestIndex === -1) {
+    return visibleEvents;
+  }
+
+  const latest = visibleEvents[latestIndex] as CompactedEvent;
+  if (latest.endEventId) {
+    let endEventIndex = -1;
+    for (let i = visibleEvents.length - 1; i >= 0; i--) {
+      const event = visibleEvents[i];
+      if (!isCompactedEvent(event) && event.id === latest.endEventId) {
+        endEventIndex = i;
+        break;
+      }
+    }
+    if (endEventIndex !== -1) {
+      return [
         latest,
-        ...visibleEvents.filter(
-          (e) => !isCompactedEvent(e) && e.timestamp > latest.endTime,
-        ),
-      ]
-    : visibleEvents;
+        ...visibleEvents
+          .slice(endEventIndex + 1)
+          .filter((e) => !isCompactionMarker(e)),
+      ];
+    }
+    // The boundary event may have been removed in place (e.g. by
+    // AnchoredContextCompactor) or had its ID rewritten by storage. Events
+    // placed after the summary are always retained or newer; earlier events
+    // fall back to timestamp filtering.
+    return [
+      latest,
+      ...visibleEvents.filter(
+        (e, index) =>
+          !isCompactionMarker(e) &&
+          (index > latestIndex || e.timestamp > latest.endTime),
+      ),
+    ];
+  }
+
+  return [
+    latest,
+    ...visibleEvents.filter(
+      (e) => !isCompactionMarker(e) && e.timestamp > latest.endTime,
+    ),
+  ];
 }
 
 /**

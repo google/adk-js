@@ -6,7 +6,14 @@
 
 import {describe, expect, it} from 'vitest';
 
-import {calculateRetainStartIndex} from '../../src/context/compaction_utils.js';
+import {
+  calculateRetainStartIndex,
+  getActiveEvents,
+} from '../../src/context/compaction_utils.js';
+import {
+  createCompactedEvent,
+  isScratchpadEvent,
+} from '../../src/events/compacted_event.js';
 import {createEvent, Event} from '../../src/events/event.js';
 
 type Tags = Pick<Event, 'branch' | 'isolationScope'>;
@@ -201,5 +208,162 @@ describe('calculateRetainStartIndex', () => {
         2,
       ),
     ).toBe(1);
+  });
+});
+
+describe('getActiveEvents', () => {
+  function eventAt(id: string, timestamp: number, tags: Tags = {}): Event {
+    return createEvent({
+      id,
+      author: 'user',
+      timestamp,
+      content: {role: 'user', parts: [{text: id}]},
+      ...tags,
+    });
+  }
+
+  it('retains events sharing a millisecond with the last summarized event', () => {
+    const e1 = eventAt('e1', 1000);
+    const e2 = eventAt('e2', 1000);
+    const retainedCall = eventAt('call', 1000);
+    const retainedResponse = eventAt('response', 1001);
+    const summary = createCompactedEvent({
+      id: 'c1',
+      timestamp: 1001,
+      startTime: 1000,
+      endTime: 1000,
+      endEventId: 'e2',
+      compactedContent: 'summary',
+    });
+
+    const active = getActiveEvents([
+      e1,
+      e2,
+      retainedCall,
+      retainedResponse,
+      summary,
+    ]);
+
+    expect(active.map((e) => e.id)).toEqual(['c1', 'call', 'response']);
+  });
+
+  it('retains events when timestamps move backwards across the boundary', () => {
+    const e1 = eventAt('e1', 2000);
+    const e2 = eventAt('e2', 1995);
+    const summary = createCompactedEvent({
+      id: 'c1',
+      timestamp: 2000,
+      startTime: 2000,
+      endTime: 2000,
+      endEventId: 'e1',
+      compactedContent: 'summary',
+    });
+
+    const active = getActiveEvents([e1, e2, summary]);
+
+    expect(active.map((e) => e.id)).toEqual(['c1', 'e2']);
+  });
+
+  it('keeps future events added in the same millisecond after zero-retention compaction', () => {
+    const e1 = eventAt('e1', 1000);
+    const summary = createCompactedEvent({
+      id: 'c1',
+      timestamp: 1000,
+      startTime: 1000,
+      endTime: 1000,
+      endEventId: 'e1',
+      compactedContent: 'summary',
+    });
+    const next = eventAt('e2', 1000);
+
+    const active = getActiveEvents([e1, summary, next]);
+
+    expect(active.map((e) => e.id)).toEqual(['c1', 'e2']);
+  });
+
+  it('skips earlier compacted events after multiple compactions in the same millisecond', () => {
+    const e1 = eventAt('e1', 1000);
+    const e2 = eventAt('e2', 1000);
+    const c1 = createCompactedEvent({
+      id: 'c1',
+      timestamp: 1000,
+      startTime: 1000,
+      endTime: 1000,
+      endEventId: 'e1',
+      compactedContent: 'summary 1',
+    });
+    const e3 = eventAt('e3', 1000);
+    const c2 = createCompactedEvent({
+      id: 'c2',
+      timestamp: 1000,
+      startTime: 1000,
+      endTime: 1000,
+      endEventId: 'e2',
+      compactedContent: 'summary 2',
+    });
+    const e4 = eventAt('e4', 1000);
+
+    const active = getActiveEvents([e1, e2, c1, e3, c2, e4]);
+
+    expect(active.map((e) => e.id)).toEqual(['c2', 'e3', 'e4']);
+  });
+
+  it('retains events placed after a scratchpad whose endEventId was removed in place', () => {
+    const shared = eventAt('shared', 1000);
+    const scratchpad = createCompactedEvent({
+      id: 's1',
+      timestamp: 1000,
+      startTime: 1000,
+      endTime: 1000,
+      endEventId: 'removed-event',
+      isScratchpad: true,
+      isolationScope: 'current',
+      compactedContent: 'scratchpad',
+    });
+    const retained = eventAt('retained', 1000, {isolationScope: 'current'});
+
+    expect(
+      getActiveEvents([shared, scratchpad, retained], 'current').map(
+        (e) => e.id,
+      ),
+    ).toEqual(['s1', 'retained']);
+    expect(
+      getActiveEvents(
+        [shared, scratchpad, retained],
+        'current',
+        isScratchpadEvent,
+      ).map((e) => e.id),
+    ).toEqual(['s1', 'retained']);
+  });
+
+  it('falls back to timestamp filtering when endEventId is absent or rewritten by storage', () => {
+    const legacySummary = createCompactedEvent({
+      id: 'legacy',
+      timestamp: 3000,
+      startTime: 1000,
+      endTime: 2000,
+      compactedContent: 'summary',
+    });
+    const e1 = eventAt('e1', 1000);
+    const e2 = eventAt('e2', 2000);
+    const e3 = eventAt('e3', 3000);
+
+    expect(
+      getActiveEvents([e1, e2, e3, legacySummary]).map((e) => e.id),
+    ).toEqual(['legacy', 'e3']);
+
+    const rewrittenSummary = createCompactedEvent({
+      id: 'rewritten',
+      timestamp: 4000,
+      startTime: 1000,
+      endTime: 2000,
+      endEventId: 'original-local-id',
+      compactedContent: 'summary',
+    });
+    const e4 = eventAt('e4', 2000);
+
+    expect(
+      getActiveEvents([e1, e2, e3, rewrittenSummary, e4]).map((e) => e.id),
+    ).toEqual(['rewritten', 'e3', 'e4']);
   });
 });
