@@ -7,19 +7,25 @@
 import type {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
   AgentTool,
+  type AppendEventRequest,
   type AuthConfig,
   AuthCredentialTypes,
   BaseCodeExecutor,
   BaseLlm,
   type BaseLlmConnection,
   BasePlugin,
+  BaseSessionService,
   type CodeExecutionResult,
   Context,
   createEvent,
   createEventActions,
   createSession,
+  type CreateSessionRequest,
+  type DeleteSessionRequest,
+  type Event,
   type ExecuteCodeParams,
   FunctionTool,
+  type GetSessionRequest,
   InMemoryArtifactService,
   InMemoryCredentialService,
   InMemoryMemoryService,
@@ -27,12 +33,16 @@ import {
   InMemorySessionService,
   internalStateKey,
   InvocationContext,
+  ISOLATE_CHILD_SESSIONS_SYMBOL,
+  type ListSessionsRequest,
+  type ListSessionsResponse,
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
   logger,
   PluginManager,
   Runner,
+  type Session,
   State,
   VertexAiSessionService,
 } from '@google/adk';
@@ -1573,6 +1583,299 @@ describe('AgentTool state', () => {
       expect(capturePlugin.modelResponses).toEqual({
         rootAgent: ['done'],
       });
+    });
+  });
+
+  describe('opt-in isolated child sessions for custom session service wrappers', () => {
+    class DelegatingSessionServiceWrapper extends BaseSessionService {
+      constructor(private readonly delegate: BaseSessionService) {
+        super();
+      }
+      override createSession(request: CreateSessionRequest): Promise<Session> {
+        return this.delegate.createSession(request);
+      }
+      override getSession(
+        request: GetSessionRequest,
+      ): Promise<Session | undefined> {
+        return this.delegate.getSession(request);
+      }
+      override listSessions(
+        request: ListSessionsRequest,
+      ): Promise<ListSessionsResponse> {
+        return this.delegate.listSessions(request);
+      }
+      override deleteSession(request: DeleteSessionRequest): Promise<void> {
+        return this.delegate.deleteSession(request);
+      }
+      override appendEvent(request: AppendEventRequest): Promise<Event> {
+        return this.delegate.appendEvent(request);
+      }
+    }
+
+    class SymbolOptInWrapper extends DelegatingSessionServiceWrapper {
+      readonly [ISOLATE_CHILD_SESSIONS_SYMBOL] = true;
+    }
+
+    function createVertexMock(
+      parentSecretKey: string,
+      parentSessionId: string,
+    ) {
+      const sessionStateStore: Record<string, Record<string, unknown>> = {
+        [parentSessionId]: {
+          [parentSecretKey]: 'parent-vertex-secret',
+          parentPublic: 'visible',
+        },
+      };
+      const sessionGetSpy = vi.fn(async (req: {name: string}) => {
+        const id = req.name.split('/').pop() ?? '';
+        return {
+          name: req.name,
+          userId: 'vertex-user',
+          sessionState: {...(sessionStateStore[id] ?? {})},
+          updateTime: new Date().toISOString(),
+        };
+      });
+      const mockSessions = {
+        createInternal: vi.fn(),
+        getSessionOperationInternal: vi.fn(),
+        get: sessionGetSpy,
+        events: {
+          listInternal: vi.fn(async () => ({sessionEvents: []})),
+          append: vi.fn(
+            async (req: {
+              name: string;
+              config?: {actions?: {stateDelta?: Record<string, unknown>}};
+            }) => {
+              const id = req.name.split('/').pop() ?? '';
+              if (req.config?.actions?.stateDelta) {
+                sessionStateStore[id] = {
+                  ...sessionStateStore[id],
+                  ...req.config.actions.stateDelta,
+                };
+              }
+              return {};
+            },
+          ),
+        },
+      };
+      const vertexService = new VertexAiSessionService({
+        projectId: 'test-project',
+        location: 'us-central1',
+        agentEngineId: '123456',
+        sessions: mockSessions as unknown as Sessions,
+      });
+      return {vertexService, mockSessions, sessionGetSpy, sessionStateStore};
+    }
+
+    it('isolates child sessions for custom wrappers marked with ISOLATE_CHILD_SESSIONS_SYMBOL', async () => {
+      const parentSecretKey = internalStateKey('cred_wrapper-parent');
+      const childSecretKey = internalStateKey('cred_wrapper-child');
+      const parentSessionId = 'wrapper-session-1';
+      const {vertexService, mockSessions, sessionGetSpy, sessionStateStore} =
+        createVertexMock(parentSecretKey, parentSessionId);
+      const wrapper = new SymbolOptInWrapper(vertexService);
+
+      const childObserved: Array<{
+        parentSecret: unknown;
+        childCounter: number;
+      }> = [];
+
+      class ChildProbeLlm extends BaseLlm {
+        constructor() {
+          super({model: 'child-wrapper-probe'});
+        }
+        override async *generateContentAsync(
+          request: LlmRequest,
+        ): AsyncGenerator<LlmResponse, void, void> {
+          const last = request.contents[request.contents.length - 1];
+          if (last.parts?.some((p) => p.functionResponse)) {
+            yield {content: {role: 'model', parts: [{text: 'child done'}]}};
+            return;
+          }
+          yield {
+            content: {
+              role: 'model',
+              parts: [{functionCall: {name: 'wrapperProbe', args: {}}}],
+            },
+          };
+        }
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('connect is not used in this test.');
+        }
+      }
+
+      const wrapperProbe = new FunctionTool({
+        name: 'wrapperProbe',
+        description: 'Records observed secrets and increments child counter.',
+        execute: (_args, toolContext?: Context) => {
+          const next =
+            (toolContext?.state.get<number>('childTurnCount') ?? 0) + 1;
+          childObserved.push({
+            parentSecret: toolContext?.state.get(parentSecretKey),
+            childCounter: next,
+          });
+          toolContext?.state.set('childTurnCount', next);
+          toolContext?.state.set(childSecretKey, 'child-wrapper-secret');
+          toolContext?.state.set('childPublic', 'shared-upward');
+          return {ok: true};
+        },
+      });
+
+      const child = new LlmAgent({
+        name: 'child',
+        model: new ChildProbeLlm(),
+        tools: [wrapperProbe],
+      });
+      const parent = new LlmAgent({
+        name: 'parent',
+        model: new ParentLlm(),
+        tools: [new AgentTool({agent: child})],
+      });
+      const runner = new Runner({
+        appName: 'wrapper-app',
+        agent: parent,
+        sessionService: wrapper,
+        memoryService: new InMemoryMemoryService(),
+        artifactService: new InMemoryArtifactService(),
+      });
+
+      for (const turn of ['turn-1', 'turn-2']) {
+        for await (const _ of runner.runAsync({
+          userId: 'vertex-user',
+          sessionId: parentSessionId,
+          newMessage: {role: 'user', parts: [{text: turn}]},
+        })) {
+          // drain
+        }
+      }
+
+      expect(childObserved).toEqual([
+        {parentSecret: undefined, childCounter: 1},
+        {parentSecret: undefined, childCounter: 2},
+      ]);
+      expect(sessionGetSpy).toHaveBeenCalledTimes(2);
+      expect(mockSessions.createInternal).not.toHaveBeenCalled();
+      expect(sessionStateStore[parentSessionId]?.['childPublic']).toBe(
+        'shared-upward',
+      );
+      expect(
+        sessionStateStore[parentSessionId]?.[childSecretKey],
+      ).toBeUndefined();
+      // Repeated resolution reuses the same isolated store for the wrapper.
+      const resolvedFirst = resolveChildSessionService(wrapper);
+      const resolvedSecond = resolveChildSessionService(wrapper);
+      expect(resolvedFirst).not.toBe(wrapper);
+      expect(resolvedSecond).toBe(resolvedFirst);
+    });
+
+    it('isolates unmarked custom wrappers only when isolateChildSessions is true', async () => {
+      const parentSecretKey = internalStateKey('cred_opt-parent');
+      const childSecretKey = internalStateKey('cred_opt-child');
+      const parentSessionId = 'opt-session-1';
+      const {vertexService, mockSessions, sessionGetSpy, sessionStateStore} =
+        createVertexMock(parentSecretKey, parentSessionId);
+      const unmarkedWrapper = new DelegatingSessionServiceWrapper(
+        vertexService,
+      );
+
+      // Unmarked wrappers stay unisolated by default.
+      expect(resolveChildSessionService(unmarkedWrapper)).toBe(unmarkedWrapper);
+      const isolated = resolveChildSessionService(unmarkedWrapper, {
+        isolateChildSessions: true,
+      });
+      expect(isolated).not.toBe(unmarkedWrapper);
+      expect(
+        resolveChildSessionService(unmarkedWrapper, {
+          isolateChildSessions: true,
+        }),
+      ).toBe(isolated);
+
+      const childObserved: unknown[] = [];
+      class ChildProbeLlm extends BaseLlm {
+        constructor() {
+          super({model: 'child-opt-probe'});
+        }
+        override async *generateContentAsync(
+          request: LlmRequest,
+        ): AsyncGenerator<LlmResponse, void, void> {
+          const last = request.contents[request.contents.length - 1];
+          if (last.parts?.some((p) => p.functionResponse)) {
+            yield {content: {role: 'model', parts: [{text: 'child done'}]}};
+            return;
+          }
+          yield {
+            content: {
+              role: 'model',
+              parts: [{functionCall: {name: 'optProbe', args: {}}}],
+            },
+          };
+        }
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('connect is not used in this test.');
+        }
+      }
+
+      const optProbe = new FunctionTool({
+        name: 'optProbe',
+        description: 'Checks secret isolation on opt-in AgentTool.',
+        execute: (_args, toolContext?: Context) => {
+          childObserved.push(toolContext?.state.get(parentSecretKey));
+          toolContext?.state.set(childSecretKey, 'child-opt-secret');
+          return {ok: true};
+        },
+      });
+      const child = new LlmAgent({
+        name: 'child',
+        model: new ChildProbeLlm(),
+        tools: [optProbe],
+      });
+      const parent = new LlmAgent({
+        name: 'parent',
+        model: new ParentLlm(),
+        tools: [new AgentTool({agent: child, isolateChildSessions: true})],
+      });
+      const runner = new Runner({
+        appName: 'opt-app',
+        agent: parent,
+        sessionService: unmarkedWrapper,
+        memoryService: new InMemoryMemoryService(),
+        artifactService: new InMemoryArtifactService(),
+      });
+
+      for await (const _ of runner.runAsync({
+        userId: 'vertex-user',
+        sessionId: parentSessionId,
+        newMessage: {role: 'user', parts: [{text: 'go'}]},
+      })) {
+        // drain
+      }
+
+      expect(childObserved).toEqual([undefined]);
+      expect(sessionGetSpy).toHaveBeenCalledTimes(1);
+      expect(mockSessions.createInternal).not.toHaveBeenCalled();
+      expect(
+        sessionStateStore[parentSessionId]?.[childSecretKey],
+      ).toBeUndefined();
+    });
+
+    it('never weakens isolation when isolateChildSessions is false for VertexAiSessionService or symbol-marked wrappers', () => {
+      const {vertexService} = createVertexMock(
+        internalStateKey('cred_never-weaken'),
+        's-never-weaken',
+      );
+      const markedWrapper = new SymbolOptInWrapper(vertexService);
+
+      const isolatedVertex = resolveChildSessionService(vertexService, {
+        isolateChildSessions: false,
+      });
+      expect(isolatedVertex).not.toBe(vertexService);
+      expect(isolatedVertex).toBe(resolveChildSessionService(vertexService));
+
+      const isolatedMarked = resolveChildSessionService(markedWrapper, {
+        isolateChildSessions: false,
+      });
+      expect(isolatedMarked).not.toBe(markedWrapper);
+      expect(isolatedMarked).toBe(resolveChildSessionService(markedWrapper));
     });
   });
 });

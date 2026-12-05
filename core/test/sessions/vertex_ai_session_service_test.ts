@@ -396,11 +396,11 @@ describe('VertexAiSessionService', () => {
 
     it('throws error if session creation operation times out', async () => {
       mockClient.createInternal.mockResolvedValue({
-        name: 'operation-123',
+        name: 'operations/operation-123',
         done: false,
       });
       mockClient.getSessionOperationInternal.mockResolvedValue({
-        name: 'operation-123',
+        name: 'operations/operation-123',
         done: false,
       });
 
@@ -413,7 +413,7 @@ describe('VertexAiSessionService', () => {
 
       await Promise.all([
         expect(createPromise).rejects.toThrow(
-          'Session creation operation operation-123 did not complete in time.',
+          'Session creation operation operations/operation-123 did not complete in time.',
         ),
         vi.runAllTimersAsync(),
       ]);
@@ -2486,6 +2486,61 @@ describe('VertexAiSessionService', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('rejects non-conforming relative LRO paths and cross-engine LRO operationNames before polling', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      for (const badOp of [
+        'operation-123',
+        'operations/a/b',
+        'locations/us-central1/operations/op-1',
+        'reasoningEngines/12345/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/endpoints/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/foo/operations/op-1',
+        'projects/my-project/locations/us-central1/foo/reasoningEngines/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/12345/extra/operations/op-1',
+      ]) {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOp,
+          done: false,
+        });
+        await expect(
+          scopedService.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        for (const validOp of [
+          'operations/op-1.2_3',
+          'projects/my-project/locations/us-central1/operations/op-1',
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/operations/op-1',
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
+        ]) {
+          mockClient.createInternal.mockResolvedValueOnce({
+            name: validOp,
+            done: false,
+          });
+          const promise = scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+          });
+          await vi.runAllTimersAsync();
+          const created = await promise;
+          expect(created.id).toBe('test-id');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockClient.getSessionOperationInternal).toHaveBeenCalledTimes(4);
     });
 
     it('rejects explicit empty projectId or location even when env vars are set', () => {

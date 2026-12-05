@@ -90,6 +90,57 @@ export function adoptDeltaStamp(
 }
 
 /**
+ * Advances the monotonic write clock and returns the new write-order stamp.
+ */
+export function allocateStateWriteStamp(): number {
+  return ++writeClock;
+}
+
+/**
+ * Sets the write-order stamp for `key` on `state` to `stamp`.
+ */
+export function setStateWriteStamp(
+  state: object,
+  key: string,
+  stamp: number,
+): void {
+  stampsFor(stateStamps, state).set(key, stamp);
+}
+
+/**
+ * Deletes the write-order stamp for `key` from `state`, removing the state's
+ * stamp map when empty.
+ */
+export function deleteStateWriteStamp(state: object, key: string): void {
+  const stamps = stateStamps.get(state);
+  if (!stamps) {
+    return;
+  }
+  stamps.delete(key);
+  if (stamps.size === 0) {
+    stateStamps.delete(state);
+  }
+}
+
+/**
+ * Carries the write-order stamp for `key` from `from` to `to` without
+ * advancing the monotonic write clock.
+ *
+ * Used when a session service replaces a non-extensible `session.state`
+ * object so surviving keys keep their exact logical write-order stamps.
+ */
+export function carryStateWriteStamp(
+  from: object,
+  to: object,
+  key: string,
+): void {
+  const stamp = stateStamps.get(from)?.get(key);
+  if (stamp !== undefined) {
+    stampsFor(stateStamps, to).set(key, stamp);
+  }
+}
+
+/**
  * Whether committing `key` from `delta` into `state` should go ahead, recording
  * the write when it should.
  *

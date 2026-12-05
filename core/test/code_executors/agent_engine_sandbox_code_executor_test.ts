@@ -1658,9 +1658,18 @@ describe('AgentEngineSandboxCodeExecutor', () => {
         client: mockClient as unknown as Client,
       });
       for (const badOp of [
+        'operation-123',
+        'operations/a/b',
+        'locations/us-central1/operations/op-1',
+        'reasoningEngines/123/operations/op-1',
         'projects/other-project/locations/us-central1/operations/op-1',
         'projects/test-project/locations/europe-west4/operations/op-1',
         'projects/test-project/locations/us-central1/reasoningEngines/123',
+        'projects/test-project/locations/us-central1/reasoningEngines/operations/op-1',
+        'projects/test-project/locations/us-central1/endpoints/999/operations/op-1',
+        'projects/test-project/locations/us-central1/foo/operations/op-1',
+        'projects/test-project/locations/us-central1/foo/reasoningEngines/123/operations/op-1',
+        'projects/test-project/locations/us-central1/reasoningEngines/123/extra/operations/op-1',
       ]) {
         mockClient.agentEnginesInternal.createInternal.mockResolvedValueOnce({
           name: badOp,
@@ -1686,9 +1695,19 @@ describe('AgentEngineSandboxCodeExecutor', () => {
         client: mockClient as unknown as Client,
       });
       for (const badOp of [
+        'operation-123',
+        'operations/a/b',
+        'locations/us-central1/operations/op-1',
+        'reasoningEngines/123/operations/op-1',
         'projects/other-project/locations/us-central1/operations/op-1',
         'projects/test-project/locations/europe-west4/operations/op-1',
         'projects/test-project/locations/us-central1/sandboxEnvironments/456',
+        'projects/test-project/locations/us-central1/reasoningEngines/operations/op-1',
+        'projects/test-project/locations/us-central1/reasoningEngines/999/operations/op-1',
+        'projects/test-project/locations/us-central1/endpoints/999/operations/op-1',
+        'projects/test-project/locations/us-central1/foo/operations/op-1',
+        'projects/test-project/locations/us-central1/foo/reasoningEngines/123/operations/op-1',
+        'projects/test-project/locations/us-central1/reasoningEngines/123/extra/operations/op-1',
       ]) {
         mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
           {
@@ -1710,6 +1729,40 @@ describe('AgentEngineSandboxCodeExecutor', () => {
       expect(
         mockClient.agentEnginesInternal.sandboxes.getSandboxOperationInternal,
       ).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        for (const validOp of [
+          'operations/op-1.2_3',
+          'projects/test-project/locations/us-central1/operations/op-1',
+          'projects/test-project/locations/us-central1/reasoningEngines/123/operations/op-1',
+          'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456/operations/op-1',
+        ]) {
+          mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+            {
+              name: validOp,
+              done: false,
+            },
+          );
+          const execPromise = execWithEngine.executeCode({
+            invocationContext: makeContext(),
+            codeExecutionInput: {
+              code: 'print(1)',
+              language: CodeExecutionLanguage.PYTHON,
+              inputFiles: [],
+            },
+          });
+          await vi.runAllTimersAsync();
+          await expect(execPromise).resolves.toMatchObject({
+            stdout: 'hello world',
+          });
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.getSandboxOperationInternal,
+      ).toHaveBeenCalledTimes(4);
     });
 
     it('rejects explicit empty projectId or location even when env vars are set', () => {
@@ -1731,6 +1784,242 @@ describe('AgentEngineSandboxCodeExecutor', () => {
             client: mockClient as unknown as Client,
           }),
       ).toThrow(InputValidationError);
+    });
+
+    it('rejects explicit projectId or location conflicts with resource names and resource name disagreements', () => {
+      const otherProjectSandbox =
+        'projects/other-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456';
+      const otherLocationSandbox =
+        'projects/test-project/locations/europe-west4/reasoningEngines/123/sandboxEnvironments/456';
+      const otherEngineSandbox =
+        'projects/test-project/locations/us-central1/reasoningEngines/999/sandboxEnvironments/456';
+      const numericProjectSandbox =
+        'projects/987654321/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456';
+
+      for (const options of [
+        {projectId: 'test-project', sandboxResourceName: otherProjectSandbox},
+        {
+          projectId: '111222333',
+          sandboxResourceName: numericProjectSandbox,
+        },
+        {location: 'us-central1', sandboxResourceName: otherLocationSandbox},
+        {
+          projectId: 'other-project',
+          agentEngineResourceName: ENGINE_NAME,
+        },
+        {
+          projectId: '987654321',
+          agentEngineResourceName:
+            'projects/111222333/locations/us-central1/reasoningEngines/123',
+        },
+        {
+          location: 'europe-west4',
+          agentEngineResourceName: ENGINE_NAME,
+        },
+        {
+          sandboxResourceName: otherProjectSandbox,
+          agentEngineResourceName: ENGINE_NAME,
+        },
+        {
+          sandboxResourceName: otherLocationSandbox,
+          agentEngineResourceName: ENGINE_NAME,
+        },
+        {
+          sandboxResourceName: otherEngineSandbox,
+          agentEngineResourceName: ENGINE_NAME,
+        },
+        {
+          sandboxResourceName:
+            'projects/111222333/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+          agentEngineResourceName:
+            'projects/987654321/locations/us-central1/reasoningEngines/123',
+        },
+        {
+          sandboxResourceName: SANDBOX_NAME,
+          agentEngineResourceName:
+            'projects/other-project/locations/us-central1/reasoningEngines/123',
+        },
+        {
+          projectId: 'other-project',
+          sandboxResourceName: numericProjectSandbox,
+          agentEngineResourceName: ENGINE_NAME,
+        },
+        {
+          projectId: '111222333',
+          sandboxResourceName: numericProjectSandbox,
+          agentEngineResourceName: ENGINE_NAME,
+        },
+      ]) {
+        expect(
+          () =>
+            new AgentEngineSandboxCodeExecutor({
+              ...options,
+              client: mockClient as unknown as Client,
+            }),
+        ).toThrow(InputValidationError);
+      }
+    });
+
+    it('accepts matching explicit options, symmetric numeric project numbers and named project IDs, and overrides ambient env defaults with resource names', async () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'ambient-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'asia-east1');
+
+      const numericProjectSandbox =
+        'projects/987654321/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456';
+      const numericProjectEngine =
+        'projects/987654321/locations/us-central1/reasoningEngines/123';
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: 'test-project',
+            location: 'us-central1',
+            agentEngineResourceName: ENGINE_NAME,
+            sandboxResourceName: SANDBOX_NAME,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: 'test-project',
+            sandboxResourceName: numericProjectSandbox,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: '987654321',
+            sandboxResourceName: SANDBOX_NAME,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: 'test-project',
+            agentEngineResourceName: numericProjectEngine,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: '987654321',
+            agentEngineResourceName: ENGINE_NAME,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            agentEngineResourceName: ENGINE_NAME,
+            sandboxResourceName: numericProjectSandbox,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            sandboxResourceName: SANDBOX_NAME,
+            agentEngineResourceName: numericProjectEngine,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            projectId: 'test-project',
+            sandboxResourceName: SANDBOX_NAME,
+            agentEngineResourceName: numericProjectEngine,
+            client: mockClient as unknown as Client,
+          }),
+      ).not.toThrow();
+
+      const pairedSandboxExec = new AgentEngineSandboxCodeExecutor({
+        projectId: 'test-project',
+        agentEngineResourceName: ENGINE_NAME,
+        sandboxResourceName: numericProjectSandbox,
+        client: mockClient as unknown as Client,
+      });
+      await expect(
+        pairedSandboxExec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).resolves.toMatchObject({stdout: 'hello world'});
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.executeCodeInternal,
+      ).toHaveBeenLastCalledWith(
+        expect.objectContaining({name: numericProjectSandbox}),
+      );
+
+      const sandboxExec = new AgentEngineSandboxCodeExecutor({
+        sandboxResourceName: SANDBOX_NAME,
+        client: mockClient as unknown as Client,
+      });
+      await expect(
+        sandboxExec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).resolves.toMatchObject({stdout: 'hello world'});
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.executeCodeInternal,
+      ).toHaveBeenCalledWith(expect.objectContaining({name: SANDBOX_NAME}));
+
+      const engineExec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName: ENGINE_NAME,
+        client: mockClient as unknown as Client,
+      });
+      // Ambient env project/location LRO must be rejected because resource name wins.
+      mockClient.agentEnginesInternal.sandboxes.createInternal.mockResolvedValueOnce(
+        {
+          name: 'projects/ambient-project/locations/asia-east1/operations/op-1',
+          done: false,
+        },
+      );
+      await expect(
+        engineExec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      // Matching resource-name project/location executes against ENGINE_NAME.
+      await expect(
+        engineExec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        }),
+      ).resolves.toMatchObject({stdout: 'hello world'});
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenLastCalledWith(expect.objectContaining({name: ENGINE_NAME}));
     });
 
     it('skips state reads and writes when session identity is incomplete', async () => {
