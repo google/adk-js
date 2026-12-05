@@ -370,6 +370,34 @@ describe('SequentialAgent', () => {
 
       expect(authors).toEqual(['base_sub1', 'base_sub2']);
     });
+
+    it('describes the injected task_completed tool as signaling agent completion', async () => {
+      const sub = new MockLiveLlmSubAgent(
+        {
+          name: 'liveSubAgent',
+          model: 'gemini-flash-latest',
+          instruction: 'Complete the task.',
+        },
+        [],
+      );
+      const seq = new SequentialAgent({
+        name: 'seqLiveDescription',
+        subAgents: [sub],
+      });
+      const context = makeContext(seq);
+
+      for await (const _ of seq.runLive(context)) {
+        // drain live events
+      }
+
+      const tools = await sub.canonicalTools(new ReadonlyContext(context));
+      const taskCompletedTool = tools.find(
+        (tool) => tool.name === 'task_completed',
+      );
+      expect(taskCompletedTool?.description).toBe(
+        "Signals that the agent has successfully completed the user's question or task.",
+      );
+    });
   });
 
   describe('stream cleanup and abort handling', () => {

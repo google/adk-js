@@ -19,7 +19,11 @@ import {
 } from '../agents/invocation_context.js';
 import {LiveRequestQueue} from '../agents/live_request_queue.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
-import {createRunConfig, RunConfig} from '../agents/run_config.js';
+import {
+  createRunConfig,
+  hasAudioOutputModality,
+  RunConfig,
+} from '../agents/run_config.js';
 import {App} from '../apps/app.js';
 import {ResumabilityConfig} from '../apps/resumability_config.js';
 import {BaseArtifactService} from '../artifacts/base_artifact_service.js';
@@ -881,12 +885,18 @@ export class Runner {
       runConfig.responseModalities = [Modality.AUDIO];
     }
     // For multi-agent live setups, the model's text transcription is needed
-    // as context for the transferred agent.
+    // as context for the transferred agent. Preserve explicit caller opt-outs
+    // and log a warning instead of overwriting runConfig.
     if (agent.subAgents?.length) {
-      if (runConfig.responseModalities.includes(Modality.AUDIO)) {
-        runConfig.outputAudioTranscription ??= {};
+      if (
+        runConfig.inputAudioTranscription == null ||
+        (hasAudioOutputModality(runConfig) &&
+          runConfig.outputAudioTranscription == null)
+      ) {
+        logger.warn(
+          'Audio transcription is disabled while subAgents are configured; agent transfer may not work properly without transcription context.',
+        );
       }
-      runConfig.inputAudioTranscription ??= {};
     }
 
     const runnerCtx = this;
