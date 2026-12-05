@@ -159,6 +159,23 @@ export const AUTH_TOKEN_ENV_VAR = 'ADK_AUTH_TOKEN';
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
 
 /**
+ * HTTP request body for `POST /apps/:appName/users/:userId/sessions` in
+ * `@google/adk-devtools`.
+ *
+ * Named `ApiCreateSessionRequest` to avoid colliding with `@google/adk`'s
+ * session-service `CreateSessionRequest`, where `appName` and `userId` are
+ * passed in the request object rather than the URL path.
+ */
+export interface ApiCreateSessionRequest {
+  /** The ID of the session to create. A random ID is generated if omitted. */
+  sessionId?: string;
+  /** The initial state of the session. */
+  state?: Record<string, unknown>;
+  /** Events to initialize the session with. */
+  events?: Event[];
+}
+
+/**
  * Configuration options for {@link AdkApiServer}.
  */
 export interface ServerOptions {
@@ -1239,6 +1256,8 @@ export class AdkApiServer {
       },
     );
 
+    // Deprecated: use `POST /apps/:appName/users/:userId/sessions` with
+    // `ApiCreateSessionRequest` instead.
     app.post(
       '/apps/:appName/users/:userId/sessions/:sessionId',
       async (req: Request, res: Response) => {
@@ -1252,7 +1271,9 @@ export class AdkApiServer {
             throw new InputValidationError('Session ID cannot be empty.');
           }
           validatePathSegment(sessionId, 'sessionId');
-          const {state, events} = parseCreateSessionBody(req.body);
+          const {state, events} = parseCreateSessionBody(
+            req.body,
+          ) satisfies ApiCreateSessionRequest;
 
           const existingSession = await this.sessionService.getSession({
             appName,
@@ -1301,7 +1322,9 @@ export class AdkApiServer {
         try {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
-          const {state, sessionId, events} = parseCreateSessionBody(req.body);
+          const {state, sessionId, events} = parseCreateSessionBody(
+            req.body,
+          ) satisfies ApiCreateSessionRequest;
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
