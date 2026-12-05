@@ -3505,4 +3505,68 @@ describe('Runner async generator cleanup', () => {
 
     expect(stepFinalized).toBe(true);
   });
+
+  it('forwards resumabilityConfig to InvocationContext in runAsync and runLive', async () => {
+    const seenContexts: InvocationContext[] = [];
+    class ContextCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        seenContexts.push(context);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async-ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        seenContexts.push(context);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live-ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new ContextCapturingAgent({name: 'capturer'}),
+      sessionService,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-resumable-prop',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hi'}]},
+    })) {
+      // Consume async events.
+    }
+
+    const liveQueue = new LiveRequestQueue();
+    liveQueue.close();
+    for await (const _ of runner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: liveQueue,
+    })) {
+      // Consume live events.
+    }
+
+    expect(seenContexts).toHaveLength(2);
+    expect(seenContexts[0].isResumable).toBe(true);
+    expect(seenContexts[0].resumabilityConfig).toEqual({isResumable: true});
+    expect(seenContexts[1].isResumable).toBe(true);
+    expect(seenContexts[1].resumabilityConfig).toEqual({isResumable: true});
+  });
 });

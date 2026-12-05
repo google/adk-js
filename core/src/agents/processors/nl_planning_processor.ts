@@ -7,7 +7,12 @@
 import {Content, Part} from '@google/genai';
 
 import {createEvent, Event} from '../../events/event.js';
-import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
+import {
+  appendInstructions,
+  isTransientUserContent,
+  LlmRequest,
+  markTransientUserContents,
+} from '../../models/llm_request.js';
 import {LlmResponse} from '../../models/llm_response.js';
 import {BasePlanner, isBasePlanner} from '../../planners/base_planner.js';
 import {
@@ -46,17 +51,29 @@ function removeThought(part: Part): Part {
 }
 
 /**
- * Returns copies of `contents` whose parts carry no `thought` flag.
+ * Returns copies of `llmRequest.contents` whose parts carry no `thought` flag,
+ * preserving transient instruction markers across copied `Content` objects.
  *
  * The request contents can share part objects with the session's stored
  * events, so the parts are copied rather than changed in place.
  */
-function removeThoughtFromContents(contents: Content[]): Content[] {
-  return contents.map((content) =>
-    content.parts
-      ? {...content, parts: content.parts.map(removeThought)}
-      : content,
-  );
+function removeThoughtFromContents(llmRequest: LlmRequest): Content[] {
+  const transientCopies: Content[] = [];
+  const updated = llmRequest.contents.map((content) => {
+    if (!content.parts) {
+      return content;
+    }
+    const copied: Content = {
+      ...content,
+      parts: content.parts.map(removeThought),
+    };
+    if (isTransientUserContent(llmRequest, content)) {
+      transientCopies.push(copied);
+    }
+    return copied;
+  });
+  markTransientUserContents(llmRequest, transientCopies);
+  return updated;
 }
 
 /**
@@ -104,7 +121,7 @@ export class NlPlanningRequestProcessor extends BaseLlmRequestProcessor {
         appendInstructions(llmRequest, [planningInstruction]);
       }
 
-      llmRequest.contents = removeThoughtFromContents(llmRequest.contents);
+      llmRequest.contents = removeThoughtFromContents(llmRequest);
     }
   }
 }

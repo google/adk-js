@@ -7,6 +7,10 @@
 import {Content} from '@google/genai';
 
 import {createEvent, Event} from '../events/event.js';
+import {
+  createEventActions,
+  isDefaultEventActions,
+} from '../events/event_actions.js';
 
 import {recordAgentInvocation} from '../telemetry/api/instrumentation.js';
 import {Aclosing} from '../utils/context_utils.js';
@@ -15,7 +19,12 @@ import {logger} from '../utils/logger.js';
 import {BaseNode, BaseNodeConfig} from '../workflow/base_node.js';
 import type {NodeContext} from '../workflow/node_context.js';
 import {Context} from './context.js';
-import {InvocationContext} from './invocation_context.js';
+import {
+  type BaseAgentState,
+  createBaseAgentState,
+  InvocationContext,
+} from './invocation_context.js';
+export {createBaseAgentState, type BaseAgentState};
 
 /**
  * A single callback function for an agent.
@@ -464,6 +473,63 @@ export abstract class BaseAgent<
   }
 
   /**
+   * Loads this agent's checkpointed state from `ctx`, returning `undefined`
+   * when no state is stored. Keys lookup by `this.name` and is not yet wired
+   * into orchestrator or `Runner` resumption loops.
+   */
+  protected loadAgentState(ctx: InvocationContext): BaseAgentState | undefined;
+  /**
+   * Loads and parses this agent's checkpointed state from `ctx`, returning
+   * `undefined` when no state is stored. Keys lookup by `this.name` and is not
+   * yet wired into orchestrator or `Runner` resumption loops.
+   */
+  protected loadAgentState<S extends object>(
+    ctx: InvocationContext,
+    parseState: (raw: Record<string, unknown>) => S,
+  ): S | undefined;
+  protected loadAgentState<S extends object>(
+    ctx: InvocationContext,
+    parseState?: (raw: Record<string, unknown>) => S,
+  ): BaseAgentState | S | undefined {
+    if (!ctx.agentStates || !Object.hasOwn(ctx.agentStates, this.name)) {
+      return undefined;
+    }
+    const rawState = ctx.agentStates[this.name];
+    if (rawState == null) {
+      return undefined;
+    }
+    return parseState ? parseState({...rawState}) : {...rawState};
+  }
+
+  /**
+   * Returns an {@link Event} carrying this agent's current checkpoint state and
+   * completion flag from `ctx` (keyed by `this.name`). Not yet wired into
+   * orchestrator or `Runner` resumption loops.
+   */
+  protected createAgentStateEvent(ctx: InvocationContext): Event {
+    const actions = createEventActions();
+    if (ctx.agentStates && Object.hasOwn(ctx.agentStates, this.name)) {
+      const agentState = ctx.agentStates[this.name];
+      if (agentState !== undefined) {
+        actions.agentState = agentState;
+      }
+    }
+    if (
+      ctx.endOfAgents &&
+      Object.hasOwn(ctx.endOfAgents, this.name) &&
+      ctx.endOfAgents[this.name]
+    ) {
+      actions.endOfAgent = true;
+    }
+    return createEvent({
+      invocationId: ctx.invocationId,
+      author: this.name,
+      branch: ctx.branch,
+      actions,
+    });
+  }
+
+  /**
    * The resolved beforeAgentCallback field as an array of SingleAgentCallback.
    *
    * This getter is only for use by Agent Development Kit.
@@ -534,7 +600,10 @@ export abstract class BaseAgent<
       });
     }
 
-    if (callbackContext.state.hasDelta()) {
+    if (
+      callbackContext.state.hasDelta() ||
+      !isDefaultEventActions(callbackContext.eventActions)
+    ) {
       return createEvent({
         invocationId: invocationContext.invocationId,
         author: this.name,
@@ -597,7 +666,10 @@ export abstract class BaseAgent<
       });
     }
 
-    if (callbackContext.state.hasDelta()) {
+    if (
+      callbackContext.state.hasDelta() ||
+      !isDefaultEventActions(callbackContext.eventActions)
+    ) {
       return createEvent({
         invocationId: invocationContext.invocationId,
         author: this.name,
