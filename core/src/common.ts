@@ -19,6 +19,14 @@ export type {
 } from './agents/base_agent.js';
 export {Context} from './agents/context.js';
 export {
+  createContextCacheConfig,
+  formatCacheTtlString,
+} from './agents/context_cache_config.js';
+export type {
+  ContextCacheConfig,
+  ResolvedContextCacheConfig,
+} from './agents/context_cache_config.js';
+export {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
@@ -97,6 +105,10 @@ export {
   CONTENT_REQUEST_PROCESSOR,
   ContentRequestProcessor,
 } from './agents/processors/content_request_processor.js';
+export {
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
+  ContextCacheRequestProcessor,
+} from './agents/processors/context_cache_request_processor.js';
 export {ContextCompactorRequestProcessor} from './agents/processors/context_compactor_request_processor.js';
 export {
   INTERACTIONS_REQUEST_PROCESSOR,
@@ -344,6 +356,12 @@ export type {ApigeeLlmParams} from './models/apigee_llm.js';
 export {BaseLlm, isBaseLlm} from './models/base_llm.js';
 export type {BaseLlmConnection} from './models/base_llm_connection.js';
 export {
+  createCacheMetadata,
+  isCacheExpiringSoon,
+  validateCacheMetadata,
+} from './models/cache_metadata.js';
+export type {CacheMetadata} from './models/cache_metadata.js';
+export {
   ChromeBuiltInLlm,
   ChromeModelUnavailableError,
   stripAdkIdentityPreamble,
@@ -368,6 +386,7 @@ export {appendInstructions} from './models/llm_request.js';
 export type {LlmRequest} from './models/llm_request.js';
 export {createLlmResponse} from './models/llm_response.js';
 export type {LlmResponse} from './models/llm_response.js';
+export {resolveCacheConfig, useOneHourTtl} from './models/prompt_cache.js';
 export {LLMRegistry} from './models/registry.js';
 export type {BaseLlmType} from './models/registry.js';
 export {RoutedLlm} from './models/routed_llm.js';
