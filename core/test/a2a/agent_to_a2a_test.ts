@@ -772,6 +772,20 @@ describe('toA2a', () => {
         'Build failed',
       );
     });
+
+    it('propagates errors when resolveAgentCard fails for an invalid agentCard', async () => {
+      vi.mocked(resolveAgentCard).mockRejectedValueOnce(
+        new Error('Failed to load agent card'),
+      );
+
+      await expect(
+        toA2a(agent, {
+          agentCard: '/invalid/agent-card.json',
+          allowUnauthenticated: true,
+        }),
+      ).rejects.toThrow('Failed to load agent card');
+      expect(getA2AAgentCard).not.toHaveBeenCalled();
+    });
   });
 
   describe('default task store ownership isolation', () => {

@@ -987,4 +987,79 @@ describe('MCPTool', () => {
       );
     });
   });
+
+  describe('rawMcpTool', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('returns the underlying MCP tool definition', () => {
+      const mcpToolDefinition: Tool = {
+        name: 'lookupItem',
+        description: 'Looks up an item.',
+        inputSchema: {
+          type: 'object',
+          properties: {id: {type: 'string'}},
+          required: ['id'],
+        },
+      };
+      const sessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+
+      const tool = new McpTool({
+        mcpTool: mcpToolDefinition,
+        mcpSessionManager: sessionManager,
+      });
+
+      expect(tool.rawMcpTool).toBe(mcpToolDefinition);
+    });
+
+    it('returns the underlying MCP tool definition when originalName differs from mcpTool.name', async () => {
+      const prefixedDefinition: Tool = {
+        name: 'ops_lookupItem',
+        description: 'Looks up an item.',
+        inputSchema: {type: 'object', properties: {}},
+      };
+      const session = new Client({name: 'test-client', version: '1.0.0'});
+      const callTool = vi
+        .spyOn(session, 'callTool')
+        .mockResolvedValue({content: []});
+      const sessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+      vi.spyOn(sessionManager, 'createSession').mockResolvedValue(session);
+      vi.spyOn(sessionManager, 'closeSession').mockResolvedValue(undefined);
+      vi.spyOn(sessionManager, 'getRequestOptions').mockReturnValue({});
+
+      const tool = new McpTool({
+        mcpTool: prefixedDefinition,
+        mcpSessionManager: sessionManager,
+        originalName: 'lookupItem',
+      });
+
+      expect(tool.rawMcpTool).toBe(prefixedDefinition);
+
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-raw-mcp-tool',
+          session: createSession({
+            id: 'sess-raw-mcp-tool',
+            appName: 'app-mcp',
+            userId: 'user-mcp',
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      await tool.runAsync({args: {}, toolContext});
+
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'lookupItem', arguments: {}},
+        undefined,
+        {},
+      );
+    });
+  });
 });
