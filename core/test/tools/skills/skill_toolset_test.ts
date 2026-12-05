@@ -174,6 +174,50 @@ describe('skill_toolset', () => {
       expect(tools.map((t) => t.name)).toContain('dummy_tool');
     });
 
+    it('resolves additional tools named like Object.prototype members', async () => {
+      class DummyTool extends BaseTool {
+        constructor(name: string) {
+          super({name, description: 'dummy'});
+        }
+        _getDeclaration() {
+          return {name: this.name, description: 'dummy'};
+        }
+        async runAsync() {
+          return 'dummy';
+        }
+      }
+
+      const skillWithTools: Skill = {
+        frontmatter: {
+          name: 'skill-with-tools',
+          description: 'desc',
+          metadata: {
+            adk_additional_tools: ['constructor', 'toString', '__proto__'],
+          },
+        },
+        instructions: 'instructions',
+      };
+
+      const toolset = new SkillToolset([skillWithTools], {
+        additionalTools: [
+          new DummyTool('constructor'),
+          new DummyTool('__proto__'),
+        ],
+      });
+
+      const context = {
+        agentName: 'test-agent',
+        state: {get: vi.fn().mockReturnValue(['skill-with-tools'])},
+      } as unknown as ReadonlyContext;
+
+      const tools = await toolset.getTools(context);
+      expect(tools.slice(-2).map((t) => t.name)).toEqual([
+        'constructor',
+        '__proto__',
+      ]);
+      expect(tools.every((t) => t instanceof BaseTool)).toBe(true);
+    });
+
     it('throws error when duplicate BaseTool names are provided in additionalTools', async () => {
       class DummyTool extends BaseTool {
         constructor(name: string) {
@@ -1117,7 +1161,7 @@ describe('skill_toolset', () => {
       expect(fromRecord.getSkill('test-skill')).toBe(mockSkill);
     });
 
-    it.each(['constructor', 'toString', '__proto__'])(
+    it.each(['constructor', 'toString', '__proto__', 'hasOwnProperty'])(
       'returns undefined for prototype key %s in getSkill and getOrFetchSkill',
       async (key) => {
         const toolset = new SkillToolset([mockSkill]);
