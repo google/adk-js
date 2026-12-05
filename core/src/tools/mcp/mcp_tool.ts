@@ -207,6 +207,14 @@ export class McpTool extends BaseAuthenticatedTool {
     this.originalName = options.originalName || options.mcpTool.name;
   }
 
+  /**
+   * Returns the MCP tool definition this tool was constructed with (renamed
+   * when the toolset uses `prefix`).
+   */
+  get rawMcpTool(): Tool {
+    return this.mcpTool;
+  }
+
   override _getDeclaration(): FunctionDeclaration {
     return {
       name: this.mcpTool.name,
