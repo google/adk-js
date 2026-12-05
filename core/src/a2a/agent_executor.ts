@@ -17,6 +17,7 @@ import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   createTask,
@@ -33,7 +34,12 @@ import {
   getA2AEventMetadata,
   getA2ASessionMetadata,
 } from './metadata_converter_utils.js';
-import {toA2AParts, toGenAIContent} from './part_converter_utils.js';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  toA2AParts,
+  toGenAIContent,
+} from './part_converter_utils.js';
 import {getA2aRequestMetadata} from './request_metadata.js';
 
 /**
@@ -83,6 +89,16 @@ export interface AgentExecutorConfig {
   beforeExecuteCallback?: BeforeExecuteCallback;
   afterEventCallback?: AfterEventCallback;
   afterExecuteCallback?: AfterExecuteCallback;
+  /**
+   * Optional custom converter from an A2A `Part` to one or more GenAI `Part`
+   * values for incoming requests and paused-task checks.
+   */
+  a2aPartConverter?: A2APartToGenAIPartConverter;
+  /**
+   * Optional custom converter from a GenAI `Part` to one or more A2A `Part`
+   * values for outgoing artifact and paused-task status updates.
+   */
+  genAIPartConverter?: GenAIPartToA2APartConverter;
 }
 
 /**
@@ -107,7 +123,6 @@ export class A2AAgentExecutor implements AgentExecutor {
       this.warnUnauthenticatedUserNameOnce(),
     );
     const sessionId = ctx.contextId;
-    const genAIUserMessage = toGenAIContent(a2aUserMessage);
     const adkRunner = await this.resolveRunner();
     const session = await getAdkSession(
       userId,
@@ -118,12 +133,21 @@ export class A2AAgentExecutor implements AgentExecutor {
     const a2aMetadata = getA2aRequestMetadata(ctx);
     const executorContext = createExecutorContext({
       session,
-      userContent: genAIUserMessage,
+      userContent: {
+        role: a2aUserMessage.role === 'user' ? 'user' : 'model',
+        parts: [],
+      },
       requestContext: ctx,
       a2aMetadata,
     });
 
     try {
+      const genAIUserMessage = toGenAIContent(
+        a2aUserMessage,
+        this.config.a2aPartConverter,
+      );
+      executorContext.userContent = genAIUserMessage;
+
       if (this.config.beforeExecuteCallback) {
         await this.config.beforeExecuteCallback(ctx, a2aMetadata);
       }
@@ -134,6 +158,8 @@ export class A2AAgentExecutor implements AgentExecutor {
         task: ctx.task,
         sessionEvents: session.events,
         genAIContent: genAIUserMessage,
+        a2aPartConverter: this.config.a2aPartConverter,
+        genAIPartConverter: this.config.genAIPartConverter,
       });
       if (unansweredRequestEvent) {
         await this.publishFinalTaskStatus({
@@ -190,6 +216,7 @@ export class A2AAgentExecutor implements AgentExecutor {
           adkEvent,
           executorContext,
           partialArtifactIds,
+          partConverter: this.config.genAIPartConverter,
         });
         if (!a2aEvent) {
           continue;
@@ -207,10 +234,12 @@ export class A2AAgentExecutor implements AgentExecutor {
       await this.publishFinalTaskStatus({
         executorContext,
         eventBus,
-        event: getFinalTaskStatusUpdate(adkEvents, executorContext),
+        event: getFinalTaskStatusUpdate(adkEvents, executorContext, {
+          partConverter: this.config.genAIPartConverter,
+        }),
       });
     } catch (e: unknown) {
-      const error = e as Error;
+      const error = e instanceof Error ? e : new Error(getErrorMessage(e));
 
       await this.publishFinalTaskStatus({
         executorContext,
@@ -291,14 +320,17 @@ function convertAdkEventToA2AEvent({
   adkEvent,
   executorContext,
   partialArtifactIds,
+  partConverter,
 }: {
   adkEvent: AdkEvent;
   executorContext: ExecutorContext;
   partialArtifactIds: Map<string, string>;
+  partConverter?: GenAIPartToA2APartConverter;
 }): TaskArtifactUpdateEvent | undefined {
   const a2aParts = toA2AParts(
     adkEvent.content?.parts,
     adkEvent.longRunningToolIds,
+    partConverter,
   );
   if (a2aParts.length === 0) {
     return undefined;

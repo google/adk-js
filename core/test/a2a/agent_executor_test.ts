@@ -18,11 +18,13 @@ import {
 } from '@a2a-js/sdk/server';
 import {
   A2AAgentExecutor,
+  type A2APartToGenAIPartConverter,
   Event as AdkEvent,
   BaseSessionService,
   createEvent,
   createEventActions,
   createSession,
+  type GenAIPartToA2APartConverter,
   Runner,
   RunnerConfig,
   Session,
@@ -1135,6 +1137,226 @@ describe('A2AAgentExecutor', () => {
     expect(failedEvent?.status.message?.parts?.[0]).toMatchObject({
       kind: 'text',
       text: expect.stringContaining('afterEventCallback boom'),
+    });
+  });
+
+  describe('custom part converters', () => {
+    it('forwards a2aPartConverter to incoming user messages and genAIPartConverter to outgoing artifacts', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const mockRunAsync = vi.fn(async function* () {
+        yield createEvent({
+          author: 'model',
+          content: {
+            role: 'model',
+            parts: [{text: 'drop'}, {text: 'keep'}],
+          },
+          partial: false,
+          actions: createEventActions(),
+        });
+      });
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: mockRunAsync,
+        } as unknown as Runner;
+      });
+
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => {
+        if (part.kind === 'text' && part.text === 'raw-input') {
+          return [{text: 'mapped-1'}, {text: 'mapped-2'}];
+        }
+        return undefined;
+      });
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
+        if (part.text === 'drop') {
+          return undefined;
+        }
+        return {kind: 'text', text: `custom:${part.text ?? ''}`};
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      await executor.execute(
+        createRequestContext({
+          userMessage: {
+            role: 'user',
+            parts: [{kind: 'text', text: 'raw-input'}],
+          },
+        }),
+        mockEventBus,
+      );
+
+      expect(a2aPartConverter).toHaveBeenCalledTimes(1);
+      expect(mockRunAsync).toHaveBeenCalledWith(
+        expect.objectContaining({
+          newMessage: {
+            role: 'user',
+            parts: [{text: 'mapped-1'}, {text: 'mapped-2'}],
+          },
+        }),
+      );
+
+      const artifactEvents = mockEventBus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        );
+      expect(artifactEvents).toHaveLength(1);
+      expect(artifactEvents[0].artifact.parts).toEqual([
+        {kind: 'text', text: 'custom:keep'},
+      ]);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(2);
+    });
+
+    it('forwards custom converters to unanswered request checks and paused final status updates', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => {
+        if (part.kind === 'text' && part.text === 'encoded-gate') {
+          return {
+            functionCall: {id: 'gate-1', name: 'askUser', args: {}},
+          };
+        }
+        return {text: 'ordinary'};
+      });
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {id: part.functionCall?.id, convertedByCustom: true},
+        metadata: {adk_type: 'function_call'},
+      }));
+
+      const pausedExecutor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      await pausedExecutor.execute(
+        createRequestContext({
+          task: {
+            kind: 'task',
+            id: 'test-task',
+            contextId: 'test-context',
+            status: {
+              state: 'input-required',
+              message: {
+                role: 'agent',
+                parts: [{kind: 'text', text: 'encoded-gate'}],
+              },
+            },
+          },
+        }),
+        mockEventBus,
+      );
+
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(1);
+      const unansweredEvent = mockEventBus.publish.mock
+        .calls[0][0] as TaskStatusUpdateEvent;
+      expect(unansweredEvent.status.state).toBe('input-required');
+      expect(unansweredEvent.status.message?.parts[0]).toEqual({
+        kind: 'data',
+        data: {id: 'gate-1', convertedByCustom: true},
+        metadata: {adk_type: 'function_call'},
+      });
+
+      vi.mocked(mockEventBus.publish).mockClear();
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            yield createEvent({
+              author: 'model',
+              longRunningToolIds: ['lr-1'],
+              content: {
+                role: 'model',
+                parts: [
+                  {functionCall: {id: 'lr-1', name: 'askApproval', args: {}}},
+                ],
+              },
+              actions: createEventActions(),
+            });
+          },
+        } as unknown as Runner;
+      });
+
+      const finalExecutor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        genAIPartConverter,
+      });
+      await finalExecutor.execute(createRequestContext(), mockEventBus);
+
+      const finalEvent = mockEventBus.publish.mock.calls.at(
+        -1,
+      )?.[0] as TaskStatusUpdateEvent;
+      expect(finalEvent.status.state).toBe('input-required');
+      expect(finalEvent.status.message?.parts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'lr-1', convertedByCustom: true},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
+    });
+
+    it('publishes a failed status event when a2aPartConverter throws', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        a2aPartConverter: () => {
+          throw new Error('bad incoming part');
+        },
+      });
+
+      await expect(
+        executor.execute(createRequestContext(), mockEventBus),
+      ).resolves.toBeUndefined();
+
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(1);
+      const published = mockEventBus.publish.mock.calls[0][0];
+      expect(published).toMatchObject({
+        kind: 'status-update',
+        final: true,
+        status: {
+          state: 'failed',
+          message: {
+            parts: [
+              {
+                kind: 'text',
+                text: expect.stringContaining('bad incoming part'),
+              },
+            ],
+          },
+        },
+        metadata: EXPECTED_SESSION_METADATA,
+      });
     });
   });
 });

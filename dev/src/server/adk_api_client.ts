@@ -8,78 +8,13 @@ import type {Event, Session} from '@google/adk';
 import {InputValidationError} from '@google/adk';
 import {Content, createUserContent} from '@google/genai';
 
+import type {ApiCreateSessionRequest} from './adk_api_server.js';
 import {
+  encodePathSegment,
   validateArtifactNameSegment,
   validateRequestPathSegment,
+  validateServerUrl,
 } from './path_validation_utils.js';
-
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function stripTrailingSlashes(value: string): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === 0x2f /* '/' */) {
-    end--;
-  }
-  return end === value.length ? value : value.slice(0, end);
-}
-
-function validateBackendUrl(backendUrl: unknown): string {
-  if (typeof backendUrl !== 'string' || backendUrl.trim().length === 0) {
-    throw new InputValidationError(
-      'backendUrl must be a non-empty http or https URL.',
-    );
-  }
-  if (hasControlChar(backendUrl)) {
-    throw new InputValidationError(
-      'backendUrl must not contain control characters.',
-    );
-  }
-  if (backendUrl.includes('\\')) {
-    throw new InputValidationError('backendUrl must not contain backslashes.');
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(backendUrl);
-  } catch {
-    throw new InputValidationError(
-      'backendUrl must be a valid http or https URL.',
-    );
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new InputValidationError(
-      'backendUrl must use the http: or https: protocol.',
-    );
-  }
-  if (parsed.username !== '' || parsed.password !== '') {
-    throw new InputValidationError(
-      'backendUrl must not contain embedded credentials.',
-    );
-  }
-  if (
-    parsed.search !== '' ||
-    parsed.hash !== '' ||
-    parsed.href.includes('?') ||
-    parsed.href.includes('#')
-  ) {
-    throw new InputValidationError(
-      'backendUrl must not include a query string or fragment.',
-    );
-  }
-  return stripTrailingSlashes(parsed.href);
-}
-
-function encodePathSegment(value: string, fieldName: string): string {
-  validateRequestPathSegment(value, fieldName);
-  return encodeURIComponent(value);
-}
 
 function encodeArtifactName(value: string): string {
   validateArtifactNameSegment(value, 'artifactName');
@@ -101,7 +36,11 @@ function validateArtifactVersion(version: number): string {
 
 const HEADER_TOKEN_VALUE_RE = /^[\x21-\x7e]+$/;
 
-function validateAuthToken(authToken: unknown): string | undefined {
+/**
+ * Validates and trims an optional bearer token string for HTTP `Authorization`
+ * headers.
+ */
+export function validateAuthToken(authToken: unknown): string | undefined {
   if (authToken === undefined) {
     return undefined;
   }
@@ -224,7 +163,7 @@ export class AdkApiClient {
   private readonly authToken?: string;
 
   constructor(config: AdkApiClientConfig) {
-    this.backendUrl = validateBackendUrl(config?.backendUrl);
+    this.backendUrl = validateServerUrl(config?.backendUrl, 'backendUrl');
     this.authToken = validateAuthToken(config?.authToken);
   }
 
@@ -251,29 +190,34 @@ export class AdkApiClient {
     );
   }
 
-  async createSession(params: {
-    appName: string;
-    userId: string;
-    sessionId?: string;
-    state?: Record<string, unknown>;
-    events?: Event[];
-  }): Promise<Session> {
+  /**
+   * Creates a session by sending `sessionId`, `state`, and `events` in the
+   * JSON body of `POST /apps/:appName/users/:userId/sessions`.
+   */
+  async createSession(
+    params: ApiCreateSessionRequest & {appName: string; userId: string},
+  ): Promise<Session> {
     const appName = encodePathSegment(params.appName, 'appName');
     const userId = encodePathSegment(params.userId, 'userId');
-    let url = `${this.backendUrl}/apps/${appName}/users/${userId}/sessions`;
     if (params.sessionId !== undefined) {
-      url += `/${encodePathSegment(params.sessionId, 'sessionId')}`;
+      validateRequestPathSegment(params.sessionId, 'sessionId');
     }
-    return this.fetch<Session>(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
+    return this.fetch<Session>(
+      `${this.backendUrl}/apps/${appName}/users/${userId}/sessions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...(params.sessionId !== undefined
+            ? {sessionId: params.sessionId}
+            : {}),
+          state: params.state,
+          ...(params.events !== undefined ? {events: params.events} : {}),
+        }),
       },
-      body: JSON.stringify({
-        state: params.state,
-        ...(params.events !== undefined ? {events: params.events} : {}),
-      }),
-    });
+    );
   }
 
   async deleteSession(params: {

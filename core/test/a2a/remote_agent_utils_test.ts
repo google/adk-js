@@ -5,19 +5,21 @@
  */
 
 import {TextPart} from '@a2a-js/sdk';
-import {describe, expect, it} from 'vitest';
+import type {GenAIPartToA2APartConverter} from '@google/adk';
+import {describe, expect, it, vi} from 'vitest';
 import {
   getFunctionResponseCallId,
   getUserFunctionCallAt,
   isFunctionCallEvent,
   presentAsUserMessage,
+  toForwardableA2AParts,
   toMissingRemoteSessionParts,
 } from '../../src/a2a/a2a_remote_agent_utils.js';
 import {AdkMetadataKeys} from '../../src/a2a/metadata_converter_utils.js';
 import {BaseAgent} from '../../src/agents/base_agent.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {createEvent} from '../../src/events/event.js';
-import {Session} from '../../src/sessions/session.js';
+import {createSession, Session} from '../../src/sessions/session.js';
 
 describe('remote_agent_utils', () => {
   const mockAgent = {
@@ -217,6 +219,49 @@ describe('remote_agent_utils', () => {
       const result = presentAsUserMessage(mockCtx, agentEvent);
       expect(result.content?.parts![1].text).toContain('tool returned result');
       expect(result.content?.parts![1].text).toContain('{"y":2}');
+    });
+
+    it('excludes thought parts when formatting another agent event', () => {
+      const agentEvent = createEvent({
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'internal reasoning', thought: true},
+            {functionCall: {name: 'secretTool', args: {x: 1}}, thought: true},
+            {text: 'final answer'},
+          ],
+        },
+      });
+
+      const result = presentAsUserMessage(mockCtx, agentEvent);
+
+      expect(result.author).toBe('user');
+      expect(result.content).toEqual({
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[agentAlpha] said: final answer'},
+        ],
+      });
+    });
+
+    it('omits content when all parts from another agent are thoughts', () => {
+      const agentEvent = createEvent({
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'only thinking', thought: true},
+            {functionCall: {name: 'thoughtTool', args: {}}, thought: true},
+          ],
+        },
+      });
+
+      const result = presentAsUserMessage(mockCtx, agentEvent);
+
+      expect(result.author).toBe('user');
+      expect(result.content).toBeUndefined();
     });
   });
 
@@ -646,6 +691,143 @@ describe('remote_agent_utils', () => {
 
       expect(result.parts).toEqual([]);
       expect(result.contextId).toBeUndefined();
+    });
+
+    it('forwards custom GenAIPartToA2APartConverter when converting unsent session events', () => {
+      const userEvent = createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: 'skip'}, {text: 'hello'}],
+        },
+      });
+      const session = createSession({
+        id: 'session-1',
+        appName: 'test-app',
+        events: [userEvent],
+      });
+      const partConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
+        if (part.text === 'skip') {
+          return undefined;
+        }
+        return [
+          {kind: 'text', text: `custom:${part.text ?? ''}`},
+          {kind: 'text', text: 'extra'},
+        ];
+      });
+
+      const result = toMissingRemoteSessionParts(
+        mockCtx,
+        session,
+        partConverter,
+      );
+
+      expect(partConverter).toHaveBeenCalledTimes(2);
+      expect(result.parts).toEqual([
+        {kind: 'text', text: 'custom:hello'},
+        {kind: 'text', text: 'extra'},
+      ]);
+    });
+
+    it('omits thought parts and thought-only events from other agents', () => {
+      const thoughtOnlyEvent = createEvent({
+        author: 'agentAlpha',
+        content: {
+          role: 'model',
+          parts: [{text: 'hidden thought', thought: true}],
+        },
+      });
+      const mixedEvent = createEvent({
+        author: 'agentBeta',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'private reasoning', thought: true},
+            {functionCall: {name: 'planTool', args: {step: 1}}, thought: true},
+            {text: 'visible summary'},
+          ],
+        },
+      });
+      const userEvent = createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'follow up'}]},
+      });
+      const session = createSession({
+        id: 'session-thought-1',
+        appName: 'test-app',
+        events: [thoughtOnlyEvent, mixedEvent, userEvent],
+      });
+
+      const result = toMissingRemoteSessionParts(mockCtx, session);
+
+      expect(result.parts).toEqual([
+        {kind: 'text', text: 'For context:'},
+        {kind: 'text', text: '[agentBeta] said: visible summary'},
+        {kind: 'text', text: 'follow up'},
+      ]);
+      expect(result.contextId).toBeUndefined();
+    });
+  });
+
+  describe('toForwardableA2AParts', () => {
+    it('applies custom GenAIPartToA2APartConverter after scrubbing credentials and preserves longRunningToolIds', () => {
+      const partConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
+        if (part.text) {
+          return {kind: 'text', text: `custom:${part.text}`};
+        }
+        return {
+          kind: 'data',
+          data: {
+            id: part.functionResponse?.id,
+            name: part.functionResponse?.name,
+            custom: true,
+          },
+          metadata: {adk_type: 'function_response'},
+        };
+      });
+      const content = {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'local-cred',
+              name: 'adk_request_credential',
+              response: {
+                authScheme: {type: 'oauth2'},
+                rawAuthCredential: {oauth2: {clientSecret: 'secret'}},
+              },
+            },
+          },
+          {text: 'approved'},
+          {
+            functionResponse: {
+              id: 'peer-call-1',
+              name: 'askApproval',
+              response: {ok: true},
+            },
+          },
+        ],
+      };
+
+      const parts = toForwardableA2AParts(
+        content,
+        ['peer-call-1'],
+        new Set<string>(),
+        partConverter,
+      );
+
+      expect(partConverter).toHaveBeenCalledTimes(2);
+      expect(parts).toEqual([
+        {kind: 'text', text: 'custom:approved'},
+        {
+          kind: 'data',
+          data: {id: 'peer-call-1', name: 'askApproval', custom: true},
+          metadata: {
+            adk_type: 'function_response',
+            adk_is_long_running: true,
+          },
+        },
+      ]);
     });
   });
 });
