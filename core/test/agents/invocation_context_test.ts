@@ -7,6 +7,7 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  type ContextCacheConfig,
   Event,
   InMemoryCredentialService,
   InvocationContext,
@@ -15,6 +16,7 @@ import {
   PluginManager,
   type RealtimeCacheEntry,
   Session,
+  createContextCacheConfig,
   createEvent,
   isLlmCallsLimitExceededError,
 } from '@google/adk';
@@ -357,5 +359,84 @@ describe('InvocationContext realtime caches', () => {
 
     expect(capturedChildInputCache).toBe(inputRealtimeCache);
     expect(capturedChildOutputCache).toBe(outputRealtimeCache);
+  });
+});
+
+describe('InvocationContext contextCacheConfig', () => {
+  it('defaults contextCacheConfig to undefined', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-cache-default',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+
+    expect(context.contextCacheConfig).toBeUndefined();
+  });
+
+  it('normalizes contextCacheConfig and preserves it across clone and child contexts', async () => {
+    let childCapturedConfig: ContextCacheConfig | undefined;
+
+    class CacheConfigInspectingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        childCapturedConfig = ctx.contextCacheConfig;
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const agent = new CacheConfigInspectingAgent({name: 'cacheInspectAgent'});
+    const rawContext = new InvocationContext({
+      invocationId: 'inv-cache-raw',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      contextCacheConfig: {ttlSeconds: 900, minTokens: 512},
+    });
+    expect(rawContext.contextCacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 900, minTokens: 512}),
+    );
+    expect(Object.isFrozen(rawContext.contextCacheConfig)).toBe(true);
+
+    const expected = createContextCacheConfig({
+      ttlSeconds: 900,
+      minTokens: 512,
+      createHttpOptions: {timeout: 5000},
+    });
+    const context = new InvocationContext({
+      invocationId: 'inv-cache-set',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      contextCacheConfig: expected,
+    });
+
+    expect(context.contextCacheConfig).toBe(expected);
+    expect(Object.isFrozen(context.contextCacheConfig)).toBe(true);
+    expect(context.clone().contextCacheConfig).toBe(expected);
+    expect(
+      context.clone({contextCacheConfig: {ttlSeconds: 300}}).contextCacheConfig,
+    ).toEqual(createContextCacheConfig({ttlSeconds: 300}));
+    expect(
+      context.clone({contextCacheConfig: undefined}).contextCacheConfig,
+    ).toBeUndefined();
+
+    for await (const _ of agent.runAsync(context)) {
+      // Consumes event emitted by CacheConfigInspectingAgent.
+    }
+    expect(childCapturedConfig).toBe(expected);
   });
 });
