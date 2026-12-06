@@ -5,12 +5,14 @@
  */
 
 import {
+  appendInstructions,
   BaseAgent,
   BaseLlm,
   BaseLlmConnection,
   CompactedEvent,
   CONTENT_REQUEST_PROCESSOR,
   createEvent,
+  createSession,
   Event,
   EventActions,
   Gemini,
@@ -21,7 +23,14 @@ import {
   PluginManager,
   Session,
 } from '@google/adk';
+import type {Content} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import {addInstructionsToUserContent} from '../../../src/agents/processors/content_request_processor.js';
+import {
+  INSTRUCTION_BEGIN,
+  INSTRUCTION_END,
+  INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
+} from '../../../src/agents/processors/instructions_llm_request_processor.js';
 
 function createMockEvent(id: string, timestamp: number, text: string): Event {
   return {
@@ -848,5 +857,510 @@ describe('ContentRequestProcessor', () => {
     }
 
     expect(llmRequest.contents).toEqual([]);
+  });
+
+  describe('instruction content preservation and static prefix positioning', () => {
+    function extractFencedBody(text: string): string {
+      const start = text.lastIndexOf(INSTRUCTION_BEGIN);
+      const end = text.lastIndexOf(INSTRUCTION_END);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      return text.slice(start + INSTRUCTION_BEGIN.length, end).trim();
+    }
+
+    it.each(['default', 'none'] as const)(
+      'preserves pre-populated instruction contents when includeContents is %s',
+      async (includeContents) => {
+        const agent = new LlmAgent({
+          name: 'preserveAgent',
+          model: 'gemini-flash-latest',
+          includeContents,
+          staticInstruction: 'Static policy',
+          instruction: 'Dynamic instruction',
+        });
+        const session = createSession({
+          id: 'sess-preserve',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [
+            createEvent({
+              invocationId: 'inv-1',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'First turn'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-1',
+              author: 'preserveAgent',
+              content: {role: 'model', parts: [{text: 'First reply'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-2',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'Current turn'}]},
+            }),
+          ],
+        });
+        const ctx = new InvocationContext({
+          invocationId: 'inv-2',
+          agent,
+          session,
+          pluginManager: new PluginManager([]),
+        });
+        const llmRequest: LlmRequest = {
+          model: 'gemini-flash-latest',
+          contents: [],
+          toolsDict: {},
+          liveConnectConfig: {},
+        };
+
+        for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+          ctx,
+          llmRequest,
+        )) {
+          // consume generator
+        }
+        for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+          ctx,
+          llmRequest,
+        )) {
+          // consume generator
+        }
+
+        if (includeContents === 'default') {
+          expect(llmRequest.contents).toHaveLength(4);
+          expect(llmRequest.contents[0]?.parts?.[0]?.text).toBe('First turn');
+          expect(llmRequest.contents[1]?.parts?.[0]?.text).toBe('First reply');
+          expect(
+            extractFencedBody(llmRequest.contents[2]?.parts?.[0]?.text ?? ''),
+          ).toBe('Dynamic instruction');
+          expect(llmRequest.contents[3]?.parts?.[0]?.text).toBe('Current turn');
+        } else {
+          expect(llmRequest.contents).toHaveLength(2);
+          expect(
+            extractFencedBody(llmRequest.contents[0]?.parts?.[0]?.text ?? ''),
+          ).toBe('Dynamic instruction');
+          expect(llmRequest.contents[1]?.parts?.[0]?.text).toBe('Current turn');
+        }
+      },
+    );
+
+    it('inserts dynamic instructions before the trailing continuous batch of user contents', () => {
+      const llmRequest: LlmRequest = {
+        contents: [
+          {role: 'user', parts: [{text: 'Turn 1 user'}]},
+          {role: 'model', parts: [{text: 'Turn 1 model'}]},
+          {role: 'user', parts: [{text: 'Turn 2 user part A'}]},
+          {role: 'user', parts: [{text: 'Turn 2 user part B'}]},
+        ],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const dynamicInstruction: Content = {
+        role: 'user',
+        parts: [{text: 'Dynamic instruction'}],
+      };
+
+      addInstructionsToUserContent(llmRequest, [dynamicInstruction]);
+
+      expect(llmRequest.contents.map((c) => c.parts?.[0]?.text)).toEqual([
+        'Turn 1 user',
+        'Turn 1 model',
+        'Dynamic instruction',
+        'Turn 2 user part A',
+        'Turn 2 user part B',
+      ]);
+    });
+
+    it('creates user content when no session contents exist', async () => {
+      const agent = new LlmAgent({
+        name: 'emptyHistoryAgent',
+        model: 'gemini-flash-latest',
+        staticInstruction: 'Static instruction',
+        instruction: 'Dynamic instruction',
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-empty',
+        agent,
+        session: createSession({
+          id: 'sess-empty',
+          appName: 'test-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        ctx,
+        llmRequest,
+      )) {
+        // consume generator
+      }
+      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+        ctx,
+        llmRequest,
+      )) {
+        // consume generator
+      }
+
+      expect(llmRequest.contents).toHaveLength(1);
+      expect(llmRequest.contents[0]?.role).toBe('user');
+      expect(
+        extractFencedBody(llmRequest.contents[0]?.parts?.[0]?.text ?? ''),
+      ).toBe('Dynamic instruction');
+    });
+
+    it('leaves contents unchanged when instructionContents is empty', () => {
+      const original: Content = {role: 'user', parts: [{text: 'Hello world'}]};
+      const llmRequest: LlmRequest = {
+        contents: [original],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      addInstructionsToUserContent(llmRequest, []);
+
+      expect(llmRequest.contents).toEqual([original]);
+    });
+
+    it('inserts instruction content after a functionResponse without splitting functionCall pairs', () => {
+      const llmRequest: LlmRequest = {
+        contents: [
+          {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  name: 'echoTool',
+                  args: {echo: 'value'},
+                },
+              },
+            ],
+          },
+          {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'echoTool',
+                  response: {result: 'value'},
+                },
+              },
+            ],
+          },
+        ],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      addInstructionsToUserContent(llmRequest, [
+        {role: 'user', parts: [{text: 'Dynamic instruction'}]},
+      ]);
+
+      expect(llmRequest.contents).toHaveLength(3);
+      expect(llmRequest.contents[0]?.parts?.[0]?.functionCall).toBeDefined();
+      expect(
+        llmRequest.contents[1]?.parts?.[0]?.functionResponse,
+      ).toBeDefined();
+      expect(llmRequest.contents[2]?.parts?.[0]?.text).toBe(
+        'Dynamic instruction',
+      );
+    });
+
+    it('places non-text staticInstruction content at index 0 ahead of multi-turn history', async () => {
+      const fileUri = 'gs://test-bucket/reference.pdf';
+      const agent = new LlmAgent({
+        name: 'prefixAgent',
+        model: 'gemini-flash-latest',
+        instruction: 'Dynamic instruction',
+        staticInstruction: {
+          parts: [
+            {
+              fileData: {
+                fileUri,
+                mimeType: 'application/pdf',
+              },
+            },
+          ],
+        },
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-3',
+        agent,
+        session: createSession({
+          id: 'sess-prefix',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [
+            createEvent({
+              invocationId: 'inv-1',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'First message'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-2',
+              author: 'prefixAgent',
+              content: {role: 'model', parts: [{text: 'First response'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-3',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'Second message'}]},
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager([]),
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        ctx,
+        llmRequest,
+      )) {
+        // consume generator
+      }
+      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+        ctx,
+        llmRequest,
+      )) {
+        // consume generator
+      }
+
+      expect(llmRequest.contents).toHaveLength(5);
+      expect(llmRequest.contents[0]?.parts?.[0]?.text).toBe(
+        'Referenced file data: file_data_0',
+      );
+      expect(llmRequest.contents[0]?.parts?.[1]?.fileData?.fileUri).toBe(
+        fileUri,
+      );
+      expect(
+        extractFencedBody(llmRequest.contents[1]?.parts?.[0]?.text ?? ''),
+      ).toBe('Dynamic instruction');
+      expect(llmRequest.contents[2]?.parts?.[0]?.text).toBe('First message');
+      expect(llmRequest.contents[3]?.parts?.[0]?.text).toBe('First response');
+      expect(llmRequest.contents[4]?.parts?.[0]?.text).toBe('Second message');
+    });
+
+    it('keeps the static prefix intact and inserts subsequent tool instructions after the prefix and before the active turn', async () => {
+      const fileUri = 'gs://test-bucket/reference.pdf';
+      const agent = new LlmAgent({
+        name: 'clampedPrefixAgent',
+        model: 'gemini-flash-latest',
+        instruction: 'Dynamic instruction',
+        staticInstruction: {
+          parts: [
+            {
+              fileData: {
+                fileUri,
+                mimeType: 'application/pdf',
+              },
+            },
+          ],
+        },
+      });
+
+      // Empty-history case: subsequent insert must be clamped after the 2-item static prefix.
+      const emptyCtx = new InvocationContext({
+        invocationId: 'inv-empty',
+        agent,
+        session: createSession({
+          id: 'sess-empty',
+          appName: 'test-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      });
+      const emptyRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        emptyCtx,
+        emptyRequest,
+      )) {
+        // consume generator
+      }
+      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+        emptyCtx,
+        emptyRequest,
+      )) {
+        // consume generator
+      }
+      addInstructionsToUserContent(emptyRequest, [
+        {role: 'user', parts: [{text: 'Relevant memory: user likes pizza'}]},
+      ]);
+      expect(emptyRequest.contents).toHaveLength(3);
+      expect(emptyRequest.contents[0]?.parts?.[0]?.text).toBe(
+        'Referenced file data: file_data_0',
+      );
+      expect(
+        extractFencedBody(emptyRequest.contents[1]?.parts?.[0]?.text ?? ''),
+      ).toBe('Dynamic instruction');
+      expect(emptyRequest.contents[2]?.parts?.[0]?.text).toBe(
+        'Relevant memory: user likes pizza',
+      );
+
+      // Multi-turn case: subsequent insert must sit before the active user turn, not ahead of Turn 1.
+      const multiTurnCtx = new InvocationContext({
+        invocationId: 'inv-3',
+        agent,
+        session: createSession({
+          id: 'sess-multi',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [
+            createEvent({
+              invocationId: 'inv-1',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'First message'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-2',
+              author: 'clampedPrefixAgent',
+              content: {role: 'model', parts: [{text: 'First response'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-3',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'Second message'}]},
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager([]),
+      });
+      const multiTurnRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      for await (const _ of INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(
+        multiTurnCtx,
+        multiTurnRequest,
+      )) {
+        // consume generator
+      }
+      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+        multiTurnCtx,
+        multiTurnRequest,
+      )) {
+        // consume generator
+      }
+      addInstructionsToUserContent(multiTurnRequest, [
+        {role: 'user', parts: [{text: 'Relevant memory: user likes pizza'}]},
+      ]);
+      expect(multiTurnRequest.contents).toHaveLength(6);
+      expect(multiTurnRequest.contents[0]?.parts?.[0]?.text).toBe(
+        'Referenced file data: file_data_0',
+      );
+      expect(
+        extractFencedBody(multiTurnRequest.contents[1]?.parts?.[0]?.text ?? ''),
+      ).toBe('Dynamic instruction');
+      expect(multiTurnRequest.contents[2]?.parts?.[0]?.text).toBe(
+        'First message',
+      );
+      expect(multiTurnRequest.contents[3]?.parts?.[0]?.text).toBe(
+        'First response',
+      );
+      expect(multiTurnRequest.contents[4]?.parts?.[0]?.text).toBe(
+        'Relevant memory: user likes pizza',
+      );
+      expect(multiTurnRequest.contents[5]?.parts?.[0]?.text).toBe(
+        'Second message',
+      );
+    });
+
+    it('treats a deserialized user part with null functionResponse as ordinary user content', () => {
+      const deserializedUserContent: Content = JSON.parse(
+        '{"role":"user","parts":[{"text":"Hello","functionResponse":null}]}',
+      );
+      const llmRequest: LlmRequest = {
+        contents: [
+          {role: 'model', parts: [{text: 'Prior reply'}]},
+          deserializedUserContent,
+        ],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      addInstructionsToUserContent(llmRequest, [
+        {role: 'user', parts: [{text: 'Dynamic instruction'}]},
+      ]);
+
+      expect(llmRequest.contents.map((c) => c.parts?.[0]?.text)).toEqual([
+        'Prior reply',
+        'Dynamic instruction',
+        'Hello',
+      ]);
+    });
+
+    it('pins non-text contents added directly via appendInstructions at index 0 ahead of history', async () => {
+      const fileUri = 'gs://test-bucket/custom-processor.pdf';
+      const agent = new LlmAgent({
+        name: 'customPrefixAgent',
+        model: 'gemini-flash-latest',
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-2',
+        agent,
+        session: createSession({
+          id: 'sess-custom-prefix',
+          appName: 'test-app',
+          userId: 'user-1',
+          events: [
+            createEvent({
+              invocationId: 'inv-1',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'First message'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-1',
+              author: 'customPrefixAgent',
+              content: {role: 'model', parts: [{text: 'First response'}]},
+            }),
+            createEvent({
+              invocationId: 'inv-2',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'Second message'}]},
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager([]),
+      });
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+
+      appendInstructions(llmRequest, {
+        parts: [{fileData: {fileUri, mimeType: 'application/pdf'}}],
+      });
+      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+        ctx,
+        llmRequest,
+      )) {
+        // consume generator
+      }
+
+      expect(llmRequest.contents).toHaveLength(4);
+      expect(llmRequest.contents[0]?.parts?.[0]?.text).toBe(
+        'Referenced file data: file_data_0',
+      );
+      expect(llmRequest.contents[0]?.parts?.[1]?.fileData?.fileUri).toBe(
+        fileUri,
+      );
+      expect(llmRequest.contents[1]?.parts?.[0]?.text).toBe('First message');
+      expect(llmRequest.contents[2]?.parts?.[0]?.text).toBe('First response');
+      expect(llmRequest.contents[3]?.parts?.[0]?.text).toBe('Second message');
+    });
   });
 });

@@ -5,10 +5,10 @@
  */
 
 /**
- * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, and `saveLiveBlob`)
+ * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `staticInstruction`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, and `saveLiveBlob`)
  * ../../docs/guides/flows/index.md
  *
- * Demonstrates six core parts of the ADK LLM flow subsystem without requiring
+ * Demonstrates seven core parts of the ADK LLM flow subsystem without requiring
  * an API key:
  * 1. An `LlmAgent` (`rootAgent`) configured with a custom
  *    `BaseLlmRequestProcessor` (`RequestAuditProcessor`),
@@ -32,6 +32,9 @@
  *    `createRunConfig({saveLiveBlob: true})` and an artifact service, saving
  *    the user audio and the model audio of a turn as artifacts and yielding
  *    an event with a `fileData` reference to each saved file.
+ * 7. Context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` with
+ *    `createContextCacheConfig`) and `staticInstruction` paired with a dynamic
+ *    `instruction` through `LlmAgent`'s default processor chain.
  *
  * Run (offline, no API key):
  *   npm run build
@@ -47,6 +50,7 @@ import {
   BaseLlmRequestProcessor,
   BaseLlmResponseProcessor,
   CONTENT_REQUEST_PROCESSOR,
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
   Event,
   FunctionTool,
   InMemoryArtifactService,
@@ -62,6 +66,8 @@ import {
   SET_MODEL_RESPONSE_TOOL_NAME,
   StreamingMode,
   appendInstructions,
+  createCacheMetadata,
+  createContextCacheConfig,
   createEvent,
   createLlmResponse,
   createRunConfig,
@@ -70,6 +76,7 @@ import {
   getFunctionResponses,
   handleFunctionCallsLive,
   isAgentTransferLlmRequestProcessor,
+  isContextCacheRequestProcessor,
   stringifyContent,
 } from '@google/adk';
 import {
@@ -858,6 +865,122 @@ async function runLiveAudioStorageDemo(): Promise<void> {
   process.stdout.write(`Artifact keys: ${JSON.stringify(artifactKeys)}\n`);
 }
 
+class ContextCacheDemoLlm extends BaseLlm {
+  capturedRequest?: LlmRequest;
+
+  constructor() {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    this.capturedRequest = llmRequest;
+    yield {
+      content: {
+        role: 'model',
+        parts: [
+          {
+            text: `Cache invocationsUsed=${llmRequest.cacheMetadata?.invocationsUsed ?? 0}, priorTokens=${llmRequest.cacheableContentsTokenCount ?? 0}`,
+          },
+        ],
+      },
+      finishReason: FinishReason.STOP,
+    };
+  }
+
+  override async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    throw new Error('Live connection is not used by ContextCacheDemoLlm.');
+  }
+}
+
+async function runContextCacheAndStaticInstructionDemo(): Promise<void> {
+  process.stdout.write(
+    '\n=== 7. Context Caching & Static Instructions (CONTEXT_CACHE_REQUEST_PROCESSOR) ===\n',
+  );
+  const demoLlm = new ContextCacheDemoLlm();
+  const cachedAgent = new LlmAgent({
+    name: 'cachedPolicyAgent',
+    model: demoLlm,
+    staticInstruction: {
+      parts: [
+        {text: 'Follow policy handbook verbatim ({placeholderStaysLiteral}).'},
+        {
+          fileData: {
+            fileUri: 'gs://demo-bucket/handbook.pdf',
+            mimeType: 'application/pdf',
+          },
+        },
+      ],
+    },
+    instruction: 'Customer tier: {customerTier}.',
+  });
+
+  const hasContextCacheProcessor =
+    cachedAgent.requestProcessors.some(isContextCacheRequestProcessor) &&
+    cachedAgent.requestProcessors.includes(CONTEXT_CACHE_REQUEST_PROCESSOR);
+  process.stdout.write(
+    `Default chain includes CONTEXT_CACHE_REQUEST_PROCESSOR: ${hasContextCacheProcessor}\n`,
+  );
+
+  const nowMs = Date.now();
+  const priorCache = createCacheMetadata({
+    cacheName: 'projects/demo/locations/us-central1/cachedContents/policy-v1',
+    expireTime: nowMs + 1_800_000,
+    fingerprint: '0123456789abcdef',
+    invocationsUsed: 2,
+    contentsCount: 2,
+    createdAt: nowMs - 60_000,
+  });
+
+  const session = createSession({
+    id: 'sess-cache-demo',
+    appName: 'flows-sample-app',
+    userId: 'user-1',
+    state: {customerTier: 'enterprise', placeholderStaysLiteral: 'ignored'},
+    events: [
+      createEvent({
+        invocationId: 'inv-prior',
+        author: 'cachedPolicyAgent',
+        content: {role: 'model', parts: [{text: 'Earlier policy summary.'}]},
+        cacheMetadata: priorCache,
+        usageMetadata: {promptTokenCount: 2048},
+      }),
+      createEvent({
+        invocationId: 'inv-current',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'What is the refund window?'}]},
+      }),
+    ],
+  });
+
+  const ctx = new InvocationContext({
+    invocationId: 'inv-current',
+    agent: cachedAgent,
+    session,
+    contextCacheConfig: createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    }),
+    pluginManager: new PluginManager(),
+  });
+
+  for await (const event of cachedAgent.runAsync(ctx)) {
+    process.stdout.write(`[${event.author}] ${stringifyContent(event)}\n`);
+  }
+
+  const captured = demoLlm.capturedRequest;
+  const systemInstructionText =
+    typeof captured?.config?.systemInstruction === 'string'
+      ? captured.config.systemInstruction
+      : '';
+  process.stdout.write(`systemInstruction: ${systemInstructionText}\n`);
+  process.stdout.write(
+    `contents count: ${captured?.contents.length ?? 0}, first part: ${captured?.contents[0]?.parts?.[0]?.text ?? ''}\n`,
+  );
+}
+
 async function main(): Promise<void> {
   await runProcessorAndParallelToolsDemo();
   await runLiveStreamingToolsDemo();
@@ -865,6 +988,7 @@ async function main(): Promise<void> {
   await runSupportCfcDemo();
   await runStructuredToolsDemo();
   await runLiveAudioStorageDemo();
+  await runContextCacheAndStaticInstructionDemo();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
