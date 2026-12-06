@@ -829,6 +829,470 @@ describe('toGeminiSchema', () => {
   });
 });
 
+describe('toGeminiSchema $ref/$defs and oneOf', () => {
+  it('resolves FastMCP $defs/$ref, oneOf, and typed const fields (issue #1504)', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Address: {
+          type: 'object',
+          title: 'Address',
+          properties: {
+            street: {type: 'string'},
+            city: {type: 'string'},
+          },
+          required: ['street', 'city'],
+        },
+        Cat: {
+          type: 'object',
+          properties: {
+            kind: {const: 'cat', type: 'string'},
+            lives: {type: 'integer'},
+          },
+          required: ['kind', 'lives'],
+        },
+        Dog: {
+          type: 'object',
+          properties: {
+            kind: {const: 'dog', type: 'string'},
+            good: {type: 'boolean'},
+          },
+          required: ['kind', 'good'],
+        },
+      },
+      properties: {
+        name: {type: 'string'},
+        address: {$ref: '#/$defs/Address'},
+        pet: {
+          oneOf: [{$ref: '#/$defs/Cat'}, {$ref: '#/$defs/Dog'}],
+          discriminator: {propertyName: 'kind'},
+        },
+      },
+      required: ['name', 'address', 'pet'],
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        name: {type: Type.STRING},
+        address: {
+          type: Type.OBJECT,
+          properties: {
+            street: {type: Type.STRING},
+            city: {type: Type.STRING},
+          },
+          required: ['street', 'city'],
+        },
+        pet: {
+          anyOf: [
+            {
+              type: Type.OBJECT,
+              properties: {
+                kind: {type: Type.STRING, enum: ['cat']},
+                lives: {type: Type.INTEGER},
+              },
+              required: ['kind', 'lives'],
+            },
+            {
+              type: Type.OBJECT,
+              properties: {
+                kind: {type: Type.STRING, enum: ['dog']},
+                good: {type: Type.BOOLEAN},
+              },
+              required: ['kind', 'good'],
+            },
+          ],
+        },
+      },
+      required: ['name', 'address', 'pet'],
+    });
+    expect(schema).not.toHaveProperty('$defs');
+    expect(schema).not.toHaveProperty('definitions');
+  });
+
+  it('resolves Draft-07 definitions, nested $defs, array items $ref, and sibling reuse', () => {
+    const input = {
+      type: 'object',
+      definitions: {
+        LineItem: {
+          type: 'object',
+          properties: {
+            sku: {type: 'string'},
+            qty: {type: 'integer'},
+          },
+          required: ['sku', 'qty'],
+        },
+        Address: {
+          type: 'object',
+          description: 'Generic address',
+          properties: {
+            city: {type: 'string'},
+          },
+          required: ['city'],
+        },
+        Order: {
+          type: 'object',
+          properties: {
+            shipping: {$ref: '#/definitions/Address'},
+            billing: {
+              $ref: '#/definitions/Address',
+              description: 'Billing address',
+            },
+            items: {
+              type: 'array',
+              items: {$ref: '#/definitions/LineItem'},
+            },
+          },
+          required: ['shipping', 'items'],
+        },
+      },
+      properties: {
+        order: {$ref: '#/definitions/Order'},
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        order: {
+          type: Type.OBJECT,
+          properties: {
+            shipping: {
+              type: Type.OBJECT,
+              description: 'Generic address',
+              properties: {city: {type: Type.STRING}},
+              required: ['city'],
+            },
+            billing: {
+              type: Type.OBJECT,
+              description: 'Billing address',
+              properties: {city: {type: Type.STRING}},
+              required: ['city'],
+            },
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  sku: {type: Type.STRING},
+                  qty: {type: Type.INTEGER},
+                },
+                required: ['sku', 'qty'],
+              },
+            },
+          },
+          required: ['shipping', 'items'],
+        },
+      },
+    });
+  });
+
+  it('resolves root-level $ref, local property JSON pointers, and RFC 6901 escapes', () => {
+    const input = {
+      $ref: '#/$defs/Root',
+      $defs: {
+        Root: {
+          type: 'object',
+          properties: {
+            primary: {
+              type: 'object',
+              properties: {code: {type: 'string'}},
+            },
+            secondary: {$ref: '#/$defs/Root/properties/primary'},
+            escaped: {$ref: '#/$defs/a~1b~0c'},
+          },
+        },
+        'a/b~c': {
+          type: 'boolean',
+        },
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        primary: {
+          type: Type.OBJECT,
+          properties: {code: {type: Type.STRING}},
+        },
+        secondary: {
+          type: Type.OBJECT,
+          properties: {code: {type: Type.STRING}},
+        },
+        escaped: {
+          type: Type.BOOLEAN,
+        },
+      },
+    });
+  });
+
+  it('resolves sibling $ref inside a $ref node without false cycle detection', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        NodeBase: {
+          type: 'object',
+          properties: {
+            id: {type: 'string'},
+          },
+        },
+      },
+      properties: {
+        wrapper: {
+          $ref: '#/$defs/NodeBase',
+          properties: {
+            child: {$ref: '#/$defs/NodeBase'},
+          },
+        },
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        wrapper: {
+          type: Type.OBJECT,
+          properties: {
+            child: {
+              type: Type.OBJECT,
+              properties: {
+                id: {type: Type.STRING},
+              },
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it('preserves object properties literally named $defs or definitions', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Tag: {type: 'string'},
+      },
+      properties: {
+        definitions: {type: 'array', items: {$ref: '#/$defs/Tag'}},
+        $defs: {$ref: '#/$defs/Tag'},
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        definitions: {type: Type.ARRAY, items: {type: Type.STRING}},
+        $defs: {type: Type.STRING},
+      },
+    });
+  });
+
+  it('handles nullable oneOf, oneOf with $ref, and null-only oneOf', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Address: {
+          type: 'object',
+          properties: {zip: {type: 'string'}},
+          required: ['zip'],
+        },
+      },
+      properties: {
+        nickname: {oneOf: [{type: 'string'}, {type: 'null'}]},
+        optionalAddress: {oneOf: [{$ref: '#/$defs/Address'}, {type: 'null'}]},
+        onlyNull: {oneOf: [{type: 'null'}]},
+        multiWithNull: {
+          oneOf: [{type: 'string'}, {type: 'integer'}, {type: 'null'}],
+        },
+        combined: {
+          anyOf: [{type: 'string'}],
+          oneOf: [{type: 'boolean'}],
+        },
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        nickname: {type: Type.STRING, nullable: true},
+        optionalAddress: {
+          type: Type.OBJECT,
+          properties: {zip: {type: Type.STRING}},
+          required: ['zip'],
+          nullable: true,
+        },
+        onlyNull: {type: Type.NULL},
+        multiWithNull: {
+          anyOf: [{type: Type.STRING}, {type: Type.INTEGER}, {type: Type.NULL}],
+        },
+        combined: {
+          anyOf: [{type: Type.STRING}, {type: Type.BOOLEAN}],
+        },
+      },
+    });
+  });
+
+  it('handles typed const values alongside const-only schemas', () => {
+    const input = {
+      type: 'object',
+      properties: {
+        kind: {const: 'cat', type: 'string'},
+        version: {const: 2, type: 'integer'},
+        flag: {const: true, type: 'boolean'},
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        kind: {type: Type.STRING, enum: ['cat']},
+        version: {type: Type.INTEGER, enum: ['2']},
+        flag: {type: Type.BOOLEAN, enum: ['true']},
+      },
+    });
+  });
+
+  it('terminates on circular $ref schemas and falls back to empty OBJECT', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Node: {
+          type: 'object',
+          properties: {
+            label: {type: 'string'},
+            next: {$ref: '#/$defs/Node'},
+            children: {type: 'array', items: {$ref: '#/$defs/Node'}},
+          },
+          required: ['label'],
+        },
+        A: {$ref: '#/$defs/B'},
+        B: {$ref: '#/$defs/A'},
+      },
+      properties: {
+        head: {$ref: '#/$defs/Node'},
+        mutual: {$ref: '#/$defs/A'},
+        rootRef: {$ref: '#'},
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        head: {
+          type: Type.OBJECT,
+          properties: {
+            label: {type: Type.STRING},
+            next: {type: Type.OBJECT, properties: {}},
+            children: {
+              type: Type.ARRAY,
+              items: {type: Type.OBJECT, properties: {}},
+            },
+          },
+          required: ['label'],
+        },
+        mutual: {type: Type.OBJECT, properties: {}},
+        rootRef: {
+          type: Type.OBJECT,
+          properties: {
+            head: {
+              type: Type.OBJECT,
+              properties: {
+                label: {type: Type.STRING},
+                next: {type: Type.OBJECT, properties: {}},
+                children: {
+                  type: Type.ARRAY,
+                  items: {type: Type.OBJECT, properties: {}},
+                },
+              },
+              required: ['label'],
+            },
+            mutual: {type: Type.OBJECT, properties: {}},
+            rootRef: {type: Type.OBJECT, properties: {}},
+          },
+        },
+      },
+    });
+  });
+
+  it('falls back to empty OBJECT on unresolvable, external, malformed, or prototype $ref', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Real: {type: 'string'},
+      },
+      properties: {
+        missingDef: {$ref: '#/$defs/Missing'},
+        externalRef: {$ref: 'https://example.com/Real'},
+        malformedPercent: {$ref: '#/$defs/%ZZ'},
+        protoRef: {$ref: '#/__proto__'},
+        ctorRef: {$ref: '#/constructor'},
+        toStringRef: {$ref: '#/toString'},
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        missingDef: {type: Type.OBJECT, properties: {}},
+        externalRef: {type: Type.OBJECT, properties: {}},
+        malformedPercent: {type: Type.OBJECT, properties: {}},
+        protoRef: {type: Type.OBJECT, properties: {}},
+        ctorRef: {type: Type.OBJECT, properties: {}},
+        toStringRef: {type: Type.OBJECT, properties: {}},
+      },
+    });
+  });
+
+  it('does not mutate the caller input schema', () => {
+    const input = {
+      $defs: {
+        Address: {
+          type: 'object',
+          properties: {street: {type: 'string'}},
+          required: ['street'],
+        },
+        Cat: {
+          type: 'object',
+          properties: {kind: {const: 'cat', type: 'string'}},
+        },
+        Dog: {
+          type: 'object',
+          properties: {kind: {const: 'dog', type: 'string'}},
+        },
+      },
+      properties: {
+        address: {$ref: '#/$defs/Address', description: 'Home'},
+        pet: {
+          oneOf: [{$ref: '#/$defs/Cat'}, {$ref: '#/$defs/Dog'}],
+        },
+        tags: {items: {type: 'string'}},
+      },
+    };
+    const snapshot = structuredClone(input);
+
+    toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(input).toEqual(snapshot);
+  });
+});
+
 describe('toGeminiSchema constraint preservation', () => {
   it('keeps array bounds on the root and on nested arrays', () => {
     const schema = toGeminiSchema({
