@@ -10,15 +10,17 @@ import type {
   FunctionDeclaration,
   GenerateContentConfig,
   LiveConnectConfig,
-  Part,
   PartUnion,
   SchemaUnion,
   Tool,
 } from '@google/genai';
 
+import type {ContextCacheConfig} from '../agents/context_cache_config.js';
 import type {BaseTool} from '../tools/base_tool.js';
 import {isInModelTool} from '../tools/in_model_tool.js';
+import {describeValueType} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import type {CacheMetadata} from './cache_metadata.js';
 
 /**
  * LLM request class that allows passing in tools, output schema and system
@@ -57,13 +59,29 @@ export interface LlmRequest {
    * The interaction ID from the previous turn, if any.
    */
   previousInteractionId?: string;
+
+  /**
+   * Context cache configuration for this request.
+   */
+  cacheConfig?: ContextCacheConfig;
+
+  /**
+   * Cache metadata from previous requests, used for cache management.
+   */
+  cacheMetadata?: CacheMetadata;
+
+  /**
+   * Token count from the previous request's prompt, used for cache size
+   * validation.
+   */
+  cacheableContentsTokenCount?: number;
 }
 
 /**
  * Distinguishes a `Content` object from a `Part` within `ContentUnion`.
  * Neither `parts` nor `role` exists on `@google/genai`'s `Part`.
  */
-export function isContentObject(value: Content | Part): value is Content {
+export function isContentObject(value: unknown): value is Content {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -104,36 +122,154 @@ export function systemInstructionIncludes(
   return partUnionIncludes(systemInstruction, needle);
 }
 
-/**
- * Appends instructions to the system instruction.
- * @param instructions The instructions to append.
- */
-export function appendInstructions(
+function appendTextToSystemInstruction(
   llmRequest: LlmRequest,
-  instructions: string[],
+  text: string,
 ): void {
-  if (!llmRequest.config) {
-    llmRequest.config = {};
-  }
-  const newInstructions = instructions.join('\n\n');
+  llmRequest.config ??= {};
   const existing = llmRequest.config.systemInstruction;
-  if (!existing) {
-    llmRequest.config.systemInstruction = newInstructions;
+  if (existing === undefined || existing === null || existing === '') {
+    llmRequest.config.systemInstruction = text;
   } else if (typeof existing === 'string') {
-    llmRequest.config.systemInstruction = `${existing}\n\n${newInstructions}`;
+    llmRequest.config.systemInstruction = `${existing}\n\n${text}`;
   } else if (Array.isArray(existing)) {
-    llmRequest.config.systemInstruction = [
-      ...existing,
-      {text: newInstructions},
-    ];
+    llmRequest.config.systemInstruction = [...existing, {text}];
   } else if (isContentObject(existing)) {
     llmRequest.config.systemInstruction = {
       ...existing,
-      parts: [...(existing.parts ?? []), {text: newInstructions}],
+      parts: [...(existing.parts ?? []), {text}],
     };
+  } else if (typeof existing === 'object') {
+    llmRequest.config.systemInstruction = [existing, {text}];
   } else {
-    llmRequest.config.systemInstruction = [existing, {text: newInstructions}];
+    logger.warn(
+      `Cannot append to systemInstruction of unsupported type: ${describeValueType(existing)}. Only string, Part, PartUnion[], or Content is supported.`,
+    );
   }
+}
+
+function appendContentInstructions(
+  llmRequest: LlmRequest,
+  instructions: Content,
+): Content[] {
+  if (instructions.parts !== undefined && !Array.isArray(instructions.parts)) {
+    throw new TypeError(
+      `Content.parts must be an array, got ${describeValueType(instructions.parts)}.`,
+    );
+  }
+
+  const textParts: string[] = [];
+  const userContents: Content[] = [];
+  let nonTextCount = 0;
+
+  for (const part of instructions.parts ?? []) {
+    if (typeof part !== 'object' || part === null || Array.isArray(part)) {
+      throw new TypeError(
+        `Content.parts elements must be Part objects, got ${describeValueType(part)}.`,
+      );
+    }
+    if (part.text) {
+      textParts.push(part.text);
+    } else if (part.inlineData) {
+      const referenceId = `inline_data_${nonTextCount}`;
+      nonTextCount += 1;
+
+      const displayInfo: string[] = [];
+      if (part.inlineData.displayName) {
+        displayInfo.push(`'${part.inlineData.displayName}'`);
+      }
+      if (part.inlineData.mimeType) {
+        displayInfo.push(`type: ${part.inlineData.mimeType}`);
+      }
+      const displayText =
+        displayInfo.length > 0 ? ` (${displayInfo.join(', ')})` : '';
+      textParts.push(
+        `[Reference to inline binary data: ${referenceId}${displayText}]`,
+      );
+
+      userContents.push({
+        role: 'user',
+        parts: [
+          {text: `Referenced inline data: ${referenceId}`},
+          {inlineData: part.inlineData},
+        ],
+      });
+    } else if (part.fileData) {
+      const referenceId = `file_data_${nonTextCount}`;
+      nonTextCount += 1;
+
+      const displayInfo: string[] = [];
+      if (part.fileData.displayName) {
+        displayInfo.push(`'${part.fileData.displayName}'`);
+      }
+      if (part.fileData.fileUri) {
+        displayInfo.push(`URI: ${part.fileData.fileUri}`);
+      }
+      if (part.fileData.mimeType) {
+        displayInfo.push(`type: ${part.fileData.mimeType}`);
+      }
+      const displayText =
+        displayInfo.length > 0 ? ` (${displayInfo.join(', ')})` : '';
+      textParts.push(`[Reference to file data: ${referenceId}${displayText}]`);
+
+      userContents.push({
+        role: 'user',
+        parts: [
+          {text: `Referenced file data: ${referenceId}`},
+          {fileData: part.fileData},
+        ],
+      });
+    }
+  }
+
+  if (textParts.length > 0) {
+    appendTextToSystemInstruction(llmRequest, textParts.join('\n\n'));
+  }
+
+  if (userContents.length > 0) {
+    llmRequest.contents.push(...userContents);
+  }
+
+  return userContents;
+}
+
+/**
+ * Appends instructions to the system instruction.
+ *
+ * Accepts either an array of instruction strings or a multimodal `Content`
+ * object. Non-text `inlineData` and `fileData` parts in a `Content` are
+ * referenced by placeholder text in `config.systemInstruction` and appended to
+ * `llmRequest.contents` as user contents.
+ *
+ * @param llmRequest The request to update.
+ * @param instructions Instruction strings or multimodal `Content` to append.
+ * @returns User contents created for non-text parts, or an empty array.
+ * @throws {TypeError} When `instructions` is not a `string[]` or `Content`.
+ */
+export function appendInstructions(
+  llmRequest: LlmRequest,
+  instructions: readonly string[] | Content,
+): Content[] {
+  if (Array.isArray(instructions)) {
+    if (!instructions.every((inst) => typeof inst === 'string')) {
+      throw new TypeError(
+        `instructions must be an array of strings or a Content object, got array with non-string element.`,
+      );
+    }
+    if (instructions.length === 0) {
+      return [];
+    }
+    appendTextToSystemInstruction(llmRequest, instructions.join('\n\n'));
+    return [];
+  }
+
+  if (isContentObject(instructions)) {
+    return appendContentInstructions(llmRequest, instructions);
+  }
+
+  throw new TypeError(
+    `instructions must be an array of strings or a Content object, got ${describeValueType(instructions)}.`,
+  );
 }
 
 function isToolWithFunctionDeclarations(

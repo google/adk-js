@@ -1135,4 +1135,173 @@ describe('GeminiStreamingResponseAggregator close', () => {
     expect(closed?.errorCode).toBe(FinishReason.RECITATION);
     expect(closed?.errorMessage).toBe('Recitation error');
   });
+
+  it.each([false, true])(
+    'preserves avgLogprobs and logprobsResult from chunks and suppressed empty STOP chunks (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+      const logprobsResult = {
+        chosenCandidates: [{token: 'Hello', tokenId: 1, logProbability: -0.1}],
+        topCandidates: [
+          {candidates: [{token: 'Hello', tokenId: 1, logProbability: -0.1}]},
+        ],
+      };
+
+      await drain(aggregator, [
+        createResponse({
+          content: {parts: [{text: 'Hello'}]},
+          avgLogprobs: -0.5,
+        }),
+        createResponse({
+          content: {parts: [{text: ''}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: 0,
+          logprobsResult,
+        }),
+      ]);
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello'}]);
+      expect(closed?.avgLogprobs).toBe(0);
+      expect(closed?.logprobsResult).toEqual(logprobsResult);
+    },
+  );
+
+  it('emits logprobs on metadata-only close after a function call and suppressed empty STOP chunk', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+    const logprobsResult = {
+      chosenCandidates: [{token: 'call', tokenId: 2, logProbability: -0.2}],
+    };
+
+    const emitted = [];
+    for await (const res of aggregator.processResponse(
+      createResponse({
+        content: {
+          parts: [
+            {
+              functionCall: {
+                name: 'getWeather',
+                args: {city: 'Seattle'},
+              },
+            },
+          ],
+        },
+      }),
+    )) {
+      emitted.push(res);
+    }
+    for await (const res of aggregator.processResponse(
+      createResponse({
+        finishReason: FinishReason.STOP,
+        avgLogprobs: -0.25,
+        logprobsResult,
+      }),
+    )) {
+      emitted.push(res);
+    }
+
+    expect(emitted).toHaveLength(1);
+    const closed = aggregator.close();
+    expect(closed).toBeDefined();
+    expect(closed?.content).toBeUndefined();
+    expect(closed?.avgLogprobs).toBe(-0.25);
+    expect(closed?.logprobsResult).toEqual(logprobsResult);
+    expect(closed?.partial).toBe(false);
+  });
+
+  it.each([false, true])(
+    'accumulates logprobsResult and computes token-weighted avgLogprobs across multiple text chunks (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+      const chunk1Logprobs = {
+        chosenCandidates: [
+          {token: 'Hello', tokenId: 1, logProbability: -0.1},
+          {token: ' ', tokenId: 2, logProbability: -0.3},
+        ],
+        topCandidates: [
+          {candidates: [{token: 'Hello', tokenId: 1, logProbability: -0.1}]},
+          {candidates: [{token: ' ', tokenId: 2, logProbability: -0.3}]},
+        ],
+        logProbabilitySum: -0.4,
+      };
+      const chunk2Logprobs = {
+        chosenCandidates: [{token: 'world!', tokenId: 3, logProbability: -0.8}],
+        topCandidates: [
+          {candidates: [{token: 'world!', tokenId: 3, logProbability: -0.8}]},
+        ],
+        logProbabilitySum: -0.8,
+      };
+
+      await drain(aggregator, [
+        createResponse({
+          content: {parts: [{text: 'Hello '}]},
+          avgLogprobs: -0.2,
+          logprobsResult: chunk1Logprobs,
+        }),
+        createResponse({
+          content: {parts: [{text: 'world!'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: -0.8,
+          logprobsResult: chunk2Logprobs,
+        }),
+      ]);
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello world!'}]);
+      expect(closed?.avgLogprobs).toBeCloseTo(-0.4, 10);
+      expect(closed?.logprobsResult?.chosenCandidates).toEqual([
+        ...chunk1Logprobs.chosenCandidates,
+        ...chunk2Logprobs.chosenCandidates,
+      ]);
+      expect(closed?.logprobsResult?.topCandidates).toEqual([
+        ...chunk1Logprobs.topCandidates,
+        ...chunk2Logprobs.topCandidates,
+      ]);
+      expect(closed?.logprobsResult?.logProbabilitySum).toBeCloseTo(-1.2, 10);
+      expect(chunk1Logprobs.chosenCandidates).toHaveLength(2);
+      expect(chunk1Logprobs.topCandidates).toHaveLength(2);
+    },
+  );
+
+  it.each([false, true])(
+    'falls back to last-chunk avgLogprobs when chosenCandidates counts are missing on a chunk (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      await drain(aggregator, [
+        createResponse({
+          content: {parts: [{text: 'Hello '}]},
+          avgLogprobs: -0.2,
+          logprobsResult: {
+            chosenCandidates: [
+              {token: 'Hello', tokenId: 1, logProbability: -0.2},
+            ],
+          },
+        }),
+        createResponse({
+          content: {parts: [{text: 'world!'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: -0.6,
+        }),
+      ]);
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello world!'}]);
+      expect(closed?.avgLogprobs).toBe(-0.6);
+      expect(closed?.logprobsResult).toEqual({
+        chosenCandidates: [{token: 'Hello', tokenId: 1, logProbability: -0.2}],
+      });
+    },
+  );
 });
