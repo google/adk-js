@@ -5,7 +5,7 @@
  */
 
 /**
- * CLI and Evaluation Utilities (`createEmptyState`, `convertSessionToEvalInvocations`, `runEvals`)
+ * CLI and Evaluation Utilities (`createEmptyState`, `convertSessionToEvalInvocations`, `runEvals`, `RecordingsPlugin`, `ReplayPlugin`)
  * ../../docs/guides/cli/index.md
  *
  * A deterministic `BaseAgent` with a child `LlmAgent` whose instruction
@@ -13,8 +13,9 @@
  * builds initial state via `createEmptyState`, runs a two-turn conversation
  * with `InMemoryRunner` (including a simulated tool call), converts the
  * recorded session into `EvalInvocation` records via
- * `convertSessionToEvalInvocations`, and evaluates the agent against the
- * captured `EvalCase` with `runEvals`.
+ * `convertSessionToEvalInvocations`, evaluates the agent against the
+ * captured `EvalCase` with `runEvals`, and records and replays an offline
+ * `LlmAgent` turn with `RecordingsPlugin` and `ReplayPlugin`.
  *
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and
  * includes a self-contained `main()` driver because `scripts/run_sample.ts`
@@ -29,6 +30,8 @@
 import {
   Aclosing,
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
   closeRunners,
   convertSessionToEvalInvocations,
   createEmptyState,
@@ -37,11 +40,14 @@ import {
   EvalResult,
   EvalStatus,
   Event,
+  FunctionTool,
   getRegisteredEvalMetrics,
   InMemoryRunner,
   InvocationContext,
   type ListMetricsInfoResponse,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
   parseAndGetEvalsToRun,
@@ -50,10 +56,78 @@ import {
   stringifyContent,
   Workflow,
 } from '@google/adk';
+import {
+  isRecordingsPlugin,
+  isReplayPlugin,
+  RecordingsPlugin,
+  ReplayPlugin,
+} from '@google/adk-devtools';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {z} from 'zod';
+
+class DemoRecordingLlm extends BaseLlm {
+  private callIndex = 0;
+
+  constructor() {
+    super({model: 'demo-recording-model'});
+  }
+
+  override async *generateContentAsync(
+    _llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    if (this.callIndex === 0) {
+      this.callIndex += 1;
+      yield {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-demo-1',
+                name: 'checkInventory',
+                args: {itemCode: 'SKU-42'},
+              },
+            },
+          ],
+        },
+      };
+      return;
+    }
+    yield {
+      content: {
+        role: 'model',
+        parts: [{text: 'SKU-42 is in stock (12 units).'}],
+      },
+    };
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connections are not used in this offline sample.');
+  }
+}
+
+class DemoFailingLlm extends BaseLlm {
+  constructor() {
+    super({model: 'demo-recording-model'});
+  }
+
+  override async *generateContentAsync(
+    _llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    yield {
+      errorCode: 'UNEXPECTED_MODEL_CALL',
+      errorMessage: 'Expected ReplayPlugin to serve the recorded response.',
+    };
+    throw new Error('Live LLM should not be invoked during replay.');
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connections are not used in this offline sample.');
+  }
+}
 
 class OrderSupportAgent extends BaseAgent {
   constructor() {
@@ -252,6 +326,8 @@ async function main() {
   const tempAgentsDir = fs.mkdtempSync(
     path.join(os.tmpdir(), 'adk-cli-sample-'),
   );
+  let recordRunner: InMemoryRunner | undefined;
+  let replayRunner: InMemoryRunner | undefined;
   try {
     const setsManager = new LocalEvalSetsManager(tempAgentsDir);
     setsManager.createEvalSet(appName, 'support');
@@ -283,9 +359,89 @@ async function main() {
     process.stdout.write(
       `Saved eval set result: ${loadedSetResult.evalSetResultName} (total stored: ${listedIds.length})\n`,
     );
+
+    const recordingsDir = path.join(tempAgentsDir, 'recordings');
+    const recordingsPlugin = new RecordingsPlugin();
+    const replayPlugin = new ReplayPlugin();
+    const checkInventory = new FunctionTool({
+      name: 'checkInventory',
+      description: 'Checks available inventory for an item code.',
+      parameters: z.object({itemCode: z.string()}),
+      execute: ({itemCode}) => ({itemCode, available: 12}),
+    });
+
+    recordRunner = new InMemoryRunner({
+      agent: new LlmAgent({
+        name: 'inventoryAgent',
+        model: new DemoRecordingLlm(),
+        tools: [checkInventory],
+      }),
+      appName: 'cliRecordingDemo',
+      plugins: [recordingsPlugin],
+    });
+    const recordSession = await recordRunner.sessionService.createSession({
+      appName: 'cliRecordingDemo',
+      userId,
+      state: {
+        _adk_recordings_config: {
+          dir: recordingsDir,
+          user_message_index: 0,
+          streaming_mode: 'none',
+        },
+      },
+    });
+    for await (const _ of new Aclosing(
+      recordRunner.runAsync({
+        userId,
+        sessionId: recordSession.id,
+        newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
+      }),
+    )) {
+      // Consume recorded events.
+    }
+
+    replayRunner = new InMemoryRunner({
+      agent: new LlmAgent({
+        name: 'inventoryAgent',
+        model: new DemoFailingLlm(),
+        tools: [checkInventory],
+      }),
+      appName: 'cliRecordingDemo',
+      plugins: [replayPlugin],
+    });
+    const replaySession = await replayRunner.sessionService.createSession({
+      appName: 'cliRecordingDemo',
+      userId,
+      state: {
+        _adk_replay_config: {
+          dir: recordingsDir,
+          user_message_index: 0,
+          streaming_mode: 'none',
+        },
+      },
+    });
+    const replayedLines: string[] = [];
+    for await (const event of new Aclosing(
+      replayRunner.runAsync({
+        userId,
+        sessionId: replaySession.id,
+        newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
+      }),
+    )) {
+      const text = stringifyContent(event);
+      if (text) {
+        replayedLines.push(text);
+      }
+    }
+    process.stdout.write(
+      `Record/replay demo (${isRecordingsPlugin(recordingsPlugin)}/${isReplayPlugin(replayPlugin)}): ${replayedLines.join(' | ')}\n`,
+    );
   } finally {
     fs.rmSync(tempAgentsDir, {recursive: true, force: true});
-    await closeRunners([runner]);
+    const runnersToClose = [runner, recordRunner, replayRunner].filter(
+      (item): item is InMemoryRunner => item !== undefined,
+    );
+    await closeRunners(runnersToClose);
   }
 }
 

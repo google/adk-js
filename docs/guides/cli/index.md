@@ -7,7 +7,7 @@ The CLI utilities in `@google/adk` prepare an agent's environment, state, loggin
 - `setupAdkLogger` and `logToTmpFolder` - Route the global ADK logger to `stderr` or to a timestamped log file in the system temporary folder with a `.latest.log` symlink.
 - `closeRunners` - Close multiple `Runner` instances concurrently with a 30-second timeout (`RUNNER_CLEANUP_TIMEOUT_MS`).
 - `runEvals`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `convertEvalSetToSchema`, `loadEvalSetFromFile`, `getEvaluationCriteriaOrDefault`, and `parseAndGetEvalsToRun` - Manage local `.evalset.json` datasets (`EvalSet` and `EvalCase`), inspect registered `MetricInfo` descriptors, run multi-turn evaluation cases against an agent, score tool trajectory accuracy and ROUGE-1 response match, and persist `EvalSetResult` records on disk.
-- `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `AdkApiClient` (`AdkApiClientConfig.authToken`), `AdkWebServerClient` (`AdkWebServerClientOptions`), `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `BaseAgentLoader`, `AgentLoader`, `AgentChangeEventHandler`, `SharedValue`, and re-exported server authenticators (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `toA2aUserBuilder`) in `@google/adk-devtools` - Configure server authentication, caller authorization, dev/eval route gating, typed session creation, conformance HTTP/SSE testing (`AdkWebServerClient`), custom agent loaders, active-app tracking with `SharedValue`, and cached-runner invalidation on file reload.
+- `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `AdkApiClient` (`AdkApiClientConfig.authToken`), `AdkWebServerClient` (`AdkWebServerClientOptions`), `RecordingsPlugin` (`RecordingsPluginOptions`, `isRecordingsPlugin`), `ReplayPlugin` (`ReplayPluginOptions`, `isReplayPlugin`, `ReplayConfigError`, `isReplayConfigError`, `ReplayVerificationError`, `isReplayVerificationError`), `LlmRecording`, `ToolRecording`, `Recording`, `Recordings`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `BaseAgentLoader`, `AgentLoader`, `AgentChangeEventHandler`, `SharedValue`, and re-exported server authenticators (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `toA2aUserBuilder`) in `@google/adk-devtools` - Configure server authentication, caller authorization, dev/eval route gating, typed session creation, conformance HTTP/SSE testing (`AdkWebServerClient`), conformance interaction recording and config-driven replay (`RecordingsPlugin`, `ReplayPlugin`), custom agent loaders, active-app tracking with `SharedValue`, and cached-runner invalidation on file reload.
 
 ## Introduction
 
@@ -460,6 +460,52 @@ The GCS managers implement the same interfaces as the local managers, with async
 
 `closeRunners(runners)` invokes `runner.close()` concurrently across all provided `Runner` instances and waits up to `RUNNER_CLEANUP_TIMEOUT_MS` (`30000` ms), logging a warning if any runner close task does not complete in time.
 
+### Conformance recording and replay plugins
+
+`@google/adk-devtools` exports `RecordingsPlugin` (`RecordingsPluginOptions`, `isRecordingsPlugin`), `ReplayPlugin` (`ReplayPluginOptions`, `isReplayPlugin`), `ReplayConfigError` (`isReplayConfigError`), `ReplayVerificationError` (`isReplayVerificationError`), and the recording schema interfaces `LlmRecording`, `ToolRecording`, `Recording`, and `Recordings`. Both plugins read `dir` from caller-writable session state (`_adk_recordings_config` / `_adk_replay_config`) and are intended only for local or CI conformance runs, never for untrusted multi-tenant servers.
+
+- **Recording interactions (`RecordingsPlugin`)**: Activates when session state holds `_adk_recordings_config` with a non-empty `dir` string (without ASCII control characters) and a non-negative integer `user_message_index` (or `userMessageIndex`). `streaming_mode` (or `streamingMode`) selects `generated-recordings.yaml` (`'none'` or omitted) or `generated-recordings-sse.yaml` (`'sse'`), rejecting unsupported modes such as `'bidi'` and conflicting duplicate aliases. It isolates state per `invocationId`, snapshots `llmRequest` at `beforeModelCallback` time (omitting `toolsDict`, `config.httpOptions`, `config.abortSignal`, `liveConnectConfig.httpOptions`, and `liveConnectConfig.abortSignal` without mutating the live request), accumulates all streaming partial and non-partial `llmResponses` for each model call, normalizes tool outputs into JSON-compatible plain data (wrapping scalars/`null` in `{result}` and arrays in `{results}`), preserves user-defined maps (`toolCall.args`, `toolResponse.response`, `config.labels`, `customMetadata`, raw `parametersJsonSchema`/`responseJsonSchema`, and schema property names), normalizes legacy `llmResponse` entries to `llm_responses` on write, appends onto an existing file (falling back to empty on corrupt files), writes atomically via a unique sibling temp file and rename, and cleans up state in `afterRunCallback` and `onRunErrorCallback`. Inner `AgentTool` runners automatically stay inert because `AgentTool` strips `_adk*` keys from child sessions.
+- **Replaying interactions (`ReplayPlugin`)**: `new ReplayPlugin(options?)` (default name `'adk_replay'`) activates when session state holds `_adk_replay_config` with `dir` and `user_message_index` (`userMessageIndex`). In `beforeRunCallback`, it resolves `generated-recordings.yaml` or `generated-recordings-sse.yaml` from `streaming_mode`, throws `ReplayConfigError` if the config is malformed or the file is missing or fails strict YAML schema validation, attaches `_adk_replay_recordings` onto `_adk_replay_config`, and initializes per-invocation replay indices per agent. `beforeModelCallback` verifies `LlmRequest` snapshots (excluding `liveConnectConfig`, `toolsDict`, `config.httpOptions`, `config.labels`, `config.abortSignal`, and empty `config` objects), selects the single substantive non-partial `llmResponses` entry while merging any unset metadata fields (`usageMetadata`, `cacheMetadata`, `avgLogprobs`, `logprobsResult`, `finishReason`) from trailing content-less chunks (falling back to deprecated `llmResponse`), and throws `ReplayConfigError` if `llmResponses` contains multiple substantive non-partial responses (which require model-level streaming replay). `beforeToolCallback` verifies tool name and args in strict order, runs `tool.runAsync` for side effects when `!isAgentTool(tool)` (allowing expected throws when the recording captured an `{error}` payload), and returns the recorded `toolResponse.response`. Verification mismatches and extra calls throw `ReplayVerificationError`, uninitialized state throws `ReplayConfigError`, and `afterRunCallback` / `onRunErrorCallback` clear per-invocation state. The legacy positional constructor `new ReplayPlugin(recordings, context)` remains `@deprecated` for `TestRunner`.
+
+```ts
+import {InMemoryRunner, LlmAgent} from '@google/adk';
+import {RecordingsPlugin, ReplayPlugin} from '@google/adk-devtools';
+
+const recordRunner = new InMemoryRunner({
+  agent,
+  appName: 'conformanceDemo',
+  plugins: [new RecordingsPlugin()],
+});
+const recordSession = await recordRunner.sessionService.createSession({
+  appName: 'conformanceDemo',
+  userId: 'user-1',
+  state: {
+    _adk_recordings_config: {
+      dir: '/tmp/my-test-case',
+      user_message_index: 0,
+      streaming_mode: 'none',
+    },
+  },
+});
+
+const replayRunner = new InMemoryRunner({
+  agent,
+  appName: 'conformanceDemo',
+  plugins: [new ReplayPlugin()],
+});
+const replaySession = await replayRunner.sessionService.createSession({
+  appName: 'conformanceDemo',
+  userId: 'user-1',
+  state: {
+    _adk_replay_config: {
+      dir: '/tmp/my-test-case',
+      user_message_index: 0,
+      streaming_mode: 'none',
+    },
+  },
+});
+```
+
 ## Configuration options
 
 ### loadDotenvForAgent and walkToRootUntilFound
@@ -491,6 +537,20 @@ The GCS managers implement the same interfaces as the local managers, with async
 | `sessionService`       | `BaseSessionService`                                       | `InMemorySessionService`  | Session service used to store the `___eval___session___` runs.                                                                   |
 | `artifactService`      | `BaseArtifactService`                                      | `InMemoryArtifactService` | Artifact service passed to the evaluation `Runner`.                                                                              |
 
+### `RecordingsPluginOptions` and `ReplayPluginOptions`
+
+| Option | Type     | Default                             | Description                                                                                                 |
+| :----- | :------- | :---------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| `name` | `string` | `'adk_recordings'` / `'adk_replay'` | Unique plugin instance name (`'adk_recordings'` for `RecordingsPlugin`, `'adk_replay'` for `ReplayPlugin`). |
+
+### `_adk_recordings_config` and `_adk_replay_config` state entries
+
+| Field                | Type              | Default  | Description                                                                                                |
+| :------------------- | :---------------- | :------- | :--------------------------------------------------------------------------------------------------------- |
+| `dir`                | `string`          | required | Directory storing `generated-recordings.yaml` or `generated-recordings-sse.yaml`.                          |
+| `user_message_index` | `number`          | required | Zero-based turn index (`userMessageIndex` is also accepted).                                               |
+| `streaming_mode`     | `'none' \| 'sse'` | `'none'` | Selects `generated-recordings.yaml` or `generated-recordings-sse.yaml` (`streamingMode` is also accepted). |
+
 ## Advanced applications
 
 ### Filtering eval cases from CLI arguments
@@ -517,12 +577,13 @@ const mapping = parseAndGetEvalsToRun([
 ## Limitations
 
 - `createEmptyState` only inspects `LlmAgent` instances whose `instruction` is a static `string`. Placeholders inside an `InstructionProvider` function are not extracted statically.
-- `loadDotenvForAgent`, `logToTmpFolder`, `setupAdkLogger`, `runEvals`, the GCS eval managers, and the server authentication primitives (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`) use Node.js modules (`node:crypto`, `node:fs`, `node:http`, `node:os`, `node:path`) and are exported from the Node `@google/adk` entrypoint (and `@google/adk/a2a` / `@google/adk-devtools` for server auth), not the browser bundle.
+- `loadDotenvForAgent`, `logToTmpFolder`, `setupAdkLogger`, `runEvals`, the GCS eval managers, the server authentication primitives (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`), and the conformance plugins (`RecordingsPlugin`, `ReplayPlugin`) use Node.js modules (`node:crypto`, `node:fs`, `node:fs/promises`, `node:http`, `node:os`, `node:path`) and are exported from the Node `@google/adk` or `@google/adk-devtools` entrypoints, not the browser bundle.
 - `getAgentGraph(rootAgent, highlightsPairs, true)` requires the Graphviz `dot` binary to be installed on `PATH` when rendering a PNG buffer.
+- `ReplayPlugin.beforeModelCallback` returns a single `LlmResponse` (a single substantive non-partial entry in `llmResponses` with unset trailing metadata merged, falling back to a single non-partial entry or `llmResponse`). Replaying `'sse'` recordings through `beforeModelCallback` therefore omits intermediate `partial: true` chunks and throws `ReplayConfigError` when a recorded call contains multiple substantive non-partial responses (such as buffered text followed by a function call), because representing multiple non-partial events requires model-level streaming replay.
 
 ## Related samples
 
-- [samples/cli/](../../../samples/cli/README.md) - Demonstrates `createEmptyState`, `convertSessionToEvalInvocations`, `parseAndGetEvalsToRun`, `runEvals`, and `LocalEvalSetsManager` offline with a deterministic agent.
+- [samples/cli/](../../../samples/cli/README.md) - Demonstrates `createEmptyState`, `convertSessionToEvalInvocations`, `parseAndGetEvalsToRun`, `runEvals`, `LocalEvalSetsManager`, `RecordingsPlugin`, and `ReplayPlugin` offline with deterministic agents.
 
 ## Related guides
 
