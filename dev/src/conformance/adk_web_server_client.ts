@@ -4,13 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Event, Session} from '@google/adk';
+import {InputValidationError, type Event, type Session} from '@google/adk';
 import {createUserContent} from '@google/genai';
 
 import {
   mergeAuthHeaders,
-  type RunAgentRequest,
   validateAuthToken,
+  type RunAgentRequest,
 } from '../server/adk_api_client.js';
 import {
   encodePathSegment,
@@ -43,6 +43,23 @@ export interface AdkWebServerClientOptions {
    * HTTP and SSE requests sent by {@link AdkWebServerClient}.
    */
   authToken?: string;
+}
+
+/**
+ * Conformance execution mode forwarded to the ADK web server.
+ */
+export type ConformanceRunMode = 'record' | 'replay';
+
+/**
+ * Conformance options accepted by {@link AdkWebServerClient.runAgent}.
+ */
+export interface RunAgentConformanceOptions {
+  /** Conformance execution mode (`'record'` or `'replay'`). */
+  mode?: ConformanceRunMode;
+  /** Test case directory path forwarded to the server plugin. */
+  testCaseDir?: string;
+  /** Zero-based index of the current user message in the test specification. */
+  userMessageIndex?: number;
 }
 
 interface HttpRequestInit {
@@ -140,6 +157,43 @@ function formatStreamError(errorValue: unknown): string {
   } catch {
     return 'Agent run failed with an unknown stream error.';
   }
+}
+
+function buildRunAgentStateDelta(
+  stateDelta: Record<string, unknown> | undefined,
+  streaming: boolean | undefined,
+  options: RunAgentConformanceOptions | undefined,
+): Record<string, unknown> | undefined {
+  const mode = options?.mode;
+  if (mode === undefined) {
+    return stateDelta;
+  }
+  if (mode !== 'record' && mode !== 'replay') {
+    throw new InputValidationError(
+      `Unsupported conformance mode: ${String(mode)}. Expected 'record' or 'replay'.`,
+    );
+  }
+  if (
+    typeof options?.testCaseDir !== 'string' ||
+    options.testCaseDir.trim().length === 0 ||
+    typeof options?.userMessageIndex !== 'number' ||
+    !Number.isSafeInteger(options.userMessageIndex) ||
+    options.userMessageIndex < 0
+  ) {
+    throw new InputValidationError(
+      'testCaseDir and non-negative integer userMessageIndex must be provided when mode is specified.',
+    );
+  }
+  const configKey =
+    mode === 'replay' ? '_adk_replay_config' : '_adk_recordings_config';
+  const nextStateDelta: Record<string, unknown> =
+    stateDelta !== undefined ? {...stateDelta} : {};
+  nextStateDelta[configKey] = {
+    dir: options.testCaseDir,
+    user_message_index: options.userMessageIndex,
+    streaming_mode: streaming ? 'sse' : 'none',
+  };
+  return nextStateDelta;
 }
 
 function parseSseDataLine(line: string): Event | undefined {
@@ -394,10 +448,16 @@ export class AdkWebServerClient implements AsyncDisposable {
    */
   async *runAgent(
     request: RunAgentRequest,
+    options?: RunAgentConformanceOptions,
   ): AsyncGenerator<Event, void, undefined> {
     validateRequestPathSegment(request.appName, 'appName');
     validateRequestPathSegment(request.userId, 'userId');
     validateRequestPathSegment(request.sessionId, 'sessionId');
+    const stateDelta = buildRunAgentStateDelta(
+      request.stateDelta,
+      request.streaming,
+      options,
+    );
 
     const {
       signal,
@@ -426,9 +486,7 @@ export class AdkWebServerClient implements AsyncDisposable {
             ...(request.streaming !== undefined
               ? {streaming: request.streaming}
               : {}),
-            ...(request.stateDelta !== undefined
-              ? {stateDelta: request.stateDelta}
-              : {}),
+            ...(stateDelta !== undefined ? {stateDelta} : {}),
             newMessage:
               typeof request.newMessage === 'string'
                 ? createUserContent(request.newMessage)

@@ -20,7 +20,11 @@ export type {
   GoogleIdTokenAuthenticatorOptions,
 } from '@google/adk';
 export {AdkWebServerClient} from './conformance/adk_web_server_client.js';
-export type {AdkWebServerClientOptions} from './conformance/adk_web_server_client.js';
+export type {
+  AdkWebServerClientOptions,
+  ConformanceRunMode,
+  RunAgentConformanceOptions,
+} from './conformance/adk_web_server_client.js';
 export {AdkApiClient} from './server/adk_api_client.js';
 export type {
   AdkApiClientConfig,
