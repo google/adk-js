@@ -1,6 +1,6 @@
-# CLI and Evaluation Utilities Sample (`createEmptyState`, `convertSessionToEvalInvocations`, and `runEvals`)
+# CLI and Evaluation Utilities Sample (`createEmptyState`, `convertSessionToEvalInvocations`, `runEvals`, `RecordingsPlugin`, and `ReplayPlugin`)
 
-This sample demonstrates how the CLI evaluation utilities prepare state placeholders from an agent tree, convert a recorded `Session` into an evaluation dataset, and run trajectory and response-match evaluations offline.
+This sample demonstrates how the CLI evaluation utilities prepare state placeholders from an agent tree, convert a recorded `Session` into an evaluation dataset, run trajectory and response-match evaluations offline, and record and replay `LlmAgent` interactions with `RecordingsPlugin` and `ReplayPlugin`.
 
 ## Overview
 
@@ -9,7 +9,7 @@ This sample demonstrates how the CLI evaluation utilities prepare state placehol
 - A query containing `'order'` emits a `lookup_order` `functionCall` event, its `functionResponse` event, and the final text `'Order ORD-100 has shipped.'`.
 - Any other query replies with the active `locale` from `ctx.session.state`.
 
-The `main()` driver calls `createEmptyState(rootAgent, {locale: 'en-GB'})` to populate `{department: '', locale: 'en-GB'}`, also inspects a `Workflow` graph via `createEmptyState(triageWorkflow, {priorityLevel: 'high'})` to populate `{ticketId: '', priorityLevel: 'high'}`, lists supported evaluation metric descriptors with `getRegisteredEvalMetrics()`, runs two turns through `InMemoryRunner` wrapped in `Aclosing`, converts the stored session into `EvalInvocation` records with `convertSessionToEvalInvocations`, wraps them in an `EvalCase`, parses evalset file path and ID selectors with `parseAndGetEvalsToRun`, scores the agent against that `EvalCase` through `Aclosing(runEvals(...))`, exercises `LocalEvalSetsManager` case CRUD (`createEvalSet`, `addEvalCase`, `getEvalCase`, `updateEvalCase`, `deleteEvalCase`), persists and reloads the `EvalSetResult` with `LocalEvalSetResultsManager`, and cleans up the runner with `closeRunners`.
+The `main()` driver calls `createEmptyState(rootAgent, {locale: 'en-GB'})` to populate `{department: '', locale: 'en-GB'}`, also inspects a `Workflow` graph via `createEmptyState(triageWorkflow, {priorityLevel: 'high'})` to populate `{ticketId: '', priorityLevel: 'high'}`, lists supported evaluation metric descriptors with `getRegisteredEvalMetrics()`, runs two turns through `InMemoryRunner` wrapped in `Aclosing`, converts the stored session into `EvalInvocation` records with `convertSessionToEvalInvocations`, wraps them in an `EvalCase`, parses evalset file path and ID selectors with `parseAndGetEvalsToRun`, scores the agent against that `EvalCase` through `Aclosing(runEvals(...))`, exercises `LocalEvalSetsManager` case CRUD (`createEvalSet`, `addEvalCase`, `getEvalCase`, `updateEvalCase`, `deleteEvalCase`), persists and reloads the `EvalSetResult` with `LocalEvalSetResultsManager`, records and replays an offline `LlmAgent` turn (`inventoryAgent` and `checkInventory`) to `generated-recordings.yaml` in a temporary directory via `RecordingsPlugin` (`_adk_recordings_config`) and `ReplayPlugin` (`_adk_replay_config`), and cleans up all runners with `closeRunners`.
 
 ## Sample Inputs
 
@@ -89,4 +89,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, and Cloud Run / GKE / Agent Engine deployments.
+- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `RecordingsPlugin`, `ReplayPlugin`, `ReplayConfigError`, `ReplayVerificationError`, and Cloud Run / GKE / Agent Engine deployments.

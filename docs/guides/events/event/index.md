@@ -43,7 +43,7 @@ console.log('Function responses:', getFunctionResponses(modelEvent).length);
 1. **Event creation (`createEvent`)**: Generates an `Event` with an automatic unique 8-character ID (`newEventId()`), the current Unix timestamp in milliseconds (`Date.now()`), and normalized default `EventActions` (`createEventActions()`).
 2. **Final response detection (`isFinalResponse`)**: Determines whether an event is ready to be surfaced as the terminal response for a turn. An event is final when `actions.skipSummarization` is `true`, when `longRunningToolIds` is non-empty, or when `actions.requestedAuthConfigs` is non-empty. Otherwise it is final only when it contains no function calls, no function responses, is not `partial`, and has no trailing code execution result (`hasTrailingCodeExecutionResult`). The `longRunningToolIds` and `requestedAuthConfigs` branches are the behavior that separates this implementation from adk-python v0.1.0.
 3. **Tool inspection (`getFunctionCalls`, `getFunctionResponses`)**: Extracts structured `FunctionCall` and `FunctionResponse` parts from `event.content.parts`.
-4. **Side effects (`EventActions`)**: Expresses session state mutations (`stateDelta`), artifact version updates (`artifactDelta`), agent handoffs (`transferToAgent`), loop escalation (`escalate`), long-running tool authorization requests (`requestedAuthConfigs`), and tool confirmation requests (`requestedToolConfirmations`).
+4. **Side effects (`EventActions`)**: Expresses session state mutations (`stateDelta`), artifact version updates (`artifactDelta`), agent handoffs (`transferToAgent`), loop escalation (`escalate`), long-running tool authorization requests (`requestedAuthConfigs`), tool confirmation requests (`requestedToolConfirmations`), workflow checkpoint state (`agentState`), and end-of-agent completion markers (`endOfAgent`).
 
 ## Configuration Options
 
@@ -83,7 +83,23 @@ console.log('Function responses:', getFunctionResponses(modelEvent).length);
 | `escalate`                   | `boolean`                          | `undefined` | Signals a parent loop or workflow agent to terminate or escalate control.                                                         |
 | `requestedAuthConfigs`       | `Record<string, AuthConfig>`       | `{}`        | Mapping of `FunctionCall.id` to required authentication configuration.                                                            |
 | `requestedToolConfirmations` | `Record<string, ToolConfirmation>` | `{}`        | Mapping of `FunctionCall.id` to a pending tool confirmation request.                                                              |
+| `agentState`                 | `Record<string, unknown>`          | `undefined` | Workflow-managed serialized node or agent state snapshot used for resumable checkpointing.                                        |
+| `endOfAgent`                 | `boolean`                          | `undefined` | Workflow-managed signal marking that the emitting agent finished its run; multiple events can set it within a loop.               |
 | `setModelResponse`           | `unknown`                          | `undefined` | Validated structured payload captured by `SetModelResponseTool` for emitting the final model response and populating `outputKey`. |
+
+### `CompactedEvent`
+
+`CompactedEvent` extends `Event` to represent a synthesized summary of past events used to compress session history. Narrow an `Event` with the `@google/adk` type guards `isCompactedEvent(event)` and `isScratchpadEvent(event)`.
+
+| Property           | Type      | Default     | Description                                                                                                |
+| ------------------ | --------- | ----------- | ---------------------------------------------------------------------------------------------------------- |
+| `isCompacted`      | `true`    | —           | Identifies the event as a compacted summary event; checked by `isCompactedEvent`.                          |
+| `startTime`        | `number`  | —           | Start timestamp of the compacted event range, in milliseconds since the Unix epoch.                        |
+| `endTime`          | `number`  | —           | End timestamp of the compacted event range, in milliseconds since the Unix epoch.                          |
+| `compactedContent` | `string`  | —           | Summarized text content representing the compacted events.                                                 |
+| `isScratchpad`     | `boolean` | `undefined` | When `true`, marks the compacted event as a persistent context scratchpad; checked by `isScratchpadEvent`. |
+
+This is a deliberate divergence from adk-python, which uses `EventCompaction` on `EventActions.compaction` with second-based timestamps and `Content`, whereas `adk-js` stores millisecond timestamps and a text summary on `CompactedEvent`.
 
 ## Advanced Uses
 

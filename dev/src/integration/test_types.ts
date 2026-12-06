@@ -42,26 +42,43 @@ export interface TestSpec {
   userMessages?: UserMessage[];
 }
 
+/** Paired LLM request and recorded responses. */
 export interface LlmRecording {
+  /** LLM request sent to the model. */
   llmRequest?: LlmRequest;
+  /** Recorded LLM responses, including streaming chunks and final response. */
+  llmResponses?: LlmResponse[];
+  /**
+   * Legacy single recorded LLM response.
+   *
+   * @deprecated Use {@link LlmRecording.llmResponses} instead.
+   */
   llmResponse?: LlmResponse;
 }
 
+/** Paired tool call (`FunctionCall`) and tool response (`FunctionResponse`). */
 export interface ToolRecording {
+  /** Recorded tool invocation (`FunctionCall`). */
   toolCall?: FunctionCall;
+  /** Recorded tool output (`FunctionResponse`). */
   toolResponse?: FunctionResponse;
 }
 
+/** Single interaction recording ordered by request timestamp. */
 export interface Recording {
+  /** Zero-based index of the user message this recording belongs to. */
   userMessageIndex: number;
+  /** Name of the agent that issued the model or tool request. */
   agentName: string;
-
-  // only one of these will be filled in
+  /** Recorded LLM request and response pair. */
   llmRecording?: LlmRecording;
+  /** Recorded tool call and response pair. */
   toolRecording?: ToolRecording;
 }
 
+/** Chronological collection of recorded interactions. */
 export interface Recordings {
+  /** Chronological list of all recordings. */
   recordings: Recording[];
 }
 

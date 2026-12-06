@@ -8,7 +8,7 @@ import {FunctionTool} from '../tools/function_tool.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent} from './base_agent.js';
-import {InvocationContext} from './invocation_context.js';
+import {InvocationContext, PauseTracker} from './invocation_context.js';
 import {isLlmAgent} from './llm_agent.js';
 import {ReadonlyContext} from './readonly_context.js';
 
@@ -37,6 +37,25 @@ export function isSequentialAgent(obj: unknown): obj is SequentialAgent {
 }
 
 /**
+ * Persisted state of a {@link SequentialAgent} execution.
+ */
+export interface SequentialAgentState {
+  /** Name of the currently executing sub-agent. */
+  currentSubAgent: string;
+}
+
+/**
+ * Creates a {@link SequentialAgentState} object.
+ */
+export function createSequentialAgentState(
+  state: Partial<SequentialAgentState> = {},
+): SequentialAgentState {
+  return {
+    currentSubAgent: state.currentSubAgent ?? '',
+  };
+}
+
+/**
  * A shell agent that runs its sub-agents in a sequential order.
  *
  * @deprecated Use `Workflow` instead, which expresses the same ordering as a
@@ -57,21 +76,31 @@ export class SequentialAgent extends BaseAgent {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (this.subAgents.length === 0) {
+      return;
+    }
+
     for (const subAgent of this.subAgents) {
       if (context.abortSignal?.aborted) {
         return;
       }
 
+      const pauseTracker = new PauseTracker();
       for await (const event of new Aclosing(subAgent.runAsync(context))) {
         if (context.abortSignal?.aborted) {
           return;
         }
 
+        pauseTracker.observe(context, event);
         yield event;
 
         if (context.abortSignal?.aborted) {
           return;
         }
+      }
+
+      if (pauseTracker.shouldPause) {
+        return;
       }
     }
   }
@@ -90,7 +119,7 @@ export class SequentialAgent extends BaseAgent {
   protected async *runLiveImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    if (context.abortSignal?.aborted) {
+    if (context.abortSignal?.aborted || this.subAgents.length === 0) {
       return;
     }
 

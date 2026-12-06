@@ -38,8 +38,21 @@ export interface McpToolsetOptions {
   connectionParams: MCPConnectionParams;
   /** Restricts which tools reach the model, by name or predicate. */
   toolFilter?: ToolPredicate | string[];
-  /** Prefixes every discovered tool name with `${prefix}_`. */
+  /**
+   * Prefixes every discovered tool name inside {@link McpToolset.getTools} with
+   * `${prefix}_` before `toolFilter` is applied. Prefer {@link toolNamePrefix}
+   * when `getTools()` and `toolFilter` should keep unprefixed names, and avoid
+   * setting both `prefix` and `toolNamePrefix` together because
+   * {@link BaseToolset.getToolsWithPrefix} applies both prefixes.
+   */
   prefix?: string;
+  /**
+   * Prefix that {@link BaseToolset.getToolsWithPrefix} prepends to each tool
+   * name as `${toolNamePrefix}_` without mutating {@link McpToolset.getTools}
+   * or changing `toolFilter` matching. Avoid combining with {@link prefix},
+   * which applies both prefixes in `getToolsWithPrefix()`.
+   */
+  toolNamePrefix?: string;
   /**
    * The authentication configuration given to every discovered
    * {@link McpTool}. It applies to tool calls only, not to tool discovery or
@@ -78,10 +91,12 @@ function isMcpToolsetOptions(
  * The toolset can be configured with a filter to selectively expose a subset
  * of the tools provided by the MCP server.
  *
- * It can also be configured with a prefix. If provided, all tools discovered
- * from the MCP server will have their names prefixed with `${prefix}_`. When the
- * LLM invokes the prefixed tool, this toolset transparently strips the prefix
- * before sending the request to the underlying MCP server.
+ * It can also be configured with `toolNamePrefix` (applied non-mutatingly by
+ * {@link BaseToolset.getToolsWithPrefix}, e.g. by `LlmAgent`, while
+ * `getTools()` and `toolFilter` keep unprefixed names) or with `prefix`
+ * (applied inside `getTools()` before `toolFilter`). When the LLM invokes a
+ * prefixed tool, the underlying `McpTool` sends its original unprefixed name
+ * to the MCP server.
  *
  * @example
  * ```ts
@@ -142,8 +157,8 @@ export class McpToolset extends BaseToolset {
   private readonly authConfig?: AuthConfig;
 
   /**
-   * @param options The connection parameters, tool filter, prefix and
-   *     optional authentication configuration.
+   * @param options The connection parameters, tool filter, prefixing options,
+   *     and optional authentication configuration.
    */
   constructor(options: McpToolsetOptions);
   /**
@@ -168,7 +183,16 @@ export class McpToolset extends BaseToolset {
     if (!options.connectionParams) {
       throw new Error('MCPToolset needs connectionParams.');
     }
-    super(options.toolFilter ?? [], options.prefix);
+    super({
+      toolFilter: options.toolFilter ?? [],
+      prefix: options.prefix,
+      toolNamePrefix: options.toolNamePrefix,
+    });
+    if (options.prefix && options.toolNamePrefix) {
+      logger.warn(
+        'McpToolset received both prefix and toolNamePrefix; getToolsWithPrefix() will apply toolNamePrefix on top of prefix.',
+      );
+    }
     this.mcpSessionManager = new MCPSessionManager(options.connectionParams);
     this.authConfig = resolveAuthConfig(options, 'MCPToolset');
   }
@@ -191,13 +215,11 @@ export class McpToolset extends BaseToolset {
     }
 
     const tools = listResult.tools.map((tool) => {
-      // Create a cloned tool definition with the prefixed name
-      const toolWithPrefix = {
-        ...tool,
-        name: this.prefix ? `${this.prefix}_${tool.name}` : tool.name,
-      };
+      const mcpTool = this.prefix
+        ? {...tool, name: `${this.prefix}_${tool.name}`}
+        : tool;
       return new McpTool({
-        mcpTool: toolWithPrefix,
+        mcpTool,
         mcpSessionManager: this.mcpSessionManager,
         originalName: tool.name,
         authConfig: this.authConfig,
