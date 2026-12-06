@@ -13,8 +13,8 @@ exercises the whole MCP workflow without an external service:
   `oncall_runbook` text resource.
 - `mcp_oncall_agent` receives the full `McpToolset` plus `LoadMcpResourceTool`
   so it can call every server tool and load `oncall_runbook` into the prompt.
-- `status_agent` receives a second `McpToolset` configured with `prefix: 'ops'`
-  and `toolFilter: ['ops_lookup_service_status']`.
+- `status_agent` receives a second `McpToolset` configured with
+  `toolNamePrefix: 'ops'` and `toolFilter: ['lookup_service_status']`.
 
 Set `GEMINI_API_KEY` to run the agent against the bundled stdio server, or set
 `MCP_SSE_URL` (and optionally `MCP_SSE_TOKEN`) to connect over
@@ -57,7 +57,7 @@ graph TD
     MainToolset --> ListIncidents("list_incidents")
     ResourceTool --> Runbook("oncall_runbook")
     RootAgent -->|transfers to| StatusAgent["status_agent"]
-    StatusAgent -->|prefix + toolFilter| StatusToolset("McpToolset (ops)")
+    StatusAgent -->|toolNamePrefix + toolFilter| StatusToolset("McpToolset (ops)")
     StatusToolset --> PrefixedLookup("ops_lookup_service_status")
 ```
 
@@ -87,17 +87,20 @@ const sseParams: SseConnectionParams | undefined = process.env.MCP_SSE_URL
   : undefined;
 ```
 
-**Namespace and filter a toolset for a sub-agent.** `McpToolset` applies
-`prefix` before `toolFilter`, so a string-array filter matches the prefixed
-name (`ops_lookup_service_status`), while `McpTool` strips the prefix before
-calling the server.
+**Namespace and filter a toolset for a sub-agent.** `McpToolset` runs
+`toolFilter` against the server's unprefixed tool names (`getTools()` returns
+unprefixed `McpTool` instances whose `rawMcpTool` getter holds the original
+server `Tool` definition), while `LlmAgent` calls `getToolsWithPrefix()` to
+expose `ops_lookup_service_status` to `status_agent` without mutating the
+underlying tool. `McpTool` sends the unprefixed name `lookup_service_status`
+when calling the server.
 
 ```ts
-const statusToolset = new McpToolset(
+const statusToolset = new McpToolset({
   connectionParams,
-  ['ops_lookup_service_status'],
-  'ops',
-);
+  toolFilter: ['lookup_service_status'],
+  toolNamePrefix: 'ops',
+});
 ```
 
 **Authenticate tool calls (experimental).** Pass the options object with an
