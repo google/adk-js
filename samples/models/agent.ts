@@ -5,13 +5,14 @@
  */
 
 /**
- * Models (`BaseLlm`, `LlmRequest`, `LlmResponse`, and `LLMRegistry`)
+ * Models (`BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, and `LLMRegistry`)
  * ../../docs/guides/models/index.md
  *
  * A `BaseAgent` that drives a model directly, without `LlmAgent`. For each
- * user message it builds an `LlmRequest`, adds a system instruction with
- * `appendInstructions`, creates the model with `LLMRegistry.newLlm`, and turns
- * each `LlmResponse` into an event with `createEvent`.
+ * user message it builds an `LlmRequest`, adds string and multimodal `Content`
+ * system instructions with `appendInstructions`, creates the model with
+ * `LLMRegistry.newLlm`, and turns each `LlmResponse` (including `avgLogprobs`
+ * and `logprobsResult`) into an event with `createEvent`.
  *
  * The default model, `EchoLlm`, answers without a network call. It builds a
  * `GenerateContentResponse` that repeats the last user message, and converts
@@ -60,6 +61,11 @@ class EchoLlm extends BaseLlm {
       {
         content: {role: 'model', parts: [{text: reply}]},
         finishReason: FinishReason.STOP,
+        avgLogprobs: -0.1,
+        logprobsResult: {
+          chosenCandidates: [{token: reply, logProbability: -0.1, tokenId: 1}],
+          topCandidates: [],
+        },
       },
     ];
     yield createLlmResponse(response);
@@ -102,7 +108,7 @@ class ModelsShowcaseAgent extends BaseAgent {
   ): AsyncGenerator<Event, void, void> {
     const llmRequest: LlmRequest = {
       model: this.modelName,
-      contents: ctx.userContent ? [ctx.userContent] : [],
+      contents: [],
       config: {},
       liveConnectConfig: {},
       toolsDict: {},
@@ -111,6 +117,22 @@ class ModelsShowcaseAgent extends BaseAgent {
       'Repeat what the user says.',
       'Keep the answer to one sentence.',
     ]);
+    appendInstructions(llmRequest, {
+      role: 'user',
+      parts: [
+        {text: 'Reference attached notes when replying.'},
+        {
+          inlineData: {
+            data: 'RWNobyBub3Rlcw==',
+            mimeType: 'text/plain',
+            displayName: 'notes.txt',
+          },
+        },
+      ],
+    });
+    if (ctx.userContent) {
+      llmRequest.contents.push(ctx.userContent);
+    }
 
     const llm = LLMRegistry.newLlm(this.modelName);
     for await (const llmResponse of llm.generateContentAsync(llmRequest)) {
