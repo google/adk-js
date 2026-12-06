@@ -1,19 +1,20 @@
 # Apps
 
-An `App` is the top-level container for an agentic application in `@google/adk`. It packages a validated application name, a root agent or workflow, application-wide plugins, and an optional resumability configuration into a single object that `Runner`, `InMemoryRunner`, and the ADK CLI can consume directly:
+An `App` is the top-level container for an agentic application in `@google/adk`. It packages a validated application name, a root agent or workflow, application-wide plugins, an optional context cache configuration, and an optional resumability configuration into a single object that `Runner`, `InMemoryRunner`, and the ADK CLI can consume directly:
 
 - `App`, `AppOptions`, `isApp`, and `validateAppName` - Application container class, options interface, symbol-branded type guard, and name validator.
+- `ContextCacheConfig` and `createContextCacheConfig` - Configuration enabling Gemini context caching across all `LlmAgent`s in the application.
 - `ResumabilityConfig` and `createResumabilityConfig` - Configuration controlling whether invocations pause and resume on long-running function calls.
 
 ## Introduction
 
-Without `App`, a caller passes `appName`, `agent`, `plugins`, and `resumabilityConfig` separately to every `Runner` or `InMemoryRunner` instance. `App` consolidates those settings into one reusable definition so application code, tests, `adk run`, and `adk web` share the same root, plugins, and resumability behavior.
+Without `App`, a caller passes `appName`, `agent`, `plugins`, `contextCacheConfig`, and `resumabilityConfig` separately to every `Runner` or `InMemoryRunner` instance. `App` consolidates those settings into one reusable definition so application code, tests, `adk run`, and `adk web` share the same root, plugins, caching, and resumability behavior.
 
 `App.rootAgent` is typed as `RunnableRoot` (`BaseAgent | Workflow`): a `BaseAgent` subclass (`LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, or a custom agent) or a `Workflow` (with `asRunnableRoot` adapting node-like values at runtime).
 
 ## Get started
 
-Create an `App` with a root `LlmAgent`, a `BasePlugin`, and `createResumabilityConfig`, then pass it to `InMemoryRunner`:
+Create an `App` with a root `LlmAgent`, a `BasePlugin`, `createContextCacheConfig`, and `createResumabilityConfig`, then pass it to `InMemoryRunner`:
 
 ```ts
 import {
@@ -21,6 +22,7 @@ import {
   BasePlugin,
   InMemoryRunner,
   LlmAgent,
+  createContextCacheConfig,
   createResumabilityConfig,
   isApp,
   isFinalResponse,
@@ -43,6 +45,11 @@ export const app = new App({
   name: 'supportPortal',
   rootAgent,
   plugins: [new AuditPlugin()],
+  contextCacheConfig: createContextCacheConfig({
+    cacheIntervals: 15,
+    ttlSeconds: 3600,
+    minTokens: 1024,
+  }),
   resumabilityConfig: createResumabilityConfig({isResumable: true}),
 });
 
@@ -91,7 +98,8 @@ When an `App` is passed to `new Runner({app, sessionService, ...})` or `new InMe
 1. **Application name (`appName`)**: An explicit `appName` option overrides `app.name`. When `appName` is omitted, `Runner` uses `app.name`, and `InMemoryRunner` resolves `appName ?? app?.name ?? 'InMemoryRunner'`.
 2. **Root runnable (`rootAgent`)**: `app.rootAgent` takes precedence over a separately supplied `agent` option. At compile time `AppOptions.rootAgent` is typed as `RunnableRoot` (`BaseAgent | Workflow`), and `new App({rootAgent})` passes it through `asRunnableRoot` (which also adapts node-like values at runtime).
 3. **Plugins (`plugins`)**: `app.plugins` are registered first, followed by any extra `plugins` passed in `RunnerConfig` (`[...appPlugins, ...configPlugins]`).
-4. **Resumability (`resumabilityConfig`)**: `app.resumabilityConfig` takes precedence over `RunnerConfig.resumabilityConfig`.
+4. **Context caching (`contextCacheConfig`)**: `app.contextCacheConfig` takes precedence over `RunnerConfig.contextCacheConfig` and `InMemoryRunner`'s `contextCacheConfig` option. Numeric bounds (`cacheIntervals` integer in `[1, 100]`, positive integer `ttlSeconds`, non-negative integer `minTokens`) are validated eagerly on construction and throw `RangeError` for invalid plain-object configs.
+5. **Resumability (`resumabilityConfig`)**: `app.resumabilityConfig` takes precedence over `RunnerConfig.resumabilityConfig`.
 
 ### CLI discovery (`adk run` and `adk web`)
 
@@ -108,12 +116,24 @@ If no `App` export is found, `AgentFile.load()` returns the discovered `Runnable
 
 ### `AppOptions`
 
-| Option               | Type                 | Default     | Description                                                                       |
-| :------------------- | :------------------- | :---------- | :-------------------------------------------------------------------------------- |
-| `name`               | `string`             | Required    | Application identifier validated by `validateAppName`. Cannot be `'user'`.        |
-| `rootAgent`          | `RunnableRoot`       | Required    | Root `BaseAgent` or `Workflow` executed by the application.                       |
-| `plugins`            | `BasePlugin[]`       | `[]`        | Application-wide plugins attached to every `Runner` constructed with this `App`.  |
-| `resumabilityConfig` | `ResumabilityConfig` | `undefined` | Optional resumability settings controlling long-running function-call resumption. |
+| Option               | Type                 | Default     | Description                                                                                         |
+| :------------------- | :------------------- | :---------- | :-------------------------------------------------------------------------------------------------- |
+| `name`               | `string`             | Required    | Application identifier validated by `validateAppName`. Cannot be `'user'`.                          |
+| `rootAgent`          | `RunnableRoot`       | Required    | Root `BaseAgent` or `Workflow` executed by the application.                                         |
+| `plugins`            | `BasePlugin[]`       | `[]`        | Application-wide plugins attached to every `Runner` constructed with this `App`.                    |
+| `contextCacheConfig` | `ContextCacheConfig` | `undefined` | Optional context cache configuration applied to LLM agents in the app; validated with `RangeError`. |
+| `resumabilityConfig` | `ResumabilityConfig` | `undefined` | Optional resumability settings controlling long-running function-call resumption.                   |
+
+### `ContextCacheConfig`
+
+`createContextCacheConfig(params)` creates a validated `ContextCacheConfig` with defaults filled in (invalid numeric bounds throw `RangeError`):
+
+| Option              | Type          | Default     | Description                                                                        |
+| :------------------ | :------------ | :---------- | :--------------------------------------------------------------------------------- |
+| `cacheIntervals`    | `number`      | `10`        | Maximum invocations to reuse a cache before refreshing it (integer `1` to `100`).  |
+| `ttlSeconds`        | `number`      | `1800`      | Time-to-live for created caches in seconds (positive integer).                     |
+| `minTokens`         | `number`      | `0`         | Minimum prior-request prompt tokens required to enable caching (non-negative int). |
+| `createHttpOptions` | `HttpOptions` | `undefined` | Optional HTTP options forwarded when creating Gemini context caches.               |
 
 ### `ResumabilityConfig`
 
@@ -147,7 +167,7 @@ export const workflowRunner = new InMemoryRunner({app: workflowApp});
 
 ## Related samples
 
-- [samples/apps/](../../../samples/apps/README.md) - Runnable offline sample demonstrating `App`, `isApp`, `validateAppName`, `createResumabilityConfig`, `BasePlugin` registration, and `InMemoryRunner` with default and overridden `appName`.
+- [samples/apps/](../../../samples/apps/README.md) - Runnable offline sample demonstrating `App`, `isApp`, `validateAppName`, `createContextCacheConfig`, `createResumabilityConfig`, `BasePlugin` registration, and `InMemoryRunner` with default and overridden `appName`.
 
 ## Related guides
 

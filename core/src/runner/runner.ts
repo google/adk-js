@@ -7,6 +7,10 @@
 import {Content, createPartFromText, Modality, Part} from '@google/genai';
 
 import {BaseAgent, isBaseAgent} from '../agents/base_agent.js';
+import {
+  type ContextCacheConfig,
+  validateContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {reservedFunctionCallName} from '../agents/framework_function_calls.js';
 import {
   findMatchingFunctionCall,
@@ -81,12 +85,22 @@ const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
   'google.adk.runner.toolsetCleanupTimeout',
 );
 
+const FALLBACK_ASYNC_DISPOSE_SYMBOL = Symbol.for('Symbol.asyncDispose');
+
+// TypeScript's ES2022/DOM lib and older runtimes may lack a native
+// Symbol.asyncDispose at runtime, so fall back to Symbol.for when needed.
+const ASYNC_DISPOSE_SYMBOL: typeof Symbol.asyncDispose =
+  typeof Symbol.asyncDispose === 'symbol'
+    ? Symbol.asyncDispose
+    : (FALLBACK_ASYNC_DISPOSE_SYMBOL as typeof Symbol.asyncDispose);
+
 /**
  * The configuration parameters for the Runner.
  */
 export interface RunnerConfig {
   /**
-   * The application object. If provided, `appName`, `agent`, and `plugins` will default from this app.
+   * The application object. If provided, `appName`, `agent`, `plugins`,
+   * `contextCacheConfig`, and `resumabilityConfig` will default from this app.
    */
   app?: App;
 
@@ -129,6 +143,11 @@ export interface RunnerConfig {
    * An optional service for managing authentication credentials.
    */
   credentialService?: BaseCredentialService;
+
+  /**
+   * An optional context cache configuration applied to LLM agents in the runner.
+   */
+  contextCacheConfig?: ContextCacheConfig;
 
   /**
    * An optional resumability configuration applied to the runner.
@@ -193,7 +212,7 @@ export function isRunner(obj: unknown): obj is Runner {
  * }
  * ```
  */
-export class Runner {
+export class Runner implements AsyncDisposable {
   readonly [RUNNER_SIGNATURE_SYMBOL] = true;
   readonly appName: string;
   /**
@@ -206,8 +225,13 @@ export class Runner {
   readonly sessionService: BaseSessionService;
   readonly memoryService?: BaseMemoryService;
   readonly credentialService?: BaseCredentialService;
+  /**
+   * Context cache configuration applied to LLM agents in this runner.
+   */
+  readonly contextCacheConfig?: ContextCacheConfig;
   readonly resumabilityConfig?: ResumabilityConfig;
   readonly autoCreateSession: boolean;
+  private hasWarnedSaveInputBlobsAsArtifacts = false;
 
   /**
    * Creates a new Runner instance.
@@ -233,6 +257,11 @@ export class Runner {
     this.sessionService = input.sessionService;
     this.memoryService = input.memoryService;
     this.credentialService = input.credentialService;
+    const contextCacheConfig =
+      input.app?.contextCacheConfig ?? input.contextCacheConfig;
+    this.contextCacheConfig = contextCacheConfig
+      ? validateContextCacheConfig(contextCacheConfig)
+      : undefined;
     this.resumabilityConfig =
       input.app?.resumabilityConfig ?? input.resumabilityConfig;
     this.autoCreateSession = input.autoCreateSession ?? false;
@@ -332,8 +361,8 @@ export class Runner {
     const {userId, sessionId, stateDelta} = params;
     const runConfig = createRunConfig(params.runConfig);
     let newMessage = params.newMessage;
-    if (newMessage && !newMessage.role) {
-      newMessage.role = 'user';
+    if (newMessage && newMessage.role !== 'user') {
+      newMessage = {...newMessage, role: 'user'};
     }
     rejectReservedFunctionCalls(newMessage);
 
@@ -396,6 +425,7 @@ export class Runner {
             session,
             userContent: newMessage,
             runConfig,
+            contextCacheConfig: runnerCtx.contextCacheConfig,
             resumabilityConfig: runnerCtx.resumabilityConfig,
             a2aMetadata: runConfig.a2aMetadata,
             pluginManager: runnerCtx.pluginManager,
@@ -429,7 +459,16 @@ export class Runner {
 
             // Directly saves the artifacts (if applicable) in the user message and
             // replaces the artifact data with a file name placeholder.
-            if (runConfig.saveInputBlobsAsArtifacts) {
+            if (
+              invocationContext.artifactService &&
+              runConfig.saveInputBlobsAsArtifacts
+            ) {
+              if (!runnerCtx.hasWarnedSaveInputBlobsAsArtifacts) {
+                runnerCtx.hasWarnedSaveInputBlobsAsArtifacts = true;
+                logger.warn(
+                  "The 'saveInputBlobsAsArtifacts' option in RunConfig is deprecated. Use SaveFilesAsArtifactsPlugin instead for better control and flexibility.",
+                );
+              }
               newMessage = await runnerCtx.saveArtifacts(
                 invocationContext.artifactService,
                 invocationContext.invocationId,
@@ -932,6 +971,7 @@ export class Runner {
           agent,
           session,
           runConfig,
+          contextCacheConfig: runnerCtx.contextCacheConfig,
           resumabilityConfig: runnerCtx.resumabilityConfig,
           a2aMetadata: runConfig.a2aMetadata,
           pluginManager: runnerCtx.pluginManager,
@@ -1001,6 +1041,24 @@ export class Runner {
       yield outputEvent;
     }
   }
+
+  /**
+   * Disposes the runner by closing all reachable toolsets via {@link close}.
+   */
+  [ASYNC_DISPOSE_SYMBOL](): Promise<void> {
+    return this.close();
+  }
+}
+
+if (!Object.is(ASYNC_DISPOSE_SYMBOL, FALLBACK_ASYNC_DISPOSE_SYMBOL)) {
+  Object.defineProperty(Runner.prototype, FALLBACK_ASYNC_DISPOSE_SYMBOL, {
+    value(this: Runner): Promise<void> {
+      return this[ASYNC_DISPOSE_SYMBOL]();
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
 }
 
 /**

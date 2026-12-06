@@ -5,7 +5,13 @@
  */
 
 import type {AppOptions, InvocationContext} from '@google/adk';
-import {App, BaseAgent, isApp, validateAppName} from '@google/adk';
+import {
+  App,
+  BaseAgent,
+  createContextCacheConfig,
+  isApp,
+  validateAppName,
+} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 
 class DummyAgent extends BaseAgent {
@@ -41,11 +47,19 @@ describe('apps/app exports from @google/adk', () => {
   it('exports AppOptions as a type', () => {
     // `npm run ts:check` is what pins this: an unexported `AppOptions` fails
     // the annotation below at compile time, not at run time.
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 12,
+      ttlSeconds: 3600,
+      minTokens: 512,
+    });
     const options: AppOptions = {
       name: 'barrel_app',
       rootAgent: new DummyAgent(),
+      contextCacheConfig,
     };
 
-    expect(new App(options).name).toBe('barrel_app');
+    const app = new App(options);
+    expect(app.name).toBe('barrel_app');
+    expect(app.contextCacheConfig).toBe(contextCacheConfig);
   });
 });
