@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FunctionDeclaration, Part, Type} from '@google/genai';
+import {Content, FunctionDeclaration, Part, Type} from '@google/genai';
 
 import {Context} from '../agents/context.js';
-import {appendInstructions, LlmRequest} from '../models/llm_request.js';
-import {base64Decode} from '../utils/env_aware_utils.js';
+import {
+  appendInstructions,
+  LlmRequest,
+  markTransientUserContents,
+} from '../models/llm_request.js';
+import {base64ByteLength, base64Decode} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   BaseTool,
@@ -41,13 +45,6 @@ function isInlineMimeTypeSupported(mimeType?: string): boolean {
       normalized.startsWith(prefix),
     ) || GEMINI_SUPPORTED_INLINE_MIME_TYPES.has(normalized)
   );
-}
-
-/** Returns the number of bytes that the given base64 string encodes. */
-function base64ByteLength(data: string): number {
-  // Padding and line breaks carry no data.
-  const digits = data.replace(/[=\s]/g, '').length;
-  return Math.floor((digits * 3) / 4);
 }
 
 /**
@@ -256,10 +253,12 @@ export class LoadArtifactsTool extends BaseTool {
 
       const artifactPart = asSafePartForLlm(artifact, artifactName);
 
-      llmRequest.contents.push({
+      const artifactContent: Content = {
         role: 'user',
         parts: [{text: `Artifact ${artifactName} is:`}, artifactPart],
-      });
+      };
+      llmRequest.contents.push(artifactContent);
+      markTransientUserContents(llmRequest, [artifactContent]);
     }
   }
 }

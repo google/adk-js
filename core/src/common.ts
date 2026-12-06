@@ -8,16 +8,20 @@ export {ActiveStreamingTool} from './agents/active_streaming_tool.js';
 export type {ActiveStreamingToolParams} from './agents/active_streaming_tool.js';
 export {
   BaseAgent,
+  createBaseAgentState,
   isBaseAgent,
   validateAgentName,
 } from './agents/base_agent.js';
 export type {
   AfterAgentCallback,
   BaseAgentConfig,
+  BaseAgentState,
   BeforeAgentCallback,
   SingleAgentCallback,
 } from './agents/base_agent.js';
 export {Context} from './agents/context.js';
+export {createContextCacheConfig} from './agents/context_cache_config.js';
+export type {ContextCacheConfig} from './agents/context_cache_config.js';
 export {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
@@ -81,8 +85,12 @@ export type {
   SingleBeforeToolCallback,
   ToolUnion,
 } from './agents/llm_agent.js';
-export {LoopAgent, isLoopAgent} from './agents/loop_agent.js';
-export type {LoopAgentConfig} from './agents/loop_agent.js';
+export {
+  LoopAgent,
+  createLoopAgentState,
+  isLoopAgent,
+} from './agents/loop_agent.js';
+export type {LoopAgentConfig, LoopAgentState} from './agents/loop_agent.js';
 export {ParallelAgent, isParallelAgent} from './agents/parallel_agent.js';
 export {
   AgentTransferLlmRequestProcessor,
@@ -97,6 +105,11 @@ export {
   CONTENT_REQUEST_PROCESSOR,
   ContentRequestProcessor,
 } from './agents/processors/content_request_processor.js';
+export {
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
+  ContextCacheRequestProcessor,
+  isContextCacheRequestProcessor,
+} from './agents/processors/context_cache_request_processor.js';
 export {ContextCompactorRequestProcessor} from './agents/processors/context_compactor_request_processor.js';
 export {
   INTERACTIONS_REQUEST_PROCESSOR,
@@ -107,7 +120,12 @@ export {RoutedAgent, isRoutedAgent} from './agents/routed_agent.js';
 export type {AgentRouter, RoutedAgentConfig} from './agents/routed_agent.js';
 export {StreamingMode, createRunConfig} from './agents/run_config.js';
 export type {RunConfig} from './agents/run_config.js';
-export {SequentialAgent, isSequentialAgent} from './agents/sequential_agent.js';
+export {
+  SequentialAgent,
+  createSequentialAgentState,
+  isSequentialAgent,
+} from './agents/sequential_agent.js';
+export type {SequentialAgentState} from './agents/sequential_agent.js';
 export type {TranscriptionEntry} from './agents/transcription_entry.js';
 export {
   getPendingUserInputRequests,
@@ -344,6 +362,12 @@ export type {ApigeeLlmParams} from './models/apigee_llm.js';
 export {BaseLlm, isBaseLlm} from './models/base_llm.js';
 export type {BaseLlmConnection} from './models/base_llm_connection.js';
 export {
+  createCacheMetadata,
+  formatCacheMetadata,
+  isCacheExpiringSoon,
+} from './models/cache_metadata.js';
+export type {CacheMetadata} from './models/cache_metadata.js';
+export {
   ChromeBuiltInLlm,
   ChromeModelUnavailableError,
   stripAdkIdentityPreamble,
@@ -362,6 +386,11 @@ export type {
   ChromeModelAvailability,
   ChromePromptOptions,
 } from './models/chrome_prompt_llm.js';
+export {
+  GeminiContextCacheManager,
+  isGeminiContextCacheManager,
+} from './models/gemini_context_cache_manager.js';
+export type {GeminiContextCacheManagerOptions} from './models/gemini_context_cache_manager.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
 export {appendInstructions} from './models/llm_request.js';
@@ -389,7 +418,13 @@ export {
   type PerItemFailuresCounter,
   type ToolFailureResponse,
 } from './plugins/_reflect_retry_utils.js';
-export {BasePlugin, ContextCompactionTrigger} from './plugins/base_plugin.js';
+export {
+  BasePlugin,
+  ContextCompactionTrigger,
+  isBasePlugin,
+} from './plugins/base_plugin.js';
+export {ContextFilterPlugin} from './plugins/context_filter_plugin.js';
+export type {ContextFilterPluginOptions} from './plugins/context_filter_plugin.js';
 export type {
   DebugEntry,
   DebugLoggingPluginOptions,
@@ -410,6 +445,8 @@ export {
   ReflectAndRetryToolPlugin,
   type ReflectAndRetryToolPluginOptions,
 } from './plugins/reflect_retry_tool_plugin.js';
+export {SaveFilesAsArtifactsPlugin} from './plugins/save_files_as_artifacts_plugin.js';
+export type {SaveFilesAsArtifactsPluginOptions} from './plugins/save_files_as_artifacts_plugin.js';
 export {
   InMemoryPolicyEngine,
   PolicyOutcome,
@@ -638,6 +675,17 @@ export type {
   WebMCPToolAnnotations,
 } from './tools/webmcp/webmcp_types.js';
 export {AsyncQueue} from './utils/async_queue.js';
+export {
+  CachePerformanceAnalyzer,
+  isCachePerformanceAnalyzer,
+} from './utils/cache_performance_analyzer.js';
+export type {
+  ActiveCachePerformanceAnalysis,
+  AnalyzeAgentCachePerformanceParams,
+  CachePerformanceAnalysis,
+  CachePerformanceAnalyzerOptions,
+  NoCacheDataPerformanceAnalysis,
+} from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
 export {Aclosing, isAclosing} from './utils/context_utils.js';

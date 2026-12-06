@@ -19,6 +19,7 @@ import {
   logToTmpFolder,
   setLogLevel,
   setupAdkLogger,
+  StreamingMode,
   VertexAiMemoryBankService,
   VertexAiRagMemoryService,
   VertexAiSessionService,
@@ -39,6 +40,8 @@ import {runAgent} from '../../src/cli/cli_run.js';
 import {deployToAgentEngine} from '../../src/cli/deploy/cli_deploy_agent_engine.js';
 import {deployToCloudRun} from '../../src/cli/deploy/cli_deploy_cloud_run.js';
 import {deployToGke} from '../../src/cli/deploy/cli_deploy_gke.js';
+import {runConformanceRecord} from '../../src/conformance/cli_record.js';
+import {runConformanceTest} from '../../src/conformance/cli_test.js';
 import {runIntegrationTests} from '../../src/integration/run_integration_tests.js';
 import {AdkApiServer} from '../../src/server/adk_api_server.js';
 import {AdkLogger} from '../../src/utils/logger.js';
@@ -97,6 +100,10 @@ const {
   getEvaluationCriteriaOrDefaultCalls,
   runEvalsCalls,
   runEvalsOverride,
+  conformanceRecordCalls,
+  conformanceRecordOverride,
+  conformanceTestCalls,
+  conformanceTestOverride,
   agentFileCalls,
   agentFileDisposeCalls,
 } = vi.hoisted(() => ({
@@ -113,9 +120,69 @@ const {
         ) => ReturnType<typeof import('@google/adk').runEvals>)
       | undefined,
   },
+  conformanceRecordCalls: vi.fn(),
+  conformanceRecordOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<
+            typeof import('../../src/conformance/cli_record.js').runConformanceRecord
+          >
+        ) => ReturnType<
+          typeof import('../../src/conformance/cli_record.js').runConformanceRecord
+        >)
+      | undefined,
+  },
+  conformanceTestCalls: vi.fn(),
+  conformanceTestOverride: {
+    current: undefined as
+      | ((
+          ...args: Parameters<
+            typeof import('../../src/conformance/cli_test.js').runConformanceTest
+          >
+        ) => ReturnType<
+          typeof import('../../src/conformance/cli_test.js').runConformanceTest
+        >)
+      | undefined,
+  },
   agentFileCalls: vi.fn(),
   agentFileDisposeCalls: vi.fn(),
 }));
+
+vi.mock('../../src/conformance/cli_record.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<
+      typeof import('../../src/conformance/cli_record.js')
+    >();
+  return {
+    ...actual,
+    runConformanceRecord: (
+      ...args: Parameters<typeof actual.runConformanceRecord>
+    ) => {
+      conformanceRecordCalls(...args);
+      if (conformanceRecordOverride.current) {
+        return conformanceRecordOverride.current(...args);
+      }
+      return actual.runConformanceRecord(...args);
+    },
+  };
+});
+
+vi.mock('../../src/conformance/cli_test.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/conformance/cli_test.js')>();
+  return {
+    ...actual,
+    runConformanceTest: (
+      ...args: Parameters<typeof actual.runConformanceTest>
+    ) => {
+      conformanceTestCalls(...args);
+      if (conformanceTestOverride.current) {
+        return conformanceTestOverride.current(...args);
+      }
+      return actual.runConformanceTest(...args);
+    },
+  };
+});
 
 vi.mock('../../src/utils/agent_loader.js', async (importOriginal) => {
   const actual =
@@ -220,6 +287,8 @@ describe('CLI Entrypoint', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     runEvalsOverride.current = undefined;
+    conformanceRecordOverride.current = undefined;
+    conformanceTestOverride.current = undefined;
     originalExitCode = process.exitCode;
     program = createProgram();
     program.exitOverride();
@@ -419,6 +488,31 @@ describe('CLI Entrypoint', () => {
         .calls[0]?.[0];
       expect(serverOptions.reloadAgents).toBe(expected);
     });
+
+    it('forwards single, comma-separated, and repeated --extra_plugins without consuming agents_dir', async () => {
+      const webCommand = program.commands.find((c) => c.name() === 'web');
+      const extraPluginsOpt = webCommand?.options.find(
+        (opt) => opt.attributeName() === 'extra_plugins',
+      );
+      expect(extraPluginsOpt?.description).toContain('agents_dir');
+
+      await parse([
+        'web',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin, ./local_plugin.mjs#CustomPlugin',
+        '--extra-plugins',
+        './third_plugin.mjs',
+        './my-web-agents',
+      ]);
+
+      const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(args.agentsDir).toBe(path.resolve('my-web-agents'));
+      expect(args.extraPlugins).toEqual([
+        '@google/adk#LoggingPlugin',
+        './local_plugin.mjs#CustomPlugin',
+        './third_plugin.mjs',
+      ]);
+    });
   });
 
   describe('command: api_server', () => {
@@ -458,6 +552,39 @@ describe('CLI Entrypoint', () => {
 
       const args = (AdkApiServer as unknown as Mock).mock.calls[0][0];
       expect(args.memoryService).toBeInstanceOf(InMemoryMemoryService);
+    });
+
+    it('forwards --otel_to_cloud true and false on api_server', async () => {
+      await parse(['api_server', '--otel_to_cloud']);
+      expect(vi.mocked(AdkApiServer).mock.calls[0]?.[0]?.otelToCloud).toBe(
+        true,
+      );
+
+      vi.mocked(AdkApiServer).mockClear();
+
+      await parse(['api_server', '--otel_to_cloud', 'false']);
+      expect(vi.mocked(AdkApiServer).mock.calls[0]?.[0]?.otelToCloud).toBe(
+        false,
+      );
+    });
+
+    it('forwards single, comma-separated, and repeated --extra_plugins on api_server without consuming agents_dir', async () => {
+      await parse([
+        'api_server',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin',
+        '--extra-plugins',
+        './plugin_a.mjs, ./plugin_b.mjs#PluginB',
+        './my-api-agents',
+      ]);
+
+      const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(args.agentsDir).toBe(path.resolve('my-api-agents'));
+      expect(args.extraPlugins).toEqual([
+        '@google/adk#LoggingPlugin',
+        './plugin_a.mjs',
+        './plugin_b.mjs#PluginB',
+      ]);
     });
 
     it.each([
@@ -3790,6 +3917,7 @@ describe('CLI Entrypoint', () => {
         'bundle',
         'compile',
         'eval_storage_uri',
+        'extra_plugins',
         'file_type',
         'host',
         'log_level',
@@ -3843,6 +3971,8 @@ describe('CLI Entrypoint', () => {
         '--eval_storage_uri',
         'gs://web-evals',
         '--otel_to_cloud',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin',
         '--compile=false',
         '--bundle=false',
         '--file_type',
@@ -3885,6 +4015,7 @@ describe('CLI Entrypoint', () => {
         authToken: 'web-auth-token',
         allowUnauthenticated: true,
         reloadAgents: true,
+        extraPlugins: ['@google/adk#LoggingPlugin'],
       });
     });
 
@@ -3904,6 +4035,7 @@ describe('CLI Entrypoint', () => {
         'compile',
         'enable_dev_routes',
         'eval_storage_uri',
+        'extra_plugins',
         'file_type',
         'host',
         'log_level',
@@ -3957,6 +4089,8 @@ describe('CLI Entrypoint', () => {
         '--eval_storage_uri',
         'gs://api-evals',
         '--otel_to_cloud',
+        '--extra_plugins',
+        '@google/adk#LoggingPlugin',
         '--compile=false',
         '--bundle=false',
         '--file_type',
@@ -4001,6 +4135,7 @@ describe('CLI Entrypoint', () => {
         allowUnauthenticated: true,
         enableDevRoutes: true,
         reloadAgents: true,
+        extraPlugins: ['@google/adk#LoggingPlugin'],
       });
     });
 
@@ -4483,7 +4618,13 @@ describe('usage errors', () => {
       command.exitOverride();
     };
     capture(program);
-    program.commands.forEach(capture);
+    const captureSubcommands = (cmd: Command) => {
+      for (const sub of cmd.commands) {
+        capture(sub);
+        captureSubcommands(sub);
+      }
+    };
+    captureSubcommands(program);
 
     let error: CommanderError | undefined;
     try {
@@ -4538,6 +4679,352 @@ describe('usage errors', () => {
 
     expect(stderr).toContain('unknown option');
     expect(stderr).toContain('Usage: ADK CLI run');
+  });
+
+  it('rejects an invalid --mode value on conformance test', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-conformance-invalid-mode-'),
+    );
+    try {
+      const {stderr, error} = await runWithUsageError([
+        'conformance',
+        'test',
+        tempDir,
+        '--mode',
+        'fast',
+      ]);
+
+      expect(error?.exitCode).toBe(1);
+      expect(stderr).toContain("Invalid conformance test mode 'fast'");
+      expect(conformanceTestCalls).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    }
+  });
+
+  it('rejects an invalid --streaming-mode value on conformance test', async () => {
+    const tempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'adk-conformance-invalid-stream-'),
+    );
+    try {
+      const {stderr, error} = await runWithUsageError([
+        'conformance',
+        'test',
+        tempDir,
+        '--streaming-mode',
+        'eventstream',
+      ]);
+
+      expect(error?.exitCode).toBe(1);
+      expect(stderr).toContain("Unknown streaming mode 'eventstream'");
+      expect(conformanceTestCalls).not.toHaveBeenCalled();
+    } finally {
+      fs.rmSync(tempDir, {recursive: true, force: true});
+    }
+  });
+
+  it('rejects missing streaming mode argument on conformance record', async () => {
+    const {stderr, error} = await runWithUsageError(['conformance', 'record']);
+
+    expect(error?.exitCode).toBe(1);
+    expect(error?.code).toBe('commander.missingArgument');
+    expect(stderr).toContain(
+      "missing required argument 'paths_and_streaming_mode'",
+    );
+    expect(conformanceRecordCalls).not.toHaveBeenCalled();
+  });
+});
+
+describe('command: conformance', () => {
+  let program: ReturnType<typeof createProgram>;
+  let tempDir: string;
+  let originalExitCode: typeof process.exitCode;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    conformanceRecordOverride.current = async () => {};
+    conformanceTestOverride.current = async () => {};
+    originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+    program = createProgram();
+    program.exitOverride();
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adk-cli-conformance-'));
+  });
+
+  afterEach(() => {
+    process.exitCode = originalExitCode;
+    fs.rmSync(tempDir, {recursive: true, force: true});
+    vi.restoreAllMocks();
+  });
+
+  const parse = async (args: string[]) => {
+    await program.parseAsync(['node', 'cli_entrypoint.js', ...args]);
+  };
+
+  it('defaults conformance record paths to ./tests when no path is given', async () => {
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      await parse(['conformance', 'record', 'sse']);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(conformanceRecordCalls).toHaveBeenCalledWith({
+        paths: [path.join(fs.realpathSync(tempDir), 'tests')],
+        streamingMode: StreamingMode.SSE,
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  it.each([
+    {input: 'none', expected: StreamingMode.NONE},
+    {input: 'sse', expected: StreamingMode.SSE},
+    {input: 'BIDI', expected: StreamingMode.BIDI},
+    {input: 'NoNe', expected: StreamingMode.NONE},
+  ])(
+    'parses conformance record streaming mode $input case-insensitively to $expected',
+    async ({input, expected}) => {
+      const casesDir = path.join(tempDir, 'cases');
+      fs.mkdirSync(casesDir);
+
+      await parse(['conformance', 'record', casesDir, input]);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(conformanceRecordCalls).toHaveBeenCalledWith({
+        paths: [path.resolve(casesDir)],
+        streamingMode: expected,
+      });
+    },
+  );
+
+  it('forwards multiple directories to runConformanceRecord', async () => {
+    const dirOne = path.join(tempDir, 'suiteOne');
+    const dirTwo = path.join(tempDir, 'suiteTwo');
+    fs.mkdirSync(dirOne);
+    fs.mkdirSync(dirTwo);
+
+    await parse(['conformance', 'record', dirOne, dirTwo, 'none']);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(conformanceRecordCalls).toHaveBeenCalledWith({
+      paths: [path.resolve(dirOne), path.resolve(dirTwo)],
+      streamingMode: StreamingMode.NONE,
+    });
+  });
+
+  it('rejects invalid streaming mode, missing directory, and regular files on conformance record', async () => {
+    const errorSpy = vi
+      .spyOn(AdkLogger.prototype, 'error')
+      .mockImplementation(() => {});
+    const casesDir = path.join(tempDir, 'cases');
+    const regularFile = path.join(tempDir, 'notADir.yaml');
+    fs.mkdirSync(casesDir);
+    fs.writeFileSync(regularFile, 'name: sample\n');
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'record', casesDir, 'invalidMode']);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse([
+      'conformance',
+      'record',
+      path.join(tempDir, 'missing'),
+      'sse',
+    ]);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'record', regularFile, 'sse']);
+    expect(process.exitCode).toBe(1);
+
+    expect(conformanceRecordCalls).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('aligns registered options and documented defaults on conformance test', async () => {
+    const conformanceCmd = program.commands.find(
+      (c) => c.name() === 'conformance',
+    );
+    const testCmd = conformanceCmd?.commands.find((c) => c.name() === 'test');
+    expect(
+      (testCmd?.options.map((opt) => opt.attributeName()) ?? []).sort(),
+    ).toEqual(['generate_report', 'mode', 'report_dir', 'streaming_mode']);
+    expect(testCmd?.options.map((opt) => opt.flags)).toEqual([
+      '--mode <mode>',
+      '--generate-report, --generate_report',
+      '--report-dir, --report_dir <string>',
+      '--streaming-mode, --streaming_mode <string>',
+    ]);
+
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      await parse(['conformance', 'test']);
+
+      expect(process.exitCode).toBeUndefined();
+      expect(conformanceTestCalls).toHaveBeenCalledWith({
+        testPaths: [path.join(fs.realpathSync(tempDir), 'tests')],
+        mode: 'replay',
+        generateReport: false,
+        reportDir: undefined,
+        streamingMode: undefined,
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
+  it('forwards mode, report options, streaming mode, and multiple directories to runConformanceTest', async () => {
+    const firstDir = path.join(tempDir, 'casesOne');
+    const secondDir = path.join(tempDir, 'casesTwo');
+    const reportDir = path.join(tempDir, 'reports');
+    fs.mkdirSync(firstDir);
+    fs.mkdirSync(secondDir);
+
+    await parse([
+      'conformance',
+      'test',
+      firstDir,
+      secondDir,
+      '--mode',
+      'REPLAY',
+      '--generate_report',
+      '--report_dir',
+      reportDir,
+      '--streaming-mode',
+      'sse',
+    ]);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(conformanceTestCalls).toHaveBeenCalledWith({
+      testPaths: [path.resolve(firstDir), path.resolve(secondDir)],
+      mode: 'replay',
+      generateReport: true,
+      reportDir: path.resolve(reportDir),
+      streamingMode: StreamingMode.SSE,
+    });
+
+    conformanceTestCalls.mockClear();
+    await parse([
+      'conformance',
+      'test',
+      '--generate_report',
+      firstDir,
+      '--mode',
+      'live',
+      '--streaming_mode',
+      'bidi',
+    ]);
+
+    expect(process.exitCode).toBeUndefined();
+    expect(conformanceTestCalls).toHaveBeenCalledWith({
+      testPaths: [path.resolve(firstDir)],
+      mode: 'live',
+      generateReport: true,
+      reportDir: undefined,
+      streamingMode: StreamingMode.BIDI,
+    });
+  });
+
+  it('rejects missing directories, regular files, and file report dirs on conformance test', async () => {
+    const errorSpy = vi
+      .spyOn(AdkLogger.prototype, 'error')
+      .mockImplementation(() => {});
+    const casesDir = path.join(tempDir, 'cases');
+    const regularFile = path.join(tempDir, 'spec.yaml');
+    fs.mkdirSync(casesDir);
+    fs.writeFileSync(regularFile, 'agent: test\n');
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'test', path.join(tempDir, 'missing')]);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'test', regularFile]);
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = undefined;
+    await parse(['conformance', 'test', casesDir, '--report_dir', regularFile]);
+    expect(process.exitCode).toBe(1);
+
+    expect(conformanceTestCalls).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('executes real conformance runners on an empty directory and rejects report generation', async () => {
+    conformanceRecordOverride.current = undefined;
+    conformanceTestOverride.current = undefined;
+
+    await expect(
+      runConformanceRecord({
+        paths: [tempDir],
+        streamingMode: StreamingMode.SSE,
+      }),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      runConformanceTest({
+        testPaths: [tempDir],
+        mode: 'replay',
+        streamingMode: StreamingMode.NONE,
+      }),
+    ).rejects.toThrow('No test cases were found for streaming mode none');
+
+    await expect(
+      runConformanceTest({
+        testPaths: [tempDir],
+        mode: 'replay',
+        generateReport: true,
+      }),
+    ).rejects.toThrow(
+      'Conformance markdown report generation is not implemented yet.',
+    );
+  });
+
+  it('preserves adk integration conformance command', async () => {
+    await parse([
+      'integration',
+      'conformance',
+      '--agents_dir',
+      tempDir,
+      '--tests_dir',
+      tempDir,
+    ]);
+
+    expect(runIntegrationTests).toHaveBeenCalledWith({
+      agentsDir: tempDir,
+      testsDir: tempDir,
+      forceRunAll: false,
+    });
+  });
+
+  it('hides conformance from top-level help while keeping WIP descriptions on conformance --help', () => {
+    const conformanceCmd = program.commands.find(
+      (c) => c.name() === 'conformance',
+    );
+    const recordCmd = conformanceCmd?.commands.find(
+      (c) => c.name() === 'record',
+    );
+    const testCmd = conformanceCmd?.commands.find((c) => c.name() === 'test');
+
+    expect(
+      program
+        .createHelp()
+        .visibleCommands(program)
+        .some((c) => c.name() === 'conformance'),
+    ).toBe(false);
+    expect(program.helpInformation()).not.toMatch(/^\s+conformance\b/m);
+    expect(conformanceCmd?.description()).toContain('Work in progress');
+    expect(recordCmd?.usage()).toContain('<paths_and_streaming_mode...>');
+    expect(recordCmd?.description()).toContain('Work in progress');
+    expect(recordCmd?.description()).toContain('adk integration conformance');
+    expect(testCmd?.description()).toContain('Work in progress');
+    expect(testCmd?.description()).toContain('adk integration conformance');
+    expect(conformanceCmd?.description()).not.toContain('not yet implemented');
+    expect(recordCmd?.description()).not.toContain('not yet implemented');
+    expect(testCmd?.description()).not.toContain('not yet implemented');
   });
 });
 

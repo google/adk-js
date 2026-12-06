@@ -19,8 +19,12 @@ import {
   BuiltInPlanner,
   CONTENT_REQUEST_PROCESSOR,
   Context,
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
   ContextCompactorRequestProcessor,
+  createCacheMetadata,
+  createContextCacheConfig,
   createEvent,
+  createResumabilityConfig,
   createRunConfig,
   createSession,
   Event,
@@ -40,10 +44,13 @@ import {
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
+  node,
+  type NodeContext,
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  RequestInput,
   RunAsyncToolRequest,
   Runner,
   Session,
@@ -87,6 +94,8 @@ import {
 } from '../../src/agents/processors/code_execution_request_processor.js';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from '../../src/agents/processors/identity_llm_request_processor.js';
 import {
+  INSTRUCTION_BEGIN,
+  INSTRUCTION_END,
   INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
   SET_MODEL_RESPONSE_INSTRUCTION,
 } from '../../src/agents/processors/instructions_llm_request_processor.js';
@@ -2568,6 +2577,7 @@ describe('LlmAgent planning processor positions', () => {
     IDENTITY_LLM_REQUEST_PROCESSOR,
     INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
     CONTENT_REQUEST_PROCESSOR,
+    CONTEXT_CACHE_REQUEST_PROCESSOR,
     NL_PLANNING_REQUEST_PROCESSOR,
     INTERACTIONS_REQUEST_PROCESSOR,
     CODE_EXECUTION_REQUEST_PROCESSOR,
@@ -2575,14 +2585,15 @@ describe('LlmAgent planning processor positions', () => {
     AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
   ];
 
-  it('places the planning request processor right after the content processor', () => {
+  it('places context cache right after content and planning right after context cache', () => {
     const agent = new LlmAgent({name: 'test_agent'});
     const processors = agent.requestProcessors;
+    const contentIndex = processors.indexOf(CONTENT_REQUEST_PROCESSOR);
+    const cacheIndex = processors.indexOf(CONTEXT_CACHE_REQUEST_PROCESSOR);
     const planningIndex = processors.indexOf(NL_PLANNING_REQUEST_PROCESSOR);
 
-    expect(processors[processors.indexOf(CONTENT_REQUEST_PROCESSOR) + 1]).toBe(
-      NL_PLANNING_REQUEST_PROCESSOR,
-    );
+    expect(cacheIndex).toBe(contentIndex + 1);
+    expect(planningIndex).toBe(cacheIndex + 1);
     expect(processors.indexOf(INTERACTIONS_REQUEST_PROCESSOR)).toBe(
       planningIndex + 1,
     );
@@ -8167,5 +8178,714 @@ describe('LlmAgent preprocess transfer, short-circuit, and confirmation ordering
         args: {},
       },
     ]);
+  });
+});
+
+describe('LlmAgent context caching and static instructions', () => {
+  class RequestCaptureLlm extends BaseLlm {
+    capturedRequest?: LlmRequest;
+
+    constructor() {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      this.capturedRequest = llmRequest;
+      yield {
+        content: {role: 'model', parts: [{text: 'ok'}]},
+        finishReason: FinishReason.STOP,
+      };
+    }
+
+    override async connect(
+      _llmRequest: LlmRequest,
+    ): Promise<BaseLlmConnection> {
+      throw new Error('connect is not used by RequestCaptureLlm');
+    }
+  }
+
+  it('populates cacheConfig, incremented cacheMetadata, and cacheableContentsTokenCount through the default processor chain', async () => {
+    const llm = new RequestCaptureLlm();
+    const agent = new LlmAgent({
+      name: 'cachedFlowAgent',
+      model: llm,
+      instruction: 'Answer briefly.',
+    });
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 5,
+      ttlSeconds: 900,
+      minTokens: 512,
+    });
+    const priorCache = createCacheMetadata({
+      cacheName:
+        'projects/test/locations/us-central1/cachedContents/flow-cache-1',
+      expireTime: 1_700_000_900_000,
+      fingerprint: 'a1b2c3d4e5f6',
+      invocationsUsed: 2,
+      contentsCount: 4,
+      createdAt: 1_700_000_000_000,
+    });
+    const session = createSession({
+      id: 'sess-cache-flow',
+      appName: 'cache-flow-app',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Earlier turn'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'cachedFlowAgent',
+          content: {role: 'model', parts: [{text: 'Earlier reply'}]},
+          cacheMetadata: priorCache,
+          usageMetadata: {promptTokenCount: 2048},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Current question'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-2',
+      agent,
+      session,
+      contextCacheConfig: cacheConfig,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const _ of agent.runAsync(ctx)) {
+      // consume generator
+    }
+
+    expect(llm.capturedRequest?.cacheConfig).toEqual(cacheConfig);
+    expect(llm.capturedRequest?.cacheMetadata).toEqual({
+      ...priorCache,
+      invocationsUsed: 3,
+    });
+    expect(llm.capturedRequest?.cacheableContentsTokenCount).toBe(2048);
+  });
+
+  it('routes staticInstruction and fenced dynamic instruction through the default processor chain', async () => {
+    const llm = new RequestCaptureLlm();
+    const fileUri = 'gs://docs-bucket/handbook.pdf';
+    const agent = new LlmAgent({
+      name: 'staticFlowAgent',
+      model: llm,
+      staticInstruction: {
+        parts: [
+          {text: 'Follow handbook rules literally: {doNotInterpolate}'},
+          {fileData: {fileUri, mimeType: 'application/pdf'}},
+        ],
+      },
+      instruction: 'Active tenant: {tenantName}',
+    });
+    const session = createSession({
+      id: 'sess-static-flow',
+      appName: 'static-flow-app',
+      userId: 'user-1',
+      state: {tenantName: 'northstar', doNotInterpolate: 'ignored'},
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Turn 1 user'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'staticFlowAgent',
+          content: {role: 'model', parts: [{text: 'Turn 1 model'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Turn 2 user'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-2',
+      agent,
+      session,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const _ of agent.runAsync(ctx)) {
+      // consume generator
+    }
+
+    const request = llm.capturedRequest;
+    expect(request?.config?.systemInstruction).toContain(
+      'Follow handbook rules literally: {doNotInterpolate}',
+    );
+    expect(request?.config?.systemInstruction).toContain(
+      `[Reference to file data: file_data_0 (URI: ${fileUri}, type: application/pdf)]`,
+    );
+    expect(request?.config?.systemInstruction).not.toContain(
+      'Active tenant: northstar',
+    );
+    expect(request?.contents).toHaveLength(5);
+    expect(request?.contents[0]?.parts?.[0]?.text).toBe(
+      'Referenced file data: file_data_0',
+    );
+    expect(request?.contents[0]?.parts?.[1]?.fileData?.fileUri).toBe(fileUri);
+
+    const dynamicText = request?.contents[1]?.parts?.[0]?.text ?? '';
+    expect(dynamicText).toContain(INSTRUCTION_BEGIN);
+    expect(dynamicText).toContain('Active tenant: northstar');
+    expect(dynamicText.endsWith(INSTRUCTION_END)).toBe(true);
+
+    expect(request?.contents[2]?.parts?.[0]?.text).toBe('Turn 1 user');
+    expect(request?.contents[3]?.parts?.[0]?.text).toBe('Turn 1 model');
+    expect(request?.contents[4]?.parts?.[0]?.text).toBe('Turn 2 user');
+  });
+
+  class ScriptedCaptureLlm extends BaseLlm {
+    readonly capturedRequests: LlmRequest[] = [];
+    private callIndex = 0;
+
+    constructor(private readonly turns: LlmResponse[][]) {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      this.capturedRequests.push(llmRequest);
+      const responses = this.turns[this.callIndex] ?? [];
+      this.callIndex += 1;
+      for (const response of responses) {
+        yield response;
+      }
+    }
+
+    override async connect(
+      _llmRequest: LlmRequest,
+    ): Promise<BaseLlmConnection> {
+      throw new Error('connect is not used by ScriptedCaptureLlm');
+    }
+  }
+
+  it('emits content-less cacheMetadata responses and suppresses empty-parts cacheMetadata responses', async () => {
+    const cacheMetadata = createCacheMetadata({
+      cacheName:
+        'projects/test/locations/us-central1/cachedContents/stream-cache-1',
+      expireTime: 1_700_000_900_000,
+      fingerprint: 'a1b2c3d4e5f6',
+      invocationsUsed: 1,
+      contentsCount: 2,
+      createdAt: 1_700_000_000_000,
+    });
+
+    const contentLessLlm = new ScriptedCaptureLlm([
+      [{partial: false, cacheMetadata}],
+    ]);
+    const contentLessAgent = new LlmAgent({
+      name: 'cacheOnlyAgent',
+      model: contentLessLlm,
+    });
+    const contentLessCtx = new InvocationContext({
+      invocationId: 'inv-cache-only',
+      agent: contentLessAgent,
+      session: createSession({
+        id: 'sess-cache-only',
+        appName: 'cache-flow-app',
+        userId: 'user-1',
+        events: [
+          createEvent({
+            invocationId: 'inv-cache-only',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'hello'}]},
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const contentLessEvents: Event[] = [];
+    for await (const event of contentLessAgent.runAsync(contentLessCtx)) {
+      contentLessEvents.push(event);
+    }
+
+    expect(contentLessEvents).toHaveLength(1);
+    expect(contentLessEvents[0]?.content).toBeUndefined();
+    expect(contentLessEvents[0]?.partial).toBe(false);
+    expect(contentLessEvents[0]?.cacheMetadata).toEqual(cacheMetadata);
+
+    const emptyPartsLlm = new ScriptedCaptureLlm([
+      [{content: {role: 'model', parts: []}, partial: false, cacheMetadata}],
+    ]);
+    const emptyPartsAgent = new LlmAgent({
+      name: 'emptyPartsCacheAgent',
+      model: emptyPartsLlm,
+    });
+    const emptyPartsCtx = new InvocationContext({
+      invocationId: 'inv-empty-parts-cache',
+      agent: emptyPartsAgent,
+      session: createSession({
+        id: 'sess-empty-parts-cache',
+        appName: 'cache-flow-app',
+        userId: 'user-1',
+        events: [
+          createEvent({
+            invocationId: 'inv-empty-parts-cache',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'hello'}]},
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const emptyPartsEvents: Event[] = [];
+    for await (const event of emptyPartsAgent.runAsync(emptyPartsCtx)) {
+      emptyPartsEvents.push(event);
+    }
+
+    expect(emptyPartsEvents).toHaveLength(0);
+  });
+
+  it('persists cacheMetadata from a streamed tool-call-only turn and reuses it across steps and turns', async () => {
+    const initialCache = createCacheMetadata({
+      cacheName:
+        'projects/test/locations/us-central1/cachedContents/tool-stream-cache-1',
+      expireTime: 1_700_000_900_000,
+      fingerprint: 'f1e2d3c4b5a6',
+      invocationsUsed: 1,
+      contentsCount: 3,
+      createdAt: 1_700_000_000_000,
+    });
+    const lookupStatusTool = new FunctionTool({
+      name: 'lookupStatus',
+      description: 'Returns service status.',
+      execute: async () => ({status: 'healthy'}),
+    });
+    const llm = new ScriptedCaptureLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-cache-1',
+                  name: 'lookupStatus',
+                  args: {},
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+        {
+          partial: false,
+          cacheMetadata: initialCache,
+        },
+      ],
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Status is healthy.'}]},
+          partial: false,
+          finishReason: FinishReason.STOP,
+        },
+      ],
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Still healthy.'}]},
+          partial: false,
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    ]);
+    const agent = new LlmAgent({
+      name: 'streamCacheAgent',
+      model: llm,
+      tools: [lookupStatusTool],
+    });
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 5,
+      ttlSeconds: 900,
+      minTokens: 512,
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'cache-flow-app',
+      userId: 'user-1',
+    });
+
+    await sessionService.appendEvent({
+      session,
+      event: createEvent({
+        invocationId: 'inv-stream-1',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Check status'}]},
+      }),
+    });
+
+    const turnOneCtx = new InvocationContext({
+      invocationId: 'inv-stream-1',
+      agent,
+      session,
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      contextCacheConfig: cacheConfig,
+      pluginManager: new PluginManager([]),
+    });
+
+    const turnOneEvents: Event[] = [];
+    for await (const event of agent.runAsync(turnOneCtx)) {
+      turnOneEvents.push(event);
+      if (!event.partial) {
+        await sessionService.appendEvent({session, event});
+      }
+    }
+
+    const cacheEvent = turnOneEvents.find(
+      (event) => event.content === undefined && event.cacheMetadata,
+    );
+    expect(cacheEvent?.cacheMetadata).toEqual(initialCache);
+    expect(llm.capturedRequests).toHaveLength(2);
+    expect(llm.capturedRequests[0]?.cacheMetadata).toBeUndefined();
+    expect(llm.capturedRequests[1]?.cacheMetadata).toEqual(initialCache);
+
+    await sessionService.appendEvent({
+      session,
+      event: createEvent({
+        invocationId: 'inv-stream-2',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Check again'}]},
+      }),
+    });
+
+    const turnTwoCtx = new InvocationContext({
+      invocationId: 'inv-stream-2',
+      agent,
+      session,
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      contextCacheConfig: cacheConfig,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const event of agent.runAsync(turnTwoCtx)) {
+      if (!event.partial) {
+        await sessionService.appendEvent({session, event});
+      }
+    }
+
+    expect(llm.capturedRequests).toHaveLength(3);
+    expect(llm.capturedRequests[2]?.cacheMetadata).toEqual({
+      ...initialCache,
+      invocationsUsed: 2,
+    });
+  });
+
+  it('preserves cacheMetadata when an afterModelCallback replacement omits it and keeps replacement cacheMetadata when set', async () => {
+    const originalCache = createCacheMetadata({
+      cacheName:
+        'projects/test/locations/us-central1/cachedContents/callback-cache-1',
+      expireTime: 1_700_000_900_000,
+      fingerprint: '112233445566',
+      invocationsUsed: 1,
+      contentsCount: 2,
+      createdAt: 1_700_000_000_000,
+    });
+    const overrideCache = createCacheMetadata({
+      cacheName:
+        'projects/test/locations/us-central1/cachedContents/callback-cache-2',
+      expireTime: 1_700_001_800_000,
+      fingerprint: '665544332211',
+      invocationsUsed: 4,
+      contentsCount: 5,
+      createdAt: 1_700_000_100_000,
+    });
+
+    class ReplaceTextPlugin extends BasePlugin {
+      override async afterModelCallback(): Promise<LlmResponse> {
+        return {
+          content: {role: 'model', parts: [{text: 'plugin replaced'}]},
+        };
+      }
+    }
+
+    const runWithReplacement = async (
+      afterModelCallback?: SingleAfterModelCallback,
+      plugins: BasePlugin[] = [],
+    ): Promise<Event[]> => {
+      const llm = new ScriptedCaptureLlm([
+        [
+          {
+            content: {role: 'model', parts: [{text: 'original'}]},
+            partial: false,
+            cacheMetadata: originalCache,
+          },
+        ],
+      ]);
+      const agent = new LlmAgent({
+        name: 'callbackCacheAgent',
+        model: llm,
+        afterModelCallback,
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-callback-cache',
+        agent,
+        session: createSession({
+          id: 'sess-callback-cache',
+          appName: 'cache-flow-app',
+          userId: 'user-1',
+          events: [
+            createEvent({
+              invocationId: 'inv-callback-cache',
+              author: 'user',
+              content: {role: 'user', parts: [{text: 'hi'}]},
+            }),
+          ],
+        }),
+        pluginManager: new PluginManager(plugins),
+      });
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(ctx)) {
+        events.push(event);
+      }
+      return events;
+    };
+
+    const agentReplaced = await runWithReplacement(() => ({
+      content: {role: 'model', parts: [{text: 'agent replaced'}]},
+    }));
+    expect(agentReplaced).toHaveLength(1);
+    expect(agentReplaced[0]?.content?.parts?.[0]?.text).toBe('agent replaced');
+    expect(agentReplaced[0]?.cacheMetadata).toEqual(originalCache);
+
+    const pluginReplaced = await runWithReplacement(undefined, [
+      new ReplaceTextPlugin('replaceText'),
+    ]);
+    expect(pluginReplaced).toHaveLength(1);
+    expect(pluginReplaced[0]?.content?.parts?.[0]?.text).toBe(
+      'plugin replaced',
+    );
+    expect(pluginReplaced[0]?.cacheMetadata).toEqual(originalCache);
+
+    const customCacheReplaced = await runWithReplacement(() => ({
+      content: {role: 'model', parts: [{text: 'custom cache'}]},
+      cacheMetadata: overrideCache,
+    }));
+    expect(customCacheReplaced).toHaveLength(1);
+    expect(customCacheReplaced[0]?.cacheMetadata).toEqual(overrideCache);
+  });
+
+  it('pauses on LongRunningFunctionTool even with non-pending payload while continuing on synchronous NodeTool and ignoring partial streaming chunks', async () => {
+    class TwoResponseMockLlm extends BaseLlm {
+      callCount = 0;
+
+      constructor(private readonly responses: LlmResponse[]) {
+        super({model: 'two-response-mock'});
+      }
+
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+        yield this.responses[this.callCount++] ?? {
+          content: {role: 'model', parts: [{text: 'summarized'}]},
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live not used');
+      }
+    }
+
+    // LongRunningFunctionTool returning a non-'pending'-shaped payload still
+    // pauses the invocation under resumability (model is called once).
+    const ackTool = new LongRunningFunctionTool({
+      name: 'submitApprovalTicket',
+      description: 'Submits an approval ticket.',
+      execute: async () => ({ticketId: 'ticket-42', submitted: true}),
+    });
+    const pendingLlm = new TwoResponseMockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-lro-ack',
+                name: 'submitApprovalTicket',
+                args: {},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'unexpected second call'}]},
+      },
+    ]);
+    const pausingAgent = new LlmAgent({
+      name: 'pausingLlmAgent',
+      model: pendingLlm,
+      tools: [ackTool],
+    });
+
+    const pausingEvents: Event[] = [];
+    for await (const event of pausingAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-llm-pause',
+        agent: pausingAgent,
+        session: createSession({id: 'sess-llm-pause', appName: 'test-app'}),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        pluginManager: new PluginManager(),
+      }),
+    )) {
+      pausingEvents.push(event);
+    }
+
+    expect(pendingLlm.callCount).toBe(1);
+    expect(
+      pausingEvents.some((e) => e.longRunningToolIds?.includes('fc-lro-ack')),
+    ).toBe(true);
+
+    // A synchronous NodeTool completes without interrupts and advances to Step 2,
+    // even when preceded by partial SSE function-call chunks lacking IDs.
+    class StreamingNodeToolMockLlm extends BaseLlm {
+      callCount = 0;
+
+      constructor() {
+        super({model: 'streaming-node-mock'});
+      }
+
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+        this.callCount++;
+        if (this.callCount === 1) {
+          yield {
+            partial: true,
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {name: 'lookupCustomer', args: {id: 'c1'}}},
+              ],
+            },
+          };
+          yield {
+            partial: false,
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {name: 'lookupCustomer', args: {id: 'c1'}}},
+              ],
+            },
+          };
+          return;
+        }
+        yield {
+          partial: false,
+          content: {role: 'model', parts: [{text: 'Step 2 complete'}]},
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live not used');
+      }
+    }
+
+    const syncNode = node(
+      (_ctx: NodeContext, input: {id: string}) => ({tier: `vip-${input.id}`}),
+      {
+        name: 'lookupCustomer',
+        inputSchema: z4.object({id: z4.string()}),
+      },
+    );
+    const streamingLlm = new StreamingNodeToolMockLlm();
+    const syncNodeAgent = new LlmAgent({
+      name: 'syncNodeLlmAgent',
+      model: streamingLlm,
+      tools: [syncNode],
+    });
+    const syncRunner = new Runner({
+      appName: 'test-app',
+      agent: syncNodeAgent,
+      sessionService: new InMemorySessionService(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const syncSession = await syncRunner.sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+    });
+
+    const syncEvents: Event[] = [];
+    for await (const event of syncRunner.runAsync({
+      userId: 'user-1',
+      sessionId: syncSession.id,
+      newMessage: {role: 'user', parts: [{text: 'look up customer'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      syncEvents.push(event);
+    }
+
+    expect(streamingLlm.callCount).toBe(2);
+    expect(syncEvents.at(-1)?.content?.parts?.[0]?.text).toBe(
+      'Step 2 complete',
+    );
+
+    // A NodeTool raising RequestInput pauses after Step 1.
+    const interruptingNode = node(
+      () =>
+        new RequestInput({
+          interruptId: 'int-node-1',
+          message: 'Confirm action?',
+        }),
+      {
+        name: 'confirmAction',
+        inputSchema: z4.object({action: z4.string()}),
+      },
+    );
+    const interruptingLlm = new TwoResponseMockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-node-int',
+                name: 'confirmAction',
+                args: {action: 'deploy'},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'unexpected second call'}]},
+      },
+    ]);
+    const interruptingRunner = new Runner({
+      appName: 'test-app',
+      agent: new LlmAgent({
+        name: 'interruptNodeAgent',
+        model: interruptingLlm,
+        tools: [interruptingNode],
+      }),
+      sessionService: new InMemorySessionService(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const intSession = await interruptingRunner.sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+    });
+
+    const intEvents: Event[] = [];
+    for await (const event of interruptingRunner.runAsync({
+      userId: 'user-1',
+      sessionId: intSession.id,
+      newMessage: {role: 'user', parts: [{text: 'deploy'}]},
+    })) {
+      intEvents.push(event);
+    }
+
+    expect(interruptingLlm.callCount).toBe(1);
+    expect(
+      intEvents.some((e) => e.longRunningToolIds?.includes('int-node-1')),
+    ).toBe(true);
   });
 });

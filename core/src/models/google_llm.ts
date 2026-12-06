@@ -25,6 +25,11 @@ import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 import {BaseLlm} from './base_llm.js';
 import {BaseLlmConnection} from './base_llm_connection.js';
+import {
+  type CacheMetadata,
+  validateCachedContentName,
+} from './cache_metadata.js';
+import {GeminiContextCacheManager} from './gemini_context_cache_manager.js';
 import {GeminiLlmConnection} from './gemini_llm_connection.js';
 import {generateContentViaInteractions} from './interactions_utils.js';
 import {LlmRequest} from './llm_request.js';
@@ -169,9 +174,10 @@ export class Gemini extends BaseLlm {
    * @yields Each {@link LlmResponse} produced by the model. A non-streaming
    *     call yields exactly one; a streaming call yields the partial responses
    *     as they arrive, then a final aggregated response whenever the stream
-   *     carried either content or usage/grounding/citation metadata. A
-   *     metadata-only stream therefore still ends with one, holding the
-   *     metadata and no `content`; only a stream with neither ends silently.
+   *     carried either content or usage/grounding/citation/logprobs/cache
+   *     metadata. A metadata-only stream therefore still ends with one, holding
+   *     the metadata and no `content`; only a stream with neither ends
+   *     silently.
    */
   override async *generateContentAsync(
     llmRequest: LlmRequest,
@@ -185,46 +191,123 @@ export class Gemini extends BaseLlm {
     }
     this.preprocessRequest(llmRequest);
     this.maybeAppendUserContent(llmRequest);
-    logger.info(
-      `Sending out request, model: ${llmRequest.model ?? this.model}, backend: ${this.apiBackend}, stream: ${stream}`,
-    );
 
-    if (!llmRequest.config) {
-      llmRequest.config = {};
+    let requestToSend = llmRequest;
+    let cacheMetadata: CacheMetadata | undefined;
+    let cacheManager: GeminiContextCacheManager | undefined;
+    if (llmRequest.cacheConfig) {
+      // Apply explicit caching onto a shallow copy so failover wrappers such as
+      // RoutedLlm still see the unstripped model, systemInstruction, tools, and
+      // contents if this model call fails before yielding.
+      requestToSend = {
+        ...llmRequest,
+        model: llmRequest.model ?? this.model,
+        contents: [...llmRequest.contents],
+        config: llmRequest.config ? {...llmRequest.config} : undefined,
+      };
+      cacheManager = new GeminiContextCacheManager({
+        genaiClient: this.apiClient,
+      });
+      cacheMetadata = await cacheManager.handleContextCaching(
+        requestToSend,
+        abortSignal,
+      );
+    } else if (requestToSend.config?.cachedContent !== undefined) {
+      validateCachedContentName(
+        requestToSend.config.cachedContent,
+        'cachedContent',
+      );
     }
 
-    llmRequest.config.httpOptions ??= {};
-    llmRequest.config.httpOptions.headers = mergeTrackingHeaders(
-      llmRequest.config.httpOptions.headers,
-      this.getInstanceTrackingHeaders(),
-    );
+    const createdCacheName =
+      cacheMetadata?.createdAt !== undefined &&
+      cacheMetadata.cacheName &&
+      cacheMetadata.cacheName !== llmRequest.cacheMetadata?.cacheName
+        ? cacheMetadata.cacheName
+        : undefined;
+    let cacheMetadataYielded = false;
 
-    if (abortSignal) {
-      llmRequest.config.abortSignal = abortSignal;
-    }
-
-    // The SDK resumes generations that the model pauses with a continuation
-    // token, so a paused generation still arrives as one response or stream.
-    const params = {
-      model: llmRequest.model ?? this.model,
-      contents: llmRequest.contents,
-      config: llmRequest.config,
-    };
-
-    if (stream) {
-      const streamResult =
-        await this.apiClient.models.generateContentStream(params);
-      const aggregator = new GeminiStreamingResponseAggregator();
-      for await (const response of toClosableAsyncIterable(streamResult)) {
-        yield* aggregator.processResponse(response);
+    try {
+      if (llmRequest.cacheConfig && abortSignal?.aborted) {
+        return;
       }
-      const finalResponse = aggregator.close();
-      if (finalResponse) {
-        yield finalResponse;
+
+      logger.info(
+        `Sending out request, model: ${requestToSend.model ?? this.model}, backend: ${this.apiBackend}, stream: ${stream}`,
+      );
+
+      if (!requestToSend.config) {
+        requestToSend.config = {};
       }
-    } else {
-      const response = await this.apiClient.models.generateContent(params);
-      yield createLlmResponse(response);
+
+      if (requestToSend === llmRequest) {
+        requestToSend.config.httpOptions ??= {};
+        requestToSend.config.httpOptions.headers = mergeTrackingHeaders(
+          requestToSend.config.httpOptions.headers,
+          this.getInstanceTrackingHeaders(),
+        );
+      } else {
+        requestToSend.config.httpOptions = {
+          ...requestToSend.config.httpOptions,
+          headers: mergeTrackingHeaders(
+            requestToSend.config.httpOptions?.headers,
+            this.getInstanceTrackingHeaders(),
+          ),
+        };
+      }
+
+      if (abortSignal) {
+        requestToSend.config.abortSignal = abortSignal;
+      }
+
+      // The SDK resumes generations that the model pauses with a continuation
+      // token, so a paused generation still arrives as one response or stream.
+      const params = {
+        model: requestToSend.model ?? this.model,
+        contents: requestToSend.contents,
+        config: requestToSend.config,
+      };
+
+      if (stream) {
+        const streamResult =
+          await this.apiClient.models.generateContentStream(params);
+        const aggregator = new GeminiStreamingResponseAggregator();
+        let receivedAnyChunk = false;
+        for await (const response of toClosableAsyncIterable(streamResult)) {
+          receivedAnyChunk = true;
+          yield* aggregator.processResponse(response);
+        }
+        const finalResponse =
+          aggregator.close() ??
+          (receivedAnyChunk && cacheMetadata && cacheManager
+            ? {partial: false}
+            : undefined);
+        if (finalResponse) {
+          if (cacheMetadata && cacheManager) {
+            cacheManager.populateCacheMetadataInResponse(
+              finalResponse,
+              cacheMetadata,
+            );
+            cacheMetadataYielded = true;
+          }
+          yield finalResponse;
+        }
+      } else {
+        const response = await this.apiClient.models.generateContent(params);
+        const llmResponse = createLlmResponse(response);
+        if (cacheMetadata && cacheManager) {
+          cacheManager.populateCacheMetadataInResponse(
+            llmResponse,
+            cacheMetadata,
+          );
+          cacheMetadataYielded = true;
+        }
+        yield llmResponse;
+      }
+    } finally {
+      if (!cacheMetadataYielded && createdCacheName && cacheManager) {
+        await cacheManager.cleanupCache(createdCacheName);
+      }
     }
   }
 

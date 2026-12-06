@@ -13,7 +13,10 @@ import {
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
-import {AdkWebServerClient} from '../../src/conformance/adk_web_server_client.js';
+import {
+  AdkWebServerClient,
+  type RunAgentConformanceOptions,
+} from '../../src/conformance/adk_web_server_client.js';
 
 function createSseStream(chunks: ReadonlyArray<string | Uint8Array>): {
   stream: ReadableStream<Uint8Array>;
@@ -631,6 +634,161 @@ describe('AdkWebServerClient', () => {
           })
           .next(),
       ).rejects.toThrow('Request failed with status 404: Session missing');
+    });
+
+    it('injects _adk_recordings_config in record mode without mutating request', async () => {
+      const client = new AdkWebServerClient();
+      const {stream} = createSseStream([]);
+      fetchMock.mockResolvedValue(new Response(stream, {status: 200}));
+
+      const callerStateDelta = {customKey: 'kept'};
+      const request = {
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'testSession',
+        newMessage: 'Hello',
+        streaming: false,
+        stateDelta: callerStateDelta,
+      };
+
+      const result = await client
+        .runAgent(request, {
+          mode: 'record',
+          testCaseDir: '/cases/core/sample01',
+          userMessageIndex: 0,
+        })
+        .next();
+      expect(result.done).toBe(true);
+      expect(callerStateDelta).toEqual({customKey: 'kept'});
+      expect(request.stateDelta).toBe(callerStateDelta);
+
+      const sentInit = fetchMock.mock.calls[0]?.[1];
+      const sentBody = JSON.parse(String(sentInit?.body)) as {
+        stateDelta?: Record<string, unknown>;
+      };
+      expect(sentBody.stateDelta).toEqual({
+        customKey: 'kept',
+        _adk_recordings_config: {
+          dir: '/cases/core/sample01',
+          user_message_index: 0,
+          streaming_mode: 'none',
+        },
+      });
+    });
+
+    it('injects _adk_replay_config with sse streaming_mode in replay mode', async () => {
+      const client = new AdkWebServerClient();
+      const {stream} = createSseStream([]);
+      fetchMock.mockResolvedValue(new Response(stream, {status: 200}));
+
+      const request = {
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'testSession',
+        newMessage: 'Hello',
+        streaming: true,
+      };
+
+      const result = await client
+        .runAgent(request, {
+          mode: 'replay',
+          testCaseDir: '/cases/core/sample02',
+          userMessageIndex: 2,
+        })
+        .next();
+      expect(result.done).toBe(true);
+      expect(request).not.toHaveProperty('stateDelta');
+
+      const sentInit = fetchMock.mock.calls[0]?.[1];
+      const sentBody = JSON.parse(String(sentInit?.body)) as {
+        stateDelta?: Record<string, unknown>;
+      };
+      expect(sentBody.stateDelta).toEqual({
+        _adk_replay_config: {
+          dir: '/cases/core/sample02',
+          user_message_index: 2,
+          streaming_mode: 'sse',
+        },
+      });
+    });
+
+    it.each<{label: string; options: RunAgentConformanceOptions}>([
+      {
+        label: 'missing testCaseDir',
+        options: {mode: 'record', userMessageIndex: 0},
+      },
+      {
+        label: 'whitespace testCaseDir',
+        options: {mode: 'record', testCaseDir: '   ', userMessageIndex: 0},
+      },
+      {
+        label: 'missing userMessageIndex',
+        options: {mode: 'replay', testCaseDir: '/cases/a'},
+      },
+      {
+        label: 'negative userMessageIndex',
+        options: {
+          mode: 'replay',
+          testCaseDir: '/cases/a',
+          userMessageIndex: -1,
+        },
+      },
+      {
+        label: 'non-integer userMessageIndex',
+        options: {
+          mode: 'replay',
+          testCaseDir: '/cases/a',
+          userMessageIndex: 1.5,
+        },
+      },
+      {
+        label: 'NaN userMessageIndex',
+        options: {
+          mode: 'replay',
+          testCaseDir: '/cases/a',
+          userMessageIndex: Number.NaN,
+        },
+      },
+    ])(
+      'rejects conformance options with $label before calling fetch',
+      async ({options}) => {
+        const client = new AdkWebServerClient();
+        await expect(
+          client
+            .runAgent(
+              {
+                appName: 'testApp',
+                userId: 'testUser',
+                sessionId: 'testSession',
+                newMessage: 'Hi',
+              },
+              options,
+            )
+            .next(),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects unsupported conformance mode before calling fetch', async () => {
+      const client = new AdkWebServerClient();
+      const invalidOptions = {
+        mode: 'invalid',
+        testCaseDir: '/cases/a',
+        userMessageIndex: 0,
+      };
+      await expect(
+        Reflect.apply(client.runAgent, client, [
+          {
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'testSession',
+            newMessage: 'Hi',
+          },
+          invalidOptions,
+        ]).next(),
+      ).rejects.toThrow(/Unsupported conformance mode/);
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {ContextCacheConfig} from '../agents/context_cache_config.js';
 import {App} from '../apps/app.js';
 import {ResumabilityConfig} from '../apps/resumability_config.js';
 import {InMemoryArtifactService} from '../artifacts/in_memory_artifact_service.js';
@@ -43,6 +44,7 @@ export class InMemoryRunner extends Runner {
    * @param params.appName The application name. Defaults to `app.name` when
    *     `app` is provided, or `'InMemoryRunner'` otherwise.
    * @param params.plugins An optional list of plugins.
+   * @param params.contextCacheConfig An optional context cache configuration.
    * @param params.resumabilityConfig An optional resumability configuration.
    */
   constructor(params: {
@@ -50,9 +52,17 @@ export class InMemoryRunner extends Runner {
     agent?: RunnableRoot;
     appName?: string;
     plugins?: BasePlugin[];
+    contextCacheConfig?: ContextCacheConfig;
     resumabilityConfig?: ResumabilityConfig;
   }) {
-    const {agent, appName, plugins = [], app, resumabilityConfig} = params;
+    const {
+      agent,
+      appName,
+      plugins = [],
+      app,
+      contextCacheConfig,
+      resumabilityConfig,
+    } = params;
 
     super({
       app,
@@ -62,6 +72,7 @@ export class InMemoryRunner extends Runner {
       artifactService: new InMemoryArtifactService(),
       sessionService: new InMemorySessionService(),
       memoryService: new InMemoryMemoryService(),
+      contextCacheConfig: app?.contextCacheConfig ?? contextCacheConfig,
       resumabilityConfig: app?.resumabilityConfig ?? resumabilityConfig,
     });
   }

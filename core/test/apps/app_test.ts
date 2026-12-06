@@ -6,6 +6,10 @@
 
 import {describe, expect, it} from 'vitest';
 import {BaseAgent} from '../../src/agents/base_agent.js';
+import {
+  type ContextCacheConfig,
+  createContextCacheConfig,
+} from '../../src/agents/context_cache_config.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {App, isApp, validateAppName} from '../../src/apps/app.js';
 import {createResumabilityConfig} from '../../src/apps/resumability_config.js';
@@ -125,4 +129,140 @@ describe('App', () => {
     expect(app.resumabilityConfig).toBe(resumabilityConfig);
     expect(app.resumabilityConfig?.isResumable).toBe(true);
   });
+
+  it('defaults contextCacheConfig to undefined when omitted or explicitly undefined', () => {
+    const rootAgent = new DummyAgent('rootAgent');
+
+    const omittedApp = new App({
+      name: 'noCacheApp',
+      rootAgent,
+    });
+    expect(omittedApp.contextCacheConfig).toBeUndefined();
+
+    const explicitUndefinedApp = new App({
+      name: 'explicitUndefinedCacheApp',
+      rootAgent,
+      contextCacheConfig: undefined,
+    });
+    expect(explicitUndefinedApp.contextCacheConfig).toBeUndefined();
+  });
+
+  it('preserves contextCacheConfig passed to App', () => {
+    const rootAgent = new DummyAgent('rootAgent');
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 15,
+      ttlSeconds: 3600,
+      minTokens: 1024,
+    });
+
+    const app = new App({
+      name: 'cachedApp',
+      rootAgent,
+      contextCacheConfig,
+    });
+
+    expect(app.contextCacheConfig).toBe(contextCacheConfig);
+    expect(app.contextCacheConfig?.cacheIntervals).toBe(15);
+    expect(app.contextCacheConfig?.ttlSeconds).toBe(3600);
+    expect(app.contextCacheConfig?.minTokens).toBe(1024);
+  });
+
+  it('preserves default values from createContextCacheConfig', () => {
+    const rootAgent = new DummyAgent('rootAgent');
+    const contextCacheConfig = createContextCacheConfig();
+
+    const app = new App({
+      name: 'defaultCacheApp',
+      rootAgent,
+      contextCacheConfig,
+    });
+
+    expect(app.contextCacheConfig?.cacheIntervals).toBe(10);
+    expect(app.contextCacheConfig?.ttlSeconds).toBe(1800);
+    expect(app.contextCacheConfig?.minTokens).toBe(0);
+  });
+
+  it('creates an App with rootAgent, plugins, contextCacheConfig, and resumabilityConfig together', () => {
+    const rootAgent = new DummyAgent('rootAgent');
+    const plugin = new DummyPlugin('auditPlugin');
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 20,
+      ttlSeconds: 7200,
+      minTokens: 2048,
+    });
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+
+    const app = new App({
+      name: 'fullApp',
+      rootAgent,
+      plugins: [plugin],
+      contextCacheConfig,
+      resumabilityConfig,
+    });
+
+    expect(app.name).toBe('fullApp');
+    expect(app.rootAgent).toBe(rootAgent);
+    expect(app.plugins).toEqual([plugin]);
+    expect(app.contextCacheConfig).toBe(contextCacheConfig);
+    expect(app.resumabilityConfig).toBe(resumabilityConfig);
+    expect(app.resumabilityConfig?.isResumable).toBe(true);
+  });
+
+  it('preserves default resumabilityConfig values and treats resumabilityConfig as optional', () => {
+    const rootAgent = new DummyAgent('rootAgent');
+
+    const defaultResumableApp = new App({
+      name: 'defaultResumableApp',
+      rootAgent,
+      resumabilityConfig: createResumabilityConfig(),
+    });
+    expect(defaultResumableApp.resumabilityConfig).toBeDefined();
+    expect(defaultResumableApp.resumabilityConfig?.isResumable).toBe(false);
+
+    const omittedApp = new App({
+      name: 'noResumableApp',
+      rootAgent,
+    });
+    expect(omittedApp.resumabilityConfig).toBeUndefined();
+
+    const explicitUndefinedApp = new App({
+      name: 'explicitUndefinedResumableApp',
+      rootAgent,
+      resumabilityConfig: undefined,
+    });
+    expect(explicitUndefinedApp.resumabilityConfig).toBeUndefined();
+  });
+
+  it.each<{label: string; config: ContextCacheConfig}>([
+    {
+      label: 'zero cacheIntervals',
+      config: {cacheIntervals: 0, ttlSeconds: 1800, minTokens: 0},
+    },
+    {
+      label: 'negative ttlSeconds',
+      config: {cacheIntervals: 10, ttlSeconds: -1, minTokens: 0},
+    },
+    {
+      label: 'fractional minTokens',
+      config: {cacheIntervals: 10, ttlSeconds: 1800, minTokens: 1.5},
+    },
+    {
+      label: 'NaN cacheIntervals',
+      config: {cacheIntervals: Number.NaN, ttlSeconds: 1800, minTokens: 0},
+    },
+  ])(
+    'throws RangeError when plain-object contextCacheConfig has $label',
+    ({config}) => {
+      const rootAgent = new DummyAgent('rootAgent');
+
+      expect(
+        () =>
+          new App({
+            name: 'invalidCacheApp',
+            rootAgent,
+            contextCacheConfig: config,
+          }),
+      ).toThrow(RangeError);
+    },
+  );
 });

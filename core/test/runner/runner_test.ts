@@ -7,9 +7,13 @@
 import {
   App,
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
   BasePlugin,
   BaseTool,
   BaseToolset,
+  type ContextCacheConfig,
+  createContextCacheConfig,
   createEvent,
   createResumabilityConfig,
   determineAgentForResumption,
@@ -24,6 +28,8 @@ import {
   isRoutableLlmAgent,
   LiveRequestQueue,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
   node,
   ParallelWorker,
   RESTORED_EVENT_KEY,
@@ -3504,5 +3510,746 @@ describe('Runner async generator cleanup', () => {
     ).rejects.toThrow('onEventCallback boom');
 
     expect(stepFinalized).toBe(true);
+  });
+
+  it('forwards resumabilityConfig to InvocationContext in runAsync and runLive', async () => {
+    const seenContexts: InvocationContext[] = [];
+    class ContextCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        seenContexts.push(context);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async-ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        seenContexts.push(context);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live-ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new ContextCapturingAgent({name: 'capturer'}),
+      sessionService,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-resumable-prop',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hi'}]},
+    })) {
+      // Consume async events.
+    }
+
+    const liveQueue = new LiveRequestQueue();
+    liveQueue.close();
+    for await (const _ of runner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: liveQueue,
+    })) {
+      // Consume live events.
+    }
+
+    expect(seenContexts).toHaveLength(2);
+    expect(seenContexts[0].isResumable).toBe(true);
+    expect(seenContexts[0].resumabilityConfig).toEqual({isResumable: true});
+    expect(seenContexts[1].isResumable).toBe(true);
+    expect(seenContexts[1].resumabilityConfig).toEqual({isResumable: true});
+  });
+});
+
+class CacheCapturingLlm extends BaseLlm {
+  readonly seenRequests: LlmRequest[] = [];
+
+  constructor() {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    this.seenRequests.push(llmRequest);
+    yield {
+      content: {
+        role: 'model',
+        parts: [{text: 'cached reply'}],
+      },
+    };
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connection is not used in this test.');
+  }
+}
+
+describe('Runner contextCacheConfig', () => {
+  it('extracts contextCacheConfig from App', () => {
+    const sessionService = new InMemorySessionService();
+    const artifactService = new InMemoryArtifactService();
+    const rootAgent = new MockLlmAgent('rootAgent');
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 15,
+      ttlSeconds: 3600,
+      minTokens: 1024,
+    });
+    const app = new App({
+      name: 'cacheApp',
+      rootAgent,
+      contextCacheConfig,
+    });
+
+    const runner = new Runner({
+      app,
+      sessionService,
+      artifactService,
+    });
+
+    expect(runner.contextCacheConfig).toBe(contextCacheConfig);
+    expect(runner.contextCacheConfig?.cacheIntervals).toBe(15);
+    expect(runner.contextCacheConfig?.ttlSeconds).toBe(3600);
+    expect(runner.contextCacheConfig?.minTokens).toBe(1024);
+  });
+
+  it('leaves contextCacheConfig undefined when App omits it or sets it to undefined', () => {
+    const sessionService = new InMemorySessionService();
+    const rootAgent = new MockLlmAgent('rootAgent');
+
+    const omittedApp = new App({
+      name: 'omittedCacheApp',
+      rootAgent,
+    });
+    const omittedRunner = new Runner({
+      app: omittedApp,
+      sessionService,
+    });
+    expect(omittedRunner.contextCacheConfig).toBeUndefined();
+
+    const explicitUndefinedApp = new App({
+      name: 'explicitUndefinedCacheApp',
+      rootAgent,
+      contextCacheConfig: undefined,
+    });
+    const explicitUndefinedRunner = new Runner({
+      app: explicitUndefinedApp,
+      sessionService,
+    });
+    expect(explicitUndefinedRunner.contextCacheConfig).toBeUndefined();
+  });
+
+  it('leaves contextCacheConfig undefined when constructed without App or contextCacheConfig', () => {
+    const runner = new Runner({
+      appName: 'plainApp',
+      agent: new MockLlmAgent('rootAgent'),
+      sessionService: new InMemorySessionService(),
+    });
+
+    expect(runner.contextCacheConfig).toBeUndefined();
+  });
+
+  it('accepts contextCacheConfig directly on RunnerConfig', () => {
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 12,
+      ttlSeconds: 2400,
+      minTokens: 512,
+    });
+    const runner = new Runner({
+      appName: 'directCacheApp',
+      agent: new MockLlmAgent('rootAgent'),
+      sessionService: new InMemorySessionService(),
+      contextCacheConfig,
+    });
+
+    expect(runner.contextCacheConfig).toBe(contextCacheConfig);
+  });
+
+  it('prefers app.contextCacheConfig over RunnerConfig.contextCacheConfig', () => {
+    const appCacheConfig = createContextCacheConfig({
+      cacheIntervals: 20,
+      ttlSeconds: 7200,
+      minTokens: 2048,
+    });
+    const runnerCacheConfig = createContextCacheConfig({
+      cacheIntervals: 5,
+      ttlSeconds: 600,
+      minTokens: 256,
+    });
+    const app = new App({
+      name: 'precedenceApp',
+      rootAgent: new MockLlmAgent('rootAgent'),
+      contextCacheConfig: appCacheConfig,
+    });
+
+    const runner = new Runner({
+      app,
+      sessionService: new InMemorySessionService(),
+      contextCacheConfig: runnerCacheConfig,
+    });
+
+    expect(runner.contextCacheConfig).toBe(appCacheConfig);
+  });
+
+  it('forwards contextCacheConfig to InvocationContext in runAsync and runLive', async () => {
+    const seenConfigs: Array<ContextCacheConfig | undefined> = [];
+    class ContextCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        seenConfigs.push(context.contextCacheConfig);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async-ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        seenConfigs.push(context.contextCacheConfig);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live-ok'}]},
+        });
+      }
+    }
+
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 20,
+      ttlSeconds: 7200,
+      minTokens: 2048,
+    });
+    const app = new App({
+      name: 'forwardingApp',
+      rootAgent: new ContextCapturingAgent({name: 'capturerAgent'}),
+      contextCacheConfig,
+    });
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      app,
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'forwardingApp',
+      userId: 'user-1',
+      sessionId: 'session-cache-prop',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // Consume async events.
+    }
+
+    const liveQueue = new LiveRequestQueue();
+    liveQueue.close();
+    for await (const _ of runner.runLive({
+      userId: 'user-1',
+      sessionId: session.id,
+      liveRequestQueue: liveQueue,
+    })) {
+      // Consume live events.
+    }
+
+    expect(seenConfigs).toEqual([contextCacheConfig, contextCacheConfig]);
+    expect(seenConfigs[0]?.cacheIntervals).toBe(20);
+    expect(seenConfigs[1]?.cacheIntervals).toBe(20);
+  });
+
+  it('propagates contextCacheConfig through LlmAgent to LlmRequest.cacheConfig', async () => {
+    const mockLlm = new CacheCapturingLlm();
+    const agent = new LlmAgent({
+      name: 'cachedLlmAgent',
+      model: mockLlm,
+      instruction: 'Answer concisely.',
+    });
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 15,
+      ttlSeconds: 3600,
+      minTokens: 1024,
+    });
+    const app = new App({
+      name: 'endToEndCacheApp',
+      rootAgent: agent,
+      contextCacheConfig,
+    });
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      app,
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'endToEndCacheApp',
+      userId: 'user-1',
+      sessionId: 'session-e2e-cache',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(mockLlm.seenRequests).toHaveLength(1);
+    expect(mockLlm.seenRequests[0]?.cacheConfig).toBe(contextCacheConfig);
+  });
+
+  it('extracts appName, agent, contextCacheConfig, resumabilityConfig, and plugins together from App', () => {
+    const rootAgent = new MockLlmAgent('combinedAgent');
+    const contextCacheConfig = createContextCacheConfig({cacheIntervals: 25});
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const plugin = new (class extends BasePlugin {
+      constructor() {
+        super('appAuditPlugin');
+      }
+    })();
+    const app = new App({
+      name: 'combinedApp',
+      rootAgent,
+      plugins: [plugin],
+      contextCacheConfig,
+      resumabilityConfig,
+    });
+
+    const runner = new Runner({
+      app,
+      sessionService: new InMemorySessionService(),
+    });
+
+    expect(runner.appName).toBe('combinedApp');
+    expect(runner.agent).toBe(rootAgent);
+    expect(runner.contextCacheConfig).toBe(contextCacheConfig);
+    expect(runner.contextCacheConfig?.cacheIntervals).toBe(25);
+    expect(runner.resumabilityConfig).toBe(resumabilityConfig);
+    expect(runner.pluginManager.getPlugin('appAuditPlugin')).toBe(plugin);
+  });
+
+  it('preserves production-like contextCacheConfig values', () => {
+    const productionCacheConfig = createContextCacheConfig({
+      cacheIntervals: 30,
+      ttlSeconds: 14400,
+      minTokens: 4096,
+    });
+    const app = new App({
+      name: 'productionApp',
+      rootAgent: new MockLlmAgent('productionAgent'),
+      contextCacheConfig: productionCacheConfig,
+    });
+
+    const runner = new Runner({
+      app,
+      sessionService: new InMemorySessionService(),
+    });
+
+    expect(runner.contextCacheConfig).toEqual({
+      cacheIntervals: 30,
+      ttlSeconds: 14400,
+      minTokens: 4096,
+    });
+  });
+
+  it.each<{label: string; config: ContextCacheConfig}>([
+    {
+      label: 'zero cacheIntervals',
+      config: {cacheIntervals: 0, ttlSeconds: 1800, minTokens: 0},
+    },
+    {
+      label: 'negative ttlSeconds',
+      config: {cacheIntervals: 10, ttlSeconds: -1, minTokens: 0},
+    },
+    {
+      label: 'fractional minTokens',
+      config: {cacheIntervals: 10, ttlSeconds: 1800, minTokens: 1.5},
+    },
+    {
+      label: 'NaN cacheIntervals',
+      config: {cacheIntervals: Number.NaN, ttlSeconds: 1800, minTokens: 0},
+    },
+  ])(
+    'throws RangeError when plain-object contextCacheConfig has $label',
+    ({config}) => {
+      expect(
+        () =>
+          new Runner({
+            appName: 'invalidCacheRunnerApp',
+            agent: new MockLlmAgent('rootAgent'),
+            sessionService: new InMemorySessionService(),
+            contextCacheConfig: config,
+          }),
+      ).toThrow(RangeError);
+    },
+  );
+});
+
+describe('Runner inbound message role normalization', () => {
+  it('normalizes a frozen message with omitted role without mutating the caller object', async () => {
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'roleNormApp',
+      agent: new MockLlmAgent('roleNormAgent'),
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'roleNormApp',
+      userId: 'user-1',
+      sessionId: 'session-frozen-role',
+    });
+
+    const frozenParts = [{text: 'Hello from frozen message'}];
+    Object.freeze(frozenParts);
+    const frozenMessage: Content = Object.freeze({
+      parts: frozenParts,
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: frozenMessage,
+    })) {
+      // Consume events.
+    }
+
+    expect(frozenMessage.role).toBeUndefined();
+    const updatedSession = await sessionService.getSession({
+      appName: 'roleNormApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(updatedSession?.events[0]?.author).toBe('user');
+    expect(updatedSession?.events[0]?.content?.role).toBe('user');
+  });
+
+  it('normalizes a message with a non-user role without mutating the caller object', async () => {
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'roleNormApp',
+      agent: new MockLlmAgent('roleNormAgent'),
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'roleNormApp',
+      userId: 'user-1',
+      sessionId: 'session-model-role',
+    });
+
+    const callerMessage: Content = {
+      role: 'model',
+      parts: [{text: 'Inbound message with model role'}],
+    };
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: callerMessage,
+    })) {
+      // Consume events.
+    }
+
+    expect(callerMessage.role).toBe('model');
+    const updatedSession = await sessionService.getSession({
+      appName: 'roleNormApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(updatedSession?.events[0]?.author).toBe('user');
+    expect(updatedSession?.events[0]?.content?.role).toBe('user');
+  });
+});
+
+describe('Runner saveInputBlobsAsArtifacts deprecation warning', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('logs a deprecation warning when artifactService is configured and saveInputBlobsAsArtifacts is true', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const artifactService = new InMemoryArtifactService();
+    const runner = new Runner({
+      appName: 'deprecationApp',
+      agent: new MockLlmAgent('deprecationAgent'),
+      sessionService,
+      artifactService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'deprecationApp',
+      userId: 'user-1',
+      sessionId: 'session-warn-enabled',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+      runConfig: {saveInputBlobsAsArtifacts: true},
+    })) {
+      // Consume events.
+    }
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('SaveFilesAsArtifactsPlugin'),
+    );
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('saveInputBlobsAsArtifacts'),
+    );
+  });
+
+  it('does not log a deprecation warning when artifactService is omitted', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'deprecationApp',
+      agent: new MockLlmAgent('deprecationAgent'),
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'deprecationApp',
+      userId: 'user-1',
+      sessionId: 'session-warn-no-service',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+      runConfig: {saveInputBlobsAsArtifacts: true},
+    })) {
+      // Consume events.
+    }
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not log a deprecation warning when saveInputBlobsAsArtifacts is false', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const artifactService = new InMemoryArtifactService();
+    const runner = new Runner({
+      appName: 'deprecationApp',
+      agent: new MockLlmAgent('deprecationAgent'),
+      sessionService,
+      artifactService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'deprecationApp',
+      userId: 'user-1',
+      sessionId: 'session-warn-disabled',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+      runConfig: {saveInputBlobsAsArtifacts: false},
+    })) {
+      // Consume events.
+    }
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('logs the deprecation warning at most once per runner instance', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const artifactService = new InMemoryArtifactService();
+    const firstRunner = new Runner({
+      appName: 'deprecationApp',
+      agent: new MockLlmAgent('deprecationAgent'),
+      sessionService,
+      artifactService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'deprecationApp',
+      userId: 'user-1',
+      sessionId: 'session-warn-once',
+    });
+
+    for (let i = 0; i < 2; i++) {
+      for await (const _ of firstRunner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: `Hello ${i}`}]},
+        runConfig: {saveInputBlobsAsArtifacts: true},
+      })) {
+        // Consume events.
+      }
+    }
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+
+    const secondRunner = new Runner({
+      appName: 'deprecationApp',
+      agent: new MockLlmAgent('deprecationAgent'),
+      sessionService,
+      artifactService,
+    });
+    for await (const _ of secondRunner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Hello from second runner'}]},
+      runConfig: {saveInputBlobsAsArtifacts: true},
+    })) {
+      // Consume events.
+    }
+
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Runner AsyncDisposable cleanup', () => {
+  it('closes reachable toolsets when disposed via Symbol.asyncDispose and await using', async () => {
+    const directToolset = new MockCleanupToolset();
+    const directRunner = new Runner({
+      appName: 'disposableApp',
+      agent: new LlmAgent({
+        name: 'directDisposeAgent',
+        model: 'gemini-flash-latest',
+        tools: [directToolset],
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    await directRunner[Symbol.asyncDispose]();
+    expect(directToolset.closeSpy).toHaveBeenCalledTimes(1);
+
+    const scopedToolset = new MockCleanupToolset();
+    {
+      await using scopedRunner = new Runner({
+        appName: 'disposableApp',
+        agent: new LlmAgent({
+          name: 'scopedDisposeAgent',
+          model: 'gemini-flash-latest',
+          tools: [scopedToolset],
+        }),
+        sessionService: new InMemorySessionService(),
+      });
+      const disposable: AsyncDisposable = scopedRunner;
+      expect(disposable).toBe(scopedRunner);
+      expect(scopedToolset.closeSpy).not.toHaveBeenCalled();
+    }
+
+    expect(scopedToolset.closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes reachable toolsets when disposed via Symbol.for("Symbol.asyncDispose")', async () => {
+    const toolset = new MockCleanupToolset();
+    const runner = new Runner({
+      appName: 'fallbackDisposableApp',
+      agent: new LlmAgent({
+        name: 'fallbackDisposeAgent',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    const disposer: unknown = Reflect.get(
+      runner,
+      Symbol.for('Symbol.asyncDispose'),
+    );
+    expect(typeof disposer).toBe('function');
+    if (typeof disposer === 'function') {
+      await disposer.call(runner);
+    }
+
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('defines Symbol.asyncDispose on Runner.prototype so subclasses can override and delegate to super', async () => {
+    const toolset = new MockCleanupToolset();
+    const order: string[] = [];
+
+    class CustomRunner extends Runner {
+      override async [Symbol.asyncDispose](): Promise<void> {
+        order.push('subclass');
+        await super[Symbol.asyncDispose]();
+      }
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(
+      Runner.prototype,
+      Symbol.asyncDispose,
+    );
+    expect(descriptor?.writable).toBe(true);
+    expect(descriptor?.configurable).toBe(true);
+    expect(descriptor?.enumerable).toBe(false);
+
+    {
+      await using runner = new CustomRunner({
+        appName: 'subclassDisposableApp',
+        agent: new LlmAgent({
+          name: 'subclassDisposeAgent',
+          model: 'gemini-flash-latest',
+          tools: [toolset],
+        }),
+        sessionService: new InMemorySessionService(),
+      });
+      expect(Object.hasOwn(runner, Symbol.asyncDispose)).toBe(false);
+      expect(Object.hasOwn(runner, Symbol.for('Symbol.asyncDispose'))).toBe(
+        false,
+      );
+    }
+
+    expect(order).toEqual(['subclass']);
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves subclass overrides when disposed via Symbol.for("Symbol.asyncDispose")', async () => {
+    const toolset = new MockCleanupToolset();
+    const order: string[] = [];
+
+    class CustomRunner extends Runner {
+      override async [Symbol.asyncDispose](): Promise<void> {
+        order.push('subclass');
+        await super[Symbol.asyncDispose]();
+      }
+    }
+
+    const runner = new CustomRunner({
+      appName: 'fallbackSubclassDisposableApp',
+      agent: new LlmAgent({
+        name: 'fallbackSubclassDisposeAgent',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    const disposer: unknown = Reflect.get(
+      runner,
+      Symbol.for('Symbol.asyncDispose'),
+    );
+    expect(typeof disposer).toBe('function');
+    if (typeof disposer === 'function') {
+      await disposer.call(runner);
+    }
+
+    expect(order).toEqual(['subclass']);
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
   });
 });
