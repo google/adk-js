@@ -14,6 +14,8 @@ import {
   Session,
   createEvent,
   createEventActions,
+  createLoopAgentState,
+  createResumabilityConfig,
   createSession,
   isLoopAgent,
 } from '@google/adk';
@@ -766,4 +768,76 @@ describe('LoopAgent stream cleanup and abort handling', () => {
       expect(events).toHaveLength(0);
     },
   );
+
+  it('creates LoopAgentState with default values and pauses mid-iteration on unresolved long-running call', async () => {
+    expect(createLoopAgentState()).toEqual({
+      currentSubAgent: '',
+      timesLooped: 0,
+    });
+    expect(createLoopAgentState({currentSubAgent: 'step1'})).toEqual({
+      currentSubAgent: 'step1',
+      timesLooped: 0,
+    });
+    expect(
+      createLoopAgentState({currentSubAgent: 'step2', timesLooped: 3}),
+    ).toEqual({
+      currentSubAgent: 'step2',
+      timesLooped: 3,
+    });
+
+    let secondSubRan = false;
+    const sub1 = new MockSubAgent({name: 'loopSub1'}, [
+      createEvent({
+        author: 'loopSub1',
+        longRunningToolIds: ['lro-loop-1'],
+        content: {
+          role: 'model',
+          parts: [
+            {functionCall: {id: 'lro-loop-1', name: 'waitHuman', args: {}}},
+          ],
+        },
+      }),
+    ]);
+    const sub2 = new (class extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        secondSubRan = true;
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'sub2'}]},
+        });
+      }
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    })({name: 'loopSub2'});
+
+    const loopAgent = new LoopAgent({
+      name: 'resumableLoop',
+      maxIterations: 3,
+      subAgents: [sub1, sub2],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-loop-pause',
+      agent: loopAgent,
+      session: createSession({id: 'sess-loop-pause', appName: 'test-app'}),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of loopAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(events[0].author).toBe('loopSub1');
+    expect(secondSubRan).toBe(false);
+  });
 });

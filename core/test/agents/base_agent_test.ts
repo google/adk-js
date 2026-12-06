@@ -8,6 +8,7 @@ import {
   AgentTransferLlmRequestProcessor,
   BaseAgent,
   BaseAgentConfig,
+  type BaseAgentState,
   BasePlugin,
   Context,
   Event,
@@ -26,7 +27,9 @@ import {
   SingleAgentCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
+  createBaseAgentState,
   createEvent,
+  createResumabilityConfig,
   createSession,
   isLlmAgent,
   validateAgentName,
@@ -999,8 +1002,9 @@ describe('BaseAgent', () => {
         const events = await collectEvents(agent, parentContext);
 
         expect(loadedText).toBe('stored from before callback');
-        expect(events).toHaveLength(1);
-        expect(events[0].content?.parts?.[0]?.text).toBe(
+        expect(events).toHaveLength(2);
+        expect(events[0].actions.artifactDelta).toEqual({'greeting.txt': 0});
+        expect(events[1].content?.parts?.[0]?.text).toBe(
           'Response from test_agent',
         );
       });
@@ -1820,6 +1824,163 @@ describe('BaseAgent', () => {
       expect(() => validateAgentName('user')).toThrow(
         "Agent name cannot be 'user'. 'user' is reserved for end-user's input.",
       );
+    });
+  });
+
+  describe('agent state helpers and callback event emission', () => {
+    it('creates empty BaseAgentState and loads/emits typed agent state events', async () => {
+      expect(createBaseAgentState()).toEqual({});
+
+      type CounterState = BaseAgentState & {stepCount: number};
+      class StatefulAgent extends BaseAgent {
+        rawLoadedState?: BaseAgentState;
+        loadedState?: CounterState;
+        checkpointEvent?: Event;
+
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          this.rawLoadedState = this.loadAgentState(ctx);
+          this.loadedState = this.loadAgentState<CounterState>(ctx, (raw) => {
+            if (typeof raw['stepCount'] !== 'number') {
+              throw new Error('Expected numeric stepCount');
+            }
+            return {stepCount: raw['stepCount']};
+          });
+          if (!ctx.endOfAgents[this.name]) {
+            ctx.setAgentState(this.name, {agentState: {stepCount: 3}});
+          }
+          this.checkpointEvent = this.createAgentStateEvent(ctx);
+          yield this.checkpointEvent;
+        }
+
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          yield* [];
+        }
+      }
+
+      const agent = new StatefulAgent({name: 'stateful'});
+      const emptyCtx = new InvocationContext({
+        invocationId: 'inv-empty-state',
+        agent,
+        session: createSession({id: 'sess-empty-state', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+      for await (const _ of agent.runAsync(emptyCtx)) {
+        // Consume initial run without prior state.
+      }
+      expect(agent.rawLoadedState).toBeUndefined();
+      expect(agent.loadedState).toBeUndefined();
+
+      const ctx = new InvocationContext({
+        invocationId: 'inv-state',
+        agent,
+        session: createSession({
+          id: 'sess-state',
+          appName: 'test-app',
+          events: [
+            createEvent({
+              invocationId: 'inv-state',
+              author: 'stateful',
+              branch: 'root',
+              actions: {agentState: {stepCount: 2}, endOfAgent: false},
+            }),
+          ],
+        }),
+        branch: 'root',
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        pluginManager: new PluginManager(),
+      });
+      ctx.populateInvocationAgentStates();
+
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(agent.rawLoadedState).toEqual({stepCount: 2});
+      expect(agent.loadedState).toEqual({stepCount: 2});
+      expect(events).toHaveLength(1);
+      expect(events[0].actions.agentState).toEqual({stepCount: 3});
+      expect(events[0].actions.endOfAgent).toBeUndefined();
+
+      // Setting endOfAgent populates actions.endOfAgent = true and clears state.
+      ctx.setAgentState(agent.name, {endOfAgent: true});
+      const completedEvent = await (async () => {
+        for await (const event of agent.runAsync(ctx)) {
+          return event;
+        }
+        return undefined;
+      })();
+      expect(completedEvent?.actions.endOfAgent).toBe(true);
+      expect(completedEvent?.actions.agentState).toBeUndefined();
+
+      // Re-throws parseState errors rather than silently swallowing invalid state.
+      const badCtx = ctx.clone({
+        agentStates: {stateful: {stepCount: 'invalid'}},
+        session: createSession({
+          id: 'sess-bad-state',
+          appName: 'test-app',
+        }),
+      });
+      await expect(async () => {
+        for await (const _ of agent.runAsync(badCtx)) {
+          // Consume events until loadAgentState runs.
+        }
+      }).rejects.toThrow('Expected numeric stepCount');
+    });
+
+    it('emits callback events when beforeAgentCallback or afterAgentCallback sets artifactDelta or other actions without stateDelta', async () => {
+      class QuietAgent extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          yield* [];
+        }
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          yield* [];
+        }
+      }
+
+      const beforeAgent = new QuietAgent({
+        name: 'beforeArtifactAgent',
+        beforeAgentCallback: (ctx: Context) => {
+          ctx.actions.artifactDelta['before.txt'] = 0;
+          return undefined;
+        },
+        afterAgentCallback: (ctx: Context) => {
+          ctx.actions.artifactDelta['after.txt'] = 1;
+          ctx.actions.escalate = true;
+          return undefined;
+        },
+      });
+
+      const ctx = new InvocationContext({
+        invocationId: 'inv-cb-actions',
+        agent: beforeAgent,
+        session: createSession({id: 'sess-cb-actions', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of beforeAgent.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(2);
+      expect(events[0].actions.artifactDelta).toEqual({'before.txt': 0});
+      expect(events[1].actions.artifactDelta).toEqual({'after.txt': 1});
+      expect(events[1].actions.escalate).toBe(true);
     });
   });
 });
