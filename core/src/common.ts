@@ -18,6 +18,8 @@ export type {
   SingleAgentCallback,
 } from './agents/base_agent.js';
 export {Context} from './agents/context.js';
+export {createContextCacheConfig} from './agents/context_cache_config.js';
+export type {ContextCacheConfig} from './agents/context_cache_config.js';
 export {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
@@ -352,6 +354,12 @@ export type {ApigeeLlmParams} from './models/apigee_llm.js';
 export {BaseLlm, isBaseLlm} from './models/base_llm.js';
 export type {BaseLlmConnection} from './models/base_llm_connection.js';
 export {
+  createCacheMetadata,
+  formatCacheMetadata,
+  isCacheExpiringSoon,
+} from './models/cache_metadata.js';
+export type {CacheMetadata} from './models/cache_metadata.js';
+export {
   ChromeBuiltInLlm,
   ChromeModelUnavailableError,
   stripAdkIdentityPreamble,
@@ -370,6 +378,11 @@ export type {
   ChromeModelAvailability,
   ChromePromptOptions,
 } from './models/chrome_prompt_llm.js';
+export {
+  GeminiContextCacheManager,
+  isGeminiContextCacheManager,
+} from './models/gemini_context_cache_manager.js';
+export type {GeminiContextCacheManagerOptions} from './models/gemini_context_cache_manager.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
 export {appendInstructions} from './models/llm_request.js';
