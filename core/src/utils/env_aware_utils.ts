@@ -206,6 +206,43 @@ export function base64DecodeToBytes(data: string): Uint8Array {
   return new Uint8Array(Buffer.from(normalized, 'base64'));
 }
 
+const EQUALS_CODE_UNIT = 0x3d;
+
+function isWhitespaceCodeUnit(code: number): boolean {
+  if (code < 0x80) {
+    return code === 0x20 || (code >= 0x09 && code <= 0x0d);
+  }
+  return (
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
+/**
+ * Returns the number of decoded bytes represented by the given base64 string.
+ * Padding (`=`) and whitespace are ignored.
+ *
+ * @param data The base64-encoded string.
+ * @return The byte length of the decoded payload.
+ */
+export function base64ByteLength(data: string): number {
+  let digits = 0;
+  for (let i = 0; i < data.length; i++) {
+    const code = data.charCodeAt(i);
+    if (code !== EQUALS_CODE_UNIT && !isWhitespaceCodeUnit(code)) {
+      digits++;
+    }
+  }
+  return Math.floor((digits * 3) / 4);
+}
+
 /**
  * Checks if the given string is base64-encoded.
  *

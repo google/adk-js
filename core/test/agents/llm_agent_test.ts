@@ -24,6 +24,7 @@ import {
   createCacheMetadata,
   createContextCacheConfig,
   createEvent,
+  createResumabilityConfig,
   createRunConfig,
   createSession,
   Event,
@@ -43,10 +44,13 @@ import {
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
+  node,
+  type NodeContext,
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  RequestInput,
   RunAsyncToolRequest,
   Runner,
   Session,
@@ -8671,5 +8675,217 @@ describe('LlmAgent context caching and static instructions', () => {
     }));
     expect(customCacheReplaced).toHaveLength(1);
     expect(customCacheReplaced[0]?.cacheMetadata).toEqual(overrideCache);
+  });
+
+  it('pauses on LongRunningFunctionTool even with non-pending payload while continuing on synchronous NodeTool and ignoring partial streaming chunks', async () => {
+    class TwoResponseMockLlm extends BaseLlm {
+      callCount = 0;
+
+      constructor(private readonly responses: LlmResponse[]) {
+        super({model: 'two-response-mock'});
+      }
+
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+        yield this.responses[this.callCount++] ?? {
+          content: {role: 'model', parts: [{text: 'summarized'}]},
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live not used');
+      }
+    }
+
+    // LongRunningFunctionTool returning a non-'pending'-shaped payload still
+    // pauses the invocation under resumability (model is called once).
+    const ackTool = new LongRunningFunctionTool({
+      name: 'submitApprovalTicket',
+      description: 'Submits an approval ticket.',
+      execute: async () => ({ticketId: 'ticket-42', submitted: true}),
+    });
+    const pendingLlm = new TwoResponseMockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-lro-ack',
+                name: 'submitApprovalTicket',
+                args: {},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'unexpected second call'}]},
+      },
+    ]);
+    const pausingAgent = new LlmAgent({
+      name: 'pausingLlmAgent',
+      model: pendingLlm,
+      tools: [ackTool],
+    });
+
+    const pausingEvents: Event[] = [];
+    for await (const event of pausingAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-llm-pause',
+        agent: pausingAgent,
+        session: createSession({id: 'sess-llm-pause', appName: 'test-app'}),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        pluginManager: new PluginManager(),
+      }),
+    )) {
+      pausingEvents.push(event);
+    }
+
+    expect(pendingLlm.callCount).toBe(1);
+    expect(
+      pausingEvents.some((e) => e.longRunningToolIds?.includes('fc-lro-ack')),
+    ).toBe(true);
+
+    // A synchronous NodeTool completes without interrupts and advances to Step 2,
+    // even when preceded by partial SSE function-call chunks lacking IDs.
+    class StreamingNodeToolMockLlm extends BaseLlm {
+      callCount = 0;
+
+      constructor() {
+        super({model: 'streaming-node-mock'});
+      }
+
+      async *generateContentAsync(): AsyncGenerator<LlmResponse, void, void> {
+        this.callCount++;
+        if (this.callCount === 1) {
+          yield {
+            partial: true,
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {name: 'lookupCustomer', args: {id: 'c1'}}},
+              ],
+            },
+          };
+          yield {
+            partial: false,
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {name: 'lookupCustomer', args: {id: 'c1'}}},
+              ],
+            },
+          };
+          return;
+        }
+        yield {
+          partial: false,
+          content: {role: 'model', parts: [{text: 'Step 2 complete'}]},
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live not used');
+      }
+    }
+
+    const syncNode = node(
+      (_ctx: NodeContext, input: {id: string}) => ({tier: `vip-${input.id}`}),
+      {
+        name: 'lookupCustomer',
+        inputSchema: z4.object({id: z4.string()}),
+      },
+    );
+    const streamingLlm = new StreamingNodeToolMockLlm();
+    const syncNodeAgent = new LlmAgent({
+      name: 'syncNodeLlmAgent',
+      model: streamingLlm,
+      tools: [syncNode],
+    });
+    const syncRunner = new Runner({
+      appName: 'test-app',
+      agent: syncNodeAgent,
+      sessionService: new InMemorySessionService(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const syncSession = await syncRunner.sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+    });
+
+    const syncEvents: Event[] = [];
+    for await (const event of syncRunner.runAsync({
+      userId: 'user-1',
+      sessionId: syncSession.id,
+      newMessage: {role: 'user', parts: [{text: 'look up customer'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      syncEvents.push(event);
+    }
+
+    expect(streamingLlm.callCount).toBe(2);
+    expect(syncEvents.at(-1)?.content?.parts?.[0]?.text).toBe(
+      'Step 2 complete',
+    );
+
+    // A NodeTool raising RequestInput pauses after Step 1.
+    const interruptingNode = node(
+      () =>
+        new RequestInput({
+          interruptId: 'int-node-1',
+          message: 'Confirm action?',
+        }),
+      {
+        name: 'confirmAction',
+        inputSchema: z4.object({action: z4.string()}),
+      },
+    );
+    const interruptingLlm = new TwoResponseMockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-node-int',
+                name: 'confirmAction',
+                args: {action: 'deploy'},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'unexpected second call'}]},
+      },
+    ]);
+    const interruptingRunner = new Runner({
+      appName: 'test-app',
+      agent: new LlmAgent({
+        name: 'interruptNodeAgent',
+        model: interruptingLlm,
+        tools: [interruptingNode],
+      }),
+      sessionService: new InMemorySessionService(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const intSession = await interruptingRunner.sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+    });
+
+    const intEvents: Event[] = [];
+    for await (const event of interruptingRunner.runAsync({
+      userId: 'user-1',
+      sessionId: intSession.id,
+      newMessage: {role: 'user', parts: [{text: 'deploy'}]},
+    })) {
+      intEvents.push(event);
+    }
+
+    expect(interruptingLlm.callCount).toBe(1);
+    expect(
+      intEvents.some((e) => e.longRunningToolIds?.includes('int-node-1')),
+    ).toBe(true);
   });
 });
