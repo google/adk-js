@@ -696,6 +696,11 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
           path: '/apps/testApp/users/alice/sessions/sess-1/artifacts',
         },
         {
+          method: 'PATCH',
+          path: '/apps/testApp/users/alice/memory',
+          body: {sessionId: 'sess-1'},
+        },
+        {
           method: 'POST',
           path: '/run',
           body: {
@@ -1613,6 +1618,70 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         expect(idorSessionRes.status).toBe(403);
       },
     );
+
+    it('enforces caller-to-userId authorization on PATCH /apps/:appName/users/:userId/memory before session lookup', async () => {
+      const memoryService = new InMemoryMemoryService();
+      const addSpy = vi.spyOn(memoryService, 'addSessionToMemory');
+      const {server, sessionService} = await startServer({
+        memoryService,
+        authentication: tokenMappedAuthenticator(),
+      });
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'alice',
+        sessionId: 'alice-s1',
+      });
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'bob',
+        sessionId: 'bob-s1',
+      });
+
+      const aliceHeaders = {
+        Authorization: `Bearer ${ALICE_TOKEN}`,
+        'Content-Type': 'application/json',
+      };
+      const serviceHeaders = {
+        Authorization: `Bearer ${SERVICE_TOKEN}`,
+        'Content-Type': 'application/json',
+      };
+
+      const crossUserRes = await fetch(
+        `${server.url}/apps/testApp/users/bob/memory`,
+        {
+          method: 'PATCH',
+          headers: aliceHeaders,
+          body: JSON.stringify({sessionId: 'bob-s1'}),
+        },
+      );
+      expect(crossUserRes.status).toBe(403);
+      expect(await crossUserRes.json()).toEqual({error: 'Forbidden'});
+      expect(getSessionSpy).not.toHaveBeenCalled();
+      expect(addSpy).not.toHaveBeenCalled();
+
+      const ownUserRes = await fetch(
+        `${server.url}/apps/testApp/users/alice/memory`,
+        {
+          method: 'PATCH',
+          headers: aliceHeaders,
+          body: JSON.stringify({sessionId: 'alice-s1'}),
+        },
+      );
+      expect(ownUserRes.status).toBe(200);
+      expect(addSpy).toHaveBeenCalledTimes(1);
+
+      const serviceRes = await fetch(
+        `${server.url}/apps/testApp/users/bob/memory`,
+        {
+          method: 'PATCH',
+          headers: serviceHeaders,
+          body: JSON.stringify({sessionId: 'bob-s1'}),
+        },
+      );
+      expect(serviceRes.status).toBe(200);
+      expect(addSpy).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('enableDevRoutes and telemetry exporter gating', () => {
