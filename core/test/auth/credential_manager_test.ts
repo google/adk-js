@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
 import {
   AuthConfig,
   AuthCredential,
   AuthCredentialTypes,
   AuthScheme,
+  type AuthorizationServerMetadata,
   BaseCredentialExchanger,
   BaseCredentialRefresher,
   BaseCredentialService,
@@ -16,15 +19,24 @@ import {
   CredentialExchangeError,
   CredentialManager,
   ExchangeResult,
+  type ExtendedOAuth2,
   InMemoryCredentialService,
   InvocationContext,
+  OAuth2DiscoveryManager,
   createSession,
   tempInternalStateKey,
 } from '@google/adk';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
 
 vi.mock('node:dns/promises', () => ({
-  lookup: async () => [{address: '93.184.216.34', family: 4}],
+  lookup: lookupMock,
 }));
 
 const AUTHORIZATION_CODE_SCHEME: AuthScheme = {
@@ -186,6 +198,11 @@ class FakeRefresher implements BaseCredentialRefresher {
 }
 
 describe('CredentialManager', () => {
+  beforeEach(() => {
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -1096,6 +1113,681 @@ describe('CredentialManager', () => {
       contextB.eventActions.requestedAuthConfigs['call-b']
         ?.exchangedAuthCredential?.oauth2?.accessToken,
     ).toBeUndefined();
+  });
+
+  describe('OAuth2 endpoint auto-discovery', () => {
+    const discoveredMetadata: AuthorizationServerMetadata = {
+      issuer: 'https://auth.example.com',
+      authorization_endpoint: 'https://auth.example.com/discovered/authorize',
+      token_endpoint: 'https://auth.example.com/discovered/token',
+      scopes_supported: ['read', 'write'],
+    };
+
+    it('throws without calling discovery when OAuth2 endpoints are missing and issuerUrl is absent', async () => {
+      const discoverSpy = vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      );
+      const authScheme: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {read: 'Read access'},
+          },
+        },
+      };
+      const manager = new CredentialManager({
+        credentialKey: 'missing-issuer-cred',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      });
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(discoverSpy).not.toHaveBeenCalled();
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+    });
+
+    it('throws without calling discovery when issuerUrl is empty', async () => {
+      const discoverSpy = vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      );
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: '',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      const manager = new CredentialManager({
+        credentialKey: 'empty-issuer-cred',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      });
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(discoverSpy).not.toHaveBeenCalled();
+    });
+
+    it('throws and leaves empty flow URLs untouched when discovery returns undefined', async () => {
+      const discoverSpy = vi
+        .spyOn(OAuth2DiscoveryManager.prototype, 'discoverAuthServerMetadata')
+        .mockResolvedValue(undefined);
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      const manager = new CredentialManager({
+        credentialKey: 'failed-discovery-cred',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      });
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(discoverSpy).toHaveBeenCalledWith('https://auth.example.com');
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+    });
+
+    it('throws when discovery returns metadata with empty endpoints for configured flows', async () => {
+      const discoverSpy = vi
+        .spyOn(OAuth2DiscoveryManager.prototype, 'discoverAuthServerMetadata')
+        .mockResolvedValue({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: '',
+          token_endpoint: '',
+        });
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      const manager = new CredentialManager({
+        credentialKey: 'empty-metadata-endpoints',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      });
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(discoverSpy).toHaveBeenCalledWith('https://auth.example.com');
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+    });
+
+    it('does not partially mutate flows when discovery returns only one required endpoint and allows a retry to succeed', async () => {
+      const discoverSpy = vi
+        .spyOn(OAuth2DiscoveryManager.prototype, 'discoverAuthServerMetadata')
+        .mockResolvedValueOnce({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://stale.example.com/authorize',
+          token_endpoint: '',
+        })
+        .mockResolvedValueOnce({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: '',
+          token_endpoint: 'https://stale.example.com/token',
+        })
+        .mockResolvedValueOnce(discoveredMetadata);
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      const manager = new CredentialManager({
+        credentialKey: 'partial-empty-metadata-endpoints',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      });
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).resolves.toBeUndefined();
+      expect(discoverSpy).toHaveBeenCalledTimes(3);
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe(
+        discoveredMetadata.authorization_endpoint,
+      );
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe(
+        discoveredMetadata.token_endpoint,
+      );
+    });
+
+    it('succeeds for a single-endpoint flow when discovery leaves the unused endpoint empty', async () => {
+      vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      ).mockResolvedValue({
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: '',
+        token_endpoint: discoveredMetadata.token_endpoint,
+      });
+      const passwordScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          password: {
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+
+      const result = await new CredentialManager({
+        credentialKey: 'single-endpoint-discovery',
+        authScheme: passwordScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+
+      expect(result).toBeUndefined();
+      expect(passwordScheme.flows.password?.tokenUrl).toBe(
+        discoveredMetadata.token_endpoint,
+      );
+    });
+
+    it('populates missing authorizationCode endpoints and feeds them into requestCredential', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValue(
+            new Response(JSON.stringify(discoveredMetadata), {status: 200}),
+          ),
+      );
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {read: 'Read access'},
+          },
+        },
+      };
+      const authConfig: AuthConfig = {
+        credentialKey: 'discovered-auth-code',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      };
+      const context = createToolContext({functionCallId: 'fc-discovered-1'});
+      const manager = new CredentialManager(authConfig);
+
+      const result = await manager.getAuthCredential(context);
+
+      expect(result).toBeUndefined();
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe(
+        discoveredMetadata.authorization_endpoint,
+      );
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe(
+        discoveredMetadata.token_endpoint,
+      );
+
+      await manager.requestCredential(context);
+      const authUri =
+        context.eventActions.requestedAuthConfigs['fc-discovered-1']
+          ?.exchangedAuthCredential?.oauth2?.authUri;
+      expect(authUri).toBeDefined();
+      expect(
+        authUri?.startsWith(discoveredMetadata.authorization_endpoint),
+      ).toBe(true);
+
+      vi.mocked(fetch).mockClear();
+      await expect(manager.getAuthCredential(context)).resolves.toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('populates only the missing authorizationCode endpoint without overwriting a preconfigured URL', async () => {
+      const discoverSpy = vi
+        .spyOn(OAuth2DiscoveryManager.prototype, 'discoverAuthServerMetadata')
+        .mockResolvedValue(discoveredMetadata);
+
+      const missingTokenScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://custom.example.com/authorize',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      await new CredentialManager({
+        credentialKey: 'partial-auth-url',
+        authScheme: missingTokenScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+
+      expect(missingTokenScheme.flows.authorizationCode?.authorizationUrl).toBe(
+        'https://custom.example.com/authorize',
+      );
+      expect(missingTokenScheme.flows.authorizationCode?.tokenUrl).toBe(
+        discoveredMetadata.token_endpoint,
+      );
+
+      const missingAuthUrlScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: 'https://custom.example.com/token',
+            scopes: {},
+          },
+        },
+      };
+      await new CredentialManager({
+        credentialKey: 'partial-token-url',
+        authScheme: missingAuthUrlScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+
+      expect(
+        missingAuthUrlScheme.flows.authorizationCode?.authorizationUrl,
+      ).toBe(discoveredMetadata.authorization_endpoint);
+      expect(missingAuthUrlScheme.flows.authorizationCode?.tokenUrl).toBe(
+        'https://custom.example.com/token',
+      );
+      expect(discoverSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('populates missing endpoints for implicit and password flows', async () => {
+      vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      ).mockResolvedValue(discoveredMetadata);
+
+      const implicitScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          implicit: {
+            authorizationUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      await new CredentialManager({
+        credentialKey: 'implicit-discovery',
+        authScheme: implicitScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+      expect(implicitScheme.flows.implicit?.authorizationUrl).toBe(
+        discoveredMetadata.authorization_endpoint,
+      );
+
+      const passwordScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          password: {
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      await new CredentialManager({
+        credentialKey: 'password-discovery',
+        authScheme: passwordScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+      expect(passwordScheme.flows.password?.tokenUrl).toBe(
+        discoveredMetadata.token_endpoint,
+      );
+    });
+
+    it('populates missing clientCredentials tokenUrl and exchanges tokens at the discovered endpoint', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify(discoveredMetadata), {status: 200}),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              access_token: 'discovered-cc-token',
+              expires_in: 3600,
+            }),
+            {status: 200},
+          ),
+        );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const ccScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          clientCredentials: {
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+      const manager = new CredentialManager({
+        credentialKey: 'cc-discovery',
+        authScheme: ccScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      });
+
+      const credential = await manager.getAuthCredential(createToolContext());
+
+      expect(ccScheme.flows.clientCredentials?.tokenUrl).toBe(
+        discoveredMetadata.token_endpoint,
+      );
+      expect(credential?.oauth2?.accessToken).toBe('discovered-cc-token');
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        2,
+        discoveredMetadata.token_endpoint,
+        expect.objectContaining({method: 'POST'}),
+      );
+    });
+
+    it('skips discovery when an ExtendedOAuth2 scheme already has all flow URLs populated', async () => {
+      const discoverSpy = vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      );
+      const completeScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          implicit: {
+            authorizationUrl: 'https://auth.example.com/authorize',
+            scopes: {},
+          },
+        },
+      };
+
+      const result = await new CredentialManager({
+        credentialKey: 'complete-extended-scheme',
+        authScheme: completeScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+
+      expect(result).toBeUndefined();
+      expect(discoverSpy).not.toHaveBeenCalled();
+    });
+
+    it('treats whitespace-only flow URLs as missing and writes canonicalized discovered URLs', async () => {
+      vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      ).mockResolvedValue({
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: '  https://auth.example.com/authorize  ',
+        token_endpoint: '  https://auth.example.com/token  ',
+      });
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: '  https://auth.example.com  ',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '   ',
+            tokenUrl: '\t ',
+            scopes: {},
+          },
+        },
+      };
+
+      const result = await new CredentialManager({
+        credentialKey: 'whitespace-flow-urls',
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      }).getAuthCredential(createToolContext());
+
+      expect(result).toBeUndefined();
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe(
+        'https://auth.example.com/authorize',
+      );
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe(
+        'https://auth.example.com/token',
+      );
+    });
+
+    it('rejects whitespace-only issuerUrl without calling discovery', async () => {
+      const discoverSpy = vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      );
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: '   ',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+
+      await expect(
+        new CredentialManager({
+          credentialKey: 'whitespace-issuer-url',
+          authScheme,
+          rawAuthCredential: createOAuth2Credential(),
+        }).getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(discoverSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['javascript scheme', 'javascript:alert(1)'],
+      ['data scheme', 'data:text/html,<script>alert(1)</script>'],
+      ['http scheme', 'http://auth.example.com/authorize'],
+      ['IPv4 loopback', 'https://127.0.0.1/authorize'],
+      ['localhost', 'https://localhost/authorize'],
+      ['cloud metadata IP', 'https://169.254.169.254/latest/meta-data'],
+      ['cloud metadata hostname', 'https://metadata.google.internal/authorize'],
+      ['private IP', 'https://10.0.0.5/authorize'],
+    ])(
+      'rejects unsafe discovered authorization_endpoint (%s) without mutating flows',
+      async (_label, unsafeUrl) => {
+        vi.spyOn(
+          OAuth2DiscoveryManager.prototype,
+          'discoverAuthServerMetadata',
+        ).mockResolvedValue({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: unsafeUrl,
+          token_endpoint: 'https://auth.example.com/token',
+        });
+        const authScheme: ExtendedOAuth2 = {
+          type: 'oauth2',
+          issuerUrl: 'https://auth.example.com',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: '',
+              tokenUrl: '',
+              scopes: {},
+            },
+          },
+        };
+
+        await expect(
+          new CredentialManager({
+            credentialKey: 'unsafe-auth-endpoint',
+            authScheme,
+            rawAuthCredential: createOAuth2Credential(),
+          }).getAuthCredential(createToolContext()),
+        ).rejects.toThrow(
+          'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+        );
+        expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+        expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+      },
+    );
+
+    it.each([
+      ['javascript scheme', 'javascript:alert(1)'],
+      ['data scheme', 'data:text/plain,token'],
+      ['http scheme', 'http://auth.example.com/token'],
+      ['IPv4 loopback', 'https://127.0.0.1/token'],
+      ['localhost', 'https://localhost/token'],
+      ['cloud metadata IP', 'https://169.254.169.254/token'],
+      ['cloud metadata hostname', 'https://metadata.google.internal/token'],
+      ['private IP', 'https://10.0.0.5/token'],
+    ])(
+      'rejects unsafe discovered token_endpoint (%s) without mutating flows',
+      async (_label, unsafeUrl) => {
+        vi.spyOn(
+          OAuth2DiscoveryManager.prototype,
+          'discoverAuthServerMetadata',
+        ).mockResolvedValue({
+          issuer: 'https://auth.example.com',
+          authorization_endpoint: 'https://auth.example.com/authorize',
+          token_endpoint: unsafeUrl,
+        });
+        const authScheme: ExtendedOAuth2 = {
+          type: 'oauth2',
+          issuerUrl: 'https://auth.example.com',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: '',
+              tokenUrl: '',
+              scopes: {},
+            },
+          },
+        };
+
+        await expect(
+          new CredentialManager({
+            credentialKey: 'unsafe-token-endpoint',
+            authScheme,
+            rawAuthCredential: createOAuth2Credential(),
+          }).getAuthCredential(createToolContext()),
+        ).rejects.toThrow(
+          'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+        );
+        expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+        expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+      },
+    );
+
+    it('rejects unsafe discovered clientCredentials token_endpoint before token exchange', async () => {
+      vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      ).mockResolvedValue({
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: '',
+        token_endpoint: 'https://169.254.169.254/token',
+      });
+      const ccScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          clientCredentials: {
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+
+      await expect(
+        new CredentialManager({
+          credentialKey: 'unsafe-cc-token-endpoint',
+          authScheme: ccScheme,
+          rawAuthCredential: createOAuth2Credential(),
+        }).getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(ccScheme.flows.clientCredentials?.tokenUrl).toBe('');
+    });
+
+    it('rejects a discovered endpoint hostname that resolves to a private IP without mutating flows', async () => {
+      lookupMock.mockResolvedValueOnce([{address: '10.0.0.5', family: 4}]);
+      vi.spyOn(
+        OAuth2DiscoveryManager.prototype,
+        'discoverAuthServerMetadata',
+      ).mockResolvedValue({
+        issuer: 'https://auth.example.com',
+        authorization_endpoint: 'https://internal.example.com/authorize',
+        token_endpoint: 'https://auth.example.com/token',
+      });
+      const authScheme: ExtendedOAuth2 = {
+        type: 'oauth2',
+        issuerUrl: 'https://auth.example.com',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: '',
+            tokenUrl: '',
+            scopes: {},
+          },
+        },
+      };
+
+      await expect(
+        new CredentialManager({
+          credentialKey: 'private-ip-dns-endpoint',
+          authScheme,
+          rawAuthCredential: createOAuth2Credential(),
+        }).getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        'OAuth scheme info is missing, and auto-discovery has failed to fill them in.',
+      );
+      expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
+      expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+    });
   });
 });
 

@@ -5,8 +5,10 @@
  */
 
 import {
+  createSession,
   McpTool,
   McpToolset,
+  PluginManager,
   MCPTool as PublicDeprecatedMcpTool,
   MCPToolset as PublicDeprecatedMcpToolset,
   type McpToolsetOptions,
@@ -15,7 +17,8 @@ import {
 } from '@google/adk';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {SSEClientTransport} from '@modelcontextprotocol/sdk/client/sse.js';
-import {describe, expect, it, vi} from 'vitest';
+import type {Tool} from '@modelcontextprotocol/sdk/types.js';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {Context} from '../../../src/agents/context.js';
 import {InvocationContext} from '../../../src/agents/invocation_context.js';
 import {ReadonlyContext} from '../../../src/agents/readonly_context.js';
@@ -28,6 +31,7 @@ import {
   MCPToolset,
   MCPToolsetOptions,
 } from '../../../src/tools/mcp/mcp_toolset.js';
+import {logger} from '../../../src/utils/logger.js';
 
 vi.hoisted(() => {
   vi.resetModules();
@@ -747,6 +751,167 @@ describe('MCPToolset', () => {
       expect(tools[0]).toBeInstanceOf(McpTool);
       expect(tools[0]).toBeInstanceOf(PublicDeprecatedMcpTool);
       expect(tools[0].constructor.name).toBe('McpTool');
+    });
+  });
+
+  describe('toolNamePrefix', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('exposes toolNamePrefix, filters on unprefixed names, and preserves rawMcpTool identity', async () => {
+      const statusTool: Tool = {
+        name: 'lookupStatus',
+        description: 'Looks up service status.',
+        inputSchema: {type: 'object', properties: {}},
+      };
+      const incidentsTool: Tool = {
+        name: 'listIncidents',
+        description: 'Lists incidents.',
+        inputSchema: {type: 'object', properties: {}},
+      };
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: noop(),
+          close: noop(),
+          listTools: vi.fn().mockResolvedValue({
+            tools: [statusTool, incidentsTool],
+          }),
+        } as unknown as Client;
+      });
+
+      const toolset = new McpToolset({
+        connectionParams: stdioParams,
+        toolNamePrefix: 'ops',
+        toolFilter: ['lookupStatus'],
+      });
+
+      expect(toolset.toolNamePrefix).toBe('ops');
+
+      const tools = await toolset.getTools();
+
+      expect(tools).toHaveLength(1);
+      const [selectedTool] = tools;
+      expect(selectedTool.name).toBe('lookupStatus');
+      expect(selectedTool).toBeInstanceOf(McpTool);
+      if (selectedTool instanceof McpTool) {
+        expect(selectedTool.rawMcpTool).toBe(statusTool);
+      }
+    });
+
+    it('returns non-mutating prefixed proxies across cold and repeated getToolsWithPrefix calls and calls the unprefixed server tool', async () => {
+      const statusTool: Tool = {
+        name: 'lookupStatus',
+        description: 'Looks up service status.',
+        inputSchema: {
+          type: 'object',
+          properties: {service: {type: 'string'}},
+        },
+      };
+      const incidentsTool: Tool = {
+        name: 'listIncidents',
+        description: 'Lists incidents.',
+        inputSchema: {type: 'object', properties: {}},
+      };
+      const callTool = vi.fn().mockResolvedValue({
+        content: [{type: 'text', text: 'healthy'}],
+      });
+      const mockClientFactory = function () {
+        return {
+          connect: noop(),
+          close: noop(),
+          listTools: vi.fn().mockResolvedValue({
+            tools: [statusTool, incidentsTool],
+          }),
+          callTool,
+        } as unknown as Client;
+      };
+      vi.mocked(Client)
+        .mockImplementationOnce(mockClientFactory)
+        .mockImplementationOnce(mockClientFactory)
+        .mockImplementationOnce(mockClientFactory);
+
+      const toolset = new McpToolset({
+        connectionParams: stdioParams,
+        toolNamePrefix: 'ops',
+      });
+
+      const coldPrefixed = await toolset.getToolsWithPrefix();
+      const repeatedPrefixed = await toolset.getToolsWithPrefix();
+      const unprefixed = await toolset.getTools();
+
+      expect(coldPrefixed.map((tool) => tool.name)).toEqual([
+        'ops_lookupStatus',
+        'ops_listIncidents',
+      ]);
+      expect(coldPrefixed[0]._getDeclaration()?.name).toBe('ops_lookupStatus');
+      expect(coldPrefixed[0]).toBeInstanceOf(McpTool);
+      if (coldPrefixed[0] instanceof McpTool) {
+        expect(coldPrefixed[0].rawMcpTool).toBe(statusTool);
+      }
+      expect(repeatedPrefixed.map((tool) => tool.name)).toEqual([
+        'ops_lookupStatus',
+        'ops_listIncidents',
+      ]);
+      expect(repeatedPrefixed[0]).not.toBe(coldPrefixed[0]);
+      expect(unprefixed.map((tool) => tool.name)).toEqual([
+        'lookupStatus',
+        'listIncidents',
+      ]);
+
+      vi.mocked(Client).mockImplementationOnce(mockClientFactory);
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-prefixed-mcp',
+          session: createSession({
+            id: 'sess-prefixed-mcp',
+            appName: 'app-mcp',
+            userId: 'user-mcp',
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      await coldPrefixed[0].runAsync({
+        args: {service: 'search'},
+        toolContext,
+      });
+
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'lookupStatus', arguments: {service: 'search'}},
+        undefined,
+        {},
+      );
+    });
+
+    it('returns unprefixed tools from getToolsWithPrefix when toolNamePrefix is omitted or empty', async () => {
+      const omitted = new McpToolset({connectionParams: stdioParams});
+      const empty = new McpToolset({
+        connectionParams: stdioParams,
+        toolNamePrefix: '',
+      });
+
+      expect((await omitted.getToolsWithPrefix()).map((t) => t.name)).toEqual([
+        'test-tool',
+        'other-tool',
+      ]);
+      expect((await empty.getToolsWithPrefix()).map((t) => t.name)).toEqual([
+        'test-tool',
+        'other-tool',
+      ]);
+    });
+
+    it('warns when both prefix and toolNamePrefix are configured', () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      new McpToolset({
+        connectionParams: stdioParams,
+        prefix: 'legacy',
+        toolNamePrefix: 'ops',
+      });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        'McpToolset received both prefix and toolNamePrefix; getToolsWithPrefix() will apply toolNamePrefix on top of prefix.',
+      );
     });
   });
 });

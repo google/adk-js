@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  type ContextCacheConfig,
+  validateContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {BasePlugin} from '../plugins/base_plugin.js';
 import {
   asRunnableRoot,
@@ -59,6 +63,10 @@ export interface AppOptions {
    */
   rootAgent: RunnableRoot;
   plugins?: BasePlugin[];
+  /**
+   * Optional context cache configuration applied to all LLM agents in the app.
+   */
+  contextCacheConfig?: ContextCacheConfig;
   resumabilityConfig?: ResumabilityConfig;
 }
 
@@ -79,6 +87,10 @@ export class App {
   readonly name: string;
   readonly rootAgent: RunnableRoot;
   readonly plugins: BasePlugin[];
+  /**
+   * Context cache configuration applied to all LLM agents in the app.
+   */
+  readonly contextCacheConfig?: ContextCacheConfig;
   readonly resumabilityConfig?: ResumabilityConfig;
 
   constructor(options: AppOptions) {
@@ -93,6 +105,9 @@ export class App {
     // Runner does rather than its own narrower set.
     this.rootAgent = asRunnableRoot(options.rootAgent);
     this.plugins = options.plugins ?? [];
+    this.contextCacheConfig = options.contextCacheConfig
+      ? validateContextCacheConfig(options.contextCacheConfig)
+      : undefined;
     this.resumabilityConfig = options.resumabilityConfig;
   }
 }

@@ -103,11 +103,15 @@ configured transport, calls `listTools()`, and closes the discovery session in a
 `finally` block.
 
 **2. Each remote definition becomes an `McpTool`.** `McpToolset` wraps each
-entry from `listTools()` in an `McpTool`. If the toolset was constructed with a
-`prefix`, the wrapper's exposed name becomes `${prefix}_${tool.name}` so two
-MCP servers on the same agent do not collide, while `McpTool` retains the
-unprefixed `originalName` for the wire call. `McpToolset` then applies
-`toolFilter` to the wrapped list before returning it.
+entry from `listTools()` in an `McpTool` and exposes the wrapped `Tool`
+definition on `tool.rawMcpTool`. If the toolset was constructed with
+`toolNamePrefix`, `getTools()` and `toolFilter` keep the unprefixed names and
+`rawMcpTool` keeps the uncloned server `Tool` reference, while
+`BaseToolset.getToolsWithPrefix()` (which `LlmAgent` calls) returns non-mutating
+proxies named `${toolNamePrefix}_${tool.name}`. If the toolset was instead
+constructed with the older `prefix` option, `getTools()` passes a shallow clone
+renamed to `${prefix}_${tool.name}` before applying `toolFilter`. In both cases,
+`McpTool` retains the unprefixed `originalName` for the wire call.
 
 **3. Declarations are translated to Gemini schemas.** When the agent builds its
 `LlmRequest`, each `McpTool` converts `inputSchema` and `outputSchema` into
@@ -136,31 +140,37 @@ manager.
 ### McpToolset
 
 `McpToolset` takes an `McpToolsetOptions` object,
-`new McpToolset({connectionParams, toolFilter, prefix, authConfig})`, or the
-positional arguments `new McpToolset(connectionParams, toolFilter, prefix)`.
-Only the options object accepts the authentication options. The legacy names
-`MCPToolset`, `MCPToolsetOptions`, `MCPTool`, and `MCPToolOptions` remain
-exported as `@deprecated` aliases to the same symbols.
+`new McpToolset({connectionParams, toolFilter, toolNamePrefix, prefix, authConfig})`,
+or the positional arguments `new McpToolset(connectionParams, toolFilter, prefix)`.
+Only the options object accepts `toolNamePrefix` and the authentication options.
+The legacy names `MCPToolset`, `MCPToolsetOptions`, `MCPTool`, and
+`MCPToolOptions` remain exported as `@deprecated` aliases to the same symbols.
 
-| Option             | Type                        | Default     | Description                                                                                                    |
-| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------- |
-| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.  |
-| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                           |
-| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` to the tool name exposed to the model.                                                   |
-| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.    |
-| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                     |
-| `authCredential`   | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                    |
-| `credentialKey`    | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`. |
+| Option             | Type                        | Default     | Description                                                                                                         |
+| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------ |
+| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.       |
+| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                                |
+| `toolNamePrefix`   | `string`                    | `undefined` | Prepends `${toolNamePrefix}_` via `BaseToolset.getToolsWithPrefix()` without changing `getTools()` or `toolFilter`. |
+| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` inside `getTools()` before `toolFilter` runs.                                                 |
+| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.         |
+| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                          |
+| `authCredential`   | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                         |
+| `credentialKey`    | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`.      |
 
 `toolFilter` accepts either a list of tool names or a `(tool, readonlyContext?) => boolean`
-predicate. A `string[]` filter matches against the tool's exposed name, which
-includes `${prefix}_` when `prefix` is set, and runs whether or not `getTools()`
-receives a `ReadonlyContext`. A `ToolPredicate` receives an optional `ReadonlyContext`. An
-empty array disables filtering and returns every tool.
+predicate. An empty array disables filtering and returns every tool.
 
-`prefix` namespaces the tool names the model sees without changing the name sent
-to the MCP server. Because a string-array `toolFilter` runs after prefixing, list
-the prefixed names in `toolFilter` when you combine both options.
+Prefer `toolNamePrefix` over `prefix`: `toolNamePrefix` keeps `getTools()` and
+`toolFilter` matching on the server's unprefixed tool names, preserves exact
+object identity on `tool.rawMcpTool`, and applies `${toolNamePrefix}_` when
+`LlmAgent` (or your code) calls `getToolsWithPrefix()`. Avoid setting both
+`prefix` and `toolNamePrefix` together, because `getToolsWithPrefix()` applies
+`toolNamePrefix` on top of names already prefixed by `prefix`. When using the
+older `prefix` option with a string-array `toolFilter`, list the prefixed names
+in `toolFilter` because `prefix` runs before filtering. Each `McpTool` exposes
+the `@modelcontextprotocol/sdk` `Tool` definition it was constructed with via
+the read-only `rawMcpTool` getter (including on proxies returned by
+`getToolsWithPrefix()`).
 
 ### StdioConnectionParams
 
@@ -369,7 +379,8 @@ wins. The ADK tracking headers are still merged in.
 `McpTool` also takes an `McpToolOptions` object,
 `new McpTool({mcpTool, mcpSessionManager, originalName, authConfig})`, when you
 build tools yourself. It accepts the same `authScheme`, `authCredential` and
-`credentialKey` options as `McpToolset`.
+`credentialKey` options as `McpToolset`, and exposes `tool.rawMcpTool` to read
+back the MCP `Tool` definition it was constructed with.
 
 ### Exposing an ADK tool schema from an MCP server
 

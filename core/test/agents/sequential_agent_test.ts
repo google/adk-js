@@ -11,6 +11,8 @@ import {
   BaseToolset,
   Context,
   createEvent,
+  createResumabilityConfig,
+  createSequentialAgentState,
   createSession,
   Event,
   InvocationContext,
@@ -669,6 +671,92 @@ describe('SequentialAgent', () => {
       expect(midSub.tools).toHaveLength(1);
       expect(midSub.instruction).toBe('Base instruction.');
       expect(midSubLiveSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('empty subAgents and resumability pause', () => {
+    it('creates SequentialAgentState via createSequentialAgentState', () => {
+      expect(createSequentialAgentState()).toEqual({currentSubAgent: ''});
+      expect(createSequentialAgentState({currentSubAgent: 'step1'})).toEqual({
+        currentSubAgent: 'step1',
+      });
+    });
+
+    it.each(['runAsync', 'runLive'] as const)(
+      'returns zero events cleanly when subAgents is empty in %s',
+      async (mode) => {
+        const emptySeq = new SequentialAgent({
+          name: 'emptySeq',
+          subAgents: [],
+        });
+        const ctx = makeContext(emptySeq);
+        const events: Event[] = [];
+        for await (const event of emptySeq[mode](ctx)) {
+          events.push(event);
+        }
+        expect(events).toHaveLength(0);
+      },
+    );
+
+    it('pauses before the next sub-agent when a sub-agent yields an unresolved long-running call under resumability', async () => {
+      let secondSubRan = false;
+      const sub1 = new MockSubAgent({name: 'sub1'}, [
+        createEvent({
+          author: 'sub1',
+          longRunningToolIds: ['lro-seq-1'],
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {id: 'lro-seq-1', name: 'pauseTool', args: {}}},
+            ],
+          },
+        }),
+      ]);
+      const sub2 = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          secondSubRan = true;
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'sub2 done'}]},
+          });
+        }
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {
+          yield* [];
+        }
+      })({name: 'sub2'});
+
+      const seq = new SequentialAgent({
+        name: 'resumableSeq',
+        subAgents: [sub1, sub2],
+      });
+      const resumableCtx = makeContext(seq).clone({
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+
+      const events: Event[] = [];
+      for await (const event of seq.runAsync(resumableCtx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0].author).toBe('sub1');
+      expect(secondSubRan).toBe(false);
+
+      // Without resumability, SequentialAgent proceeds to sub2.
+      const nonResumableCtx = makeContext(seq);
+      const allEvents: Event[] = [];
+      for await (const event of seq.runAsync(nonResumableCtx)) {
+        allEvents.push(event);
+      }
+      expect(allEvents).toHaveLength(2);
+      expect(secondSubRan).toBe(true);
     });
   });
 });

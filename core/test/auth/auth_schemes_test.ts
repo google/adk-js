@@ -5,7 +5,9 @@
  */
 
 import {
+  type AuthScheme,
   AuthSchemeType,
+  type ExtendedOAuth2,
   getOAuthGrantTypeFromFlow as getOAuthGrantTypeFromFlowFromPackage,
   OAuthGrantType,
 } from '@google/adk';
@@ -97,5 +99,39 @@ describe('getOAuthGrantTypeFromFlow package export', () => {
         password: {tokenUrl: 'https://example.com/token', scopes: {}},
       }),
     ).toBe(OAuthGrantType.PASSWORD);
+  });
+});
+
+describe('ExtendedOAuth2', () => {
+  it('supports issuerUrl and is assignable to AuthScheme', () => {
+    const scheme: ExtendedOAuth2 = {
+      type: 'oauth2',
+      issuerUrl: 'https://auth.example.com',
+      flows: {
+        authorizationCode: {
+          authorizationUrl: '',
+          tokenUrl: '',
+          scopes: {read: 'Read access'},
+        },
+      },
+    };
+    const asAuthScheme: AuthScheme = scheme;
+
+    expect(scheme.issuerUrl).toBe('https://auth.example.com');
+    expect(asAuthScheme.type).toBe(AuthSchemeType.OAUTH2);
+  });
+
+  it('allows omitting optional issuerUrl', () => {
+    const scheme: ExtendedOAuth2 = {
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://auth.example.com/token',
+          scopes: {},
+        },
+      },
+    };
+
+    expect(scheme.issuerUrl).toBeUndefined();
   });
 });

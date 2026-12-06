@@ -41,6 +41,24 @@ export class BranchPath {
     const segment = runId !== undefined ? `${name}@${runId}` : name;
     return new BranchPath([...this.segments, segment]);
   }
+
+  /**
+   * Returns all run IDs (the trailing `@<runId>` suffix) present across this
+   * path's segments.
+   */
+  getRunIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const segment of this.segments) {
+      const sepIndex = segment.lastIndexOf('@');
+      if (sepIndex !== -1) {
+        const runId = segment.slice(sepIndex + 1);
+        if (runId) {
+          ids.add(runId);
+        }
+      }
+    }
+    return ids;
+  }
 }
 
 /** Parses a dot-separated string into a {@link BranchPath}. */

@@ -5,7 +5,7 @@
  */
 
 /**
- * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `SetModelResponseTool`, `LongRunningFunctionTool`, `AgentTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
+ * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `SetModelResponseTool`, `LongRunningFunctionTool`, `AgentTool`, `GoogleMapsGroundingTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
  * ../../docs/guides/tools/index.md
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
@@ -21,6 +21,8 @@
  * - `LongRunningFunctionTool` with `isLongRunning: true`
  * - `AgentTool` wrapping a child `LlmAgent` configured with `inputSchema` and
  *   `outputSchema` (removing nullish fields on both input and output)
+ * - `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`) attaching the
+ *   `{googleMaps: {}}` grounding config to a Gemini `LlmRequest`
  * - `ExitLoopTool` (`EXIT_LOOP`) setting `escalate` and `skipSummarization`
  * - `CrewaiTool`, `LangchainTool`, and `ToolboxToolset` ecosystem adapters
  * - `ToolContext` state updates and session-bound `ctx.artifactService`
@@ -58,6 +60,7 @@ import {
   FunctionTool,
   getFunctionCalls,
   getFunctionResponses,
+  GOOGLE_MAPS_GROUNDING,
   GoogleTool,
   InMemoryRunner,
   InvocationContext,
@@ -418,7 +421,7 @@ class ToolsShowcaseAgent extends BaseAgent {
     super({
       name: 'tools_showcase_agent',
       description:
-        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, SetModelResponseTool, LongRunningFunctionTool, AgentTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
+        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, SetModelResponseTool, LongRunningFunctionTool, AgentTool, GoogleMapsGroundingTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
     });
   }
 
@@ -538,6 +541,18 @@ class ToolsShowcaseAgent extends BaseAgent {
       toolContext,
     });
 
+    const mapsRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [],
+      config: {tools: []},
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    await GOOGLE_MAPS_GROUNDING.processLlmRequest({
+      toolContext,
+      llmRequest: mapsRequest,
+    });
+
     const exitLoopContext = new Context({
       invocationContext: ctx,
       functionCallId: 'call-exit-loop',
@@ -566,6 +581,7 @@ class ToolsShowcaseAgent extends BaseAgent {
       billingResult,
       structuredResult,
       capturedSetModelResponse: toolContext.actions.setModelResponse,
+      googleMapsGroundingTools: mapsRequest.config?.tools ?? [],
       exitLoopActions: {
         escalate: exitLoopContext.actions.escalate,
         skipSummarization: exitLoopContext.actions.skipSummarization,

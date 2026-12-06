@@ -68,11 +68,12 @@ events. A caller that stops iterating stops the run.
 One call performs this sequence. Every step is visible to the caller, either as
 an event or as a thrown error.
 
-1. The message is checked. A message without a `role` gets `role: 'user'`, and
-   a message carrying one of the framework's own function calls
-   (`adk_request_confirmation`, `adk_request_credential`, `adk_request_input`)
-   is rejected, because a client may answer those questions but never raise
-   them.
+1. The message is checked. An inbound message whose `role` is omitted or not
+   `'user'` is copied shallowly with `role: 'user'` without mutating the
+   caller's object (so frozen messages are accepted), and a message carrying one
+   of the framework's own function calls (`adk_request_confirmation`,
+   `adk_request_credential`, `adk_request_input`) is rejected, because a client
+   may answer those questions but never raise them.
 2. The runner loads the session from the session service. A missing session
    throws `Session not found: <id> (appName=<app>, userId=<user>)` unless
    `autoCreateSession: true` is set on the runner, in which case the runner
@@ -142,6 +143,7 @@ Each method answers a different question about where the conversation lives.
 | `runEphemeral({userId, newMessage})`             | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
 | `runLive({userId, sessionId, liveRequestQueue})` | The conversation is bidirectional streaming audio or text. Experimental.           |
 | `close()`                                        | You want to explicitly close all toolsets reachable from the runner's root.        |
+| `[Symbol.asyncDispose]()`                        | You want automatic cleanup via `await using runner = new Runner(...)`.             |
 
 `runAsync` also takes optional `stateDelta`, `runConfig`, `abortSignal` and
 `customMetadata`. `runEphemeral` takes the same options except `sessionId` and
@@ -192,6 +194,12 @@ agent runs, the runner reads the session and picks, in order:
 The same logic is exported as `determineAgentForResumption` and
 `isRoutableLlmAgent`, for a caller that needs to predict the choice.
 
+When `resumabilityConfig.isResumable` is `true`, `SequentialAgent` and
+`LoopAgent` pause on unresolved long-running function calls. On the resumed
+turn, `determineAgentForResumption` routes directly to the paused sub-agent
+without resuming remaining `SequentialAgent` or `LoopAgent` siblings until
+orchestrator checkpointing is wired.
+
 ### Archiving a finished conversation
 
 The runner has no archiving method of its own. Hand the finished session to the
@@ -223,8 +231,10 @@ tolerate.
 
 `InMemoryRunner` is a `Runner` that constructs an `InMemoryArtifactService`, an
 `InMemorySessionService` and an `InMemoryMemoryService` for you, and defaults
-`appName` to `'InMemoryRunner'`. It takes only `app`, `agent`, `appName`,
-`plugins` and `resumabilityConfig`; the services are not replaceable.
+`appName` to `'InMemoryRunner'`. It takes `app`, `agent`, `appName`, `plugins`,
+`contextCacheConfig` and `resumabilityConfig`; the services are not replaceable.
+Because `InMemoryRunner` extends `Runner`, it also implements `AsyncDisposable`
+and supports `await using`.
 
 ```ts
 const runner = new InMemoryRunner({agent: assistant, appName: 'travel'});
@@ -239,20 +249,21 @@ cleaning up after the last one.
 `Runner` takes one `RunnerConfig` object. An `App` is an alternative to naming
 the parts separately, not an addition to them.
 
-| Option               | Type                                            | Default  | Description                                                                      |
-| :------------------- | :---------------------------------------------- | :------- | :------------------------------------------------------------------------------- |
-| `app`                | `App`                                           | none     | Supplies `appName`, `agent`, `plugins` and `resumabilityConfig` from one object. |
-| `appName`            | `string`                                        | none     | The application name. Required when `app` is absent.                             |
-| `agent`              | `RunnableNode`                                  | none     | The root agent or workflow. Required when `app` is absent.                       |
-| `plugins`            | `BasePlugin[]`                                  | `[]`     | Callbacks applied across every agent in the run.                                 |
-| `sessionService`     | `BaseSessionService`                            | required | Where conversations are read and appended.                                       |
-| `artifactService`    | `BaseArtifactService \| SessionArtifactService` | none     | Where binary parts of a message are stored.                                      |
-| `memoryService`      | `BaseMemoryService`                             | none     | Where a finished session is archived with `addSessionToMemory`.                  |
-| `credentialService`  | `BaseCredentialService`                         | none     | Where tools store exchanged authentication credentials.                          |
-| `resumabilityConfig` | `ResumabilityConfig`                            | none     | Whether an invocation can pause on a long-running call and resume later.         |
-| `autoCreateSession`  | `boolean`                                       | `false`  | Whether `runAsync` creates a missing session instead of throwing.                |
+| Option               | Type                                            | Default  | Description                                                                                             |
+| :------------------- | :---------------------------------------------- | :------- | :------------------------------------------------------------------------------------------------------ |
+| `app`                | `App`                                           | none     | Supplies `appName`, `agent`, `plugins`, `contextCacheConfig` and `resumabilityConfig` from one object.  |
+| `appName`            | `string`                                        | none     | The application name. Required when `app` is absent.                                                    |
+| `agent`              | `RunnableNode`                                  | none     | The root agent or workflow. Required when `app` is absent.                                              |
+| `plugins`            | `BasePlugin[]`                                  | `[]`     | Callbacks applied across every agent in the run.                                                        |
+| `sessionService`     | `BaseSessionService`                            | required | Where conversations are read and appended.                                                              |
+| `artifactService`    | `BaseArtifactService \| SessionArtifactService` | none     | Where binary parts of a message are stored.                                                             |
+| `memoryService`      | `BaseMemoryService`                             | none     | Where a finished session is archived with `addSessionToMemory`.                                         |
+| `credentialService`  | `BaseCredentialService`                         | none     | Where tools store exchanged authentication credentials.                                                 |
+| `contextCacheConfig` | `ContextCacheConfig`                            | none     | Gemini context cache configuration forwarded to `InvocationContext`; invalid bounds throw `RangeError`. |
+| `resumabilityConfig` | `ResumabilityConfig`                            | none     | Whether an invocation can pause on a long-running call and resume later.                                |
+| `autoCreateSession`  | `boolean`                                       | `false`  | Whether `runAsync` creates a missing session instead of throwing.                                       |
 
-When both `app` and individual fields are provided, an explicit `appName` overrides `app.name`, while `app.rootAgent` and `app.resumabilityConfig` take precedence over `agent` and `resumabilityConfig`. Plugins are concatenated: the runner registers `app.plugins` first, followed by `plugins` from the runner configuration. A runner built with neither `app.rootAgent` nor `agent` throws at construction. See the [Apps guide](../apps/index.md) for `App` validation and CLI discovery rules.
+When both `app` and individual fields are provided, an explicit `appName` overrides `app.name`, while `app.rootAgent`, `app.contextCacheConfig`, and `app.resumabilityConfig` take precedence over `agent`, `contextCacheConfig`, and `resumabilityConfig`. Plugins are concatenated: the runner registers `app.plugins` first, followed by `plugins` from the runner configuration. A runner built with neither `app.rootAgent` nor `agent` throws at construction. See the [Apps guide](../apps/index.md) for `App` validation and CLI discovery rules.
 
 `sessionService` is the one service a run cannot proceed without. `runAsync`
 calls `getSession` before anything else and `appendEvent` after every
@@ -261,13 +272,17 @@ and what survives the call.
 
 `artifactService` is what makes a binary part of a message storable. A
 `BaseArtifactService` is wrapped per run so the agent sees it scoped to the
-current app, user and session. With `runConfig.saveInputBlobsAsArtifacts` set
-(it defaults to `false`), each `inlineData` part of the incoming message is
-saved under its `displayName`, or `artifact_<invocationId>_<index>` when it has
-none, and replaced in the stored message by the text
-`[Uploaded Artifact: "<name>"]`. When the saved version has a `gs:`, `http:` or
-`https:` canonical URI, a `fileData` part pointing at it is added as well. A
-part that fails to save is logged and kept inline.
+current app, user and session. Prefer registering `SaveFilesAsArtifactsPlugin`
+over setting `runConfig.saveInputBlobsAsArtifacts` (deprecated; default
+`false`): when `artifactService` is configured and `saveInputBlobsAsArtifacts`
+is `true`, `runAsync` logs a deprecation warning once per runner directing
+callers to `SaveFilesAsArtifactsPlugin`, saves each `inlineData` part under its
+`displayName` (or `artifact_<invocationId>_<index>` when unset), and replaces it
+in the stored message with `[Uploaded Artifact: "<name>"]`, with an optional
+`fileData` part when a `gs:`, `http:`, or `https:` canonical URI exists. A part
+that fails to save is logged and kept inline. Both `runAsync` and `runLive`
+forward `contextCacheConfig` and `resumabilityConfig` onto the
+`InvocationContext`.
 
 `memoryService` is passed to the invocation context, so a memory tool the agent
 calls searches the same store you archive a finished session to with
@@ -355,5 +370,5 @@ streaming tool that expects its own `LiveRequestQueue` is not tracked.
 
 ## Related guides
 
-- [Apps](../apps/index.md) - `App`, `validateAppName`, `ResumabilityConfig`,
-  and `Runner` / `InMemoryRunner` integration.
+- [Apps](../apps/index.md) - `App`, `validateAppName`, `ContextCacheConfig`,
+  `ResumabilityConfig`, and `Runner` / `InMemoryRunner` integration.
