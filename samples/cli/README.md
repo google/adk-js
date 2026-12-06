@@ -50,6 +50,20 @@ Add `--reload_agents` to pick up edits to `agent.ts` without a server restart. T
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --reload_agents
 ```
 
+Attach extra plugins globally across every `Runner` created by `adk web` or `adk api_server` using `--extra_plugins` (comma-separated or repeated; relative paths resolve against `agents_dir`, or its parent directory for a single agent file):
+
+```bash
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --extra_plugins @google/adk#LoggingPlugin
+```
+
+Once a session exists, you can ingest its events into the server's memory service via `PATCH /apps/:appName/users/:userId/memory`:
+
+```bash
+curl -X PATCH http://localhost:8000/apps/agent/users/user-1/memory \
+  -H 'Content-Type: application/json' \
+  -d '{"sessionId":"<session-id>"}'
+```
+
 Add `--a2a` to also serve the agent over the Agent2Agent (A2A) protocol below `/a2a/agent` (JSON-RPC at `/a2a/agent/jsonrpc` and REST at `/a2a/agent/rest`). Use `api_server` with `--auth_token` (or the `ADK_AUTH_TOKEN` environment variable) to protect both the HTTP API and `/a2a/*` endpoints with a shared bearer token, or add `--a2a_auth_token` (`ADK_A2A_AUTH_TOKEN`) to set a separate A2A-specific bearer token:
 
 ```bash
