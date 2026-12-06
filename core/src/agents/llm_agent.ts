@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GenerateContentConfig, Modality, Schema} from '@google/genai';
+import {
+  Modality,
+  type ContentUnion,
+  type GenerateContentConfig,
+  type Schema,
+} from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
 import {
   isSetModelResponseTool,
@@ -99,6 +104,7 @@ import {
   responseProcessor as CODE_EXECUTION_RESPONSE_PROCESSOR,
 } from './processors/code_execution_request_processor.js';
 import {CONTENT_REQUEST_PROCESSOR} from './processors/content_request_processor.js';
+import {CONTEXT_CACHE_REQUEST_PROCESSOR} from './processors/context_cache_request_processor.js';
 import {ContextCompactorRequestProcessor} from './processors/context_compactor_request_processor.js';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from './processors/identity_llm_request_processor.js';
 import {
@@ -194,8 +200,9 @@ function hasSettledResponses(functionResponseEvent: Event): boolean {
 /**
  * Fills the model fields an after-model callback's replacement leaves unset
  * from the response it replaces. Without `partial`, every streamed chunk would
- * look final and be saved to the session; without `usageMetadata`, the call
- * would drop out of token accounting. Values the replacement sets are kept.
+ * look final and be saved to the session; without `usageMetadata` or
+ * `cacheMetadata`, token accounting and context-cache reuse would be lost.
+ * Values the replacement sets are kept.
  */
 function inheritUnsetModelFields(
   original: LlmResponse,
@@ -219,6 +226,12 @@ function inheritUnsetModelFields(
     original.usageMetadata !== undefined
   ) {
     updates.usageMetadata = original.usageMetadata;
+  }
+  if (
+    replacement.cacheMetadata === undefined &&
+    original.cacheMetadata !== undefined
+  ) {
+    updates.cacheMetadata = original.cacheMetadata;
   }
   return Object.keys(updates).length > 0
     ? {...replacement, ...updates}
@@ -411,6 +424,13 @@ export interface LlmAgentConfig extends BaseAgentConfig {
 
   /** Instructions for the LLM model, guiding the agent's behavior. */
   instruction?: string | InstructionProvider;
+
+  /**
+   * Static instructions sent literally to `systemInstruction` without state
+   * injection. When set, dynamic `instruction` values are fenced and placed in
+   * `contents` so the static prefix stays stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
 
   /**
    * Instructions for all the agents in the entire agent tree.
@@ -681,6 +701,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
   model?: string | BaseLlm;
   instruction: string | InstructionProvider;
+  /**
+   * Static instructions sent literally to `systemInstruction` without state
+   * injection.
+   */
+  staticInstruction?: ContentUnion;
   /** @deprecated Use GlobalInstructionPlugin instead. */
   globalInstruction: string | InstructionProvider;
   tools: ToolUnion[];
@@ -738,6 +763,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     });
     this.model = config.model;
     this.instruction = config.instruction ?? '';
+    this.staticInstruction = config.staticInstruction;
     this.globalInstruction = config.globalInstruction ?? '';
     this.tools = config.tools ?? [];
     this.disallowTransferToParent = config.disallowTransferToParent ?? false;
@@ -778,6 +804,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       IDENTITY_LLM_REQUEST_PROCESSOR,
       INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       CONTENT_REQUEST_PROCESSOR,
+      CONTEXT_CACHE_REQUEST_PROCESSOR,
       // Planning clears the thought flags that the planning response
       // processor sets, so it must run after the contents are built and
       // before code execution rewrites them.
@@ -2129,12 +2156,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Builds the merged model response event
     // =========================================================================
-    // A response with NO content that carries usageMetadata is the stream
-    // aggregator's end-of-turn usage report, not an absent model response. In
-    // SSE streaming, close() reports a turn's token counts this way whenever the
-    // turn's parts were already yielded (i.e. any turn ending in a tool call),
-    // so skipping it loses that turn's usage entirely -- silently, because
-    // downstream "no usage reported" and "zero tokens used" are the same value.
+    // A response with NO content that carries usageMetadata or cacheMetadata is
+    // an end-of-turn metadata report, not an absent model response. In SSE
+    // streaming, close() reports token counts this way whenever the turn's
+    // parts were already yielded (e.g. a turn ending in a tool call), and
+    // Gemini synthesizes `{partial: false, cacheMetadata}` when a tool-call-only
+    // stream ends without usageMetadata. Skipping either loses usage accounting
+    // or orphans newly created caches.
     //
     // Deliberately narrow: this covers `content === undefined` ONLY. A response
     // with an empty PARTS ARRAY stays suppressed, because emitting one puts
@@ -2142,8 +2170,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // NEXT request with HTTP 400 (#21, #22). A content-less event carries no
     // such content, and buildContents() skips events without `content.role`, so
     // it never enters history at all.
-    const isUsageOnlyReport =
-      !llmResponse.content && !!llmResponse.usageMetadata;
+    const isMetadataOnlyReport =
+      !llmResponse.content &&
+      (!!llmResponse.usageMetadata || !!llmResponse.cacheMetadata);
 
     // If no model response, skip.
     if (
@@ -2151,7 +2180,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       !llmResponse.errorCode &&
       !llmResponse.errorMessage &&
       !llmResponse.interrupted &&
-      !isUsageOnlyReport
+      !isMetadataOnlyReport
     ) {
       return;
     }

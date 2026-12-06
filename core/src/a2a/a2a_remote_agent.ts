@@ -24,6 +24,7 @@ import {
 } from '@a2a-js/sdk/client';
 import {BaseAgent, BaseAgentConfig} from '../agents/base_agent.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import {QUOTED_CONTENT_ELIDED} from '../agents/processors/instructions_llm_request_processor.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
@@ -180,7 +181,6 @@ const MAX_CARD_DESCRIPTION_CHARS = 1024;
 const CARD_DESCRIPTION_TRUNCATION_SUFFIX = '... [truncated]';
 const QUOTED_CONTENT_BEGIN = '<<<BEGIN_QUOTED_AGENT_CONTENT>>>';
 const QUOTED_CONTENT_END = '<<<END_QUOTED_AGENT_CONTENT>>>';
-const QUOTED_CONTENT_ELIDED = '<<<ELIDED_MARKER>>>';
 
 /**
  * Quotes a fetched remote agent card description so it is treated as
