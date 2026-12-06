@@ -10,6 +10,7 @@ import {
   BasePlugin,
   BaseTool,
   BaseToolset,
+  createContextCacheConfig,
   createEvent,
   Event,
   InMemoryRunner,
@@ -201,5 +202,81 @@ describe('InMemoryRunner', () => {
     }
 
     expect(closeSpy).toHaveBeenCalled();
+  });
+
+  it('inherits contextCacheConfig from App', () => {
+    const contextCacheConfig = createContextCacheConfig({
+      cacheIntervals: 15,
+      ttlSeconds: 3600,
+      minTokens: 1024,
+    });
+    const app = new App({
+      name: 'inMemoryCacheApp',
+      rootAgent: new MockAgent('cacheAgent'),
+      contextCacheConfig,
+    });
+
+    const runner = new InMemoryRunner({app});
+
+    expect(runner.contextCacheConfig).toBe(contextCacheConfig);
+  });
+
+  it('accepts direct contextCacheConfig and prefers app.contextCacheConfig when both are provided', () => {
+    const directConfig = createContextCacheConfig({
+      cacheIntervals: 8,
+      ttlSeconds: 900,
+      minTokens: 256,
+    });
+    const directRunner = new InMemoryRunner({
+      agent: new MockAgent('directAgent'),
+      contextCacheConfig: directConfig,
+    });
+    expect(directRunner.contextCacheConfig).toBe(directConfig);
+
+    const appConfig = createContextCacheConfig({
+      cacheIntervals: 25,
+      ttlSeconds: 7200,
+      minTokens: 2048,
+    });
+    const app = new App({
+      name: 'precedenceInMemoryApp',
+      rootAgent: new MockAgent('appAgent'),
+      contextCacheConfig: appConfig,
+    });
+    const appRunner = new InMemoryRunner({
+      app,
+      contextCacheConfig: directConfig,
+    });
+    expect(appRunner.contextCacheConfig).toBe(appConfig);
+  });
+
+  it('closes reachable toolsets via Symbol.asyncDispose', async () => {
+    const closeSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+
+    class DisposableToolset extends BaseToolset {
+      constructor() {
+        super([]);
+      }
+      override async getTools(): Promise<BaseTool[]> {
+        return [];
+      }
+      override async close(): Promise<void> {
+        await closeSpy();
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'disposableInMemoryAgent',
+      model: 'gemini-flash-latest',
+      tools: [new DisposableToolset()],
+    });
+
+    {
+      await using runner = new InMemoryRunner({agent});
+      expect(runner.agent).toBe(agent);
+      expect(closeSpy).not.toHaveBeenCalled();
+    }
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });
