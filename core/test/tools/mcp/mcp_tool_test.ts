@@ -327,6 +327,95 @@ describe('MCPTool', () => {
         response: undefined,
       });
     });
+
+    it('resolves $defs/$ref and oneOf schemas in FunctionDeclaration (issue #1504)', () => {
+      const mcpTool: Tool = {
+        name: 'create_user',
+        description: 'Create a user with address and pet',
+        inputSchema: {
+          type: 'object',
+          $defs: {
+            Address: {
+              type: 'object',
+              title: 'Address',
+              properties: {
+                street: {type: 'string'},
+                city: {type: 'string'},
+              },
+              required: ['street', 'city'],
+            },
+            Cat: {
+              type: 'object',
+              properties: {
+                kind: {const: 'cat', type: 'string'},
+                lives: {type: 'integer'},
+              },
+              required: ['kind', 'lives'],
+            },
+            Dog: {
+              type: 'object',
+              properties: {
+                kind: {const: 'dog', type: 'string'},
+                good: {type: 'boolean'},
+              },
+              required: ['kind', 'good'],
+            },
+          },
+          properties: {
+            name: {type: 'string'},
+            address: {$ref: '#/$defs/Address'},
+            pet: {
+              oneOf: [{$ref: '#/$defs/Cat'}, {$ref: '#/$defs/Dog'}],
+              discriminator: {propertyName: 'kind'},
+            },
+          },
+          required: ['name', 'address', 'pet'],
+        } as unknown as Tool['inputSchema'],
+      };
+
+      const tool = new McpTool(mcpTool, sessionManager);
+
+      expect(tool._getDeclaration()).toEqual({
+        name: 'create_user',
+        description: 'Create a user with address and pet',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            name: {type: Type.STRING},
+            address: {
+              type: Type.OBJECT,
+              properties: {
+                street: {type: Type.STRING},
+                city: {type: Type.STRING},
+              },
+              required: ['street', 'city'],
+            },
+            pet: {
+              anyOf: [
+                {
+                  type: Type.OBJECT,
+                  properties: {
+                    kind: {type: Type.STRING, enum: ['cat']},
+                    lives: {type: Type.INTEGER},
+                  },
+                  required: ['kind', 'lives'],
+                },
+                {
+                  type: Type.OBJECT,
+                  properties: {
+                    kind: {type: Type.STRING, enum: ['dog']},
+                    good: {type: Type.BOOLEAN},
+                  },
+                  required: ['kind', 'good'],
+                },
+              ],
+            },
+          },
+          required: ['name', 'address', 'pet'],
+        },
+        response: undefined,
+      });
+    });
   });
 
   describe('authentication', () => {

@@ -168,6 +168,158 @@ export function copySchemaConstraints(
   }
 }
 
+const SKIPPED_SCHEMA_DEF_KEYWORDS: ReadonlySet<string> = new Set([
+  '$defs',
+  'definitions',
+]);
+const DATA_LITERAL_KEYWORDS: ReadonlySet<string> = new Set(['const', 'enum']);
+
+function setOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Resolves a local URI-fragment JSON Pointer (`#` or `#/path/to/node`)
+ * against `root`, returning `undefined` for external, malformed, out-of-bounds,
+ * or non-own/prototype targets.
+ */
+function resolveLocalJsonPointer(root: unknown, ref: string): unknown {
+  if (ref === '#') {
+    return root;
+  }
+  if (!ref.startsWith('#/')) {
+    return undefined;
+  }
+
+  let current: unknown = root;
+  for (const rawSegment of ref.slice(2).split('/')) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      return undefined;
+    }
+    const segment = decoded.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (current === null || typeof current !== 'object') {
+      return undefined;
+    }
+    if (Array.isArray(current)) {
+      if (!/^(0|[1-9]\d*)$/.test(segment)) {
+        return undefined;
+      }
+      const index = Number(segment);
+      if (index >= current.length) {
+        return undefined;
+      }
+      current = current[index];
+    } else if (Object.hasOwn(current, segment)) {
+      current = (current as Record<string, unknown>)[segment];
+    } else {
+      return undefined;
+    }
+  }
+  return current;
+}
+
+/**
+ * Recursively dereferences local `$ref` pointers without mutating `node` or
+ * `root`, stripping `$defs`/`definitions` blocks and breaking cycles with an
+ * empty object schema fallback.
+ */
+function dereferenceSchemaNode(
+  node: unknown,
+  root: unknown,
+  resolving: ReadonlySet<string>,
+  inPropertiesMap = false,
+): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => dereferenceSchemaNode(item, root, resolving));
+  }
+  if (!isPlainObject(node)) {
+    return node;
+  }
+
+  if (inPropertiesMap) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(node)) {
+      setOwnProperty(
+        out,
+        key,
+        dereferenceSchemaNode(node[key], root, resolving),
+      );
+    }
+    return out;
+  }
+
+  const ref = Object.hasOwn(node, '$ref') ? node['$ref'] : undefined;
+  if (typeof ref === 'string') {
+    if (resolving.has(ref)) {
+      return {type: 'object'};
+    }
+
+    const siblings: Record<string, unknown> = {};
+    for (const key of Object.keys(node)) {
+      if (key === '$ref' || SKIPPED_SCHEMA_DEF_KEYWORDS.has(key)) {
+        continue;
+      }
+      const value = DATA_LITERAL_KEYWORDS.has(key)
+        ? node[key]
+        : dereferenceSchemaNode(
+            node[key],
+            root,
+            resolving,
+            key === 'properties',
+          );
+      setOwnProperty(siblings, key, value);
+    }
+
+    const resolved = resolveLocalJsonPointer(root, ref);
+    if (typeof resolved === 'boolean') {
+      return {type: 'object', ...siblings};
+    }
+    if (!isPlainObject(resolved)) {
+      return {...siblings, $ref: ref};
+    }
+
+    const nextResolving = new Set(resolving);
+    nextResolving.add(ref);
+    const target = dereferenceSchemaNode(resolved, root, nextResolving);
+    if (!isPlainObject(target)) {
+      return {...siblings, $ref: ref};
+    }
+
+    const merged: Record<string, unknown> = {};
+    for (const key of Object.keys(target)) {
+      setOwnProperty(merged, key, target[key]);
+    }
+    for (const key of Object.keys(siblings)) {
+      setOwnProperty(merged, key, siblings[key]);
+    }
+    return merged;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(node)) {
+    if (SKIPPED_SCHEMA_DEF_KEYWORDS.has(key)) {
+      continue;
+    }
+    const value = DATA_LITERAL_KEYWORDS.has(key)
+      ? node[key]
+      : dereferenceSchemaNode(node[key], root, resolving, key === 'properties');
+    setOwnProperty(out, key, value);
+  }
+  return out;
+}
+
 export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
   if (!mcpSchema) {
     return undefined;
@@ -180,6 +332,16 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
     // approximated as an unconstrained object schema, matching adk-python.
     if (typeof mcp === 'boolean') {
       mcp = {type: 'object'};
+    }
+
+    if (Array.isArray(mcp.oneOf)) {
+      // Gemini's Schema has no oneOf, so fold it into anyOf alongside any
+      // existing anyOf branches before nullability/union normalization.
+      const {oneOf, anyOf, ...rest} = mcp;
+      mcp = {
+        ...rest,
+        anyOf: Array.isArray(anyOf) ? [...anyOf, ...oneOf] : oneOf,
+      };
     }
 
     const sourceType = mcp.anyOf ?? mcp.type;
@@ -280,10 +442,13 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
       geminiSchema.format = mcp.format;
     }
 
-    if (mcp.enum) {
+    const enumValues =
+      mcp.enum ??
+      (mcp.const !== undefined && mcp.const !== null ? [mcp.const] : undefined);
+    if (enumValues) {
       // A null member carries nullability, not a value. Every member is
       // stringified below, so keeping it would offer the model 'null'.
-      geminiSchema.enum = (mcp.enum as unknown[])
+      geminiSchema.enum = (enumValues as unknown[])
         .filter((v) => v != null)
         .map(String);
     }
@@ -323,7 +488,9 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
     );
     return geminiSchema;
   }
-  return recursiveConvert(mcpSchema);
+  return recursiveConvert(
+    dereferenceSchemaNode(mcpSchema, mcpSchema, new Set()),
+  );
 }
 
 /**
