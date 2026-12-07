@@ -5,17 +5,20 @@
  */
 
 /**
- * Apps (`App`, `isApp`, `validateAppName`, and `createResumabilityConfig`)
+ * Apps (`App`, `isApp`, `validateAppName`, `createContextCacheConfig`, and
+ * `createResumabilityConfig`)
  * ../../docs/guides/apps/index.md
  *
- * Demonstrates packaging a root agent, plugins, and resumability settings into
- * an `App` and executing it with `InMemoryRunner` without requiring an API key:
+ * Demonstrates packaging a root agent, plugins, context caching, and
+ * resumability settings into an `App` and executing it with `InMemoryRunner`
+ * without requiring an API key:
  * 1. Validating app names with `validateAppName` and checking instances with
  *    `isApp`.
- * 2. Constructing `App` with `rootAgent`, a `BasePlugin`, and
+ * 2. Constructing `App` with `rootAgent`, a `BasePlugin`,
+ *    `createContextCacheConfig(...)`, and
  *    `createResumabilityConfig({isResumable: true})`.
  * 3. Running the app via `new InMemoryRunner({app})` so `runner.appName`
- *    defaults to `app.name`.
+ *    defaults to `app.name` and inherits `contextCacheConfig`.
  * 4. Overriding `appName` via `new InMemoryRunner({app, appName: ...})`.
  *
  * Run (offline, no API key):
@@ -34,6 +37,7 @@ import {
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
+  createContextCacheConfig,
   createResumabilityConfig,
   isApp,
   isFinalResponse,
@@ -106,6 +110,11 @@ export const app = new App({
   name: 'appsDemo',
   rootAgent,
   plugins: [counterPlugin],
+  contextCacheConfig: createContextCacheConfig({
+    cacheIntervals: 10,
+    ttlSeconds: 1800,
+    minTokens: 0,
+  }),
   resumabilityConfig: createResumabilityConfig({isResumable: true}),
 });
 
@@ -151,7 +160,7 @@ async function main(): Promise<void> {
       'Check application status',
     );
     process.stdout.write(
-      `Default runner appName="${defaultRunner.appName}", resumable=${String(defaultRunner.resumabilityConfig?.isResumable)}, reply="${reply}"\n`,
+      `Default runner appName="${defaultRunner.appName}", cacheIntervals=${String(defaultRunner.contextCacheConfig?.cacheIntervals)}, resumable=${String(defaultRunner.resumabilityConfig?.isResumable)}, reply="${reply}"\n`,
     );
   } finally {
     await defaultRunner.close();

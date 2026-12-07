@@ -22,9 +22,9 @@ Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `Seque
 
 ### Apps
 
-Top-level application container (`App`) bundling a validated name, root agent or workflow, plugins, and resumability settings (`ResumabilityConfig`).
+Top-level application container (`App`) bundling a validated name, root agent or workflow, plugins, context cache settings (`ContextCacheConfig`), and resumability settings (`ResumabilityConfig`).
 
-- [Apps](apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ResumabilityConfig`, `createResumabilityConfig`, `Runner` integration, and CLI discovery.
+- [Apps](apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ContextCacheConfig`, `ResolvedContextCacheConfig`, `createContextCacheConfig`, `ResumabilityConfig`, `createResumabilityConfig`, `Runner` integration, and CLI discovery.
 
 ### Artifacts
 
@@ -106,7 +106,7 @@ Runner-wide callbacks: a plugin observes or changes the user message, the run, e
 
 ### Runners
 
-- [Runner](runners/index.md) - Running an agent for an application, the entry points, which agent answers a resumed conversation, archiving a finished conversation into memory, and closing toolsets with `runner.close()`.
+- [Runner](runners/index.md) - Running an agent for an application, the entry points, `ContextCacheConfig` forwarding, non-mutating message role normalization, which agent answers a resumed conversation, archiving a finished conversation into memory, and closing toolsets with `runner.close()` or `AsyncDisposable` (`await using`).
 
 ### Sessions
 

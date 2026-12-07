@@ -167,4 +167,120 @@ describe('App', () => {
         }),
     ).toThrow(/Unknown ContextCacheConfig option 'ttl_seconds'/);
   });
+
+  it('defaults contextCacheConfig to undefined when omitted or explicitly undefined', () => {
+    const rootAgent = new DummyAgent('root');
+    const omittedApp = new App({name: 'noCacheApp', rootAgent});
+    const explicitUndefinedApp = new App({
+      name: 'explicitUndefinedCacheApp',
+      rootAgent,
+      contextCacheConfig: undefined,
+    });
+
+    expect(omittedApp.contextCacheConfig).toBeUndefined();
+    expect(explicitUndefinedApp.contextCacheConfig).toBeUndefined();
+  });
+
+  it('preserves contextCacheConfig fields when configured with createContextCacheConfig', () => {
+    const rootAgent = new DummyAgent('root');
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 15,
+      ttlSeconds: 3600,
+      minTokens: 1024,
+    });
+
+    const app = new App({
+      name: 'configuredCacheApp',
+      rootAgent,
+      contextCacheConfig: cacheConfig,
+    });
+
+    expect(app.contextCacheConfig).toBe(cacheConfig);
+    expect(app.contextCacheConfig?.cacheIntervals).toBe(15);
+    expect(app.contextCacheConfig?.ttlSeconds).toBe(3600);
+    expect(app.contextCacheConfig?.minTokens).toBe(1024);
+  });
+
+  it('preserves createContextCacheConfig default values on App', () => {
+    const rootAgent = new DummyAgent('root');
+    const app = new App({
+      name: 'defaultCacheApp',
+      rootAgent,
+      contextCacheConfig: createContextCacheConfig(),
+    });
+
+    expect(app.contextCacheConfig?.cacheIntervals).toBe(10);
+    expect(app.contextCacheConfig?.ttlSeconds).toBe(1800);
+    expect(app.contextCacheConfig?.minTokens).toBe(0);
+  });
+
+  it('creates an App with all components configured together', () => {
+    const rootAgent = new DummyAgent('root');
+    const plugin = new DummyPlugin('p1');
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 20,
+      ttlSeconds: 7200,
+      minTokens: 2048,
+    });
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+
+    const app = new App({
+      name: 'fullTestApp',
+      rootAgent,
+      plugins: [plugin],
+      contextCacheConfig: cacheConfig,
+      resumabilityConfig,
+    });
+
+    expect(app.name).toBe('fullTestApp');
+    expect(app.rootAgent).toBe(rootAgent);
+    expect(app.plugins).toEqual([plugin]);
+    expect(app.contextCacheConfig).toBe(cacheConfig);
+    expect(app.resumabilityConfig).toBe(resumabilityConfig);
+    expect(app.resumabilityConfig?.isResumable).toBe(true);
+  });
+
+  it('defaults resumabilityConfig to undefined when omitted or explicitly undefined', () => {
+    const rootAgent = new DummyAgent('root');
+    const omittedApp = new App({name: 'noResumabilityApp', rootAgent});
+    const explicitUndefinedApp = new App({
+      name: 'explicitUndefinedResumabilityApp',
+      rootAgent,
+      resumabilityConfig: undefined,
+    });
+
+    expect(omittedApp.resumabilityConfig).toBeUndefined();
+    expect(explicitUndefinedApp.resumabilityConfig).toBeUndefined();
+  });
+
+  it('preserves default isResumable false from createResumabilityConfig on App', () => {
+    const rootAgent = new DummyAgent('root');
+    const app = new App({
+      name: 'defaultResumabilityApp',
+      rootAgent,
+      resumabilityConfig: createResumabilityConfig(),
+    });
+
+    expect(app.resumabilityConfig).toBeDefined();
+    expect(app.resumabilityConfig?.isResumable).toBe(false);
+  });
+
+  it.each<{label: string; config: ContextCacheConfig}>([
+    {label: 'cacheIntervals below 1', config: {cacheIntervals: 0}},
+    {label: 'cacheIntervals above 100', config: {cacheIntervals: 101}},
+    {label: 'negative ttlSeconds', config: {ttlSeconds: -1}},
+    {label: 'non-integer minTokens', config: {minTokens: 1.5}},
+    {label: 'NaN cacheIntervals', config: {cacheIntervals: Number.NaN}},
+  ])('throws RangeError when contextCacheConfig has $label', ({config}) => {
+    const rootAgent = new DummyAgent('root');
+
+    expect(
+      () =>
+        new App({
+          name: 'invalidBoundsApp',
+          rootAgent,
+          contextCacheConfig: config,
+        }),
+    ).toThrow(RangeError);
+  });
 });
