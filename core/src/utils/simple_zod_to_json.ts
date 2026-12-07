@@ -137,6 +137,7 @@ export function zodObjectToSchema(
     return toJSONSchemaV4(schema, {
       target: 'openapi-3.0',
       io: 'input',
+      unrepresentable: 'any',
       override: (ctx) => {
         const {jsonSchema} = ctx;
 
@@ -189,6 +190,12 @@ export function zodObjectToSchema(
           undefined
         ) {
           delete (jsonSchema as JsonSchema7ObjectType).additionalProperties;
+        }
+
+        // `zod-to-json-schema` represents `z3.undefined()` as `{not: {}}`,
+        // which `@google/genai` `Schema` rejects; degrade it to `{}` like v4.
+        if ('not' in jsonSchema) {
+          delete (jsonSchema as Record<string, unknown>)['not'];
         }
 
         // Counts, lengths, patterns and numeric bounds are carried by the same
