@@ -30,6 +30,7 @@ import {
   bearerTokenAuthenticator,
   type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
+  type ConformanceRunMode,
   FileModuleType,
   googleIapAuthenticator,
   type GoogleIapAuthenticatorOptions,
@@ -38,6 +39,7 @@ import {
   isBaseAgentLoader,
   isSharedValue,
   isUserAuthorizedForTarget,
+  type RunAgentConformanceOptions,
   type RunAgentRequest,
   type ServerOptions,
   SharedValue,
@@ -179,6 +181,13 @@ describe('@google/adk-devtools entry point', () => {
     const webClient = new AdkWebServerClient(webClientOptions);
     expect(webClient.baseUrl).toBe('http://127.0.0.1:8000');
     expect(webClient.timeoutMs).toBe(5000);
+    const conformanceMode: ConformanceRunMode = 'replay';
+    const conformanceOptions: RunAgentConformanceOptions = {
+      mode: conformanceMode,
+      testCaseDir: '/cases/sample',
+      userMessageIndex: 0,
+    };
+    expect(conformanceOptions.mode).toBe('replay');
     await webClient.close();
 
     const createSessionBody: ApiCreateSessionRequest = {
