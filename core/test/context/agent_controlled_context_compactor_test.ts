@@ -1082,4 +1082,61 @@ describe('AgentControlledContextCompactor', () => {
       expect(updatedSession?.events.some(isCompactedEvent)).toBe(true);
     });
   });
+
+  it('records endEventId from the last real compacted event even when detail injects an instruction event', async () => {
+    const summarizer = new MockSummarizer();
+    const compactor = new AgentControlledContextCompactor({summarizer});
+
+    const sameTimestamp = 1_700_000_000_000;
+    const e1 = createMockEvent('1');
+    const e2 = createMockEvent('2');
+    const toolCall = createMockEvent('3', true, 'consolidate_context');
+    const toolResp = createMockEvent('4');
+    for (const event of [e1, e2, toolCall, toolResp]) {
+      event.timestamp = sameTimestamp;
+    }
+
+    const context = createMockInvocationContext([e1, e2, toolCall, toolResp], {
+      [CONSOLIDATE_CONTEXT_KEY]: true,
+      [CONSOLIDATE_CONTEXT_DETAIL_KEY]: 'focus on decisions',
+      [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
+    });
+
+    await compactor.compact(context);
+
+    const compacted = context.session.events[4] as CompactedEvent;
+    expect(compacted.endEventId).toBe('2');
+  });
+
+  it('preserves prior compacted event endEventId when compacting directly before consolidate_context', async () => {
+    const summarizer = new MockSummarizer();
+    const compactor = new AgentControlledContextCompactor({summarizer});
+
+    const sameTimestamp = 1_700_000_000_000;
+    const e1 = createMockEvent('1');
+    const toolCall = createMockEvent('2', true, 'consolidate_context');
+    const priorSummary: CompactedEvent = {
+      ...createMockEvent('summary-1'),
+      author: 'system',
+      isCompacted: true,
+      startTime: sameTimestamp,
+      endTime: sameTimestamp,
+      endEventId: '1',
+      compactedContent: 'earlier summary',
+    };
+    for (const event of [e1, toolCall, priorSummary]) {
+      event.timestamp = sameTimestamp;
+    }
+
+    const context = createMockInvocationContext([e1, toolCall, priorSummary], {
+      [CONSOLIDATE_CONTEXT_KEY]: true,
+      [CONSOLIDATE_CONTEXT_DETAIL_KEY]: 'refresh',
+      [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
+    });
+
+    await compactor.compact(context);
+
+    const compacted = context.session.events[3] as CompactedEvent;
+    expect(compacted.endEventId).toBe('1');
+  });
 });

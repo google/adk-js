@@ -96,4 +96,22 @@ describe('createCompactedEvent', () => {
     });
     expect(isCompactedEvent(event)).toBe(true);
   });
+
+  it('preserves endEventId when provided and omits it otherwise', () => {
+    const withBoundary = createCompactedEvent({
+      startTime: 100,
+      endTime: 200,
+      endEventId: 'evt-last',
+      compactedContent: 'summary',
+    });
+    expect(withBoundary.endEventId).toBe('evt-last');
+
+    const withoutBoundary = createCompactedEvent({
+      startTime: 100,
+      endTime: 200,
+      compactedContent: 'summary',
+    });
+    expect(withoutBoundary.endEventId).toBeUndefined();
+    expect('endEventId' in withoutBoundary).toBe(false);
+  });
 });

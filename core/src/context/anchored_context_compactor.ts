@@ -10,7 +10,7 @@ import {Event, getEventTokens} from '../events/event.js';
 import {BaseContextCompactor} from './base_context_compactor.js';
 import {
   calculateRetainStartIndex,
-  isEventVisibleInIsolationScope,
+  getActiveEvents,
 } from './compaction_utils.js';
 import {BaseSummarizer} from './summarizers/base_summarizer.js';
 
@@ -48,28 +48,7 @@ export class AnchoredContextCompactor implements BaseContextCompactor {
     events: Event[],
     currentIsolationScope?: string,
   ): Event[] {
-    const visibleEvents = events.filter((event) =>
-      isEventVisibleInIsolationScope(event, currentIsolationScope),
-    );
-    let latestScratchpad: CompactedEvent | undefined = undefined;
-
-    for (let i = visibleEvents.length - 1; i >= 0; i--) {
-      const e = visibleEvents[i];
-      if (isScratchpadEvent(e)) {
-        latestScratchpad = e;
-        break;
-      }
-    }
-
-    if (!latestScratchpad) {
-      return visibleEvents;
-    }
-
-    const activeRawEvents = visibleEvents.filter(
-      (e) => e.timestamp > latestScratchpad!.endTime && !isScratchpadEvent(e),
-    );
-
-    return [latestScratchpad, ...activeRawEvents];
+    return getActiveEvents(events, currentIsolationScope, isScratchpadEvent);
   }
 
   shouldCompact(
@@ -129,6 +108,8 @@ export class AnchoredContextCompactor implements BaseContextCompactor {
     }
 
     const rawEventsToCompact = rawEvents.slice(0, retainStartIndex);
+    const lastCompactedEvent =
+      rawEventsToCompact[rawEventsToCompact.length - 1];
 
     let scratchpadEvent: CompactedEvent;
     const existingScratchpad = hasScratchpad
@@ -155,6 +136,7 @@ export class AnchoredContextCompactor implements BaseContextCompactor {
       ...scratchpadEvent,
       isScratchpad: true,
       author: 'system',
+      ...(lastCompactedEvent.id ? {endEventId: lastCompactedEvent.id} : {}),
       ...(invocationContext.isolationScope === undefined
         ? {}
         : {isolationScope: invocationContext.isolationScope}),
@@ -172,20 +154,22 @@ export class AnchoredContextCompactor implements BaseContextCompactor {
         : []),
       ...rawEventsToCompact.filter(shouldReplaceEvent),
     ]);
-    const firstReplacedIndex = events.findIndex((event) =>
-      replacedEvents.has(event),
-    );
+    const lastCompactedIndex = events.indexOf(lastCompactedEvent);
     const newEventsList: Event[] = [];
     let insertedScratchpad = false;
     for (let index = 0; index < events.length; index++) {
       const event = events[index];
-      if (index === firstReplacedIndex) {
+      if (!replacedEvents.has(event)) {
+        newEventsList.push(event);
+      }
+      if (index === lastCompactedIndex) {
         newEventsList.push(updatedScratchpad);
         insertedScratchpad = true;
       }
-      if (!replacedEvents.has(event)) newEventsList.push(event);
     }
-    if (!insertedScratchpad) newEventsList.push(updatedScratchpad);
+    if (!insertedScratchpad) {
+      newEventsList.push(updatedScratchpad);
+    }
 
     // Mutate the original session events array.
     events.length = 0;

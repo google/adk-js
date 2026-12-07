@@ -337,4 +337,92 @@ describe('AnchoredContextCompactor', () => {
     expect(context.session.events[2].id).toBe('3');
     expect(context.session.events[3].id).toBe('4');
   });
+
+  it('retains events sharing the same millisecond across consecutive compactions', async () => {
+    const compactor = new AnchoredContextCompactor({
+      tokenThreshold: 10,
+      eventRetentionSize: 2,
+      summarizer: new MockSummarizer(),
+    });
+
+    const sameTimestamp = 1_700_000_000_000;
+    const makeEvent = (id: string) => {
+      const event = createMockEvent(id, 5);
+      event.timestamp = sameTimestamp;
+      return event;
+    };
+
+    const context = createMockInvocationContext([
+      makeEvent('1'),
+      makeEvent('2'),
+      makeEvent('3'),
+      makeEvent('4'),
+    ]);
+
+    await compactor.compact(context);
+
+    const firstScratchpad = context.session.events[0] as CompactedEvent;
+    expect(isScratchpadEvent(firstScratchpad)).toBe(true);
+    expect(firstScratchpad.endEventId).toBe('2');
+    expect(context.session.events.map((e) => e.id)).toEqual([
+      'mock-id',
+      '3',
+      '4',
+    ]);
+
+    // Add two more events in the exact same millisecond and compact again.
+    context.session.events.push(makeEvent('5'), makeEvent('6'));
+    expect(await compactor.shouldCompact(context)).toBe(true);
+
+    await compactor.compact(context);
+
+    const secondScratchpad = context.session.events[0] as CompactedEvent;
+    expect(secondScratchpad.endEventId).toBe('4');
+    expect(secondScratchpad.compactedContent).toBe('Mock summary of 3 events');
+    expect(context.session.events.map((e) => e.id)).toEqual([
+      'mock-id',
+      '5',
+      '6',
+    ]);
+  });
+
+  it('places scoped scratchpad after surviving shared compacted events at the same millisecond', async () => {
+    const compactor = new AnchoredContextCompactor({
+      tokenThreshold: 0,
+      eventRetentionSize: 1,
+      summarizer: new MockSummarizer(),
+    });
+
+    const sameTimestamp = 1_700_000_000_000;
+    const currentEvent = createMockEvent('current', 5);
+    currentEvent.timestamp = sameTimestamp;
+    currentEvent.isolationScope = 'current';
+
+    const sharedEvent = createMockEvent('shared', 5);
+    sharedEvent.timestamp = sameTimestamp;
+
+    const retainedCurrentEvent = createMockEvent('retained', 5);
+    retainedCurrentEvent.timestamp = sameTimestamp;
+    retainedCurrentEvent.isolationScope = 'current';
+
+    const context = createMockInvocationContext([
+      currentEvent,
+      sharedEvent,
+      retainedCurrentEvent,
+    ]);
+    context.isolationScope = 'current';
+
+    await compactor.compact(context);
+
+    expect(context.session.events.map((e) => e.id)).toEqual([
+      'shared',
+      'mock-id',
+      'retained',
+    ]);
+    expect((context.session.events[1] as CompactedEvent).endEventId).toBe(
+      'shared',
+    );
+    // Only 'retained' remains active alongside the scratchpad (1 raw event <= retention 1).
+    expect(await compactor.shouldCompact(context)).toBe(false);
+  });
 });
