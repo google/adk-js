@@ -19,19 +19,28 @@ import {join} from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {
+  type AnthropicUsageLike,
   buildAnthropicThinkingParam,
+  buildAnthropicUsageMetadata,
+  buildFinalAnthropicResponse,
   ClaudeRole,
   contentBlockToPart,
   contentToMessageParam,
   createAnthropicClient,
   createDirectAnthropicClient,
+  extractNumericUsageCounts,
   extractSystemInstructionText,
+  extractThinkingTokenCount,
   functionDeclarationToToolParam,
+  isTruncatingStopReason,
   messageToGenerateContentResponse,
+  parseToolUseArgsJson,
   partToMessageBlock,
+  REFUSED_TOOL_USE_ERROR_MESSAGE,
   toClaudeRole,
   toGoogleGenaiFinishReason,
   ToolUseIdSanitizer,
+  TRUNCATED_TOOL_USE_ERROR_MESSAGE,
 } from '../../src/models/anthropic_utils.js';
 
 const {mockAnthropicVertexCtor, mockImportState} = vi.hoisted(() => {
@@ -1666,6 +1675,7 @@ describe('Claude conversion helpers', () => {
           ],
         },
         finishReason: FinishReason.STOP,
+        modelVersion: 'claude-sonnet-4-6@default',
         usageMetadata: {
           promptTokenCount: 42,
           candidatesTokenCount: 18,
@@ -1871,6 +1881,547 @@ describe('Claude conversion helpers', () => {
         expect(response.finishReason).toBe(expectedFinishReason);
       },
     );
+
+    it('sets modelVersion when message.model is non-empty and omits it when empty', () => {
+      const withModel = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({model: 'claude-sonnet-4-20250514'}),
+      );
+      expect(withModel.modelVersion).toBe('claude-sonnet-4-20250514');
+
+      const withoutModel = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({model: ''}),
+      );
+      expect(withoutModel.modelVersion).toBeUndefined();
+      expect('modelVersion' in withoutModel).toBe(false);
+    });
+
+    it('accounts for cache_read and cache_creation tokens in promptTokenCount and LlmResponse', () => {
+      const message = createSampleAnthropicMessage({
+        usage: {
+          input_tokens: 10,
+          output_tokens: 20,
+          cache_creation_input_tokens: 15,
+          cache_read_input_tokens: 75,
+          cache_creation: null,
+          inference_geo: null,
+          output_tokens_details: null,
+          server_tool_use: null,
+          service_tier: null,
+          speed: null,
+        },
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.usageMetadata).toEqual({
+        promptTokenCount: 100,
+        candidatesTokenCount: 20,
+        totalTokenCount: 120,
+        cachedContentTokenCount: 75,
+      });
+      expect(response.cacheCreationTokenCount).toBe(15);
+    });
+
+    it('preserves zero cache counts and omits null cache counts', () => {
+      const zeroCounts = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({
+          usage: {
+            input_tokens: 12,
+            output_tokens: 5,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+      );
+      expect(zeroCounts.usageMetadata?.cachedContentTokenCount).toBe(0);
+      expect(zeroCounts.cacheCreationTokenCount).toBe(0);
+
+      const nullCounts = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({
+          usage: {
+            input_tokens: 12,
+            output_tokens: 5,
+            cache_creation_input_tokens: null,
+            cache_read_input_tokens: null,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+      );
+      expect(
+        'cachedContentTokenCount' in (nullCounts.usageMetadata ?? {}),
+      ).toBe(false);
+      expect('cacheCreationTokenCount' in nullCounts).toBe(false);
+    });
+
+    it.each(['max_tokens', 'model_context_window_exceeded'] as const)(
+      'sets errorCode and preserves preceding text when %s truncates tool_use',
+      (stopReason) => {
+        const message = createSampleAnthropicMessage({
+          stop_reason: stopReason,
+          content: [
+            {type: 'text', text: 'Partial explanation', citations: null},
+            {
+              type: 'tool_use',
+              id: 'toolu_truncated',
+              name: 'writeFile',
+              input: {path: '/tmp/incomplete'},
+              caller: {type: 'direct'},
+            },
+          ],
+          usage: {
+            input_tokens: 5,
+            output_tokens: 2,
+            cache_creation_input_tokens: 7,
+            cache_read_input_tokens: 0,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        });
+
+        const response = messageToGenerateContentResponse(message);
+        expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorCode).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorMessage).toBe(TRUNCATED_TOOL_USE_ERROR_MESSAGE);
+        expect(response.cacheCreationTokenCount).toBe(7);
+        expect(response.content?.parts).toEqual([
+          {text: 'Partial explanation'},
+        ]);
+      },
+    );
+
+    it.each(['max_tokens', 'model_context_window_exceeded'] as const)(
+      'omits content and preserves usage when %s truncates a lone tool_use block',
+      (stopReason) => {
+        const message = createSampleAnthropicMessage({
+          stop_reason: stopReason,
+          content: [
+            {type: 'text', text: '   ', citations: null},
+            {
+              type: 'tool_use',
+              id: 'toolu_truncated',
+              name: 'writeFile',
+              input: {path: '/tmp/incomplete'},
+              caller: {type: 'direct'},
+            },
+          ],
+          usage: {
+            input_tokens: 5,
+            output_tokens: 2,
+            cache_creation_input_tokens: 7,
+            cache_read_input_tokens: 3,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        });
+
+        const response = messageToGenerateContentResponse(message);
+        expect(response.content).toBeUndefined();
+        expect('content' in response).toBe(false);
+        expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorCode).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorMessage).toBe(TRUNCATED_TOOL_USE_ERROR_MESSAGE);
+        expect(response.cacheCreationTokenCount).toBe(7);
+        expect(response.usageMetadata).toEqual({
+          promptTokenCount: 15,
+          candidatesTokenCount: 2,
+          totalTokenCount: 17,
+          cachedContentTokenCount: 3,
+        });
+      },
+    );
+
+    it.each<[Anthropic.StopReason | null | string, FinishReason]>([
+      ['refusal', FinishReason.SAFETY],
+      ['max_tokens', FinishReason.MAX_TOKENS],
+      ['model_context_window_exceeded', FinishReason.MAX_TOKENS],
+      ['unknown_reason', FinishReason.FINISH_REASON_UNSPECIFIED],
+      [null, FinishReason.FINISH_REASON_UNSPECIFIED],
+    ])(
+      'sets errorCode and omits content on empty non-STOP response (%s)',
+      (stopReason, expectedFinishReason) => {
+        const message = createSampleAnthropicMessage({
+          stop_reason: stopReason as Anthropic.StopReason | null,
+          content: [{type: 'text', text: '\n  ', citations: null}],
+        });
+
+        const response = messageToGenerateContentResponse(message);
+        expect(response.content).toBeUndefined();
+        expect('content' in response).toBe(false);
+        expect(response.finishReason).toBe(expectedFinishReason);
+        expect(response.errorCode).toBe(expectedFinishReason);
+        expect(response.errorMessage).toBe(
+          `Claude stopped with ${expectedFinishReason} (${String(stopReason)}) and no content.`,
+        );
+      },
+    );
+
+    it('keeps thinking parts while setting errorCode on max_tokens with only thinking and empty text', () => {
+      const message = createSampleAnthropicMessage({
+        stop_reason: 'max_tokens',
+        content: [
+          {type: 'thinking', thinking: 'Reason.', signature: 'sig'},
+          {type: 'redacted_thinking', data: 'hidden'},
+          {type: 'text', text: '', citations: null},
+        ],
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.content?.parts).toEqual([
+        {text: 'Reason.', thought: true, thoughtSignature: 'sig'},
+        {thought: true, thoughtSignature: 'hidden'},
+      ]);
+      expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(response.errorCode).toBe(FinishReason.MAX_TOKENS);
+      expect(response.errorMessage).toBe(
+        'Claude stopped with MAX_TOKENS (max_tokens) and no content.',
+      );
+    });
+
+    it('omits content without setting an error on empty end_turn responses', () => {
+      const message = createSampleAnthropicMessage({
+        stop_reason: 'end_turn',
+        content: [],
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.content).toBeUndefined();
+      expect('content' in response).toBe(false);
+      expect(response.finishReason).toBe(FinishReason.STOP);
+      expect(response.errorCode).toBeUndefined();
+      expect(response.errorMessage).toBeUndefined();
+    });
+
+    it('keeps a preceding complete tool_use block when max_tokens truncates trailing text', () => {
+      const message = createSampleAnthropicMessage({
+        stop_reason: 'max_tokens',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_complete',
+            name: 'getWeather',
+            input: {city: 'Paris'},
+            caller: {type: 'direct'},
+          },
+          {
+            type: 'text',
+            text: 'Checking the forecast for',
+            citations: null,
+          },
+        ],
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(response.errorCode).toBeUndefined();
+      expect(response.errorMessage).toBeUndefined();
+      expect(response.content?.parts).toEqual([
+        {
+          functionCall: {
+            id: 'toolu_complete',
+            name: 'getWeather',
+            args: {city: 'Paris'},
+          },
+        },
+        {text: 'Checking the forecast for'},
+      ]);
+    });
+
+    it('omits tool_use blocks and sets SAFETY errorCode on non-streaming refusal responses', () => {
+      const toolOnlyMessage = createSampleAnthropicMessage({
+        stop_reason: 'refusal',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_refused',
+            name: 'writeFile',
+            input: {path: '/tmp/blocked'},
+            caller: {type: 'direct'},
+          },
+        ],
+        usage: {
+          input_tokens: 10,
+          output_tokens: 4,
+          cache_creation_input_tokens: 6,
+          cache_read_input_tokens: 2,
+          cache_creation: null,
+          inference_geo: null,
+          output_tokens_details: null,
+          server_tool_use: null,
+          service_tier: null,
+          speed: null,
+        },
+      });
+
+      const toolOnlyResponse =
+        messageToGenerateContentResponse(toolOnlyMessage);
+      expect(toolOnlyResponse.content).toBeUndefined();
+      expect('content' in toolOnlyResponse).toBe(false);
+      expect(toolOnlyResponse.finishReason).toBe(FinishReason.SAFETY);
+      expect(toolOnlyResponse.errorCode).toBe(FinishReason.SAFETY);
+      expect(toolOnlyResponse.errorMessage).toBe(
+        REFUSED_TOOL_USE_ERROR_MESSAGE,
+      );
+      expect(toolOnlyResponse.cacheCreationTokenCount).toBe(6);
+      expect(toolOnlyResponse.usageMetadata).toEqual({
+        promptTokenCount: 18,
+        candidatesTokenCount: 4,
+        totalTokenCount: 22,
+        cachedContentTokenCount: 2,
+      });
+
+      const textAndToolMessage = createSampleAnthropicMessage({
+        stop_reason: 'refusal',
+        content: [
+          {type: 'text', text: 'Cannot complete that action.', citations: null},
+          {
+            type: 'tool_use',
+            id: 'toolu_refused_with_text',
+            name: 'writeFile',
+            input: {path: '/tmp/blocked'},
+            caller: {type: 'direct'},
+          },
+        ],
+      });
+
+      const textAndToolResponse =
+        messageToGenerateContentResponse(textAndToolMessage);
+      expect(textAndToolResponse.finishReason).toBe(FinishReason.SAFETY);
+      expect(textAndToolResponse.errorCode).toBe(FinishReason.SAFETY);
+      expect(textAndToolResponse.errorMessage).toBe(
+        REFUSED_TOOL_USE_ERROR_MESSAGE,
+      );
+      expect(textAndToolResponse.content?.parts).toEqual([
+        {text: 'Cannot complete that action.'},
+      ]);
+
+      const textOnlyMessage = createSampleAnthropicMessage({
+        stop_reason: 'refusal',
+        content: [
+          {type: 'text', text: 'I cannot assist with that.', citations: null},
+        ],
+      });
+
+      const textOnlyResponse =
+        messageToGenerateContentResponse(textOnlyMessage);
+      expect(textOnlyResponse.finishReason).toBe(FinishReason.SAFETY);
+      expect(textOnlyResponse.errorCode).toBeUndefined();
+      expect(textOnlyResponse.errorMessage).toBeUndefined();
+      expect(textOnlyResponse.content?.parts).toEqual([
+        {text: 'I cannot assist with that.'},
+      ]);
+    });
+  });
+
+  describe('extractThinkingTokenCount', () => {
+    it('clamps thinking tokens by output_tokens and handles nullish values', () => {
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 100,
+          output_tokens_details: {thinking_tokens: 60},
+        }),
+      ).toBe(60);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 20,
+          output_tokens_details: {thinking_tokens: 50},
+        }),
+      ).toBe(20);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 20,
+          output_tokens_details: {thinking_tokens: 0},
+        }),
+      ).toBe(0);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: null,
+          output_tokens_details: {thinking_tokens: 15},
+        }),
+      ).toBe(15);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 20,
+          output_tokens_details: null,
+        }),
+      ).toBeUndefined();
+      expect(extractThinkingTokenCount(null)).toBeUndefined();
+    });
+  });
+
+  describe('extractNumericUsageCounts and buildAnthropicUsageMetadata', () => {
+    it('extracts numeric counts and builds disjoint usage metadata', () => {
+      const usage: AnthropicUsageLike = {
+        input_tokens: 10,
+        output_tokens: 100,
+        cache_read_input_tokens: 75,
+        cache_creation_input_tokens: 15,
+        output_tokens_details: {thinking_tokens: 60},
+      };
+
+      expect(extractNumericUsageCounts(usage)).toEqual({
+        uncachedInputTokens: 10,
+        outputTokens: 100,
+        cachedInputTokens: 75,
+        cacheCreationTokens: 15,
+        thinkingTokens: 60,
+      });
+
+      expect(buildAnthropicUsageMetadata(usage)).toEqual({
+        usageMetadata: {
+          promptTokenCount: 100,
+          candidatesTokenCount: 40,
+          totalTokenCount: 110 + 90,
+          cachedContentTokenCount: 75,
+          thoughtsTokenCount: 60,
+        },
+        cacheCreationTokenCount: 15,
+      });
+    });
+
+    it('defaults missing usage counts to zero while omitting optional fields', () => {
+      expect(buildAnthropicUsageMetadata(undefined)).toEqual({
+        usageMetadata: {
+          promptTokenCount: 0,
+          candidatesTokenCount: 0,
+          totalTokenCount: 0,
+        },
+      });
+    });
+  });
+
+  describe('isTruncatingStopReason', () => {
+    it('identifies truncating stop reasons only', () => {
+      expect(isTruncatingStopReason('max_tokens')).toBe(true);
+      expect(isTruncatingStopReason('model_context_window_exceeded')).toBe(
+        true,
+      );
+      expect(isTruncatingStopReason('end_turn')).toBe(false);
+      expect(isTruncatingStopReason('tool_use')).toBe(false);
+      expect(isTruncatingStopReason('refusal')).toBe(false);
+      expect(isTruncatingStopReason(null)).toBe(false);
+      expect(isTruncatingStopReason(undefined)).toBe(false);
+    });
+  });
+
+  describe('parseToolUseArgsJson', () => {
+    it('returns an empty object for empty or whitespace-only JSON', () => {
+      expect(parseToolUseArgsJson('getWeather', '')).toEqual({});
+      expect(parseToolUseArgsJson('getWeather', '  \n\t ')).toEqual({});
+    });
+
+    it('parses a valid JSON object string', () => {
+      expect(
+        parseToolUseArgsJson('getWeather', '{"city": "Paris", "days": 2}'),
+      ).toEqual({city: 'Paris', days: 2});
+    });
+
+    it('throws with SyntaxError cause for malformed JSON', () => {
+      let caught: unknown;
+      try {
+        parseToolUseArgsJson('getWeather', '{"city":');
+      } catch (err: unknown) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const error = caught as Error;
+      expect(error.message).toBe(
+        'Invalid JSON arguments for tool "getWeather".',
+      );
+      expect(error.cause).toBeInstanceOf(SyntaxError);
+    });
+
+    it.each(['[1, 2]', '"hello"', '42', 'null', 'true'])(
+      'throws when parsed JSON value (%s) is not a plain object',
+      (rawJson) => {
+        expect(() => parseToolUseArgsJson('searchDocs', rawJson)).toThrow(
+          'ToolUseBlock input for "searchDocs" must be a JSON object.',
+        );
+      },
+    );
+  });
+
+  describe('buildFinalAnthropicResponse', () => {
+    it('preserves partial flag and visible content on non-STOP turns without setting empty error', () => {
+      const response = buildFinalAnthropicResponse({
+        parts: [{text: 'Partial answer'}],
+        stopReason: 'max_tokens',
+        usage: {input_tokens: 4, output_tokens: 3},
+        modelVersion: 'claude-sonnet-5-5',
+        partial: false,
+      });
+
+      expect(response).toEqual({
+        content: {role: 'model', parts: [{text: 'Partial answer'}]},
+        finishReason: FinishReason.MAX_TOKENS,
+        usageMetadata: {
+          promptTokenCount: 4,
+          candidatesTokenCount: 3,
+          totalTokenCount: 7,
+        },
+        modelVersion: 'claude-sonnet-5-5',
+        partial: false,
+      });
+    });
+
+    it('attaches streamErrorMessage ahead of empty-response errors on non-STOP turns', () => {
+      const responseWithText = buildFinalAnthropicResponse({
+        parts: [{text: 'Partial answer'}],
+        stopReason: 'refusal',
+        usage: {input_tokens: 4, output_tokens: 3},
+        modelVersion: 'claude-sonnet-5-5',
+        streamErrorMessage:
+          'Claude stopped with SAFETY (refusal), so tool calls were not returned.',
+        partial: false,
+      });
+
+      expect(responseWithText.finishReason).toBe(FinishReason.SAFETY);
+      expect(responseWithText.errorCode).toBe(FinishReason.SAFETY);
+      expect(responseWithText.errorMessage).toBe(
+        'Claude stopped with SAFETY (refusal), so tool calls were not returned.',
+      );
+      expect(responseWithText.content?.parts).toEqual([
+        {text: 'Partial answer'},
+      ]);
+
+      const responseWithoutParts = buildFinalAnthropicResponse({
+        parts: [],
+        stopReason: undefined,
+        usage: {input_tokens: 4, output_tokens: 0},
+        modelVersion: 'claude-sonnet-5-5',
+        streamErrorMessage:
+          'The stream ended unexpectedly before completion, so tool calls were not returned.',
+        partial: false,
+      });
+
+      expect(responseWithoutParts.content).toBeUndefined();
+      expect(responseWithoutParts.finishReason).toBe(
+        FinishReason.FINISH_REASON_UNSPECIFIED,
+      );
+      expect(responseWithoutParts.errorCode).toBe(
+        FinishReason.FINISH_REASON_UNSPECIFIED,
+      );
+      expect(responseWithoutParts.errorMessage).toBe(
+        'The stream ended unexpectedly before completion, so tool calls were not returned.',
+      );
+    });
   });
 
   describe('functionDeclarationToToolParam', () => {

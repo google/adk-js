@@ -12,6 +12,7 @@ import {
   LlmAgent,
   LLMRegistry,
   RoutedLlm,
+  StreamingMode,
 } from '@google/adk';
 import {AnthropicLlm, Claude} from '@google/adk-integrations';
 import {createUserContent, FinishReason} from '@google/genai';
@@ -28,9 +29,11 @@ const {mockMessagesCreate, mockAnthropicCtor, mockAnthropicVertexCtor} =
     const createFn =
       vi.fn<
         (
-          body: Anthropic.MessageCreateParamsNonStreaming,
+          body: Anthropic.MessageCreateParams,
           options?: Anthropic.RequestOptions,
-        ) => Promise<Anthropic.Message>
+        ) => Promise<
+          Anthropic.Message | AsyncIterable<Anthropic.RawMessageStreamEvent>
+        >
       >();
     const anthropicCtor = vi.fn(function (this: {
       apiKey?: string | null;
@@ -67,6 +70,18 @@ vi.mock('@anthropic-ai/sdk', () => ({
 vi.mock('@anthropic-ai/vertex-sdk', () => ({
   AnthropicVertex: mockAnthropicVertexCtor,
 }));
+
+function createMockAnthropicStream(
+  events: Anthropic.RawMessageStreamEvent[],
+): AsyncIterable<Anthropic.RawMessageStreamEvent> {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const event of events) {
+        yield event;
+      }
+    },
+  };
+}
 
 function createAnthropicMessage(
   overrides: Partial<Anthropic.Message> = {},
@@ -716,5 +731,864 @@ describe('AnthropicLlm and Claude Integration', () => {
         content: [{type: 'text', text: 'What should I pack?'}],
       },
     ]);
+  });
+
+  it('streams multi-turn thinking, chunked tool calls, redacted thinking, and usage under StreamingMode.SSE with AnthropicLlm', async () => {
+    const weatherExecuteSpy = vi.fn(async ({city}: {city: string}) => ({
+      status: 'success',
+      report: `Weather in ${city}: sunny, 25C.`,
+    }));
+    const timeExecuteSpy = vi.fn(async ({city}: {city: string}) => ({
+      status: 'success',
+      report: `Time in ${city}: 14:00.`,
+    }));
+
+    const sseWeatherTool = new FunctionTool({
+      name: 'getWeather',
+      description: 'Gets weather for a city.',
+      parameters: z.object({city: z.string()}),
+      execute: weatherExecuteSpy,
+    });
+    const sseTimeTool = new FunctionTool({
+      name: 'getCurrentTime',
+      description: 'Gets current time for a city.',
+      parameters: z.object({city: z.string()}),
+      execute: timeExecuteSpy,
+    });
+
+    mockMessagesCreate
+      .mockResolvedValueOnce(
+        createMockAnthropicStream([
+          {
+            type: 'message_start',
+            message: createAnthropicMessage({
+              id: 'msg_sse_turn1_call',
+              model: 'claude-sonnet-5-5',
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 100,
+                output_tokens: 0,
+                cache_creation_input_tokens: 12,
+                cache_read_input_tokens: 40,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'thinking', thinking: '', signature: ''},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'thinking_delta', thinking: 'Checking '},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'thinking_delta', thinking: 'weather.'},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'signature_delta', signature: 'sig_sse_1'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'text_delta', text: '\n\n'},
+          },
+          {type: 'content_block_stop', index: 1},
+          {
+            type: 'content_block_start',
+            index: 2,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu-sse-weather',
+              name: 'getWeather',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 2,
+            delta: {type: 'input_json_delta', partial_json: '{"city": "New '},
+          },
+          {
+            type: 'content_block_delta',
+            index: 2,
+            delta: {type: 'input_json_delta', partial_json: 'York"}'},
+          },
+          {type: 'content_block_stop', index: 2},
+          {
+            type: 'message_delta',
+            delta: {
+              container: null,
+              stop_details: null,
+              stop_reason: 'tool_use',
+              stop_sequence: null,
+            },
+            usage: {
+              input_tokens: null,
+              output_tokens: 73,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              output_tokens_details: {thinking_tokens: 50},
+              server_tool_use: null,
+            },
+          },
+          {type: 'message_stop'},
+        ]),
+      )
+      .mockResolvedValueOnce(
+        createMockAnthropicStream([
+          {
+            type: 'message_start',
+            message: createAnthropicMessage({
+              id: 'msg_sse_turn1_answer',
+              model: 'claude-sonnet-5-5',
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 200,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 80,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'It is sunny '},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'in New York.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'message_delta',
+            delta: {
+              container: null,
+              stop_details: null,
+              stop_reason: 'end_turn',
+              stop_sequence: null,
+            },
+            usage: {
+              input_tokens: null,
+              output_tokens: 18,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+            },
+          },
+          {type: 'message_stop'},
+        ]),
+      )
+      .mockResolvedValueOnce(
+        createMockAnthropicStream([
+          {
+            type: 'message_start',
+            message: createAnthropicMessage({
+              id: 'msg_sse_turn2_call',
+              model: 'claude-sonnet-5-5',
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 240,
+                output_tokens: 0,
+                cache_creation_input_tokens: null,
+                cache_read_input_tokens: null,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'redacted_thinking',
+              data: 'redacted_sse_blob',
+            },
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu-sse-time',
+              name: 'getCurrentTime',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {
+              type: 'input_json_delta',
+              partial_json: '{"city":"New York"}',
+            },
+          },
+          {type: 'content_block_stop', index: 1},
+          {
+            type: 'message_delta',
+            delta: {
+              container: null,
+              stop_details: null,
+              stop_reason: 'tool_use',
+              stop_sequence: null,
+            },
+            usage: {
+              input_tokens: null,
+              output_tokens: 30,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+            },
+          },
+          {type: 'message_stop'},
+        ]),
+      )
+      .mockResolvedValueOnce(
+        createMockAnthropicStream([
+          {
+            type: 'message_start',
+            message: createAnthropicMessage({
+              id: 'msg_sse_turn2_answer',
+              model: 'claude-sonnet-5-5',
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 290,
+                output_tokens: 0,
+                cache_creation_input_tokens: null,
+                cache_read_input_tokens: null,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'It is 14:00 in New York.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'message_delta',
+            delta: {
+              container: null,
+              stop_details: null,
+              stop_reason: 'end_turn',
+              stop_sequence: null,
+            },
+            usage: {
+              input_tokens: null,
+              output_tokens: 12,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+            },
+          },
+          {type: 'message_stop'},
+        ]),
+      );
+
+    const agent = new LlmAgent({
+      name: 'sseAnthropicAgent',
+      model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+      instruction: 'Use tools to answer weather and time questions.',
+      generateContentConfig: {
+        thinkingConfig: {thinkingBudget: 4096},
+      },
+      tools: [sseWeatherTool, sseTimeTool],
+    });
+
+    const runner = new InMemoryRunner({agent, appName: agent.name});
+    const session = await runner.sessionService.createSession({
+      appName: agent.name,
+      userId: 'sseUser',
+    });
+
+    const turn1Events: Event[] = [];
+    let sawFinalToolCall = false;
+    for await (const event of runner.runAsync({
+      userId: 'sseUser',
+      sessionId: session.id,
+      newMessage: createUserContent('Weather in New York?'),
+      runConfig: {streamingMode: StreamingMode.SSE},
+    })) {
+      turn1Events.push(event);
+      if (
+        !event.partial &&
+        event.content?.parts?.some((p) => Boolean(p.functionCall))
+      ) {
+        sawFinalToolCall = true;
+      } else if (!sawFinalToolCall) {
+        expect(weatherExecuteSpy).not.toHaveBeenCalled();
+      }
+    }
+
+    expect(weatherExecuteSpy).toHaveBeenCalledTimes(1);
+    const turn1PartialFcEvents = turn1Events.filter(
+      (e) =>
+        e.partial === true &&
+        e.content?.parts?.some((p) => Boolean(p.functionCall)),
+    );
+    expect(turn1PartialFcEvents.length).toBeGreaterThanOrEqual(2);
+    expect(
+      turn1PartialFcEvents[0]?.content?.parts?.[0]?.functionCall?.willContinue,
+    ).toBe(true);
+    expect(
+      turn1PartialFcEvents.some((e) =>
+        Boolean(e.content?.parts?.[0]?.functionCall?.partialArgs?.length),
+      ),
+    ).toBe(true);
+
+    const turn1FinalToolEvent = turn1Events.find(
+      (e) =>
+        e.partial === false &&
+        e.content?.parts?.some((p) => Boolean(p.functionCall)),
+    );
+    expect(turn1FinalToolEvent).toMatchObject({
+      finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-5-5',
+      cacheCreationTokenCount: 12,
+      usageMetadata: {
+        promptTokenCount: 152,
+        candidatesTokenCount: 23,
+        thoughtsTokenCount: 50,
+        cachedContentTokenCount: 40,
+        totalTokenCount: 225,
+      },
+      content: {
+        role: 'model',
+        parts: [
+          {
+            text: 'Checking weather.',
+            thought: true,
+            thoughtSignature: 'sig_sse_1',
+          },
+          {
+            functionCall: {
+              id: 'toolu-sse-weather',
+              name: 'getWeather',
+              args: {city: 'New York'},
+            },
+          },
+        ],
+      },
+    });
+
+    const turn2Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'sseUser',
+      sessionId: session.id,
+      newMessage: createUserContent('And the time?'),
+      runConfig: {streamingMode: StreamingMode.SSE},
+    })) {
+      turn2Events.push(event);
+    }
+
+    expect(timeExecuteSpy).toHaveBeenCalledTimes(1);
+    expect(turn2Events.at(-1)).toMatchObject({
+      partial: false,
+      finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-5-5',
+      content: {
+        role: 'model',
+        parts: [{text: 'It is 14:00 in New York.'}],
+      },
+    });
+
+    const persistedSession = await runner.sessionService.getSession({
+      appName: agent.name,
+      userId: 'sseUser',
+      sessionId: session.id,
+    });
+    expect(persistedSession).toBeDefined();
+    expect(persistedSession?.events.every((e) => e.partial !== true)).toBe(
+      true,
+    );
+
+    const persistedToolCall = persistedSession?.events.find((e) =>
+      e.content?.parts?.some((p) => p.functionCall?.id === 'toolu-sse-weather'),
+    );
+    expect(persistedToolCall?.content?.parts?.[0]).toEqual({
+      text: 'Checking weather.',
+      thought: true,
+      thoughtSignature: 'sig_sse_1',
+    });
+    expect(persistedToolCall?.cacheCreationTokenCount).toBe(12);
+    expect(persistedToolCall?.modelVersion).toBe('claude-sonnet-5-5');
+
+    expect(mockMessagesCreate).toHaveBeenCalledTimes(4);
+    for (const call of mockMessagesCreate.mock.calls) {
+      expect(call[0]).toMatchObject({stream: true});
+    }
+    const fourthCallMessages = mockMessagesCreate.mock.calls[3]?.[0]?.messages;
+    expect(fourthCallMessages).toEqual([
+      {role: 'user', content: [{type: 'text', text: 'Weather in New York?'}]},
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'thinking',
+            thinking: 'Checking weather.',
+            signature: 'sig_sse_1',
+          },
+          {
+            type: 'tool_use',
+            id: 'toolu-sse-weather',
+            name: 'getWeather',
+            input: {city: 'New York'},
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu-sse-weather',
+            content: JSON.stringify({
+              status: 'success',
+              report: 'Weather in New York: sunny, 25C.',
+            }),
+            is_error: false,
+          },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [{type: 'text', text: 'It is sunny in New York.'}],
+      },
+      {role: 'user', content: [{type: 'text', text: 'And the time?'}]},
+      {
+        role: 'assistant',
+        content: [
+          {type: 'redacted_thinking', data: 'redacted_sse_blob'},
+          {
+            type: 'tool_use',
+            id: 'toolu-sse-time',
+            name: 'getCurrentTime',
+            input: {city: 'New York'},
+          },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu-sse-time',
+            content: JSON.stringify({
+              status: 'success',
+              report: 'Time in New York: 14:00.',
+            }),
+            is_error: false,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('streams multi-turn tool calls under StreamingMode.SSE with Claude on Vertex AI', async () => {
+    mockMessagesCreate
+      .mockResolvedValueOnce(
+        createMockAnthropicStream([
+          {
+            type: 'message_start',
+            message: createAnthropicMessage({
+              model: 'claude-sonnet-4-6@default',
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 30,
+                output_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 10,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_vertex_1',
+              name: 'get_weather',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {
+              type: 'input_json_delta',
+              partial_json: '{"city":"New York"}',
+            },
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'message_delta',
+            delta: {
+              container: null,
+              stop_details: null,
+              stop_reason: 'tool_use',
+              stop_sequence: null,
+            },
+            usage: {
+              input_tokens: null,
+              output_tokens: 14,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+            },
+          },
+          {type: 'message_stop'},
+        ]),
+      )
+      .mockResolvedValueOnce(
+        createMockAnthropicStream([
+          {
+            type: 'message_start',
+            message: createAnthropicMessage({
+              model: 'claude-sonnet-4-6@default',
+              content: [],
+              stop_reason: null,
+            }),
+          },
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Vertex Claude SSE answer.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'message_delta',
+            delta: {
+              container: null,
+              stop_details: null,
+              stop_reason: 'end_turn',
+              stop_sequence: null,
+            },
+            usage: {
+              input_tokens: 55,
+              output_tokens: 6,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 20,
+              output_tokens_details: null,
+              server_tool_use: null,
+            },
+          },
+          {type: 'message_stop'},
+        ]),
+      );
+
+    const agent = new LlmAgent({
+      name: 'sseVertexClaudeAgent',
+      model: new Claude({model: 'claude-sonnet-4-6@default'}),
+      instruction: 'Answer weather questions.',
+      tools: [getWeatherTool],
+    });
+    const runner = new InMemoryRunner({agent, appName: agent.name});
+    const session = await runner.sessionService.createSession({
+      appName: agent.name,
+      userId: 'vertexUser',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'vertexUser',
+      sessionId: session.id,
+      newMessage: createUserContent('Weather in New York?'),
+      runConfig: {streamingMode: StreamingMode.SSE},
+    })) {
+      events.push(event);
+    }
+
+    expect(mockAnthropicVertexCtor).toHaveBeenCalledTimes(1);
+    expect(mockMessagesCreate).toHaveBeenCalledTimes(2);
+    expect(events.some((e) => e.partial === true)).toBe(true);
+
+    const finalEvent = events.at(-1);
+    expect(finalEvent).toMatchObject({
+      partial: false,
+      finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-4-6@default',
+      cacheCreationTokenCount: 0,
+      usageMetadata: {
+        promptTokenCount: 75,
+        candidatesTokenCount: 6,
+        cachedContentTokenCount: 20,
+        totalTokenCount: 81,
+      },
+      content: {
+        role: 'model',
+        parts: [{text: 'Vertex Claude SSE answer.'}],
+      },
+    });
+
+    const storedSession = await runner.sessionService.getSession({
+      appName: agent.name,
+      userId: 'vertexUser',
+      sessionId: session.id,
+    });
+    expect(storedSession?.events.every((e) => e.partial !== true)).toBe(true);
+    expect(storedSession?.events).toHaveLength(4);
+  });
+
+  it('persists truncated tool_use error and usage metadata without empty parts in session history under StreamingMode.SSE', async () => {
+    const toolExecuteSpy = vi.fn(async () => ({result: 'should not run'}));
+    const dummyTool = new FunctionTool({
+      name: 'writeNote',
+      description: 'Writes a note.',
+      parameters: z.object({text: z.string()}),
+      execute: toolExecuteSpy,
+    });
+
+    mockMessagesCreate.mockResolvedValueOnce(
+      createMockAnthropicStream([
+        {
+          type: 'message_start',
+          message: createAnthropicMessage({
+            model: 'claude-sonnet-5-5',
+            content: [],
+            stop_reason: null,
+            usage: {
+              input_tokens: 20,
+              output_tokens: 0,
+              cache_creation_input_tokens: 9,
+              cache_read_input_tokens: 4,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+        },
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu-cut-off',
+            name: 'writeNote',
+            input: {},
+            caller: {type: 'direct'},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'input_json_delta', partial_json: '{"text": "incomp'},
+        },
+        {
+          type: 'message_delta',
+          delta: {
+            container: null,
+            stop_details: null,
+            stop_reason: 'max_tokens',
+            stop_sequence: null,
+          },
+          usage: {
+            input_tokens: null,
+            output_tokens: 10,
+            cache_creation_input_tokens: null,
+            cache_read_input_tokens: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+          },
+        },
+        {type: 'message_stop'},
+      ]),
+    );
+
+    const agent = new LlmAgent({
+      name: 'sseTruncatedAgent',
+      model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+      instruction: 'Write a note.',
+      tools: [dummyTool],
+    });
+    const runner = new InMemoryRunner({agent, appName: agent.name});
+    const session = await runner.sessionService.createSession({
+      appName: agent.name,
+      userId: 'sseUser',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'sseUser',
+      sessionId: session.id,
+      newMessage: createUserContent('Write a very long note.'),
+      runConfig: {streamingMode: StreamingMode.SSE},
+    })) {
+      events.push(event);
+    }
+
+    expect(toolExecuteSpy).not.toHaveBeenCalled();
+    const finalErrorEvent = events.at(-1);
+    expect(finalErrorEvent).toMatchObject({
+      partial: false,
+      finishReason: FinishReason.MAX_TOKENS,
+      errorCode: FinishReason.MAX_TOKENS,
+      cacheCreationTokenCount: 9,
+      usageMetadata: {
+        promptTokenCount: 33,
+        candidatesTokenCount: 10,
+        cachedContentTokenCount: 4,
+        totalTokenCount: 43,
+      },
+    });
+    expect(finalErrorEvent?.content).toBeUndefined();
+
+    const storedSession = await runner.sessionService.getSession({
+      appName: agent.name,
+      userId: 'sseUser',
+      sessionId: session.id,
+    });
+    expect(storedSession?.events).toHaveLength(2);
+    expect(storedSession?.events[1]).toMatchObject({
+      errorCode: FinishReason.MAX_TOKENS,
+      cacheCreationTokenCount: 9,
+    });
+    expect(storedSession?.events[1]?.content).toBeUndefined();
+  });
+
+  it('stops after one LLM call on a whitespace-only end_turn stream under StreamingMode.SSE', async () => {
+    mockMessagesCreate.mockImplementation(async () =>
+      createMockAnthropicStream([
+        {
+          type: 'message_start',
+          message: createAnthropicMessage({
+            model: 'claude-sonnet-5-5',
+            content: [],
+            stop_reason: null,
+          }),
+        },
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {type: 'text', text: '', citations: null},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'text_delta', text: '   '},
+        },
+        {type: 'content_block_stop', index: 0},
+        {
+          type: 'message_delta',
+          delta: {
+            container: null,
+            stop_details: null,
+            stop_reason: 'end_turn',
+            stop_sequence: null,
+          },
+          usage: {
+            input_tokens: null,
+            output_tokens: 1,
+            cache_creation_input_tokens: null,
+            cache_read_input_tokens: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+          },
+        },
+        {type: 'message_stop'},
+      ]),
+    );
+
+    const agent = new LlmAgent({
+      name: 'sseWhitespaceOnlyAgent',
+      model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+      instruction: 'Answer concisely.',
+    });
+    const runner = new InMemoryRunner({agent, appName: agent.name});
+    const session = await runner.sessionService.createSession({
+      appName: agent.name,
+      userId: 'sseUser',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'sseUser',
+      sessionId: session.id,
+      newMessage: createUserContent('Hello'),
+      runConfig: {streamingMode: StreamingMode.SSE, maxLlmCalls: 5},
+    })) {
+      events.push(event);
+    }
+
+    expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      partial: false,
+      finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-5-5',
+    });
+    expect(events[0]?.content).toBeUndefined();
+    expect(events[0]?.errorCode).toBeUndefined();
   });
 });
