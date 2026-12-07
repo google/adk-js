@@ -4953,7 +4953,7 @@ describe('command: conformance', () => {
     expect(errorSpy).toHaveBeenCalledTimes(3);
   });
 
-  it('throws clear not-implemented errors when calling stubbed conformance runners directly', async () => {
+  it('executes real conformance runners on an empty directory and rejects report generation', async () => {
     conformanceRecordOverride.current = undefined;
     conformanceTestOverride.current = undefined;
 
@@ -4962,14 +4962,25 @@ describe('command: conformance', () => {
         paths: [tempDir],
         streamingMode: StreamingMode.SSE,
       }),
-    ).rejects.toThrow('Conformance recording runner is not implemented yet.');
+    ).resolves.toBeUndefined();
 
     await expect(
       runConformanceTest({
         testPaths: [tempDir],
         mode: 'replay',
+        streamingMode: StreamingMode.NONE,
       }),
-    ).rejects.toThrow('Conformance test runner is not implemented yet.');
+    ).rejects.toThrow('No test cases were found for streaming mode none');
+
+    await expect(
+      runConformanceTest({
+        testPaths: [tempDir],
+        mode: 'replay',
+        generateReport: true,
+      }),
+    ).rejects.toThrow(
+      'Conformance markdown report generation is not implemented yet.',
+    );
   });
 
   it('preserves adk integration conformance command', async () => {
@@ -5011,6 +5022,9 @@ describe('command: conformance', () => {
     expect(recordCmd?.description()).toContain('adk integration conformance');
     expect(testCmd?.description()).toContain('Work in progress');
     expect(testCmd?.description()).toContain('adk integration conformance');
+    expect(conformanceCmd?.description()).not.toContain('not yet implemented');
+    expect(recordCmd?.description()).not.toContain('not yet implemented');
+    expect(testCmd?.description()).not.toContain('not yet implemented');
   });
 });
 
