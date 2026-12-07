@@ -8,6 +8,10 @@ import {Content, FunctionDeclaration, Type} from '@google/genai';
 import {isEqual} from 'lodash-es';
 
 import {BaseAgent} from '../agents/base_agent.js';
+import {
+  createContextCacheConfig,
+  type ResolvedContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
@@ -150,6 +154,24 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
 
 /** Maximum readable prefix length kept in derived child `appName`s. */
 const MAX_CHILD_APP_PREFIX_LENGTH = 48;
+
+/** Maximum cache TTL in seconds propagated to nested {@link AgentTool} runs. */
+const MAX_CHILD_AGENT_CACHE_TTL_SECONDS = 300;
+
+function resolveChildContextCacheConfig(
+  parentConfig: ResolvedContextCacheConfig | undefined,
+): ResolvedContextCacheConfig | undefined {
+  if (parentConfig === undefined) {
+    return undefined;
+  }
+  if (parentConfig.ttlSeconds <= MAX_CHILD_AGENT_CACHE_TTL_SECONDS) {
+    return createContextCacheConfig(parentConfig);
+  }
+  return createContextCacheConfig({
+    ...parentConfig,
+    ttlSeconds: MAX_CHILD_AGENT_CACHE_TTL_SECONDS,
+  });
+}
 
 /** Maximum child sessions cached per isolated `VertexAiSessionService` store. */
 export const MAX_ISOLATED_CHILD_SESSIONS = 1024;
@@ -464,6 +486,9 @@ export class AgentTool extends BaseTool {
       plugins: this.includePlugins
         ? [...(toolContext.invocationContext.pluginManager?.getPlugins() ?? [])]
         : undefined,
+      contextCacheConfig: resolveChildContextCacheConfig(
+        toolContext.invocationContext.contextCacheConfig,
+      ),
     });
 
     // Strip ADK-internal and temp: keys so internal control-plane state stays

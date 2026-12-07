@@ -6,21 +6,25 @@
 
 import {
   AgentTool,
+  App,
   BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
   BasePlugin,
   Context,
+  createContextCacheConfig,
   createEvent,
   createEventActions,
   createSession,
   type Event,
   FunctionTool,
   InMemoryCredentialService,
+  InMemoryRunner,
   InMemorySessionService,
   internalStateKey,
   InvocationContext,
   LlmAgent,
+  type LlmRequest,
   type LlmResponse,
   PluginManager,
   Runner,
@@ -1786,6 +1790,220 @@ describe('AgentTool', () => {
         expect(result).toBe('ok');
         expect(vi.mocked(Runner).mock.calls).toHaveLength(1);
         expect(vi.mocked(Runner).mock.calls[0]?.[0]?.plugins).toEqual([]);
+      });
+    });
+  });
+
+  describe('contextCacheConfig propagation', () => {
+    class CapturingMockLlm extends BaseLlm {
+      readonly requests: LlmRequest[] = [];
+      private step = 0;
+
+      constructor(private readonly responses: readonly LlmResponse[]) {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        this.requests.push(llmRequest);
+        const response =
+          this.responses[Math.min(this.step, this.responses.length - 1)];
+        this.step += 1;
+        yield response;
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connection is not used in CapturingMockLlm.');
+      }
+    }
+
+    it.each([
+      {
+        label: 'caps parent TTL above 300s down to 300s',
+        parentTtlSeconds: 1800,
+        expectedChildTtlSeconds: 300,
+      },
+      {
+        label: 'preserves parent TTL at or below 300s',
+        parentTtlSeconds: 120,
+        expectedChildTtlSeconds: 120,
+      },
+      {
+        label: 'leaves child cacheConfig undefined when parent has none',
+        parentTtlSeconds: undefined,
+        expectedChildTtlSeconds: undefined,
+      },
+    ])('$label', async ({parentTtlSeconds, expectedChildTtlSeconds}) => {
+      await runWithRealRunner(async () => {
+        const httpOptions = {timeout: 5000};
+        const childModel = new CapturingMockLlm([
+          {content: {role: 'model', parts: [{text: 'child result'}]}},
+        ]);
+        const childAgent = new LlmAgent({
+          name: 'toolAgent',
+          description: 'Child agent.',
+          model: childModel,
+        });
+        const parentModel = new CapturingMockLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-cache-1',
+                    name: 'toolAgent',
+                    args: {request: 'check cache'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'done'}]}},
+        ]);
+        const parentAgent = new LlmAgent({
+          name: 'rootAgent',
+          model: parentModel,
+          tools: [new AgentTool({agent: childAgent})],
+        });
+        const cacheConfig =
+          parentTtlSeconds !== undefined
+            ? createContextCacheConfig({
+                minTokens: 1024,
+                ttlSeconds: parentTtlSeconds,
+                cacheIntervals: 5,
+                createHttpOptions: httpOptions,
+              })
+            : undefined;
+        const app = new App({
+          name: 'cachedParentApp',
+          rootAgent: parentAgent,
+          contextCacheConfig: cacheConfig,
+        });
+        const runner = new InMemoryRunner({app});
+        const session = await runner.sessionService.createSession({
+          appName: app.name,
+          userId: 'parentUser',
+        });
+
+        for await (const _ of runner.runAsync({
+          userId: 'parentUser',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'go'}]},
+        })) {
+          // consume events
+        }
+
+        expect(childModel.requests).toHaveLength(1);
+        const childRequest = childModel.requests[0];
+        if (expectedChildTtlSeconds === undefined) {
+          expect(parentModel.requests.map((r) => r.cacheConfig)).toEqual([
+            undefined,
+            undefined,
+          ]);
+          expect(childRequest.cacheConfig).toBeUndefined();
+        } else {
+          expect(
+            parentModel.requests.map((r) => r.cacheConfig?.ttlSeconds),
+          ).toEqual([parentTtlSeconds, parentTtlSeconds]);
+          expect(childRequest.cacheConfig).toEqual({
+            ttlSeconds: expectedChildTtlSeconds,
+            minTokens: 1024,
+            cacheIntervals: 5,
+            createHttpOptions: httpOptions,
+          });
+        }
+      });
+    });
+
+    it('reuses the child session across repeated AgentTool calls while capping TTL at 300s', async () => {
+      await runWithRealRunner(async () => {
+        const childModel = new CapturingMockLlm([
+          {
+            content: {role: 'model', parts: [{text: 'first child reply'}]},
+            usageMetadata: {promptTokenCount: 2048},
+          },
+          {
+            content: {role: 'model', parts: [{text: 'second child reply'}]},
+            usageMetadata: {promptTokenCount: 4096},
+          },
+        ]);
+        const childAgent = new LlmAgent({
+          name: 'reusedChildAgent',
+          description: 'Child agent.',
+          model: childModel,
+        });
+        const parentModel = new CapturingMockLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-child-1',
+                    name: 'reusedChildAgent',
+                    args: {request: 'turn one'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'parent turn 1'}]}},
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-child-2',
+                    name: 'reusedChildAgent',
+                    args: {request: 'turn two'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'parent turn 2'}]}},
+        ]);
+        const parentAgent = new LlmAgent({
+          name: 'parentAgent',
+          model: parentModel,
+          tools: [new AgentTool({agent: childAgent})],
+        });
+        const app = new App({
+          name: 'reusedChildCacheApp',
+          rootAgent: parentAgent,
+          contextCacheConfig: {ttlSeconds: 3600, minTokens: 1024},
+        });
+        const runner = new InMemoryRunner({app});
+        const session = await runner.sessionService.createSession({
+          appName: app.name,
+          userId: 'parentUser',
+        });
+
+        for await (const _ of runner.runAsync({
+          userId: 'parentUser',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'first'}]},
+        })) {
+          // consume events
+        }
+        for await (const _ of runner.runAsync({
+          userId: 'parentUser',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'second'}]},
+        })) {
+          // consume events
+        }
+
+        expect(childModel.requests).toHaveLength(2);
+        expect(childModel.requests[0].cacheConfig?.ttlSeconds).toBe(300);
+        expect(
+          childModel.requests[0].cacheableContentsTokenCount,
+        ).toBeUndefined();
+        expect(childModel.requests[1].cacheConfig?.ttlSeconds).toBe(300);
+        expect(childModel.requests[1].cacheableContentsTokenCount).toBe(2048);
       });
     });
   });

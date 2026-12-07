@@ -99,6 +99,7 @@ import {
   responseProcessor as CODE_EXECUTION_RESPONSE_PROCESSOR,
 } from './processors/code_execution_request_processor.js';
 import {CONTENT_REQUEST_PROCESSOR} from './processors/content_request_processor.js';
+import {CONTEXT_CACHE_REQUEST_PROCESSOR} from './processors/context_cache_request_processor.js';
 import {ContextCompactorRequestProcessor} from './processors/context_compactor_request_processor.js';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from './processors/identity_llm_request_processor.js';
 import {
@@ -191,11 +192,33 @@ function hasSettledResponses(functionResponseEvent: Event): boolean {
   );
 }
 
+const INHERITED_MODEL_RESPONSE_FIELDS = [
+  'partial',
+  'turnComplete',
+  'usageMetadata',
+  'modelVersion',
+  'cacheCreationTokenCount',
+  'cacheMetadata',
+] as const satisfies readonly (keyof LlmResponse)[];
+
+function copyIfUnset<K extends keyof LlmResponse>(
+  original: LlmResponse,
+  replacement: LlmResponse,
+  updates: Partial<LlmResponse>,
+  field: K,
+): void {
+  if (replacement[field] === undefined && original[field] !== undefined) {
+    updates[field] = original[field];
+  }
+}
+
 /**
  * Fills the model fields an after-model callback's replacement leaves unset
  * from the response it replaces. Without `partial`, every streamed chunk would
- * look final and be saved to the session; without `usageMetadata`, the call
- * would drop out of token accounting. Values the replacement sets are kept.
+ * look final and be saved to the session; without `usageMetadata`,
+ * `modelVersion`, `cacheCreationTokenCount`, or `cacheMetadata`, the call
+ * would lose token, model, or cache tracking. Values the replacement sets are
+ * kept.
  */
 function inheritUnsetModelFields(
   original: LlmResponse,
@@ -205,20 +228,8 @@ function inheritUnsetModelFields(
     return replacement;
   }
   const updates: Partial<LlmResponse> = {};
-  if (replacement.partial === undefined && original.partial !== undefined) {
-    updates.partial = original.partial;
-  }
-  if (
-    replacement.turnComplete === undefined &&
-    original.turnComplete !== undefined
-  ) {
-    updates.turnComplete = original.turnComplete;
-  }
-  if (
-    replacement.usageMetadata === undefined &&
-    original.usageMetadata !== undefined
-  ) {
-    updates.usageMetadata = original.usageMetadata;
+  for (const field of INHERITED_MODEL_RESPONSE_FIELDS) {
+    copyIfUnset(original, replacement, updates, field);
   }
   return Object.keys(updates).length > 0
     ? {...replacement, ...updates}
@@ -778,6 +789,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       IDENTITY_LLM_REQUEST_PROCESSOR,
       INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       CONTENT_REQUEST_PROCESSOR,
+      CONTEXT_CACHE_REQUEST_PROCESSOR,
       // Planning clears the thought flags that the planning response
       // processor sets, so it must run after the contents are built and
       // before code execution rewrites them.

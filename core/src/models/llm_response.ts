@@ -16,6 +16,8 @@ import {
   Transcription,
 } from '@google/genai';
 
+import type {CacheMetadata} from './cache_metadata.js';
+
 // BEGIN_GENERATED_CODE: LlmResponse
 // Do not edit, code generation overwrites it.
 /**
@@ -115,6 +117,12 @@ export interface LlmResponse {
 
   /** The session ID of the Live session. */
   liveSessionId?: string;
+
+  /** Number of prompt tokens written to the prompt cache for this response. */
+  cacheCreationTokenCount?: number;
+
+  /** Context cache metadata if caching was used for this response. */
+  cacheMetadata?: CacheMetadata;
 }
 
 /**

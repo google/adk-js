@@ -7,6 +7,11 @@
 import {Content, createPartFromText, Modality, Part} from '@google/genai';
 
 import {BaseAgent, isBaseAgent} from '../agents/base_agent.js';
+import {
+  type ContextCacheConfig,
+  createContextCacheConfig,
+  type ResolvedContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {reservedFunctionCallName} from '../agents/framework_function_calls.js';
 import {
   findMatchingFunctionCall,
@@ -136,6 +141,11 @@ export interface RunnerConfig {
   resumabilityConfig?: ResumabilityConfig;
 
   /**
+   * An optional context cache configuration applied to LLM agents in the runner.
+   */
+  contextCacheConfig?: ContextCacheConfig;
+
+  /**
    * Whether to create the session when `runAsync` is given a session id that
    * does not exist. Defaults to `false`, which reports the missing session as
    * an error instead.
@@ -207,6 +217,7 @@ export class Runner {
   readonly memoryService?: BaseMemoryService;
   readonly credentialService?: BaseCredentialService;
   readonly resumabilityConfig?: ResumabilityConfig;
+  readonly contextCacheConfig?: ResolvedContextCacheConfig;
   readonly autoCreateSession: boolean;
 
   /**
@@ -235,6 +246,12 @@ export class Runner {
     this.credentialService = input.credentialService;
     this.resumabilityConfig =
       input.app?.resumabilityConfig ?? input.resumabilityConfig;
+    const rawContextCacheConfig =
+      input.app?.contextCacheConfig ?? input.contextCacheConfig;
+    this.contextCacheConfig =
+      rawContextCacheConfig !== undefined
+        ? createContextCacheConfig(rawContextCacheConfig)
+        : undefined;
     this.autoCreateSession = input.autoCreateSession ?? false;
   }
 
@@ -399,6 +416,7 @@ export class Runner {
             a2aMetadata: runConfig.a2aMetadata,
             pluginManager: runnerCtx.pluginManager,
             abortSignal: params.abortSignal,
+            contextCacheConfig: runnerCtx.contextCacheConfig,
           });
 
           // =========================================================================
@@ -936,6 +954,7 @@ export class Runner {
           liveRequestQueue: params.liveRequestQueue,
           abortSignal: params.abortSignal,
           liveSessionResumptionHandle: params.liveSessionResumptionHandle,
+          contextCacheConfig: runnerCtx.contextCacheConfig,
         });
 
         invocationContext.agent = runnerCtx.determineAgentForResumption(
