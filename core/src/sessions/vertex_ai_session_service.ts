@@ -57,6 +57,7 @@ import {
   GetSessionRequest,
   ListSessionsRequest,
   ListSessionsResponse,
+  trimTempDeltaState,
   trimTempState,
 } from './base_session_service.js';
 import {withoutInternalState} from './internal_state.js';
@@ -364,7 +365,9 @@ export class VertexAiSessionService extends BaseSessionService {
       name: `reasoningEngines/${reasoningEngineId}`,
       userId: userId,
       config: {
-        ...(filteredState ? {sessionState: filteredState} : {}),
+        ...(filteredState && Object.keys(filteredState).length > 0
+          ? {sessionState: filteredState}
+          : {}),
         ...(safeSessionId ? {sessionId: safeSessionId} : {}),
         ...(ttl != null ? {ttl} : {}),
         ...(expireTime != null ? {expireTime} : {}),
@@ -453,7 +456,7 @@ export class VertexAiSessionService extends BaseSessionService {
           name: sessionResourceName,
         })) as VertexAiSession;
       } else {
-        if (config && config.afterTimestamp) {
+        if (config && config.afterTimestamp !== undefined) {
           listConfig.filter = `timestamp>="${new Date(
             config.afterTimestamp,
           ).toISOString()}"`;
@@ -551,7 +554,9 @@ export class VertexAiSessionService extends BaseSessionService {
       const response = await this.sessions.listInternal({
         name: `reasoningEngines/${reasoningEngineId}`,
         config: {
-          ...(userId ? {filter: `user_id=${quoteFilterLiteral(userId)}`} : {}),
+          ...(userId !== undefined
+            ? {filter: `user_id=${quoteFilterLiteral(userId)}`}
+            : {}),
           ...(pageToken ? {pageToken} : {}),
         },
       });
@@ -661,11 +666,15 @@ export class VertexAiSessionService extends BaseSessionService {
     session,
     event,
   }: AppendEventRequest): Promise<Event> {
+    if (event.partial) {
+      return event;
+    }
+
     const reasoningEngineId = this.getReasoningEngineId(session.appName);
     const safeSessionId = assertSafeGcpResourceId(session.id, 'sessionId');
 
-    await super.appendEvent({session, event});
-    session.lastUpdateTime = event.timestamp;
+    this.applyTempState({session, event});
+    event = trimTempDeltaState(event);
 
     const customMetadata: Record<string, unknown> = {...event.customMetadata};
     if (isCompactedEvent(event)) {
@@ -773,7 +782,8 @@ export class VertexAiSessionService extends BaseSessionService {
       await this.sessions.events.append(params);
     }
 
-    return event;
+    session.lastUpdateTime = event.timestamp;
+    return this.commitEventToSession({session, event});
   }
 }
 
@@ -949,10 +959,17 @@ function toApiActions(
   if (!actions) {
     return undefined;
   }
-  const {transferToAgent, ...rest} = actions;
+  const {transferToAgent, requestedAuthConfigs, ...rest} = actions;
   return {
     ...rest,
     ...(transferToAgent !== undefined ? {transferAgent: transferToAgent} : {}),
+    ...(requestedAuthConfigs !== undefined
+      ? {
+          requestedAuthConfigs: JSON.parse(
+            JSON.stringify(requestedAuthConfigs),
+          ) as Record<string, unknown>,
+        }
+      : {}),
   } as ApiEventActions;
 }
 
@@ -1010,9 +1027,11 @@ interface ExtendedEvent extends Event {
 
 function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
   const rawEvent = apiEventObj.rawEvent;
-  if (rawEvent) {
+  if (isPlainRecord(rawEvent) && Object.keys(rawEvent).length > 0) {
     const event = JSON.parse(JSON.stringify(rawEvent)) as Event;
-    event.id = apiEventObj.name?.split('/').pop() || '';
+    if (!event.id) {
+      event.id = apiEventObj.name?.split('/').pop() || '';
+    }
     event.invocationId = apiEventObj.invocationId || '';
     event.author = apiEventObj.author;
     if (apiEventObj.timestamp) {
