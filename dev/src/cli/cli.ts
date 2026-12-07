@@ -1661,13 +1661,13 @@ export function createProgram(): Command {
   const conformanceCommand = program
     .command('conformance', {hidden: true})
     .description(
-      'Work in progress (server-side conformance plugins pending; use `adk integration conformance`): Conformance testing tools for ADK.',
+      'Work in progress (start adk web/api_server with --extra_plugins @google/adk-devtools#RecordingsPlugin or @google/adk-devtools#ReplayPlugin, or use `adk integration conformance`): Conformance testing tools for ADK.',
     );
 
   conformanceCommand
     .command('record')
     .description(
-      'Work in progress (server-side recording plugin pending; use `adk integration conformance`): Generate ADK conformance test recordings from spec.yaml files.',
+      'Work in progress (requires --extra_plugins @google/adk-devtools#RecordingsPlugin on the server, or use `adk integration conformance`): Generate ADK conformance test recordings from spec.yaml files.',
     )
     .argument(
       '<paths_and_streaming_mode...>',
@@ -1693,7 +1693,7 @@ export function createProgram(): Command {
   conformanceCommand
     .command('test')
     .description(
-      'Work in progress (server-side replay plugin pending; use `adk integration conformance`): Run conformance tests to verify agent behavior consistency.',
+      'Work in progress (requires --extra_plugins @google/adk-devtools#ReplayPlugin on the server, or use `adk integration conformance`): Run conformance tests to verify agent behavior consistency.',
     )
     .argument(
       '[paths...]',

@@ -25,6 +25,26 @@ export type {
   ConformanceRunMode,
   RunAgentConformanceOptions,
 } from './conformance/adk_web_server_client.js';
+export {
+  RecordingsPlugin,
+  isRecordingsPlugin,
+} from './integration/recordings_plugin.js';
+export type {RecordingsPluginOptions} from './integration/recordings_plugin.js';
+export {
+  ReplayConfigError,
+  ReplayPlugin,
+  ReplayVerificationError,
+  isReplayConfigError,
+  isReplayPlugin,
+  isReplayVerificationError,
+} from './integration/replay_plugin.js';
+export type {ReplayPluginOptions} from './integration/replay_plugin.js';
+export type {
+  LlmRecording,
+  Recording,
+  Recordings,
+  ToolRecording,
+} from './integration/test_types.js';
 export {AdkApiClient} from './server/adk_api_client.js';
 export type {
   AdkApiClientConfig,

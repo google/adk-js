@@ -7,6 +7,7 @@
 // Imported by package specifier: resolves through the workspace alias in
 // `tsconfig.json` and `vitest.config.ts` to `dev/src/index.ts`.
 import type {CreateSessionRequest} from '@google/adk';
+import {isBasePlugin} from '@google/adk';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiClient,
@@ -37,14 +38,28 @@ import {
   googleIdTokenAuthenticator,
   type GoogleIdTokenAuthenticatorOptions,
   isBaseAgentLoader,
+  isRecordingsPlugin,
+  isReplayConfigError,
+  isReplayPlugin,
+  isReplayVerificationError,
   isSharedValue,
   isUserAuthorizedForTarget,
+  type LlmRecording,
+  type Recording,
+  type Recordings,
+  RecordingsPlugin,
+  type RecordingsPluginOptions,
+  ReplayConfigError,
+  ReplayPlugin,
+  type ReplayPluginOptions,
+  ReplayVerificationError,
   type RunAgentConformanceOptions,
   type RunAgentRequest,
   type ServerOptions,
   SharedValue,
   type SharedValueOptions,
   toA2aUserBuilder,
+  type ToolRecording,
   version,
 } from '@google/adk-devtools';
 import {readFileSync} from 'node:fs';
@@ -202,5 +217,53 @@ describe('@google/adk-devtools entry point', () => {
     };
     expect(createSessionBody.sessionId).toBe('sess-1');
     expect(serviceRequest.appName).toBe('app-1');
+  });
+
+  it('exports conformance RecordingsPlugin, ReplayPlugin, error classes, guards, and schema types', () => {
+    const recOpts: RecordingsPluginOptions = {name: 'customRecordings'};
+    const recordingsPlugin = new RecordingsPlugin(recOpts);
+    expect(isRecordingsPlugin(recordingsPlugin)).toBe(true);
+    expect(isBasePlugin(recordingsPlugin)).toBe(true);
+    expect(recordingsPlugin.name).toBe('customRecordings');
+
+    const replayOpts: ReplayPluginOptions = {name: 'customReplay'};
+    const replayPlugin = new ReplayPlugin(replayOpts);
+    expect(isReplayPlugin(replayPlugin)).toBe(true);
+    expect(isBasePlugin(replayPlugin)).toBe(true);
+    expect(replayPlugin.name).toBe('customReplay');
+
+    const configError = new ReplayConfigError('bad replay config');
+    expect(isReplayConfigError(configError)).toBe(true);
+    expect(isReplayVerificationError(configError)).toBe(false);
+
+    const verificationError = new ReplayVerificationError('mismatch');
+    expect(isReplayVerificationError(verificationError)).toBe(true);
+    expect(isReplayConfigError(verificationError)).toBe(false);
+
+    const llmRec: LlmRecording = {
+      llmRequest: {
+        model: 'gemini-flash-latest',
+        contents: [],
+        liveConnectConfig: {},
+        toolsDict: {},
+      },
+      llmResponses: [{content: {role: 'model', parts: [{text: 'ok'}]}}],
+    };
+    const toolRec: ToolRecording = {
+      toolCall: {id: 'fc-1', name: 'greet', args: {who: 'world'}},
+      toolResponse: {id: 'fc-1', name: 'greet', response: {result: 'hi'}},
+    };
+    const entry: Recording = {
+      userMessageIndex: 0,
+      agentName: 'demoAgent',
+      llmRecording: llmRec,
+    };
+    const toolEntry: Recording = {
+      userMessageIndex: 0,
+      agentName: 'demoAgent',
+      toolRecording: toolRec,
+    };
+    const bundle: Recordings = {recordings: [entry, toolEntry]};
+    expect(bundle.recordings).toHaveLength(2);
   });
 });

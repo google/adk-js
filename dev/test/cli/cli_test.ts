@@ -5026,6 +5026,29 @@ describe('command: conformance', () => {
     expect(recordCmd?.description()).not.toContain('not yet implemented');
     expect(testCmd?.description()).not.toContain('not yet implemented');
   });
+
+  it('documents --extra_plugins conformance plugin specifiers on conformance help', () => {
+    const conformanceCmd = program.commands.find(
+      (c) => c.name() === 'conformance',
+    );
+    const recordCmd = conformanceCmd?.commands.find(
+      (c) => c.name() === 'record',
+    );
+    const testCmd = conformanceCmd?.commands.find((c) => c.name() === 'test');
+
+    expect(conformanceCmd?.description()).toContain(
+      '--extra_plugins @google/adk-devtools#RecordingsPlugin',
+    );
+    expect(conformanceCmd?.description()).toContain(
+      '@google/adk-devtools#ReplayPlugin',
+    );
+    expect(recordCmd?.description()).toContain(
+      '--extra_plugins @google/adk-devtools#RecordingsPlugin',
+    );
+    expect(testCmd?.description()).toContain(
+      '--extra_plugins @google/adk-devtools#ReplayPlugin',
+    );
+  });
 });
 
 describe('adkServicesOptions', () => {
