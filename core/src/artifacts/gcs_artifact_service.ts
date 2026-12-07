@@ -203,6 +203,20 @@ export class GcsArtifactService implements BaseArtifactService {
   async listArtifactKeys(request: ListArtifactKeysRequest): Promise<string[]> {
     const appName = assertSafeArtifactSegment(request.appName, 'appName');
     const userId = assertSafeArtifactSegment(request.userId, 'userId');
+    const usernamePrefix = `${appName}/${userId}/user/`;
+
+    if (request.sessionId === undefined) {
+      const bucket = await this.getBucket();
+      const [userSessionFiles] = await bucket.getFiles({
+        prefix: usernamePrefix,
+      });
+      return extractArtifactKeys(
+        userSessionFiles,
+        usernamePrefix,
+        'user:',
+      ).sort((a, b) => a.localeCompare(b));
+    }
+
     const sessionId = assertSafeArtifactSegment(request.sessionId, 'sessionId');
     if (sessionId === 'user') {
       throw new InputValidationError(
@@ -210,7 +224,6 @@ export class GcsArtifactService implements BaseArtifactService {
       );
     }
     const sessionPrefix = `${appName}/${userId}/${sessionId}/`;
-    const usernamePrefix = `${appName}/${userId}/user/`;
     const bucket = await this.getBucket();
     const [[sessionFiles], [userSessionFiles]] = await Promise.all([
       bucket.getFiles({prefix: sessionPrefix}),

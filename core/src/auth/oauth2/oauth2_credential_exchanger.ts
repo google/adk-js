@@ -5,14 +5,15 @@
  */
 
 import {getErrorMessage} from '../../utils/error_utils.js';
+import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {assertSafeOutboundUrl} from '../../utils/resource_name_validation.js';
 import {AuthCredential} from '../auth_credential.js';
 import {
   AuthScheme,
   getOAuthGrantTypeFromFlow,
+  isOpenIdConnectWithConfig,
   OAuthGrantType,
-  OpenIdConnectWithConfig,
 } from '../auth_schemes.js';
 import {
   BaseCredentialExchanger,
@@ -71,19 +72,33 @@ export class OAuth2CredentialExchanger implements BaseCredentialExchanger {
 export function determineGrantType(
   authScheme: AuthScheme,
 ): OAuthGrantType | undefined {
-  if ('flows' in authScheme && authScheme.flows) {
+  if (!isJsonObject(authScheme)) {
+    return undefined;
+  }
+
+  if (
+    Object.hasOwn(authScheme, 'flows') &&
+    'flows' in authScheme &&
+    authScheme.flows
+  ) {
     return getOAuthGrantTypeFromFlow(authScheme.flows);
   }
 
-  if ((authScheme as OpenIdConnectWithConfig).grantTypesSupported) {
-    const oidcScheme = authScheme as OpenIdConnectWithConfig;
-
-    if (oidcScheme.grantTypesSupported?.includes('client_credentials')) {
-      return OAuthGrantType.CLIENT_CREDENTIALS;
-    }
-
-    return OAuthGrantType.AUTHORIZATION_CODE;
+  const grantTypesSupported =
+    Object.hasOwn(authScheme, 'grantTypesSupported') &&
+    'grantTypesSupported' in authScheme &&
+    Array.isArray(authScheme.grantTypesSupported)
+      ? authScheme.grantTypesSupported
+      : undefined;
+  if (
+    isOpenIdConnectWithConfig(authScheme) ||
+    grantTypesSupported !== undefined
+  ) {
+    return grantTypesSupported?.includes(OAuthGrantType.CLIENT_CREDENTIALS)
+      ? OAuthGrantType.CLIENT_CREDENTIALS
+      : OAuthGrantType.AUTHORIZATION_CODE;
   }
+
   return undefined;
 }
 

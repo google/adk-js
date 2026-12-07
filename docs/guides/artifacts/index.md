@@ -13,7 +13,7 @@ All storage backends implement `BaseArtifactService` and can be resolved from a 
 
 Conversation events carry small structured turns, whereas generated reports, images, audio clips, and reference files benefit from versioned storage outside the prompt history. `BaseArtifactService` assigns an incrementing zero-based integer revision (`0`, `1`, `2`, ...) every time a `filename` is saved and records the resulting `{[filename]: version}` mapping in `EventActions.artifactDelta`.
 
-Within an agent or tool callback, ADK exposes a session-bound `SessionArtifactService` on `ctx.artifactService` (implemented by `ScopedArtifactService`). Application code outside an invocation interacts directly with `BaseArtifactService` implementations (`InMemoryArtifactService`, `FileArtifactService`, or `GcsArtifactService`), passing `{appName, userId, sessionId}` on each request.
+Within an agent or tool callback, ADK exposes a session-bound `SessionArtifactService` on `ctx.artifactService` (implemented by `ScopedArtifactService`). Application code outside an invocation interacts directly with `BaseArtifactService` implementations (`InMemoryArtifactService`, `FileArtifactService`, or `GcsArtifactService`), passing `{appName, userId, sessionId?}` on each request and omitting `sessionId` for user-scoped operations.
 
 ## Get started
 
@@ -63,18 +63,23 @@ const versions = await artifactService.listVersions({
   filename: 'quarterly_report.md',
 });
 const keys = await artifactService.listArtifactKeys(sessionScope);
+const userKeys = await artifactService.listArtifactKeys({
+  appName: 'reporting_app',
+  userId: 'user-1',
+});
 
 console.log('Saved revisions:', [rev0, rev1]); // [0, 1]
 console.log('Draft text:', draft?.text);
 console.log('Latest text:', latest?.text);
 console.log('Available versions:', versions); // [0, 1]
 console.log('Session + user keys:', keys); // ['quarterly_report.md', 'user:report_theme.json']
+console.log('User-scoped keys only:', userKeys); // ['user:report_theme.json']
 ```
 
 ## How it works
 
-1. **Zero-based revision numbering (`saveArtifact`)**: The first save for a given `{appName, userId, sessionId, filename}` tuple stores revision `0` and returns `0`. Each subsequent save appends the next integer (`1`, `2`, ...) without overwriting prior revisions. Every backend validates that `artifact` contains at least one of `inlineData`, `text`, or `fileData`, rejecting with `Error('Artifact must have either inlineData or text content.')` when all three are absent.
-2. **Session vs. user namespace (`user:` prefix)**: Filenames that start with `'user:'` (for example, `'user:report_theme.json'`) are stored under the user's namespace (`{appName}/{userId}/user/...`) instead of a single session. `listArtifactKeys` merges both the active session's keys and the user's `'user:'`-prefixed keys in lexicographical order, making `'user:'` artifacts readable from every session belonging to that `userId`.
+1. **Zero-based revision numbering (`saveArtifact`)**: The first save for a given `{appName, userId, sessionId, filename}` tuple (or `{appName, userId, filename}` for user-scoped artifacts) stores revision `0` and returns `0`. Each subsequent save appends the next integer (`1`, `2`, ...) without overwriting prior revisions. Every backend validates that `artifact` contains at least one of `inlineData`, `text`, or `fileData`, rejecting with `Error('Artifact must have either inlineData or text content.')` when all three are absent.
+2. **Session vs. user namespace (`user:` prefix and optional `sessionId`)**: Filenames that start with `'user:'` (for example, `'user:report_theme.json'`) are stored under the user's namespace (`{appName}/{userId}/user/...`) instead of a single session. When `sessionId` is provided, `listArtifactKeys` merges both the active session's keys and the user's `'user:'`-prefixed keys in lexicographical order, making `'user:'` artifacts readable from every session belonging to that `userId`. When `sessionId` is omitted (`undefined`), `listArtifactKeys({appName, userId})` returns only user-scoped keys across `InMemoryArtifactService`, `GcsArtifactService`, and `FileArtifactService`. For `saveArtifact`, `loadArtifact`, `deleteArtifact`, `listVersions`, `listArtifactVersions`, and `getArtifactVersion`, `InMemoryArtifactService` and `GcsArtifactService` accept an omitted `sessionId` for `'user:'`-prefixed filenames and reject an omitted or empty `sessionId` with `InputValidationError` for session-scoped filenames, whereas `FileArtifactService` stores omitted-`sessionId` artifacts in the user namespace (`users/{userId}/artifacts/`) and rejects an explicit empty string `sessionId: ''` with `InputValidationError`.
 3. **Loading latest or pinned revisions (`loadArtifact`)**: Leaving `version` as `undefined` loads the highest revision number for `filename`. Passing an explicit `version: number` retrieves that historical snapshot. If the artifact or version does not exist, `loadArtifact` resolves to `undefined` (whereas `adk-python` returns `None`).
 4. **Version metadata inspection (`listArtifactVersions`, `getArtifactVersion`)**: Beyond `adk-python` v0.1.0, `BaseArtifactService` in TypeScript includes `listArtifactVersions` and `getArtifactVersion`, which return `ArtifactVersion` objects carrying `version`, `mimeType`, `customMetadata`, and `canonicalUri`.
 5. **Session-scoped delegation (`ctx.artifactService`)**: When `Runner` constructs an `InvocationContext`, it wraps the configured `BaseArtifactService` in a `ScopedArtifactService` implementing `SessionArtifactService` (identifiable via `isSessionArtifactService`). Inside `BaseAgent.runAsyncImpl` or tool callbacks, callers pass `{filename, artifact, customMetadata?}` to `ctx.artifactService.saveArtifact(...)` without repeating `appName`, `userId`, or `sessionId`, and then record `{[filename]: revision}` on `EventActions.artifactDelta`.
@@ -83,14 +88,14 @@ console.log('Session + user keys:', keys); // ['quarterly_report.md', 'user:repo
 
 ### `SaveArtifactRequest` (`BaseArtifactService.saveArtifact`)
 
-| Property         | Type                      | Default     | Description                                                                    |
-| :--------------- | :------------------------ | :---------- | :----------------------------------------------------------------------------- |
-| `appName`        | `string`                  | Required    | Application identifier partitioning storage.                                   |
-| `userId`         | `string`                  | Required    | User identifier owning the session or `user:` namespace.                       |
-| `sessionId`      | `string`                  | Required    | Session identifier for session-scoped filenames.                               |
-| `filename`       | `string`                  | Required    | Artifact key; prefix with `'user:'` to share across all sessions for `userId`. |
-| `artifact`       | `Part`                    | Required    | `@google/genai` `Part` payload containing `text`, `inlineData`, or `fileData`. |
-| `customMetadata` | `Record<string, unknown>` | `undefined` | Optional key-value metadata persisted alongside the artifact version.          |
+| Property         | Type                      | Default     | Description                                                                                                                                       |
+| :--------------- | :------------------------ | :---------- | :------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `appName`        | `string`                  | Required    | Application identifier partitioning storage.                                                                                                      |
+| `userId`         | `string`                  | Required    | User identifier owning the session or `user:` namespace.                                                                                          |
+| `sessionId`      | `string`                  | `undefined` | Optional session identifier. Required for non-`user:` filenames on `InMemoryArtifactService` and `GcsArtifactService`; omit for user-scoped runs. |
+| `filename`       | `string`                  | Required    | Artifact key; prefix with `'user:'` to share across all sessions for `userId`.                                                                    |
+| `artifact`       | `Part`                    | Required    | `@google/genai` `Part` payload containing `text`, `inlineData`, or `fileData`.                                                                    |
+| `customMetadata` | `Record<string, unknown>` | `undefined` | Optional key-value metadata persisted alongside the artifact version.                                                                             |
 
 ### `LoadArtifactRequest` (`BaseArtifactService.loadArtifact` and `getArtifactVersion`)
 
@@ -98,9 +103,18 @@ console.log('Session + user keys:', keys); // ['quarterly_report.md', 'user:repo
 | :---------- | :------- | :---------- | :------------------------------------------------------------------------ |
 | `appName`   | `string` | Required    | Application identifier.                                                   |
 | `userId`    | `string` | Required    | User identifier.                                                          |
-| `sessionId` | `string` | Required    | Session identifier.                                                       |
+| `sessionId` | `string` | `undefined` | Optional session identifier; omit to target user-scoped artifacts.        |
 | `filename`  | `string` | Required    | Artifact filename to retrieve.                                            |
 | `version`   | `number` | `undefined` | Zero-based revision to load; when `undefined`, loads the latest revision. |
+
+### `ListArtifactKeysRequest`, `DeleteArtifactRequest`, and `ListVersionsRequest`
+
+| Property    | Type     | Default     | Description                                                                                     |
+| :---------- | :------- | :---------- | :---------------------------------------------------------------------------------------------- |
+| `appName`   | `string` | Required    | Application identifier.                                                                         |
+| `userId`    | `string` | Required    | User identifier.                                                                                |
+| `sessionId` | `string` | `undefined` | Optional session identifier. Omit on `listArtifactKeys` to list only user-scoped artifact keys. |
+| `filename`  | `string` | Required    | Artifact filename for `DeleteArtifactRequest` and `ListVersionsRequest`.                        |
 
 ### `SessionArtifactService` (`ctx.artifactService`)
 

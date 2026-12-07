@@ -176,6 +176,7 @@ export {
   AuthSchemeType,
   OAuthGrantType,
   getOAuthGrantTypeFromFlow,
+  isOpenIdConnectWithConfig,
 } from './auth/auth_schemes.js';
 export type {
   AuthScheme,
