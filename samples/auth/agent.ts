@@ -5,16 +5,18 @@
  */
 
 /**
- * Auth: auth requests, scheme types and bearer exchange
+ * Auth: auth requests, scheme types, OAuth2 discovery, and bearer exchange
  * ../../docs/guides/auth/index.md
  *
  * A deterministic `BaseAgent` that walks an OAuth2 authorization-code config
  * through the auth helpers without a network call. `AuthHandler` builds the
  * auth request and its authorization URI, `AuthSchemeType` and
- * `getOAuthGrantTypeFromFlow` classify the scheme, and
- * `AutoAuthCredentialExchanger` and `generateAuthToken` turn an access token
- * into an HTTP bearer credential. `SessionStateCredentialService` keeps a
- * credential in session state under `__adk_internal_cred_<credentialKey>`.
+ * `getOAuthGrantTypeFromFlow` classify the scheme, `ExtendedOAuth2` and
+ * `OAuth2DiscoveryManager` demonstrate discovery configuration and offline
+ * outbound URL validation, and `AutoAuthCredentialExchanger` and
+ * `generateAuthToken` turn an access token into an HTTP bearer credential.
+ * `SessionStateCredentialService` keeps a credential in session state under
+ * `__adk_internal_cred_<credentialKey>`.
  *
  * Easy to get wrong: the credential has no `redirectUri`, so the URI carries
  * no `redirect_uri` at all and the provider uses the redirect registered for
@@ -35,6 +37,7 @@ import {
   AuthCredential,
   AuthCredentialTypes,
   AuthHandler,
+  type AuthorizationServerMetadata,
   AuthScheme,
   AuthSchemeType,
   AutoAuthCredentialExchanger,
@@ -43,10 +46,13 @@ import {
   createEvent,
   CredentialManager,
   Event,
+  type ExtendedOAuth2,
   generateAuthToken,
   getOAuthGrantTypeFromFlow,
   InMemoryCredentialService,
   InvocationContext,
+  OAuth2DiscoveryManager,
+  type ProtectedResourceMetadata,
   SessionStateCredentialService,
 } from '@google/adk';
 
@@ -196,6 +202,71 @@ async function describeSessionStateCredentialService(
   ];
 }
 
+/** Describes `ExtendedOAuth2` and `OAuth2DiscoveryManager` validation offline without network calls. */
+async function describeDiscoveryOffline(
+  ctx: InvocationContext,
+): Promise<string[]> {
+  const discoveryManager = new OAuth2DiscoveryManager();
+  const sampleAuthMetadata: AuthorizationServerMetadata = {
+    issuer: 'https://auth.example.com',
+    authorization_endpoint: 'https://auth.example.com/authorize',
+    token_endpoint: 'https://auth.example.com/token',
+    scopes_supported: ['items:read'],
+  };
+  const sampleResourceMetadata: ProtectedResourceMetadata = {
+    resource: 'https://api.example.com',
+    authorization_servers: [sampleAuthMetadata.issuer],
+  };
+
+  const extendedScheme: ExtendedOAuth2 = {
+    type: 'oauth2',
+    issuerUrl: 'http://insecure.example.com',
+    flows: {
+      authorizationCode: {
+        authorizationUrl: '',
+        tokenUrl: '',
+        scopes: {'items:read': 'Read items'},
+      },
+    },
+  };
+
+  // Pre-flight validation rejects non-HTTPS and localhost discovery URLs before
+  // any DNS lookup or fetch() call occurs.
+  const rejectedHttpAuth = await discoveryManager.discoverAuthServerMetadata(
+    extendedScheme.issuerUrl ?? '',
+  );
+  const rejectedLocalResource = await discoveryManager.discoverResourceMetadata(
+    'https://localhost/api',
+  );
+
+  const toolContext = new Context({
+    invocationContext: ctx,
+    functionCallId: 'sample-discovery-call',
+  });
+  let validationMessage = 'none';
+  try {
+    await new CredentialManager({
+      credentialKey: 'example_extended_oauth2',
+      authScheme: extendedScheme,
+      rawAuthCredential,
+    }).getAuthCredential(toolContext);
+  } catch (error: unknown) {
+    validationMessage =
+      error instanceof Error ? error.message : 'Discovery failed';
+  }
+
+  return [
+    `Sample metadata issuer: ${sampleAuthMetadata.issuer} (resource servers: ${sampleResourceMetadata.authorization_servers.length})`,
+    `Offline HTTP issuer discovery result: ${
+      rejectedHttpAuth === undefined ? 'rejected' : 'unexpectedly accepted'
+    }`,
+    `Offline localhost resource discovery result: ${
+      rejectedLocalResource === undefined ? 'rejected' : 'unexpectedly accepted'
+    }`,
+    `CredentialManager error on failed discovery: ${validationMessage}`,
+  ];
+}
+
 class AuthShowcaseAgent extends BaseAgent {
   constructor() {
     super({
@@ -215,6 +286,7 @@ class AuthShowcaseAgent extends BaseAgent {
       ...(await describeExchange()),
       ...(await describeCredentialManager(ctx)),
       ...(await describeSessionStateCredentialService(ctx)),
+      ...(await describeDiscoveryOffline(ctx)),
     ];
 
     yield createEvent({

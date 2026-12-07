@@ -29,6 +29,7 @@ import {
   Edge,
   getClientLabels,
   InMemoryRunner,
+  InputValidationError,
   isBinaryAnswer,
   isClassifierNode,
   isWorkflowDataError,
@@ -580,6 +581,56 @@ describe('ClassifierNode', () => {
           threshold: 1.5,
         }),
     ).toThrow(/threshold in \[0, 1\]/);
+  });
+
+  describe('answerKey validation', () => {
+    it.each([
+      '',
+      '   ',
+      '__adk_internal_x',
+      'app:__adk_internal_x',
+      'user:__adk_internal_x',
+      'temp:__adk_internal_x',
+      '__proto__',
+      'constructor',
+      'prototype',
+      'app:__proto__',
+      'user:constructor',
+      'temp:prototype',
+    ])('rejects disallowed answerKey %j in constructor', (answerKey) => {
+      expect(() =>
+        makeTriageNode(makeChoiceAnswer('billing'), {answerKey}),
+      ).toThrow(InputValidationError);
+    });
+
+    it.each([
+      '__adk_internal_mutated',
+      'app:__adk_internal_mutated',
+      '__proto__',
+      'user:constructor',
+    ])(
+      'rejects post-construction answerKey mutation to %j before modifying state',
+      async (mutatedKey) => {
+        const {node} = makeTriageNode(makeChoiceAnswer('billing'), {
+          answerKey: 'safe_answer',
+        });
+        Object.defineProperty(node, 'answerKey', {
+          value: mutatedKey,
+          configurable: true,
+        });
+
+        const wf = new Workflow({
+          name: 'wf_mutated_answer_key',
+          edges: [[START, node]],
+        });
+        const ic = createIc();
+        await expect(
+          driveWorkflow(wf, 'billing question', {ic}),
+        ).rejects.toThrow(InputValidationError);
+        expect(Object.hasOwn(ic.session.state, mutatedKey)).toBe(false);
+        expect(Object.hasOwn(ic.session.state, 'safe_answer')).toBe(false);
+      },
+    );
   });
 
   it('runs chained Choice and Binary ClassifierNodes end-to-end through InMemoryRunner', async () => {

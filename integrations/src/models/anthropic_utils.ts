@@ -7,16 +7,19 @@
 import type {Anthropic} from '@anthropic-ai/sdk';
 import type {AnthropicVertex} from '@anthropic-ai/vertex-sdk';
 import {
+  type ContextCacheConfig,
   genaiSchemaToJsonSchema,
   type LlmRequest,
   type LlmResponse,
   logger,
+  useOneHourTtl,
 } from '@google/adk';
 import {
   type Content,
   FinishReason,
   type FunctionDeclaration,
   type GenerateContentConfig,
+  type GenerateContentResponseUsageMetadata,
   type Part,
 } from '@google/genai';
 
@@ -103,6 +106,158 @@ function normalizeImageMediaType(mimeType: string): ImageMediaType {
 
 function isEmptyOrWhitespaceTextBlock(block: Anthropic.ContentBlock): boolean {
   return block.type === 'text' && block.text.trim().length === 0;
+}
+
+const UNCACHEABLE_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  'thinking',
+  'redacted_thinking',
+]);
+
+type CacheableContentBlockParam = Extract<
+  Anthropic.ContentBlockParam,
+  {cache_control?: Anthropic.CacheControlEphemeral | null}
+>;
+
+function isCacheableContentBlock(
+  block: Anthropic.ContentBlockParam,
+): block is CacheableContentBlockParam {
+  return !UNCACHEABLE_BLOCK_TYPES.has(block.type);
+}
+
+/**
+ * Options for attaching Anthropic prompt caching breakpoints to a request.
+ */
+export interface ApplyCacheBreakpointsParams {
+  /** Cache configuration controlling the ephemeral breakpoint lifetime. */
+  cacheConfig: ContextCacheConfig;
+  /** Optional system instruction string to convert into a cached text block. */
+  system?: string;
+  /** Conversation messages whose final cacheable block receives a breakpoint. */
+  messages: readonly Anthropic.MessageParam[];
+  /** Optional tool definitions whose final entry receives a breakpoint. */
+  tools?: readonly Anthropic.Tool[];
+}
+
+/**
+ * Request fields returned by {@link applyCacheBreakpoints} with breakpoints attached.
+ */
+export interface ApplyCacheBreakpointsResult {
+  /** System instruction converted into a single cached text block when non-empty. */
+  system?: Anthropic.TextBlockParam[];
+  /** Copy of conversation messages with the last cacheable block marked. */
+  messages: Anthropic.MessageParam[];
+  /** Copy of tool definitions with the last tool marked when non-empty. */
+  tools?: Anthropic.Tool[];
+}
+
+/**
+ * Maps a {@link ContextCacheConfig} lifetime onto an Anthropic ephemeral cache-control directive.
+ */
+export function toCacheControl(
+  cacheConfig: ContextCacheConfig,
+): Anthropic.CacheControlEphemeral {
+  if (useOneHourTtl(cacheConfig)) {
+    return {type: 'ephemeral', ttl: '1h'};
+  }
+  return {type: 'ephemeral'};
+}
+
+function markLastCacheableContent(
+  blocks: readonly Anthropic.ContentBlockParam[],
+  cacheControl: Anthropic.CacheControlEphemeral,
+): Anthropic.ContentBlockParam[] | undefined {
+  for (let j = blocks.length - 1; j >= 0; j--) {
+    const block = blocks[j];
+    if (!isCacheableContentBlock(block)) {
+      continue;
+    }
+    const updatedContent = [...blocks];
+    updatedContent[j] = {
+      ...block,
+      cache_control: cacheControl,
+    };
+    return updatedContent;
+  }
+  return undefined;
+}
+
+function markLastCacheableMessageBlock(
+  messages: readonly Anthropic.MessageParam[],
+  cacheControl: Anthropic.CacheControlEphemeral,
+): Anthropic.MessageParam[] {
+  const updatedMessages = [...messages];
+  for (let i = updatedMessages.length - 1; i >= 0; i--) {
+    const message = updatedMessages[i];
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    if (message.role === 'system') {
+      // Narrow SystemMessageParam (whose array content is TextBlockParam[] rather
+      // than ContentBlockParam[]) for direct callers of applyCacheBreakpoints.
+      if (message.content.length === 0) {
+        continue;
+      }
+      const lastIndex = message.content.length - 1;
+      const updatedContent = [...message.content];
+      updatedContent[lastIndex] = {
+        ...updatedContent[lastIndex],
+        cache_control: cacheControl,
+      };
+      updatedMessages[i] = {
+        ...message,
+        content: updatedContent,
+      };
+      return updatedMessages;
+    }
+    const updatedContent = markLastCacheableContent(
+      message.content,
+      cacheControl,
+    );
+    if (updatedContent !== undefined) {
+      updatedMessages[i] = {
+        ...message,
+        content: updatedContent,
+      };
+      return updatedMessages;
+    }
+  }
+  return updatedMessages;
+}
+
+/**
+ * Attaches up to three Anthropic prompt caching breakpoints (tools, system
+ * instruction, and last cacheable message block) without mutating inputs.
+ */
+export function applyCacheBreakpoints({
+  cacheConfig,
+  system,
+  messages,
+  tools,
+}: ApplyCacheBreakpointsParams): ApplyCacheBreakpointsResult {
+  const cacheControl = toCacheControl(cacheConfig);
+
+  const updatedTools: Anthropic.Tool[] | undefined =
+    tools !== undefined && tools.length > 0
+      ? [
+          ...tools.slice(0, -1),
+          {...tools[tools.length - 1], cache_control: cacheControl},
+        ]
+      : tools !== undefined
+        ? [...tools]
+        : undefined;
+
+  const updatedSystem: Anthropic.TextBlockParam[] | undefined =
+    typeof system === 'string' && system.length > 0
+      ? [{type: 'text', text: system, cache_control: cacheControl}]
+      : undefined;
+
+  const updatedMessages = markLastCacheableMessageBlock(messages, cacheControl);
+
+  return {
+    system: updatedSystem,
+    messages: updatedMessages,
+    tools: updatedTools,
+  };
 }
 
 /**
@@ -624,8 +779,57 @@ export function contentBlockToPart(contentBlock: Anthropic.ContentBlock): Part {
   );
 }
 
-function extractThinkingTokenCount(
-  usage?: Anthropic.Usage | null,
+/**
+ * Minimal structural shape covering both `Anthropic.Usage` and
+ * `Anthropic.MessageDeltaUsage`, including nullable or optional fields.
+ */
+export interface AnthropicUsageLike {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
+  output_tokens_details?: {thinking_tokens?: number | null} | null;
+}
+
+/**
+ * Normalized numeric token counts extracted from an Anthropic usage payload.
+ */
+export interface AnthropicUsageCounts {
+  uncachedInputTokens?: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
+  thinkingTokens?: number;
+}
+
+/**
+ * Converted GenAI usage metadata and top-level cache-creation token count.
+ */
+export interface AnthropicUsageResult {
+  usageMetadata: GenerateContentResponseUsageMetadata;
+  cacheCreationTokenCount?: number;
+}
+
+/**
+ * Options for constructing a final {@link LlmResponse} from converted parts and
+ * Anthropic response metadata.
+ */
+export interface BuildFinalAnthropicResponseParams {
+  parts: Part[];
+  stopReason?: Anthropic.StopReason | string | null;
+  usage?: AnthropicUsageLike | null;
+  modelVersion?: string | null;
+  hadTruncatedToolUse?: boolean;
+  streamErrorMessage?: string;
+  partial?: boolean;
+}
+
+/**
+ * Extracts thinking tokens from an Anthropic usage payload, clamped by
+ * `output_tokens` when both are numeric so candidate counts stay non-negative.
+ */
+export function extractThinkingTokenCount(
+  usage?: AnthropicUsageLike | null,
 ): number | undefined {
   const thinkingTokens = usage?.output_tokens_details?.thinking_tokens;
   if (typeof thinkingTokens !== 'number') {
@@ -638,10 +842,185 @@ function extractThinkingTokenCount(
   return Math.min(thinkingTokens, outputTokens);
 }
 
+/**
+ * Extracts numeric token counts from an Anthropic usage payload, preserving `0`
+ * and returning `undefined` for `null` or missing optional counts.
+ */
+export function extractNumericUsageCounts(
+  usage?: AnthropicUsageLike | null,
+): AnthropicUsageCounts {
+  return {
+    uncachedInputTokens:
+      typeof usage?.input_tokens === 'number' ? usage.input_tokens : undefined,
+    outputTokens:
+      typeof usage?.output_tokens === 'number' ? usage.output_tokens : 0,
+    cachedInputTokens:
+      typeof usage?.cache_read_input_tokens === 'number'
+        ? usage.cache_read_input_tokens
+        : undefined,
+    cacheCreationTokens:
+      typeof usage?.cache_creation_input_tokens === 'number'
+        ? usage.cache_creation_input_tokens
+        : undefined,
+    thinkingTokens: extractThinkingTokenCount(usage),
+  };
+}
+
+/**
+ * Converts an Anthropic usage payload into GenAI `usageMetadata` and optional
+ * `cacheCreationTokenCount`.
+ */
+export function buildAnthropicUsageMetadata(
+  usage?: AnthropicUsageLike | null,
+): AnthropicUsageResult {
+  const {
+    uncachedInputTokens,
+    outputTokens,
+    cachedInputTokens,
+    cacheCreationTokens,
+    thinkingTokens,
+  } = extractNumericUsageCounts(usage);
+
+  const promptTokenCount =
+    (uncachedInputTokens ?? 0) +
+    (cachedInputTokens ?? 0) +
+    (cacheCreationTokens ?? 0);
+
+  const usageMetadata: GenerateContentResponseUsageMetadata = {
+    promptTokenCount,
+    candidatesTokenCount: Math.max(0, outputTokens - (thinkingTokens ?? 0)),
+    totalTokenCount: promptTokenCount + outputTokens,
+    ...(cachedInputTokens !== undefined
+      ? {cachedContentTokenCount: cachedInputTokens}
+      : {}),
+    ...(thinkingTokens !== undefined
+      ? {thoughtsTokenCount: thinkingTokens}
+      : {}),
+  };
+
+  return {
+    usageMetadata,
+    ...(cacheCreationTokens !== undefined
+      ? {cacheCreationTokenCount: cacheCreationTokens}
+      : {}),
+  };
+}
+
 const TRUNCATING_STOP_REASONS = new Set<string>([
   'max_tokens',
   'model_context_window_exceeded',
 ]);
+
+/**
+ * Error message attached when an Anthropic response stops due to token or
+ * context limits while producing a `tool_use` block.
+ */
+export const TRUNCATED_TOOL_USE_ERROR_MESSAGE =
+  'The response was cut off by the max_tokens or context window limit before a tool call was complete, so it was not returned. Increase maxOutputTokens or shorten the context and retry.';
+
+/**
+ * Error message attached when an Anthropic response stops due to a safety
+ * refusal while producing one or more `tool_use` blocks.
+ */
+export const REFUSED_TOOL_USE_ERROR_MESSAGE =
+  'Claude stopped with SAFETY (refusal), so tool calls were not returned.';
+
+/**
+ * Returns whether an Anthropic `stop_reason` indicates the response was
+ * truncated before completion.
+ */
+export function isTruncatingStopReason(
+  stopReason?: Anthropic.StopReason | string | null,
+): boolean {
+  return (
+    typeof stopReason === 'string' && TRUNCATING_STOP_REASONS.has(stopReason)
+  );
+}
+
+/**
+ * Parses accumulated JSON tool arguments for a streamed `tool_use` block.
+ */
+export function parseToolUseArgsJson(
+  name: string,
+  argsJson: string,
+): Record<string, unknown> {
+  if (argsJson.trim() === '') {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(argsJson);
+  } catch (cause: unknown) {
+    throw new Error(`Invalid JSON arguments for tool "${name}".`, {cause});
+  }
+  if (!isPlainRecord(parsed)) {
+    throw new Error(`ToolUseBlock input for "${name}" must be a JSON object.`);
+  }
+  return parsed;
+}
+
+function buildEmptyResponseError(
+  stopReason: Anthropic.StopReason | string | null | undefined,
+  finishReason: FinishReason,
+  parts: readonly Part[],
+): {errorCode?: FinishReason; errorMessage?: string} {
+  const hasVisibleContent = parts.some(
+    (part) =>
+      !part.thought && (Boolean(part.text) || Boolean(part.functionCall)),
+  );
+  if (hasVisibleContent || finishReason === FinishReason.STOP) {
+    return {};
+  }
+  return {
+    errorCode: finishReason,
+    errorMessage: `Claude stopped with ${finishReason} (${String(stopReason)}) and no content.`,
+  };
+}
+
+/**
+ * Builds a final {@link LlmResponse} from converted Anthropic parts, stop
+ * reason, usage counts, and model version, omitting `content` when no parts
+ * remain so empty error or usage-only turns are preserved by `LlmAgent`.
+ */
+export function buildFinalAnthropicResponse({
+  parts,
+  stopReason,
+  usage,
+  modelVersion,
+  hadTruncatedToolUse = false,
+  streamErrorMessage,
+  partial,
+}: BuildFinalAnthropicResponseParams): LlmResponse {
+  const {usageMetadata, cacheCreationTokenCount} =
+    buildAnthropicUsageMetadata(usage);
+  const finishReason = toGoogleGenaiFinishReason(stopReason);
+
+  let errorCode: FinishReason | undefined;
+  let errorMessage: string | undefined;
+  if (isTruncatingStopReason(stopReason) && hadTruncatedToolUse) {
+    errorCode = FinishReason.MAX_TOKENS;
+    errorMessage = TRUNCATED_TOOL_USE_ERROR_MESSAGE;
+  } else if (streamErrorMessage !== undefined) {
+    errorCode = finishReason;
+    errorMessage = streamErrorMessage;
+  } else {
+    ({errorCode, errorMessage} = buildEmptyResponseError(
+      stopReason,
+      finishReason,
+      parts,
+    ));
+  }
+
+  return {
+    ...(parts.length > 0 ? {content: {role: 'model', parts}} : {}),
+    finishReason,
+    ...(errorCode !== undefined ? {errorCode, errorMessage} : {}),
+    usageMetadata,
+    ...(cacheCreationTokenCount !== undefined ? {cacheCreationTokenCount} : {}),
+    ...(modelVersion ? {modelVersion} : {}),
+    ...(partial !== undefined ? {partial} : {}),
+  };
+}
 
 /**
  * Converts an Anthropic `Message` into an {@link LlmResponse}.
@@ -649,31 +1028,31 @@ const TRUNCATING_STOP_REASONS = new Set<string>([
 export function messageToGenerateContentResponse(
   message: Anthropic.Message,
 ): LlmResponse {
-  const thinkingTokens = extractThinkingTokenCount(message.usage);
-  const isTruncated =
-    typeof message.stop_reason === 'string' &&
-    TRUNCATING_STOP_REASONS.has(message.stop_reason);
-  return {
-    content: {
-      role: 'model',
-      parts: message.content
-        .filter(
-          (block) =>
-            !isEmptyOrWhitespaceTextBlock(block) &&
-            !(isTruncated && block.type === 'tool_use'),
-        )
-        .map(contentBlockToPart),
-    },
-    finishReason: toGoogleGenaiFinishReason(message.stop_reason),
-    usageMetadata: {
-      promptTokenCount: message.usage.input_tokens,
-      candidatesTokenCount: message.usage.output_tokens - (thinkingTokens ?? 0),
-      totalTokenCount: message.usage.input_tokens + message.usage.output_tokens,
-      ...(thinkingTokens !== undefined
-        ? {thoughtsTokenCount: thinkingTokens}
-        : {}),
-    },
-  };
+  const isTruncated = isTruncatingStopReason(message.stop_reason);
+  const hadTruncatedToolUse =
+    isTruncated && message.content.at(-1)?.type === 'tool_use';
+  const isRefusal = message.stop_reason === 'refusal';
+  const hadRefusedToolUse =
+    isRefusal && message.content.some((block) => block.type === 'tool_use');
+  const omitToolUse = hadTruncatedToolUse || isRefusal;
+  const parts = message.content
+    .filter(
+      (block) =>
+        !isEmptyOrWhitespaceTextBlock(block) &&
+        !(omitToolUse && block.type === 'tool_use'),
+    )
+    .map(contentBlockToPart);
+
+  return buildFinalAnthropicResponse({
+    parts,
+    stopReason: message.stop_reason,
+    usage: message.usage,
+    modelVersion: message.model,
+    hadTruncatedToolUse,
+    streamErrorMessage: hadRefusedToolUse
+      ? REFUSED_TOOL_USE_ERROR_MESSAGE
+      : undefined,
+  });
 }
 
 const SCHEMA_MAP_KEYWORDS = [

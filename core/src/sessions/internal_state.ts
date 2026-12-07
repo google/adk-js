@@ -63,6 +63,43 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const DATA_VIEW_BUFFER_GETTER: ((this: unknown) => unknown) | undefined =
+  Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get;
+
+function isDataViewInstance(value: object): boolean {
+  if (!DATA_VIEW_BUFFER_GETTER) {
+    return false;
+  }
+  try {
+    DATA_VIEW_BUFFER_GETTER.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isTypedArrayInstance(value: object): boolean {
+  return ArrayBuffer.isView(value) && !isDataViewInstance(value);
+}
+
+function isMapInstance(value: object): value is ReadonlyMap<unknown, unknown> {
+  try {
+    Map.prototype.has.call(value, undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isSetInstance(value: object): value is ReadonlySet<unknown> {
+  try {
+    Set.prototype.has.call(value, undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function assertNoNestedProtoKeys(
   rootValues: Iterable<unknown>,
   fieldName: string,
@@ -88,8 +125,28 @@ function assertNoNestedProtoKeys(
       );
     }
 
-    if (!Array.isArray(current) && !isPlainObject(current)) {
+    // TypedArrays carry O(N) numeric indices whose values are primitives, so
+    // skip child enumeration to keep large Buffer/Uint8Array payloads O(1);
+    // extra non-index expando properties on TypedArrays are not scanned.
+    if (isTypedArrayInstance(current)) {
       continue;
+    }
+
+    if (isMapInstance(current)) {
+      Map.prototype.forEach.call(current, (entryValue, entryKey) => {
+        if (typeof entryKey === 'object' && entryKey !== null) {
+          stack.push(entryKey);
+        }
+        if (typeof entryValue === 'object' && entryValue !== null) {
+          stack.push(entryValue);
+        }
+      });
+    } else if (isSetInstance(current)) {
+      Set.prototype.forEach.call(current, (entryValue) => {
+        if (typeof entryValue === 'object' && entryValue !== null) {
+          stack.push(entryValue);
+        }
+      });
     }
 
     for (const child of Object.values(current)) {
@@ -106,6 +163,15 @@ function assertNoNestedProtoKeys(
  */
 export function isInternalStateKey(key: string): boolean {
   return stripScopePrefix(key).startsWith(INTERNAL_STATE_PREFIX);
+}
+
+/**
+ * Returns whether `key` is a dangerous prototype property name (`__proto__`,
+ * `constructor`, or `prototype`), stripping one optional leading `app:`,
+ * `user:`, or `temp:` scope prefix.
+ */
+export function isDangerousPrototypeKey(key: string): boolean {
+  return DANGEROUS_PROTOTYPE_KEYS.has(stripScopePrefix(key));
 }
 
 /**

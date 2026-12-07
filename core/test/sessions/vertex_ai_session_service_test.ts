@@ -6,6 +6,7 @@
 
 import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
+  createCacheMetadata,
   createEvent,
   createSession,
   InMemorySessionService,
@@ -396,11 +397,11 @@ describe('VertexAiSessionService', () => {
 
     it('throws error if session creation operation times out', async () => {
       mockClient.createInternal.mockResolvedValue({
-        name: 'operation-123',
+        name: 'operations/operation-123',
         done: false,
       });
       mockClient.getSessionOperationInternal.mockResolvedValue({
-        name: 'operation-123',
+        name: 'operations/operation-123',
         done: false,
       });
 
@@ -413,7 +414,7 @@ describe('VertexAiSessionService', () => {
 
       await Promise.all([
         expect(createPromise).rejects.toThrow(
-          'Session creation operation operation-123 did not complete in time.',
+          'Session creation operation operations/operation-123 did not complete in time.',
         ),
         vi.runAllTimersAsync(),
       ]);
@@ -1985,6 +1986,656 @@ describe('VertexAiSessionService', () => {
     });
   });
 
+  describe('cacheMetadata and cacheCreationTokenCount persistence', () => {
+    const cacheSession = () =>
+      createSession({
+        id: 'cache-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: Date.now(),
+      });
+
+    const overTheWire = <T>(value: T): T =>
+      JSON.parse(JSON.stringify(value)) as T;
+
+    const readBack = async (options: {includeRawEvent: boolean}) => {
+      const sent = mockClient.events.append.mock.calls.at(-1)![0];
+      const apiEvent = overTheWire({
+        name: 'reasoningEngines/12345/sessions/cache-session/events/e1',
+        author: sent.author,
+        invocationId: sent.invocationId,
+        timestamp: sent.timestamp,
+        content: sent.config.content,
+        actions: sent.config.actions,
+        eventMetadata: sent.config.eventMetadata,
+        ...(options.includeRawEvent ? {rawEvent: sent.config.rawEvent} : {}),
+      });
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [apiEvent],
+      });
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'cache-session',
+      });
+      return {sent, apiEvent, event: session!.events[0]};
+    };
+
+    it('writes snake_case cacheMetadata and cacheCreationTokenCount without mutating caller objects', async () => {
+      const cacheMetadata = createCacheMetadata({
+        cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+        expireTime: 2000,
+        fingerprint: 'fp-active',
+        invocationsUsed: 0,
+        contentsCount: 0,
+        createdAt: 1000,
+      });
+      const customMetadata = {tenant: 'acme'};
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-1',
+        cacheMetadata,
+        cacheCreationTokenCount: 1500,
+        customMetadata,
+      });
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)![0];
+      expect(sent.config.rawEvent.cacheMetadata).toEqual({
+        cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+        expire_time: 2000,
+        fingerprint: 'fp-active',
+        invocations_used: 0,
+        contents_count: 0,
+        created_at: 1000,
+      });
+      expect(sent.config.rawEvent.cacheCreationTokenCount).toBe(1500);
+      expect(sent.config.eventMetadata.customMetadata).toEqual({
+        tenant: 'acme',
+        _cache_metadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          fingerprint: 'fp-active',
+          invocations_used: 0,
+          contents_count: 0,
+          created_at: 1000,
+        },
+        _cache_creation_token_count: 1500,
+      });
+      expect(event.cacheMetadata).toEqual({
+        cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+        expireTime: 2000,
+        fingerprint: 'fp-active',
+        invocationsUsed: 0,
+        contentsCount: 0,
+        createdAt: 1000,
+      });
+      expect(Object.isFrozen(event.cacheMetadata)).toBe(true);
+      expect(event.customMetadata).toEqual({tenant: 'acme'});
+    });
+
+    it('preserves zero cacheCreationTokenCount in rawEvent and customMetadata', async () => {
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-1',
+        cacheMetadata: createCacheMetadata({
+          fingerprint: 'fp-zero',
+          contentsCount: 2,
+        }),
+        cacheCreationTokenCount: 0,
+      });
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const {sent, event: fromRaw} = await readBack({includeRawEvent: true});
+      expect(sent.config.rawEvent.cacheCreationTokenCount).toBe(0);
+      expect(
+        sent.config.eventMetadata.customMetadata._cache_creation_token_count,
+      ).toBe(0);
+      expect(fromRaw.cacheCreationTokenCount).toBe(0);
+      expect(fromRaw.cacheMetadata).toEqual({
+        fingerprint: 'fp-zero',
+        contentsCount: 2,
+      });
+    });
+
+    it('omits cache customMetadata keys when cacheMetadata and cacheCreationTokenCount are undefined', async () => {
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-1',
+        content: {role: 'model', parts: [{text: 'hi'}]},
+      });
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)![0];
+      expect(sent.config.eventMetadata.customMetadata).toBeUndefined();
+      expect('cacheMetadata' in sent.config.rawEvent).toBe(false);
+      expect('cacheCreationTokenCount' in sent.config.rawEvent).toBe(false);
+    });
+
+    it.each([
+      {
+        label: 'snake_case active cacheMetadata',
+        rawCacheMetadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          fingerprint: 'fp-active',
+          invocations_used: 0,
+          contents_count: 3,
+          created_at: 1000,
+        },
+        cacheCreationTokenCount: 1500,
+        expectedCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-active',
+          invocationsUsed: 0,
+          contentsCount: 3,
+          createdAt: 1000,
+        },
+      },
+      {
+        label: 'snake_case fingerprint-only cacheMetadata with null optionals',
+        rawCacheMetadata: {
+          cache_name: null,
+          expire_time: null,
+          fingerprint: 'fp-nulls',
+          invocations_used: null,
+          contents_count: 0,
+          created_at: null,
+        },
+        cacheCreationTokenCount: 0,
+        expectedCacheMetadata: {
+          fingerprint: 'fp-nulls',
+          contentsCount: 0,
+        },
+      },
+      {
+        label: 'camelCase cacheMetadata in rawEvent',
+        rawCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/789',
+          expireTime: 3000,
+          fingerprint: 'fp-camel',
+          invocationsUsed: 2,
+          contentsCount: 4,
+        },
+        cacheCreationTokenCount: 250,
+        expectedCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/789',
+          expireTime: 3000,
+          fingerprint: 'fp-camel',
+          invocationsUsed: 2,
+          contentsCount: 4,
+        },
+      },
+    ])(
+      'normalizes $label on rawEvent read',
+      async ({
+        rawCacheMetadata,
+        cacheCreationTokenCount,
+        expectedCacheMetadata,
+      }) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e1',
+              author: 'agent',
+              invocationId: 'inv-1',
+              timestamp: '2026-04-09T13:00:00Z',
+              rawEvent: {
+                id: 'e1',
+                invocationId: 'inv-1',
+                author: 'agent',
+                actions: {
+                  stateDelta: {},
+                  artifactDelta: {},
+                  requestedAuthConfigs: {},
+                  requestedToolConfirmations: {},
+                },
+                timestamp: 1620000000000,
+                cacheMetadata: rawCacheMetadata,
+                cacheCreationTokenCount,
+              },
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'cache-session',
+        });
+
+        expect(session?.events[0].cacheMetadata).toEqual(expectedCacheMetadata);
+        expect(session?.events[0].cacheCreationTokenCount).toBe(
+          cacheCreationTokenCount,
+        );
+      },
+    );
+
+    it('restores active, fingerprint-only, and zero-count cache fields across 400 rawEvent fallback', async () => {
+      const loggerSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        mockClient.events.append
+          .mockRejectedValueOnce(
+            new ApiError({message: 'Unknown name rawEvent', status: 400}),
+          )
+          .mockResolvedValueOnce({});
+
+        const activeMetadata = createCacheMetadata({
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-active',
+          invocationsUsed: 2,
+          contentsCount: 5,
+        });
+        await service.appendEvent({
+          session: cacheSession(),
+          event: createEvent({
+            timestamp: 1620000000000,
+            author: 'agent',
+            invocationId: 'inv-1',
+            cacheMetadata: activeMetadata,
+            cacheCreationTokenCount: 0,
+            customMetadata: {tenant: 'acme'},
+          }),
+        });
+
+        const {event: restoredActive} = await readBack({
+          includeRawEvent: false,
+        });
+        expect(restoredActive.cacheMetadata).toEqual({
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-active',
+          invocationsUsed: 2,
+          contentsCount: 5,
+        });
+        expect(restoredActive.cacheCreationTokenCount).toBe(0);
+        expect(restoredActive.customMetadata).toEqual({tenant: 'acme'});
+
+        mockClient.events.append.mockResolvedValue({});
+        await service.appendEvent({
+          session: cacheSession(),
+          event: createEvent({
+            timestamp: 1620000001000,
+            author: 'agent',
+            invocationId: 'inv-2',
+            cacheMetadata: createCacheMetadata({
+              fingerprint: 'fp-only',
+              contentsCount: 1,
+            }),
+            cacheCreationTokenCount: 1500,
+          }),
+        });
+
+        const {event: restoredFingerprint} = await readBack({
+          includeRawEvent: false,
+        });
+        expect(restoredFingerprint.cacheMetadata).toEqual({
+          fingerprint: 'fp-only',
+          contentsCount: 1,
+        });
+        expect(restoredFingerprint.cacheCreationTokenCount).toBe(1500);
+        expect(restoredFingerprint.customMetadata).toBeUndefined();
+      } finally {
+        loggerSpy.mockRestore();
+      }
+    });
+
+    it('drops invalid _cache_creation_token_count and collapses empty customMetadata without mutating API response', async () => {
+      const apiCustomMetadata = {
+        _cache_metadata: {
+          fingerprint: 'fp-1',
+          contents_count: 2,
+          cache_name: null,
+          expire_time: null,
+          invocations_used: null,
+        },
+        _cache_creation_token_count: 'not-a-number',
+      };
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'reasoningEngines/12345/sessions/cache-session/events/e1',
+            author: 'agent',
+            invocationId: 'inv-1',
+            timestamp: '2026-04-09T13:00:00Z',
+            eventMetadata: {customMetadata: apiCustomMetadata},
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'cache-session',
+      });
+
+      const restored = session!.events[0];
+      expect(restored.cacheMetadata).toEqual({
+        fingerprint: 'fp-1',
+        contentsCount: 2,
+      });
+      expect(Object.isFrozen(restored.cacheMetadata)).toBe(true);
+      expect(restored.cacheCreationTokenCount).toBeUndefined();
+      expect(restored.customMetadata).toBeUndefined();
+      expect(apiCustomMetadata._cache_creation_token_count).toBe(
+        'not-a-number',
+      );
+    });
+
+    it('drops non-finite and invalid cacheCreationTokenCount in appendEvent', async () => {
+      for (const badCount of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+        await service.appendEvent({
+          session: cacheSession(),
+          event: createEvent({
+            timestamp: 1620000000000,
+            author: 'agent',
+            invocationId: 'inv-bad-count',
+            cacheCreationTokenCount: badCount,
+          }),
+        });
+
+        const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+        expect(sent?.config.eventMetadata.customMetadata).toBeUndefined();
+        expect('cacheCreationTokenCount' in (sent?.config.rawEvent ?? {})).toBe(
+          false,
+        );
+      }
+    });
+
+    it.each([
+      ['null', null],
+      ['string', '100'],
+      ['negative integer', -1],
+      ['float', 1.5],
+      ['boolean', true],
+    ])(
+      'drops invalid persisted cacheCreationTokenCount (%s) on both rawEvent and fallback paths',
+      async (_label, badCount) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-raw',
+              author: 'agent',
+              invocationId: 'inv-1',
+              timestamp: '2026-04-09T13:00:00Z',
+              rawEvent: {
+                id: 'e-raw',
+                invocationId: 'inv-1',
+                author: 'agent',
+                actions: {
+                  stateDelta: {},
+                  artifactDelta: {},
+                  requestedAuthConfigs: {},
+                  requestedToolConfirmations: {},
+                },
+                timestamp: 1620000000000,
+                cacheCreationTokenCount: badCount,
+              },
+            },
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-fallback',
+              author: 'agent',
+              invocationId: 'inv-2',
+              timestamp: '2026-04-09T13:00:01Z',
+              eventMetadata: {
+                customMetadata: {_cache_creation_token_count: badCount},
+              },
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'cache-session',
+        });
+
+        expect(session?.events[0].cacheCreationTokenCount).toBeUndefined();
+        expect('cacheCreationTokenCount' in (session?.events[0] ?? {})).toBe(
+          false,
+        );
+        expect(session?.events[1].cacheCreationTokenCount).toBeUndefined();
+        expect('cacheCreationTokenCount' in (session?.events[1] ?? {})).toBe(
+          false,
+        );
+        expect(session?.events[1].customMetadata).toBeUndefined();
+      },
+    );
+
+    it('handles runtime null cacheMetadata and cacheCreationTokenCount in appendEvent without throwing', async () => {
+      const deserializedEvent = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-null',
+        content: {role: 'model', parts: [{text: 'hi'}]},
+      });
+      Object.assign(deserializedEvent, {
+        cacheMetadata: null,
+        cacheCreationTokenCount: null,
+      });
+
+      await service.appendEvent({
+        session: cacheSession(),
+        event: deserializedEvent,
+      });
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent).toBeDefined();
+      expect(sent.config.eventMetadata.customMetadata).toBeUndefined();
+      expect('cacheMetadata' in sent.config.rawEvent).toBe(false);
+      expect('cacheCreationTokenCount' in sent.config.rawEvent).toBe(false);
+    });
+
+    it('strips explicit null optional fields when normalizing cacheMetadata in appendEvent', async () => {
+      const runtimeCacheMetadata = {
+        cacheName: null,
+        expireTime: null,
+        invocationsUsed: null,
+        createdAt: null,
+        fingerprint: 'fp-null-optionals',
+        contentsCount: 2,
+      };
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-null-optionals',
+      });
+      Object.assign(event, {cacheMetadata: runtimeCacheMetadata});
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent?.config.eventMetadata.customMetadata).toEqual({
+        _cache_metadata: {
+          fingerprint: 'fp-null-optionals',
+          contents_count: 2,
+        },
+      });
+      expect(sent?.config.rawEvent.cacheMetadata).toEqual({
+        fingerprint: 'fp-null-optionals',
+        contents_count: 2,
+      });
+      expect(runtimeCacheMetadata.cacheName).toBeNull();
+    });
+
+    it.each([
+      {
+        label: 'NaN expireTime',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: Number.NaN,
+          invocationsUsed: 1,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+      {
+        label: 'Infinity expireTime',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: Number.POSITIVE_INFINITY,
+          invocationsUsed: 1,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+      {
+        label: 'partial active fields missing invocationsUsed',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+      {
+        label: 'negative contentsCount',
+        badCacheMetadata: {
+          fingerprint: 'fp-bad',
+          contentsCount: -1,
+        },
+      },
+      {
+        label: 'fractional contentsCount',
+        badCacheMetadata: {
+          fingerprint: 'fp-bad',
+          contentsCount: 1.5,
+        },
+      },
+      {
+        label: 'active cacheName with null optional fields',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: null,
+          invocationsUsed: null,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+    ])(
+      'drops malformed runtime cacheMetadata ($label) in appendEvent',
+      async ({badCacheMetadata}) => {
+        const event = createEvent({
+          timestamp: 1620000000000,
+          author: 'agent',
+          invocationId: 'inv-bad-cache',
+        });
+        Object.assign(event, {cacheMetadata: badCacheMetadata});
+
+        await service.appendEvent({session: cacheSession(), event});
+
+        const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+        expect(sent?.config.eventMetadata.customMetadata).toBeUndefined();
+        expect('cacheMetadata' in (sent?.config.rawEvent ?? {})).toBe(false);
+      },
+    );
+
+    it.each([
+      {
+        label: 'partial active fields missing invocationsUsed',
+        badCacheMetadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+      {
+        label: 'whitespace-only cacheName',
+        badCacheMetadata: {
+          cache_name: '   ',
+          expire_time: 2000,
+          invocations_used: 1,
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+      {
+        label: 'negative invocationsUsed',
+        badCacheMetadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          invocations_used: -1,
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+      {
+        label: 'fractional contentsCount',
+        badCacheMetadata: {
+          fingerprint: 'fp-bad',
+          contents_count: 1.5,
+        },
+      },
+      {
+        label: 'wrong-typed optional active fields',
+        badCacheMetadata: {
+          cache_name: 123,
+          expire_time: 'later',
+          invocations_used: 'once',
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+    ])(
+      'drops malformed persisted cacheMetadata ($label) on both rawEvent and fallback paths',
+      async ({badCacheMetadata}) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-raw',
+              author: 'agent',
+              invocationId: 'inv-1',
+              timestamp: '2026-04-09T13:00:00Z',
+              rawEvent: {
+                id: 'e-raw',
+                invocationId: 'inv-1',
+                author: 'agent',
+                actions: {
+                  stateDelta: {},
+                  artifactDelta: {},
+                  requestedAuthConfigs: {},
+                  requestedToolConfirmations: {},
+                },
+                timestamp: 1620000000000,
+                cacheMetadata: badCacheMetadata,
+              },
+            },
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-fallback',
+              author: 'agent',
+              invocationId: 'inv-2',
+              timestamp: '2026-04-09T13:00:01Z',
+              eventMetadata: {
+                customMetadata: {_cache_metadata: badCacheMetadata},
+              },
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'cache-session',
+        });
+
+        expect(session?.events[0].cacheMetadata).toBeUndefined();
+        expect('cacheMetadata' in (session?.events[0] ?? {})).toBe(false);
+        expect(session?.events[1].cacheMetadata).toBeUndefined();
+        expect(session?.events[1].customMetadata).toBeUndefined();
+      },
+    );
+  });
+
   describe('legacy read path', () => {
     it('restores transferToAgent from a legacy transferToAgent key', async () => {
       // Sessions written by earlier adk-js versions stored ADK's own
@@ -2486,6 +3137,61 @@ describe('VertexAiSessionService', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('rejects non-conforming relative LRO paths and cross-engine LRO operationNames before polling', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      for (const badOp of [
+        'operation-123',
+        'operations/a/b',
+        'locations/us-central1/operations/op-1',
+        'reasoningEngines/12345/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/endpoints/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/foo/operations/op-1',
+        'projects/my-project/locations/us-central1/foo/reasoningEngines/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/12345/extra/operations/op-1',
+      ]) {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOp,
+          done: false,
+        });
+        await expect(
+          scopedService.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        for (const validOp of [
+          'operations/op-1.2_3',
+          'projects/my-project/locations/us-central1/operations/op-1',
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/operations/op-1',
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
+        ]) {
+          mockClient.createInternal.mockResolvedValueOnce({
+            name: validOp,
+            done: false,
+          });
+          const promise = scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+          });
+          await vi.runAllTimersAsync();
+          const created = await promise;
+          expect(created.id).toBe('test-id');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockClient.getSessionOperationInternal).toHaveBeenCalledTimes(4);
     });
 
     it('rejects explicit empty projectId or location even when env vars are set', () => {

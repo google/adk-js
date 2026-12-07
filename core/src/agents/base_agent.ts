@@ -7,6 +7,10 @@
 import {Content} from '@google/genai';
 
 import {createEvent, Event} from '../events/event.js';
+import {
+  createEventActions,
+  isDefaultEventActions,
+} from '../events/event_actions.js';
 
 import {recordAgentInvocation} from '../telemetry/api/instrumentation.js';
 import {Aclosing} from '../utils/context_utils.js';
@@ -15,7 +19,14 @@ import {logger} from '../utils/logger.js';
 import {BaseNode, BaseNodeConfig} from '../workflow/base_node.js';
 import type {NodeContext} from '../workflow/node_context.js';
 import {Context} from './context.js';
-import {InvocationContext} from './invocation_context.js';
+import {
+  type BaseAgentState,
+  createBaseAgentState,
+  InvocationContext,
+} from './invocation_context.js';
+
+export {createBaseAgentState};
+export type {BaseAgentState};
 
 /**
  * A single callback function for an agent.
@@ -174,11 +185,12 @@ export abstract class BaseAgent<
   constructor(config: BaseAgentConfig) {
     // An agent name is stricter than a node name (a JS identifier, and never
     // "user"), so it is validated here and handed to BaseNode already checked.
-    super({...config, name: validateAgentName(config.name)});
+    const validatedName = validateAgentName(config.name);
+    super({...config, name: validatedName});
     // Captures every field the concrete subclass passed to super(...), even
     // though the parameter is typed BaseAgentConfig, so clone() can rebuild it.
     this.config = {...config} as TConfig;
-    this.name = validateAgentName(config.name);
+    this.name = validatedName;
     this.parentAgent = config.parentAgent;
     this.subAgents = config.subAgents || [];
     this.beforeAgentCallback = getCannonicalCallback(
@@ -187,6 +199,70 @@ export abstract class BaseAgent<
     this.afterAgentCallback = getCannonicalCallback(config.afterAgentCallback);
 
     this.setParentAgentForSubAgents();
+  }
+
+  /**
+   * Loads this agent's serialized checkpoint state from the invocation context.
+   *
+   * @param ctx The invocation context.
+   * @returns A shallow copy of the stored state if present, otherwise `undefined`.
+   */
+  protected loadAgentState(ctx: InvocationContext): BaseAgentState | undefined;
+  /**
+   * Loads and parses this agent's serialized checkpoint state from the
+   * invocation context.
+   *
+   * @param ctx The invocation context.
+   * @param parseState Parser that validates or normalizes a copy of the stored state.
+   * @returns The parsed state if present, otherwise `undefined`.
+   */
+  protected loadAgentState<S extends object>(
+    ctx: InvocationContext,
+    parseState: (raw: BaseAgentState) => S,
+  ): S | undefined;
+  protected loadAgentState<S extends object = BaseAgentState>(
+    ctx: InvocationContext,
+    parseState?: (raw: BaseAgentState) => S,
+  ): S | BaseAgentState | undefined {
+    if (!ctx.agentStates || !Object.hasOwn(ctx.agentStates, this.name)) {
+      return undefined;
+    }
+    const rawState = ctx.agentStates[this.name];
+    if (rawState == null) {
+      return undefined;
+    }
+    const stateCopy = createBaseAgentState(rawState);
+    return parseState ? parseState(stateCopy) : stateCopy;
+  }
+
+  /**
+   * Creates an event carrying this agent's current serialized state and
+   * end-of-agent flag from the invocation context.
+   *
+   * @param ctx The invocation context.
+   * @returns A checkpoint event for this agent.
+   */
+  protected createAgentStateEvent(ctx: InvocationContext): Event {
+    const eventActions = createEventActions();
+    if (ctx.agentStates && Object.hasOwn(ctx.agentStates, this.name)) {
+      const agentState = ctx.agentStates[this.name];
+      if (agentState != null) {
+        eventActions.agentState = createBaseAgentState(agentState);
+      }
+    }
+    if (
+      ctx.endOfAgents &&
+      Object.hasOwn(ctx.endOfAgents, this.name) &&
+      ctx.endOfAgents[this.name]
+    ) {
+      eventActions.endOfAgent = true;
+    }
+    return createEvent({
+      invocationId: ctx.invocationId,
+      author: this.name,
+      branch: ctx.branch,
+      actions: eventActions,
+    });
   }
 
   /**
@@ -533,7 +609,10 @@ export abstract class BaseAgent<
       });
     }
 
-    if (callbackContext.state.hasDelta()) {
+    if (
+      callbackContext.state.hasDelta() ||
+      !isDefaultEventActions(callbackContext.eventActions)
+    ) {
       return createEvent({
         invocationId: invocationContext.invocationId,
         author: this.name,
@@ -596,7 +675,10 @@ export abstract class BaseAgent<
       });
     }
 
-    if (callbackContext.state.hasDelta()) {
+    if (
+      callbackContext.state.hasDelta() ||
+      !isDefaultEventActions(callbackContext.eventActions)
+    ) {
       return createEvent({
         invocationId: invocationContext.invocationId,
         author: this.name,
@@ -626,13 +708,14 @@ export abstract class BaseAgent<
 }
 
 /**
- * Validates the agent name.
+ * Validates that an agent name is an identifier (letters, digits, `_`, `$`, and
+ * `-`, starting with a letter, `_`, or `$`) and not the reserved name `'user'`.
  *
  * @param name The name of the agent.
- * @return The validated agent name.
+ * @returns The validated agent name.
  */
-function validateAgentName(name: string): string {
-  if (!isIdentifier(name)) {
+export function validateAgentName(name: string): string {
+  if (typeof name !== 'string' || !isIdentifier(name)) {
     throw new Error(
       `Found invalid agent name: "${
         name

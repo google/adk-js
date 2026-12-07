@@ -9,6 +9,7 @@ import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
+import {shouldIncludeOutputAudioTranscription} from '../run_config.js';
 import {
   hasTransferTargets,
   isAgentTransferLlmRequestProcessor,
@@ -75,24 +76,37 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     }
 
     if (invocationContext.runConfig) {
+      const {runConfig} = invocationContext;
       llmRequest.liveConnectConfig.responseModalities =
-        invocationContext.runConfig.responseModalities;
-      llmRequest.liveConnectConfig.speechConfig =
-        invocationContext.runConfig.speechConfig;
-      llmRequest.liveConnectConfig.outputAudioTranscription =
-        invocationContext.runConfig.outputAudioTranscription;
-      llmRequest.liveConnectConfig.inputAudioTranscription =
-        invocationContext.runConfig.inputAudioTranscription;
+        runConfig.responseModalities;
+      llmRequest.liveConnectConfig.speechConfig = runConfig.speechConfig;
+      if (
+        runConfig.outputAudioTranscription != null &&
+        shouldIncludeOutputAudioTranscription(
+          runConfig,
+          llmRequest.liveConnectConfig.responseModalities,
+        )
+      ) {
+        llmRequest.liveConnectConfig.outputAudioTranscription =
+          runConfig.outputAudioTranscription;
+      } else {
+        delete llmRequest.liveConnectConfig.outputAudioTranscription;
+      }
+      if (runConfig.inputAudioTranscription != null) {
+        llmRequest.liveConnectConfig.inputAudioTranscription =
+          runConfig.inputAudioTranscription;
+      } else {
+        delete llmRequest.liveConnectConfig.inputAudioTranscription;
+      }
       llmRequest.liveConnectConfig.realtimeInputConfig =
-        invocationContext.runConfig.realtimeInputConfig;
+        runConfig.realtimeInputConfig;
       llmRequest.liveConnectConfig.enableAffectiveDialog =
-        invocationContext.runConfig.enableAffectiveDialog;
-      llmRequest.liveConnectConfig.proactivity =
-        invocationContext.runConfig.proactivity;
-      llmRequest.liveConnectConfig.sessionResumption = invocationContext
-        .runConfig.sessionResumption
-        ? {...invocationContext.runConfig.sessionResumption}
-        : undefined;
+        runConfig.enableAffectiveDialog;
+      llmRequest.liveConnectConfig.proactivity = runConfig.proactivity;
+      llmRequest.liveConnectConfig.sessionResumption =
+        runConfig.sessionResumption
+          ? {...runConfig.sessionResumption}
+          : undefined;
     }
   }
 }

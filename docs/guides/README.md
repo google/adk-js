@@ -12,13 +12,19 @@ This index is the only table of contents. A guide that is not listed here is unr
 
 Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRequestAuthenticator`, `AuthenticatedCaller`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`), and calling remote A2A peers (`toA2a`, `AgentCardBuilder`, `getA2AAgentCard`, `A2AAgentExecutor`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, and `AGENT_CARD_PATH`).
 
-- [A2A](a2a/index.md) - `toA2a`, `ToA2aOptions`, `AdkRequestAuthenticator`, `AuthenticatedCaller`, `AuthRequestLike`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`, `A2aUserBuilder`, `AgentCardBuilder`, `AgentCardBuilderOptions`, `isAgentCardBuilder`, `SkillSecurity`, `getA2AAgentCard`, `GetA2AAgentCardOptions`, `ResolveAgentCardOptions`, `AgentCardResolutionError`, `isAgentCardResolutionError`, `A2AAgentExecutor`, `AgentExecutorConfig`, `ExecutorContext`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, `RemoteA2AAgentConfig`, and `AGENT_CARD_PATH`.
+- [A2A](a2a/index.md) - `toA2a`, `ToA2aOptions`, `AdkRequestAuthenticator`, `AuthenticatedCaller`, `AuthRequestLike`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`, `A2aUserBuilder`, `AgentCardBuilder`, `AgentCardBuilderOptions`, `isAgentCardBuilder`, `SkillSecurity`, `getA2AAgentCard`, `GetA2AAgentCardOptions`, `ResolveAgentCardOptions`, `AgentCardResolutionError`, `isAgentCardResolutionError`, `A2AAgentExecutor`, `AgentExecutorConfig`, `ExecutorContext`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, `RemoteA2AAgentConfig`, `A2APartToGenAIPartConverter`, `GenAIPartToA2APartConverter`, `toA2APart`, `toGenAIPart`, and `AGENT_CARD_PATH`.
 
 ### Agents
 
-Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), along with invocation contexts and `RunConfig`.
+Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, and `LangGraphAgent`), validation helpers (`validateAgentName`, `validateGenerateContentConfig`), invocation contexts, and `RunConfig`.
 
-- [Agents](agents/index.md) - `BaseAgent`, `LlmAgent`, `SequentialAgent`, `ParallelAgent`, `LoopAgent`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `RunConfig`, and `LlmCallsLimitExceededError`.
+- [Agents](agents/index.md) - `BaseAgent`, `BaseAgentState`, `createBaseAgentState`, `validateAgentName`, `LlmAgent`, `validateGenerateContentConfig`, `SequentialAgent`, `SequentialAgentState`, `createSequentialAgentState`, `ParallelAgent`, `LoopAgent`, `LoopAgentState`, `createLoopAgentState`, `LangGraphAgent`, `InvocationContext`, `CallbackContext`, `ContextCacheConfig`, `RunConfig`, and `LlmCallsLimitExceededError`.
+
+### Apps
+
+Top-level application container (`App`) bundling a validated name, root agent or workflow, plugins, and resumability settings (`ResumabilityConfig`).
+
+- [Apps](apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ResumabilityConfig`, `createResumabilityConfig`, `Runner` integration, and CLI discovery.
 
 ### Artifacts
 
@@ -30,13 +36,13 @@ Versioned binary and text storage (`Part` payloads) scoped to an individual sess
 
 Credentials for tools that call protected APIs: how a credential is described, how the agent asks the user for one, and how it is exchanged for the credential a request carries.
 
-- [Auth](auth/index.md) - `AuthCredential`, `AuthConfig`, `AuthHandler`, `AuthPreprocessor`, `AuthSchemeType`, and the OpenAPI credential exchangers.
+- [Auth](auth/index.md) - `AuthCredential`, `AuthConfig`, `ExtendedOAuth2`, `CredentialManager`, `OAuth2DiscoveryManager`, `AuthorizationServerMetadata`, `ProtectedResourceMetadata`, `AuthHandler`, `AuthPreprocessor`, `AuthSchemeType`, and the OpenAPI credential exchangers.
 
 ### CLI
 
 Environment loading, server authentication and authorization (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), dev/eval route gating (`--enable_dev_routes`), WebSocket `/run_live` security, session-to-eval conversion, instruction placeholder initialization, log routing, runner cleanup, hardened container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation utilities backing the ADK CLI and development server.
 
-- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `AdkApiClient`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `--auth_token`, `--allow_unauthenticated_api`, `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, and `adk deploy agent_engine`.
+- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `AdkApiClient`, `AdkWebServerClient`, `AdkWebServerClientOptions`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `--auth_token`, `--allow_unauthenticated_api`, `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, and `adk deploy agent_engine`.
 
 ### Code executors
 
@@ -48,7 +54,7 @@ Executors that let an agent answer by writing code and running it, either server
 
 The record of everything that happens during an invocation, and the side effects attached to it.
 
-- [Event](events/event/index.md) - The `Event` and `EventActions` shapes, `isFinalResponse`, and the fields that diverge from adk-python.
+- [Event](events/event/index.md) - The `Event` and `EventActions` shapes (including `agentState` and `endOfAgent`), `CompactedEvent` (`isCompactedEvent` and `isScratchpadEvent`), `isFinalResponse`, and the fields that diverge from adk-python.
 
 ### Examples
 
@@ -58,9 +64,9 @@ Few-shot example structures (`Example`), dynamic example providers (`BaseExample
 
 ### Flows
 
-The `LlmAgent` request/response processor pipeline, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
+The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `isContextCacheRequestProcessor`), `staticInstruction` and fenced dynamic-instruction routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
 
-- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
+- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
 
 ### Integrations
 
@@ -84,7 +90,7 @@ Cross-session memory ingestion (`addSessionToMemory`) and retrieval (`searchMemo
 
 The model an `LlmAgent` calls: the `BaseLlm` contract, the request and response shapes, and how a model name resolves to a class.
 
-- [Models](models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `LLMRegistry`, and `Gemini`.
+- [Models](models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `ContextCacheConfig`, `GeminiContextCacheManager`, `LLMRegistry`, and `Gemini`.
 
 ### Planners
 
@@ -96,7 +102,7 @@ Planning for an `LlmAgent` through its `planner` option: the model's built-in th
 
 Runner-wide callbacks: a plugin observes or changes the user message, the run, each agent, each model request, each tool call and each event of a runner.
 
-- [Plugins](plugins/index.md) - `BasePlugin`, `PluginManager`, `PluginCallbackName`, `LoggingPlugin`, `LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`, registration through `Runner`, `InMemoryRunner` and `App`, and the order, early exit and error handling of plugin callbacks.
+- [Plugins](plugins/index.md) - `BasePlugin`, `PluginManager`, `PluginCallbackName`, `ContextFilterPlugin`, `ContextFilterPluginOptions`, `SaveFilesAsArtifactsPlugin`, `SaveFilesAsArtifactsPluginOptions`, `LoggingPlugin`, `LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`, registration through `Runner`, `InMemoryRunner` and `App`, and the order, early exit and error handling of plugin callbacks.
 
 ### Runners
 
@@ -140,7 +146,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`) over stdio, Streamable HTTP, or SSE, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix` and `prefix`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 

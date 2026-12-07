@@ -10,10 +10,13 @@ import {
   Event,
   InvocationContext,
   LoopAgent,
+  type LoopAgentState,
   PluginManager,
   Session,
   createEvent,
   createEventActions,
+  createLoopAgentState,
+  createResumabilityConfig,
   createSession,
   isLoopAgent,
 } from '@google/adk';
@@ -766,4 +769,59 @@ describe('LoopAgent stream cleanup and abort handling', () => {
       expect(events).toHaveLength(0);
     },
   );
+
+  it('creates LoopAgentState with defaults and overrides', () => {
+    const defaultState: LoopAgentState = createLoopAgentState();
+    expect(defaultState).toEqual({currentSubAgent: '', timesLooped: 0});
+    expect(
+      createLoopAgentState({currentSubAgent: 'stepA', timesLooped: 2}),
+    ).toEqual({currentSubAgent: 'stepA', timesLooped: 2});
+  });
+
+  it('pauses after finishing the active sub-agent on an unresolved long-running call without running later sub-agents or iterations', async () => {
+    const pauseEvent = createEvent({
+      author: 'sub1',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-loop-1', name: 'waitTool', args: {}}}],
+      },
+      longRunningToolIds: ['fc-loop-1'],
+    });
+    const trailingEvent = createEvent({
+      author: 'sub1',
+      content: {role: 'model', parts: [{text: 'sub1 step complete'}]},
+    });
+    const sub2Event = createEvent({
+      author: 'sub2',
+      content: {role: 'model', parts: [{text: 'sub2 should not run'}]},
+    });
+
+    const sub1 = new MockSubAgent({name: 'sub1'}, [pauseEvent, trailingEvent]);
+    const sub2 = new MockSubAgent({name: 'sub2'}, [sub2Event]);
+    const sub1Spy = vi.spyOn(sub1, 'runAsync');
+    const sub2Spy = vi.spyOn(sub2, 'runAsync');
+
+    const loopAgent = new LoopAgent({
+      name: 'resumableLoop',
+      subAgents: [sub1, sub2],
+      maxIterations: 3,
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-loop-pause',
+      agent: loopAgent,
+      session: createSession({id: 'sess-loop-pause', appName: 'loop-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const events: Event[] = [];
+    for await (const event of loopAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(2);
+    expect(events.map((e) => e.author)).toEqual(['sub1', 'sub1']);
+    expect(sub1Spy).toHaveBeenCalledTimes(1);
+    expect(sub2Spy).not.toHaveBeenCalled();
+  });
 });

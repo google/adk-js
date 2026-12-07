@@ -53,6 +53,7 @@ import {
   recordToolExecution,
 } from '../telemetry/api/instrumentation.js';
 
+import {hasNodeToolBrand} from '../workflow/nodes/node_tool_symbol.js';
 import {
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
@@ -741,6 +742,10 @@ async function executeSingleFunctionCall({
       });
     }
     return null;
+  }
+
+  if (hasNodeToolBrand(tool) && toolContext.functionCallId) {
+    invocationContext.markCompletedNodeToolCall?.(toolContext.functionCallId);
   }
 
   return createEvent({

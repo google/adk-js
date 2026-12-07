@@ -25,6 +25,7 @@ import {version} from '../../version.js';
 import {
   assertSafeDockerfileToken,
   assertSafeNpmVersion,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   type BaseDeployOptions,
   copyAgentFiles,
@@ -585,6 +586,15 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     );
   }
 
+  const validatedTempFolder =
+    options.tempFolder !== undefined
+      ? await assertSafeTempFolder({
+          tempFolder: options.tempFolder,
+          agentDir,
+          agentPath: normalizedAgentPath,
+        })
+      : undefined;
+
   logger.info('Starting deployment to GKE...');
 
   const agentLoader = new AgentLoader(
@@ -592,9 +602,9 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     options.agentFileLoadOptions,
   );
   const tempFolder =
-    options.tempFolder ?? (await createTempDir('gke_deploy_src'));
+    validatedTempFolder ?? (await createTempDir('gke_deploy_src'));
 
-  if (options.tempFolder && (await isFolderExists(tempFolder))) {
+  if (validatedTempFolder !== undefined && (await isFolderExists(tempFolder))) {
     logger.debug('Cleaning up existing temporary files...');
     await fs.rm(tempFolder, {recursive: true, force: true});
   }

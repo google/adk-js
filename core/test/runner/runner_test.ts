@@ -10,6 +10,8 @@ import {
   BasePlugin,
   BaseTool,
   BaseToolset,
+  type ContextCacheConfig,
+  createContextCacheConfig,
   createEvent,
   createResumabilityConfig,
   determineAgentForResumption,
@@ -1716,6 +1718,19 @@ describe('Runner error handling', () => {
     expect(error).not.toBeNull();
     expect(error?.message).toContain(
       'appName must be provided in runner constructor',
+    );
+  });
+
+  it('throws when neither agent nor app is provided to Runner constructor', () => {
+    expect(
+      () =>
+        new Runner({
+          appName: 'missingAgentApp',
+          sessionService,
+          artifactService,
+        }),
+    ).toThrow(
+      'agent must be provided in runner constructor (or via app.rootAgent)',
     );
   });
 
@@ -3491,5 +3506,184 @@ describe('Runner async generator cleanup', () => {
     ).rejects.toThrow('onEventCallback boom');
 
     expect(stepFinalized).toBe(true);
+  });
+});
+
+describe('Runner contextCacheConfig', () => {
+  it('propagates contextCacheConfig from App and direct RunnerConfig into runAsync and runLive', async () => {
+    const capturedAsyncConfigs: Array<ContextCacheConfig | undefined> = [];
+    const capturedLiveConfigs: Array<ContextCacheConfig | undefined> = [];
+
+    class CacheCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedAsyncConfigs.push(context.contextCacheConfig);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedLiveConfigs.push(context.contextCacheConfig);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const appConfig = {ttlSeconds: 3600, minTokens: 1024, cacheIntervals: 5};
+    const app = new App({
+      name: 'cachedRunnerApp',
+      rootAgent: new CacheCapturingAgent({name: 'cacheAgent'}),
+      contextCacheConfig: appConfig,
+    });
+    const appRunner = new Runner({
+      app,
+      sessionService,
+      contextCacheConfig: {ttlSeconds: 60},
+    });
+
+    const expectedAppConfig = createContextCacheConfig(appConfig);
+    expect(appRunner.contextCacheConfig).toEqual(expectedAppConfig);
+    expect(Object.isFrozen(appRunner.contextCacheConfig)).toBe(true);
+
+    const session = await sessionService.createSession({
+      appName: 'cachedRunnerApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-cache-app',
+    });
+
+    for await (const _ of appRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+
+    for await (const _ of appRunner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncConfigs).toEqual([expectedAppConfig]);
+    expect(capturedLiveConfigs).toEqual([expectedAppConfig]);
+
+    const directConfig = {ttlSeconds: 900, minTokens: 512};
+    const directRunner = new Runner({
+      appName: 'directCachedApp',
+      agent: new CacheCapturingAgent({name: 'directCacheAgent'}),
+      sessionService,
+      contextCacheConfig: directConfig,
+    });
+    const expectedDirectConfig = createContextCacheConfig(directConfig);
+    expect(directRunner.contextCacheConfig).toEqual(expectedDirectConfig);
+
+    const directSession = await sessionService.createSession({
+      appName: 'directCachedApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-cache-direct',
+    });
+    for await (const _ of directRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: directSession.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+    for await (const _ of directRunner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: directSession.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncConfigs[1]).toEqual(expectedDirectConfig);
+    expect(capturedLiveConfigs[1]).toEqual(expectedDirectConfig);
+  });
+
+  it('rejects invalid contextCacheConfig passed to Runner', () => {
+    expect(
+      () =>
+        new Runner({
+          appName: TEST_APP_ID,
+          agent: new MockLlmAgent('invalidCacheRunnerAgent'),
+          sessionService: new InMemorySessionService(),
+          contextCacheConfig: {ttlSeconds: 0},
+        }),
+    ).toThrow(RangeError);
+  });
+
+  it('propagates resumabilityConfig onto InvocationContext in runAsync and runLive', async () => {
+    const capturedAsyncResumability: Array<boolean | undefined> = [];
+    const capturedLiveResumability: Array<boolean | undefined> = [];
+
+    class ResumabilityCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedAsyncResumability.push(context.resumabilityConfig?.isResumable);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedLiveResumability.push(context.resumabilityConfig?.isResumable);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const app = new App({
+      name: 'resumableRunnerApp',
+      rootAgent: new ResumabilityCapturingAgent({name: 'resumableAgent'}),
+      resumabilityConfig,
+    });
+    const runner = new Runner({app, sessionService});
+    const session = await sessionService.createSession({
+      appName: 'resumableRunnerApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-resumable-runner',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+    for await (const _ of runner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncResumability).toEqual([true]);
+    expect(capturedLiveResumability).toEqual([true]);
   });
 });

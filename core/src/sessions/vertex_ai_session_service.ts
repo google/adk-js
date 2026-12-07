@@ -26,6 +26,10 @@ import {AuthConfig} from '../auth/auth_tool.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {Event, NodeInfo, Route} from '../events/event.js';
 import {EventActions} from '../events/event_actions.js';
+import {
+  createCacheMetadata,
+  type CacheMetadata,
+} from '../models/cache_metadata.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
 import {describeValueType, formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
@@ -33,8 +37,10 @@ import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
   assertSafeGcpResourceId,
+  matchesConfiguredProject,
   parseReasoningEngineResourceName,
   validateGcpResourcePath,
+  validateScopedOperationName,
   type ReasoningEngineResourceName,
 } from '../utils/resource_name_validation.js';
 import {
@@ -109,57 +115,6 @@ function formatOperationError(error: Record<string, unknown>): string {
   }
 }
 
-function matchesConfiguredProject(
-  candidateProjectId: string,
-  configuredProjectId: string,
-): boolean {
-  return (
-    candidateProjectId === configuredProjectId ||
-    (!NUMERIC_ID_RE.test(configuredProjectId) &&
-      NUMERIC_ID_RE.test(candidateProjectId))
-  );
-}
-
-function validateScopedOperationName(
-  rawName: unknown,
-  configuredProjectId?: string,
-  configuredLocation?: string,
-): string {
-  const operationName = validateGcpResourcePath(rawName);
-  if (operationName.startsWith('projects/')) {
-    const parts = operationName.split('/');
-    if (
-      parts.length < 6 ||
-      parts[0] !== 'projects' ||
-      parts[2] !== 'locations' ||
-      parts[parts.length - 2] !== 'operations'
-    ) {
-      throw new InputValidationError(
-        "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
-      );
-    }
-    const projectId = assertSafeGcpProjectId(parts[1], 'projectId');
-    const location = assertSafeGcpLocation(parts[3], 'location');
-    assertSafeGcpResourceId(parts[parts.length - 1], 'operationId', {
-      allowDot: true,
-    });
-    if (configuredLocation && location !== configuredLocation) {
-      throw new InputValidationError(
-        `Operation location '${location}' does not match configured location '${configuredLocation}'.`,
-      );
-    }
-    if (
-      configuredProjectId &&
-      !matchesConfiguredProject(projectId, configuredProjectId)
-    ) {
-      throw new InputValidationError(
-        `Operation project '${projectId}' does not match configured project '${configuredProjectId}'.`,
-      );
-    }
-  }
-  return operationName;
-}
-
 /**
  * `eventMetadata.customMetadata` key carrying the workflow fields of an
  * {@link Event} that the Agent Engine sessions API does not model: a node's
@@ -173,6 +128,9 @@ function validateScopedOperationName(
  * rebuilt without them makes a resumed run re-execute completed nodes.
  */
 const WORKFLOW_CUSTOM_METADATA_KEY = '_workflow';
+const CACHE_METADATA_CUSTOM_METADATA_KEY = '_cache_metadata';
+const CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY =
+  '_cache_creation_token_count';
 
 /**
  * Checks if the given URI is a Vertex AI session service URI.
@@ -414,11 +372,12 @@ export class VertexAiSessionService extends BaseSessionService {
     });
 
     if (!apiResponse.done) {
-      const operationName = validateScopedOperationName(
-        apiResponse.name,
-        this.projectId,
-        this.location,
-      );
+      const operationName = validateScopedOperationName({
+        rawName: apiResponse.name,
+        configuredProjectId: this.projectId,
+        configuredLocation: this.location,
+        configuredReasoningEngineId: reasoningEngineId,
+      });
       let attempts = 0;
       while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
         const [nextResponse] = await Promise.all([
@@ -719,6 +678,22 @@ export class VertexAiSessionService extends BaseSessionService {
     if (event.usageMetadata) {
       customMetadata._usage_metadata = event.usageMetadata;
     }
+    const normalizedCacheMetadata = normalizeCacheMetadata(event.cacheMetadata);
+    const snakeCaseCacheMetadata =
+      normalizedCacheMetadata !== undefined
+        ? toSnakeCaseCacheMetadata(normalizedCacheMetadata)
+        : undefined;
+    if (snakeCaseCacheMetadata !== undefined) {
+      customMetadata[CACHE_METADATA_CUSTOM_METADATA_KEY] =
+        snakeCaseCacheMetadata;
+    }
+    const cacheCreationTokenCount = normalizeCacheCreationTokenCount(
+      event.cacheCreationTokenCount,
+    );
+    if (cacheCreationTokenCount !== undefined) {
+      customMetadata[CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY] =
+        cacheCreationTokenCount;
+    }
     const workflowMetadata = toWorkflowMetadata(event);
     if (workflowMetadata) {
       customMetadata[WORKFLOW_CUSTOM_METADATA_KEY] = workflowMetadata;
@@ -752,7 +727,21 @@ export class VertexAiSessionService extends BaseSessionService {
         Object.keys(customMetadata).length > 0 ? customMetadata : undefined,
     };
 
-    config.rawEvent = JSON.parse(JSON.stringify({...event, content})) as Record<
+    const rawPayload: Record<string, unknown> = {
+      ...event,
+      content,
+    };
+    if (snakeCaseCacheMetadata !== undefined) {
+      rawPayload.cacheMetadata = snakeCaseCacheMetadata;
+    } else {
+      delete rawPayload.cacheMetadata;
+    }
+    if (cacheCreationTokenCount !== undefined) {
+      rawPayload.cacheCreationTokenCount = cacheCreationTokenCount;
+    } else {
+      delete rawPayload.cacheCreationTokenCount;
+    }
+    config.rawEvent = JSON.parse(JSON.stringify(rawPayload)) as Record<
       string,
       unknown
     >;
@@ -786,6 +775,110 @@ export class VertexAiSessionService extends BaseSessionService {
 
     return event;
   }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const CACHE_METADATA_KEY_PAIRS = [
+  ['cacheName', 'cache_name'],
+  ['expireTime', 'expire_time'],
+  ['fingerprint', 'fingerprint'],
+  ['invocationsUsed', 'invocations_used'],
+  ['contentsCount', 'contents_count'],
+  ['createdAt', 'created_at'],
+] as const satisfies ReadonlyArray<readonly [keyof CacheMetadata, string]>;
+
+/**
+ * Serializes {@link CacheMetadata} with `snake_case` field names for wire
+ * compatibility without mutating the caller's (possibly frozen) object.
+ */
+function toSnakeCaseCacheMetadata(
+  cacheMetadata: CacheMetadata,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [camelKey, snakeKey] of CACHE_METADATA_KEY_PAIRS) {
+    const value = cacheMetadata[camelKey];
+    if (value !== undefined) {
+      result[snakeKey] = value;
+    }
+  }
+  return result;
+}
+
+function readCacheMetadataValue(
+  raw: Record<string, unknown>,
+  camelKey: keyof CacheMetadata,
+  snakeKey: string,
+): unknown {
+  if (Object.hasOwn(raw, camelKey) && raw[camelKey] != null) {
+    return raw[camelKey];
+  }
+  if (Object.hasOwn(raw, snakeKey) && raw[snakeKey] != null) {
+    return raw[snakeKey];
+  }
+  return undefined;
+}
+
+/**
+ * Normalizes stored `cacheMetadata` from either `snake_case` or `camelCase`
+ * into a validated `camelCase` {@link CacheMetadata}, omitting null/undefined
+ * optional fields and returning `undefined` if invariants fail.
+ */
+function normalizeCacheMetadata(raw: unknown): CacheMetadata | undefined {
+  if (!isPlainRecord(raw)) {
+    return undefined;
+  }
+  const fingerprint = readCacheMetadataValue(raw, 'fingerprint', 'fingerprint');
+  const contentsCount = readCacheMetadataValue(
+    raw,
+    'contentsCount',
+    'contents_count',
+  );
+  if (typeof fingerprint !== 'string' || typeof contentsCount !== 'number') {
+    return undefined;
+  }
+  const cacheName = readCacheMetadataValue(raw, 'cacheName', 'cache_name');
+  const expireTime = readCacheMetadataValue(raw, 'expireTime', 'expire_time');
+  const invocationsUsed = readCacheMetadataValue(
+    raw,
+    'invocationsUsed',
+    'invocations_used',
+  );
+  const createdAt = readCacheMetadataValue(raw, 'createdAt', 'created_at');
+  if (
+    (cacheName !== undefined && typeof cacheName !== 'string') ||
+    (expireTime !== undefined && typeof expireTime !== 'number') ||
+    (invocationsUsed !== undefined && typeof invocationsUsed !== 'number') ||
+    (createdAt !== undefined && typeof createdAt !== 'number')
+  ) {
+    return undefined;
+  }
+  const normalized: CacheMetadata = {
+    fingerprint,
+    contentsCount,
+    ...(cacheName !== undefined ? {cacheName} : {}),
+    ...(expireTime !== undefined ? {expireTime} : {}),
+    ...(invocationsUsed !== undefined ? {invocationsUsed} : {}),
+    ...(createdAt !== undefined ? {createdAt} : {}),
+  };
+  try {
+    return createCacheMetadata(normalized);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeCacheCreationTokenCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
 }
 
 interface WorkflowEventMetadata {
@@ -925,6 +1018,26 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     if (apiEventObj.timestamp) {
       event.timestamp = new Date(apiEventObj.timestamp).getTime();
     }
+    if (Object.hasOwn(event, 'cacheMetadata')) {
+      const normalizedCacheMetadata = normalizeCacheMetadata(
+        event.cacheMetadata,
+      );
+      if (normalizedCacheMetadata !== undefined) {
+        event.cacheMetadata = normalizedCacheMetadata;
+      } else {
+        delete event.cacheMetadata;
+      }
+    }
+    if (Object.hasOwn(event, 'cacheCreationTokenCount')) {
+      const normalizedTokenCount = normalizeCacheCreationTokenCount(
+        event.cacheCreationTokenCount,
+      );
+      if (normalizedTokenCount !== undefined) {
+        event.cacheCreationTokenCount = normalizedTokenCount;
+      } else {
+        delete event.cacheCreationTokenCount;
+      }
+    }
     return event;
   }
 
@@ -939,6 +1052,8 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     compactedContent: string;
   } | null = null;
   let usageMetadataData = null;
+  let cacheMetadataData: CacheMetadata | undefined;
+  let cacheCreationTokenCountData: number | undefined;
   let workflowData: WorkflowEventMetadata | undefined;
 
   if (customMetadata) {
@@ -954,6 +1069,23 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     if (customMetadata._usage_metadata) {
       usageMetadataData = customMetadata._usage_metadata;
       delete customMetadata._usage_metadata;
+    }
+    if (Object.hasOwn(customMetadata, CACHE_METADATA_CUSTOM_METADATA_KEY)) {
+      cacheMetadataData = normalizeCacheMetadata(
+        customMetadata[CACHE_METADATA_CUSTOM_METADATA_KEY],
+      );
+      delete customMetadata[CACHE_METADATA_CUSTOM_METADATA_KEY];
+    }
+    if (
+      Object.hasOwn(
+        customMetadata,
+        CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY,
+      )
+    ) {
+      cacheCreationTokenCountData = normalizeCacheCreationTokenCount(
+        customMetadata[CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY],
+      );
+      delete customMetadata[CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY];
     }
     if (customMetadata[WORKFLOW_CUSTOM_METADATA_KEY]) {
       workflowData = customMetadata[
@@ -1010,6 +1142,13 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     usageMetadata:
       usageMetadataData as unknown as GenerateContentResponseUsageMetadata,
   };
+
+  if (cacheMetadataData !== undefined) {
+    event.cacheMetadata = cacheMetadataData;
+  }
+  if (cacheCreationTokenCountData !== undefined) {
+    event.cacheCreationTokenCount = cacheCreationTokenCountData;
+  }
 
   if (compactionData) {
     event.isCompacted = true;

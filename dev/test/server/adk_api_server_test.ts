@@ -60,6 +60,7 @@ import {ReadableSpan, SpanProcessor} from '@opentelemetry/sdk-trace-base';
 import express from 'express';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
@@ -69,6 +70,7 @@ import {
   beforeEach,
   describe,
   expect,
+  expectTypeOf,
   it,
   onTestFinished,
   vi,
@@ -78,9 +80,11 @@ import {z} from 'zod';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
 } from '../../src/server/adk_api_server.js';
+import type {CreateSessionBody} from '../../src/server/session_event_utils.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
 import {
@@ -487,6 +491,52 @@ describe('AdkWebServer', () => {
     });
   }
 
+  /**
+   * Sends a raw HTTP/1.1 request over TCP and resolves with the response status
+   * line. Needed to deliver duplicate `Host:` lines, which `http.request`
+   * collapses before writing to the socket.
+   */
+  function sendRawHttpStatusLine(
+    url: string,
+    rawRequest: string,
+  ): Promise<string> {
+    const target = new URL(url);
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(
+        {host: target.hostname, port: Number(target.port)},
+        () => {
+          socket.write(rawRequest);
+        },
+      );
+      let buffer = '';
+      let settled = false;
+      const finish = (statusLine: string) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        socket.destroy();
+        resolve(statusLine);
+      };
+      socket.on('data', (chunk: Buffer) => {
+        buffer += chunk.toString('utf8');
+        const lineEnd = buffer.indexOf('\r\n');
+        if (lineEnd !== -1) {
+          finish(buffer.slice(0, lineEnd));
+        }
+      });
+      socket.on('end', () => {
+        finish(buffer.split('\r\n')[0] ?? '');
+      });
+      socket.on('error', (err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+    });
+  }
+
   describe('DNS-rebinding guard', () => {
     // Regression tests for a missing DNS-rebinding guard: the server bound
     // to loopback with no --allow_origins configured accepted requests
@@ -533,6 +583,40 @@ describe('AdkWebServer', () => {
         'evil.attacker.example',
       );
       expect(status).toBe(403);
+    });
+
+    it('rejects HTTP GET with duplicate Host headers', async () => {
+      const statusLine = await sendRawHttpStatusLine(
+        guardServer.url,
+        [
+          'GET /version HTTP/1.1',
+          'Host: localhost',
+          'Host: evil.attacker.example',
+          'Connection: close',
+          '',
+          '',
+        ].join('\r\n'),
+      );
+      expect(statusLine).toContain('403 Forbidden');
+    });
+
+    it('rejects /run_live WebSocket upgrade with duplicate Host headers', async () => {
+      const wsKey = Buffer.from('1234567890123456').toString('base64');
+      const statusLine = await sendRawHttpStatusLine(
+        guardServer.url,
+        [
+          'GET /run_live?app_name=testApp&user_id=user1&session_id=session1 HTTP/1.1',
+          'Host: localhost',
+          'Host: evil.attacker.example',
+          'Connection: Upgrade',
+          'Upgrade: websocket',
+          `Sec-WebSocket-Key: ${wsKey}`,
+          'Sec-WebSocket-Version: 13',
+          '',
+          '',
+        ].join('\r\n'),
+      );
+      expect(statusLine).toContain('403 Forbidden');
     });
   });
 
@@ -996,6 +1080,34 @@ describe('AdkWebServer', () => {
       });
       expect(stored).toBeUndefined();
     });
+
+    it('creates a session from an ApiCreateSessionRequest body with sessionId, state, and events', async () => {
+      expectTypeOf<
+        Partial<CreateSessionBody>
+      >().toEqualTypeOf<ApiCreateSessionRequest>();
+
+      const body: ApiCreateSessionRequest = {
+        sessionId: 'typed-session-id',
+        state: {theme: 'dark'},
+        events: [
+          createEvent({
+            author: 'user',
+            invocationId: 'init-req-inv',
+            content: {role: 'user', parts: [{text: 'hello'}]},
+          }),
+        ],
+      };
+
+      const response = await client.post<Session>(
+        '/apps/testApp/users/testUser/sessions',
+        body,
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.data?.id).toBe('typed-session-id');
+      expect(response.data?.state).toEqual({theme: 'dark'});
+      expect(response.data?.events).toHaveLength(1);
+    });
   });
 
   describe('Artifacts', () => {
@@ -1306,6 +1418,50 @@ describe('AdkWebServer', () => {
       // The state should be merged or updated. Assuming deep merge or at least key addition.
       // If Runner does shallow merge of stateDelta:
       expect(session?.state).toEqual({foo: 'bar', baz: 'qux'});
+    });
+
+    it('forwards stateDelta directly to Runner.runAsync on POST /run', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'stateDeltaRunSession',
+        state: {existing: 'kept'},
+      });
+
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      try {
+        const response = await client.post<Event[]>('/run', {
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'stateDeltaRunSession',
+          newMessage: {
+            parts: [{text: 'Apply delta'}],
+            role: 'user',
+          },
+          stateDelta: {key: 'value', count: 1},
+        });
+
+        expect(response.status).toBe(200);
+        expect(runAsyncSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            userId: 'testUser',
+            sessionId: 'stateDeltaRunSession',
+            stateDelta: {key: 'value', count: 1},
+          }),
+        );
+        const session = await sessionService.getSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'stateDeltaRunSession',
+        });
+        expect(session?.state).toEqual({
+          existing: 'kept',
+          key: 'value',
+          count: 1,
+        });
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
     });
 
     it('should return 404 if session not found', async () => {

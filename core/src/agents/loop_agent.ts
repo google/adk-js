@@ -8,7 +8,33 @@ import {Event} from '../events/event.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
-import {InvocationContext} from './invocation_context.js';
+import {InvocationContext, PauseTracker} from './invocation_context.js';
+
+/**
+ * Serialized checkpoint state for {@link LoopAgent}.
+ */
+export interface LoopAgentState {
+  /** The name of the current sub-agent to run in the loop. */
+  currentSubAgent: string;
+  /** The number of completed loop iterations. */
+  timesLooped: number;
+}
+
+/**
+ * Creates a {@link LoopAgentState} with default values.
+ *
+ * @param params Optional partial state overriding defaults.
+ * @returns A {@link LoopAgentState} object.
+ */
+export function createLoopAgentState(
+  params: Partial<LoopAgentState> = {},
+): LoopAgentState {
+  return {
+    currentSubAgent: '',
+    timesLooped: 0,
+    ...params,
+  };
+}
 
 /**
  * The configuration options for creating a loop agent.
@@ -90,11 +116,13 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
         }
 
         let shouldExit = false;
+        const pauseTracker = new PauseTracker();
         for await (const event of new Aclosing(subAgent.runAsync(context))) {
           if (context.abortSignal?.aborted) {
             return;
           }
 
+          pauseTracker.observe(context, event);
           yield event;
 
           if (context.abortSignal?.aborted) {
@@ -106,7 +134,7 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
           }
         }
 
-        if (shouldExit) {
+        if (shouldExit || pauseTracker.shouldPause) {
           return;
         }
       }

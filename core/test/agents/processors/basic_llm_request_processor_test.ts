@@ -364,6 +364,86 @@ describe('BasicLlmRequestProcessor', () => {
     expect(llmRequest.liveConnectConfig.sessionResumption).toBeUndefined();
   });
 
+  it('omits undefined and runtime null audio transcription configs from liveConnectConfig and clears prior values', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const jsonNullConfig: RunConfig = JSON.parse(
+      '{"outputAudioTranscription": null, "inputAudioTranscription": null}',
+    );
+    for (const runConfig of [
+      createRunConfig({
+        outputAudioTranscription: undefined,
+        inputAudioTranscription: undefined,
+      }),
+      jsonNullConfig,
+    ]) {
+      const invocationContext = createMockInvocationContext(agent, runConfig);
+      const llmRequest = makeLlmRequest();
+      llmRequest.liveConnectConfig.outputAudioTranscription = {};
+      llmRequest.liveConnectConfig.inputAudioTranscription = {};
+
+      await runProcessor(invocationContext, llmRequest);
+
+      expect(
+        llmRequest.liveConnectConfig.outputAudioTranscription,
+      ).toBeUndefined();
+      expect(
+        llmRequest.liveConnectConfig.inputAudioTranscription,
+      ).toBeUndefined();
+      expect('outputAudioTranscription' in llmRequest.liveConnectConfig).toBe(
+        false,
+      );
+      expect('inputAudioTranscription' in llmRequest.liveConnectConfig).toBe(
+        false,
+      );
+    }
+  });
+
+  it('omits defaulted outputAudioTranscription on TEXT-only or supportCfc runs while keeping explicit configs', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+
+    const defaultRunConfig = createRunConfig();
+    defaultRunConfig.responseModalities = [Modality.TEXT];
+    const textDefaultReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(agent, defaultRunConfig),
+      textDefaultReq,
+    );
+    expect(
+      textDefaultReq.liveConnectConfig.outputAudioTranscription,
+    ).toBeUndefined();
+    expect(textDefaultReq.liveConnectConfig.inputAudioTranscription).toEqual(
+      {},
+    );
+
+    const cfcReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(agent, createRunConfig({supportCfc: true})),
+      cfcReq,
+    );
+    expect(cfcReq.liveConnectConfig.outputAudioTranscription).toBeUndefined();
+
+    const explicitTextReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(
+        agent,
+        createRunConfig({
+          responseModalities: [Modality.TEXT],
+          outputAudioTranscription: {},
+        }),
+      ),
+      explicitTextReq,
+    );
+    expect(explicitTextReq.liveConnectConfig.outputAudioTranscription).toEqual(
+      {},
+    );
+  });
+
   it('should not populate liveConnectConfig when runConfig is not set', async () => {
     const agent = new LlmAgent({
       name: 'test_agent',

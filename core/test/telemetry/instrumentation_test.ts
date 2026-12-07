@@ -93,6 +93,7 @@ import {
   runWithRemoteTraceContext,
   type ToolExecutionScope,
 } from '../../src/telemetry/api/instrumentation.js';
+import {openAgentFrame} from '../../src/telemetry/api/internal/common/accumulators.js';
 import {
   getToolResponseErrorType,
   resolveErrorType,
@@ -459,6 +460,323 @@ describe('recordInference', () => {
 
     expect(spansNamed(`generate_content ${MODEL}`)).toHaveLength(1);
     expect(inferenceLogs()).toHaveLength(1);
+  });
+
+  it('records gen_ai.usage.cache_creation.input_tokens for positive, zero, and usage-less responses without double-counting', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    // Non-streaming positive count with usageMetadata
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            ...textResponse('done', {finishReason: FinishReason.STOP}),
+            cacheCreationTokenCount: 1500,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 1500,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 1500,
+    });
+
+    // Zero count when usageMetadata is undefined
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            content: {role: 'model', parts: [{text: 'zero-cache'}]},
+            cacheCreationTokenCount: 0,
+            finishReason: FinishReason.STOP,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 0,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 0,
+    });
+
+    // Streaming: newest value replaces earlier chunk rather than summing
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            ...textResponse('part', {partial: true}),
+            cacheCreationTokenCount: 200,
+          },
+          {
+            ...textResponse('part', {
+              partial: false,
+              finishReason: FinishReason.STOP,
+            }),
+            cacheCreationTokenCount: 250,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 250,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 250,
+    });
+
+    // Omitted when undefined
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([textResponse('plain', {finishReason: FinishReason.STOP})]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).not.toHaveProperty(
+      ['gen_ai.usage.cache_creation.input_tokens'],
+    );
+    expect(inferenceLogs()[0].attributes).not.toHaveProperty([
+      'gen_ai.usage.cache_creation.input_tokens',
+    ]);
+
+    // Streaming: forwards newestCacheCreation to enclosing accumulator TokenUsage
+    spanExporter.reset();
+    logExporter.reset();
+    const {frame, context: frameContext} = openAgentFrame(context.active());
+    await context.with(frameContext, () =>
+      drain(
+        recordInference(inferenceParams(), () =>
+          streamOf([
+            {
+              ...textResponse('part', {partial: true}),
+              cacheCreationTokenCount: 120,
+            },
+            {
+              ...textResponse('done', {
+                partial: false,
+                finishReason: FinishReason.STOP,
+              }),
+              cacheCreationTokenCount: 340,
+            },
+          ]),
+        ),
+      ),
+    );
+    expect(frame.totals.tokens?.cacheCreation).toBe(340);
+  });
+
+  it('deduplicates partial chunks when a final non-partial aggregate ends the stream', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('Hello', {partial: true}),
+          textResponse(' world', {partial: true}),
+          textResponse('Hello world', {
+            partial: false,
+            finishReason: FinishReason.STOP,
+          }),
+        ]),
+      ),
+    );
+
+    const expectedOutputMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'Hello world', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual(expectedOutputMessages);
+    expect(inferenceLogs()[0].attributes['gen_ai.output.messages']).toEqual(
+      expectedOutputMessages,
+    );
+
+    // Partial chunks carrying finishReason must keep the span open until the
+    // final non-partial aggregate arrives so output deduplication and final
+    // aggregate attributes are preserved.
+    spanExporter.reset();
+    logExporter.reset();
+    const seenWhenReceived: number[] = [];
+    for await (const _ of recordInference(inferenceParams(), () =>
+      streamOf([
+        {
+          ...textResponse('part 1', {partial: true}),
+          cacheCreationTokenCount: 100,
+        },
+        {
+          ...textResponse('part 2', {
+            partial: true,
+            finishReason: FinishReason.STOP,
+          }),
+          cacheCreationTokenCount: 150,
+        },
+        {
+          ...textResponse('part 1part 2', {
+            partial: false,
+            finishReason: FinishReason.STOP,
+          }),
+          cacheCreationTokenCount: 225,
+        },
+      ]),
+    )) {
+      seenWhenReceived.push(spansNamed(`generate_content ${MODEL}`).length);
+    }
+
+    expect(seenWhenReceived).toEqual([0, 0, 1]);
+    const expectedAggregatedMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'part 1part 2', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    const aggregatedSpan = onlySpan(`generate_content ${MODEL}`);
+    expect(
+      parseJsonAttribute(aggregatedSpan, 'gen_ai.output.messages'),
+    ).toEqual(expectedAggregatedMessages);
+    expect(aggregatedSpan.attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 225,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.output.messages': expectedAggregatedMessages,
+      'gen_ai.usage.cache_creation.input_tokens': 225,
+    });
+  });
+
+  it('keeps partial output messages when a stream ends or fails without a non-partial response', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('part 1', {partial: true}),
+          textResponse('part 2', {
+            partial: true,
+            finishReason: FinishReason.STOP,
+          }),
+        ]),
+      ),
+    );
+
+    const expectedPartialMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'part 1', type: 'text'}],
+        finish_reason: '',
+      },
+      {
+        role: 'assistant',
+        parts: [{content: 'part 2', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual(expectedPartialMessages);
+    expect(inferenceLogs()[0].attributes['gen_ai.output.messages']).toEqual(
+      expectedPartialMessages,
+    );
+
+    spanExporter.reset();
+    logExporter.reset();
+    await expect(
+      drain(
+        recordInference(inferenceParams(), async function* () {
+          yield textResponse('partial before error', {partial: true});
+          throw new Error('stream failed');
+        }),
+      ),
+    ).rejects.toThrow('stream failed');
+
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'partial before error', type: 'text'}],
+        finish_reason: '',
+      },
+    ]);
+
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([textResponse('partial no finish', {partial: true})]),
+      ),
+    );
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'partial no finish', type: 'text'}],
+        finish_reason: '',
+      },
+    ]);
+  });
+
+  it('keeps all non-partial messages while dropping earlier partial chunks', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('delta', {partial: true}),
+          textResponse('flushed text', {partial: false}),
+          {
+            content: {
+              role: 'model',
+              parts: [{functionCall: {id: 'call-1', name: 'tool', args: {}}}],
+            },
+            usageMetadata: USAGE,
+            partial: false,
+            finishReason: FinishReason.STOP,
+          },
+        ]),
+      ),
+    );
+
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'flushed text', type: 'text'}],
+        finish_reason: '',
+      },
+      {
+        role: 'assistant',
+        parts: [{id: 'call-1', name: 'tool', arguments: {}, type: 'tool_call'}],
+        finish_reason: 'stop',
+      },
+    ]);
   });
 
   it('marks a model error on the span without an error.type, and emits one record', async () => {

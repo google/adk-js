@@ -11,12 +11,23 @@ import {
   GenerateContentResponse,
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
+  LogprobsResult,
   Part,
   PartialArg,
 } from '@google/genai';
 import {generateClientFunctionCallId} from '../events/event.js';
 import {FeatureName, isFeatureEnabled} from '../features/feature_registry.js';
 import {createLlmResponse, LlmResponse} from '../models/llm_response.js';
+import {
+  getValueByJsonPath,
+  parseJsonPath,
+  setValueByJsonPath,
+} from './json_path_tracker.js';
+
+// Bound the depth and total array padding of each function call before
+// serializing its arguments, even when they arrive across multiple chunks.
+const MAX_ARGUMENT_PATH_DEPTH = 256;
+const MAX_ARGUMENT_ARRAY_ELEMENTS = 100_000;
 
 interface StreamingStrategy {
   processResponse(
@@ -24,16 +35,6 @@ interface StreamingStrategy {
   ): AsyncGenerator<LlmResponse, void, void>;
   close(): Part[] | undefined;
 }
-
-/**
- * Property keys that must never be written through a model-controlled JSON
- * path, to prevent prototype pollution of `Object.prototype`.
- */
-const UNSAFE_PROPERTY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const MAX_ARRAY_INDEX = 10_000;
-// Bound model-controlled paths and cumulative padding before JSON snapshotting.
-const MAX_ARGUMENT_PATH_DEPTH = 256;
-const MAX_ARGUMENT_ARRAY_ELEMENTS = 100_000;
 
 /**
  * Progressive strategy for SSE streaming mode: flushes parts as they arrive.
@@ -46,7 +47,7 @@ class ProgressiveStrategy implements StreamingStrategy {
   // For streaming function call arguments
   private currentFcName?: string;
   private currentFcArgs: Record<string, unknown> = {};
-  private currentFcArrayElements = 0;
+  private readonly arrayBudget = {remaining: MAX_ARGUMENT_ARRAY_ELEMENTS};
   private currentFcId?: string;
   private currentThoughtSignature?: string | Uint8Array;
 
@@ -70,50 +71,9 @@ class ProgressiveStrategy implements StreamingStrategy {
     this.currentTextIsThought = undefined;
   }
 
-  private getArgumentPath(jsonPath: string): Array<string | number> {
-    // Keep dots for validation; only the optional root marker is removed.
-    const path = jsonPath.startsWith('$') ? jsonPath.slice(1) : jsonPath;
-    const tokens =
-      /\[\s*(\d+)\s*\]|\['((?:[^'\\]|\\.)*)'\]|\["((?:[^"\\]|\\.)*)"\]|(?:^|\.)((?:[^.[\]\\]|\\.)+)/g;
-    const unescape = (value: string) =>
-      value.replace(
-        /\\u([0-9a-fA-F]{4})|\\(.)/g,
-        (_, unicode: string | undefined, char: string) => {
-          if (unicode !== undefined) {
-            return String.fromCharCode(parseInt(unicode, 16));
-          }
-          const escapes: Record<string, string> = {
-            n: '\n',
-            r: '\r',
-            t: '\t',
-            b: '\b',
-            f: '\f',
-          };
-          return escapes[char] ?? char;
-        },
-      );
-    const parts: Array<string | number> = [];
-    let expectedOffset = 0;
-    for (const match of path.matchAll(tokens)) {
-      if (
-        match.index !== expectedOffset ||
-        parts.length === MAX_ARGUMENT_PATH_DEPTH
-      ) {
-        return [];
-      }
-      expectedOffset += match[0].length;
-      parts.push(
-        match[1] !== undefined
-          ? Number(match[1])
-          : unescape(match[2] ?? match[3] ?? match[4]),
-      );
-    }
-    return expectedOffset === path.length ? parts : [];
-  }
-
   private getValueFromPartialArg(
     partialArg: PartialArg,
-    pathParts: Array<string | number>,
+    pathParts: ReadonlyArray<string | number>,
   ): [unknown, boolean] {
     let value: unknown = null;
     let hasValue = false;
@@ -127,24 +87,12 @@ class ProgressiveStrategy implements StreamingStrategy {
       const stringChunk = stringValue;
       hasValue = true;
 
-      let existingValue: unknown = this.currentFcArgs;
-      for (const part of pathParts) {
-        if (
-          existingValue !== null &&
-          typeof existingValue === 'object' &&
-          (typeof part === 'number'
-            ? Array.isArray(existingValue) && part < existingValue.length
-            : !Array.isArray(existingValue) &&
-              Object.hasOwn(existingValue, part))
-        ) {
-          existingValue = (existingValue as Record<string, unknown>)[part];
-        } else {
-          existingValue = undefined;
-          break;
-        }
-      }
+      const [existingValue, found] = getValueByJsonPath(
+        this.currentFcArgs,
+        pathParts,
+      );
 
-      if (typeof existingValue === 'string') {
+      if (found && typeof existingValue === 'string') {
         value = existingValue + stringChunk;
       } else {
         value = stringChunk;
@@ -161,75 +109,6 @@ class ProgressiveStrategy implements StreamingStrategy {
     }
 
     return [value, hasValue];
-  }
-
-  private extendArray(array: unknown[], index: number): boolean {
-    const additional = index + 1 - array.length;
-    if (additional <= 0) return true;
-    if (
-      this.currentFcArrayElements + additional >
-      MAX_ARGUMENT_ARRAY_ELEMENTS
-    ) {
-      return false;
-    }
-    this.currentFcArrayElements += additional;
-    while (array.length <= index) array.push(null);
-    return true;
-  }
-
-  private setValueByPath(
-    pathParts: Array<string | number>,
-    value: unknown,
-  ): void {
-    // Reject model-controlled paths that target prototype-chain properties,
-    // which would otherwise pollute `Object.prototype` (e.g.
-    // `$.__proto__.polluted`).
-    if (pathParts.some((part) => UNSAFE_PROPERTY_KEYS.has(String(part)))) {
-      return;
-    }
-
-    let current: unknown = this.currentFcArgs;
-    for (let i = 0; i < pathParts.length - 1; i++) {
-      const part = pathParts[i];
-      const nextIsIndex = typeof pathParts[i + 1] === 'number';
-      if (typeof part === 'string') {
-        if (
-          current === null ||
-          typeof current !== 'object' ||
-          Array.isArray(current)
-        ) {
-          return;
-        }
-        const record = current as Record<string, unknown>;
-        if (!Object.hasOwn(record, part)) {
-          record[part] = nextIsIndex ? [] : {};
-        }
-        current = record[part];
-      } else {
-        if (!Array.isArray(current) || part > MAX_ARRAY_INDEX) return;
-        if (!this.extendArray(current, part)) return;
-        if (current[part] === null) current[part] = nextIsIndex ? [] : {};
-        current = current[part];
-      }
-    }
-
-    const last = pathParts.at(-1);
-    if (typeof last === 'string') {
-      if (
-        current !== null &&
-        typeof current === 'object' &&
-        !Array.isArray(current)
-      ) {
-        (current as Record<string, unknown>)[last] = value;
-      }
-    } else if (
-      last !== undefined &&
-      Array.isArray(current) &&
-      last <= MAX_ARRAY_INDEX
-    ) {
-      if (!this.extendArray(current, last)) return;
-      current[last] = value;
-    }
   }
 
   private flushFunctionCallToSequence(): void {
@@ -250,7 +129,7 @@ class ProgressiveStrategy implements StreamingStrategy {
 
       this.currentFcName = undefined;
       this.currentFcArgs = {};
-      this.currentFcArrayElements = 0;
+      this.arrayBudget.remaining = MAX_ARGUMENT_ARRAY_ELEMENTS;
       this.currentFcId = undefined;
       this.currentThoughtSignature = undefined;
     }
@@ -270,15 +149,22 @@ class ProgressiveStrategy implements StreamingStrategy {
         continue;
       }
 
-      const pathParts = this.getArgumentPath(jsonPath);
-      if (pathParts.length === 0) continue;
+      const pathParts = parseJsonPath(jsonPath, MAX_ARGUMENT_PATH_DEPTH);
+      if (pathParts.length === 0) {
+        continue;
+      }
       const [value, hasValue] = this.getValueFromPartialArg(
         partialArg,
         pathParts,
       );
 
       if (hasValue) {
-        this.setValueByPath(pathParts, value);
+        setValueByJsonPath(
+          this.currentFcArgs,
+          pathParts,
+          value,
+          this.arrayBudget,
+        );
       }
     }
 
@@ -445,6 +331,28 @@ class NonProgressiveStrategy implements StreamingStrategy {
   }
 }
 
+function mergeLogprobsResult(
+  existing: LogprobsResult | undefined,
+  incoming: LogprobsResult,
+): LogprobsResult {
+  const merged: LogprobsResult = existing ? {...existing} : {};
+  if (incoming.chosenCandidates !== undefined) {
+    merged.chosenCandidates = existing?.chosenCandidates
+      ? [...existing.chosenCandidates, ...incoming.chosenCandidates]
+      : [...incoming.chosenCandidates];
+  }
+  if (incoming.topCandidates !== undefined) {
+    merged.topCandidates = existing?.topCandidates
+      ? [...existing.topCandidates, ...incoming.topCandidates]
+      : [...incoming.topCandidates];
+  }
+  if (incoming.logProbabilitySum !== undefined) {
+    merged.logProbabilitySum =
+      (existing?.logProbabilitySum ?? 0) + incoming.logProbabilitySum;
+  }
+  return merged;
+}
+
 /** Options for {@link GeminiStreamingResponseAggregator}. */
 export interface GeminiStreamingResponseAggregatorOptions {
   /**
@@ -464,6 +372,11 @@ export class GeminiStreamingResponseAggregator {
   private usageMetadata?: GenerateContentResponseUsageMetadata;
   private groundingMetadata?: GroundingMetadata;
   private citationMetadata?: CitationMetadata;
+  private lastAvgLogprobs?: number;
+  private avgLogprobsWeightedSum = 0;
+  private avgLogprobsTokenCount = 0;
+  private hasUnweightedAvgLogprobs = false;
+  private logprobsResult?: LogprobsResult;
   private response?: GenerateContentResponse;
   private finishReason?: FinishReason;
 
@@ -476,6 +389,26 @@ export class GeminiStreamingResponseAggregator {
     this.strategy = isProgressiveMode
       ? new ProgressiveStrategy()
       : new NonProgressiveStrategy();
+  }
+
+  private recordLogprobs(llmResponse: LlmResponse): void {
+    if (llmResponse.avgLogprobs !== undefined) {
+      this.lastAvgLogprobs = llmResponse.avgLogprobs;
+      const tokenCount =
+        llmResponse.logprobsResult?.chosenCandidates?.length ?? 0;
+      if (tokenCount > 0) {
+        this.avgLogprobsWeightedSum += llmResponse.avgLogprobs * tokenCount;
+        this.avgLogprobsTokenCount += tokenCount;
+      } else {
+        this.hasUnweightedAvgLogprobs = true;
+      }
+    }
+    if (llmResponse.logprobsResult !== undefined) {
+      this.logprobsResult = mergeLogprobsResult(
+        this.logprobsResult,
+        llmResponse.logprobsResult,
+      );
+    }
   }
 
   async *processResponse(
@@ -502,6 +435,7 @@ export class GeminiStreamingResponseAggregator {
       if (llmResponse.citationMetadata) {
         this.citationMetadata = llmResponse.citationMetadata;
       }
+      this.recordLogprobs(llmResponse);
       if (llmResponse.finishReason) {
         this.finishReason = llmResponse.finishReason;
       }
@@ -516,6 +450,7 @@ export class GeminiStreamingResponseAggregator {
     if (llmResponse.citationMetadata) {
       this.citationMetadata = llmResponse.citationMetadata;
     }
+    this.recordLogprobs(llmResponse);
 
     if (llmResponse.finishReason) {
       this.finishReason = llmResponse.finishReason;
@@ -538,7 +473,9 @@ export class GeminiStreamingResponseAggregator {
     const hasMetadata =
       this.usageMetadata !== undefined ||
       this.groundingMetadata !== undefined ||
-      this.citationMetadata !== undefined;
+      this.citationMetadata !== undefined ||
+      this.lastAvgLogprobs !== undefined ||
+      this.logprobsResult !== undefined;
 
     if (!finalParts && !hasMetadata) {
       return undefined;
@@ -549,6 +486,10 @@ export class GeminiStreamingResponseAggregator {
     // must not discard accumulated parts in that case.
     const candidate = this.response?.candidates?.[0];
     const finishReason = this.finishReason ?? candidate?.finishReason;
+    const avgLogprobs =
+      !this.hasUnweightedAvgLogprobs && this.avgLogprobsTokenCount > 0
+        ? this.avgLogprobsWeightedSum / this.avgLogprobsTokenCount
+        : this.lastAvgLogprobs;
 
     return {
       // Only attach a model `content` when there are actual parts to emit. When
@@ -563,6 +504,8 @@ export class GeminiStreamingResponseAggregator {
       content: finalParts ? {role: 'model', parts: finalParts} : undefined,
       groundingMetadata: this.groundingMetadata,
       citationMetadata: this.citationMetadata,
+      avgLogprobs,
+      logprobsResult: this.logprobsResult,
       errorCode: finishReason === FinishReason.STOP ? undefined : finishReason,
       errorMessage:
         finishReason === FinishReason.STOP

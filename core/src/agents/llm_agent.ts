@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GenerateContentConfig, Modality, Schema} from '@google/genai';
+import {
+  GenerateContentConfig,
+  Modality,
+  Schema,
+  type ContentUnion,
+} from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
 import {
   isSetModelResponseTool,
@@ -87,7 +92,11 @@ import {
 
 import {AUTH_PREPROCESSOR} from '../auth/auth_preprocessor.js';
 import {BaseContextCompactor} from '../context/base_context_compactor.js';
-import {InvocationContext, requireAgent} from './invocation_context.js';
+import {
+  InvocationContext,
+  PauseTracker,
+  requireAgent,
+} from './invocation_context.js';
 import {LiveRequest, LiveRequestQueue} from './live_request_queue.js';
 import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from './processors/agent_transfer_llm_request_processor.js';
 import {
@@ -99,6 +108,7 @@ import {
   responseProcessor as CODE_EXECUTION_RESPONSE_PROCESSOR,
 } from './processors/code_execution_request_processor.js';
 import {CONTENT_REQUEST_PROCESSOR} from './processors/content_request_processor.js';
+import {CONTEXT_CACHE_REQUEST_PROCESSOR} from './processors/context_cache_request_processor.js';
 import {ContextCompactorRequestProcessor} from './processors/context_compactor_request_processor.js';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from './processors/identity_llm_request_processor.js';
 import {
@@ -118,7 +128,11 @@ import {
   cacheRealtimeAudio,
   flushRealtimeCachesOnControlEvent,
 } from './realtime_cache_manager.js';
-import {StreamingMode} from './run_config.js';
+import {
+  isDefaultOutputAudioTranscription,
+  shouldIncludeOutputAudioTranscription,
+  StreamingMode,
+} from './run_config.js';
 
 /**
  * Maximum number of reconnect attempts on transient live connection failure
@@ -187,11 +201,33 @@ function hasSettledResponses(functionResponseEvent: Event): boolean {
   );
 }
 
+const INHERITED_MODEL_RESPONSE_FIELDS = [
+  'partial',
+  'turnComplete',
+  'usageMetadata',
+  'modelVersion',
+  'cacheCreationTokenCount',
+  'cacheMetadata',
+] as const satisfies readonly (keyof LlmResponse)[];
+
+function copyIfUnset<K extends keyof LlmResponse>(
+  original: LlmResponse,
+  replacement: LlmResponse,
+  updates: Partial<LlmResponse>,
+  field: K,
+): void {
+  if (replacement[field] === undefined && original[field] !== undefined) {
+    updates[field] = original[field];
+  }
+}
+
 /**
  * Fills the model fields an after-model callback's replacement leaves unset
  * from the response it replaces. Without `partial`, every streamed chunk would
- * look final and be saved to the session; without `usageMetadata`, the call
- * would drop out of token accounting. Values the replacement sets are kept.
+ * look final and be saved to the session; without `usageMetadata`,
+ * `modelVersion`, `cacheCreationTokenCount`, or `cacheMetadata`, the call
+ * would lose token, model, or cache tracking. Values the replacement sets are
+ * kept.
  */
 function inheritUnsetModelFields(
   original: LlmResponse,
@@ -201,20 +237,8 @@ function inheritUnsetModelFields(
     return replacement;
   }
   const updates: Partial<LlmResponse> = {};
-  if (replacement.partial === undefined && original.partial !== undefined) {
-    updates.partial = original.partial;
-  }
-  if (
-    replacement.turnComplete === undefined &&
-    original.turnComplete !== undefined
-  ) {
-    updates.turnComplete = original.turnComplete;
-  }
-  if (
-    replacement.usageMetadata === undefined &&
-    original.usageMetadata !== undefined
-  ) {
-    updates.usageMetadata = original.usageMetadata;
+  for (const field of INHERITED_MODEL_RESPONSE_FIELDS) {
+    copyIfUnset(original, replacement, updates, field);
   }
   return Object.keys(updates).length > 0
     ? {...replacement, ...updates}
@@ -229,8 +253,6 @@ function inheritUnsetModelFields(
 const LIVE_KEYS = [
   'responseModalities',
   'speechConfig',
-  'outputAudioTranscription',
-  'inputAudioTranscription',
   'realtimeInputConfig',
   'contextWindowCompression',
   'proactivity',
@@ -244,11 +266,34 @@ function applyLiveRunConfig(
   if (!runConfig) return;
   const liveConfig = (llmRequest.liveConnectConfig ??= {});
   for (const k of LIVE_KEYS) {
-    if (runConfig[k] !== undefined) {
+    if (runConfig[k] != null) {
       (liveConfig as Record<string, unknown>)[k] = runConfig[k];
     }
   }
-  if (runConfig.sessionResumption !== undefined) {
+  if (
+    runConfig.outputAudioTranscription != null &&
+    shouldIncludeOutputAudioTranscription(
+      runConfig,
+      liveConfig.responseModalities,
+    )
+  ) {
+    liveConfig.outputAudioTranscription = runConfig.outputAudioTranscription;
+  } else if (
+    ('outputAudioTranscription' in runConfig &&
+      runConfig.outputAudioTranscription == null) ||
+    isDefaultOutputAudioTranscription(runConfig.outputAudioTranscription)
+  ) {
+    delete liveConfig.outputAudioTranscription;
+  }
+  if (runConfig.inputAudioTranscription != null) {
+    liveConfig.inputAudioTranscription = runConfig.inputAudioTranscription;
+  } else if (
+    'inputAudioTranscription' in runConfig &&
+    runConfig.inputAudioTranscription == null
+  ) {
+    delete liveConfig.inputAudioTranscription;
+  }
+  if (runConfig.sessionResumption != null) {
     liveConfig.sessionResumption = {...runConfig.sessionResumption};
   }
   if (runConfig.supportCfc) {
@@ -388,6 +433,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   instruction?: string | InstructionProvider;
 
   /**
+   * Literal static instructions sent unchanged to the model, keeping the
+   * system prompt prefix stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
+
+  /**
    * Instructions for all the agents in the entire agent tree.
    *
    * ONLY the globalInstruction in root agent will take effect.
@@ -405,9 +456,9 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * The additional content generation configurations.
    *
-   * Three fields are rejected by the constructor, because the agent owns them:
-   * `tools` (set them through `tools`), `systemInstruction` (through
-   * `instruction`) and `responseSchema` (through `outputSchema`). Every other
+   * Three fields are rejected by {@link validateGenerateContentConfig}: `tools`
+   * (set them through `tools`), `systemInstruction` (through `instruction`),
+   * and `responseSchema` (through `outputSchema`). Every other
    * field is forwarded to the model as given. That includes `thinkingConfig`,
    * unless `planner` is a `BuiltInPlanner` with its own `thinkingConfig`: the
    * planner's `thinkingConfig` then takes precedence.
@@ -621,6 +672,33 @@ export function isLlmAgent(obj: unknown): obj is LlmAgent {
 }
 
 /**
+ * Validates a `GenerateContentConfig` for use with {@link LlmAgent}.
+ *
+ * Rejects `tools`, `systemInstruction`, and `responseSchema`, which must be
+ * configured on `LlmAgent` instead.
+ *
+ * @param generateContentConfig Optional generation configuration to validate.
+ * @returns The validated configuration, or an empty object when omitted.
+ */
+export function validateGenerateContentConfig(
+  generateContentConfig?: GenerateContentConfig,
+): GenerateContentConfig {
+  if (!generateContentConfig) {
+    return {};
+  }
+  if (generateContentConfig.tools) {
+    throw new Error('All tools must be set via LlmAgent.tools.');
+  }
+  if (generateContentConfig.systemInstruction) {
+    throw new Error('System instruction must be set via LlmAgent.instruction.');
+  }
+  if (generateContentConfig.responseSchema) {
+    throw new Error('Response schema must be set via LlmAgent.outputSchema.');
+  }
+  return generateContentConfig;
+}
+
+/**
  * An agent that uses a large language model to generate responses.
  */
 export class LlmAgent extends BaseAgent<LlmAgentConfig> {
@@ -629,6 +707,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
   model?: string | BaseLlm;
   instruction: string | InstructionProvider;
+  /**
+   * Literal static instructions sent unchanged to the model, keeping the
+   * system prompt prefix stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
   /** @deprecated Use GlobalInstructionPlugin instead. */
   globalInstruction: string | InstructionProvider;
   tools: ToolUnion[];
@@ -686,9 +769,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     });
     this.model = config.model;
     this.instruction = config.instruction ?? '';
+    this.staticInstruction = config.staticInstruction;
     this.globalInstruction = config.globalInstruction ?? '';
     this.tools = config.tools ?? [];
-    this.generateContentConfig = config.generateContentConfig;
     this.disallowTransferToParent = config.disallowTransferToParent ?? false;
     this.disallowTransferToPeers = config.disallowTransferToPeers ?? false;
     this.includeContents = config.includeContents ?? 'default';
@@ -727,6 +810,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       IDENTITY_LLM_REQUEST_PROCESSOR,
       INSTRUCTIONS_LLM_REQUEST_PROCESSOR,
       CONTENT_REQUEST_PROCESSOR,
+      CONTEXT_CACHE_REQUEST_PROCESSOR,
       // Planning clears the thought flags that the planning response
       // processor sets, so it must run after the contents are built and
       // before code execution rewrites them.
@@ -774,31 +858,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     // Validate generateContentConfig.
-    if (config.generateContentConfig) {
-      if (config.generateContentConfig.tools) {
-        throw new Error('All tools must be set via LlmAgent.tools.');
-      }
-      if (config.generateContentConfig.systemInstruction) {
-        throw new Error(
-          'System instruction must be set via LlmAgent.instruction.',
-        );
-      }
-      if (config.generateContentConfig.responseSchema) {
-        throw new Error(
-          'Response schema must be set via LlmAgent.outputSchema.',
-        );
-      }
-      if (
-        config.generateContentConfig.thinkingConfig &&
-        isBuiltInPlanner(this.planner) &&
-        this.planner.thinkingConfig
-      ) {
-        logger.warn(
-          `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
-        );
-      }
-    } else {
-      this.generateContentConfig = {};
+    this.generateContentConfig = validateGenerateContentConfig(
+      config.generateContentConfig,
+    );
+    if (
+      this.generateContentConfig.thinkingConfig &&
+      isBuiltInPlanner(this.planner) &&
+      this.planner.thinkingConfig
+    ) {
+      logger.warn(
+        `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
+      );
     }
 
     // Validate output schema related configurations.
@@ -1121,6 +1191,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       let lastEvent: Event | undefined = undefined;
       let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
+      const pauseTracker = new PauseTracker();
       for await (const event of new Aclosing(this.runOneStepAsync(context))) {
         if (context.abortSignal?.aborted) {
           return;
@@ -1141,10 +1212,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           stepTransferred = true;
         }
         this.maybeSaveOutputToState(event);
+        pauseTracker.observe(context, event);
         yield event;
       }
 
-      if (!lastEvent || context.endInvocation) {
+      if (!lastEvent || context.endInvocation || pauseTracker.shouldPause) {
         break;
       }
 
@@ -2092,12 +2164,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Builds the merged model response event
     // =========================================================================
-    // A response with NO content that carries usageMetadata is the stream
-    // aggregator's end-of-turn usage report, not an absent model response. In
-    // SSE streaming, close() reports a turn's token counts this way whenever the
-    // turn's parts were already yielded (i.e. any turn ending in a tool call),
-    // so skipping it loses that turn's usage entirely -- silently, because
-    // downstream "no usage reported" and "zero tokens used" are the same value.
+    // A response with NO content that carries usageMetadata or cacheMetadata
+    // is a stream-end metadata report, not an absent model response. In SSE
+    // streaming, close() reports token counts this way whenever the turn's
+    // parts were already yielded (for example, a tool-call-only turn), and
+    // Gemini.generateContentAsync synthesizes {partial: false, cacheMetadata}
+    // when a stream finishes without emitting usageMetadata so session history
+    // records the active cache for reuse instead of orphaning it.
     //
     // Deliberately narrow: this covers `content === undefined` ONLY. A response
     // with an empty PARTS ARRAY stays suppressed, because emitting one puts
@@ -2105,8 +2178,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // NEXT request with HTTP 400 (#21, #22). A content-less event carries no
     // such content, and buildContents() skips events without `content.role`, so
     // it never enters history at all.
-    const isUsageOnlyReport =
-      !llmResponse.content && !!llmResponse.usageMetadata;
+    const isMetadataOnlyReport =
+      !llmResponse.content &&
+      (!!llmResponse.usageMetadata || !!llmResponse.cacheMetadata);
 
     // If no model response, skip.
     if (
@@ -2114,7 +2188,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       !llmResponse.errorCode &&
       !llmResponse.errorMessage &&
       !llmResponse.interrupted &&
-      !isUsageOnlyReport
+      !isMetadataOnlyReport
     ) {
       return;
     }

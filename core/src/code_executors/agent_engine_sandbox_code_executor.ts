@@ -17,10 +17,12 @@ import {logger} from '../utils/logger.js';
 import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
-  assertSafeGcpResourceId,
+  matchesConfiguredProject,
   parseReasoningEngineResourceName,
   parseSandboxResourceName,
-  validateGcpResourcePath,
+  validateScopedOperationName,
+  type ReasoningEngineResourceName,
+  type SandboxResourceName,
 } from '../utils/resource_name_validation.js';
 import {BaseCodeExecutor, ExecuteCodeParams} from './base_code_executor.js';
 import {
@@ -75,55 +77,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function matchesConfiguredProject(
-  candidateProjectId: string,
-  configuredProjectId: string,
-): boolean {
+function matchesProjectAlias(first: string, second: string): boolean {
   return (
-    candidateProjectId === configuredProjectId ||
-    (!NUMERIC_PROJECT_RE.test(configuredProjectId) &&
-      NUMERIC_PROJECT_RE.test(candidateProjectId))
+    first === second ||
+    NUMERIC_PROJECT_RE.test(first) !== NUMERIC_PROJECT_RE.test(second)
   );
-}
-
-function validateScopedOperationName(
-  rawName: unknown,
-  configuredProjectId?: string,
-  configuredLocation?: string,
-): string {
-  const operationName = validateGcpResourcePath(rawName);
-  if (operationName.startsWith('projects/')) {
-    const parts = operationName.split('/');
-    if (
-      parts.length < 6 ||
-      parts[0] !== 'projects' ||
-      parts[2] !== 'locations' ||
-      parts[parts.length - 2] !== 'operations'
-    ) {
-      throw new InputValidationError(
-        "Operation name starting with 'projects/' must match 'projects/{project}/locations/{location}/.../operations/{operationId}'.",
-      );
-    }
-    const projectId = assertSafeGcpProjectId(parts[1], 'projectId');
-    const location = assertSafeGcpLocation(parts[3], 'location');
-    assertSafeGcpResourceId(parts[parts.length - 1], 'operationId', {
-      allowDot: true,
-    });
-    if (configuredLocation && location !== configuredLocation) {
-      throw new InputValidationError(
-        `Operation location '${location}' does not match configured location '${configuredLocation}'.`,
-      );
-    }
-    if (
-      configuredProjectId &&
-      !matchesConfiguredProject(projectId, configuredProjectId)
-    ) {
-      throw new InputValidationError(
-        `Operation project '${projectId}' does not match configured project '${configuredProjectId}'.`,
-      );
-    }
-  }
-  return operationName;
 }
 
 /**
@@ -325,53 +283,106 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
       this.sessionBindingSecret = options.sessionBindingSecret;
     }
 
-    if (options.projectId !== undefined) {
-      assertSafeGcpProjectId(options.projectId, 'projectId');
-    }
-    if (options.location !== undefined) {
-      assertSafeGcpLocation(options.location, 'location');
-    }
+    const explicitProjectId =
+      options.projectId !== undefined
+        ? assertSafeGcpProjectId(options.projectId, 'projectId')
+        : undefined;
+    const explicitLocation =
+      options.location !== undefined
+        ? assertSafeGcpLocation(options.location, 'location')
+        : undefined;
 
     this.sandboxResourceName = options.sandboxResourceName;
     this.agentEngineResourceName = options.agentEngineResourceName;
-    this.projectId =
-      options.projectId !== undefined
-        ? options.projectId
-        : process.env.GOOGLE_CLOUD_PROJECT || undefined;
-    this.location =
-      options.location !== undefined
-        ? options.location
-        : process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
 
+    let parsedSandbox: SandboxResourceName | undefined;
     if (this.sandboxResourceName !== undefined) {
       try {
-        const parsed = parseSandboxResourceName(this.sandboxResourceName);
-        this.projectId = parsed.projectId;
-        this.location = parsed.location;
+        parsedSandbox = parseSandboxResourceName(this.sandboxResourceName);
       } catch (err: unknown) {
         throw new InputValidationError(
           `Invalid sandbox resource name: ${formatError(err)}`,
           {cause: err},
         );
       }
+      if (
+        explicitProjectId !== undefined &&
+        !matchesProjectAlias(parsedSandbox.projectId, explicitProjectId)
+      ) {
+        throw new InputValidationError(
+          `Explicit projectId '${explicitProjectId}' conflicts with sandboxResourceName project '${parsedSandbox.projectId}'.`,
+        );
+      }
+      if (
+        explicitLocation !== undefined &&
+        parsedSandbox.location !== explicitLocation
+      ) {
+        throw new InputValidationError(
+          `Explicit location '${explicitLocation}' conflicts with sandboxResourceName location '${parsedSandbox.location}'.`,
+        );
+      }
     }
 
+    let parsedEngine: ReasoningEngineResourceName | undefined;
     if (this.agentEngineResourceName !== undefined) {
       try {
-        const parsed = parseReasoningEngineResourceName(
+        parsedEngine = parseReasoningEngineResourceName(
           this.agentEngineResourceName,
         );
-        if (this.sandboxResourceName === undefined) {
-          this.projectId = parsed.projectId;
-          this.location = parsed.location;
-        }
       } catch (err: unknown) {
         throw new InputValidationError(
           `Invalid agent engine resource name: ${formatError(err)}`,
           {cause: err},
         );
       }
+      if (
+        explicitProjectId !== undefined &&
+        !matchesProjectAlias(parsedEngine.projectId, explicitProjectId)
+      ) {
+        throw new InputValidationError(
+          `Explicit projectId '${explicitProjectId}' conflicts with agentEngineResourceName project '${parsedEngine.projectId}'.`,
+        );
+      }
+      if (
+        explicitLocation !== undefined &&
+        parsedEngine.location !== explicitLocation
+      ) {
+        throw new InputValidationError(
+          `Explicit location '${explicitLocation}' conflicts with agentEngineResourceName location '${parsedEngine.location}'.`,
+        );
+      }
     }
+
+    if (parsedSandbox !== undefined && parsedEngine !== undefined) {
+      if (
+        !matchesProjectAlias(parsedSandbox.projectId, parsedEngine.projectId)
+      ) {
+        throw new InputValidationError(
+          `sandboxResourceName project '${parsedSandbox.projectId}' conflicts with agentEngineResourceName project '${parsedEngine.projectId}'.`,
+        );
+      }
+      if (parsedSandbox.location !== parsedEngine.location) {
+        throw new InputValidationError(
+          `sandboxResourceName location '${parsedSandbox.location}' conflicts with agentEngineResourceName location '${parsedEngine.location}'.`,
+        );
+      }
+      if (parsedSandbox.reasoningEngineId !== parsedEngine.reasoningEngineId) {
+        throw new InputValidationError(
+          `sandboxResourceName reasoning engine '${parsedSandbox.reasoningEngineId}' conflicts with agentEngineResourceName reasoning engine '${parsedEngine.reasoningEngineId}'.`,
+        );
+      }
+    }
+
+    this.projectId =
+      parsedSandbox?.projectId ??
+      parsedEngine?.projectId ??
+      explicitProjectId ??
+      (process.env.GOOGLE_CLOUD_PROJECT || undefined);
+    this.location =
+      parsedSandbox?.location ??
+      parsedEngine?.location ??
+      explicitLocation ??
+      (process.env.GOOGLE_CLOUD_LOCATION || 'us-central1');
 
     if (!options.client && !this.projectId) {
       throw new Error('Project ID is required.');
@@ -516,11 +527,11 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
           let apiResponse = operation;
           let attempts = 0;
           if (!apiResponse.done) {
-            const operationName = validateScopedOperationName(
-              operation.name,
-              this.projectId,
-              this.location,
-            );
+            const operationName = validateScopedOperationName({
+              rawName: operation.name,
+              configuredProjectId: this.projectId,
+              configuredLocation: this.location,
+            });
             while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
               await new Promise((resolve) => setTimeout(resolve, 1000));
               apiResponse =
@@ -680,11 +691,12 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
       let apiResponse = operation;
       let attempts = 0;
       if (!apiResponse.done) {
-        const operationName = validateScopedOperationName(
-          operation.name,
-          parsedEngine.projectId,
-          parsedEngine.location,
-        );
+        const operationName = validateScopedOperationName({
+          rawName: operation.name,
+          configuredProjectId: parsedEngine.projectId,
+          configuredLocation: parsedEngine.location,
+          configuredReasoningEngineId: parsedEngine.reasoningEngineId,
+        });
         while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
           await new Promise((resolve) => setTimeout(resolve, 1000));
           apiResponse =

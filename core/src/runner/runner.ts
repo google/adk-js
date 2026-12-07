@@ -7,6 +7,11 @@
 import {Content, createPartFromText, Modality, Part} from '@google/genai';
 
 import {BaseAgent, isBaseAgent} from '../agents/base_agent.js';
+import {
+  type ContextCacheConfig,
+  createContextCacheConfig,
+  type ResolvedContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {reservedFunctionCallName} from '../agents/framework_function_calls.js';
 import {
   findMatchingFunctionCall,
@@ -19,7 +24,11 @@ import {
 } from '../agents/invocation_context.js';
 import {LiveRequestQueue} from '../agents/live_request_queue.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
-import {createRunConfig, RunConfig} from '../agents/run_config.js';
+import {
+  createRunConfig,
+  hasAudioOutputModality,
+  RunConfig,
+} from '../agents/run_config.js';
 import {App} from '../apps/app.js';
 import {ResumabilityConfig} from '../apps/resumability_config.js';
 import {BaseArtifactService} from '../artifacts/base_artifact_service.js';
@@ -132,6 +141,11 @@ export interface RunnerConfig {
   resumabilityConfig?: ResumabilityConfig;
 
   /**
+   * An optional context cache configuration applied to LLM agents in the runner.
+   */
+  contextCacheConfig?: ContextCacheConfig;
+
+  /**
    * Whether to create the session when `runAsync` is given a session id that
    * does not exist. Defaults to `false`, which reports the missing session as
    * an error instead.
@@ -203,6 +217,7 @@ export class Runner {
   readonly memoryService?: BaseMemoryService;
   readonly credentialService?: BaseCredentialService;
   readonly resumabilityConfig?: ResumabilityConfig;
+  readonly contextCacheConfig?: ResolvedContextCacheConfig;
   readonly autoCreateSession: boolean;
 
   /**
@@ -231,6 +246,12 @@ export class Runner {
     this.credentialService = input.credentialService;
     this.resumabilityConfig =
       input.app?.resumabilityConfig ?? input.resumabilityConfig;
+    const rawContextCacheConfig =
+      input.app?.contextCacheConfig ?? input.contextCacheConfig;
+    this.contextCacheConfig =
+      rawContextCacheConfig !== undefined
+        ? createContextCacheConfig(rawContextCacheConfig)
+        : undefined;
     this.autoCreateSession = input.autoCreateSession ?? false;
   }
 
@@ -395,6 +416,8 @@ export class Runner {
             a2aMetadata: runConfig.a2aMetadata,
             pluginManager: runnerCtx.pluginManager,
             abortSignal: params.abortSignal,
+            resumabilityConfig: runnerCtx.resumabilityConfig,
+            contextCacheConfig: runnerCtx.contextCacheConfig,
           });
 
           // =========================================================================
@@ -881,12 +904,18 @@ export class Runner {
       runConfig.responseModalities = [Modality.AUDIO];
     }
     // For multi-agent live setups, the model's text transcription is needed
-    // as context for the transferred agent.
+    // as context for the transferred agent. Preserve explicit caller opt-outs
+    // and log a warning instead of overwriting runConfig.
     if (agent.subAgents?.length) {
-      if (runConfig.responseModalities.includes(Modality.AUDIO)) {
-        runConfig.outputAudioTranscription ??= {};
+      if (
+        runConfig.inputAudioTranscription == null ||
+        (hasAudioOutputModality(runConfig) &&
+          runConfig.outputAudioTranscription == null)
+      ) {
+        logger.warn(
+          'Audio transcription is disabled while subAgents are configured; agent transfer may not work properly without transcription context.',
+        );
       }
-      runConfig.inputAudioTranscription ??= {};
     }
 
     const runnerCtx = this;
@@ -926,6 +955,8 @@ export class Runner {
           liveRequestQueue: params.liveRequestQueue,
           abortSignal: params.abortSignal,
           liveSessionResumptionHandle: params.liveSessionResumptionHandle,
+          resumabilityConfig: runnerCtx.resumabilityConfig,
+          contextCacheConfig: runnerCtx.contextCacheConfig,
         });
 
         invocationContext.agent = runnerCtx.determineAgentForResumption(

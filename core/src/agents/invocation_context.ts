@@ -6,21 +6,70 @@
 
 import type {Blob, Content} from '@google/genai';
 
+import type {ResumabilityConfig} from '../apps/resumability_config.js';
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
-import {Event} from '../events/event.js';
+import {
+  Event,
+  getFunctionCalls,
+  getFunctionResponses,
+} from '../events/event.js';
 import {BaseMemoryService} from '../memory/base_memory_service.js';
 import {PluginManager} from '../plugins/plugin_manager.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {newId} from '../utils/id_provider.js';
+import {branchPathFromString} from '../workflow/branch_path.js';
 
 import {ActiveStreamingTool} from './active_streaming_tool.js';
 import {BaseAgent} from './base_agent.js';
+import {
+  type ContextCacheConfig,
+  createContextCacheConfig,
+  type ResolvedContextCacheConfig,
+} from './context_cache_config.js';
 import {LiveRequestQueue} from './live_request_queue.js';
 import {RunConfig} from './run_config.js';
 import {TranscriptionEntry} from './transcription_entry.js';
+
+/**
+ * Base serialized state record for resumable agents.
+ */
+export type BaseAgentState = Record<string, unknown>;
+
+function defineOwnProperty<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function copyStateRecord(state: object): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(state)) {
+    defineOwnProperty(copy, key, value);
+  }
+  return copy;
+}
+
+/**
+ * Creates a shallow copy of a {@link BaseAgentState} record.
+ *
+ * @param params Optional initial state properties.
+ * @returns A new {@link BaseAgentState} record.
+ */
+export function createBaseAgentState(
+  params: BaseAgentState = {},
+): BaseAgentState {
+  return copyStateRecord(params);
+}
 
 /**
  * Workflow: data exposed to `{Class.field}` and `<Class.field from source_node>`
@@ -94,6 +143,23 @@ export interface InvocationContextParams {
    * Request-level metadata passed from an incoming A2A request or caller.
    */
   a2aMetadata?: Record<string, unknown>;
+  /**
+   * Context cache configuration applied to LLM agents in this invocation.
+   */
+  contextCacheConfig?: ContextCacheConfig;
+  /**
+   * Serialized state of each agent in this invocation, keyed by agent name.
+   */
+  agentStates?: Record<string, Record<string, unknown>>;
+  /**
+   * End-of-agent completion status for each agent in this invocation, keyed by
+   * agent name.
+   */
+  endOfAgents?: Record<string, boolean>;
+  /**
+   * Resumability configuration applied to all agents under this invocation.
+   */
+  resumabilityConfig?: ResumabilityConfig;
 }
 
 /**
@@ -142,6 +208,12 @@ export function isLlmCallsLimitExceededError(
  */
 class InvocationCostManager {
   private numberOfLlmCalls: number = 0;
+
+  /**
+   * Function call IDs of `NodeTool` invocations that completed synchronously
+   * in this invocation (shared across cloned child contexts).
+   */
+  readonly completedNodeToolCallIds = new Set<string>();
 
   /**
    * Increments the number of llm calls and enforces the limit.
@@ -357,6 +429,27 @@ export class InvocationContext {
   readonly a2aMetadata?: Record<string, unknown>;
 
   /**
+   * Context cache configuration applied to LLM agents in this invocation.
+   */
+  readonly contextCacheConfig?: ResolvedContextCacheConfig;
+
+  /**
+   * Serialized state of each agent in this invocation, keyed by agent name.
+   */
+  agentStates: Record<string, Record<string, unknown>>;
+
+  /**
+   * End-of-agent completion status for each agent in this invocation, keyed by
+   * agent name.
+   */
+  endOfAgents: Record<string, boolean>;
+
+  /**
+   * Resumability configuration applied to all agents under this invocation.
+   */
+  readonly resumabilityConfig?: ResumabilityConfig;
+
+  /**
    * @param params The parameters for creating an invocation context.
    */
   constructor(params: InvocationContextParams) {
@@ -387,6 +480,13 @@ export class InvocationContext {
     this.isolationScope = params.isolationScope;
     this.nodeToolDepth = params.nodeToolDepth ?? 0;
     this.a2aMetadata = params.a2aMetadata;
+    this.contextCacheConfig =
+      params.contextCacheConfig !== undefined
+        ? createContextCacheConfig(params.contextCacheConfig)
+        : undefined;
+    this.agentStates = params.agentStates ?? {};
+    this.endOfAgents = params.endOfAgents ?? {};
+    this.resumabilityConfig = params.resumabilityConfig;
     // Inherit the parent invocation's cost manager when one is available.
 
     // Child contexts created for sub-agents, agent transfers and loop
@@ -416,6 +516,218 @@ export class InvocationContext {
   }
 
   /**
+   * Whether the current invocation supports pausing and resuming.
+   */
+  get isResumable(): boolean {
+    return Boolean(this.resumabilityConfig?.isResumable);
+  }
+
+  /**
+   * Sets or clears the checkpoint state of `agentName` in this invocation.
+   *
+   * - If `endOfAgent` is `true`, marks the agent as finished and clears its
+   *   serialized state.
+   * - Otherwise, if `agentState` is defined, stores a shallow copy of it and
+   *   marks `endOfAgents[agentName]` as `false`.
+   * - Otherwise, clears both entries so the agent can run again from scratch.
+   *
+   * @param agentName The agent name to update.
+   * @param options Optional state payload and end-of-agent flag.
+   */
+  setAgentState<S extends object = BaseAgentState>(
+    agentName: string,
+    options?: {agentState?: S; endOfAgent?: boolean},
+  ): void {
+    if (options?.endOfAgent) {
+      defineOwnProperty(this.endOfAgents, agentName, true);
+      delete this.agentStates[agentName];
+    } else if (options?.agentState != null) {
+      defineOwnProperty(
+        this.agentStates,
+        agentName,
+        copyStateRecord(options.agentState),
+      );
+      defineOwnProperty(this.endOfAgents, agentName, false);
+    } else {
+      delete this.endOfAgents[agentName];
+      delete this.agentStates[agentName];
+    }
+  }
+
+  /**
+   * Clears the checkpoint state of all descendant sub-agents of `agentName`
+   * in this invocation.
+   *
+   * @param agentName The ancestor agent whose sub-agent states should be reset.
+   */
+  resetSubAgentStates(agentName: string): void {
+    const agent = this.agent?.findAgent(agentName);
+    if (!agent) {
+      return;
+    }
+
+    for (const subAgent of agent.subAgents) {
+      this.setAgentState(subAgent.name);
+      this.resetSubAgentStates(subAgent.name);
+    }
+  }
+
+  /**
+   * Reconstructs `agentStates` and `endOfAgents` from events recorded for the
+   * current invocation when resumability is enabled.
+   */
+  populateInvocationAgentStates(): void {
+    if (!this.isResumable) {
+      return;
+    }
+
+    for (const event of this.getEvents({currentInvocation: true})) {
+      const key = event.nodeInfo?.path || event.author;
+      if (!key) {
+        continue;
+      }
+
+      if (event.actions.endOfAgent) {
+        defineOwnProperty(this.endOfAgents, key, true);
+        delete this.agentStates[key];
+      } else if (event.actions.agentState != null) {
+        defineOwnProperty(
+          this.agentStates,
+          key,
+          copyStateRecord(event.actions.agentState),
+        );
+        defineOwnProperty(this.endOfAgents, key, false);
+      } else if (
+        event.author !== 'user' &&
+        event.content &&
+        !Object.hasOwn(this.agentStates, key)
+      ) {
+        defineOwnProperty(this.agentStates, key, createBaseAgentState());
+        defineOwnProperty(this.endOfAgents, key, false);
+      }
+    }
+  }
+
+  /**
+   * Returns events from the current session, optionally filtered by the
+   * current invocation and/or branch.
+   *
+   * @internal
+   */
+  getEvents(options?: {
+    currentInvocation?: boolean;
+    currentBranch?: boolean;
+  }): Event[] {
+    let results = this.session?.events ? [...this.session.events] : [];
+    if (options?.currentInvocation) {
+      results = results.filter(
+        (event) => event.invocationId === this.invocationId,
+      );
+    }
+    if (options?.currentBranch) {
+      let cachedBranchFcIds: Set<string> | undefined;
+      const getBranchFcIds = () => {
+        if (cachedBranchFcIds === undefined) {
+          cachedBranchFcIds = collectBranchFunctionCallIds(
+            this.session?.events ?? [],
+            this.branch,
+          );
+        }
+        return cachedBranchFcIds;
+      };
+      results = results.filter((event) =>
+        isBranchMatch(event, this.branch, getBranchFcIds),
+      );
+    }
+    return results;
+  }
+
+  /**
+   * Records that a `NodeTool` function call completed synchronously within
+   * this invocation so pause tracking does not stall before summarization.
+   *
+   * @internal
+   */
+  markCompletedNodeToolCall(callId: string): void {
+    this.invocationCostManager.completedNodeToolCallIds.add(callId);
+  }
+
+  /**
+   * Returns whether `callId` was completed synchronously by a `NodeTool`.
+   *
+   * @internal
+   */
+  isCompletedNodeToolCall(callId: string): boolean {
+    return this.invocationCostManager.completedNodeToolCallIds.has(callId);
+  }
+
+  /**
+   * Returns the long-running function call IDs on `event` that are still
+   * unresolved and should pause a resumable invocation.
+   *
+   * @internal
+   */
+  getUnresolvedLongRunningCallIds(event: Event): string[] {
+    if (!this.isResumable || event.partial) {
+      return [];
+    }
+
+    const longRunningToolIds = event.longRunningToolIds;
+    if (!longRunningToolIds?.length) {
+      return [];
+    }
+
+    const functionCalls = getFunctionCalls(event);
+    if (functionCalls.length === 0) {
+      return [];
+    }
+
+    const longRunningIdSet = new Set(longRunningToolIds);
+    const events = this.session?.events ?? [];
+    let eventIndex = -1;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i].id === event.id) {
+        eventIndex = i;
+        break;
+      }
+    }
+
+    const unresolved: string[] = [];
+    for (const fc of functionCalls) {
+      if (!fc.id || !longRunningIdSet.has(fc.id)) {
+        continue;
+      }
+      if (this.isCompletedNodeToolCall(fc.id)) {
+        continue;
+      }
+      if (
+        eventIndex !== -1 &&
+        isResolvedBySubBranchUserEvent(events, eventIndex, fc.id)
+      ) {
+        continue;
+      }
+      unresolved.push(fc.id);
+    }
+
+    return unresolved;
+  }
+
+  /**
+   * Returns whether the invocation should pause after yielding `event`.
+   *
+   * An invocation pauses when resumability is enabled and `event` is a
+   * non-partial event containing at least one unresolved long-running function
+   * call (excluding synchronously completed `NodeTool` calls and calls already
+   * answered on a descendant user sub-branch).
+   *
+   * @param event The event to inspect.
+   * @returns `true` if the invocation should pause after this event.
+   */
+  shouldPauseInvocation(event: Event): boolean {
+    return this.getUnresolvedLongRunningCallIds(event).length > 0;
+  }
+
+  /**
    * Tracks number of llm calls made.
    *
    * @throws If number of llm calls made exceed the set threshold.
@@ -440,6 +752,120 @@ export class InvocationContext {
 
 export function newInvocationContextId(): string {
   return `e-${newId()}`;
+}
+
+function collectBranchFunctionCallIds(
+  events: readonly Event[],
+  branch: string | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  if (!branch) {
+    return ids;
+  }
+  const descendantPrefix = `${branch}.`;
+  for (const branchEvent of events) {
+    if (
+      branchEvent.branch &&
+      (branchEvent.branch === branch ||
+        branchEvent.branch.startsWith(descendantPrefix))
+    ) {
+      for (const fc of getFunctionCalls(branchEvent)) {
+        if (fc.id !== undefined) {
+          ids.add(fc.id);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
+function isBranchMatch(
+  event: Event,
+  branch: string | undefined,
+  getBranchFcIds: () => Set<string>,
+): boolean {
+  if (event.author === 'user') {
+    const frs = getFunctionResponses(event);
+    if (frs.length > 0 && branch) {
+      const frIds = frs
+        .map((fr) => fr.id)
+        .filter((id): id is string => id !== undefined);
+      if (frIds.length > 0) {
+        const branchFcIds = getBranchFcIds();
+        if (!frIds.some((id) => branchFcIds.has(id))) {
+          return false;
+        }
+      }
+    }
+
+    if (
+      event.branch == null ||
+      branch == null ||
+      event.branch === branch ||
+      (Boolean(branch) &&
+        branchPathFromString(event.branch).isDescendantOf(
+          branchPathFromString(branch),
+        ))
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  return event.branch === branch;
+}
+
+function isResolvedBySubBranchUserEvent(
+  events: readonly Event[],
+  eventIndex: number,
+  callId: string,
+): boolean {
+  for (let i = eventIndex + 1; i < events.length; i++) {
+    const later = events[i];
+    if (
+      later.author === 'user' &&
+      later.branch &&
+      branchPathFromString(later.branch).getRunIds().has(callId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Tracks unresolved long-running function call IDs observed across an event
+ * stream so agents pause on genuine interrupts while continuing when a
+ * `NodeTool` completes synchronously within the same step.
+ *
+ * @internal
+ */
+export class PauseTracker {
+  private readonly pendingCallIds = new Set<string>();
+  private lastContext?: InvocationContext;
+
+  observe(context: InvocationContext, event: Event): void {
+    this.lastContext = context;
+    for (const callId of context.getUnresolvedLongRunningCallIds(event)) {
+      this.pendingCallIds.add(callId);
+    }
+    this.pruneCompletedNodeToolCalls(context);
+  }
+
+  get shouldPause(): boolean {
+    if (this.lastContext) {
+      this.pruneCompletedNodeToolCalls(this.lastContext);
+    }
+    return this.pendingCallIds.size > 0;
+  }
+
+  private pruneCompletedNodeToolCalls(context: InvocationContext): void {
+    for (const callId of this.pendingCallIds) {
+      if (context.isCompletedNodeToolCall(callId)) {
+        this.pendingCallIds.delete(callId);
+      }
+    }
+  }
 }
 
 /**

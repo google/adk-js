@@ -6,6 +6,10 @@
 
 import {describe, expect, it} from 'vitest';
 import {BaseAgent} from '../../src/agents/base_agent.js';
+import {
+  type ContextCacheConfig,
+  createContextCacheConfig,
+} from '../../src/agents/context_cache_config.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {App, isApp, validateAppName} from '../../src/apps/app.js';
 import {createResumabilityConfig} from '../../src/apps/resumability_config.js';
@@ -124,5 +128,43 @@ describe('App', () => {
 
     expect(app.resumabilityConfig).toBe(resumabilityConfig);
     expect(app.resumabilityConfig?.isResumable).toBe(true);
+    expect(app.contextCacheConfig).toBeUndefined();
+  });
+
+  it('normalizes and freezes contextCacheConfig when provided', () => {
+    const rootAgent = new DummyAgent('root');
+    const app = new App({
+      name: 'cachedApp',
+      rootAgent,
+      contextCacheConfig: {ttlSeconds: 600},
+    });
+
+    expect(app.contextCacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 600}),
+    );
+    expect(Object.isFrozen(app.contextCacheConfig)).toBe(true);
+  });
+
+  it('rejects invalid contextCacheConfig options on App construction', () => {
+    const rootAgent = new DummyAgent('root');
+
+    expect(
+      () =>
+        new App({
+          name: 'invalidCacheApp',
+          rootAgent,
+          contextCacheConfig: {ttlSeconds: 0},
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new App({
+          name: 'invalidCacheKeyApp',
+          rootAgent,
+          contextCacheConfig: {
+            ttl_seconds: 600,
+          } as unknown as ContextCacheConfig,
+        }),
+    ).toThrow(/Unknown ContextCacheConfig option 'ttl_seconds'/);
   });
 });

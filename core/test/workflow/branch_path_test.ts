@@ -106,3 +106,15 @@ describe('commonPrefixOf', () => {
     expect(commonPrefixOf([])).toBe('');
   });
 });
+
+describe('BranchPath.getRunIds', () => {
+  it('extracts non-empty trailing run IDs after @ from each segment', () => {
+    expect(
+      branchPathFromString('parent@run-1.child@run-2.plain.empty@').getRunIds(),
+    ).toEqual(new Set(['run-1', 'run-2']));
+    expect(branchPathFromString('name@part@final-id').getRunIds()).toEqual(
+      new Set(['final-id']),
+    );
+    expect(branchPathFromString('').getRunIds()).toEqual(new Set());
+  });
+});

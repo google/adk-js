@@ -8,6 +8,10 @@ import {Content, FunctionDeclaration, Type} from '@google/genai';
 import {isEqual} from 'lodash-es';
 
 import {BaseAgent} from '../agents/base_agent.js';
+import {
+  createContextCacheConfig,
+  type ResolvedContextCacheConfig,
+} from '../agents/context_cache_config.js';
 import {isLlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
@@ -113,6 +117,19 @@ export interface AgentToolConfig {
    * runner and restore plugin-free nested execution.
    */
   includePlugins?: boolean;
+
+  /**
+   * Whether to isolate child sessions in an LRU-bounded in-memory store
+   * weakly keyed by the parent session service.
+   *
+   * Useful when wrapping `VertexAiSessionService` or another custom
+   * `BaseSessionService` that cannot partition sessions by derived child
+   * `appName`s (custom services can also opt in directly by setting
+   * `[{@link ISOLATE_CHILD_SESSIONS_SYMBOL}] = true`).
+   * Setting this to `false` never disables isolation for
+   * `VertexAiSessionService` or symbol-marked services.
+   */
+  isolateChildSessions?: boolean;
 }
 
 /**
@@ -138,12 +155,52 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
 /** Maximum readable prefix length kept in derived child `appName`s. */
 const MAX_CHILD_APP_PREFIX_LENGTH = 48;
 
+/** Maximum cache TTL in seconds propagated to nested {@link AgentTool} runs. */
+const MAX_CHILD_AGENT_CACHE_TTL_SECONDS = 300;
+
+function resolveChildContextCacheConfig(
+  parentConfig: ResolvedContextCacheConfig | undefined,
+): ResolvedContextCacheConfig | undefined {
+  if (parentConfig === undefined) {
+    return undefined;
+  }
+  if (parentConfig.ttlSeconds <= MAX_CHILD_AGENT_CACHE_TTL_SECONDS) {
+    return createContextCacheConfig(parentConfig);
+  }
+  return createContextCacheConfig({
+    ...parentConfig,
+    ttlSeconds: MAX_CHILD_AGENT_CACHE_TTL_SECONDS,
+  });
+}
+
 /** Maximum child sessions cached per isolated `VertexAiSessionService` store. */
 export const MAX_ISOLATED_CHILD_SESSIONS = 1024;
 
 const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.vertexAiSessionService',
 );
+
+/**
+ * Symbol (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) that a
+ * custom `BaseSessionService` wrapper (such as one delegating to
+ * `VertexAiSessionService`) can define as `true` to opt into isolated,
+ * LRU-bounded child session storage in {@link AgentTool}.
+ */
+export const ISOLATE_CHILD_SESSIONS_SYMBOL = Symbol.for(
+  'google.adk.agentTool.isolateChildSessions',
+);
+
+/** Options for {@link resolveChildSessionService}. */
+export interface ResolveChildSessionServiceOptions {
+  /**
+   * Whether to isolate child sessions in an LRU-bounded in-memory store weakly
+   * keyed by the parent session service. Setting this to `false` never disables
+   * isolation for `VertexAiSessionService` or services marked with
+   * `Symbol.for('google.adk.agentTool.isolateChildSessions')`
+   * (`ISOLATE_CHILD_SESSIONS_SYMBOL`).
+   */
+  isolateChildSessions?: boolean;
+}
 
 function toSessionMapKey(key: CompositeSessionKey): string {
   return JSON.stringify([key.appName, key.userId, key.sessionId]);
@@ -239,27 +296,35 @@ const isolatedChildSessionServices = new WeakMap<
   BoundedChildSessionService
 >();
 
-function isVertexAiSessionServiceCandidate(obj: unknown): boolean {
+function requiresIsolatedChildSessions(obj: unknown): boolean {
+  if (typeof obj !== 'object' || obj === null) {
+    return false;
+  }
   return (
-    typeof obj === 'object' &&
-    obj !== null &&
-    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
-    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
+    (VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
+      obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true) ||
+    (ISOLATE_CHILD_SESSIONS_SYMBOL in obj &&
+      obj[ISOLATE_CHILD_SESSIONS_SYMBOL] === true)
   );
 }
 
 /**
  * Returns the child session service used by {@link AgentTool} for a parent
- * session service, isolating `VertexAiSessionService` instances into a
- * dedicated LRU-bounded in-memory store.
+ * session service, isolating `VertexAiSessionService` instances, services
+ * marked with `ISOLATE_CHILD_SESSIONS_SYMBOL`, and callers requesting
+ * `isolateChildSessions: true` into a dedicated LRU-bounded in-memory store.
  */
 export function resolveChildSessionService(
   parentSessionService: BaseSessionService | undefined,
+  options?: ResolveChildSessionServiceOptions,
 ): BaseSessionService {
   if (!parentSessionService) {
     return new InMemorySessionService();
   }
-  if (!isVertexAiSessionServiceCandidate(parentSessionService)) {
+  if (
+    options?.isolateChildSessions !== true &&
+    !requiresIsolatedChildSessions(parentSessionService)
+  ) {
     return parentSessionService;
   }
   let childService = isolatedChildSessionServices.get(parentSessionService);
@@ -301,10 +366,12 @@ export function deriveChildAppName(
  *
  * Child invocations run under an isolated per-parent `appName` derived via
  * `deriveChildAppName` (using an LRU-bounded dedicated child
- * `InMemorySessionService` when the parent uses `VertexAiSessionService`),
- * propagate non-internal `app:` updates across turns via
- * `allowAppStateDelta: true`, and isolate ADK-internal (`__adk_internal_*`)
- * and `temp:` keys in both directions.
+ * `InMemorySessionService` when the parent uses `VertexAiSessionService`,
+ * defines {@link ISOLATE_CHILD_SESSIONS_SYMBOL}
+ * (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) as `true`, or sets
+ * `isolateChildSessions: true` in `AgentToolConfig`), propagate non-internal
+ * `app:` updates across turns via `allowAppStateDelta: true`, and isolate
+ * ADK-internal (`__adk_internal_*`) and `temp:` keys in both directions.
  *
  * @param config The configuration of the agent tool.
  */
@@ -318,6 +385,8 @@ export class AgentTool extends BaseTool {
 
   private readonly includePlugins: boolean;
 
+  private readonly isolateChildSessions: boolean;
+
   constructor(config: AgentToolConfig) {
     super({
       name: config.agent.name,
@@ -326,6 +395,7 @@ export class AgentTool extends BaseTool {
     this.agent = config.agent;
     this.skipSummarization = config.skipSummarization || false;
     this.includePlugins = config.includePlugins ?? true;
+    this.isolateChildSessions = config.isolateChildSessions ?? false;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -401,6 +471,7 @@ export class AgentTool extends BaseTool {
 
     const childSessionService = resolveChildSessionService(
       toolContext.invocationContext.sessionService,
+      {isolateChildSessions: this.isolateChildSessions},
     );
 
     const runner = new Runner({
@@ -415,6 +486,9 @@ export class AgentTool extends BaseTool {
       plugins: this.includePlugins
         ? [...(toolContext.invocationContext.pluginManager?.getPlugins() ?? [])]
         : undefined,
+      contextCacheConfig: resolveChildContextCacheConfig(
+        toolContext.invocationContext.contextCacheConfig,
+      ),
     });
 
     // Strip ADK-internal and temp: keys so internal control-plane state stays
