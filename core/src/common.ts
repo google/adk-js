@@ -671,6 +671,17 @@ export type {
   WebMCPToolAnnotations,
 } from './tools/webmcp/webmcp_types.js';
 export {AsyncQueue} from './utils/async_queue.js';
+export {
+  CachePerformanceAnalyzer,
+  isCachePerformanceAnalyzer,
+} from './utils/cache_performance_analyzer.js';
+export type {
+  ActiveCachePerformanceAnalysis,
+  AnalyzeAgentCachePerformanceParams,
+  CachePerformanceAnalysis,
+  CachePerformanceAnalyzerOptions,
+  NoCacheDataPerformanceAnalysis,
+} from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
 export {Aclosing, isAclosing} from './utils/context_utils.js';
