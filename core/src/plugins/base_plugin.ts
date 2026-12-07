@@ -27,6 +27,27 @@ export enum ContextCompactionTrigger {
 }
 
 /**
+ * A unique symbol to identify ADK plugin classes across bundle copies.
+ */
+const BASE_PLUGIN_SIGNATURE_SYMBOL = Symbol.for('google.adk.basePlugin');
+
+/**
+ * Type guard to check if an object is a {@link BasePlugin} instance (or a
+ * `BasePlugin` subclass prototype).
+ *
+ * @param obj The object to check.
+ * @returns True if the object carries the `BasePlugin` signature symbol.
+ */
+export function isBasePlugin(obj: unknown): obj is BasePlugin {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    BASE_PLUGIN_SIGNATURE_SYMBOL in obj &&
+    obj[BASE_PLUGIN_SIGNATURE_SYMBOL] === true
+  );
+}
+
+/**
  * Base class for creating plugins.
  *
  * Plugins provide a structured way to intercept and modify agent, tool, and
@@ -491,3 +512,14 @@ export abstract class BasePlugin {
     return;
   }
 }
+
+// Attach the signature as a non-enumerable getter on the prototype instead of
+// declaring a private or unique-symbol member on the class so structural
+// `implements BasePlugin` classes and cross-copy types remain assignable.
+Object.defineProperty(BasePlugin.prototype, BASE_PLUGIN_SIGNATURE_SYMBOL, {
+  get(): true {
+    return true;
+  },
+  enumerable: false,
+  configurable: true,
+});

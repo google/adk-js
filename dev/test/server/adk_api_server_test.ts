@@ -11,6 +11,7 @@ import {
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
+  BasePlugin,
   BaseSessionService,
   BaseToolset,
   createEvent,
@@ -38,6 +39,7 @@ import {
   LlmAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
+  LoggingPlugin,
   type MetricInfo,
   node,
   NotFoundError,
@@ -77,12 +79,14 @@ import {
 } from 'vitest';
 import {z} from 'zod';
 
+import type {UpdateMemoryRequest as PublicUpdateMemoryRequest} from '@google/adk-devtools';
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
   type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
+  type UpdateMemoryRequest,
 } from '../../src/server/adk_api_server.js';
 import type {CreateSessionBody} from '../../src/server/session_event_utils.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
@@ -94,6 +98,35 @@ import {
 import {AdkLogger} from '../../src/utils/logger.js';
 import {isSharedValue} from '../../src/utils/shared_value.js';
 import {version} from '../../src/version.js';
+
+const {loadExtraPluginsHook} = vi.hoisted(() => ({
+  loadExtraPluginsHook: {
+    current: undefined as
+      | ((
+          actual: typeof import('../../src/utils/plugin_loader.js').loadExtraPlugins,
+          ...args: Parameters<
+            typeof import('../../src/utils/plugin_loader.js').loadExtraPlugins
+          >
+        ) => ReturnType<
+          typeof import('../../src/utils/plugin_loader.js').loadExtraPlugins
+        >)
+      | undefined,
+  },
+}));
+
+vi.mock('../../src/utils/plugin_loader.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/utils/plugin_loader.js')>();
+  return {
+    ...actual,
+    loadExtraPlugins: (...args: Parameters<typeof actual.loadExtraPlugins>) => {
+      if (loadExtraPluginsHook.current) {
+        return loadExtraPluginsHook.current(actual.loadExtraPlugins, ...args);
+      }
+      return actual.loadExtraPlugins(...args);
+    },
+  };
+});
 
 interface JsonRpcResponse {
   result?: unknown;
@@ -155,6 +188,10 @@ class HttpClient {
 
   put<T>(url: string, body?: unknown) {
     return this.request<T>(url, {method: 'PUT', body});
+  }
+
+  patch<T>(url: string, body?: unknown) {
+    return this.request<T>(url, {method: 'PATCH', body});
   }
 
   delete<T>(url: string) {
@@ -7749,6 +7786,7 @@ describe('AdkApiServer custom BaseAgentLoader and reload support', () => {
 describe('AdkApiServer HTTP path-segment validation', () => {
   let server: AdkApiServer;
   let sessionService: InMemorySessionService;
+  let memoryService: InMemoryMemoryService;
   let artifactService: InMemoryArtifactService;
   let evalSetsManager: LocalEvalSetsManager;
   let evalSetResultsManager: LocalEvalSetResultsManager;
@@ -7761,6 +7799,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
       path.join(os.tmpdir(), 'adk-path-validation-test-'),
     );
     sessionService = new InMemorySessionService();
+    memoryService = new InMemoryMemoryService();
     artifactService = new InMemoryArtifactService();
     evalSetsManager = new LocalEvalSetsManager(tempDir);
     evalSetResultsManager = new LocalEvalSetResultsManager(tempDir);
@@ -7773,6 +7812,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
       agentsDir: tempDir,
       agentLoader,
       sessionService,
+      memoryService,
       artifactService,
       evalSetsManager,
       evalSetResultsManager,
@@ -7782,6 +7822,7 @@ describe('AdkApiServer HTTP path-segment validation', () => {
   });
 
   afterEach(async () => {
+    loadExtraPluginsHook.current = undefined;
     vi.restoreAllMocks();
     await server.stop();
     fs.rmSync(tempDir, {recursive: true, force: true});
@@ -8641,6 +8682,793 @@ describe('AdkApiServer HTTP path-segment validation', () => {
       expect(JSON.parse(streamRes.body)).toEqual({
         error: 'invalid stream appName',
       });
+    });
+  });
+
+  describe('memory PATCH route', () => {
+    it('ingests an existing session into memory for camelCase and snake_case bodies', async () => {
+      expectTypeOf<UpdateMemoryRequest>().toEqualTypeOf<PublicUpdateMemoryRequest>();
+      const addSpy = vi.spyOn(memoryService, 'addSessionToMemory');
+      const created = await sessionService.createSession({
+        appName: 'validApp',
+        userId: 'u1',
+        sessionId: 'memSessionCamel',
+      });
+      await sessionService.appendEvent({
+        session: created,
+        event: createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'remember my favorite tea'}]},
+        }),
+      });
+
+      const requestBody: UpdateMemoryRequest = {sessionId: 'memSessionCamel'};
+      const camelRes = await sendRawRequest(server.url, {
+        method: 'PATCH',
+        rawPath: '/apps/validApp/users/u1/memory',
+        body: requestBody,
+      });
+
+      expect(camelRes.status).toBe(200);
+      expect(JSON.parse(camelRes.body)).toEqual({});
+      expect(addSpy).toHaveBeenCalledTimes(1);
+      expect(addSpy.mock.calls[0]?.[0]?.id).toBe('memSessionCamel');
+
+      await sessionService.createSession({
+        appName: 'validApp',
+        userId: 'u1',
+        sessionId: 'memSessionSnake',
+      });
+      const snakeRes = await sendRawRequest(server.url, {
+        method: 'PATCH',
+        rawPath: '/apps/validApp/users/u1/memory',
+        body: {session_id: 'memSessionSnake'},
+      });
+
+      expect(snakeRes.status).toBe(200);
+      expect(JSON.parse(snakeRes.body)).toEqual({});
+      expect(addSpy).toHaveBeenCalledTimes(2);
+      expect(addSpy.mock.calls[1]?.[0]?.id).toBe('memSessionSnake');
+    });
+
+    it('returns 404 without calling addSessionToMemory when the session is missing', async () => {
+      const addSpy = vi.spyOn(memoryService, 'addSessionToMemory');
+
+      const res = await sendRawRequest(server.url, {
+        method: 'PATCH',
+        rawPath: '/apps/validApp/users/u1/memory',
+        body: {sessionId: 'missingSession'},
+      });
+
+      expect(res.status).toBe(404);
+      expect(JSON.parse(res.body)).toEqual({
+        error: 'Session not found: missingSession',
+      });
+      expect(addSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {name: 'missing body', body: undefined},
+      {name: 'array body', body: ['memSession']},
+      {name: 'missing sessionId', body: {}},
+      {name: 'null sessionId', body: {sessionId: null}},
+      {name: 'null session_id', body: {session_id: null}},
+      {name: 'numeric sessionId', body: {sessionId: 42}},
+      {name: 'empty sessionId', body: {sessionId: ''}},
+      {name: 'blank sessionId', body: {sessionId: '   '}},
+      {name: 'traversal sessionId', body: {sessionId: '../other'}},
+    ])(
+      'returns 400 for $name without calling session or memory services',
+      async ({body}) => {
+        const getSpy = vi.spyOn(sessionService, 'getSession');
+        const addSpy = vi.spyOn(memoryService, 'addSessionToMemory');
+
+        const res = await sendRawRequest(server.url, {
+          method: 'PATCH',
+          rawPath: '/apps/validApp/users/u1/memory',
+          body,
+        });
+
+        expect(res.status).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+        expect(getSpy).not.toHaveBeenCalled();
+        expect(addSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '/apps/..%2Fevil/users/u1/memory',
+      '/apps/validApp/users/..%2Fevil/memory',
+    ])(
+      'returns 400 for invalid path segment at %s before session lookup',
+      async (rawPath) => {
+        const getSpy = vi.spyOn(sessionService, 'getSession');
+        const addSpy = vi.spyOn(memoryService, 'addSessionToMemory');
+
+        const res = await sendRawRequest(server.url, {
+          method: 'PATCH',
+          rawPath,
+          body: {sessionId: 's1'},
+        });
+
+        expect(res.status).toBe(400);
+        expect(JSON.parse(res.body)).toMatchObject({
+          error: expect.any(String),
+        });
+        expect(getSpy).not.toHaveBeenCalled();
+        expect(addSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('returns 500 when memoryService.addSessionToMemory rejects', async () => {
+      await sessionService.createSession({
+        appName: 'validApp',
+        userId: 'u1',
+        sessionId: 'failingMemSession',
+      });
+      vi.spyOn(memoryService, 'addSessionToMemory').mockRejectedValueOnce({
+        message: 'memory backend down',
+      });
+
+      const res = await sendRawRequest(server.url, {
+        method: 'PATCH',
+        rawPath: '/apps/validApp/users/u1/memory',
+        body: {sessionId: 'failingMemSession'},
+      });
+
+      expect(res.status).toBe(500);
+      expect(JSON.parse(res.body)).toEqual({
+        error: 'Failed to add session to memory: memory backend down',
+      });
+    });
+
+    it('mounts PATCH /apps/:appName/users/:userId/memory when enableDevRoutes is false', async () => {
+      const apiOnlySessionService = new InMemorySessionService();
+      const apiOnlyMemoryService = new InMemoryMemoryService();
+      const addSpy = vi.spyOn(apiOnlyMemoryService, 'addSessionToMemory');
+      const apiOnlyServer = new AdkApiServer({
+        agentLoader,
+        sessionService: apiOnlySessionService,
+        memoryService: apiOnlyMemoryService,
+        enableDevRoutes: false,
+      });
+      await apiOnlyServer.start();
+      try {
+        await apiOnlySessionService.createSession({
+          appName: 'validApp',
+          userId: 'u1',
+          sessionId: 'prodMemSession',
+        });
+        const res = await sendRawRequest(apiOnlyServer.url, {
+          method: 'PATCH',
+          rawPath: '/apps/validApp/users/u1/memory',
+          body: {sessionId: 'prodMemSession'},
+        });
+        expect(res.status).toBe(200);
+        expect(addSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        await apiOnlyServer.stop();
+      }
+    });
+  });
+
+  describe('ServerOptions.extraPlugins', () => {
+    class RecordingPlugin extends BasePlugin {
+      readonly events: string[];
+
+      constructor(name: string, events: string[]) {
+        super(name);
+        this.events = events;
+      }
+
+      override async beforeRunCallback(): Promise<undefined> {
+        this.events.push(`before:${this.name}`);
+        return undefined;
+      }
+    }
+
+    it('loads BasePlugin instances and module specifiers for bare BaseAgent runners', async () => {
+      const pluginDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-server-extra-plugins-'),
+      );
+      const callsFile = path.join(pluginDir, 'plugin_calls.json');
+      fs.writeFileSync(
+        path.join(pluginDir, 'custom_plugin.mjs'),
+        `
+import * as fs from 'node:fs';
+const SYM = Symbol.for('google.adk.basePlugin');
+export class CustomFilePlugin {
+  get [SYM]() { return true; }
+  constructor() {
+    this.name = 'customFilePlugin';
+  }
+  async onUserMessageCallback() {}
+  async beforeRunCallback() {
+    fs.writeFileSync(${JSON.stringify(callsFile)}, JSON.stringify(['ran']));
+  }
+  async onEventCallback() {}
+  async afterRunCallback() {}
+  async beforeAgentCallback() {}
+  async afterAgentCallback() {}
+}
+`,
+      );
+      const instanceEvents: string[] = [];
+      const instancePlugin = new RecordingPlugin(
+        'instancePlugin',
+        instanceEvents,
+      );
+      const pluginSessionService = new InMemorySessionService();
+      const pluginServer = new AdkApiServer({
+        agentsDir: pluginDir,
+        agentLoader,
+        sessionService: pluginSessionService,
+        extraPlugins: [
+          instancePlugin,
+          '@google/adk#LoggingPlugin',
+          './custom_plugin.mjs#CustomFilePlugin',
+        ],
+      });
+      await pluginServer.start();
+      try {
+        await pluginSessionService.createSession({
+          appName: 'validApp',
+          userId: 'u1',
+          sessionId: 'extraPluginSession',
+        });
+        const runRes = await sendRawRequest(pluginServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'validApp',
+            userId: 'u1',
+            sessionId: 'extraPluginSession',
+            newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          },
+        });
+        expect(runRes.status).toBe(200);
+        expect(instanceEvents).toEqual(['before:instancePlugin']);
+        expect(JSON.parse(fs.readFileSync(callsFile, 'utf-8'))).toEqual([
+          'ran',
+        ]);
+      } finally {
+        await pluginServer.stop();
+        fs.rmSync(pluginDir, {recursive: true, force: true});
+      }
+    });
+
+    it('attaches extraPlugins alongside App.plugins without mutating App.plugins or duplicating on reload', async () => {
+      const events: string[] = [];
+      const appPlugin = new RecordingPlugin('appPlugin', events);
+      const extraPlugin = new RecordingPlugin('extraPlugin', events);
+      const appInstance = new App({
+        name: 'pluginApp',
+        rootAgent: new ReplyAgent('pluginAgent', 'ok'),
+        plugins: [appPlugin],
+      });
+      const appLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([['pluginApp', appInstance]]),
+      );
+      const pluginSessionService = new InMemorySessionService();
+      const pluginServer = new AdkApiServer({
+        agentLoader: appLoader,
+        sessionService: pluginSessionService,
+        extraPlugins: [extraPlugin],
+      });
+      await pluginServer.start();
+      try {
+        await pluginSessionService.createSession({
+          appName: 'pluginApp',
+          userId: 'u1',
+          sessionId: 'appPluginSession',
+        });
+
+        const firstRun = await sendRawRequest(pluginServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'pluginApp',
+            userId: 'u1',
+            sessionId: 'appPluginSession',
+            newMessage: {role: 'user', parts: [{text: 'turn 1'}]},
+          },
+        });
+        expect(firstRun.status).toBe(200);
+        expect(events).toEqual(['before:appPlugin', 'before:extraPlugin']);
+        expect(appInstance.plugins).toEqual([appPlugin]);
+
+        events.length = 0;
+        pluginServer.runnersToClean.add('pluginApp');
+        const reloadedRun = await sendRawRequest(pluginServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'pluginApp',
+            userId: 'u1',
+            sessionId: 'appPluginSession',
+            newMessage: {role: 'user', parts: [{text: 'turn 2'}]},
+          },
+        });
+        expect(reloadedRun.status).toBe(200);
+        expect(events).toEqual(['before:appPlugin', 'before:extraPlugin']);
+        expect(appInstance.plugins).toEqual([appPlugin]);
+      } finally {
+        await pluginServer.stop();
+      }
+    });
+
+    it('attaches extraPlugins when an App-branded object omits plugins', async () => {
+      const events: string[] = [];
+      const extraPlugin = new RecordingPlugin('extraWithoutAppPlugins', events);
+      const appInstance = new App({
+        name: 'omittedPluginsApp',
+        rootAgent: new ReplyAgent('omittedPluginsAgent', 'ok'),
+      });
+      Reflect.deleteProperty(appInstance, 'plugins');
+      const appLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['omittedPluginsApp', appInstance],
+        ]),
+      );
+      const pluginSessionService = new InMemorySessionService();
+      const pluginServer = new AdkApiServer({
+        agentLoader: appLoader,
+        sessionService: pluginSessionService,
+        extraPlugins: [extraPlugin],
+      });
+      await pluginServer.start();
+      try {
+        await pluginSessionService.createSession({
+          appName: 'omittedPluginsApp',
+          userId: 'u1',
+          sessionId: 'omittedPluginsSession',
+        });
+
+        const res = await sendRawRequest(pluginServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'omittedPluginsApp',
+            userId: 'u1',
+            sessionId: 'omittedPluginsSession',
+            newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          },
+        });
+
+        expect(res.status).toBe(200);
+        expect(events).toEqual(['before:extraWithoutAppPlugins']);
+      } finally {
+        await pluginServer.stop();
+      }
+    });
+
+    it('drops colliding extraPlugins against App.plugins or duplicates without failing requests', async () => {
+      const events: string[] = [];
+      const appLogging = new LoggingPlugin();
+      const customExtra = new RecordingPlugin('survivorExtra', events);
+      const appInstance = new App({
+        name: 'collisionApp',
+        rootAgent: new ReplyAgent('collisionAgent', 'ok'),
+        plugins: [appLogging],
+      });
+      const appLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['collisionApp', appInstance],
+        ]),
+      );
+      const warnSpy = vi
+        .spyOn(AdkLogger.prototype, 'warn')
+        .mockImplementation(() => {});
+      const pluginSessionService = new InMemorySessionService();
+      const pluginServer = new AdkApiServer({
+        agentLoader: appLoader,
+        sessionService: pluginSessionService,
+        extraPlugins: [
+          '@google/adk#LoggingPlugin',
+          '@google/adk#LoggingPlugin',
+          customExtra,
+          new RecordingPlugin('survivorExtra', events),
+        ],
+      });
+      await pluginServer.start();
+      try {
+        await pluginSessionService.createSession({
+          appName: 'collisionApp',
+          userId: 'u1',
+          sessionId: 'collisionSession',
+        });
+
+        const res = await sendRawRequest(pluginServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'collisionApp',
+            userId: 'u1',
+            sessionId: 'collisionSession',
+            newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          },
+        });
+
+        expect(res.status).toBe(200);
+        expect(events).toEqual(['before:survivorExtra']);
+        expect(
+          warnSpy.mock.calls.some((call) =>
+            String(call[0]).includes("Skipping extra plugin 'logging_plugin'"),
+          ),
+        ).toBe(true);
+        expect(
+          warnSpy.mock.calls.some((call) =>
+            String(call[0]).includes("Skipping extra plugin 'survivorExtra'"),
+          ),
+        ).toBe(true);
+      } finally {
+        await pluginServer.stop();
+      }
+    });
+
+    it('serializes cold-start runner creation per appName when extraPlugins await loading', async () => {
+      const toolset = new CountingToolset();
+      const coldLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['coldApp', new ReplyAgent('coldAgent', 'ok', [toolset])],
+        ]),
+      );
+      const coldSessionService = new InMemorySessionService();
+      let loadCalls = 0;
+      let notifyFirstEntered = () => {};
+      const firstEntered = new Promise<void>((resolve) => {
+        notifyFirstEntered = resolve;
+      });
+      let releaseGate = () => {};
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      loadExtraPluginsHook.current = async (actual, ...args) => {
+        loadCalls += 1;
+        notifyFirstEntered();
+        await gate;
+        return actual(...args);
+      };
+
+      const closeSpy = vi.spyOn(Runner.prototype, 'close');
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      const getAgentFileOriginal = coldLoader.getAgentFile.bind(coldLoader);
+      let agentLoadCount = 0;
+      let notifySecondAgentLoaded = () => {};
+      const secondAgentLoaded = new Promise<void>((resolve) => {
+        notifySecondAgentLoaded = resolve;
+      });
+      vi.spyOn(coldLoader, 'getAgentFile').mockImplementation(async (name) => {
+        const handle = await getAgentFileOriginal(name);
+        const origLoad = handle.load.bind(handle);
+        return {
+          ...handle,
+          load: async () => {
+            const loaded = await origLoad();
+            agentLoadCount += 1;
+            if (agentLoadCount === 2) {
+              notifySecondAgentLoaded();
+            }
+            return loaded;
+          },
+        };
+      });
+
+      const coldServer = new AdkApiServer({
+        agentLoader: coldLoader,
+        sessionService: coldSessionService,
+        extraPlugins: [new RecordingPlugin('coldPlugin', [])],
+      });
+      await coldServer.start();
+      try {
+        await coldSessionService.createSession({
+          appName: 'coldApp',
+          userId: 'u1',
+          sessionId: 'coldSession',
+        });
+
+        const req1 = sendRawRequest(coldServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'coldApp',
+            userId: 'u1',
+            sessionId: 'coldSession',
+            newMessage: {role: 'user', parts: [{text: 'first'}]},
+          },
+        });
+        await firstEntered;
+
+        let req2Settled = false;
+        const req2 = sendRawRequest(coldServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'coldApp',
+            userId: 'u1',
+            sessionId: 'coldSession',
+            newMessage: {role: 'user', parts: [{text: 'second'}]},
+          },
+        }).then((res) => {
+          req2Settled = true;
+          return res;
+        });
+
+        await secondAgentLoaded;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(req2Settled).toBe(false);
+        expect(loadCalls).toBe(1);
+
+        releaseGate();
+        const [res1, res2] = await Promise.all([req1, req2]);
+
+        expect(res1.status).toBe(200);
+        expect(res2.status).toBe(200);
+        expect(loadCalls).toBe(1);
+        expect(runAsyncSpy.mock.contexts).toHaveLength(2);
+        expect(runAsyncSpy.mock.contexts[0]).toBe(runAsyncSpy.mock.contexts[1]);
+        // Each /run turn closes its toolset once (2 total, 0 retired runners).
+        expect(toolset.closeCalls).toBe(2);
+        expect(closeSpy).toHaveBeenCalledTimes(2);
+        expect(closeSpy.mock.contexts).toEqual([
+          runAsyncSpy.mock.contexts[0],
+          runAsyncSpy.mock.contexts[0],
+        ]);
+
+        await coldServer.stop();
+        expect(toolset.closeCalls).toBe(3);
+        expect(closeSpy).toHaveBeenCalledTimes(3);
+      } finally {
+        releaseGate();
+        await coldServer.stop();
+      }
+    });
+
+    it('serializes reload runner creation so concurrent requests never receive a stale runner', async () => {
+      const toolset = new CountingToolset();
+      const reloadLoader = new MapAgentLoader(
+        new Map<string, adk.RunnableRoot | App>([
+          ['reloadRaceApp', new ReplyAgent('reloadRaceAgent', 'ok', [toolset])],
+        ]),
+      );
+      const reloadSessionService = new InMemorySessionService();
+      let loadCalls = 0;
+      let notifyReloadEntered = () => {};
+      const reloadEntered = new Promise<void>((resolve) => {
+        notifyReloadEntered = resolve;
+      });
+      let releaseReloadGate = () => {};
+      const reloadGate = new Promise<void>((resolve) => {
+        releaseReloadGate = resolve;
+      });
+
+      loadExtraPluginsHook.current = async (actual, ...args) => {
+        loadCalls += 1;
+        if (loadCalls === 2) {
+          notifyReloadEntered();
+          await reloadGate;
+        }
+        return actual(...args);
+      };
+
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      const getAgentFileOriginal = reloadLoader.getAgentFile.bind(reloadLoader);
+      let agentLoadCount = 0;
+      let notifyThirdAgentLoaded = () => {};
+      const thirdAgentLoaded = new Promise<void>((resolve) => {
+        notifyThirdAgentLoaded = resolve;
+      });
+      vi.spyOn(reloadLoader, 'getAgentFile').mockImplementation(
+        async (name) => {
+          const handle = await getAgentFileOriginal(name);
+          const origLoad = handle.load.bind(handle);
+          return {
+            ...handle,
+            load: async () => {
+              const loaded = await origLoad();
+              agentLoadCount += 1;
+              if (agentLoadCount === 3) {
+                notifyThirdAgentLoaded();
+              }
+              return loaded;
+            },
+          };
+        },
+      );
+
+      const reloadServer = new AdkApiServer({
+        agentLoader: reloadLoader,
+        sessionService: reloadSessionService,
+        extraPlugins: [new RecordingPlugin('reloadPlugin', [])],
+      });
+      await reloadServer.start();
+      try {
+        await reloadSessionService.createSession({
+          appName: 'reloadRaceApp',
+          userId: 'u1',
+          sessionId: 'reloadSession',
+        });
+
+        const warmRes = await sendRawRequest(reloadServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'reloadRaceApp',
+            userId: 'u1',
+            sessionId: 'reloadSession',
+            newMessage: {role: 'user', parts: [{text: 'warm'}]},
+          },
+        });
+        expect(warmRes.status).toBe(200);
+        expect(toolset.closeCalls).toBe(1);
+        const staleRunner = runAsyncSpy.mock.contexts[0];
+
+        reloadServer.runnersToClean.add('reloadRaceApp');
+        const reloadReq1 = sendRawRequest(reloadServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'reloadRaceApp',
+            userId: 'u1',
+            sessionId: 'reloadSession',
+            newMessage: {role: 'user', parts: [{text: 'reload 1'}]},
+          },
+        });
+        await reloadEntered;
+        // runnersToClean was already deleted by reloadReq1 before awaiting loadExtraPlugins.
+        expect(reloadServer.runnersToClean.has('reloadRaceApp')).toBe(false);
+
+        let req2Settled = false;
+        const reloadReq2 = sendRawRequest(reloadServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'reloadRaceApp',
+            userId: 'u1',
+            sessionId: 'reloadSession',
+            newMessage: {role: 'user', parts: [{text: 'reload 2'}]},
+          },
+        }).then((res) => {
+          req2Settled = true;
+          return res;
+        });
+
+        await thirdAgentLoaded;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(req2Settled).toBe(false);
+
+        releaseReloadGate();
+        const [res1, res2] = await Promise.all([reloadReq1, reloadReq2]);
+
+        expect(res1.status).toBe(200);
+        expect(res2.status).toBe(200);
+        expect(loadCalls).toBe(2);
+        expect(runAsyncSpy.mock.contexts).toHaveLength(3);
+        const reloadedRunner1 = runAsyncSpy.mock.contexts[1];
+        const reloadedRunner2 = runAsyncSpy.mock.contexts[2];
+        expect(reloadedRunner1).not.toBe(staleRunner);
+        expect(reloadedRunner2).toBe(reloadedRunner1);
+        // Warm turn (1) + retiring staleRunner (+1) + two reloaded turns (+2) = 4.
+        expect(toolset.closeCalls).toBe(4);
+      } finally {
+        releaseReloadGate();
+        await reloadServer.stop();
+      }
+    });
+
+    it('serves concurrent cache hits immediately without waiting for retired runner cleanup', async () => {
+      let blockClose = false;
+      let notifyRetireCloseStarted = () => {};
+      const retireCloseStarted = new Promise<void>((resolve) => {
+        notifyRetireCloseStarted = resolve;
+      });
+      let releaseRetireClose = () => {};
+      const retireCloseGate = new Promise<void>((resolve) => {
+        releaseRetireClose = resolve;
+      });
+
+      class BlockingRetireToolset extends BaseToolset {
+        override async getTools(): Promise<adk.BaseTool[]> {
+          return [];
+        }
+
+        override async close(): Promise<void> {
+          if (blockClose) {
+            notifyRetireCloseStarted();
+            await retireCloseGate;
+          }
+        }
+      }
+
+      let activeAgent = new ReplyAgent('slowRetireAgent', 'warm-ok', [
+        new BlockingRetireToolset(),
+      ]);
+      const slowRetireLoader = new MapAgentLoader(new Map());
+      vi.spyOn(slowRetireLoader, 'listAgents').mockResolvedValue([
+        'slowRetireApp',
+      ]);
+      vi.spyOn(slowRetireLoader, 'getAgentFile').mockImplementation(
+        async () => ({
+          async load() {
+            return activeAgent;
+          },
+          retain() {
+            return {async [Symbol.asyncDispose]() {}};
+          },
+          async [Symbol.asyncDispose]() {},
+        }),
+      );
+
+      const slowSessionService = new InMemorySessionService();
+      const runAsyncSpy = vi.spyOn(Runner.prototype, 'runAsync');
+      const slowServer = new AdkApiServer({
+        agentLoader: slowRetireLoader,
+        sessionService: slowSessionService,
+      });
+      await slowServer.start();
+      try {
+        await slowSessionService.createSession({
+          appName: 'slowRetireApp',
+          userId: 'u1',
+          sessionId: 'slowRetireSession',
+        });
+
+        const warmRes = await sendRawRequest(slowServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'slowRetireApp',
+            userId: 'u1',
+            sessionId: 'slowRetireSession',
+            newMessage: {role: 'user', parts: [{text: 'warm'}]},
+          },
+        });
+        expect(warmRes.status).toBe(200);
+
+        blockClose = true;
+        activeAgent = new ReplyAgent('slowRetireAgent', 'reloaded-ok');
+
+        let req1Settled = false;
+        const req1 = sendRawRequest(slowServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'slowRetireApp',
+            userId: 'u1',
+            sessionId: 'slowRetireSession',
+            newMessage: {role: 'user', parts: [{text: 'reload 1'}]},
+          },
+        }).then((res) => {
+          req1Settled = true;
+          return res;
+        });
+
+        await retireCloseStarted;
+
+        const res2 = await sendRawRequest(slowServer.url, {
+          method: 'POST',
+          rawPath: '/run',
+          body: {
+            appName: 'slowRetireApp',
+            userId: 'u1',
+            sessionId: 'slowRetireSession',
+            newMessage: {role: 'user', parts: [{text: 'concurrent hit'}]},
+          },
+        });
+        expect(res2.status).toBe(200);
+        expect(req1Settled).toBe(false);
+
+        releaseRetireClose();
+        const res1 = await req1;
+        expect(res1.status).toBe(200);
+        expect(runAsyncSpy.mock.contexts).toHaveLength(3);
+        expect(runAsyncSpy.mock.contexts[1]).toBe(runAsyncSpy.mock.contexts[2]);
+      } finally {
+        releaseRetireClose();
+        await slowServer.stop();
+      }
     });
   });
 });

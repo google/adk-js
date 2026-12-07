@@ -15,6 +15,7 @@ import {
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
+  BasePlugin,
   BaseSessionService,
   bearerTokenAuthenticator,
   closeRunners,
@@ -83,8 +84,10 @@ export type {AddSessionToEvalSetRequest, RunEvalRequest, RunEvalResult};
 import {AgentChangeEventHandler} from '../utils/agent_change_handler.js';
 import {AgentFileOptions, AgentLoader} from '../utils/agent_loader.js';
 import type {BaseAgentLoader} from '../utils/base_agent_loader.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {formatHeaderForLog} from '../utils/log_utils.js';
 import {AdkLogger} from '../utils/logger.js';
+import {loadExtraPlugins} from '../utils/plugin_loader.js';
 import {SharedValue} from '../utils/shared_value.js';
 import {
   ApiServerSpanExporter,
@@ -176,6 +179,15 @@ export interface ApiCreateSessionRequest {
 }
 
 /**
+ * Request body for `PATCH /apps/:appName/users/:userId/memory` to ingest a
+ * session into memory.
+ */
+export interface UpdateMemoryRequest {
+  /** The ID of the session to add to memory. */
+  sessionId: string;
+}
+
+/**
  * Configuration options for {@link AdkApiServer}.
  */
 export interface ServerOptions {
@@ -256,31 +268,22 @@ export interface ServerOptions {
    */
   a2aAuthToken?: string;
   reloadAgents?: boolean;
+  /**
+   * Extra plugins to attach to every agent {@link Runner} created by this
+   * server. Accepts pre-instantiated {@link BasePlugin} objects or module
+   * specifiers (`<moduleSpecifier>#<exportName>` or `<moduleSpecifier>`).
+   */
+  extraPlugins?: ReadonlyArray<string | BasePlugin>;
   registerProcessors?: (tracerProvider: TracerProvider) => void;
 }
 
-/**
- * Returns a readable message for a thrown value. Reads a string `message`
- * property when present, so plain error objects do not print as
- * "[object Object]".
- */
-function getErrorMessage(e: unknown): string {
-  if (
-    typeof e === 'object' &&
-    e !== null &&
-    'message' in e &&
-    typeof e.message === 'string'
-  ) {
-    return e.message;
+function resolveDirectoryBase(dir?: string): string {
+  const target = dir ?? process.cwd();
+  const resolved = path.resolve(target);
+  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    return path.dirname(resolved);
   }
-  if (typeof e === 'string') {
-    return e;
-  }
-  try {
-    return JSON.stringify(e) ?? String(e);
-  } catch {
-    return String(e);
-  }
+  return resolved;
 }
 
 /**
@@ -338,6 +341,7 @@ export class AdkApiServer {
    * aliases `Object.prototype` on write.
    */
   private readonly runnerCache: Record<string, Runner> = Object.create(null);
+  private readonly runnerLocks = new Map<string, Promise<void>>();
   private readonly retiredRunners = new Set<Runner>();
   private readonly activeRunCounts = new Map<Runner, number>();
   private readonly closingRetiredRunners = new Set<Promise<void>>();
@@ -371,6 +375,7 @@ export class AdkApiServer {
   private memoryExporter: InMemoryExporter;
   private readonly logger: Logger;
   private readonly a2a: boolean;
+  private readonly extraPlugins: Array<string | BasePlugin>;
   private requestHooks?: AgentRuntimeRequestHooks;
 
   constructor(options: ServerOptions) {
@@ -384,12 +389,7 @@ export class AdkApiServer {
       options.artifactService ?? new InMemoryArtifactService();
     this.credentialService =
       options.credentialService ?? new InMemoryCredentialService();
-    const configuredAgentsDir = options.agentsDir ?? process.cwd();
-    const evalBaseDir =
-      fs.existsSync(configuredAgentsDir) &&
-      fs.statSync(configuredAgentsDir).isFile()
-        ? path.dirname(path.resolve(configuredAgentsDir))
-        : path.resolve(configuredAgentsDir);
+    const evalBaseDir = resolveDirectoryBase(options.agentsDir);
     this.evalSetsManager =
       options.evalSetsManager ?? new LocalEvalSetsManager(evalBaseDir);
     this.evalSetResultsManager =
@@ -397,6 +397,7 @@ export class AdkApiServer {
       new LocalEvalSetResultsManager(evalBaseDir);
     this.ownsAgentLoader = options.agentLoader === undefined;
     this.reloadAgents = options.reloadAgents ?? false;
+    this.extraPlugins = options.extraPlugins ? [...options.extraPlugins] : [];
     this.agentLoader =
       options.agentLoader ??
       new AgentLoader(
@@ -1576,6 +1577,40 @@ export class AdkApiServer {
             return;
           }
           const error = `Failed to delete artifact: ${e}`;
+
+          res.status(500).json({error});
+          this.logger.error(error);
+        }
+      },
+    );
+
+    // ------------------------ Memory related endpoints -----------------------
+    app.patch(
+      '/apps/:appName/users/:userId/memory',
+      async (req: Request, res: Response) => {
+        try {
+          const appName = req.params['appName'];
+          const userId = req.params['userId'];
+          const {sessionId} = parseUpdateMemoryRequest(req.body);
+
+          const session = await this.sessionService.getSession({
+            appName,
+            userId,
+            sessionId,
+          });
+          if (!session) {
+            res.status(404).json({error: `Session not found: ${sessionId}`});
+            return;
+          }
+
+          await this.memoryService.addSessionToMemory(session);
+          res.status(200).json({});
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          const error = `Failed to add session to memory: ${getErrorMessage(e)}`;
 
           res.status(500).json({error});
           this.logger.error(error);
@@ -3324,6 +3359,9 @@ export class AdkApiServer {
   async stop(): Promise<void> {
     this.agentChangeWatcher?.close();
     this.agentChangeWatcher = undefined;
+    if (this.runnerLocks.size > 0) {
+      await Promise.allSettled([...this.runnerLocks.values()]);
+    }
     const runners = [
       ...Object.values(this.runnerCache),
       ...this.retiredRunners,
@@ -3439,30 +3477,76 @@ export class AdkApiServer {
     await closePromise;
   }
 
+  private resolvePluginBaseDir(): string {
+    return resolveDirectoryBase(this.agentsDir);
+  }
+
+  private async withRunnerLock<T>(
+    appName: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.runnerLocks.get(appName) ?? Promise.resolve();
+    let release: () => void = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.runnerLocks.set(appName, current);
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      if (this.runnerLocks.get(appName) === current) {
+        this.runnerLocks.delete(appName);
+      }
+      release();
+    }
+  }
+
   private async getRunner(
     agentOrApp: RunnableRoot | App,
     appName: string,
   ): Promise<Runner> {
-    const isAppInstance = isApp(agentOrApp);
-    const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
-    const shouldClean = this.runnersToClean.delete(appName);
-    const previousRunner = this.runnerCache[appName];
-    if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
-      this.runnerCache[appName] = new Runner({
-        app: isAppInstance ? agentOrApp : undefined,
-        appName,
-        agent,
-        memoryService: this.memoryService,
-        sessionService: this.sessionService,
-        artifactService: this.artifactService,
-        credentialService: this.credentialService,
-      });
-      if (previousRunner) {
-        await this.retireRunner(previousRunner);
+    let retirePromise: Promise<void> | undefined;
+    const runner = await this.withRunnerLock(appName, async () => {
+      const isAppInstance = isApp(agentOrApp);
+      const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
+      const shouldClean = this.runnersToClean.delete(appName);
+      const previousRunner = this.runnerCache[appName];
+      if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
+        const appPlugins = isAppInstance ? (agentOrApp.plugins ?? []) : [];
+        const extraPluginInstances =
+          this.extraPlugins.length > 0
+            ? await loadExtraPlugins(this.extraPlugins, {
+                baseDir: this.resolvePluginBaseDir(),
+                logger: this.logger,
+                existingPluginNames: appPlugins.map((plugin) => plugin.name),
+              })
+            : [];
+        this.runnerCache[appName] = new Runner({
+          app: isAppInstance ? agentOrApp : undefined,
+          appName,
+          agent,
+          ...(extraPluginInstances.length > 0
+            ? {plugins: extraPluginInstances}
+            : {}),
+          memoryService: this.memoryService,
+          sessionService: this.sessionService,
+          artifactService: this.artifactService,
+          credentialService: this.credentialService,
+        });
+        if (previousRunner) {
+          // Start retiring before releasing the lock so stop() tracks it, then
+          // await outside so concurrent cache hits do not wait on cleanup.
+          retirePromise = this.retireRunner(previousRunner);
+        }
       }
-    }
 
-    return this.runnerCache[appName];
+      return this.runnerCache[appName];
+    });
+    if (retirePromise) {
+      await retirePromise;
+    }
+    return runner;
   }
 
   private async listEvalSetIds(appName: string): Promise<string[]> {
@@ -3645,6 +3729,29 @@ function parseEvalSetIdFromCreateBody(rawBody: unknown): string {
   }
   const rawEvalSetId = rawEvalSet['evalSetId'] ?? rawEvalSet['eval_set_id'];
   return assertPathSegmentParam(rawEvalSetId, 'evalSetId');
+}
+
+/**
+ * Validates and normalizes an incoming `PATCH .../memory` request body into
+ * an {@link UpdateMemoryRequest}, accepting `sessionId` or `session_id` at the
+ * JSON wire boundary.
+ */
+function parseUpdateMemoryRequest(rawBody: unknown): UpdateMemoryRequest {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError('Update memory request is invalid.');
+  }
+  const rawSessionId =
+    Object.hasOwn(rawBody, 'sessionId') && rawBody['sessionId'] !== undefined
+      ? rawBody['sessionId']
+      : Object.hasOwn(rawBody, 'session_id')
+        ? rawBody['session_id']
+        : undefined;
+  if (rawSessionId === undefined || rawSessionId === null) {
+    throw new InputValidationError('Update memory request is invalid.');
+  }
+  return {
+    sessionId: assertPathSegmentParam(rawSessionId, 'sessionId'),
+  };
 }
 
 /**
