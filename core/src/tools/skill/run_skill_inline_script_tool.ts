@@ -12,6 +12,7 @@ import {describeValueType} from '../../utils/error_utils.js';
 import {experimental} from '../../utils/experimental.js';
 import {materializeFiles} from '../../utils/file_utils.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
+import {safeFormatError} from './log_utils.js';
 import {SkillToolset} from './skill_toolset.js';
 
 /**
@@ -182,7 +183,7 @@ export class RunSkillInlineScriptTool extends BaseTool {
       return {...result, outputDirectory: outputDir};
     } catch (e: unknown) {
       return {
-        error: `Failed to execute inline script: ${(e as Error).message}`,
+        error: `Failed to execute inline script: ${safeFormatError(e)}`,
         errorCode: RunSkillInlineScriptErrorCode.EXECUTION_ERROR,
       };
     }
