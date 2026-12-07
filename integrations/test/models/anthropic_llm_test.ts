@@ -7,6 +7,7 @@
 import type {Anthropic} from '@anthropic-ai/sdk';
 import {
   BaseLlm,
+  type ContextCacheConfig,
   FunctionTool,
   LLMRegistry,
   type LlmRequest,
@@ -4075,6 +4076,458 @@ describe('AnthropicLlm', () => {
         thoughtsTokenCount: 30,
         totalTokenCount: 60,
       });
+    });
+  });
+
+  describe('prompt caching breakpoints', () => {
+    const ephemeralDefault: Anthropic.CacheControlEphemeral = {
+      type: 'ephemeral',
+    };
+
+    function createCacheTestRequest(
+      options: {
+        cacheConfig?: ContextCacheConfig | undefined;
+        contents?: LlmRequest['contents'];
+        systemInstruction?: string | undefined;
+        includeTools?: boolean;
+        cacheableContentsTokenCount?: number;
+      } = {},
+    ): LlmRequest {
+      const cacheConfig = Object.hasOwn(options, 'cacheConfig')
+        ? options.cacheConfig
+        : {};
+      const systemInstruction = Object.hasOwn(options, 'systemInstruction')
+        ? options.systemInstruction
+        : 'You are a helpful assistant';
+      const includeTools = options.includeTools ?? true;
+      return {
+        model: 'claude-sonnet-5-5',
+        contents: options.contents ?? [
+          {role: 'user', parts: [{text: 'Cache this'}]},
+          {role: 'model', parts: [{text: 'Sure'}]},
+          {role: 'user', parts: [{text: 'And this'}]},
+        ],
+        config: {
+          ...(systemInstruction !== undefined ? {systemInstruction} : {}),
+          ...(includeTools
+            ? {
+                tools: [
+                  {
+                    functionDeclarations: [
+                      {name: 'firstTool', description: 'First tool'},
+                      {name: 'secondTool', description: 'Second tool'},
+                    ],
+                  },
+                ],
+              }
+            : {}),
+        },
+        toolsDict: {},
+        liveConnectConfig: {},
+        ...(cacheConfig !== undefined ? {cacheConfig} : {}),
+        ...(options.cacheableContentsTokenCount !== undefined
+          ? {cacheableContentsTokenCount: options.cacheableContentsTokenCount}
+          : {}),
+      };
+    }
+
+    async function sendAndCaptureParams({
+      llm = new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+      llmRequest,
+      stream = false,
+    }: {
+      llm?: AnthropicLlm;
+      llmRequest: LlmRequest;
+      stream?: boolean;
+    }): Promise<Anthropic.MessageCreateParams> {
+      mockMessagesCreate.mockReset();
+      if (stream) {
+        mockMessagesCreate.mockResolvedValueOnce(
+          createMockStream([
+            createMessageStartEvent({model: llm.model}),
+            {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {type: 'text', text: '', citations: null},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'Ok'},
+            },
+            {type: 'content_block_stop', index: 0},
+            createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 2}),
+            {type: 'message_stop'},
+          ]),
+        );
+      } else {
+        mockMessagesCreate.mockResolvedValueOnce(
+          createSampleAnthropicMessage({model: llm.model}),
+        );
+      }
+
+      for await (const _response of llm.generateContentAsync(
+        llmRequest,
+        stream,
+      )) {
+        // Consume all yielded responses.
+      }
+
+      expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
+      const sentParams = mockMessagesCreate.mock.calls[0]?.[0];
+      expect(sentParams).toBeDefined();
+      return sentParams;
+    }
+
+    function collectBreakpoints(
+      params: Anthropic.MessageCreateParams,
+    ): Record<string, Anthropic.CacheControlEphemeral | null> {
+      const found: Record<string, Anthropic.CacheControlEphemeral | null> = {};
+      if (Array.isArray(params.system)) {
+        params.system.forEach((block, index) => {
+          if (block.cache_control !== undefined) {
+            found[`system[${index}]`] = block.cache_control;
+          }
+        });
+      }
+      if (Array.isArray(params.tools)) {
+        params.tools.forEach((tool, index) => {
+          if ('cache_control' in tool && tool.cache_control !== undefined) {
+            found[`tools[${index}]`] = tool.cache_control;
+          }
+        });
+      }
+      params.messages.forEach((message, messageIndex) => {
+        if (!Array.isArray(message.content)) {
+          return;
+        }
+        message.content.forEach((block, blockIndex) => {
+          if ('cache_control' in block && block.cache_control !== undefined) {
+            found[`messages[${messageIndex}][${blockIndex}]`] =
+              block.cache_control;
+          }
+        });
+      });
+      return found;
+    }
+
+    beforeEach(() => {
+      mockMessagesCreate.mockReset();
+      mockAnthropicCtor.mockClear();
+      mockAnthropicVertexCtor.mockClear();
+      mockImportState.shouldFailImport = false;
+      mockAnthropicSdkState.shouldFailImport = false;
+      mockAnthropicSdkState.ctorError = undefined;
+      mockAnthropicSdkState.credentials = undefined;
+      mockAnthropicSdkState.authStateFactory = undefined;
+      vi.stubEnv('ANTHROPIC_API_KEY', 'placeholder-not-a-real-key');
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'test-gcp-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-east5');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('sends no cache_control and keeps system as a plain string when cacheConfig is unset', async () => {
+      const sentParams = await sendAndCaptureParams({
+        llmRequest: createCacheTestRequest({cacheConfig: undefined}),
+      });
+
+      expect(sentParams.system).toBe('You are a helpful assistant');
+      expect(collectBreakpoints(sentParams)).toEqual({});
+    });
+
+    it('marks the last tool, system block, and last cacheable message block when cacheConfig is set', async () => {
+      const sentParams = await sendAndCaptureParams({
+        llmRequest: createCacheTestRequest(),
+      });
+
+      expect(sentParams.system).toEqual([
+        {
+          type: 'text',
+          text: 'You are a helpful assistant',
+          cache_control: ephemeralDefault,
+        },
+      ]);
+      expect(collectBreakpoints(sentParams)).toEqual({
+        'system[0]': ephemeralDefault,
+        'tools[1]': ephemeralDefault,
+        'messages[2][0]': ephemeralDefault,
+      });
+    });
+
+    it.each([
+      {label: 'AnthropicLlm non-streaming', useClaude: false, stream: false},
+      {label: 'AnthropicLlm streaming', useClaude: false, stream: true},
+      {label: 'Claude non-streaming', useClaude: true, stream: false},
+      {label: 'Claude streaming', useClaude: true, stream: true},
+    ])(
+      'applies identical cache breakpoints for $label',
+      async ({useClaude, stream}) => {
+        const llm = useClaude
+          ? new Claude({model: 'claude-sonnet-4-6@default'})
+          : new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        const sentParams = await sendAndCaptureParams({
+          llm,
+          llmRequest: createCacheTestRequest(),
+          stream,
+        });
+
+        expect(sentParams.stream).toBe(stream ? true : undefined);
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': ephemeralDefault,
+          'tools[1]': ephemeralDefault,
+          'messages[2][0]': ephemeralDefault,
+        });
+      },
+    );
+
+    it.each([undefined, ''])(
+      'leaves system undefined when systemInstruction is %j and still marks tools and messages',
+      async (systemInstruction) => {
+        const sentParams = await sendAndCaptureParams({
+          llmRequest: createCacheTestRequest({systemInstruction}),
+        });
+
+        expect(sentParams.system).toBeUndefined();
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'tools[1]': ephemeralDefault,
+          'messages[2][0]': ephemeralDefault,
+        });
+      },
+    );
+
+    it('marks system and messages when tools are absent', async () => {
+      const sentParams = await sendAndCaptureParams({
+        llmRequest: createCacheTestRequest({includeTools: false}),
+      });
+
+      expect(sentParams.tools).toBeUndefined();
+      expect(collectBreakpoints(sentParams)).toEqual({
+        'system[0]': ephemeralDefault,
+        'messages[2][0]': ephemeralDefault,
+      });
+    });
+
+    it('does not throw on empty contents and still marks tools and system', async () => {
+      const sentParams = await sendAndCaptureParams({
+        llmRequest: createCacheTestRequest({contents: []}),
+      });
+
+      expect(sentParams.messages).toEqual([]);
+      expect(collectBreakpoints(sentParams)).toEqual({
+        'system[0]': ephemeralDefault,
+        'tools[1]': ephemeralDefault,
+      });
+    });
+
+    it.each<{
+      ttlSeconds: number;
+      expected: Anthropic.CacheControlEphemeral;
+      expectTtlKey: boolean;
+    }>([
+      {ttlSeconds: 300, expected: {type: 'ephemeral'}, expectTtlKey: false},
+      {ttlSeconds: 1800, expected: {type: 'ephemeral'}, expectTtlKey: false},
+      {ttlSeconds: 3599, expected: {type: 'ephemeral'}, expectTtlKey: false},
+      {
+        ttlSeconds: 3600,
+        expected: {type: 'ephemeral', ttl: '1h'},
+        expectTtlKey: true,
+      },
+      {
+        ttlSeconds: 7200,
+        expected: {type: 'ephemeral', ttl: '1h'},
+        expectTtlKey: true,
+      },
+      {
+        ttlSeconds: 86400,
+        expected: {type: 'ephemeral', ttl: '1h'},
+        expectTtlKey: true,
+      },
+    ])(
+      'maps ttlSeconds=$ttlSeconds onto expected cache_control',
+      async ({ttlSeconds, expected, expectTtlKey}) => {
+        const sentParams = await sendAndCaptureParams({
+          llmRequest: createCacheTestRequest({cacheConfig: {ttlSeconds}}),
+        });
+
+        expect(Array.isArray(sentParams.system)).toBe(true);
+        const systemCacheControl = Array.isArray(sentParams.system)
+          ? sentParams.system[0]?.cache_control
+          : undefined;
+        expect(systemCacheControl).toEqual(expected);
+        expect(systemCacheControl != null && 'ttl' in systemCacheControl).toBe(
+          expectTtlKey,
+        );
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': expected,
+          'tools[1]': expected,
+          'messages[2][0]': expected,
+        });
+      },
+    );
+
+    it.each([
+      {
+        label: 'thinking',
+        trailingPart: {
+          text: 'reasoning',
+          thought: true,
+          thoughtSignature: 'sig-1',
+        },
+        expectedBlockType: 'thinking',
+      },
+      {
+        label: 'redacted_thinking',
+        trailingPart: {thought: true, thoughtSignature: 'opaque-sig'},
+        expectedBlockType: 'redacted_thinking',
+      },
+    ])(
+      'skips a trailing $label block within a turn and marks the preceding block',
+      async ({trailingPart, expectedBlockType}) => {
+        const sentParams = await sendAndCaptureParams({
+          llmRequest: createCacheTestRequest({
+            contents: [
+              {role: 'user', parts: [{text: 'Question'}]},
+              {role: 'model', parts: [{text: 'Answer'}, trailingPart]},
+            ],
+          }),
+        });
+
+        const assistantContent = sentParams.messages[1]?.content;
+        expect(Array.isArray(assistantContent)).toBe(true);
+        if (Array.isArray(assistantContent)) {
+          expect(assistantContent[1]?.type).toBe(expectedBlockType);
+          expect('cache_control' in assistantContent[1]).toBe(false);
+        }
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': ephemeralDefault,
+          'tools[1]': ephemeralDefault,
+          'messages[1][0]': ephemeralDefault,
+        });
+      },
+    );
+
+    it.each([
+      {
+        label: 'thinking-only turn',
+        reasoningPart: {
+          text: 'internal reasoning',
+          thought: true,
+          thoughtSignature: 'sig-2',
+        },
+      },
+      {
+        label: 'redacted_thinking-only turn',
+        reasoningPart: {thought: true, thoughtSignature: 'opaque-sig-2'},
+      },
+    ])(
+      'skips a trailing $label and marks the previous turn',
+      async ({reasoningPart}) => {
+        const sentParams = await sendAndCaptureParams({
+          llmRequest: createCacheTestRequest({
+            contents: [
+              {role: 'user', parts: [{text: 'Question'}]},
+              {role: 'model', parts: [reasoningPart]},
+            ],
+          }),
+        });
+
+        expect(sentParams.messages).toHaveLength(2);
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': ephemeralDefault,
+          'tools[1]': ephemeralDefault,
+          'messages[0][0]': ephemeralDefault,
+        });
+      },
+    );
+
+    it('skips turns dropped because all parts were unsupported or empty', async () => {
+      const sentParams = await sendAndCaptureParams({
+        llmRequest: createCacheTestRequest({
+          contents: [
+            {role: 'user', parts: [{text: 'Question'}]},
+            {
+              role: 'model',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'image/png',
+                    data: 'aGVsbG8=',
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      });
+
+      expect(sentParams.messages.map((message) => message.role)).toEqual([
+        'user',
+      ]);
+      expect(collectBreakpoints(sentParams)).toEqual({
+        'system[0]': ephemeralDefault,
+        'tools[1]': ephemeralDefault,
+        'messages[0][0]': ephemeralDefault,
+      });
+    });
+
+    it('marks breakpoints on the first turn when cacheableContentsTokenCount is undefined', async () => {
+      const request = createCacheTestRequest({
+        cacheConfig: {minTokens: 5000},
+      });
+      expect(request.cacheableContentsTokenCount).toBeUndefined();
+
+      const sentParams = await sendAndCaptureParams({llmRequest: request});
+
+      expect(collectBreakpoints(sentParams)).toEqual({
+        'system[0]': ephemeralDefault,
+        'tools[1]': ephemeralDefault,
+        'messages[2][0]': ephemeralDefault,
+      });
+    });
+
+    it.each([0, 4999])(
+      'sends no breakpoints when cacheableContentsTokenCount=%i is below minTokens',
+      async (cacheableContentsTokenCount) => {
+        const sentParams = await sendAndCaptureParams({
+          llmRequest: createCacheTestRequest({
+            cacheConfig: {minTokens: 5000},
+            cacheableContentsTokenCount,
+          }),
+        });
+
+        expect(sentParams.system).toBe('You are a helpful assistant');
+        expect(collectBreakpoints(sentParams)).toEqual({});
+      },
+    );
+
+    it.each([5000, 6000])(
+      'sends breakpoints when cacheableContentsTokenCount=%i meets minTokens',
+      async (cacheableContentsTokenCount) => {
+        const sentParams = await sendAndCaptureParams({
+          llmRequest: createCacheTestRequest({
+            cacheConfig: {minTokens: 5000},
+            cacheableContentsTokenCount,
+          }),
+        });
+
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': ephemeralDefault,
+          'tools[1]': ephemeralDefault,
+          'messages[2][0]': ephemeralDefault,
+        });
+      },
+    );
+
+    it('does not mutate the caller LlmRequest when applying cache breakpoints', async () => {
+      const request = createCacheTestRequest({cacheConfig: {ttlSeconds: 3600}});
+      const snapshot = structuredClone(request);
+
+      await sendAndCaptureParams({llmRequest: request});
+
+      expect(request).toEqual(snapshot);
     });
   });
 });

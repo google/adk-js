@@ -13,11 +13,13 @@ import {
   type LlmRequest,
   type LlmResponse,
   logger,
+  resolveCacheConfig,
 } from '@google/adk';
 import type {Part, PartialArg} from '@google/genai';
 
 import {
   type AnthropicUsageLike,
+  applyCacheBreakpoints,
   buildAnthropicThinkingParam,
   buildFinalAnthropicResponse,
   collectFunctionDeclarations,
@@ -87,14 +89,28 @@ function buildAnthropicRequestParams({
   defaultMaxTokens,
 }: BuildAnthropicRequestParamsOptions): Anthropic.MessageCreateParamsNonStreaming {
   const sanitizer = new ToolUseIdSanitizer();
-  const messages = (llmRequest.contents ?? [])
+  let messages = (llmRequest.contents ?? [])
     .map((content) => contentToMessageParam(content, sanitizer))
     .filter((message) => message.content.length > 0);
   const functionDeclarations = collectFunctionDeclarations(llmRequest);
-  const tools: Anthropic.Tool[] | undefined =
+  let tools: Anthropic.Tool[] | undefined =
     functionDeclarations.length > 0
       ? functionDeclarations.map(functionDeclarationToToolParam)
       : undefined;
+  const extractedSystem = extractSystemInstructionText(llmRequest);
+  let system: string | Anthropic.TextBlockParam[] | undefined = extractedSystem
+    ? extractedSystem
+    : undefined;
+
+  const cacheConfig = resolveCacheConfig(llmRequest);
+  if (cacheConfig !== undefined) {
+    ({system, messages, tools} = applyCacheBreakpoints({
+      cacheConfig,
+      system,
+      messages,
+      tools,
+    }));
+  }
 
   const toolChoice: Anthropic.ToolChoiceAuto | undefined =
     tools !== undefined && tools.length > 0 ? {type: 'auto'} : undefined;
@@ -102,7 +118,7 @@ function buildAnthropicRequestParams({
 
   return {
     model: llmRequest.model ?? defaultModel,
-    system: extractSystemInstructionText(llmRequest),
+    system,
     messages,
     tools,
     tool_choice: toolChoice,

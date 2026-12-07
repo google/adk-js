@@ -6,18 +6,21 @@
 
 import type {Anthropic} from '@anthropic-ai/sdk';
 import {
+  App,
   type Event,
   FunctionTool,
   InMemoryRunner,
   LlmAgent,
   LLMRegistry,
   RoutedLlm,
+  type RunConfig,
   StreamingMode,
 } from '@google/adk';
 import {AnthropicLlm, Claude} from '@google/adk-integrations';
 import {createUserContent, FinishReason} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod';
+import {getOrCreateTelemetryHarness} from '../../telemetry/telemetry_test_utils.js';
 import {
   createRunner,
   GeminiWithMockResponses,
@@ -1590,5 +1593,641 @@ describe('AnthropicLlm and Claude Integration', () => {
     });
     expect(events[0]?.content).toBeUndefined();
     expect(events[0]?.errorCode).toBeUndefined();
+  });
+
+  it.each([
+    {label: 'non-streaming', streamingMode: StreamingMode.NONE},
+    {label: 'StreamingMode.SSE', streamingMode: StreamingMode.SSE},
+  ])(
+    'applies 1h prompt caching breakpoints and tracks cache creation/read tokens across turns in $label mode',
+    async ({streamingMode}) => {
+      const isStreaming = streamingMode === StreamingMode.SSE;
+      if (isStreaming) {
+        mockMessagesCreate
+          .mockResolvedValueOnce(
+            createMockAnthropicStream([
+              {
+                type: 'message_start',
+                message: createAnthropicMessage({
+                  id: 'msg-cache-sse-1',
+                  model: 'claude-sonnet-5-5',
+                  content: [],
+                  stop_reason: null,
+                  usage: {
+                    input_tokens: 200,
+                    output_tokens: 0,
+                    cache_creation_input_tokens: 1500,
+                    cache_read_input_tokens: 0,
+                    cache_creation: null,
+                    inference_geo: null,
+                    output_tokens_details: null,
+                    server_tool_use: null,
+                    service_tier: null,
+                    speed: null,
+                  },
+                }),
+              },
+              {
+                type: 'content_block_start',
+                index: 0,
+                content_block: {type: 'text', text: '', citations: null},
+              },
+              {
+                type: 'content_block_delta',
+                index: 0,
+                delta: {type: 'text_delta', text: 'Turn 1 '},
+              },
+              {
+                type: 'content_block_delta',
+                index: 0,
+                delta: {type: 'text_delta', text: 'cached.'},
+              },
+              {type: 'content_block_stop', index: 0},
+              {
+                type: 'message_delta',
+                delta: {
+                  container: null,
+                  stop_details: null,
+                  stop_reason: 'end_turn',
+                  stop_sequence: null,
+                },
+                usage: {
+                  input_tokens: null,
+                  output_tokens: 20,
+                  cache_creation_input_tokens: null,
+                  cache_read_input_tokens: null,
+                  output_tokens_details: null,
+                  server_tool_use: null,
+                },
+              },
+              {type: 'message_stop'},
+            ]),
+          )
+          .mockResolvedValueOnce(
+            createMockAnthropicStream([
+              {
+                type: 'message_start',
+                message: createAnthropicMessage({
+                  id: 'msg-cache-sse-2',
+                  model: 'claude-sonnet-5-5',
+                  content: [],
+                  stop_reason: null,
+                  usage: {
+                    input_tokens: 120,
+                    output_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 1500,
+                    cache_creation: null,
+                    inference_geo: null,
+                    output_tokens_details: null,
+                    server_tool_use: null,
+                    service_tier: null,
+                    speed: null,
+                  },
+                }),
+              },
+              {
+                type: 'content_block_start',
+                index: 0,
+                content_block: {type: 'text', text: '', citations: null},
+              },
+              {
+                type: 'content_block_delta',
+                index: 0,
+                delta: {type: 'text_delta', text: 'Turn 2 '},
+              },
+              {
+                type: 'content_block_delta',
+                index: 0,
+                delta: {type: 'text_delta', text: 'hit.'},
+              },
+              {type: 'content_block_stop', index: 0},
+              {
+                type: 'message_delta',
+                delta: {
+                  container: null,
+                  stop_details: null,
+                  stop_reason: 'end_turn',
+                  stop_sequence: null,
+                },
+                usage: {
+                  input_tokens: null,
+                  output_tokens: 25,
+                  cache_creation_input_tokens: null,
+                  cache_read_input_tokens: null,
+                  output_tokens_details: null,
+                  server_tool_use: null,
+                },
+              },
+              {type: 'message_stop'},
+            ]),
+          );
+      } else {
+        mockMessagesCreate
+          .mockResolvedValueOnce(
+            createAnthropicMessage({
+              id: 'msg-cache-1',
+              content: [
+                {type: 'text', text: 'Turn 1 cached.', citations: null},
+              ],
+              usage: {
+                input_tokens: 200,
+                output_tokens: 20,
+                cache_creation_input_tokens: 1500,
+                cache_read_input_tokens: 0,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          )
+          .mockResolvedValueOnce(
+            createAnthropicMessage({
+              id: 'msg-cache-2',
+              content: [{type: 'text', text: 'Turn 2 hit.', citations: null}],
+              usage: {
+                input_tokens: 120,
+                output_tokens: 25,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 1500,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+          );
+      }
+
+      const lookupTool = new FunctionTool({
+        name: 'lookupDoc',
+        description: 'Looks up a document.',
+        parameters: z.object({topic: z.string()}),
+        execute: async ({topic}: {topic: string}) => ({result: topic}),
+      });
+
+      const agent = new LlmAgent({
+        name: 'cachedAgent',
+        model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+        instruction: 'Use cached instructions carefully.',
+        tools: [lookupTool],
+      });
+
+      const app = new App({
+        name: 'cachedApp',
+        rootAgent: agent,
+        contextCacheConfig: {
+          minTokens: 100,
+          ttlSeconds: 3600,
+        },
+      });
+      const runner = new InMemoryRunner({app});
+      const session = await runner.sessionService.createSession({
+        appName: app.name,
+        userId: 'cacheUser',
+      });
+
+      const turn1Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'cacheUser',
+        sessionId: session.id,
+        newMessage: createUserContent('First cached question'),
+        runConfig: {streamingMode},
+      })) {
+        turn1Events.push(event);
+      }
+
+      const turn2Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'cacheUser',
+        sessionId: session.id,
+        newMessage: createUserContent('Second cached question'),
+        runConfig: {streamingMode},
+      })) {
+        turn2Events.push(event);
+      }
+
+      expect(mockMessagesCreate).toHaveBeenCalledTimes(2);
+      const expectedCacheControl = {type: 'ephemeral', ttl: '1h'};
+
+      const turn1Request = mockMessagesCreate.mock.calls[0]?.[0];
+      expect(turn1Request?.system).toEqual([
+        {
+          type: 'text',
+          text: expect.stringContaining('Use cached instructions carefully.'),
+          cache_control: expectedCacheControl,
+        },
+      ]);
+      expect(turn1Request?.tools?.at(-1)).toMatchObject({
+        name: 'lookupDoc',
+        cache_control: expectedCacheControl,
+      });
+      expect(turn1Request?.messages).toEqual([
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'First cached question',
+              cache_control: expectedCacheControl,
+            },
+          ],
+        },
+      ]);
+
+      const turn2Request = mockMessagesCreate.mock.calls[1]?.[0];
+      expect(turn2Request?.system).toEqual([
+        {
+          type: 'text',
+          text: expect.stringContaining('Use cached instructions carefully.'),
+          cache_control: expectedCacheControl,
+        },
+      ]);
+      expect(turn2Request?.tools?.at(-1)).toMatchObject({
+        name: 'lookupDoc',
+        cache_control: expectedCacheControl,
+      });
+      expect(turn2Request?.messages).toEqual([
+        {
+          role: 'user',
+          content: [{type: 'text', text: 'First cached question'}],
+        },
+        {
+          role: 'assistant',
+          content: [{type: 'text', text: 'Turn 1 cached.'}],
+        },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Second cached question',
+              cache_control: expectedCacheControl,
+            },
+          ],
+        },
+      ]);
+
+      const storedSession = await runner.sessionService.getSession({
+        appName: app.name,
+        userId: 'cacheUser',
+        sessionId: session.id,
+      });
+      const agentEvents = (storedSession?.events ?? []).filter(
+        (event) => event.author === 'cachedAgent',
+      );
+      expect(agentEvents).toHaveLength(2);
+      expect(agentEvents[0]).toMatchObject({
+        cacheCreationTokenCount: 1500,
+        usageMetadata: {
+          promptTokenCount: 1700,
+          cachedContentTokenCount: 0,
+          candidatesTokenCount: 20,
+          totalTokenCount: 1720,
+        },
+      });
+      expect(agentEvents[1]).toMatchObject({
+        cacheCreationTokenCount: 0,
+        usageMetadata: {
+          promptTokenCount: 1620,
+          cachedContentTokenCount: 1500,
+          candidatesTokenCount: 25,
+          totalTokenCount: 1645,
+        },
+      });
+
+      expect(turn1Events.at(-1)?.cacheCreationTokenCount).toBe(1500);
+      expect(turn2Events.at(-1)?.usageMetadata?.cachedContentTokenCount).toBe(
+        1500,
+      );
+    },
+  );
+
+  it('omits breakpoints on turn 2 when turn 1 promptTokenCount falls below minTokens', async () => {
+    mockMessagesCreate
+      .mockResolvedValueOnce(
+        createAnthropicMessage({
+          id: 'msg-small-1',
+          content: [{type: 'text', text: 'Short reply.', citations: null}],
+          usage: {
+            input_tokens: 50,
+            output_tokens: 5,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        createAnthropicMessage({
+          id: 'msg-small-2',
+          content: [
+            {type: 'text', text: 'Second short reply.', citations: null},
+          ],
+          usage: {
+            input_tokens: 75,
+            output_tokens: 6,
+            cache_creation_input_tokens: null,
+            cache_read_input_tokens: null,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+      );
+
+    const smallTool = new FunctionTool({
+      name: 'ping',
+      description: 'Returns pong.',
+      parameters: z.object({}),
+      execute: async () => ({result: 'pong'}),
+    });
+    const agent = new LlmAgent({
+      name: 'minTokensAgent',
+      model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+      instruction: 'Be brief.',
+      tools: [smallTool],
+    });
+    const app = new App({
+      name: 'minTokensApp',
+      rootAgent: agent,
+      contextCacheConfig: {minTokens: 10000, ttlSeconds: 300},
+    });
+    const runner = new InMemoryRunner({app});
+    const session = await runner.sessionService.createSession({
+      appName: app.name,
+      userId: 'smallPromptUser',
+    });
+
+    for await (const _event of runner.runAsync({
+      userId: 'smallPromptUser',
+      sessionId: session.id,
+      newMessage: createUserContent('Hi'),
+    })) {
+      // Drain turn 1.
+    }
+
+    for await (const _event of runner.runAsync({
+      userId: 'smallPromptUser',
+      sessionId: session.id,
+      newMessage: createUserContent('Again'),
+    })) {
+      // Drain turn 2.
+    }
+
+    expect(mockMessagesCreate).toHaveBeenCalledTimes(2);
+    const turn1Request = mockMessagesCreate.mock.calls[0]?.[0];
+    expect(Array.isArray(turn1Request?.system)).toBe(true);
+    expect(turn1Request?.tools?.[0]).toMatchObject({
+      cache_control: {type: 'ephemeral'},
+    });
+
+    const turn2Request = mockMessagesCreate.mock.calls[1]?.[0];
+    expect(typeof turn2Request?.system).toBe('string');
+    expect(turn2Request?.tools?.[0]).not.toHaveProperty('cache_control');
+    for (const message of turn2Request?.messages ?? []) {
+      if (Array.isArray(message.content)) {
+        for (const block of message.content) {
+          expect('cache_control' in block).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('records cache creation/read token attributes and deduplicated gen_ai.output.messages on OpenTelemetry spans under StreamingMode.SSE', async () => {
+    const harness = getOrCreateTelemetryHarness();
+    try {
+      mockMessagesCreate
+        .mockResolvedValueOnce(
+          createMockAnthropicStream([
+            {
+              type: 'message_start',
+              message: createAnthropicMessage({
+                id: 'msg-otel-1',
+                model: 'claude-sonnet-5-5',
+                content: [],
+                stop_reason: null,
+                usage: {
+                  input_tokens: 150,
+                  output_tokens: 0,
+                  cache_creation_input_tokens: 1500,
+                  cache_read_input_tokens: 0,
+                  cache_creation: null,
+                  inference_geo: null,
+                  output_tokens_details: null,
+                  server_tool_use: null,
+                  service_tier: null,
+                  speed: null,
+                },
+              }),
+            },
+            {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {type: 'text', text: '', citations: null},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'First '},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'streamed '},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'answer.'},
+            },
+            {type: 'content_block_stop', index: 0},
+            {
+              type: 'message_delta',
+              delta: {
+                container: null,
+                stop_details: null,
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+              },
+              usage: {
+                input_tokens: null,
+                output_tokens: 18,
+                cache_creation_input_tokens: null,
+                cache_read_input_tokens: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+              },
+            },
+            {type: 'message_stop'},
+          ]),
+        )
+        .mockResolvedValueOnce(
+          createMockAnthropicStream([
+            {
+              type: 'message_start',
+              message: createAnthropicMessage({
+                id: 'msg-otel-2',
+                model: 'claude-sonnet-5-5',
+                content: [],
+                stop_reason: null,
+                usage: {
+                  input_tokens: 90,
+                  output_tokens: 0,
+                  cache_creation_input_tokens: 0,
+                  cache_read_input_tokens: 1500,
+                  cache_creation: null,
+                  inference_geo: null,
+                  output_tokens_details: null,
+                  server_tool_use: null,
+                  service_tier: null,
+                  speed: null,
+                },
+              }),
+            },
+            {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {type: 'text', text: '', citations: null},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'Second '},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'streamed '},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'answer.'},
+            },
+            {type: 'content_block_stop', index: 0},
+            {
+              type: 'message_delta',
+              delta: {
+                container: null,
+                stop_details: null,
+                stop_reason: 'end_turn',
+                stop_sequence: null,
+              },
+              usage: {
+                input_tokens: null,
+                output_tokens: 22,
+                cache_creation_input_tokens: null,
+                cache_read_input_tokens: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+              },
+            },
+            {type: 'message_stop'},
+          ]),
+        );
+
+      const agent = new LlmAgent({
+        name: 'otelCachedAgent',
+        model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+        instruction: 'Answer with telemetry enabled.',
+      });
+      const app = new App({
+        name: 'otelCachedApp',
+        rootAgent: agent,
+        contextCacheConfig: {minTokens: 100, ttlSeconds: 3600},
+      });
+      const runner = new InMemoryRunner({app});
+      const session = await runner.sessionService.createSession({
+        appName: app.name,
+        userId: 'otelUser',
+      });
+
+      const runConfig: RunConfig = {
+        streamingMode: StreamingMode.SSE,
+        telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      };
+
+      for await (const _event of runner.runAsync({
+        userId: 'otelUser',
+        sessionId: session.id,
+        newMessage: createUserContent('Turn 1 prompt'),
+        runConfig,
+      })) {
+        // Drain turn 1.
+      }
+
+      for await (const _event of runner.runAsync({
+        userId: 'otelUser',
+        sessionId: session.id,
+        newMessage: createUserContent('Turn 2 prompt'),
+        runConfig,
+      })) {
+        // Drain turn 2.
+      }
+
+      await harness.tracerProvider.forceFlush();
+
+      const generateSpans = harness.spanExporter
+        .getFinishedSpans()
+        .filter((span) => span.name.startsWith('generate_content'));
+      expect(generateSpans).toHaveLength(2);
+
+      const [turn1Span, turn2Span] = generateSpans;
+      expect(turn1Span.attributes).toMatchObject({
+        'gen_ai.usage.input_tokens': 1650,
+        'gen_ai.usage.output_tokens': 18,
+        'gen_ai.usage.cache_creation.input_tokens': 1500,
+        'gen_ai.usage.cache_read.input_tokens': 0,
+      });
+      expect(turn2Span.attributes).toMatchObject({
+        'gen_ai.usage.input_tokens': 1590,
+        'gen_ai.usage.output_tokens': 22,
+        'gen_ai.usage.cache_creation.input_tokens': 0,
+        'gen_ai.usage.cache_read.input_tokens': 1500,
+      });
+
+      const rawTurn1Outputs = turn1Span.attributes['gen_ai.output.messages'];
+      const rawTurn2Outputs = turn2Span.attributes['gen_ai.output.messages'];
+      if (
+        typeof rawTurn1Outputs !== 'string' ||
+        typeof rawTurn2Outputs !== 'string'
+      ) {
+        throw new Error(
+          'Expected gen_ai.output.messages span attributes to be JSON strings.',
+        );
+      }
+      const turn1Outputs: unknown = JSON.parse(rawTurn1Outputs);
+      const turn2Outputs: unknown = JSON.parse(rawTurn2Outputs);
+      expect(turn1Outputs).toEqual([
+        {
+          role: 'assistant',
+          parts: [{type: 'text', content: 'First streamed answer.'}],
+          finish_reason: 'stop',
+        },
+      ]);
+      expect(turn2Outputs).toEqual([
+        {
+          role: 'assistant',
+          parts: [{type: 'text', content: 'Second streamed answer.'}],
+          finish_reason: 'stop',
+        },
+      ]);
+    } finally {
+      await harness.shutdown();
+    }
   });
 });
