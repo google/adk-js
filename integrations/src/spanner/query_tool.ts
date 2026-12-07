@@ -7,20 +7,13 @@
 import type {Context, GoogleCredentials} from '@google/adk';
 import {z} from 'zod';
 
-import {getSpannerClient} from './client.js';
 import {
   type SpannerToolSettings,
   type SpannerToolSettingsOptions,
   resolveMaxExecutedQueryResultRows,
 } from './settings.js';
-import {
-  POSTGRES_UNSUPPORTED_ERROR,
-  type SpannerToolErrorResult,
-  isSpannerInvocationCancellation,
-  throwIfSpannerAborted,
-  toSpannerToolErrorResult,
-} from './tool_error.js';
-import {serializeOrInspect} from './tool_utils.js';
+import type {SpannerToolErrorResult} from './tool_error.js';
+import {executeSpannerQuery} from './utils.js';
 
 /**
  * Zod parameter schema for {@link executeSpannerSql}.
@@ -118,48 +111,16 @@ export async function executeSpannerSql(
   args: ExecuteSpannerSqlArgs,
   toolContext?: Context,
 ): Promise<ExecuteSpannerSqlResult> {
-  const abortSignal = toolContext?.abortSignal ?? args.toolContext?.abortSignal;
-  try {
-    throwIfSpannerAborted(abortSignal);
-    const maxRows = resolveMaxExecutedQueryResultRows(
-      args.settings?.maxExecutedQueryResultRows,
-    );
-    const spannerClient = getSpannerClient({
-      projectId: args.project_id,
+  return executeSpannerQuery(
+    {
+      project_id: args.project_id,
+      instance_id: args.instance_id,
+      database_id: args.database_id,
+      query: args.query,
       credentials: args.credentials,
-    });
-    return await spannerClient.withDatabase(
-      {instanceId: args.instance_id, databaseId: args.database_id},
-      async (db) => {
-        throwIfSpannerAborted(abortSignal);
-        const dialect = await db.getDialect({abortSignal});
-        throwIfSpannerAborted(abortSignal);
-        if (dialect === 'POSTGRESQL') {
-          return {status: 'ERROR', error_details: POSTGRES_UNSUPPORTED_ERROR};
-        }
-        const rawRows = await db.runQuery({
-          sql: args.query,
-          maxRows,
-          abortSignal,
-        });
-        throwIfSpannerAborted(abortSignal);
-        const rows = rawRows
-          .slice(0, maxRows)
-          .map((row) => serializeOrInspect(row));
-        const result: ExecuteSpannerSqlSuccessResult = {
-          status: 'SUCCESS',
-          rows,
-        };
-        if (rawRows.length >= maxRows) {
-          result.result_is_likely_truncated = true;
-        }
-        return result;
-      },
-    );
-  } catch (error: unknown) {
-    if (isSpannerInvocationCancellation(error, abortSignal)) {
-      throw error;
-    }
-    return toSpannerToolErrorResult(error);
-  }
+      settings: args.settings,
+      toolContext: args.toolContext,
+    },
+    toolContext,
+  );
 }
