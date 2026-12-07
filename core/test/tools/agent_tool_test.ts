@@ -2130,11 +2130,13 @@ describe('AgentTool response selection through the real Runner', () => {
             expect(model.calls).toBe(1);
             const persistedAudit = stateKey === 'audit' ? true : undefined;
             expect(toolContext.state.get('audit')).toBe(persistedAudit);
-            expect(childSession?.state['audit']).toBe(persistedAudit);
+            if (!childSession) expect.fail('Expected a child session');
+            expect(childSession.state['audit']).toBe(persistedAudit);
             expect(toolContext.state.has('temp:audit')).toBe(false);
-            expect(childSession?.state['temp:audit']).toBeUndefined();
+            expect(childSession.state['temp:audit']).toBeUndefined();
             if (stateKey !== undefined) {
-              const tail = childSession!.events.at(-1)!;
+              const tail = childSession.events.at(-1);
+              if (!tail) expect.fail('Expected a trailing state event');
               expect(tail.content).toBeUndefined();
               expect(tail.actions.stateDelta).toEqual(
                 stateKey === 'audit' ? {audit: true} : {},
@@ -2159,7 +2161,7 @@ describe('AgentTool response selection through the real Runner', () => {
       content: {parts: [{text: 'thought', thought: true}]},
       expected: '',
     },
-  ])('keeps the existing result for $name', async ({content, expected}) => {
+  ])('preserves override behavior for $name', async ({content, expected}) => {
     const agent = new LlmAgent({
       name: 'child',
       model: new OneResponseModel(),
