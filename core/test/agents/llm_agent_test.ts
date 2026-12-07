@@ -24,6 +24,7 @@ import {
   createCacheMetadata,
   createContextCacheConfig,
   createEvent,
+  createResumabilityConfig,
   createRunConfig,
   createSession,
   Event,
@@ -43,6 +44,7 @@ import {
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
+  node,
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
@@ -8659,5 +8661,212 @@ describe('LlmAgent context caching and static instructions', () => {
     expect(persistedCacheEvents).toHaveLength(1);
     expect(persistedCacheEvents[0]?.cacheMetadata).toEqual(createdCache);
     expect(persistedCacheEvents[0]?.content).toBeUndefined();
+  });
+});
+
+describe('LlmAgent resumable pause handling', () => {
+  class CountingScriptedLlm extends BaseLlm {
+    callCount = 0;
+
+    constructor(private readonly responses: LlmResponse[]) {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(): AsyncGenerator<
+      LlmResponse,
+      void,
+      void
+    > {
+      const response = this.responses[this.callCount];
+      this.callCount += 1;
+      if (response) {
+        yield response;
+      }
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connection not used in this test.');
+    }
+  }
+
+  it('pauses after completing step 1 tool execution on a resumable long-running call without a second LLM call', async () => {
+    const toolExecuted = vi.fn(async () => ({status: 'pending', ticketId: 42}));
+    const longRunningTool = new LongRunningFunctionTool({
+      name: 'startApproval',
+      description: 'Starts an approval flow.',
+      execute: toolExecuted,
+    });
+    const llm = new CountingScriptedLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-lro-pause',
+                name: 'startApproval',
+                args: {},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'unexpected second llm call'}]},
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'resumableLroAgent',
+      model: llm,
+      tools: [longRunningTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'resumable-lro-app',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'resumable-lro-app',
+      agent,
+      sessionService,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start approval'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(toolExecuted).toHaveBeenCalledOnce();
+    expect(llm.callCount).toBe(1);
+    expect(
+      events.some((e) => e.longRunningToolIds?.includes('fc-lro-pause')),
+    ).toBe(true);
+    expect(
+      events.some((e) =>
+        getFunctionResponses(e).some((fr) => fr.id === 'fc-lro-pause'),
+      ),
+    ).toBe(true);
+  });
+
+  it('continues to step 2 summarization when a synchronous NodeTool completes in a resumable run', async () => {
+    const syncNode = node(
+      (_ctx, input: {value: number}) => ({doubled: input.value * 2}),
+      {
+        name: 'computeDouble',
+        inputSchema: z3.object({value: z3.number()}),
+      },
+    );
+    const llm = new CountingScriptedLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-sync-node',
+                name: 'computeDouble',
+                args: {value: 21},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'The doubled result is 42.'}]},
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'resumableNodeToolAgent',
+      model: llm,
+      tools: [syncNode],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'resumable-node-tool-app',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'resumable-node-tool-app',
+      agent,
+      sessionService,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'double 21'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(llm.callCount).toBe(2);
+    expect(
+      events.some(
+        (e) => e.content?.parts?.[0]?.text === 'The doubled result is 42.',
+      ),
+    ).toBe(true);
+  });
+
+  it('preserves step 2 summarization for long-running tools when resumabilityConfig is unset', async () => {
+    const longRunningTool = new LongRunningFunctionTool({
+      name: 'startNonResumable',
+      description: 'Returns a pending handle.',
+      execute: async () => ({status: 'queued'}),
+    });
+    const llm = new CountingScriptedLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-non-resumable',
+                name: 'startNonResumable',
+                args: {},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {role: 'model', parts: [{text: 'Your job is queued.'}]},
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'nonResumableLroAgent',
+      model: llm,
+      tools: [longRunningTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'non-resumable-lro-app',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'non-resumable-lro-app',
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'queue job'}]},
+    })) {
+      events.push(event);
+    }
+
+    expect(llm.callCount).toBe(2);
+    expect(
+      events.some((e) => e.content?.parts?.[0]?.text === 'Your job is queued.'),
+    ).toBe(true);
   });
 });

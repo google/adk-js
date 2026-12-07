@@ -91,6 +91,45 @@ const STATIC_INSTRUCTION_PREFIX_STATES = new WeakMap<
   StaticInstructionPrefixState
 >();
 
+const TRANSIENT_USER_CONTENTS = new WeakMap<LlmRequest, WeakSet<Content>>();
+
+/**
+ * Marks `contents` as framework-injected transient user contents on
+ * `llmRequest` (such as dynamic instructions or loaded artifacts) so context
+ * filters do not count them as human user turns.
+ *
+ * @internal
+ */
+export function markTransientUserContents(
+  llmRequest: LlmRequest,
+  contents: readonly Content[],
+): void {
+  if (contents.length === 0) {
+    return;
+  }
+  let transientSet = TRANSIENT_USER_CONTENTS.get(llmRequest);
+  if (!transientSet) {
+    transientSet = new WeakSet<Content>();
+    TRANSIENT_USER_CONTENTS.set(llmRequest, transientSet);
+  }
+  for (const content of contents) {
+    transientSet.add(content);
+  }
+}
+
+/**
+ * Returns whether `content` was marked as a framework-injected transient user
+ * content on `llmRequest`.
+ *
+ * @internal
+ */
+export function isTransientUserContent(
+  llmRequest: LlmRequest,
+  content: Content,
+): boolean {
+  return TRANSIENT_USER_CONTENTS.get(llmRequest)?.has(content) ?? false;
+}
+
 function markStaticInstructionPrefix(llmRequest: LlmRequest): void {
   const existing = STATIC_INSTRUCTION_PREFIX_STATES.get(llmRequest);
   if (existing) {
@@ -262,6 +301,7 @@ function appendContentInstructions(
 
   if (userContents.length > 0) {
     llmRequest.contents.push(...userContents);
+    markTransientUserContents(llmRequest, userContents);
     markStaticInstructionPrefix(llmRequest);
   }
 

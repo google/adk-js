@@ -16,6 +16,7 @@ import {
   PluginManager,
   SequentialAgent,
   createEvent,
+  createResumabilityConfig,
   createSession,
   isParallelAgent,
 } from '@google/adk';
@@ -1303,5 +1304,94 @@ describe('ParallelAgent cooperative cancellation and stream cleanup', () => {
       expect(infiniteFinalized).toBe(true);
       expect(unhandled).toEqual([]);
     });
+  });
+
+  it('returns immediately with zero events when subAgents is empty', async () => {
+    const parallelAgent = new ParallelAgent({
+      name: 'emptyParallel',
+      subAgents: [],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-parallel-empty',
+      agent: parallelAgent,
+      session: createSession({id: 'sess-parallel-empty', appName: 'test-app'}),
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of parallelAgent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(0);
+  });
+
+  it('drains all parallel sibling branches on pause while causing a parent SequentialAgent to skip downstream agents', async () => {
+    const pausingBranch = new MockSubAgent(
+      {name: 'pausingBranch'},
+      [
+        createEvent({
+          author: 'pausingBranch',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-par-1',
+                  name: 'longTask',
+                  args: {},
+                },
+              },
+            ],
+          },
+          longRunningToolIds: ['fc-par-1'],
+        }),
+      ],
+      5,
+    );
+    const siblingBranch = new MockSubAgent(
+      {name: 'siblingBranch'},
+      [
+        createEvent({
+          author: 'siblingBranch',
+          content: {role: 'model', parts: [{text: 'sibling completed'}]},
+        }),
+      ],
+      15,
+    );
+    const downstreamAgent = new MockSubAgent({name: 'downstreamAgent'}, [
+      createEvent({
+        author: 'downstreamAgent',
+        content: {role: 'model', parts: [{text: 'should not run'}]},
+      }),
+    ]);
+    const downstreamSpy = vi.spyOn(downstreamAgent, 'runAsync');
+
+    const parallelAgent = new ParallelAgent({
+      name: 'parallelStage',
+      subAgents: [pausingBranch, siblingBranch],
+    });
+    const parentSeq = new SequentialAgent({
+      name: 'parentSeq',
+      subAgents: [parallelAgent, downstreamAgent],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-parallel-pause',
+      agent: parentSeq,
+      session: createSession({id: 'sess-parallel-pause', appName: 'test-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const events: Event[] = [];
+    for await (const event of parentSeq.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events.map((e) => e.author).sort()).toEqual([
+      'pausingBranch',
+      'siblingBranch',
+    ]);
+    expect(downstreamSpy).not.toHaveBeenCalled();
   });
 });

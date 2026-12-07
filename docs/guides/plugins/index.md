@@ -142,13 +142,33 @@ A callback can also change its input in place, for example add text to `llmReque
 | `hasPlugins`                  | `true` when one plugin or more is registered.                                                          |
 | `run...` methods              | One method for each callback, for example `runBeforeToolCallback`. ADK calls them; you usually do not. |
 
+### `ContextFilterPluginOptions`
+
+`new ContextFilterPlugin(options?)` trims older user-started invocations before each model call while preserving `functionCall`/`functionResponse` pairs and framework-injected transient user contents (dynamic instructions, static multimodal prefixes, and artifacts loaded by `LoadArtifactsTool`):
+
+| Option                 | Type                                 | Default                   | Description                                                                                                                                     |
+| :--------------------- | :----------------------------------- | :------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `numInvocationsToKeep` | `number`                             | `undefined`               | Number of most recent user-started invocations to retain. Must be an integer `>= 0`; `0` or `undefined` disables invocation-count trimming.     |
+| `removeAmount`         | `number`                             | `1`                       | Number of excess invocations required before trimming occurs (trims when invocations `>= numInvocationsToKeep + removeAmount`). Integer `>= 1`. |
+| `customFilter`         | `(contents: Content[]) => Content[]` | `undefined`               | Optional custom filter applied after invocation-count trimming. Errors are logged and leave `llmRequest.contents` unchanged.                    |
+| `name`                 | `string`                             | `'context_filter_plugin'` | The name of the plugin instance.                                                                                                                |
+
+### `SaveFilesAsArtifactsPluginOptions`
+
+`new SaveFilesAsArtifactsPlugin(options?)` replaces `RunConfig.saveInputBlobsAsArtifacts`. It saves `inlineData` parts in incoming user messages via `artifactService`, replaces each saved part with `[Uploaded Artifact: "<displayName>"]` (plus an optional `fileData` part when `canonicalUri` uses `gs:`, `http:`, or `https:`), rejects invalid filenames or payloads over 20 MB with `[Upload Error: ...]`, flushes `actions.artifactDelta` in `beforeAgentCallback`, and cleans up un-flushed staging entries in `afterRunCallback` and `onRunErrorCallback`:
+
+| Option                | Type      | Default                            | Description                                                                                                           |
+| :-------------------- | :-------- | :--------------------------------- | :-------------------------------------------------------------------------------------------------------------------- |
+| `name`                | `string`  | `'save_files_as_artifacts_plugin'` | The name of the plugin instance.                                                                                      |
+| `attachFileReference` | `boolean` | `true`                             | Attaches a `fileData` reference part when `getArtifactVersion` returns a model-accessible `gs:`/`http:`/`https:` URI. |
+
 ### `LoggingPluginOptions` and `toolResultClassification`
 
 `new LoggingPlugin(nameOrOptions?, options?)` accepts an optional instance name or a `LoggingPluginOptions` object:
 
-| Option                 | Type                           | Default            | Description                                                                                                                               |
-| :--------------------- | :----------------------------- | :----------------- | :---------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`                 | `string`                       | `'logging_plugin'` | The name of the plugin instance.                                                                                                          |
+| Option                 | Type                           | Default            | Description                                                                                                                                   |
+| :--------------------- | :----------------------------- | :----------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                 | `string`                       | `'logging_plugin'` | The name of the plugin instance.                                                                                                              |
 | `toolResultClassifier` | `ToolResultClassifier \| null` | `null`             | Synchronous callback `({tool, toolArgs, toolContext, result}) => ToolResultClassification \| null \| undefined` that classifies tool results. |
 
 Build a verdict with `toolResultClassification({status: 'ERROR' | 'OK', errorMessage?: string | null})`. Returning `'ERROR'` logs the call as `TOOL ERROR`, returning `'OK'` logs it as `TOOL COMPLETED` (overriding the built-in MCP `isError` check), and returning `null` or `undefined` leaves the result to the built-in rules.
@@ -228,6 +248,8 @@ countCall('beforeToolCallback');
 
 `@google/adk` exports plugins that are ready to use. Each one extends `BasePlugin`:
 
+- `ContextFilterPlugin` (`ContextFilterPluginOptions`) - Trims older invocations or applies a custom content filter in `beforeModelCallback` without orphaning tool call/response pairs or framework-injected instructions and artifacts.
+- `SaveFilesAsArtifactsPlugin` (`SaveFilesAsArtifactsPluginOptions`) - Saves `inlineData` uploads from user messages as artifacts, attaches optional `fileData` references, and flushes `actions.artifactDelta` on agent start (preferred over deprecated `RunConfig.saveInputBlobsAsArtifacts`).
 - `LoggingPlugin` (`LoggingPluginOptions`, `ToolResultClassifier`, `ToolResultClassification`, `toolResultClassification`) - Logs the user message, the agent runs, the model requests and responses (including `finishReason`), the tool calls and tool result errors, and the events (including workflow `nodeInfo` paths, outputs and node errors).
 - `DebugLoggingPlugin` - Records the same interactions in detail for each invocation. It is in the Node.js entry point only.
 - `GlobalInstructionPlugin` - Adds one instruction to the model requests of every agent.

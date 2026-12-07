@@ -11,6 +11,8 @@ import {
   BaseToolset,
   Context,
   createEvent,
+  createResumabilityConfig,
+  createSequentialAgentState,
   createSession,
   Event,
   InvocationContext,
@@ -21,6 +23,7 @@ import {
   PluginManager,
   ReadonlyContext,
   SequentialAgent,
+  type SequentialAgentState,
 } from '@google/adk';
 import {context, trace} from '@opentelemetry/api';
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
@@ -669,6 +672,72 @@ describe('SequentialAgent', () => {
       expect(midSub.tools).toHaveLength(1);
       expect(midSub.instruction).toBe('Base instruction.');
       expect(midSubLiveSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('state factory, empty subAgents in live mode, and resumable pause handling', () => {
+    it('creates SequentialAgentState with defaults and overrides', () => {
+      const defaultState: SequentialAgentState = createSequentialAgentState();
+      expect(defaultState).toEqual({currentSubAgent: ''});
+      expect(createSequentialAgentState({currentSubAgent: 'step2'})).toEqual({
+        currentSubAgent: 'step2',
+      });
+    });
+
+    it('returns immediately with zero events when subAgents is empty in runLive', async () => {
+      const seq = new SequentialAgent({name: 'emptySeqLive', subAgents: []});
+      const events: Event[] = [];
+      for await (const event of seq.runLive(makeContext(seq))) {
+        events.push(event);
+      }
+      expect(events).toHaveLength(0);
+    });
+
+    it('pauses before subsequent sub-agents when a sub-agent yields an unresolved long-running call in a resumable invocation', async () => {
+      const pauseEvent = createEvent({
+        author: 'sub1',
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-seq-1', name: 'waitTool', args: {}}}],
+        },
+        longRunningToolIds: ['fc-seq-1'],
+      });
+      const trailingEvent = createEvent({
+        author: 'sub1',
+        content: {role: 'model', parts: [{text: 'sub1 finished step'}]},
+      });
+      const sub2Event = createEvent({
+        author: 'sub2',
+        content: {role: 'model', parts: [{text: 'sub2 should not run'}]},
+      });
+
+      const sub1 = new MockSubAgent({name: 'sub1'}, [
+        pauseEvent,
+        trailingEvent,
+      ]);
+      const sub2 = new MockSubAgent({name: 'sub2'}, [sub2Event]);
+      const sub2RunSpy = vi.spyOn(sub2, 'runAsync');
+
+      const seq = new SequentialAgent({
+        name: 'resumableSeq',
+        subAgents: [sub1, sub2],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-seq-pause',
+        agent: seq,
+        session: createSession({id: 'sess-seq-pause', appName: 'seq-app'}),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+
+      const events: Event[] = [];
+      for await (const event of seq.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(2);
+      expect(events.map((e) => e.author)).toEqual(['sub1', 'sub1']);
+      expect(sub2RunSpy).not.toHaveBeenCalled();
     });
   });
 });
