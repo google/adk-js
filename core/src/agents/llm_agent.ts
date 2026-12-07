@@ -92,7 +92,11 @@ import {
 
 import {AUTH_PREPROCESSOR} from '../auth/auth_preprocessor.js';
 import {BaseContextCompactor} from '../context/base_context_compactor.js';
-import {InvocationContext, requireAgent} from './invocation_context.js';
+import {
+  InvocationContext,
+  PauseTracker,
+  requireAgent,
+} from './invocation_context.js';
 import {LiveRequest, LiveRequestQueue} from './live_request_queue.js';
 import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from './processors/agent_transfer_llm_request_processor.js';
 import {
@@ -1187,6 +1191,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       let lastEvent: Event | undefined = undefined;
       let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
+      const pauseTracker = new PauseTracker();
       for await (const event of new Aclosing(this.runOneStepAsync(context))) {
         if (context.abortSignal?.aborted) {
           return;
@@ -1207,10 +1212,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           stepTransferred = true;
         }
         this.maybeSaveOutputToState(event);
+        pauseTracker.observe(context, event);
         yield event;
       }
 
-      if (!lastEvent || context.endInvocation) {
+      if (!lastEvent || context.endInvocation || pauseTracker.shouldPause) {
         break;
       }
 

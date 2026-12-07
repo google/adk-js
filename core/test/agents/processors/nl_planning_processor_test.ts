@@ -8,7 +8,9 @@ import {
   BaseAgent,
   BasePlanner,
   BuiltInPlanner,
+  CONTENT_REQUEST_PROCESSOR,
   Context,
+  ContextFilterPlugin,
   createEvent,
   createSession,
   Event,
@@ -22,6 +24,7 @@ import {
 } from '@google/adk';
 import {Part} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/instructions_llm_request_processor.js';
 import {
   NL_PLANNING_REQUEST_PROCESSOR,
   NL_PLANNING_RESPONSE_PROCESSOR,
@@ -337,6 +340,98 @@ describe('NlPlanningRequestProcessor', () => {
       {text: 'answer'},
     ]);
     expect(ctx.session.events[0].content?.parts?.[0].thought).toBe(true);
+  });
+
+  it('preserves transient instruction markers across removeThoughtFromContents when combined with ContextFilterPlugin', async () => {
+    const agent = new LlmAgent({
+      name: 'plannedAgent',
+      planner: new PlanReActPlanner(),
+      staticInstruction: {
+        role: 'user',
+        parts: [
+          {text: 'Static system guidance'},
+          {
+            inlineData: {
+              mimeType: 'text/plain',
+              data: 'c3RhdGlj',
+              displayName: 'rules.txt',
+            },
+          },
+        ],
+      },
+      instruction: 'Follow dynamic planning rules.',
+    });
+    const session = createSession({
+      id: 'sess-nl-transient',
+      appName: 'nl-transient-app',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'older prompt'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'plannedAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {text: 'internal thought', thought: true},
+              {text: 'older reply'},
+            ],
+          },
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'latest prompt'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-2',
+      agent,
+      session,
+      pluginManager: new PluginManager(),
+    });
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    await collectEvents(
+      INSTRUCTIONS_LLM_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+    );
+    await collectEvents(CONTENT_REQUEST_PROCESSOR.runAsync(ctx, llmRequest));
+    await collectEvents(
+      NL_PLANNING_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+    );
+
+    const filter = new ContextFilterPlugin({numInvocationsToKeep: 1});
+    await filter.beforeModelCallback({
+      callbackContext: new Context({invocationContext: ctx}),
+      llmRequest,
+    });
+
+    // Both the static multimodal prefix and the dynamic instruction survive
+    // thought stripping and ContextFilterPlugin trimming without miscounting
+    // fenced instruction contents as human user turns.
+    const texts = llmRequest.contents.flatMap(
+      (c) =>
+        c.parts?.map((p) => p.text).filter((t): t is string => Boolean(t)) ??
+        [],
+    );
+    expect(llmRequest.contents[0]?.parts?.[0]?.text).toContain(
+      'Referenced inline data: inline_data_0',
+    );
+    expect(
+      texts.some((t) => t.includes('Follow dynamic planning rules.')),
+    ).toBe(true);
+    expect(texts).toContain('latest prompt');
+    expect(texts).not.toContain('older prompt');
+    expect(texts).not.toContain('older reply');
   });
 });
 

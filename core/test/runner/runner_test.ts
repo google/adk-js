@@ -3625,4 +3625,65 @@ describe('Runner contextCacheConfig', () => {
         }),
     ).toThrow(RangeError);
   });
+
+  it('propagates resumabilityConfig onto InvocationContext in runAsync and runLive', async () => {
+    const capturedAsyncResumability: Array<boolean | undefined> = [];
+    const capturedLiveResumability: Array<boolean | undefined> = [];
+
+    class ResumabilityCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedAsyncResumability.push(context.resumabilityConfig?.isResumable);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedLiveResumability.push(context.resumabilityConfig?.isResumable);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const app = new App({
+      name: 'resumableRunnerApp',
+      rootAgent: new ResumabilityCapturingAgent({name: 'resumableAgent'}),
+      resumabilityConfig,
+    });
+    const runner = new Runner({app, sessionService});
+    const session = await sessionService.createSession({
+      appName: 'resumableRunnerApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-resumable-runner',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+    for await (const _ of runner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncResumability).toEqual([true]);
+    expect(capturedLiveResumability).toEqual([true]);
+  });
 });

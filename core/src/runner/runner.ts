@@ -416,6 +416,7 @@ export class Runner {
             a2aMetadata: runConfig.a2aMetadata,
             pluginManager: runnerCtx.pluginManager,
             abortSignal: params.abortSignal,
+            resumabilityConfig: runnerCtx.resumabilityConfig,
             contextCacheConfig: runnerCtx.contextCacheConfig,
           });
 
@@ -954,6 +955,7 @@ export class Runner {
           liveRequestQueue: params.liveRequestQueue,
           abortSignal: params.abortSignal,
           liveSessionResumptionHandle: params.liveSessionResumptionHandle,
+          resumabilityConfig: runnerCtx.resumabilityConfig,
           contextCacheConfig: runnerCtx.contextCacheConfig,
         });
 
