@@ -152,6 +152,9 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
   );
 }
 
+/** Prefix for framework-managed state keys omitted from child sessions. */
+const ADK_STATE_PREFIX = '_adk';
+
 /** Maximum readable prefix length kept in derived child `appName`s. */
 const MAX_CHILD_APP_PREFIX_LENGTH = 48;
 
@@ -370,8 +373,9 @@ export function deriveChildAppName(
  * defines {@link ISOLATE_CHILD_SESSIONS_SYMBOL}
  * (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) as `true`, or sets
  * `isolateChildSessions: true` in `AgentToolConfig`), propagate non-internal
- * `app:` updates across turns via `allowAppStateDelta: true`, and isolate
- * ADK-internal (`__adk_internal_*`) and `temp:` keys in both directions.
+ * `app:` updates across turns via `allowAppStateDelta: true`, strip `_adk*`
+ * keys from parent-to-child state propagation, and isolate ADK-internal
+ * (`__adk_internal_*`) and `temp:` keys in both directions.
  *
  * @param config The configuration of the agent tool.
  */
@@ -491,12 +495,14 @@ export class AgentTool extends BaseTool {
       ),
     });
 
-    // Strip ADK-internal and temp: keys so internal control-plane state stays
-    // isolated to its owning session while non-internal app:/user:/session keys
-    // propagate across turns.
+    // Strip ADK-internal, _adk*, and temp: keys so internal and framework
+    // control-plane state stays isolated to its owning session while
+    // non-internal app:/user:/session keys propagate across turns.
     const parentState = Object.fromEntries(
       Object.entries(publicState(toolContext.state.toRecord())).filter(
-        ([key]) => !key.startsWith(State.TEMP_PREFIX),
+        ([key]) =>
+          !key.startsWith(State.TEMP_PREFIX) &&
+          !key.startsWith(ADK_STATE_PREFIX),
       ),
     );
     const session = await runner.sessionService.getOrCreateSession({
