@@ -214,16 +214,58 @@ export const rootAgent = new LlmAgent({
   - Content-free `thoughtSignature` parts (for example, trailing signature parts produced by another model in a shared session) are dropped with a warning. When a `thoughtSignature` is attached alongside real content (`text`, `functionCall`, or `functionResponse`), the content block is kept and `thoughtSignature` is ignored.
   - Empty text parts (`text: ''` with no `thoughtSignature` or other payload, including unsigned `{thought: true, text: ''}`) are skipped. If skipping empty text parts leaves a `user` turn with no content blocks, a single `{type: 'text', text: '.'}` placeholder block is emitted so user/assistant alternation stays intact. Any turn whose parts are all dropped is omitted from `messages`.
 
-### Token usage and prompt caching accounting
+## Prompt caching
 
-Both streaming and non-streaming responses map Anthropic token usage onto `LlmResponse.usageMetadata` and `LlmResponse.cacheCreationTokenCount`:
+`AnthropicLlm` and `Claude` support Anthropic prompt caching breakpoints in both non-streaming and streaming (`stream: true` / `StreamingMode.SSE`) modes. Enable prompt caching by setting `contextCacheConfig` on `App` (or directly on `Runner` / `InMemoryRunner`):
 
-- `usageMetadata.promptTokenCount` sums `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
-- `usageMetadata.cachedContentTokenCount` is set when `cache_read_input_tokens` is numeric (preserving `0`, and omitting `null` or `undefined`).
-- `LlmResponse.cacheCreationTokenCount` is set when `cache_creation_input_tokens` is numeric (preserving `0`, and omitting `null` or `undefined`).
-- `usageMetadata.thoughtsTokenCount` is set to `Math.min(thinking_tokens, output_tokens)` when `output_tokens_details.thinking_tokens` is numeric (preserving `0`, and omitting `null` or `undefined`).
+```ts
+import {App, InMemoryRunner, LlmAgent} from '@google/adk';
+import {AnthropicLlm} from '@google/adk-integrations';
+
+const rootAgent = new LlmAgent({
+  name: 'cachedAssistant',
+  model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+  instruction: 'Answer questions using the provided reference material.',
+});
+
+const app = new App({
+  name: 'cachedAssistantApp',
+  rootAgent,
+  contextCacheConfig: {
+    ttlSeconds: 3600,
+    minTokens: 1024,
+  },
+});
+
+export const runner = new InMemoryRunner({app});
+```
+
+### Breakpoint placement and TTL mapping
+
+Claude evaluates cached prefixes in the order **tools → system → messages** and allows up to four breakpoints per request. When `contextCacheConfig` is active, `AnthropicLlm` and `Claude` attach up to three breakpoints without mutating the caller's `LlmRequest`:
+
+1. **Tools**: Attaches `cache_control` to the last tool definition when `tools` is non-empty.
+2. **System instruction**: Converts a non-empty `system` string into `[{type: 'text', text, cache_control}]`. Empty or unset system instructions remain `undefined` so empty text blocks are never sent.
+3. **Conversation messages**: Walks `messages` and each array `message.content` backwards and attaches `cache_control` to the last cacheable block, skipping only `thinking` and `redacted_thinking` blocks because Claude rejects `cache_control` on reasoning blocks. Any other block type (`text`, `tool_use`, `tool_result`, `image`, `document`, and future block types) can hold the breakpoint.
+
+Claude looks back at most 20 blocks to find the previous conversation breakpoint. A turn that adds more than 20 blocks (for example, many parallel tool calls and their results) writes the conversation cache again instead of reading it. The tools and system breakpoints still read from cache.
+
+Configuration options on `ContextCacheConfig` map to Anthropic requests as follows:
+
+- **TTL mapping (`ttlSeconds`, default `1800`)**: Values below `3600` seconds send `{type: 'ephemeral'}` with `ttl` omitted so Claude uses its default 5-minute cache lifetime. Values of `3600` seconds or higher send `{type: 'ephemeral', ttl: '1h'}` for Claude's 1-hour cache tier.
+- **Minimum token gating (`minTokens`, default `0`)**: Turn 1 (before a previous prompt token count exists) still sends breakpoints. On later turns, if the prior turn's recorded prompt token count (`llmRequest.cacheableContentsTokenCount`) is strictly less than `minTokens`, breakpoints are omitted and `system` remains a plain string.
+
+### Token usage and OpenTelemetry reporting
+
+Both streaming and non-streaming responses report cache token accounting across `LlmResponse` and OpenTelemetry:
+
+- `usageMetadata.promptTokenCount` equals `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` (uncached input plus cache reads and cache writes).
+- `usageMetadata.cachedContentTokenCount` reports `cache_read_input_tokens` when numeric (preserving `0`, omitting `null` or `undefined`).
+- `LlmResponse.cacheCreationTokenCount` reports `cache_creation_input_tokens` when numeric (preserving `0`, omitting `null` or `undefined`).
+- `usageMetadata.thoughtsTokenCount` is set to `Math.min(thinking_tokens, output_tokens)` when `output_tokens_details.thinking_tokens` is numeric (preserving `0`, omitting `null` or `undefined`).
 - `usageMetadata.candidatesTokenCount` is set to `output_tokens - (thoughtsTokenCount ?? 0)` so thinking tokens are not double-counted.
 - `usageMetadata.totalTokenCount` equals `promptTokenCount + output_tokens`.
+- OpenTelemetry `generate_content` spans export `gen_ai.usage.cache_read.input_tokens` from `usageMetadata.cachedContentTokenCount` and `gen_ai.usage.cache_creation.input_tokens` from `LlmResponse.cacheCreationTokenCount`.
 
 During streaming, `message_delta` refreshes `output_tokens` and overrides `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `output_tokens_details.thinking_tokens` whenever `message_delta` reports numeric values (including `0`), while preserving counts from `message_start` or an earlier `message_delta` when a field is omitted or `null`.
 
@@ -263,7 +305,6 @@ Code execution parts are sent as text, so a session that used a code executor wi
 - **Live connections**: `connect()` is not supported and rejects with an `Error`.
 - **Thinking level and effort**: `thinkingConfig.thinkingBudget` is mapped to Anthropic's `thinking` parameter, but `thinkingConfig.thinkingLevel` and Anthropic's `output_config.effort` parameter are not mapped.
 - **PDFs, audio, and file data**: `inlineData` parts that are not images (such as PDF or audio) and `fileData` parts throw an unsupported part error. Images are sent on `user` turns only.
-- **Prompt caching breakpoints**: Usage fields (`cache_creation_input_tokens` and `cache_read_input_tokens`) are mapped onto `LlmResponse`, while attaching request-side `cache_control` breakpoints is not yet wired.
 - **Generation parameters**: `temperature`, `topP`, `topK`, and `stopSequences` from `llmRequest.config` are not forwarded to `client.messages.create` (`maxOutputTokens` is forwarded as `max_tokens`).
 - **Tracking headers**: `BaseLlm.trackingHeaders` is not passed to `Anthropic` or `AnthropicVertex`.
 - **Structured output without tools**: `LlmAgent.outputSchema` is not enforced unless combined with tool use.

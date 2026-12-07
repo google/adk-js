@@ -20,6 +20,7 @@ import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {
   type AnthropicUsageLike,
+  applyCacheBreakpoints,
   buildAnthropicThinkingParam,
   buildAnthropicUsageMetadata,
   buildFinalAnthropicResponse,
@@ -37,6 +38,7 @@ import {
   parseToolUseArgsJson,
   partToMessageBlock,
   REFUSED_TOOL_USE_ERROR_MESSAGE,
+  toCacheControl,
   toClaudeRole,
   toGoogleGenaiFinishReason,
   ToolUseIdSanitizer,
@@ -3344,6 +3346,381 @@ describe('Claude conversion helpers', () => {
       await expect(utils.createDirectAnthropicClient()).rejects.toThrow(
         'No Anthropic credential was found for AnthropicLlm.',
       );
+    });
+  });
+
+  describe('toCacheControl', () => {
+    it.each([300, 1800, 3599])(
+      'omits ttl for ttlSeconds=%i so Claude uses its default 5-minute cache',
+      (ttlSeconds) => {
+        const result = toCacheControl({ttlSeconds});
+
+        expect(result).toEqual({type: 'ephemeral'});
+        expect('ttl' in result).toBe(false);
+      },
+    );
+
+    it('omits ttl when using default ContextCacheConfig', () => {
+      const result = toCacheControl({});
+
+      expect(result).toEqual({type: 'ephemeral'});
+      expect('ttl' in result).toBe(false);
+    });
+
+    it.each([3600, 7200, 86400])(
+      'sets 1h ttl when ttlSeconds=%i is at least one hour',
+      (ttlSeconds) => {
+        expect(toCacheControl({ttlSeconds})).toEqual({
+          type: 'ephemeral',
+          ttl: '1h',
+        });
+      },
+    );
+  });
+
+  describe('applyCacheBreakpoints', () => {
+    const sampleTools: Anthropic.Tool[] = [
+      {
+        name: 'firstTool',
+        description: 'First tool.',
+        input_schema: {type: 'object', properties: {}},
+      },
+      {
+        name: 'secondTool',
+        description: 'Second tool.',
+        input_schema: {type: 'object', properties: {}},
+      },
+    ];
+
+    it('marks the last tool, converts system to a cached block, and marks the last cacheable message block', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'First question'}]},
+        {role: 'assistant', content: [{type: 'text', text: 'First answer'}]},
+        {role: 'user', content: [{type: 'text', text: 'Follow-up'}]},
+      ];
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {ttlSeconds: 1800},
+        system: 'You are a helpful assistant.',
+        messages,
+        tools: sampleTools,
+      });
+
+      expect(result.system).toEqual([
+        {
+          type: 'text',
+          text: 'You are a helpful assistant.',
+          cache_control: {type: 'ephemeral'},
+        },
+      ]);
+      expect(result.tools).toEqual([
+        sampleTools[0],
+        {...sampleTools[1], cache_control: {type: 'ephemeral'}},
+      ]);
+      expect(result.messages).toEqual([
+        messages[0],
+        messages[1],
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Follow-up',
+              cache_control: {type: 'ephemeral'},
+            },
+          ],
+        },
+      ]);
+    });
+
+    it('attaches 1h cache_control across all three tiers when ttlSeconds is at least 3600', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Hello'}]},
+      ];
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {ttlSeconds: 3600},
+        system: 'System prompt.',
+        messages,
+        tools: [sampleTools[0]],
+      });
+
+      const expected = {type: 'ephemeral', ttl: '1h'};
+      expect(result.system).toEqual([
+        {type: 'text', text: 'System prompt.', cache_control: expected},
+      ]);
+      expect(result.tools?.[0]?.cache_control).toEqual(expected);
+      expect(result.messages[0]).toEqual({
+        role: 'user',
+        content: [{type: 'text', text: 'Hello', cache_control: expected}],
+      });
+    });
+
+    it.each([undefined, ''])(
+      'normalizes system=%j to undefined while still marking tools and messages',
+      (system) => {
+        const messages: Anthropic.MessageParam[] = [
+          {role: 'user', content: [{type: 'text', text: 'Hello'}]},
+        ];
+
+        const result = applyCacheBreakpoints({
+          cacheConfig: {},
+          system,
+          messages,
+          tools: sampleTools,
+        });
+
+        expect(result.system).toBeUndefined();
+        expect(result.tools?.[1]?.cache_control).toEqual({type: 'ephemeral'});
+        expect(result.messages[0]).toEqual({
+          role: 'user',
+          content: [
+            {type: 'text', text: 'Hello', cache_control: {type: 'ephemeral'}},
+          ],
+        });
+      },
+    );
+
+    it('preserves undefined or empty tools while marking system and messages', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Hello'}]},
+      ];
+
+      const withoutTools = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages,
+        tools: undefined,
+      });
+      expect(withoutTools.tools).toBeUndefined();
+      expect(withoutTools.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+
+      const withEmptyTools = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages,
+        tools: [],
+      });
+      expect(withEmptyTools.tools).toEqual([]);
+      expect(withEmptyTools.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+    });
+
+    it('handles empty messages, reasoning-only messages, and string-content messages without throwing', () => {
+      const emptyResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages: [],
+        tools: sampleTools,
+      });
+      expect(emptyResult.messages).toEqual([]);
+      expect(emptyResult.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+      expect(emptyResult.tools?.[1]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+
+      const reasoningOnlyMessages: Anthropic.MessageParam[] = [
+        {
+          role: 'assistant',
+          content: [
+            {type: 'thinking', thinking: 'Reasoning...', signature: 'sig-1'},
+            {type: 'redacted_thinking', data: 'opaque-1'},
+          ],
+        },
+        {role: 'user', content: 'plain string content'},
+        {role: 'system', content: []},
+      ];
+      const noCacheableResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages: reasoningOnlyMessages,
+        tools: sampleTools,
+      });
+      expect(noCacheableResult.messages).toEqual(reasoningOnlyMessages);
+      expect(noCacheableResult.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+      expect(noCacheableResult.tools?.[1]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+    });
+
+    it('skips thinking and redacted_thinking blocks within and across turns', () => {
+      const withinTurn: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Question'}]},
+        {
+          role: 'assistant',
+          content: [
+            {type: 'text', text: 'Answer'},
+            {type: 'thinking', thinking: 'Reasoning', signature: 'sig-1'},
+            {type: 'redacted_thinking', data: 'opaque-1'},
+          ],
+        },
+      ];
+      const withinResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        messages: withinTurn,
+      });
+      expect(withinResult.messages[1]).toEqual({
+        role: 'assistant',
+        content: [
+          {type: 'text', text: 'Answer', cache_control: {type: 'ephemeral'}},
+          {type: 'thinking', thinking: 'Reasoning', signature: 'sig-1'},
+          {type: 'redacted_thinking', data: 'opaque-1'},
+        ],
+      });
+
+      const acrossTurns: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Question'}]},
+        {
+          role: 'assistant',
+          content: [
+            {type: 'thinking', thinking: 'Only thinking', signature: 'sig-2'},
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [{type: 'redacted_thinking', data: 'opaque-2'}],
+        },
+        {role: 'user', content: 'string-only turn'},
+      ];
+      const acrossResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        messages: acrossTurns,
+      });
+      expect(acrossResult.messages[0]).toEqual({
+        role: 'user',
+        content: [
+          {type: 'text', text: 'Question', cache_control: {type: 'ephemeral'}},
+        ],
+      });
+      expect(acrossResult.messages[1]).toEqual(acrossTurns[1]);
+      expect(acrossResult.messages[2]).toEqual(acrossTurns[2]);
+      expect(acrossResult.messages[3]).toEqual(acrossTurns[3]);
+    });
+
+    it('marks the last block of a system-role message with array content', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {
+          role: 'system',
+          content: [
+            {type: 'text', text: 'First system note'},
+            {type: 'text', text: 'Second system note'},
+          ],
+        },
+      ];
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {},
+        messages,
+      });
+
+      expect(result.messages).toEqual([
+        {
+          role: 'system',
+          content: [
+            {type: 'text', text: 'First system note'},
+            {
+              type: 'text',
+              text: 'Second system note',
+              cache_control: {type: 'ephemeral'},
+            },
+          ],
+        },
+      ]);
+    });
+
+    it.each<{label: string; block: Anthropic.ContentBlockParam}>([
+      {label: 'text', block: {type: 'text', text: 'Hello'}},
+      {
+        label: 'tool_use',
+        block: {
+          type: 'tool_use',
+          id: 'toolu-1',
+          name: 'getWeather',
+          input: {city: 'Paris'},
+        },
+      },
+      {
+        label: 'tool_result',
+        block: {
+          type: 'tool_result',
+          tool_use_id: 'toolu-1',
+          content: 'Sunny',
+        },
+      },
+      {
+        label: 'image',
+        block: {
+          type: 'image',
+          source: {type: 'base64', media_type: 'image/png', data: 'aGVsbG8='},
+        },
+      },
+      {
+        label: 'document',
+        block: {
+          type: 'document',
+          source: {
+            type: 'base64',
+            media_type: 'application/pdf',
+            data: 'JVBERi0=',
+          },
+        },
+      },
+    ])(
+      'marks $label content blocks via the uncacheable denylist',
+      ({block}) => {
+        const result = applyCacheBreakpoints({
+          cacheConfig: {},
+          messages: [{role: 'user', content: [block]}],
+        });
+
+        expect(result.messages[0]).toEqual({
+          role: 'user',
+          content: [{...block, cache_control: {type: 'ephemeral'}}],
+        });
+      },
+    );
+
+    it('does not mutate caller-owned tools, messages, or content blocks', () => {
+      const tools: Anthropic.Tool[] = [
+        {
+          name: 'getWeather',
+          description: 'Weather lookup.',
+          input_schema: {type: 'object', properties: {}},
+        },
+      ];
+      const textBlock: Anthropic.TextBlockParam = {type: 'text', text: 'Hi'};
+      const contentBlocks: Anthropic.ContentBlockParam[] = [textBlock];
+      const message: Anthropic.MessageParam = {
+        role: 'user',
+        content: contentBlocks,
+      };
+      const messages: Anthropic.MessageParam[] = [message];
+      const toolsSnapshot = structuredClone(tools);
+      const messagesSnapshot = structuredClone(messages);
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {ttlSeconds: 3600},
+        system: 'Be concise.',
+        messages,
+        tools,
+      });
+
+      expect(tools).toEqual(toolsSnapshot);
+      expect(messages).toEqual(messagesSnapshot);
+      expect('cache_control' in tools[0]).toBe(false);
+      expect('cache_control' in textBlock).toBe(false);
+      expect(result.tools).not.toBe(tools);
+      expect(result.tools?.[0]).not.toBe(tools[0]);
+      expect(result.messages).not.toBe(messages);
+      expect(result.messages[0]).not.toBe(message);
+      expect(result.messages[0].content).not.toBe(contentBlocks);
     });
   });
 

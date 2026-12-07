@@ -7,10 +7,12 @@
 import type {Anthropic} from '@anthropic-ai/sdk';
 import type {AnthropicVertex} from '@anthropic-ai/vertex-sdk';
 import {
+  type ContextCacheConfig,
   genaiSchemaToJsonSchema,
   type LlmRequest,
   type LlmResponse,
   logger,
+  useOneHourTtl,
 } from '@google/adk';
 import {
   type Content,
@@ -104,6 +106,158 @@ function normalizeImageMediaType(mimeType: string): ImageMediaType {
 
 function isEmptyOrWhitespaceTextBlock(block: Anthropic.ContentBlock): boolean {
   return block.type === 'text' && block.text.trim().length === 0;
+}
+
+const UNCACHEABLE_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  'thinking',
+  'redacted_thinking',
+]);
+
+type CacheableContentBlockParam = Extract<
+  Anthropic.ContentBlockParam,
+  {cache_control?: Anthropic.CacheControlEphemeral | null}
+>;
+
+function isCacheableContentBlock(
+  block: Anthropic.ContentBlockParam,
+): block is CacheableContentBlockParam {
+  return !UNCACHEABLE_BLOCK_TYPES.has(block.type);
+}
+
+/**
+ * Options for attaching Anthropic prompt caching breakpoints to a request.
+ */
+export interface ApplyCacheBreakpointsParams {
+  /** Cache configuration controlling the ephemeral breakpoint lifetime. */
+  cacheConfig: ContextCacheConfig;
+  /** Optional system instruction string to convert into a cached text block. */
+  system?: string;
+  /** Conversation messages whose final cacheable block receives a breakpoint. */
+  messages: readonly Anthropic.MessageParam[];
+  /** Optional tool definitions whose final entry receives a breakpoint. */
+  tools?: readonly Anthropic.Tool[];
+}
+
+/**
+ * Request fields returned by {@link applyCacheBreakpoints} with breakpoints attached.
+ */
+export interface ApplyCacheBreakpointsResult {
+  /** System instruction converted into a single cached text block when non-empty. */
+  system?: Anthropic.TextBlockParam[];
+  /** Copy of conversation messages with the last cacheable block marked. */
+  messages: Anthropic.MessageParam[];
+  /** Copy of tool definitions with the last tool marked when non-empty. */
+  tools?: Anthropic.Tool[];
+}
+
+/**
+ * Maps a {@link ContextCacheConfig} lifetime onto an Anthropic ephemeral cache-control directive.
+ */
+export function toCacheControl(
+  cacheConfig: ContextCacheConfig,
+): Anthropic.CacheControlEphemeral {
+  if (useOneHourTtl(cacheConfig)) {
+    return {type: 'ephemeral', ttl: '1h'};
+  }
+  return {type: 'ephemeral'};
+}
+
+function markLastCacheableContent(
+  blocks: readonly Anthropic.ContentBlockParam[],
+  cacheControl: Anthropic.CacheControlEphemeral,
+): Anthropic.ContentBlockParam[] | undefined {
+  for (let j = blocks.length - 1; j >= 0; j--) {
+    const block = blocks[j];
+    if (!isCacheableContentBlock(block)) {
+      continue;
+    }
+    const updatedContent = [...blocks];
+    updatedContent[j] = {
+      ...block,
+      cache_control: cacheControl,
+    };
+    return updatedContent;
+  }
+  return undefined;
+}
+
+function markLastCacheableMessageBlock(
+  messages: readonly Anthropic.MessageParam[],
+  cacheControl: Anthropic.CacheControlEphemeral,
+): Anthropic.MessageParam[] {
+  const updatedMessages = [...messages];
+  for (let i = updatedMessages.length - 1; i >= 0; i--) {
+    const message = updatedMessages[i];
+    if (!Array.isArray(message.content)) {
+      continue;
+    }
+    if (message.role === 'system') {
+      // Narrow SystemMessageParam (whose array content is TextBlockParam[] rather
+      // than ContentBlockParam[]) for direct callers of applyCacheBreakpoints.
+      if (message.content.length === 0) {
+        continue;
+      }
+      const lastIndex = message.content.length - 1;
+      const updatedContent = [...message.content];
+      updatedContent[lastIndex] = {
+        ...updatedContent[lastIndex],
+        cache_control: cacheControl,
+      };
+      updatedMessages[i] = {
+        ...message,
+        content: updatedContent,
+      };
+      return updatedMessages;
+    }
+    const updatedContent = markLastCacheableContent(
+      message.content,
+      cacheControl,
+    );
+    if (updatedContent !== undefined) {
+      updatedMessages[i] = {
+        ...message,
+        content: updatedContent,
+      };
+      return updatedMessages;
+    }
+  }
+  return updatedMessages;
+}
+
+/**
+ * Attaches up to three Anthropic prompt caching breakpoints (tools, system
+ * instruction, and last cacheable message block) without mutating inputs.
+ */
+export function applyCacheBreakpoints({
+  cacheConfig,
+  system,
+  messages,
+  tools,
+}: ApplyCacheBreakpointsParams): ApplyCacheBreakpointsResult {
+  const cacheControl = toCacheControl(cacheConfig);
+
+  const updatedTools: Anthropic.Tool[] | undefined =
+    tools !== undefined && tools.length > 0
+      ? [
+          ...tools.slice(0, -1),
+          {...tools[tools.length - 1], cache_control: cacheControl},
+        ]
+      : tools !== undefined
+        ? [...tools]
+        : undefined;
+
+  const updatedSystem: Anthropic.TextBlockParam[] | undefined =
+    typeof system === 'string' && system.length > 0
+      ? [{type: 'text', text: system, cache_control: cacheControl}]
+      : undefined;
+
+  const updatedMessages = markLastCacheableMessageBlock(messages, cacheControl);
+
+  return {
+    system: updatedSystem,
+    messages: updatedMessages,
+    tools: updatedTools,
+  };
 }
 
 /**
