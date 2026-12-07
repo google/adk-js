@@ -3,8 +3,10 @@
  * Copyright 2026 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {InputValidationError} from '@google/adk';
 import {exec, spawn, SpawnOptions} from 'node:child_process';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {promisify} from 'node:util';
 import {AgentFileOptions, AgentLoader} from '../../utils/agent_loader.js';
@@ -90,7 +92,8 @@ export interface CreateDockerFileContentOptions {
 // Matches bearerTokenAuthenticator's RFC 6750 printable non-whitespace ASCII rule.
 const PRINTABLE_ASCII_TOKEN_RE = /^[\x21-\x7e]+$/;
 
-function hasAsciiControlChar(value: string): boolean {
+/** Returns true if `value` contains any ASCII control character (0x00–0x1f or 0x7f). */
+export function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code <= 0x1f || code === 0x7f) {
@@ -432,4 +435,293 @@ export async function resolveDefaultFromGcloudConfig(
 ): Promise<string | undefined> {
   const {stdout} = await execAsync('gcloud config get-value ' + property);
   return stdout.trim();
+}
+
+function normalizePathForComparison(targetPath: string): string {
+  return process.platform === 'darwin' || process.platform === 'win32'
+    ? targetPath.toLowerCase()
+    : targetPath;
+}
+
+function isSameOrAncestorPath(candidate: string, target: string): boolean {
+  const rel = path.relative(
+    normalizePathForComparison(candidate),
+    normalizePathForComparison(target),
+  );
+  return (
+    rel === '' ||
+    (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))
+  );
+}
+
+function getErrorCode(err: unknown): string | undefined {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof err.code === 'string'
+  ) {
+    return err.code;
+  }
+  return undefined;
+}
+
+async function resolveExistingRealpath(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+interface ProtectedTempTarget {
+  readonly targetPath: string;
+  readonly label: string;
+}
+
+function assertPathNotProtectedTarget(
+  candidate: string,
+  targets: readonly ProtectedTempTarget[],
+): void {
+  if (path.parse(candidate).root === candidate) {
+    throw new InputValidationError(
+      'Invalid --temp_folder: cannot use filesystem root as temporary folder.',
+    );
+  }
+  for (const {targetPath, label} of targets) {
+    if (isSameOrAncestorPath(candidate, targetPath)) {
+      throw new InputValidationError(
+        `Invalid --temp_folder: cannot use ${label} as temporary folder.`,
+      );
+    }
+  }
+}
+
+function splitRawPath(rawPath: string): {
+  readonly base: string;
+  readonly segments: readonly string[];
+} {
+  if (process.platform === 'win32') {
+    const parsed = path.parse(rawPath);
+    if (parsed.root === '') {
+      return {
+        base: process.cwd(),
+        segments: rawPath.split(/[\\/]+/).filter((s) => s.length > 0),
+      };
+    }
+    const base = /^[A-Za-z]:$/.test(parsed.root)
+      ? path.resolve(parsed.root)
+      : parsed.root;
+    const rest = rawPath.slice(parsed.root.length);
+    return {
+      base,
+      segments: rest.split(/[\\/]+/).filter((s) => s.length > 0),
+    };
+  }
+  if (rawPath.startsWith('/')) {
+    return {
+      base: '/',
+      segments: rawPath
+        .slice(1)
+        .split('/')
+        .filter((s) => s.length > 0),
+    };
+  }
+  return {
+    base: process.cwd(),
+    segments: rawPath.split('/').filter((s) => s.length > 0),
+  };
+}
+
+function appendRawSegment(base: string, segment: string): string {
+  if (
+    base.endsWith(path.sep) ||
+    (process.platform === 'win32' && base.endsWith('/'))
+  ) {
+    return `${base}${segment}`;
+  }
+  return `${base}${path.sep}${segment}`;
+}
+
+async function assertStrictDirectory(
+  targetPath: string,
+  missingMessage: string,
+  symlinkMessage: string,
+): Promise<void> {
+  let stat: Awaited<ReturnType<typeof fs.lstat>>;
+  try {
+    stat = await fs.lstat(targetPath);
+  } catch (err: unknown) {
+    const code = getErrorCode(err);
+    if (code === 'ENOTDIR') {
+      throw new InputValidationError(
+        'Invalid --temp_folder: temporary folder path must not traverse an existing non-directory file.',
+      );
+    }
+    if (code === 'ENOENT') {
+      throw new InputValidationError(missingMessage);
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new InputValidationError(symlinkMessage);
+  }
+  if (!stat.isDirectory()) {
+    throw new InputValidationError(
+      'Invalid --temp_folder: temporary folder path must not traverse an existing non-directory file.',
+    );
+  }
+}
+
+async function assertRawTraversalMatchesResolved(
+  tempFolder: string,
+): Promise<void> {
+  const {base, segments} = splitRawPath(tempFolder);
+  if (!segments.includes('..')) {
+    return;
+  }
+
+  let rawCursor = base;
+  const lexicalSegments: string[] = [];
+  for (const segment of segments) {
+    if (segment === '.') {
+      continue;
+    }
+    if (segment !== '..') {
+      rawCursor = appendRawSegment(rawCursor, segment);
+      lexicalSegments.push(segment);
+      continue;
+    }
+
+    // Check both the raw parent before '..' and the collapsed parent after '..'
+    // so neither `symlink/..` nor `symlink/sub/..` can escape to another dir.
+    await assertStrictDirectory(
+      rawCursor,
+      'Invalid --temp_folder: temporary folder path must not traverse a missing directory with "..".',
+      'Invalid --temp_folder: temporary folder path must not traverse a symlink with ".."; pass the resolved path without ".." instead.',
+    );
+    rawCursor = appendRawSegment(rawCursor, '..');
+    if (lexicalSegments.length > 0 && lexicalSegments.at(-1) !== '..') {
+      lexicalSegments.pop();
+    } else {
+      lexicalSegments.push('..');
+    }
+    const lexicalUpToHere = path.resolve(base, ...lexicalSegments);
+    await assertStrictDirectory(
+      lexicalUpToHere,
+      'Invalid --temp_folder: temporary folder path must not traverse a missing directory with "..".',
+      'Invalid --temp_folder: temporary folder path must not traverse a symlink with ".."; pass the resolved path without ".." instead.',
+    );
+    const [rawReal, lexicalReal] = await Promise.all([
+      fs.realpath(rawCursor),
+      fs.realpath(lexicalUpToHere),
+    ]);
+    if (
+      normalizePathForComparison(rawReal) !==
+      normalizePathForComparison(lexicalReal)
+    ) {
+      throw new InputValidationError(
+        'Invalid --temp_folder: temporary folder path resolution diverges from resolved path.',
+      );
+    }
+  }
+}
+
+/** Options for {@link assertSafeTempFolder}. */
+export interface AssertSafeTempFolderOptions {
+  readonly tempFolder: string;
+  readonly agentDir: string;
+  readonly agentPath: string;
+}
+
+/**
+ * Rejects catastrophic `--temp_folder` targets, symlink traversals across
+ * `..`, and existing non-directory paths before `fs.rm` runs, returning the
+ * validated resolved path.
+ *
+ * Inspects raw `..` traversal steps before lexical collapse and resolves
+ * realpaths for existing targets while rejecting symlinks via `lstat`, though
+ * path checks before `fs.rm` are not atomic against TOCTOU races and are not
+ * a sandbox.
+ */
+export async function assertSafeTempFolder({
+  tempFolder,
+  agentDir,
+  agentPath,
+}: AssertSafeTempFolderOptions): Promise<string> {
+  const resolved = path.resolve(tempFolder);
+  let homeDir = '';
+  try {
+    homeDir = os.homedir();
+  } catch {
+    // Ignore ERR_SYSTEM_ERROR when $HOME and passwd lookup are unavailable.
+  }
+  const tmpDir = os.tmpdir();
+  const rawTargets: ProtectedTempTarget[] = [
+    ...(homeDir
+      ? [
+          {
+            targetPath: path.resolve(homeDir),
+            label: 'home directory or its ancestor',
+          },
+        ]
+      : []),
+    ...(tmpDir
+      ? [
+          {
+            targetPath: path.resolve(tmpDir),
+            label: 'system temp directory or its ancestor',
+          },
+        ]
+      : []),
+    {
+      targetPath: path.resolve(process.cwd()),
+      label: 'current working directory or its ancestor',
+    },
+    {
+      targetPath: path.resolve(agentDir),
+      label: 'agent directory or its ancestor',
+    },
+    {
+      targetPath: path.resolve(agentPath),
+      label: 'agent path or its ancestor',
+    },
+  ];
+
+  assertPathNotProtectedTarget(resolved, rawTargets);
+  await assertRawTraversalMatchesResolved(tempFolder);
+
+  let stat: Awaited<ReturnType<typeof fs.lstat>> | undefined;
+  try {
+    stat = await fs.lstat(resolved);
+  } catch (err: unknown) {
+    const code = getErrorCode(err);
+    if (code === 'ENOTDIR') {
+      throw new InputValidationError(
+        'Invalid --temp_folder: temporary folder path must not traverse an existing non-directory file.',
+      );
+    }
+    if (code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  if (stat !== undefined && (stat.isSymbolicLink() || !stat.isDirectory())) {
+    throw new InputValidationError(
+      'Invalid --temp_folder: temporary folder path must not target an existing non-directory file.',
+    );
+  }
+
+  if (stat !== undefined) {
+    const realResolved = await resolveExistingRealpath(resolved);
+    const realTargets = await Promise.all(
+      rawTargets.map(async ({targetPath, label}) => ({
+        targetPath: await resolveExistingRealpath(targetPath),
+        label,
+      })),
+    );
+    assertPathNotProtectedTarget(realResolved, realTargets);
+  }
+
+  return resolved;
 }

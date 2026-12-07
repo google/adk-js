@@ -6,7 +6,9 @@
 
 import {InputValidationError} from '@google/adk';
 import {createHash} from 'node:crypto';
+import {statSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
 import {
@@ -52,7 +54,13 @@ vi.mock('node:fs/promises', () => {
   const mockFs = {
     chmod: vi.fn().mockResolvedValue(undefined),
     cp: vi.fn().mockResolvedValue(undefined),
+    lstat: vi
+      .fn()
+      .mockRejectedValue(Object.assign(new Error('ENOENT'), {code: 'ENOENT'})),
     mkdir: vi.fn().mockResolvedValue(undefined),
+    realpath: vi.fn((targetPath: string) =>
+      Promise.resolve(path.resolve(targetPath)),
+    ),
     rm: vi.fn().mockResolvedValue(undefined),
   };
   return {
@@ -642,6 +650,7 @@ describe('createGkeDeploymentManifest', () => {
 });
 
 describe('deployToGke', () => {
+  const resolvedDefaultTempFolder = path.resolve('/tmp/gke-deploy-test');
   const defaultDeployOptions: DeployToGkeOptions = {
     agentPath: '/workspace/agents/my-agent',
     project: 'gke-proj',
@@ -673,6 +682,12 @@ describe('deployToGke', () => {
 
     (isFile as Mock).mockResolvedValue(false);
     (isFolderExists as Mock).mockResolvedValue(false);
+    (fs.lstat as Mock).mockRejectedValue(
+      Object.assign(new Error('ENOENT'), {code: 'ENOENT'}),
+    );
+    (fs.realpath as Mock).mockImplementation((targetPath: string) =>
+      Promise.resolve(path.resolve(targetPath)),
+    );
     (saveToFile as Mock).mockResolvedValue(undefined);
     (tryToFindFileRecursively as Mock).mockResolvedValue(
       '/workspace/agents/package.json',
@@ -713,6 +728,7 @@ describe('deployToGke', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
 
@@ -734,15 +750,16 @@ describe('deployToGke', () => {
 
       expect(fs.cp).toHaveBeenCalledWith(
         'path/to/agentOne.cjs',
-        path.join('/tmp/gke-deploy-test', 'agents', 'agent', 'agentOne.cjs'),
+        path.join(resolvedDefaultTempFolder, 'agents', 'agent', 'agentOne.cjs'),
       );
       expect(saveToFile).toHaveBeenCalledWith(
-        path.join('/tmp/gke-deploy-test', 'package.json'),
+        path.join(resolvedDefaultTempFolder, 'package.json'),
         {dependencies: {'@google/adk': '^2.5.0'}},
       );
 
       const dockerfileSaveCall = (saveToFile as Mock).mock.calls.find(
-        (call) => call[0] === path.join('/tmp/gke-deploy-test', 'Dockerfile'),
+        (call) =>
+          call[0] === path.join(resolvedDefaultTempFolder, 'Dockerfile'),
       );
       expect(dockerfileSaveCall).toBeDefined();
       const dockerfileContent = String(dockerfileSaveCall?.[1] ?? '');
@@ -766,7 +783,7 @@ describe('deployToGke', () => {
 
       const expectedImage = 'gcr.io/gke-proj/gke-svc:20261118-220000';
       const deploymentYamlPath = path.join(
-        '/tmp/gke-deploy-test',
+        resolvedDefaultTempFolder,
         'deployment.yaml',
       );
       const manifestSaveCall = (saveToFile as Mock).mock.calls.find(
@@ -791,7 +808,7 @@ describe('deployToGke', () => {
           'gke-proj',
           '--verbosity',
           'debug',
-          '/tmp/gke-deploy-test',
+          resolvedDefaultTempFolder,
         ],
         expect.objectContaining({stdio: 'inherit'}),
       ]);
@@ -831,7 +848,7 @@ describe('deployToGke', () => {
         expect.stringContaining('kubectl port-forward svc/gke-svc 9090:80'),
       );
 
-      expect(fs.rm).toHaveBeenCalledWith('/tmp/gke-deploy-test', {
+      expect(fs.rm).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
         recursive: true,
         force: true,
       });
@@ -846,7 +863,7 @@ describe('deployToGke', () => {
     });
 
     const dockerfileSaveCall = (saveToFile as Mock).mock.calls.find(
-      (call) => call[0] === path.join('/tmp/gke-deploy-test', 'Dockerfile'),
+      (call) => call[0] === path.join(resolvedDefaultTempFolder, 'Dockerfile'),
     );
     expect(String(dockerfileSaveCall?.[1] ?? '')).toContain(
       'RUN npm install @google/adk-devtools@^2.4.0+build.1',
@@ -854,7 +871,7 @@ describe('deployToGke', () => {
 
     const manifestSaveCall = (saveToFile as Mock).mock.calls.find(
       (call) =>
-        call[0] === path.join('/tmp/gke-deploy-test', 'deployment.yaml'),
+        call[0] === path.join(resolvedDefaultTempFolder, 'deployment.yaml'),
     );
     const manifestContent = String(manifestSaveCall?.[1] ?? '');
     const versionLabels = Array.from(
@@ -918,14 +935,14 @@ describe('deployToGke', () => {
     expect(fs.cp).toHaveBeenCalledWith(
       'path/to/agentOne.cjs',
       path.join(
-        '/tmp/gke-deploy-test',
+        resolvedDefaultTempFolder,
         'agents',
         'support-bot',
         'agentOne.cjs',
       ),
     );
     const dockerfileSaveCall = (saveToFile as Mock).mock.calls.find(
-      (call) => call[0] === path.join('/tmp/gke-deploy-test', 'Dockerfile'),
+      (call) => call[0] === path.join(resolvedDefaultTempFolder, 'Dockerfile'),
     );
     expect(String(dockerfileSaveCall?.[1] ?? '')).toContain(
       '/app/agents/support-bot',
@@ -949,7 +966,7 @@ describe('deployToGke', () => {
     expect(fs.cp).toHaveBeenCalledWith(
       'path/to/agentOne.cjs',
       path.join(
-        '/tmp/gke-deploy-test',
+        resolvedDefaultTempFolder,
         'agents',
         'weather-agent',
         'agentOne.cjs',
@@ -1130,11 +1147,11 @@ describe('deployToGke', () => {
     await deployToGke(defaultDeployOptions);
 
     expect(fs.rm).toHaveBeenCalledTimes(2);
-    expect(fs.rm).toHaveBeenNthCalledWith(1, '/tmp/gke-deploy-test', {
+    expect(fs.rm).toHaveBeenNthCalledWith(1, resolvedDefaultTempFolder, {
       recursive: true,
       force: true,
     });
-    expect(fs.rm).toHaveBeenNthCalledWith(2, '/tmp/gke-deploy-test', {
+    expect(fs.rm).toHaveBeenNthCalledWith(2, resolvedDefaultTempFolder, {
       recursive: true,
       force: true,
     });
@@ -1165,7 +1182,7 @@ describe('deployToGke', () => {
         'Command failed with exit code 1',
       );
 
-      expect(fs.rm).toHaveBeenCalledWith('/tmp/gke-deploy-test', {
+      expect(fs.rm).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
         recursive: true,
         force: true,
       });
@@ -1396,7 +1413,7 @@ describe('deployToGke', () => {
     });
 
     const dockerfileSaveCall = (saveToFile as Mock).mock.calls.find(
-      (call) => call[0] === path.join('/tmp/gke-deploy-test', 'Dockerfile'),
+      (call) => call[0] === path.join(resolvedDefaultTempFolder, 'Dockerfile'),
     );
     const dockerfile = String(dockerfileSaveCall?.[1] ?? '');
     expect(dockerfile).not.toContain(apiToken);
@@ -1404,7 +1421,7 @@ describe('deployToGke', () => {
     expect(dockerfile).toContain('--enable_dev_routes');
 
     const deploymentYamlPath = path.join(
-      '/tmp/gke-deploy-test',
+      resolvedDefaultTempFolder,
       'deployment.yaml',
     );
     expect(saveToFile).toHaveBeenCalledWith(
@@ -1428,7 +1445,7 @@ describe('deployToGke', () => {
     });
 
     const deploymentYamlPath = path.join(
-      '/tmp/gke-deploy-test',
+      resolvedDefaultTempFolder,
       'deployment.yaml',
     );
     const manifestCall = (saveToFile as Mock).mock.calls.find(
@@ -1486,13 +1503,149 @@ describe('deployToGke', () => {
       authToken: 'gke-api-token',
     });
 
-    expect(fs.mkdir).toHaveBeenCalledWith('/tmp/gke-deploy-test', {
+    expect(fs.mkdir).toHaveBeenCalledWith(resolvedDefaultTempFolder, {
       recursive: true,
       mode: 0o700,
     });
-    expect(fs.chmod).toHaveBeenCalledWith('/tmp/gke-deploy-test', 0o700);
+    expect(fs.chmod).toHaveBeenCalledWith(resolvedDefaultTempFolder, 0o700);
     expect(infoSpy).toHaveBeenCalledWith(
       expect.stringContaining('kubectl rollout restart deployment/gke-svc'),
     );
+  });
+
+  describe('tempFolder safety guard', () => {
+    it.each([
+      {
+        label: 'current working directory',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: process.cwd(),
+      },
+      {
+        label: 'agentDir when agentPath is a file',
+        agentPath: '/workspace/agents/agent.ts',
+        isAgentFile: true,
+        tempFolder: '/workspace/agents',
+      },
+      {
+        label: 'agentDir when agentPath is a directory with trailing slash',
+        agentPath: '/workspace/agents/my-agent/',
+        isAgentFile: false,
+        tempFolder: '/workspace/agents/my-agent',
+      },
+      {
+        label: 'empty string resolving to cwd',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: '',
+      },
+    ])(
+      'rejects unsafe --temp_folder ($label) before AgentLoader or fs.rm',
+      async ({agentPath, isAgentFile, tempFolder}) => {
+        (isFile as Mock).mockResolvedValue(isAgentFile);
+        (isFolderExists as Mock).mockResolvedValue(true);
+
+        await expect(
+          deployToGke({
+            ...defaultDeployOptions,
+            agentPath,
+            appName: 'my-agent',
+            tempFolder,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(isFolderExists).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts a normal staging directory inside os.tmpdir()', async () => {
+      const tempFolder = path.join(os.tmpdir(), 'adk-gke-safe-staging');
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await deployToGke({
+        ...defaultDeployOptions,
+        agentPath: '/workspace/agents/my-agent',
+        appName: 'my-agent',
+        tempFolder,
+      });
+
+      expect(spawnMock).toHaveBeenCalled();
+      expect(fs.rm).toHaveBeenCalledWith(tempFolder, {
+        recursive: true,
+        force: true,
+      });
+    });
+
+    it.each([
+      {label: 'symlink/..', suffix: '..'},
+      {label: 'symlink/../target', suffix: `..${path.sep}target`},
+    ])(
+      'rejects $label before AgentLoader, isFolderExists, or fs.rm',
+      async ({suffix}) => {
+        const dirStat = statSync(os.tmpdir());
+        const symlinkStat = Object.assign(statSync(process.execPath), {
+          isDirectory: () => false,
+          isSymbolicLink: () => true,
+        });
+        const stagingRoot = path.resolve(os.tmpdir(), 'adk-gke-symlink-guard');
+        const linkPath = path.join(stagingRoot, 'link');
+        (fs.lstat as Mock).mockImplementation(async (targetPath) => {
+          if (String(targetPath) === linkPath) {
+            return symlinkStat;
+          }
+          return dirStat;
+        });
+
+        await expect(
+          deployToGke({
+            ...defaultDeployOptions,
+            agentPath: '/workspace/agents/my-agent',
+            appName: 'my-agent',
+            tempFolder: `${linkPath}${path.sep}${suffix}`,
+          }),
+        ).rejects.toThrow(/symlink/);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(isFolderExists).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.mkdir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('passes the resolved tempFolder path to isFolderExists, fs.rm, fs.mkdir, gcloud, and finally when .. collapses safely', async () => {
+      const dirStat = statSync(os.tmpdir());
+      const safeStaging = path.resolve(os.tmpdir(), 'adk-gke-safe-dotdot');
+      const rawTempFolder = `${safeStaging}${path.sep}sub${path.sep}..`;
+      (fs.lstat as Mock).mockResolvedValue(dirStat);
+      (isFolderExists as Mock).mockResolvedValue(true);
+
+      await deployToGke({
+        ...defaultDeployOptions,
+        agentPath: '/workspace/agents/my-agent',
+        appName: 'my-agent',
+        tempFolder: rawTempFolder,
+      });
+
+      expect(isFolderExists).toHaveBeenCalledWith(safeStaging);
+      expect(fs.rm).toHaveBeenNthCalledWith(1, safeStaging, {
+        recursive: true,
+        force: true,
+      });
+      expect(fs.mkdir).toHaveBeenCalledWith(safeStaging, {
+        recursive: true,
+        mode: 0o700,
+      });
+      expect(fs.chmod).toHaveBeenCalledWith(safeStaging, 0o700);
+      expect(spawnMock.mock.calls[0]?.[1]).toContain(safeStaging);
+      expect(fs.rm).toHaveBeenNthCalledWith(2, safeStaging, {
+        recursive: true,
+        force: true,
+      });
+    });
   });
 });
