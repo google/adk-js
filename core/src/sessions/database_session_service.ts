@@ -9,6 +9,9 @@ import type {
   FilterQuery,
   LockMode as LockModeEnum,
   MikroORM as MikroORMClass,
+  OrderDefinition,
+  QueryOrderMap,
+  raw as rawFn,
 } from '@mikro-orm/core';
 import type {MikroORMOptions as MikroDBOptions} from './db/operations.js';
 
@@ -48,6 +51,7 @@ type StorageSessionEntity = InstanceType<SchemaModule['StorageSession']>;
 
 let MikroORM: typeof MikroORMClass;
 let LockMode: typeof LockModeEnum;
+let raw: typeof rawFn;
 let ENTITIES: SchemaModule['ENTITIES'];
 let StorageAppState: SchemaModule['StorageAppState'];
 let StorageEvent: SchemaModule['StorageEvent'];
@@ -79,7 +83,7 @@ async function importMikroOrm(): Promise<void> {
     import('./db/operations.js'),
   ]);
 
-  ({MikroORM, LockMode} = core);
+  ({MikroORM, LockMode, raw} = core);
   ({ENTITIES, StorageAppState, StorageEvent, StorageSession, StorageUserState} =
     schema);
   ({
@@ -160,6 +164,7 @@ async function sessionMatchesStorageRevision(
   txEm: EntityManager,
   session: Session,
   eventsComplete: boolean,
+  eventOrderDesc: OrderDefinition<StorageEventEntity>,
   totalEventCount?: number,
 ): Promise<boolean> {
   const sessionWhere = {
@@ -172,7 +177,7 @@ async function sessionMatchesStorageRevision(
   // overwrites nativeUpdate changes.
   const latestStorageEvent = await txEm.findOne(StorageEvent, sessionWhere, {
     fields: ['id'],
-    orderBy: {timestamp: 'DESC', id: 'DESC'},
+    orderBy: eventOrderDesc,
     disableIdentityMap: true,
   });
   if (session.events.length === 0) {
@@ -816,27 +821,57 @@ function hasEnableForeignKeysSql(
   );
 }
 
+function isSqliteOrm(orm: MikroORMClass): boolean {
+  if (
+    typeof orm.driver?.getPlatform !== 'function' ||
+    typeof orm.driver?.getConnection !== 'function'
+  ) {
+    return false;
+  }
+  const schemaHelper = orm.driver.getPlatform()?.getSchemaHelper?.();
+  return (
+    hasEnableForeignKeysSql(schemaHelper) &&
+    schemaHelper
+      .enableForeignKeysSQL()
+      .toLowerCase()
+      .includes('pragma foreign_keys = on')
+  );
+}
+
 /**
  * Belt-and-braces pragma check on the active connection after schema
  * initialization, complementing MikroORM's connect-time pragma for custom
  * SQLite dialects.
  */
 async function ensureSqliteForeignKeys(orm: MikroORMClass): Promise<void> {
-  if (
-    typeof orm.driver?.getPlatform !== 'function' ||
-    typeof orm.driver?.getConnection !== 'function'
-  ) {
-    return;
-  }
-  const schemaHelper = orm.driver.getPlatform()?.getSchemaHelper?.();
-  if (
-    hasEnableForeignKeysSql(schemaHelper) &&
-    schemaHelper
-      .enableForeignKeysSQL()
-      .toLowerCase()
-      .includes('pragma foreign_keys = on')
-  ) {
+  if (isSqliteOrm(orm)) {
     await orm.driver.getConnection().execute(SQLITE_FOREIGN_KEYS_PRAGMA);
+  }
+}
+
+/**
+ * Checks whether SQLite's implicit `rowid` column is available on the `events`
+ * table so same-millisecond events can break ties in exact append order without
+ * altering the v1 database schema.
+ */
+async function supportsSqliteEventRowId(orm: MikroORMClass): Promise<boolean> {
+  if (!isSqliteOrm(orm)) {
+    return false;
+  }
+  try {
+    const eventMeta = orm.getMetadata().find(StorageEvent);
+    const tableName = eventMeta?.tableName ?? 'events';
+    const schemaName = eventMeta?.schema ?? orm.config.get('schema');
+    const platform = orm.driver.getPlatform();
+    const qualifiedTable = schemaName
+      ? `${platform.quoteIdentifier(schemaName)}.${platform.quoteIdentifier(tableName)}`
+      : platform.quoteIdentifier(tableName);
+    await orm.driver
+      .getConnection()
+      .execute(`SELECT rowid FROM ${qualifiedTable} LIMIT 0`);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -846,6 +881,7 @@ async function ensureSqliteForeignKeys(orm: MikroORMClass): Promise<void> {
 export class DatabaseSessionService extends BaseSessionService {
   private orm?: MikroORMClass;
   private initialized = false;
+  private useSqliteRowIdOrder = false;
   private options?: MikroDBOptions;
   private connectionString?: string;
   private readonly staleSession: 'reject' | 'reload';
@@ -908,8 +944,31 @@ export class DatabaseSessionService extends BaseSessionService {
     this.orm = orm;
     await ensureDatabaseCreated(orm);
     await ensureSqliteForeignKeys(orm);
+    this.useSqliteRowIdOrder = await supportsSqliteEventRowId(orm);
     await validateDatabaseSchemaVersion(orm);
     this.initialized = true;
+  }
+
+  /**
+   * Builds a deterministic `orderBy` for `StorageEvent` queries.
+   *
+   * On SQLite tables with `rowid`, ties on `timestamp` break by `rowid` so
+   * same-millisecond events reload in append order. On other SQL dialects,
+   * ties break deterministically by `id` while preserving v1 schema
+   * compatibility.
+   */
+  private getEventOrderBy(
+    direction: 'ASC' | 'DESC',
+  ): OrderDefinition<StorageEventEntity> {
+    if (this.useSqliteRowIdOrder) {
+      return [
+        {timestamp: direction},
+        {
+          [raw((alias) => `${alias}.rowid`)]: direction,
+        } as QueryOrderMap<StorageEventEntity>,
+      ];
+    }
+    return {timestamp: direction, id: direction};
   }
 
   async createSession({
@@ -1036,7 +1095,7 @@ export class DatabaseSessionService extends BaseSessionService {
 
     // Get latest numRecentEvents events or all events in DESC order
     const storageEvents = await em.find(StorageEvent, eventWhere, {
-      orderBy: {timestamp: 'DESC'},
+      orderBy: this.getEventOrderBy('DESC'),
       limit: config?.numRecentEvents,
     });
     // Reverse the events to maintain the original order as we get events in DESC order
@@ -1286,6 +1345,7 @@ export class DatabaseSessionService extends BaseSessionService {
               txEm,
               session,
               rev.eventsComplete,
+              this.getEventOrderBy('DESC'),
               rev.totalEventCount,
             ))
           ) {
@@ -1296,7 +1356,14 @@ export class DatabaseSessionService extends BaseSessionService {
         } else if (rev !== undefined) {
           isStale = storageUpdateTime > effectiveLastUpdateTime;
         } else if (storageUpdateTime > effectiveLastUpdateTime) {
-          if (await sessionMatchesStorageRevision(txEm, session, false)) {
+          if (
+            await sessionMatchesStorageRevision(
+              txEm,
+              session,
+              false,
+              this.getEventOrderBy('DESC'),
+            )
+          ) {
             effectiveLastUpdateTime = storageUpdateTime;
           } else {
             isStale = true;
@@ -1600,7 +1667,7 @@ export class DatabaseSessionService extends BaseSessionService {
             userId: session.userId,
             sessionId: session.id,
           },
-          {orderBy: {timestamp: 'ASC'}},
+          {orderBy: this.getEventOrderBy('ASC')},
         );
         session.events = storageEvents.map((se) => se.eventData);
         upsertSessionEvent(session, event);
