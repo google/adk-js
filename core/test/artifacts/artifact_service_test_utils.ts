@@ -488,6 +488,36 @@ export function runArtifactServiceTests(
       });
       expect(missing).toBeUndefined();
     });
+
+    it('preserves the MIME type of each inline artifact version', async () => {
+      const key = {
+        appName,
+        userId,
+        sessionId,
+        filename: 'report',
+      };
+
+      const firstVersion = await service.saveArtifact({
+        ...key,
+        artifact: {inlineData: {data: 'e30=', mimeType: 'application/json'}},
+      });
+      await service.saveArtifact({
+        ...key,
+        artifact: {inlineData: {data: 'YQ==', mimeType: 'text/plain'}},
+      });
+
+      const first = await service.getArtifactVersion({
+        ...key,
+        version: firstVersion,
+      });
+      const versions = await service.listArtifactVersions(key);
+
+      expect(first?.mimeType).toBe('application/json');
+      expect(versions.map((version) => version.mimeType)).toEqual([
+        'application/json',
+        'text/plain',
+      ]);
+    });
   });
 
   describe('canonicalUri', () => {
