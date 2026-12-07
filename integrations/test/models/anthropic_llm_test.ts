@@ -31,16 +31,24 @@ import {
   it,
   vi,
 } from 'vitest';
+import {
+  contentToMessageParam,
+  TRUNCATED_TOOL_USE_ERROR_MESSAGE,
+} from '../../src/models/anthropic_utils.js';
 
 const {mockMessagesCreate, mockAnthropicVertexCtor, mockImportState} =
   vi.hoisted(() => {
-    const createFn =
-      vi.fn<
-        (
-          body: Anthropic.MessageCreateParamsNonStreaming,
-          options?: Anthropic.RequestOptions,
-        ) => Promise<Anthropic.Message>
-      >();
+    const createFn = vi.fn<
+      (
+        body: Anthropic.MessageCreateParams,
+        options?: Anthropic.RequestOptions,
+      ) => Promise<
+        | Anthropic.Message
+        | (AsyncIterable<Anthropic.RawMessageStreamEvent> & {
+            controller?: {abort?: () => void};
+          })
+      >
+    >();
     const importState = {shouldFailImport: false};
     const ctorFn = vi.fn(function (
       this: {options?: unknown; messages?: {create: typeof createFn}},
@@ -136,6 +144,82 @@ vi.mock('@anthropic-ai/vertex-sdk', () => ({
     return mockAnthropicVertexCtor;
   },
 }));
+
+function createMockStream(
+  events: Anthropic.RawMessageStreamEvent[],
+  options: {
+    controller?: {abort: () => void};
+    onBeforeYield?: (
+      event: Anthropic.RawMessageStreamEvent,
+      index: number,
+    ) => void;
+    onAfterYield?: (
+      event: Anthropic.RawMessageStreamEvent,
+      index: number,
+    ) => void;
+  } = {},
+): AsyncIterable<Anthropic.RawMessageStreamEvent> & {
+  controller?: {abort: () => void};
+} {
+  return {
+    ...(options.controller ? {controller: options.controller} : {}),
+    async *[Symbol.asyncIterator]() {
+      for (let i = 0; i < events.length; i++) {
+        options.onBeforeYield?.(events[i], i);
+        yield events[i];
+        options.onAfterYield?.(events[i], i);
+      }
+    },
+  };
+}
+
+function createMessageStartEvent(
+  overrides: Partial<Anthropic.Message> = {},
+): Anthropic.RawMessageStartEvent {
+  return {
+    type: 'message_start',
+    message: createSampleAnthropicMessage({
+      content: [],
+      stop_reason: null,
+      ...overrides,
+    }),
+  };
+}
+
+function createMessageDeltaEvent({
+  stopReason = 'end_turn',
+  outputTokens = 10,
+  inputTokens = null,
+  cacheReadInputTokens = null,
+  cacheCreationInputTokens = null,
+  thinkingTokens = null,
+}: {
+  stopReason?: Anthropic.StopReason | null;
+  outputTokens?: number;
+  inputTokens?: number | null;
+  cacheReadInputTokens?: number | null;
+  cacheCreationInputTokens?: number | null;
+  thinkingTokens?: number | null;
+} = {}): Anthropic.RawMessageDeltaEvent {
+  return {
+    type: 'message_delta',
+    delta: {
+      container: null,
+      stop_details: null,
+      stop_reason: stopReason,
+      stop_sequence: null,
+    },
+    usage: {
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      cache_creation_input_tokens: cacheCreationInputTokens,
+      cache_read_input_tokens: cacheReadInputTokens,
+      output_tokens_details:
+        thinkingTokens === null ? null : {thinking_tokens: thinkingTokens},
+      server_tool_use: null,
+    },
+  };
+}
 
 function createSampleAnthropicMessage(
   overrides: Partial<Anthropic.Message> = {},
@@ -329,7 +413,7 @@ describe('Claude', () => {
     const responses: LlmResponse[] = [];
     for await (const response of llm.generateContentAsync(
       request,
-      true,
+      false,
       abortController.signal,
     )) {
       responses.push(response);
@@ -343,6 +427,7 @@ describe('Claude', () => {
         parts: [{text: 'Hello from Claude!'}],
       },
       finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-4-6@default',
       usageMetadata: {
         promptTokenCount: 15,
         candidatesTokenCount: 8,
@@ -1039,6 +1124,152 @@ describe('Claude', () => {
     expect(mockAnthropicVertexCtor).toHaveBeenCalledTimes(1);
     expect(mockAnthropicCtor).not.toHaveBeenCalled();
   });
+
+  it('streams text, thinking, tool calls, and usage on Claude (Vertex AI)', async () => {
+    mockMessagesCreate.mockResolvedValue(
+      createMockStream([
+        createMessageStartEvent({
+          model: 'claude-sonnet-4-6@default',
+          usage: {
+            input_tokens: 18,
+            output_tokens: 0,
+            cache_creation_input_tokens: 4,
+            cache_read_input_tokens: 6,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {type: 'thinking', thinking: '', signature: ''},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'thinking_delta', thinking: 'Checking weather.'},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'signature_delta', signature: 'sig_vertex_1'},
+        },
+        {type: 'content_block_stop', index: 0},
+        {
+          type: 'content_block_start',
+          index: 1,
+          content_block: {type: 'text', text: '', citations: null},
+        },
+        {
+          type: 'content_block_delta',
+          index: 1,
+          delta: {type: 'text_delta', text: 'Checking '},
+        },
+        {
+          type: 'content_block_delta',
+          index: 1,
+          delta: {type: 'text_delta', text: 'Paris.'},
+        },
+        {type: 'content_block_stop', index: 1},
+        {
+          type: 'content_block_start',
+          index: 2,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_vertex_stream',
+            name: 'getWeather',
+            input: {},
+            caller: {type: 'direct'},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: {type: 'input_json_delta', partial_json: '{"city": "Paris"}'},
+        },
+        {type: 'content_block_stop', index: 2},
+        createMessageDeltaEvent({
+          stopReason: 'tool_use',
+          outputTokens: 17,
+          thinkingTokens: 5,
+        }),
+        {type: 'message_stop'},
+      ]),
+    );
+
+    const llm = new Claude({model: 'claude-sonnet-4-6@default'});
+    const abortController = new AbortController();
+    const request: LlmRequest = {
+      contents: [{role: 'user', parts: [{text: 'Weather in Paris?'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const responses: LlmResponse[] = [];
+    for await (const response of llm.generateContentAsync(
+      request,
+      true,
+      abortController.signal,
+    )) {
+      responses.push(response);
+    }
+
+    expect(mockMessagesCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: 'claude-sonnet-4-6@default',
+        stream: true,
+      }),
+      {signal: abortController.signal},
+    );
+    expect(responses).toHaveLength(6);
+    expect(responses.slice(0, 5).every((r) => r.partial === true)).toBe(true);
+    expect(
+      responses.slice(0, 5).every((r) => r.finishReason === undefined),
+    ).toBe(true);
+    expect(responses[0]).toEqual({
+      partial: true,
+      content: {
+        role: 'model',
+        parts: [{text: 'Checking weather.', thought: true}],
+      },
+      modelVersion: 'claude-sonnet-4-6@default',
+    });
+    expect(responses[5]).toEqual({
+      content: {
+        role: 'model',
+        parts: [
+          {
+            text: 'Checking weather.',
+            thought: true,
+            thoughtSignature: 'sig_vertex_1',
+          },
+          {text: 'Checking Paris.'},
+          {
+            functionCall: {
+              id: 'toolu_vertex_stream',
+              name: 'getWeather',
+              args: {city: 'Paris'},
+            },
+          },
+        ],
+      },
+      finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-4-6@default',
+      cacheCreationTokenCount: 4,
+      usageMetadata: {
+        promptTokenCount: 28,
+        candidatesTokenCount: 12,
+        thoughtsTokenCount: 5,
+        cachedContentTokenCount: 6,
+        totalTokenCount: 45,
+      },
+      partial: false,
+    });
+  });
 });
 
 describe('AnthropicLlm', () => {
@@ -1168,6 +1399,7 @@ describe('AnthropicLlm', () => {
         parts: [{text: 'Hello, how can I help you?'}],
       },
       finishReason: FinishReason.STOP,
+      modelVersion: 'claude-sonnet-5-5',
       usageMetadata: {
         promptTokenCount: 15,
         candidatesTokenCount: 8,
@@ -1927,5 +2159,1922 @@ describe('AnthropicLlm', () => {
       }),
       undefined,
     );
+  });
+
+  describe('streaming', () => {
+    it('passes stream: true with abortSignal when streaming and omits stream when non-streaming', async () => {
+      mockMessagesCreate
+        .mockResolvedValueOnce(createSampleAnthropicMessage())
+        .mockResolvedValueOnce(
+          createMockStream([
+            createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+            {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {type: 'text', text: '', citations: null},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'Hi'},
+            },
+            {type: 'content_block_stop', index: 0},
+            createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 2}),
+            {type: 'message_stop'},
+          ]),
+        );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const abortController = new AbortController();
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      for await (const _ of llm.generateContentAsync(
+        request,
+        false,
+        abortController.signal,
+      )) {
+        // consume non-streaming
+      }
+      const nonStreamBody = mockMessagesCreate.mock.calls[0]?.[0];
+      expect(nonStreamBody).toBeDefined();
+      expect(nonStreamBody !== undefined && 'stream' in nonStreamBody).toBe(
+        false,
+      );
+      expect(mockMessagesCreate.mock.calls[0]?.[1]).toEqual({
+        signal: abortController.signal,
+      });
+
+      for await (const _ of llm.generateContentAsync(
+        request,
+        true,
+        abortController.signal,
+      )) {
+        // consume streaming
+      }
+      expect(mockMessagesCreate.mock.calls[1]?.[0]).toMatchObject({
+        stream: true,
+      });
+      expect(mockMessagesCreate.mock.calls[1]?.[1]).toEqual({
+        signal: abortController.signal,
+      });
+    });
+
+    it('buffers leading text whitespace until visible text arrives, streams subsequent whitespace verbatim without finishReason, and omits whitespace-only blocks', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({
+            model: 'claude-sonnet-5-5',
+            usage: {
+              input_tokens: 10,
+              output_tokens: 0,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: ' ', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: '\n'},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Hello '},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: ''},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: '   '},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'world!'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {type: 'text', text: '   \n', citations: null},
+          },
+          {type: 'content_block_stop', index: 1},
+          {
+            type: 'content_block_start',
+            index: 2,
+            content_block: {type: 'text', text: 'Done.', citations: null},
+          },
+          {type: 'content_block_stop', index: 2},
+          createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 5}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      // Block 0 flushes buffered leading whitespace with 'Hello ', then '   ',
+      // then 'world!'; whitespace-only block 1 emits nothing; visible block 2
+      // emits 'Done.'; followed by 1 final partial: false response.
+      expect(responses).toHaveLength(5);
+      expect(responses.slice(0, 4)).toEqual([
+        {
+          partial: true,
+          content: {role: 'model', parts: [{text: ' \nHello '}]},
+          modelVersion: 'claude-sonnet-5-5',
+        },
+        {
+          partial: true,
+          content: {role: 'model', parts: [{text: '   '}]},
+          modelVersion: 'claude-sonnet-5-5',
+        },
+        {
+          partial: true,
+          content: {role: 'model', parts: [{text: 'world!'}]},
+          modelVersion: 'claude-sonnet-5-5',
+        },
+        {
+          partial: true,
+          content: {role: 'model', parts: [{text: 'Done.'}]},
+          modelVersion: 'claude-sonnet-5-5',
+        },
+      ]);
+      expect(responses.slice(0, 4).every((r) => !('finishReason' in r))).toBe(
+        true,
+      );
+
+      // Final response skips whitespace-only whole block 1 while keeping blocks 0 and 2
+      expect(responses[4]).toEqual({
+        content: {
+          role: 'model',
+          parts: [{text: ' \nHello    world!'}, {text: 'Done.'}],
+        },
+        finishReason: FinishReason.STOP,
+        modelVersion: 'claude-sonnet-5-5',
+        usageMetadata: {
+          promptTokenCount: 10,
+          candidatesTokenCount: 5,
+          totalTokenCount: 15,
+        },
+        partial: false,
+      });
+    });
+
+    it('emits no partial responses for a whitespace-only end_turn stream', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: '   '},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: '\n\t'},
+          },
+          {type: 'content_block_stop', index: 0},
+          createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 1}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(1);
+      expect(responses[0]).toEqual({
+        finishReason: FinishReason.STOP,
+        modelVersion: 'claude-sonnet-5-5',
+        usageMetadata: {
+          promptTokenCount: 15,
+          candidatesTokenCount: 1,
+          totalTokenCount: 16,
+        },
+        partial: false,
+      });
+      expect(responses[0]?.content).toBeUndefined();
+    });
+
+    it.each<[string[]]>([[['Step 1: ', 'analyze.']], [[]]])(
+      'streams extended thinking without signature partials and attaches thoughtSignature on final (%j)',
+      async (thinkingChunks) => {
+        const events: Anthropic.RawMessageStreamEvent[] = [
+          createMessageStartEvent({
+            model: 'claude-sonnet-5-5',
+            usage: {
+              input_tokens: 15,
+              output_tokens: 0,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'thinking', thinking: '', signature: ''},
+          },
+          ...thinkingChunks.map(
+            (chunk): Anthropic.RawContentBlockDeltaEvent => ({
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'thinking_delta', thinking: chunk},
+            }),
+          ),
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'signature_delta', signature: 'sig_stream_123'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'redacted_thinking',
+              data: 'encrypted_blob',
+            },
+          },
+          {type: 'content_block_stop', index: 1},
+          {
+            type: 'content_block_start',
+            index: 2,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 2,
+            delta: {type: 'text_delta', text: 'Done.'},
+          },
+          {type: 'content_block_stop', index: 2},
+          createMessageDeltaEvent({
+            stopReason: 'end_turn',
+            outputTokens: 30,
+            thinkingTokens: 20,
+          }),
+          {type: 'message_stop'},
+        ];
+        mockMessagesCreate.mockResolvedValue(createMockStream(events));
+
+        const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        const responses: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          {
+            contents: [{role: 'user', parts: [{text: 'Think'}]}],
+            config: {thinkingConfig: {thinkingBudget: 4096}},
+            liveConnectConfig: {},
+            toolsDict: {},
+          },
+          true,
+        )) {
+          responses.push(response);
+        }
+
+        const expectedPartialsCount = thinkingChunks.length + 1;
+        expect(responses).toHaveLength(expectedPartialsCount + 1);
+        for (let i = 0; i < thinkingChunks.length; i++) {
+          expect(responses[i]).toEqual({
+            partial: true,
+            content: {
+              role: 'model',
+              parts: [{text: thinkingChunks[i], thought: true}],
+            },
+            modelVersion: 'claude-sonnet-5-5',
+          });
+        }
+        expect(responses[thinkingChunks.length]).toEqual({
+          partial: true,
+          content: {role: 'model', parts: [{text: 'Done.'}]},
+          modelVersion: 'claude-sonnet-5-5',
+        });
+
+        const final = responses.at(-1);
+        expect(final).toEqual({
+          partial: false,
+          finishReason: FinishReason.STOP,
+          modelVersion: 'claude-sonnet-5-5',
+          usageMetadata: {
+            promptTokenCount: 15,
+            candidatesTokenCount: 10,
+            thoughtsTokenCount: 20,
+            totalTokenCount: 45,
+          },
+          content: {
+            role: 'model',
+            parts: [
+              {
+                text: thinkingChunks.join(''),
+                thought: true,
+                thoughtSignature: 'sig_stream_123',
+              },
+              {
+                thought: true,
+                thoughtSignature: 'encrypted_blob',
+              },
+              {text: 'Done.'},
+            ],
+          },
+        });
+
+        expect(
+          final?.content !== undefined
+            ? contentToMessageParam(final.content)
+            : undefined,
+        ).toEqual({
+          role: 'assistant',
+          content: [
+            {
+              type: 'thinking',
+              thinking: thinkingChunks.join(''),
+              signature: 'sig_stream_123',
+            },
+            {
+              type: 'redacted_thinking',
+              data: 'encrypted_blob',
+            },
+            {type: 'text', text: 'Done.'},
+          ],
+        });
+      },
+    );
+
+    it('does not yield empty partial thought chunks for empty thinking_delta events', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'thinking', thinking: '', signature: ''},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'thinking_delta', thinking: ''},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'signature_delta', signature: 'sig_empty_delta'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'text_delta', text: 'Done.'},
+          },
+          {type: 'content_block_stop', index: 1},
+          createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 3}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(2);
+      expect(responses[0]).toEqual({
+        partial: true,
+        content: {role: 'model', parts: [{text: 'Done.'}]},
+        modelVersion: 'claude-sonnet-5-5',
+      });
+      expect(responses[1]?.content?.parts).toEqual([
+        {text: '', thought: true, thoughtSignature: 'sig_empty_delta'},
+        {text: 'Done.'},
+      ]);
+    });
+
+    it('streams initial non-empty thinking block and handles deltas arriving without block start', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'thinking',
+              thinking: 'Initial ',
+              signature: '',
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'thinking_delta', thinking: 'Orphan thought.'},
+          },
+          {
+            type: 'content_block_delta',
+            index: 2,
+            delta: {type: 'signature_delta', signature: 'sig_orphan'},
+          },
+          {
+            type: 'content_block_delta',
+            index: 3,
+            delta: {type: 'text_delta', text: 'Answer.'},
+          },
+          createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 8}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(4);
+      expect(responses[0]?.content?.parts?.[0]).toEqual({
+        text: 'Initial ',
+        thought: true,
+      });
+      expect(responses[3]?.content?.parts).toEqual([
+        {text: 'Initial ', thought: true},
+        {text: 'Orphan thought.', thought: true},
+        {text: '', thought: true, thoughtSignature: 'sig_orphan'},
+        {text: 'Answer.'},
+      ]);
+    });
+
+    it('streams progressive tool_use partialArgs with fallback modelVersion, empty args, and numeric block sorting across 11+ blocks', async () => {
+      const parallelToolEvents: Anthropic.RawMessageStreamEvent[] = [
+        createMessageStartEvent({model: ''}),
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_0',
+            name: 'checkStatus',
+            input: {},
+            caller: {type: 'direct'},
+          },
+        },
+        {type: 'content_block_stop', index: 0},
+        {
+          type: 'content_block_start',
+          index: 2,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_2',
+            name: 'getWeather',
+            input: {},
+            caller: {type: 'direct'},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: {type: 'input_json_delta', partial_json: '{"ci'},
+        },
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: {type: 'input_json_delta', partial_json: 'ty": "Par'},
+        },
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: {type: 'input_json_delta', partial_json: 'is"}'},
+        },
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: {type: 'input_json_delta', partial_json: ''},
+        },
+        {type: 'content_block_stop', index: 2},
+        // Block index 10 must sort after index 2 numerically, not before
+        {
+          type: 'content_block_start',
+          index: 10,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_10',
+            name: 'getTime',
+            input: {},
+            caller: {type: 'direct'},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 10,
+          delta: {type: 'input_json_delta', partial_json: '{"zone": "UTC"}'},
+        },
+        {type: 'content_block_stop', index: 10},
+        createMessageDeltaEvent({stopReason: 'tool_use', outputTokens: 25}),
+        {type: 'message_stop'},
+      ];
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream(parallelToolEvents),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Run tools'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      const partials = responses.slice(0, -1);
+      expect(partials.every((r) => r.partial === true)).toBe(true);
+      expect(partials.every((r) => r.finishReason === undefined)).toBe(true);
+      expect(partials[0]).toEqual({
+        partial: true,
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'toolu_0',
+                name: 'checkStatus',
+                willContinue: true,
+              },
+            },
+          ],
+        },
+        modelVersion: 'claude-sonnet-5-5',
+      });
+      expect(partials[1]).toEqual({
+        partial: true,
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'toolu_2',
+                name: 'getWeather',
+                willContinue: true,
+              },
+            },
+          ],
+        },
+        modelVersion: 'claude-sonnet-5-5',
+      });
+      expect(partials[2]?.content?.parts?.[0]?.functionCall).toEqual({
+        id: 'toolu_2',
+        name: 'getWeather',
+        willContinue: true,
+      });
+      expect(partials[3]?.content?.parts?.[0]?.functionCall).toEqual({
+        id: 'toolu_2',
+        name: 'getWeather',
+        partialArgs: [
+          {jsonPath: '$.city', stringValue: 'Par', willContinue: true},
+        ],
+        willContinue: true,
+      });
+      expect(partials[4]?.content?.parts?.[0]?.functionCall).toEqual({
+        id: 'toolu_2',
+        name: 'getWeather',
+        partialArgs: [
+          {jsonPath: '$.city', stringValue: 'is', willContinue: false},
+        ],
+        willContinue: true,
+      });
+      expect(partials[5]?.content?.parts?.[0]?.functionCall).toEqual({
+        id: 'toolu_2',
+        name: 'getWeather',
+        willContinue: true,
+      });
+
+      const final = responses.at(-1);
+      expect(final?.partial).toBe(false);
+      expect(final?.finishReason).toBe(FinishReason.STOP);
+      expect(final?.content?.parts).toEqual([
+        {
+          functionCall: {
+            id: 'toolu_0',
+            name: 'checkStatus',
+            args: {},
+          },
+        },
+        {
+          functionCall: {
+            id: 'toolu_2',
+            name: 'getWeather',
+            args: {city: 'Paris'},
+          },
+        },
+        {
+          functionCall: {
+            id: 'toolu_10',
+            name: 'getTime',
+            args: {zone: 'UTC'},
+          },
+        },
+      ]);
+    });
+
+    it('throws a descriptive error on malformed or non-object tool JSON on normal stop', async () => {
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Call tool'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_bad_json',
+              name: 'getWeather',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'input_json_delta', partial_json: '{"city":'},
+          },
+          createMessageDeltaEvent({stopReason: 'tool_use', outputTokens: 4}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      await expect(async () => {
+        for await (const _ of llm.generateContentAsync(request, true)) {
+          // consume stream
+        }
+      }).rejects.toThrow('Invalid JSON arguments for tool "getWeather".');
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_non_obj',
+              name: 'getWeather',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'input_json_delta', partial_json: '["Paris"]'},
+          },
+          createMessageDeltaEvent({stopReason: 'tool_use', outputTokens: 4}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      await expect(async () => {
+        for await (const _ of llm.generateContentAsync(request, true)) {
+          // consume stream
+        }
+      }).rejects.toThrow(
+        'ToolUseBlock input for "getWeather" must be a JSON object.',
+      );
+    });
+
+    it.each(['max_tokens', 'model_context_window_exceeded'] as const)(
+      'omits truncated tool_use without parsing incomplete JSON and reports MAX_TOKENS (%s)',
+      async (stopReason) => {
+        const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        const request: LlmRequest = {
+          contents: [{role: 'user', parts: [{text: 'Write'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+
+        const rawIncompleteJson = '{"path": "app.ts", "content": "unterminated';
+        mockMessagesCreate.mockResolvedValueOnce(
+          createMockStream([
+            createMessageStartEvent({
+              model: 'claude-sonnet-5-5',
+              usage: {
+                input_tokens: 5,
+                output_tokens: 0,
+                cache_creation_input_tokens: 7,
+                cache_read_input_tokens: 2,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: null,
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+            {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {
+                type: 'tool_use',
+                id: 'toolu_trunc',
+                name: 'writeFile',
+                input: {},
+                caller: {type: 'direct'},
+              },
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {
+                type: 'input_json_delta',
+                partial_json: rawIncompleteJson,
+              },
+            },
+            createMessageDeltaEvent({stopReason, outputTokens: 1}),
+            {type: 'message_stop'},
+          ]),
+        );
+
+        const parseSpy = vi.spyOn(JSON, 'parse');
+        const responses: LlmResponse[] = [];
+        try {
+          for await (const response of llm.generateContentAsync(
+            request,
+            true,
+          )) {
+            responses.push(response);
+          }
+          expect(parseSpy).not.toHaveBeenCalledWith(rawIncompleteJson);
+        } finally {
+          parseSpy.mockRestore();
+        }
+
+        const final = responses.at(-1);
+        expect(final).toEqual({
+          finishReason: FinishReason.MAX_TOKENS,
+          errorCode: FinishReason.MAX_TOKENS,
+          errorMessage: TRUNCATED_TOOL_USE_ERROR_MESSAGE,
+          cacheCreationTokenCount: 7,
+          modelVersion: 'claude-sonnet-5-5',
+          usageMetadata: {
+            promptTokenCount: 14,
+            candidatesTokenCount: 1,
+            cachedContentTokenCount: 2,
+            totalTokenCount: 15,
+          },
+          partial: false,
+        });
+        expect(final?.content).toBeUndefined();
+      },
+    );
+
+    it('retains preceding text when a streamed tool_use block is truncated', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Starting file write.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_trunc_with_text',
+              name: 'writeFile',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'input_json_delta', partial_json: '{"incomplete":'},
+          },
+          createMessageDeltaEvent({stopReason: 'max_tokens', outputTokens: 6}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Write'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      const final = responses.at(-1);
+      expect(final?.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(final?.errorCode).toBe(FinishReason.MAX_TOKENS);
+      expect(final?.errorMessage).toBe(TRUNCATED_TOOL_USE_ERROR_MESSAGE);
+      expect(final?.content?.parts).toEqual([{text: 'Starting file write.'}]);
+    });
+
+    it('keeps a completed tool_use block when max_tokens truncates a later text block', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_complete',
+              name: 'getWeather',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {
+              type: 'input_json_delta',
+              partial_json: '{"city": "Paris"}',
+            },
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'text_delta', text: 'Truncated explanation'},
+          },
+          createMessageDeltaEvent({stopReason: 'max_tokens', outputTokens: 12}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Weather'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      const final = responses.at(-1);
+      expect(final?.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(final?.errorCode).toBeUndefined();
+      expect(final?.errorMessage).toBeUndefined();
+      expect(final?.content?.parts).toEqual([
+        {
+          functionCall: {
+            id: 'toolu_complete',
+            name: 'getWeather',
+            args: {city: 'Paris'},
+          },
+        },
+        {text: 'Truncated explanation'},
+      ]);
+    });
+
+    it('keeps a completed tool_use block when max_tokens truncates a later server_tool_use block', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_complete_before_server',
+              name: 'getWeather',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {
+              type: 'input_json_delta',
+              partial_json: '{"city": "Paris"}',
+            },
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'server_tool_use',
+              id: 'srvtoolu_trunc',
+              name: 'web_search',
+              input: {query: 'paris'},
+              caller: {type: 'direct'},
+            },
+          },
+          createMessageDeltaEvent({stopReason: 'max_tokens', outputTokens: 12}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Weather'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      const final = responses.at(-1);
+      expect(final?.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(final?.errorCode).toBeUndefined();
+      expect(final?.errorMessage).toBeUndefined();
+      expect(final?.content?.parts).toEqual([
+        {
+          functionCall: {
+            id: 'toolu_complete_before_server',
+            name: 'getWeather',
+            args: {city: 'Paris'},
+          },
+        },
+      ]);
+    });
+
+    it('omits incomplete tool_use on streamed refusal without throwing and reports SAFETY', async () => {
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Write'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+      const rawIncompleteJson = '{"path": "a';
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_refused',
+              name: 'writeFile',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'input_json_delta', partial_json: rawIncompleteJson},
+          },
+          createMessageDeltaEvent({stopReason: 'refusal', outputTokens: 3}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const noTextResponses: LlmResponse[] = [];
+      try {
+        for await (const r of llm.generateContentAsync(request, true)) {
+          noTextResponses.push(r);
+        }
+        expect(parseSpy).not.toHaveBeenCalledWith(rawIncompleteJson);
+      } finally {
+        parseSpy.mockRestore();
+      }
+      expect(noTextResponses.at(-1)).toEqual({
+        finishReason: FinishReason.SAFETY,
+        errorCode: FinishReason.SAFETY,
+        errorMessage:
+          'Claude stopped with SAFETY (refusal), so tool calls were not returned.',
+        modelVersion: 'claude-sonnet-5-5',
+        usageMetadata: {
+          promptTokenCount: 15,
+          candidatesTokenCount: 3,
+          totalTokenCount: 18,
+        },
+        partial: false,
+      });
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Let me check.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_refused_with_text',
+              name: 'writeFile',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'input_json_delta', partial_json: rawIncompleteJson},
+          },
+          createMessageDeltaEvent({stopReason: 'refusal', outputTokens: 5}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const withTextResponses: LlmResponse[] = [];
+      for await (const r of llm.generateContentAsync(request, true)) {
+        withTextResponses.push(r);
+      }
+      const finalWithText = withTextResponses.at(-1);
+      expect(finalWithText?.finishReason).toBe(FinishReason.SAFETY);
+      expect(finalWithText?.errorCode).toBe(FinishReason.SAFETY);
+      expect(finalWithText?.errorMessage).toBe(
+        'Claude stopped with SAFETY (refusal), so tool calls were not returned.',
+      );
+      expect(finalWithText?.content?.parts).toEqual([{text: 'Let me check.'}]);
+    });
+
+    it('sets errorCode on streamed refusal and max_tokens with only thinking and whitespace', async () => {
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          createMessageDeltaEvent({stopReason: 'refusal', outputTokens: 1}),
+          {type: 'message_stop'},
+        ]),
+      );
+      const refusalResponses: LlmResponse[] = [];
+      for await (const r of llm.generateContentAsync(request, true)) {
+        refusalResponses.push(r);
+      }
+      expect(refusalResponses).toHaveLength(1);
+      expect(refusalResponses[0]).toEqual({
+        finishReason: FinishReason.SAFETY,
+        errorCode: FinishReason.SAFETY,
+        errorMessage: 'Claude stopped with SAFETY (refusal) and no content.',
+        modelVersion: 'claude-sonnet-5-5',
+        usageMetadata: {
+          promptTokenCount: 15,
+          candidatesTokenCount: 1,
+          totalTokenCount: 16,
+        },
+        partial: false,
+      });
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'thinking', thinking: '', signature: ''},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'thinking_delta', thinking: 'Reason.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'text_delta', text: '   '},
+          },
+          {type: 'content_block_stop', index: 1},
+          createMessageDeltaEvent({stopReason: 'max_tokens', outputTokens: 4}),
+          {type: 'message_stop'},
+        ]),
+      );
+      const thinkingOnlyResponses: LlmResponse[] = [];
+      for await (const r of llm.generateContentAsync(request, true)) {
+        thinkingOnlyResponses.push(r);
+      }
+      const finalThinkingOnly = thinkingOnlyResponses.at(-1);
+      expect(finalThinkingOnly?.content?.parts).toEqual([
+        {text: 'Reason.', thought: true},
+      ]);
+      expect(finalThinkingOnly?.errorCode).toBe(FinishReason.MAX_TOKENS);
+      expect(finalThinkingOnly?.errorMessage).toBe(
+        'Claude stopped with MAX_TOKENS (max_tokens) and no content.',
+      );
+    });
+
+    it('handles mid-stream abortSignal clean exit without throwing or emitting a final response', async () => {
+      const abortController = new AbortController();
+      const streamControllerAbort = vi.fn();
+      const events: Anthropic.RawMessageStreamEvent[] = [
+        createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_abort',
+            name: 'writeFile',
+            input: {},
+            caller: {type: 'direct'},
+          },
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'input_json_delta', partial_json: '{"path": "a'},
+        },
+      ];
+
+      // Simulate @anthropic-ai/sdk fromSSEResponse catching AbortError and
+      // returning cleanly after the consumer aborts mid-stream.
+      mockMessagesCreate.mockResolvedValue({
+        controller: {abort: streamControllerAbort},
+        async *[Symbol.asyncIterator]() {
+          for (const event of events) {
+            yield event;
+          }
+          abortController.abort();
+        },
+      });
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const responses: LlmResponse[] = [];
+      try {
+        const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        for await (const response of llm.generateContentAsync(
+          {
+            contents: [{role: 'user', parts: [{text: 'Write'}]}],
+            liveConnectConfig: {},
+            toolsDict: {},
+          },
+          true,
+          abortController.signal,
+        )) {
+          responses.push(response);
+        }
+        expect(parseSpy).not.toHaveBeenCalledWith('{"path": "a');
+      } finally {
+        parseSpy.mockRestore();
+      }
+
+      expect(responses).toHaveLength(2);
+      expect(responses.every((r) => r.partial === true)).toBe(true);
+    });
+
+    it('breaks out of an uncooperative stream and aborts controller when abortSignal fires mid-stream', async () => {
+      const abortController = new AbortController();
+      const streamControllerAbort = vi.fn();
+      const events: Anthropic.RawMessageStreamEvent[] = [
+        createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {type: 'text', text: '', citations: null},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'text_delta', text: 'First'},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'text_delta', text: 'Second'},
+        },
+        createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 2}),
+        {type: 'message_stop'},
+      ];
+
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream(events, {
+          controller: {abort: streamControllerAbort},
+          onAfterYield(_event, idx) {
+            if (idx === 2) {
+              abortController.abort();
+            }
+          },
+        }),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+        abortController.signal,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(1);
+      expect(responses[0]?.content?.parts?.[0]?.text).toBe('First');
+      expect(streamControllerAbort).toHaveBeenCalledTimes(1);
+    });
+
+    it('aborts stream controller on early consumer break and tolerates streams without controller', async () => {
+      const abortSpy = vi.fn();
+      const events: Anthropic.RawMessageStreamEvent[] = [
+        createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {type: 'text', text: '', citations: null},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'text_delta', text: 'Chunk 1'},
+        },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: {type: 'text_delta', text: 'Chunk 2'},
+        },
+        createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 2}),
+        {type: 'message_stop'},
+      ];
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream(events, {controller: {abort: abortSpy}}),
+      );
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      for await (const _ of llm.generateContentAsync(request, true)) {
+        break;
+      }
+      expect(abortSpy).toHaveBeenCalledTimes(1);
+
+      mockMessagesCreate.mockResolvedValueOnce(createMockStream(events));
+      for await (const _ of llm.generateContentAsync(request, true)) {
+        break;
+      }
+    });
+
+    it('returns immediately without calling create when abortSignal is already aborted', async () => {
+      const abortController = new AbortController();
+      abortController.abort();
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+        abortController.signal,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toEqual([]);
+      expect(mockMessagesCreate).not.toHaveBeenCalled();
+    });
+
+    it('treats unexpected stream EOF without message_stop or stop_reason as truncated tool_use with FINISH_REASON_UNSPECIFIED', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({
+            model: 'claude-sonnet-5-5',
+            usage: {
+              input_tokens: 15,
+              output_tokens: 0,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_eof',
+              name: 'writeFile',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'input_json_delta', partial_json: '{"path": "un'},
+          },
+        ]),
+      );
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const responses: LlmResponse[] = [];
+      try {
+        const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        for await (const response of llm.generateContentAsync(
+          {
+            contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+            liveConnectConfig: {},
+            toolsDict: {},
+          },
+          true,
+        )) {
+          responses.push(response);
+        }
+        expect(parseSpy).not.toHaveBeenCalledWith('{"path": "un');
+      } finally {
+        parseSpy.mockRestore();
+      }
+
+      const final = responses.at(-1);
+      expect(final).toEqual({
+        finishReason: FinishReason.FINISH_REASON_UNSPECIFIED,
+        errorCode: FinishReason.FINISH_REASON_UNSPECIFIED,
+        errorMessage:
+          'The stream ended unexpectedly before completion, so tool calls were not returned.',
+        modelVersion: 'claude-sonnet-5-5',
+        usageMetadata: {
+          promptTokenCount: 15,
+          candidatesTokenCount: 0,
+          totalTokenCount: 15,
+        },
+        partial: false,
+      });
+    });
+
+    it('sets FINISH_REASON_UNSPECIFIED errorCode when unexpected EOF ends a text-only stream', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({
+            model: 'claude-sonnet-5-5',
+            usage: {
+              input_tokens: 15,
+              output_tokens: 0,
+              cache_creation_input_tokens: null,
+              cache_read_input_tokens: null,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Partial ans'},
+          },
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(2);
+      expect(responses[0]).toEqual({
+        partial: true,
+        content: {role: 'model', parts: [{text: 'Partial ans'}]},
+        modelVersion: 'claude-sonnet-5-5',
+      });
+      expect(responses[1]).toEqual({
+        content: {role: 'model', parts: [{text: 'Partial ans'}]},
+        finishReason: FinishReason.FINISH_REASON_UNSPECIFIED,
+        errorCode: FinishReason.FINISH_REASON_UNSPECIFIED,
+        errorMessage: 'The stream ended unexpectedly before completion.',
+        modelVersion: 'claude-sonnet-5-5',
+        usageMetadata: {
+          promptTokenCount: 15,
+          candidatesTokenCount: 0,
+          totalTokenCount: 15,
+        },
+        partial: false,
+      });
+    });
+
+    it('sets FINISH_REASON_UNSPECIFIED errorCode when unexpected EOF drops tool_use after preceding text', async () => {
+      const rawIncompleteJson = '{"path": "un';
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Let me check.'},
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'tool_use',
+              id: 'toolu_eof_with_text',
+              name: 'writeFile',
+              input: {},
+              caller: {type: 'direct'},
+            },
+          },
+          {
+            type: 'content_block_delta',
+            index: 1,
+            delta: {type: 'input_json_delta', partial_json: rawIncompleteJson},
+          },
+        ]),
+      );
+
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      const responses: LlmResponse[] = [];
+      try {
+        const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        for await (const response of llm.generateContentAsync(
+          {
+            contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+            liveConnectConfig: {},
+            toolsDict: {},
+          },
+          true,
+        )) {
+          responses.push(response);
+        }
+        expect(parseSpy).not.toHaveBeenCalledWith(rawIncompleteJson);
+      } finally {
+        parseSpy.mockRestore();
+      }
+
+      const final = responses.at(-1);
+      expect(final?.finishReason).toBe(FinishReason.FINISH_REASON_UNSPECIFIED);
+      expect(final?.errorCode).toBe(FinishReason.FINISH_REASON_UNSPECIFIED);
+      expect(final?.errorMessage).toBe(
+        'The stream ended unexpectedly before completion, so tool calls were not returned.',
+      );
+      expect(final?.content?.parts).toEqual([{text: 'Let me check.'}]);
+    });
+
+    it('ignores server-tool content_block_start types and citations_delta gracefully', async () => {
+      mockMessagesCreate.mockResolvedValue(
+        createMockStream([
+          createMessageStartEvent({model: 'claude-sonnet-5-5'}),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'server_tool_use',
+              id: 'srvtoolu_1',
+              name: 'web_search',
+              input: {query: 'adk'},
+              caller: {type: 'direct'},
+            },
+          },
+          {type: 'content_block_stop', index: 0},
+          {
+            type: 'content_block_start',
+            index: 1,
+            content_block: {
+              type: 'web_search_tool_result',
+              tool_use_id: 'srvtoolu_1',
+              caller: {type: 'direct'},
+              content: [],
+            },
+          },
+          {type: 'content_block_stop', index: 1},
+          {
+            type: 'content_block_start',
+            index: 2,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 2,
+            delta: {type: 'text_delta', text: 'Found it.'},
+          },
+          {
+            type: 'content_block_delta',
+            index: 2,
+            delta: {
+              type: 'citations_delta',
+              citation: {
+                type: 'char_location',
+                cited_text: 'Found',
+                document_index: 0,
+                document_title: null,
+                start_char_index: 0,
+                end_char_index: 5,
+                file_id: null,
+              },
+            },
+          },
+          {type: 'content_block_stop', index: 2},
+          createMessageDeltaEvent({stopReason: 'end_turn', outputTokens: 4}),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const responses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(
+        {
+          contents: [{role: 'user', parts: [{text: 'Search'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        true,
+      )) {
+        responses.push(response);
+      }
+
+      expect(responses).toHaveLength(2);
+      expect(responses[0]?.content?.parts).toEqual([{text: 'Found it.'}]);
+      expect(responses[1]?.content?.parts).toEqual([{text: 'Found it.'}]);
+    });
+
+    it.each<{
+      label: string;
+      startCacheRead: number | null;
+      startCacheCreation: number | null;
+      deltaInput: number | null;
+      deltaCacheRead: number | null;
+      deltaCacheCreation: number | null;
+      deltaThinking: number | null;
+      expectedPrompt: number;
+      expectedCached: number | undefined;
+      expectedCreation: number | undefined;
+      expectedCandidates: number;
+      expectedThoughts: number | undefined;
+    }>([
+      {
+        label: 'delta overrides start input and cache counts',
+        startCacheRead: 25,
+        startCacheCreation: 5,
+        deltaInput: 120,
+        deltaCacheRead: 30,
+        deltaCacheCreation: 10,
+        deltaThinking: 4,
+        expectedPrompt: 160,
+        expectedCached: 30,
+        expectedCreation: 10,
+        expectedCandidates: 6,
+        expectedThoughts: 4,
+      },
+      {
+        label: 'delta null preserves start input, cache, and thinking counts',
+        startCacheRead: 25,
+        startCacheCreation: 5,
+        deltaInput: 120,
+        deltaCacheRead: null,
+        deltaCacheCreation: null,
+        deltaThinking: null,
+        expectedPrompt: 150,
+        expectedCached: 25,
+        expectedCreation: 5,
+        expectedCandidates: 8,
+        expectedThoughts: 2,
+      },
+      {
+        label: 'delta explicit zero overrides non-zero start counts',
+        startCacheRead: 25,
+        startCacheCreation: 5,
+        deltaInput: 0,
+        deltaCacheRead: 0,
+        deltaCacheCreation: 0,
+        deltaThinking: 0,
+        expectedPrompt: 0,
+        expectedCached: 0,
+        expectedCreation: 0,
+        expectedCandidates: 10,
+        expectedThoughts: 0,
+      },
+    ])(
+      'merges streaming usage across message_start and message_delta ($label)',
+      async ({
+        startCacheRead,
+        startCacheCreation,
+        deltaInput,
+        deltaCacheRead,
+        deltaCacheCreation,
+        deltaThinking,
+        expectedPrompt,
+        expectedCached,
+        expectedCreation,
+        expectedCandidates,
+        expectedThoughts,
+      }) => {
+        mockMessagesCreate.mockResolvedValue(
+          createMockStream([
+            createMessageStartEvent({
+              model: 'claude-sonnet-5-5',
+              usage: {
+                input_tokens: 3,
+                output_tokens: 1,
+                cache_read_input_tokens: startCacheRead,
+                cache_creation_input_tokens: startCacheCreation,
+                cache_creation: null,
+                inference_geo: null,
+                output_tokens_details: {thinking_tokens: 2},
+                server_tool_use: null,
+                service_tier: null,
+                speed: null,
+              },
+            }),
+            {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {type: 'text', text: '', citations: null},
+            },
+            {
+              type: 'content_block_delta',
+              index: 0,
+              delta: {type: 'text_delta', text: 'Hi'},
+            },
+            {type: 'content_block_stop', index: 0},
+            createMessageDeltaEvent({
+              stopReason: 'end_turn',
+              outputTokens: 10,
+              inputTokens: deltaInput,
+              cacheReadInputTokens: deltaCacheRead,
+              cacheCreationInputTokens: deltaCacheCreation,
+              thinkingTokens: deltaThinking,
+            }),
+            {type: 'message_stop'},
+          ]),
+        );
+
+        const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+        const responses: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          {
+            contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+            liveConnectConfig: {},
+            toolsDict: {},
+          },
+          true,
+        )) {
+          responses.push(response);
+        }
+
+        const final = responses.at(-1);
+        expect(final?.usageMetadata?.promptTokenCount).toBe(expectedPrompt);
+        expect(final?.usageMetadata?.cachedContentTokenCount).toBe(
+          expectedCached,
+        );
+        expect(final?.cacheCreationTokenCount).toBe(expectedCreation);
+        expect(final?.usageMetadata?.candidatesTokenCount).toBe(
+          expectedCandidates,
+        );
+        expect(final?.usageMetadata?.thoughtsTokenCount).toBe(expectedThoughts);
+        expect(final?.usageMetadata?.totalTokenCount).toBe(expectedPrompt + 10);
+      },
+    );
+
+    it('preserves thinkingTokens from message_start and earlier message_delta when a later message_delta reports null output_tokens_details', async () => {
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      const request: LlmRequest = {
+        contents: [{role: 'user', parts: [{text: 'Think'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      };
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({
+            model: 'claude-sonnet-5-5',
+            usage: {
+              input_tokens: 10,
+              output_tokens: 0,
+              cache_read_input_tokens: null,
+              cache_creation_input_tokens: null,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: {thinking_tokens: 30},
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Done'},
+          },
+          {type: 'content_block_stop', index: 0},
+          createMessageDeltaEvent({
+            stopReason: 'end_turn',
+            outputTokens: 50,
+            thinkingTokens: null,
+          }),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const startResponses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(request, true)) {
+        startResponses.push(response);
+      }
+      expect(startResponses.at(-1)?.usageMetadata).toEqual({
+        promptTokenCount: 10,
+        candidatesTokenCount: 20,
+        thoughtsTokenCount: 30,
+        totalTokenCount: 60,
+      });
+
+      mockMessagesCreate.mockResolvedValueOnce(
+        createMockStream([
+          createMessageStartEvent({
+            model: 'claude-sonnet-5-5',
+            usage: {
+              input_tokens: 10,
+              output_tokens: 0,
+              cache_read_input_tokens: null,
+              cache_creation_input_tokens: null,
+              cache_creation: null,
+              inference_geo: null,
+              output_tokens_details: null,
+              server_tool_use: null,
+              service_tier: null,
+              speed: null,
+            },
+          }),
+          {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {type: 'text', text: '', citations: null},
+          },
+          {
+            type: 'content_block_delta',
+            index: 0,
+            delta: {type: 'text_delta', text: 'Done'},
+          },
+          {type: 'content_block_stop', index: 0},
+          createMessageDeltaEvent({
+            stopReason: null,
+            outputTokens: 35,
+            thinkingTokens: 30,
+          }),
+          createMessageDeltaEvent({
+            stopReason: 'end_turn',
+            outputTokens: 50,
+            thinkingTokens: null,
+          }),
+          {type: 'message_stop'},
+        ]),
+      );
+
+      const deltaResponses: LlmResponse[] = [];
+      for await (const response of llm.generateContentAsync(request, true)) {
+        deltaResponses.push(response);
+      }
+      expect(deltaResponses.at(-1)?.usageMetadata).toEqual({
+        promptTokenCount: 10,
+        candidatesTokenCount: 20,
+        thoughtsTokenCount: 30,
+        totalTokenCount: 60,
+      });
+    });
   });
 });
