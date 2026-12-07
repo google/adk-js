@@ -11,6 +11,7 @@ import {
   GenerateContentResponse,
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
+  LogprobsResult,
   Part,
   PartialArg,
 } from '@google/genai';
@@ -333,6 +334,28 @@ class NonProgressiveStrategy implements StreamingStrategy {
   }
 }
 
+function mergeLogprobsResult(
+  existing: LogprobsResult | undefined,
+  incoming: LogprobsResult,
+): LogprobsResult {
+  const merged: LogprobsResult = existing ? {...existing} : {};
+  if (incoming.chosenCandidates !== undefined) {
+    merged.chosenCandidates = existing?.chosenCandidates
+      ? [...existing.chosenCandidates, ...incoming.chosenCandidates]
+      : [...incoming.chosenCandidates];
+  }
+  if (incoming.topCandidates !== undefined) {
+    merged.topCandidates = existing?.topCandidates
+      ? [...existing.topCandidates, ...incoming.topCandidates]
+      : [...incoming.topCandidates];
+  }
+  if (incoming.logProbabilitySum !== undefined) {
+    merged.logProbabilitySum =
+      (existing?.logProbabilitySum ?? 0) + incoming.logProbabilitySum;
+  }
+  return merged;
+}
+
 /** Options for {@link GeminiStreamingResponseAggregator}. */
 export interface GeminiStreamingResponseAggregatorOptions {
   /**
@@ -352,6 +375,11 @@ export class GeminiStreamingResponseAggregator {
   private usageMetadata?: GenerateContentResponseUsageMetadata;
   private groundingMetadata?: GroundingMetadata;
   private citationMetadata?: CitationMetadata;
+  private lastAvgLogprobs?: number;
+  private avgLogprobsWeightedSum = 0;
+  private avgLogprobsTokenCount = 0;
+  private hasUnweightedAvgLogprobs = false;
+  private logprobsResult?: LogprobsResult;
   private response?: GenerateContentResponse;
   private finishReason?: FinishReason;
 
@@ -364,6 +392,26 @@ export class GeminiStreamingResponseAggregator {
     this.strategy = isProgressiveMode
       ? new ProgressiveStrategy()
       : new NonProgressiveStrategy();
+  }
+
+  private recordLogprobs(llmResponse: LlmResponse): void {
+    if (llmResponse.avgLogprobs !== undefined) {
+      this.lastAvgLogprobs = llmResponse.avgLogprobs;
+      const tokenCount =
+        llmResponse.logprobsResult?.chosenCandidates?.length ?? 0;
+      if (tokenCount > 0) {
+        this.avgLogprobsWeightedSum += llmResponse.avgLogprobs * tokenCount;
+        this.avgLogprobsTokenCount += tokenCount;
+      } else {
+        this.hasUnweightedAvgLogprobs = true;
+      }
+    }
+    if (llmResponse.logprobsResult !== undefined) {
+      this.logprobsResult = mergeLogprobsResult(
+        this.logprobsResult,
+        llmResponse.logprobsResult,
+      );
+    }
   }
 
   async *processResponse(
@@ -390,6 +438,7 @@ export class GeminiStreamingResponseAggregator {
       if (llmResponse.citationMetadata) {
         this.citationMetadata = llmResponse.citationMetadata;
       }
+      this.recordLogprobs(llmResponse);
       if (llmResponse.finishReason) {
         this.finishReason = llmResponse.finishReason;
       }
@@ -404,6 +453,7 @@ export class GeminiStreamingResponseAggregator {
     if (llmResponse.citationMetadata) {
       this.citationMetadata = llmResponse.citationMetadata;
     }
+    this.recordLogprobs(llmResponse);
 
     if (llmResponse.finishReason) {
       this.finishReason = llmResponse.finishReason;
@@ -426,7 +476,9 @@ export class GeminiStreamingResponseAggregator {
     const hasMetadata =
       this.usageMetadata !== undefined ||
       this.groundingMetadata !== undefined ||
-      this.citationMetadata !== undefined;
+      this.citationMetadata !== undefined ||
+      this.lastAvgLogprobs !== undefined ||
+      this.logprobsResult !== undefined;
 
     if (!finalParts && !hasMetadata) {
       return undefined;
@@ -437,6 +489,10 @@ export class GeminiStreamingResponseAggregator {
     // must not discard accumulated parts in that case.
     const candidate = this.response?.candidates?.[0];
     const finishReason = this.finishReason ?? candidate?.finishReason;
+    const avgLogprobs =
+      !this.hasUnweightedAvgLogprobs && this.avgLogprobsTokenCount > 0
+        ? this.avgLogprobsWeightedSum / this.avgLogprobsTokenCount
+        : this.lastAvgLogprobs;
 
     return {
       // Only attach a model `content` when there are actual parts to emit. When
@@ -451,6 +507,8 @@ export class GeminiStreamingResponseAggregator {
       content: finalParts ? {role: 'model', parts: finalParts} : undefined,
       groundingMetadata: this.groundingMetadata,
       citationMetadata: this.citationMetadata,
+      avgLogprobs,
+      logprobsResult: this.logprobsResult,
       errorCode: finishReason === FinishReason.STOP ? undefined : finishReason,
       errorMessage:
         finishReason === FinishReason.STOP
