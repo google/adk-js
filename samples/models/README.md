@@ -1,4 +1,4 @@
-# Models Sample (`BaseLlm`, `LlmRequest`, `LlmResponse`, and `LLMRegistry`)
+# Models Sample (`BaseLlm`, `LlmRequest`, `LlmResponse`, `LLMRegistry`, `Gemini`, and `Gemma`)
 
 This sample demonstrates how to drive a model directly from a custom `BaseAgent`: build an `LlmRequest`, resolve a `BaseLlm` by name through `LLMRegistry`, and turn each `LlmResponse` into an event.
 
@@ -9,7 +9,7 @@ This sample demonstrates how to drive a model directly from a custom `BaseAgent`
 1. Builds an `LlmRequest` and appends both a two-part string instruction and a multimodal `Content` instruction (with an inline text attachment reference) via `appendInstructions`.
 2. Appends `ctx.userContent` so the user message remains the final request content.
 3. Creates the model with `LLMRegistry.newLlm(modelName)`.
-4. Yields each `LlmResponse` from `generateContentAsync` as an event built with `createEvent`, preserving `avgLogprobs` and `logprobsResult`.
+4. Yields each `LlmResponse` from `generateContentAsync` as an event built with `createEvent`, preserving `citationMetadata`, `avgLogprobs`, and `logprobsResult`.
 
 `runLiveImpl` delegates to `runAsyncImpl`.
 
@@ -44,10 +44,11 @@ Inside this repository, without the `adk` command installed, run the same CLI fr
 node dev/dist/esm/cli_entrypoint.js web samples
 ```
 
-Set `ADK_SAMPLE_MODEL` to use a different registered model. A Gemini model needs `GEMINI_API_KEY`:
+Set `ADK_SAMPLE_MODEL` to use a different registered model. Gemini and Gemma 3 models need `GEMINI_API_KEY`:
 
 ```bash
 GEMINI_API_KEY=... ADK_SAMPLE_MODEL=gemini-flash-latest npm run sample -- samples/models/agent.ts
+GEMINI_API_KEY=... ADK_SAMPLE_MODEL=gemma-3-27b-it npm run sample -- samples/models/agent.ts
 ```
 
 `samples/` is not an npm workspace, so it is type-checked separately:
@@ -58,4 +59,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Models](../../docs/guides/models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, `LLMRegistry`, and `Gemini`.
+- [Models](../../docs/guides/models/index.md) - `BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, `LLMRegistry`, `Gemini`, and `Gemma`.

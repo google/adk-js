@@ -406,6 +406,8 @@ export {
   isGeminiContextCacheManager,
 } from './models/gemini_context_cache_manager.js';
 export type {GeminiContextCacheManagerOptions} from './models/gemini_context_cache_manager.js';
+export {Gemma, isGemma} from './models/gemma_llm.js';
+export type {GemmaFunctionCallModel, GemmaParams} from './models/gemma_llm.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
 export {appendInstructions} from './models/llm_request.js';
