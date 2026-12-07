@@ -5,7 +5,14 @@
  */
 
 import type {AppOptions, InvocationContext} from '@google/adk';
-import {App, BaseAgent, isApp, validateAppName} from '@google/adk';
+import {
+  App,
+  BaseAgent,
+  createContextCacheConfig,
+  createResumabilityConfig,
+  isApp,
+  validateAppName,
+} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 
 class DummyAgent extends BaseAgent {
@@ -47,5 +54,20 @@ describe('apps/app exports from @google/adk', () => {
     };
 
     expect(new App(options).name).toBe('barrel_app');
+  });
+
+  it('exports createContextCacheConfig and createResumabilityConfig for AppOptions', () => {
+    const contextCacheConfig = createContextCacheConfig({ttlSeconds: 600});
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const options: AppOptions = {
+      name: 'configuredBarrelApp',
+      rootAgent: new DummyAgent(),
+      contextCacheConfig,
+      resumabilityConfig,
+    };
+
+    const app = new App(options);
+    expect(app.contextCacheConfig).toBe(contextCacheConfig);
+    expect(app.resumabilityConfig).toBe(resumabilityConfig);
   });
 });

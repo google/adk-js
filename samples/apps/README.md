@@ -1,13 +1,13 @@
-# Apps Sample (`App`, `isApp`, `validateAppName`, and `createResumabilityConfig`)
+# Apps Sample (`App`, `isApp`, `validateAppName`, `createContextCacheConfig`, and `createResumabilityConfig`)
 
-This sample demonstrates packaging a root `LlmAgent`, an application-wide `BasePlugin`, and a `ResumabilityConfig` into an `App` container and running it through `InMemoryRunner`.
+This sample demonstrates packaging a root `LlmAgent`, an application-wide `BasePlugin`, a `ContextCacheConfig`, and a `ResumabilityConfig` into an `App` container and running it through `InMemoryRunner`.
 
 ## Overview
 
 `samples/apps/agent.ts` exports both `rootAgent` (`appsDemoAgent`) and `app` (`appsDemo`). When run directly via `main()`, it:
 
 1. Checks `isApp(app)` and validates app names with `validateAppName` (including verifying that the reserved name `'user'` is rejected).
-2. Runs a turn with `new InMemoryRunner({app})`, showing that `runner.appName` defaults to `app.name` and `runner.resumabilityConfig` inherits `app.resumabilityConfig`.
+2. Runs a turn with `new InMemoryRunner({app})`, showing that `runner.appName` defaults to `app.name` and `runner.contextCacheConfig` and `runner.resumabilityConfig` inherit `app.contextCacheConfig` and `app.resumabilityConfig`.
 3. Runs a second turn with `new InMemoryRunner({app, appName: 'customAppsDemo'})`, showing explicit `appName` precedence while still invoking `app.plugins`.
 
 ## Running the Sample
@@ -36,5 +36,5 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Apps](../../docs/guides/apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ResumabilityConfig`, and `createResumabilityConfig`.
+- [Apps](../../docs/guides/apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ContextCacheConfig`, `createContextCacheConfig`, `ResumabilityConfig`, and `createResumabilityConfig`.
 - [Runner](../../docs/guides/runners/index.md) - `Runner` and `InMemoryRunner` configuration and precedence rules.

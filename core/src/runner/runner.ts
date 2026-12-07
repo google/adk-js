@@ -80,6 +80,13 @@ import {
   runNodeAsInvocation,
 } from '../workflow/run_node_as_invocation.js';
 
+const FALLBACK_ASYNC_DISPOSE_SYMBOL = Symbol.for('Symbol.asyncDispose');
+
+const ASYNC_DISPOSE_SYMBOL: typeof Symbol.asyncDispose =
+  typeof Symbol.asyncDispose === 'symbol'
+    ? Symbol.asyncDispose
+    : (FALLBACK_ASYNC_DISPOSE_SYMBOL as typeof Symbol.asyncDispose);
+
 const TOOLSET_CLEANUP_TIMEOUT_MS = 10_000;
 
 const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
@@ -91,7 +98,8 @@ const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
  */
 export interface RunnerConfig {
   /**
-   * The application object. If provided, `appName`, `agent`, and `plugins` will default from this app.
+   * The application object. If provided, `appName`, `agent`, `plugins`,
+   * `contextCacheConfig`, and `resumabilityConfig` will default from this app.
    */
   app?: App;
 
@@ -203,7 +211,7 @@ export function isRunner(obj: unknown): obj is Runner {
  * }
  * ```
  */
-export class Runner {
+export class Runner implements AsyncDisposable {
   readonly [RUNNER_SIGNATURE_SYMBOL] = true;
   readonly appName: string;
   /**
@@ -217,8 +225,10 @@ export class Runner {
   readonly memoryService?: BaseMemoryService;
   readonly credentialService?: BaseCredentialService;
   readonly resumabilityConfig?: ResumabilityConfig;
+  /** Context cache configuration applied to LLM agents in the runner. */
   readonly contextCacheConfig?: ResolvedContextCacheConfig;
   readonly autoCreateSession: boolean;
+  private hasWarnedSaveInputBlobsAsArtifacts = false;
 
   /**
    * Creates a new Runner instance.
@@ -349,8 +359,8 @@ export class Runner {
     const {userId, sessionId, stateDelta} = params;
     const runConfig = createRunConfig(params.runConfig);
     let newMessage = params.newMessage;
-    if (newMessage && !newMessage.role) {
-      newMessage.role = 'user';
+    if (newMessage && newMessage.role !== 'user') {
+      newMessage = {...newMessage, role: 'user'};
     }
     rejectReservedFunctionCalls(newMessage);
 
@@ -447,7 +457,16 @@ export class Runner {
 
             // Directly saves the artifacts (if applicable) in the user message and
             // replaces the artifact data with a file name placeholder.
-            if (runConfig.saveInputBlobsAsArtifacts) {
+            if (
+              invocationContext.artifactService &&
+              runConfig.saveInputBlobsAsArtifacts
+            ) {
+              if (!runnerCtx.hasWarnedSaveInputBlobsAsArtifacts) {
+                runnerCtx.hasWarnedSaveInputBlobsAsArtifacts = true;
+                logger.warn(
+                  "The 'saveInputBlobsAsArtifacts' option in RunConfig is deprecated. Use SaveFilesAsArtifactsPlugin instead for better control and flexibility.",
+                );
+              }
               newMessage = await runnerCtx.saveArtifacts(
                 invocationContext.artifactService,
                 invocationContext.invocationId,
@@ -516,6 +535,13 @@ export class Runner {
    */
   async close(): Promise<void> {
     await cleanupToolsets(collectToolsets(this.agent));
+  }
+
+  /**
+   * Disposes the runner by calling {@link close}.
+   */
+  [ASYNC_DISPOSE_SYMBOL](): Promise<void> {
+    return this.close();
   }
 
   private async *runAsyncWithPlugins(
@@ -1020,6 +1046,17 @@ export class Runner {
       yield outputEvent;
     }
   }
+}
+
+if (!Object.is(ASYNC_DISPOSE_SYMBOL, FALLBACK_ASYNC_DISPOSE_SYMBOL)) {
+  Object.defineProperty(Runner.prototype, FALLBACK_ASYNC_DISPOSE_SYMBOL, {
+    value(this: Runner): Promise<void> {
+      return this[ASYNC_DISPOSE_SYMBOL]();
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
 }
 
 /**
