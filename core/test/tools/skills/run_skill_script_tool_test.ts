@@ -203,6 +203,24 @@ describe('RunSkillScriptTool', () => {
     );
   });
 
+  it('runs a script named without the scripts/ prefix from scripts/', async () => {
+    const mockExecutor = new MockCodeExecutor();
+    const toolset = new SkillToolset([mockSkill], {
+      codeExecutor: mockExecutor,
+      scriptOutputDir: outputDir,
+    });
+    const tool = new RunSkillScriptTool(toolset);
+
+    await tool.runAsync({
+      args: {skill_name: 'test-skill', script_path: 'setup.js'},
+      toolContext: createMockContext(),
+    });
+
+    expect(mockExecutor.executeCodeParams?.codeExecutionInput.code).toBe(
+      "require('./scripts/setup.js');",
+    );
+  });
+
   it('extracts skill resource files correctly', async () => {
     const mockExecutor = new MockCodeExecutor();
     const toolset = new SkillToolset([mockSkill], {
@@ -348,5 +366,155 @@ describe('RunSkillScriptTool', () => {
 
     expect(materializeFiles).toHaveBeenLastCalledWith([], outputDir);
     expect(result.outputDirectory).toBe(outputDir);
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'returns SKILL_NOT_FOUND for prototype skill_name %s',
+    async (key) => {
+      const mockExecutor = new MockCodeExecutor();
+      const executeSpy = vi.spyOn(mockExecutor, 'executeCode');
+      const toolset = new SkillToolset([mockSkill], {
+        codeExecutor: mockExecutor,
+        scriptOutputDir: outputDir,
+      });
+      toolset.skills = {};
+      const tool = new RunSkillScriptTool(toolset);
+
+      const result = (await tool.runAsync({
+        args: {skill_name: key, script_path: 'scripts/setup.js'},
+        toolContext: createMockContext(),
+      })) as ToolErrorResponse;
+
+      expect(result).toEqual({
+        error: `Skill '${key}' not found.`,
+        errorCode: 'SKILL_NOT_FOUND',
+      });
+      expect(executeSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'scripts/constructor',
+    'scripts/toString',
+    'scripts/__proto__',
+    'constructor',
+    'toString',
+    '__proto__',
+  ])(
+    'returns SCRIPT_NOT_FOUND for prototype script_path %s on plain scripts map',
+    async (scriptPath) => {
+      const mockExecutor = new MockCodeExecutor();
+      const executeSpy = vi.spyOn(mockExecutor, 'executeCode');
+      const plainScriptsSkill: Skill = {
+        frontmatter: {name: 'plain-scripts-skill', description: 'desc'},
+        instructions: 'inst',
+        resources: {
+          scripts: {},
+        },
+      };
+      const toolset = new SkillToolset([plainScriptsSkill], {
+        codeExecutor: mockExecutor,
+        scriptOutputDir: outputDir,
+      });
+      const tool = new RunSkillScriptTool(toolset);
+
+      const result = (await tool.runAsync({
+        args: {skill_name: 'plain-scripts-skill', script_path: scriptPath},
+        toolContext: createMockContext(),
+      })) as ToolErrorResponse;
+
+      expect(result).toEqual({
+        error: `Script '${scriptPath}' not found in skill 'plain-scripts-skill'.`,
+        errorCode: 'SCRIPT_NOT_FOUND',
+      });
+      expect(executeSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('returns SCRIPT_NOT_FOUND without throwing when scripts map is null', async () => {
+    const mockExecutor = new MockCodeExecutor();
+    const executeSpy = vi.spyOn(mockExecutor, 'executeCode');
+    const nullScriptsSkill = JSON.parse(
+      '{"frontmatter":{"name":"null-scripts-skill","description":"desc"},"instructions":"inst","resources":{"scripts":null}}',
+    ) as Skill;
+    const toolset = new SkillToolset([nullScriptsSkill], {
+      codeExecutor: mockExecutor,
+      scriptOutputDir: outputDir,
+    });
+    const tool = new RunSkillScriptTool(toolset);
+
+    const result = (await tool.runAsync({
+      args: {skill_name: 'null-scripts-skill', script_path: 'scripts/setup.js'},
+      toolContext: createMockContext(),
+    })) as ToolErrorResponse;
+
+    expect(result).toEqual({
+      error:
+        "Script 'scripts/setup.js' not found in skill 'null-scripts-skill'.",
+      errorCode: 'SCRIPT_NOT_FOUND',
+    });
+    expect(executeSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-string skill_name and script_path arguments', async () => {
+    const mockExecutor = new MockCodeExecutor();
+    const executeSpy = vi.spyOn(mockExecutor, 'executeCode');
+    const toolset = new SkillToolset([mockSkill], {
+      codeExecutor: mockExecutor,
+      scriptOutputDir: outputDir,
+    });
+    const tool = new RunSkillScriptTool(toolset);
+
+    expect(
+      await tool.runAsync({
+        args: {skill_name: ['test-skill'], script_path: 'scripts/setup.js'},
+        toolContext: createMockContext(),
+      }),
+    ).toEqual({
+      error: 'Skill name is required.',
+      errorCode: 'MISSING_SKILL_NAME',
+    });
+
+    expect(
+      await tool.runAsync({
+        args: {skill_name: 'test-skill', script_path: {path: 'setup.js'}},
+        toolContext: createMockContext(),
+      }),
+    ).toEqual({
+      error: 'Script path is required.',
+      errorCode: 'MISSING_SCRIPT_PATH',
+    });
+    expect(executeSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns EXECUTION_ERROR without throwing when code executor rejects with a non-Error value', async () => {
+    const mockExecutor = new MockCodeExecutor();
+    const executeSpy = vi
+      .spyOn(mockExecutor, 'executeCode')
+      .mockRejectedValueOnce(null)
+      .mockRejectedValueOnce(Object.create(null));
+    try {
+      const toolset = new SkillToolset([mockSkill], {
+        codeExecutor: mockExecutor,
+        scriptOutputDir: outputDir,
+      });
+      const tool = new RunSkillScriptTool(toolset);
+
+      const nullRes = (await tool.runAsync({
+        args: {skill_name: 'test-skill', script_path: 'scripts/setup.js'},
+        toolContext: createMockContext(),
+      })) as ToolErrorResponse;
+      expect(nullRes.errorCode).toBe('EXECUTION_ERROR');
+      expect(nullRes.error).toContain('Unknown error');
+
+      const nullProtoRes = (await tool.runAsync({
+        args: {skill_name: 'test-skill', script_path: 'scripts/setup.js'},
+        toolContext: createMockContext(),
+      })) as ToolErrorResponse;
+      expect(nullProtoRes.errorCode).toBe('EXECUTION_ERROR');
+      expect(nullProtoRes.error).toContain('[unserializable]');
+    } finally {
+      executeSpy.mockRestore();
+    }
   });
 });

@@ -38,6 +38,49 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** Normalizes a plugin notification without changing the caller's thrown value. */
+export function toError(error: unknown): Error {
+  return error instanceof Error
+    ? error
+    : new Error('Execution threw a non-Error value.', {cause: error});
+}
+
+/** Recognizes cancellation within 32 cause levels, only after signal abort. */
+export function isInvocationCancellation(
+  error: unknown,
+  signal?: AbortSignal,
+): boolean {
+  if (!signal?.aborted) {
+    return false;
+  }
+  const seen = new Set<unknown>();
+  for (let depth = 0; depth < 32 && !seen.has(error); depth++) {
+    if (Object.is(error, signal.reason)) {
+      return true;
+    }
+    seen.add(error);
+    const record = asRecord(error);
+    if (!record) {
+      return false;
+    }
+    // Custom thrown objects can have getters that fail. Inspection must not
+    // replace the original execution failure.
+    try {
+      const name = record['name'];
+      if (name === 'AbortError' || name === 'InvocationAbortedError') {
+        return true;
+      }
+      if (!('cause' in record)) {
+        return false;
+      }
+      error = record['cause'];
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** Returns the first argument that is a string, or `undefined` if none are. */
 function firstString(...values: unknown[]): string | undefined {
   for (const value of values) {
@@ -161,4 +204,20 @@ function formatErrorRecursive(err: unknown, seen: Set<unknown>): string {
  */
 export function formatError(err: unknown): string {
   return formatErrorRecursive(err, new Set<unknown>());
+}
+
+/**
+ * Names the runtime type of `value` for an error message: its constructor name
+ * for an object, `typeof` otherwise.
+ */
+export function describeValueType(value: unknown): string {
+  if (value === null) {
+    return 'null';
+  }
+  if (typeof value === 'object') {
+    return (
+      (value as {constructor?: {name?: string}}).constructor?.name ?? 'object'
+    );
+  }
+  return typeof value;
 }

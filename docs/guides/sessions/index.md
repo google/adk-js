@@ -80,14 +80,18 @@ import {State} from '@google/adk';
 const state = new State({'user:language': 'en'});
 state.set('step', 1);
 state.update({[`${State.APP_PREFIX}theme`]: 'dark'});
+state.setDefault('user:language', 'fr'); // 'en', the stored value stays
+state.setDefault('retries', 0); // 0, the missing key is now set
 
 state.get('step'); // 1
 state.get('missing', 'fallback'); // 'fallback'
 state.has('toString'); // false
-state.toRecord(); // {'user:language': 'en', step: 1, 'app:theme': 'dark'}
+state.toRecord(); // {'user:language': 'en', step: 1, 'app:theme': 'dark', retries: 0}
 ```
 
 `get(key, defaultValue)` looks in the pending delta first and then in the stored value, and returns `defaultValue`, which is `undefined` when omitted, if neither holds the key. `has(key)` reports whether either one holds it. Both look at keys the state holds itself, so a name inherited from `Object.prototype`, such as `toString` or `constructor`, is a missing key rather than a built-in function. `set` and `update` write to both the value and the delta, `hasDelta()` reports whether anything is pending, and `toRecord()` returns the value and the delta merged into one plain object.
+
+`setDefault(key, defaultValue)` initializes a key once. When `has(key)` is `true`, it returns the current value and writes nothing, even when that value is `undefined`. Otherwise it stores `defaultValue` through `set`, so the default reaches the delta, and returns it.
 
 Inside an agent, the delta is what reaches storage. The `stateDelta` on an event's actions is the set of changes the service applies when it appends the event. A service splits the delta by prefix: `app:` keys go to the application's state, `user:` keys go to the user's state, `temp:` keys are dropped, and the rest go to the session. `temp:` keys are dropped from the initial state of `createSession` as well, so they are useful for values that only need to live during one invocation.
 
@@ -137,9 +141,9 @@ The supported URI schemes and the driver package each one needs are below. The d
 | `mssql://`                     | `@mikro-orm/mssql`      |
 | `sqlite://`                    | `@mikro-orm/sqlite`     |
 
-For SQLite, `sqlite://:memory:` and `sqlite:///:memory:` both open a private in-memory database, so two services on that URI do not see each other's sessions. For any other SQLite URI, everything after `sqlite://` is the file path. `sqlite:///var/data/sessions.db` opens the absolute path `/var/data/sessions.db`, and `sqlite://sessions.db` opens `sessions.db` relative to the working directory.
+For SQLite, `sqlite://:memory:` and `sqlite:///:memory:` both open a private in-memory database, so two services on that URI do not see each other's sessions. For any other SQLite URI, everything after `sqlite://` is the file path. `sqlite:///var/data/sessions.db` opens the absolute path `/var/data/sessions.db`, and `sqlite://sessions.db` opens `sessions.db` relative to the working directory. `DatabaseSessionService` ensures `PRAGMA foreign_keys = ON` is active on SQLite connections.
 
-The service connects, creates missing tables and checks the schema version the first time a method runs. Call `init()` yourself to surface a connection error at startup instead of on the first request. `createSession` rejects an id that already exists.
+The service connects, creates missing tables and checks the schema version the first time a method runs. Newly created `events` tables include a composite foreign key `(session_id, app_name, user_id)` referencing `sessions(id, app_name, user_id)` with `ON DELETE CASCADE` and `ON UPDATE CASCADE`. Existing tables are left unaltered, so older databases keep their `events` table without a foreign key. Call `init()` yourself to surface a connection error at startup instead of on the first request. `createSession` rejects an id that already exists.
 
 ### VertexAiSessionService
 

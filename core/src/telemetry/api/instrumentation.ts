@@ -13,6 +13,7 @@ import {
   context,
   type Context,
   createContextKey,
+  propagation,
   type Span,
   SpanStatusCode,
   trace,
@@ -70,6 +71,7 @@ import {
   recordAgentDuration,
   recordAgentTotals,
 } from './internal/metrics/agent.js';
+import {notifyInferenceStart} from './internal/metrics/inference_start_hook.js';
 import {
   recordSkillLoad,
   recordSkillScriptExecution,
@@ -97,6 +99,11 @@ import {
   startNodeSpan,
 } from './internal/trace/node.js';
 import {
+  addMissingHeaders,
+  INCOMING_HEADERS_GETTER,
+  type IncomingHeaders,
+} from './internal/trace/propagation.js';
+import {
   buildMergedToolCallsAttributes,
   buildToolCallAttributes,
   setSkillSpanAttributes,
@@ -115,6 +122,7 @@ export type {
   ExperimentalFeature,
   TelemetryConfig,
 } from './internal/common/config.js';
+export type {IncomingHeaders} from './internal/trace/propagation.js';
 
 function nowMillis(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -321,7 +329,10 @@ export interface RecordInferenceParams {
 interface Inference {
   /** The context carrying the `generate_content` span. */
   readonly context: Context;
-  /** Records a response; ends the span when it reports a finish reason. */
+  /**
+   * Records a response; ends the span when a non-partial response reports a
+   * finish reason.
+   */
   record(llmResponse: LlmResponse): void;
   /** Ends the call, once: ends the span if still open and accumulates totals. */
   finish(failure?: {error: unknown}): void;
@@ -343,10 +354,13 @@ function startInference({
     [GenAiAttr.PROVIDER_NAME]: resolveProviderName(llmRequest.model),
   };
   const span = startInferenceSpan({llmRequest, commonAttributes});
+  notifyInferenceStart();
   const requestDetails = buildRequestOperationDetails(llmRequest);
   const outputMessages: AnyValueMap[] = [];
+  const partialOutputMessages: AnyValueMap[] = [];
   let responseAttributes: Attributes = {};
   let newestUsage: GenerateContentResponseUsageMetadata | undefined;
+  let newestCacheCreation: number | undefined;
   let spanEnded = false;
   let finished = false;
 
@@ -358,9 +372,11 @@ function startInference({
     if (failure) {
       setSpanError(span, failure.error);
     }
+    const finalOutputMessages =
+      outputMessages.length > 0 ? outputMessages : partialOutputMessages;
     const details: OperationDetails =
-      outputMessages.length > 0
-        ? {...requestDetails, [GenAiAttr.OUTPUT_MESSAGES]: outputMessages}
+      finalOutputMessages.length > 0
+        ? {...requestDetails, [GenAiAttr.OUTPUT_MESSAGES]: finalOutputMessages}
         : requestDetails;
     const captureContent = shouldAddContentToLogs(config);
     emitInferenceOperationDetails(span, {
@@ -379,6 +395,8 @@ function startInference({
     context: trace.setSpan(context.active(), span),
     record(llmResponse: LlmResponse): void {
       newestUsage = llmResponse.usageMetadata ?? newestUsage;
+      newestCacheCreation =
+        llmResponse.cacheCreationTokenCount ?? newestCacheCreation;
       if (spanEnded) {
         return;
       }
@@ -389,13 +407,21 @@ function startInference({
       };
       const outputMessage = buildOutputMessage(llmResponse);
       if (outputMessage) {
-        outputMessages.push(outputMessage);
+        if (llmResponse.partial === true) {
+          partialOutputMessages.push(outputMessage);
+        } else {
+          outputMessages.push(outputMessage);
+        }
       }
-      // The call ends at the response that says why generation stopped, which
-      // the model sets on its last response. Ending here, before the response
-      // reaches the caller, keeps what the caller does with it (such as
-      // running the tool the model asked for) outside the span.
-      if (isReportedFinishReason(llmResponse.finishReason)) {
+      // The call ends at the first non-partial response that says why
+      // generation stopped, which closes the span after aggregated content and
+      // usage arrive and before the response reaches the caller (keeping
+      // downstream tool execution outside the span). Partial chunks never run
+      // tools and are often followed by a final non-partial aggregate.
+      if (
+        llmResponse.partial !== true &&
+        isReportedFinishReason(llmResponse.finishReason)
+      ) {
         endSpan();
       }
     },
@@ -407,7 +433,7 @@ function startInference({
       endSpan(failure);
       accumulators.addInferenceCall();
       if (newestUsage !== undefined) {
-        const usage = new TokenUsage(newestUsage);
+        const usage = new TokenUsage(newestUsage, newestCacheCreation);
         if (usage.input !== undefined || usage.output !== undefined) {
           accumulators.addTokens(usage);
         }
@@ -422,9 +448,9 @@ function startInference({
  *
  * Returns the model's responses unchanged. The span is current only while the
  * model stream is being pulled, never while the caller handles a response, and
- * it ends at the first response that reports a finish reason, before that
- * response is returned. If the stream ends, fails or is closed before one
- * arrives, the span ends then. Each call emits exactly one log record, while
+ * it ends at the first non-partial response that reports a finish reason,
+ * before that response is returned. If the stream ends, fails or is closed before
+ * one arrives, the span ends then. Each call emits exactly one log record, while
  * the span is still open.
  */
 export function recordInference(
@@ -912,4 +938,80 @@ export function instrumentMcpFetch(
     });
     return response;
   };
+}
+
+/** A `fetch`-compatible function. */
+export type FetchFunction = (
+  input: Parameters<typeof globalThis.fetch>[0],
+  init?: Parameters<typeof globalThis.fetch>[1],
+) => Promise<Response>;
+
+/**
+ * Returns a `fetch` that sends the active trace context with each request.
+ *
+ * At each call, the globally registered propagator writes the active context
+ * into the request headers: W3C `traceparent` and `tracestate` by default. A
+ * header the caller already sets is kept. When the propagator writes nothing,
+ * for example with no active trace, the request is sent with its arguments
+ * unchanged. A propagator error is logged, never thrown.
+ *
+ * @param fetchImpl The `fetch` that sends the request. Defaults to the global
+ *     `fetch`, read at each call.
+ */
+export function propagateTraceContext(
+  fetchImpl?: FetchFunction,
+): FetchFunction {
+  return (input, init) => {
+    const send = fetchImpl ?? globalThis.fetch;
+    const injected: Record<string, string> = {};
+    try {
+      propagation.inject(context.active(), injected);
+    } catch (error: unknown) {
+      logger.warn(
+        `Failed to inject trace context into a request: ${resolveErrorType(error)}`,
+      );
+      return send(input, init);
+    }
+    if (Object.keys(injected).length === 0) {
+      return send(input, init);
+    }
+    return send(input, {
+      ...init,
+      headers: addMissingHeaders(input, init, injected),
+    });
+  };
+}
+
+/**
+ * Runs `fn` in the trace context that an incoming request carries.
+ *
+ * When no span is active, the globally registered propagator reads the
+ * headers (W3C `traceparent` and `tracestate` by default), and a valid remote
+ * span becomes the parent of the invocation spans `fn` starts. An already
+ * active span, such as an HTTP server span or a remote parent set earlier,
+ * stays the parent, and the headers are ignored. Missing or malformed headers
+ * leave the context unchanged; a propagator error is logged, never thrown.
+ *
+ * @param headers The incoming request headers, such as Node's
+ *     `IncomingMessage.headers`.
+ * @param fn The request handler to run.
+ * @returns What `fn` returns.
+ */
+export function runWithRemoteTraceContext<T>(
+  headers: IncomingHeaders,
+  fn: () => T,
+): T {
+  const active = context.active();
+  if (trace.getSpan(active)) {
+    return fn();
+  }
+  let remote = active;
+  try {
+    remote = propagation.extract(active, headers, INCOMING_HEADERS_GETTER);
+  } catch (error: unknown) {
+    logger.warn(
+      `Failed to extract trace context from a request: ${resolveErrorType(error)}`,
+    );
+  }
+  return context.with(remote, fn);
 }

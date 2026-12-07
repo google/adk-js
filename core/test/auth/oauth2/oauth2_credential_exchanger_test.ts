@@ -4,20 +4,35 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import {inspect} from 'node:util';
+
 import {
   AuthCredential,
   AuthScheme,
   CredentialExchangeError,
+  InputValidationError,
   OAuth2CredentialExchanger,
   OAuthGrantType,
 } from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   determineGrantType,
   exchangeAuthorizationCode,
   exchangeClientCredentials,
 } from '../../../src/auth/oauth2/oauth2_credential_exchanger.js';
 import * as oauth2Utils from '../../../src/auth/oauth2/oauth2_utils.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 vi.mock('../../../src/auth/oauth2/oauth2_utils.js', () => ({
   getTokenEndpoint: vi.fn(),
@@ -27,6 +42,14 @@ vi.mock('../../../src/auth/oauth2/oauth2_utils.js', () => ({
 }));
 
 describe('OAuth2CredentialExchanger', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
   describe('exchange', () => {
     it('throws CredentialExchangeError if authScheme is missing', async () => {
       const exchanger = new OAuth2CredentialExchanger();
@@ -405,6 +428,151 @@ describe('OAuth2CredentialExchanger', () => {
       ).rejects.toThrow('State mismatch detected');
     });
 
+    it('throws CredentialExchangeError when state is set and only bare authCode is provided', async () => {
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          authCode: 'bare-code',
+          state: 'expected-state',
+        },
+      } as AuthCredential;
+      const authScheme = {} as AuthScheme;
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+
+      await expect(
+        exchangeAuthorizationCode({authCredential, authScheme}),
+      ).rejects.toThrow(CredentialExchangeError);
+      expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+    });
+
+    it('throws CredentialExchangeError when state is set and authResponseUri omits state', async () => {
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          authResponseUri: 'https://callback?code=abc',
+          state: 'expected-state',
+        },
+      } as AuthCredential;
+      const authScheme = {} as AuthScheme;
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+
+      await expect(
+        exchangeAuthorizationCode({authCredential, authScheme}),
+      ).rejects.toThrow('State mismatch detected');
+      expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+    });
+
+    it('throws CredentialExchangeError when state is set and authResponseUri is malformed without leaking URI params', async () => {
+      const secretCode = ['secret', 'auth', 'code'].join('-');
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          authResponseUri: `not-a-valid-url?code=${secretCode}&state=expected-state`,
+          state: 'expected-state',
+        },
+      } as AuthCredential;
+      const authScheme = {} as AuthScheme;
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+
+      let caught: unknown;
+      try {
+        await exchangeAuthorizationCode({authCredential, authScheme});
+      } catch (e: unknown) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(CredentialExchangeError);
+      expect((caught as Error).message).toContain(
+        'Failed to parse authResponseUri for state validation',
+      );
+      expect((caught as Error).message).not.toContain(secretCode);
+      expect((caught as Error).cause).toBeUndefined();
+      expect(inspect(caught)).not.toContain(secretCode);
+      expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+    });
+
+    it('uses a static error message so runtime URL parse errors embedding the input URI cannot leak credentials', async () => {
+      const secretCode = ['spidermonkey', 'auth', 'code'].join('-');
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          authResponseUri: `not-a-valid-url?code=${secretCode}&state=expected-state`,
+          state: 'expected-state',
+        },
+      } as AuthCredential;
+      const authScheme = {} as AuthScheme;
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+
+      const OriginalURL = globalThis.URL;
+      class SpiderMonkeyLikeURL extends OriginalURL {
+        constructor(url: string | URL, base?: string | URL) {
+          if (typeof url === 'string' && url.startsWith('not-a-valid-url')) {
+            throw new TypeError(`URL constructor: ${url} is not a valid URL.`);
+          }
+          super(url, base);
+        }
+      }
+      vi.stubGlobal('URL', SpiderMonkeyLikeURL);
+
+      try {
+        let caught: unknown;
+        try {
+          await exchangeAuthorizationCode({authCredential, authScheme});
+        } catch (e: unknown) {
+          caught = e;
+        }
+        expect(caught).toBeInstanceOf(CredentialExchangeError);
+        expect((caught as Error).message).toBe(
+          'Failed to parse authResponseUri for state validation: Invalid URL.',
+        );
+        expect((caught as Error).message).not.toContain(secretCode);
+        expect((caught as Error).cause).toBeUndefined();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('ignores bare authCode when state is set and authResponseUri carries no code', async () => {
+      const authCredential = {
+        oauth2: {
+          clientId: 'id',
+          clientSecret: 'secret',
+          authCode: 'bare-code',
+          authResponseUri: 'https://callback?state=expected-state',
+          state: 'expected-state',
+        },
+      } as AuthCredential;
+      const authScheme = {} as AuthScheme;
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+      vi.mocked(oauth2Utils.parseAuthorizationCode).mockReturnValue(undefined);
+
+      await expect(
+        exchangeAuthorizationCode({authCredential, authScheme}),
+      ).rejects.toThrow('Authorization code not found in auth response.');
+      expect(oauth2Utils.parseAuthorizationCode).toHaveBeenCalledWith(
+        'https://callback?state=expected-state',
+      );
+      expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+    });
+
     it('succeeds if state in authResponseUri matches expected state', async () => {
       const authCredential = {
         oauth2: {
@@ -456,6 +624,152 @@ describe('OAuth2CredentialExchanger', () => {
           codeVerifier: 'verifier-123',
         }),
       );
+    });
+  });
+
+  describe('outbound tokenEndpoint SSRF protection', () => {
+    const unsafeEndpoints = [
+      'http://auth.example.com/token',
+      'https://169.254.169.254/latest/meta-data/',
+      'http://169.254.169.254/computeMetadata/v1/',
+      'https://localhost/token',
+      'http://localhost/token',
+      'https://10.0.0.1/token',
+      'https://127.0.0.1/token',
+    ];
+
+    it.each(unsafeEndpoints)(
+      'rejects unsafe tokenEndpoint %j in exchangeClientCredentials with CredentialExchangeError before constructing body or fetching',
+      async (endpoint) => {
+        const authCredential = {
+          oauth2: {clientId: 'id', clientSecret: 'secret'},
+        } as AuthCredential;
+        const authScheme = {} as AuthScheme;
+        vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(endpoint);
+
+        let caught: unknown;
+        try {
+          await exchangeClientCredentials({authCredential, authScheme});
+        } catch (error: unknown) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(CredentialExchangeError);
+        expect((caught as Error).cause).toBeInstanceOf(InputValidationError);
+        expect(oauth2Utils.createOAuth2TokenRequestBody).not.toHaveBeenCalled();
+        expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(unsafeEndpoints)(
+      'rejects unsafe tokenEndpoint %j in exchangeAuthorizationCode with CredentialExchangeError before constructing body or fetching',
+      async (endpoint) => {
+        const authCredential = {
+          oauth2: {clientId: 'id', clientSecret: 'secret', authCode: 'code'},
+        } as AuthCredential;
+        const authScheme = {} as AuthScheme;
+        vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(endpoint);
+
+        let caught: unknown;
+        try {
+          await exchangeAuthorizationCode({authCredential, authScheme});
+        } catch (error: unknown) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(CredentialExchangeError);
+        expect((caught as Error).cause).toBeInstanceOf(InputValidationError);
+        expect(oauth2Utils.createOAuth2TokenRequestBody).not.toHaveBeenCalled();
+        expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+      'rejects tokenEndpoint resolving to non-global IP %j with CredentialExchangeError in both grant exchanges',
+      async (ip) => {
+        vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+          'https://auth.example.com/token',
+        );
+
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+        await expect(
+          exchangeClientCredentials({
+            authCredential: {
+              oauth2: {clientId: 'id', clientSecret: 'secret'},
+            } as AuthCredential,
+            authScheme: {} as AuthScheme,
+          }),
+        ).rejects.toThrow(CredentialExchangeError);
+
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+        await expect(
+          exchangeAuthorizationCode({
+            authCredential: {
+              oauth2: {
+                clientId: 'id',
+                clientSecret: 'secret',
+                authCode: 'code',
+              },
+            } as AuthCredential,
+            authScheme: {} as AuthScheme,
+          }),
+        ).rejects.toThrow(CredentialExchangeError);
+        expect(oauth2Utils.createOAuth2TokenRequestBody).not.toHaveBeenCalled();
+        expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+      },
+    );
+
+    it('wraps transient DNS resolution errors in CredentialExchangeError without fetching', async () => {
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://auth.example.com/token',
+      );
+
+      lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+      await expect(
+        exchangeClientCredentials({
+          authCredential: {
+            oauth2: {clientId: 'id', clientSecret: 'secret'},
+          } as AuthCredential,
+          authScheme: {} as AuthScheme,
+        }),
+      ).rejects.toThrow(CredentialExchangeError);
+
+      lookupMock.mockRejectedValueOnce(new Error('EAI_AGAIN'));
+      await expect(
+        exchangeAuthorizationCode({
+          authCredential: {
+            oauth2: {
+              clientId: 'id',
+              clientSecret: 'secret',
+              authCode: 'code',
+            },
+          } as AuthCredential,
+          authScheme: {} as AuthScheme,
+        }),
+      ).rejects.toThrow(CredentialExchangeError);
+
+      expect(oauth2Utils.createOAuth2TokenRequestBody).not.toHaveBeenCalled();
+      expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
+    });
+
+    it('allows hostname-based HTTPS token exchange in browser environments without Node DNS', async () => {
+      vi.stubGlobal('window', {});
+      lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://auth.example.com/token',
+      );
+      vi.mocked(oauth2Utils.fetchOAuth2Tokens).mockResolvedValue({
+        accessToken: 'browser-token',
+      });
+
+      const result = await exchangeClientCredentials({
+        authCredential: {
+          oauth2: {clientId: 'id', clientSecret: 'secret'},
+        } as AuthCredential,
+        authScheme: {} as AuthScheme,
+      });
+
+      expect(result.wasExchanged).toBe(true);
+      expect(result.credential.oauth2?.accessToken).toBe('browser-token');
+      expect(lookupMock).not.toHaveBeenCalled();
     });
   });
 });

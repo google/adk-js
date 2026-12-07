@@ -4,23 +4,45 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {AGENT_CARD_PATH, AgentCard} from '@a2a-js/sdk';
-import {InMemoryTaskStore} from '@a2a-js/sdk/server';
+import {
+  AGENT_CARD_PATH,
+  AgentCard,
+  SecurityScheme,
+  type Task,
+} from '@a2a-js/sdk';
+import {
+  InMemoryTaskStore,
+  PushNotificationSender,
+  PushNotificationStore,
+  type ServerCallContext,
+  TaskStore,
+} from '@a2a-js/sdk/server';
 import type {UserBuilder} from '@a2a-js/sdk/server/express';
 import type express from 'express';
 import {StreamingMode} from '../agents/run_config.js';
 import {BaseArtifactService} from '../artifacts/base_artifact_service.js';
+import {InMemoryArtifactService} from '../artifacts/in_memory_artifact_service.js';
+import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
+import {InMemoryCredentialService} from '../auth/credential_service/in_memory_credential_service.js';
+import {getA2aCallerKind} from '../auth/server_auth.js';
 import {BaseMemoryService} from '../memory/base_memory_service.js';
-import {Runner} from '../runner/runner.js';
+import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
+import {Runner, RunnerConfig} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
+import {runWithRemoteTraceContext} from '../telemetry/api/instrumentation.js';
+import {describeValueType} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
-import {RunnableRoot} from '../workflow/run_node_as_invocation.js';
+import {
+  isRunnableRoot,
+  RunnableRoot,
+} from '../workflow/run_node_as_invocation.js';
 import {
   getA2AAgentCard,
   resolveAgentCard,
   ResolveAgentCardOptions,
+  SkillSecurity,
 } from './agent_card.js';
 import {A2AAgentExecutor} from './agent_executor.js';
 import {
@@ -55,6 +77,165 @@ async function loadExpressBindings(): Promise<{
   return {express: expressModule.default, a2aExpress};
 }
 
+const SERVICE_TASK_OWNER = Symbol('serviceTaskOwner');
+const UNAUTHENTICATED_TASK_OWNER = Symbol('unauthenticatedTaskOwner');
+
+type RecordedTaskOwner =
+  string | typeof SERVICE_TASK_OWNER | typeof UNAUTHENTICATED_TASK_OWNER;
+
+interface TaskOwnerRecord {
+  readonly owner: RecordedTaskOwner;
+  settled: boolean;
+  pendingSaves: number;
+}
+
+type TaskCallerPolicy =
+  | {kind: 'service'}
+  | {kind: 'unauthenticated'}
+  | {kind: 'user'; owner: string | null};
+
+/**
+ * Resolves the caller's ownership enforcement policy from `context.user`.
+ */
+function getTaskCallerPolicy(context?: ServerCallContext): TaskCallerPolicy {
+  const user = context?.user;
+  if (!user?.isAuthenticated) {
+    return {kind: 'unauthenticated'};
+  }
+  if (getA2aCallerKind(user) === 'service') {
+    return {kind: 'service'};
+  }
+  const trimmedUserName =
+    typeof user.userName === 'string' ? user.userName.trim() : '';
+  return {
+    kind: 'user',
+    owner: trimmedUserName.length > 0 ? trimmedUserName : null,
+  };
+}
+
+/**
+ * Wraps the default `InMemoryTaskStore` to isolate tasks per authenticated
+ * end-user while allowing unauthenticated development mode (only for unowned
+ * tasks) and `'service'` callers to operate without per-user restrictions.
+ */
+class UserScopedTaskStore implements TaskStore {
+  private readonly taskOwners = new Map<string, TaskOwnerRecord>();
+
+  constructor(private readonly delegate: TaskStore) {}
+
+  async save(task: Task, context?: ServerCallContext): Promise<void> {
+    const policy = getTaskCallerPolicy(context);
+    const existing = this.taskOwners.get(task.id);
+    let targetOwner: RecordedTaskOwner;
+
+    switch (policy.kind) {
+      case 'service':
+        targetOwner = SERVICE_TASK_OWNER;
+        break;
+      case 'unauthenticated':
+        if (
+          existing !== undefined &&
+          existing.owner !== UNAUTHENTICATED_TASK_OWNER
+        ) {
+          throw new Error(
+            `Task '${task.id}' cannot be modified by an unauthenticated caller.`,
+          );
+        }
+        targetOwner = UNAUTHENTICATED_TASK_OWNER;
+        break;
+      case 'user':
+        if (policy.owner === null) {
+          throw new Error(
+            `Task '${task.id}' cannot be saved without a valid authenticated userName.`,
+          );
+        }
+        if (existing !== undefined && existing.owner !== policy.owner) {
+          throw new Error(
+            `Task '${task.id}' cannot be modified by a different user.`,
+          );
+        }
+        targetOwner = policy.owner;
+        break;
+      default: {
+        const exhaustive: never = policy;
+        throw new Error(`Unknown caller policy: ${JSON.stringify(exhaustive)}`);
+      }
+    }
+
+    // Claim ownership synchronously before awaiting `delegate.save` so
+    // concurrent first-save races cannot bypass isolation; preserve existing
+    // ownership when a `'service'` caller updates an already-owned task.
+    const record: TaskOwnerRecord = existing ?? {
+      owner: targetOwner,
+      settled: false,
+      pendingSaves: 0,
+    };
+    if (!existing) {
+      this.taskOwners.set(task.id, record);
+    }
+
+    record.pendingSaves++;
+    try {
+      await this.delegate.save(task, context);
+      record.pendingSaves--;
+      record.settled = true;
+    } catch (error: unknown) {
+      record.pendingSaves--;
+      if (
+        !record.settled &&
+        record.pendingSaves === 0 &&
+        this.taskOwners.get(task.id) === record
+      ) {
+        this.taskOwners.delete(task.id);
+      }
+      throw error;
+    }
+  }
+
+  async load(
+    taskId: string,
+    context?: ServerCallContext,
+  ): Promise<Task | undefined> {
+    const policy = getTaskCallerPolicy(context);
+    const existing = this.taskOwners.get(taskId);
+
+    switch (policy.kind) {
+      case 'service':
+        return this.delegate.load(taskId, context);
+      case 'unauthenticated':
+        if (
+          existing !== undefined &&
+          existing.owner !== UNAUTHENTICATED_TASK_OWNER
+        ) {
+          return undefined;
+        }
+        return this.delegate.load(taskId, context);
+      case 'user':
+        if (policy.owner === null || existing?.owner !== policy.owner) {
+          return undefined;
+        }
+        return this.delegate.load(taskId, context);
+      default: {
+        const exhaustive: never = policy;
+        throw new Error(`Unknown caller policy: ${JSON.stringify(exhaustive)}`);
+      }
+    }
+  }
+}
+
+/**
+ * Express middleware that runs the rest of an A2A request in the trace
+ * context its headers carry, so the agent invocation continues the caller's
+ * trace.
+ */
+function continueRemoteTrace(
+  req: express.Request,
+  _res: express.Response,
+  next: express.NextFunction,
+): void {
+  runWithRemoteTraceContext(req.headers, () => next());
+}
+
 /**
  * A request authenticator for the A2A surface.
  *
@@ -78,8 +259,15 @@ export interface ToA2aOptions {
   port?: number;
   /** The protocol for the A2A RPC URL (default: "http") */
   protocol?: string;
-  /** The base path for the A2A RPC URL (default: "a2a") */
+  /** The base path for the A2A RPC URL (default: "") */
   basePath?: string;
+  /**
+   * Optional path prefix to serve the agent under (for example,
+   * `"analysis-agent"`). Leading and trailing slashes are normalized so
+   * `"analysis-agent"`, `"/analysis-agent"`, and `"/analysis-agent/"` all
+   * mount at `"/analysis-agent"`.
+   */
+  rpcPath?: string;
   /** Optional pre-built AgentCard object or path to agent card JSON */
   agentCard?: AgentCard | string;
   /**
@@ -90,6 +278,32 @@ export interface ToA2aOptions {
    * what each option relaxes and why both default to failing closed.
    */
   resolveAgentCardOptions?: ResolveAgentCardOptions;
+  /**
+   * Optional A2A task store for persisting task state.
+   *
+   * When omitted, `toA2a` creates a default `InMemoryTaskStore` wrapped with
+   * per-user ownership isolation for authenticated user callers. Custom
+   * `TaskStore` implementations are passed through untouched and must enforce
+   * caller isolation themselves using `context.user`.
+   */
+  taskStore?: TaskStore;
+  /** Optional A2A push notification configuration store. */
+  pushConfigStore?: PushNotificationStore;
+  /** Optional A2A push notification sender. */
+  pushNotificationSender?: PushNotificationSender;
+  /** Optional factory function that creates an {@link A2AAgentExecutor} from a {@link Runner}. */
+  agentExecutorFactory?: (runner: Runner) => A2AAgentExecutor;
+  /**
+   * Optional security scheme definitions included on the generated `AgentCard`.
+   * Ignored with a warning when {@link ToA2aOptions.agentCard} is provided.
+   */
+  securitySchemes?: Record<string, SecurityScheme>;
+  /**
+   * Optional default security requirements applied to all generated skills on
+   * the card unless overridden per tool via `BaseTool.customMetadata['security']`.
+   * Ignored with a warning when {@link ToA2aOptions.agentCard} is provided.
+   */
+  defaultSkillSecurity?: SkillSecurity;
   /** Optional pre-built Runner object */
   runner?: Runner;
   /** Optional session service */
@@ -98,6 +312,8 @@ export interface ToA2aOptions {
   memoryService?: BaseMemoryService;
   /** Optional artifact service */
   artifactService?: BaseArtifactService;
+  /** Optional credential service */
+  credentialService?: BaseCredentialService;
   /** Optional existing express application */
   app?: express.Application;
   /**
@@ -172,14 +388,21 @@ function resolveA2aUserBuilder(
 /**
  * Converts an ADK agent to an Express application with A2A handlers.
  *
- * @param agent The ADK agent to convert
+ * @param agent The ADK agent or workflow to convert
  * @param options Configuration options
  * @returns An Express application
+ * @throws TypeError when `agent` is not a `BaseAgent` or `Workflow`.
  */
 export async function toA2a(
   agent: RunnableRoot,
   options: ToA2aOptions = {},
 ): Promise<express.Application> {
+  if (!isRunnableRoot(agent)) {
+    throw new TypeError(
+      `toA2a requires a BaseAgent or Workflow, got ${describeValueType(agent)}.`,
+    );
+  }
+
   const {express: expressFactory, a2aExpress} = await loadExpressBindings();
 
   // Fail closed before doing any work: the A2A surface must be authenticated
@@ -189,39 +412,93 @@ export async function toA2a(
   const host = options.host ?? 'localhost';
   const port = options.port ?? 8000;
   const protocol = options.protocol ?? 'http';
-  const basePath = options.basePath || '';
+  let basePath: string;
+  let basePathOption: 'rpcPath' | 'basePath';
+  if (options.rpcPath !== undefined) {
+    const normalizedRpcPath = options.rpcPath.replace(/^\/+|\/+$/g, '');
+    basePath = normalizedRpcPath ? `/${normalizedRpcPath}` : '';
+    basePathOption = 'rpcPath';
+  } else {
+    basePath = options.basePath || '';
+    basePathOption = 'basePath';
+  }
   const rpcUrl = `${protocol}://${host}:${port}${basePath}`;
+
+  if (options.agentCard && basePath.replace(/^\/+|\/+$/g, '')) {
+    logger.warn(
+      `Both agentCard and ${basePathOption} were provided; routes are mounted under "${basePath}" ` +
+        "but the provided agentCard's advertised url is left unchanged, so " +
+        'clients reading the card may not reach the served location.',
+    );
+  }
+
+  let securitySchemes = options.securitySchemes;
+  let defaultSkillSecurity = options.defaultSkillSecurity;
+  if (
+    options.agentCard &&
+    (securitySchemes !== undefined || defaultSkillSecurity !== undefined)
+  ) {
+    logger.warn(
+      'Both agentCard and securitySchemes/defaultSkillSecurity were provided; ' +
+        'the provided agentCard is used as-is, so securitySchemes and ' +
+        'defaultSkillSecurity are ignored.',
+    );
+    securitySchemes = undefined;
+    defaultSkillSecurity = undefined;
+  }
+
+  const transports = [
+    {
+      url: `${rpcUrl}/jsonrpc`,
+      transport: 'JSONRPC',
+    },
+    {
+      url: `${rpcUrl}/rest`,
+      transport: 'HTTP+JSON',
+    },
+  ];
   const agentCard = options.agentCard
     ? await resolveAgentCard(options.agentCard, options.resolveAgentCardOptions)
-    : await getA2AAgentCard(agent, [
-        {
-          url: `${rpcUrl}/jsonrpc`,
-          transport: 'JSONRPC',
-        },
-        {
-          url: `${rpcUrl}/rest`,
-          transport: 'HTTP+JSON',
-        },
-      ]);
+    : await getA2AAgentCard(agent, transports, {
+        securitySchemes,
+        defaultSkillSecurity,
+      });
 
-  const agentExecutor = new A2AAgentExecutor({
-    runner: options.runner || {
-      agent,
-      appName: agent.name,
-      sessionService: options.sessionService || new InMemorySessionService(),
-      memoryService: options.memoryService,
-      artifactService: options.artifactService,
-    },
-    runConfig: {
-      streamingMode: StreamingMode.SSE,
-    },
-  });
+  const defaultRunnerConfig: RunnerConfig = {
+    agent,
+    appName: agent.name,
+    sessionService: options.sessionService ?? new InMemorySessionService(),
+    memoryService: options.memoryService ?? new InMemoryMemoryService(),
+    artifactService: options.artifactService ?? new InMemoryArtifactService(),
+    credentialService:
+      options.credentialService ?? new InMemoryCredentialService(),
+  };
 
-  const requestHandler = new AdkDefaultRequestHandler(
-    agentCard,
-    new InMemoryTaskStore(),
-    agentExecutor,
-  );
+  const agentExecutor = options.agentExecutorFactory
+    ? options.agentExecutorFactory(
+        options.runner ?? new Runner(defaultRunnerConfig),
+      )
+    : new A2AAgentExecutor({
+        runner: options.runner ?? defaultRunnerConfig,
+        runConfig: {
+          streamingMode: StreamingMode.SSE,
+        },
+      });
+
+  const taskStore =
+    options.taskStore ?? new UserScopedTaskStore(new InMemoryTaskStore());
+  const requestHandler =
+    options.pushConfigStore !== undefined ||
+    options.pushNotificationSender !== undefined
+      ? new AdkDefaultRequestHandler(
+          agentCard,
+          taskStore,
+          agentExecutor,
+          undefined,
+          options.pushConfigStore,
+          options.pushNotificationSender,
+        )
+      : new AdkDefaultRequestHandler(agentCard, taskStore, agentExecutor);
 
   const app = options.app ?? expressFactory();
   if (!options.app) {
@@ -239,6 +516,7 @@ export async function toA2a(
   );
   app.use(
     `${basePath}/rest`,
+    continueRemoteTrace,
     a2aExpress.restHandler({
       requestHandler,
       userBuilder,
@@ -246,6 +524,7 @@ export async function toA2a(
   );
   app.use(
     `${basePath}/jsonrpc`,
+    continueRemoteTrace,
     a2aExpress.jsonRpcHandler({
       requestHandler,
       userBuilder,

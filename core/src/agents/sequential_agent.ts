@@ -5,12 +5,35 @@
  */
 import {Event} from '../events/event.js';
 import {FunctionTool} from '../tools/function_tool.js';
-
+import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent} from './base_agent.js';
-import {InvocationContext} from './invocation_context.js';
+import {InvocationContext, PauseTracker} from './invocation_context.js';
 import {isLlmAgent} from './llm_agent.js';
 import {ReadonlyContext} from './readonly_context.js';
+
+/**
+ * Serialized checkpoint state for {@link SequentialAgent}.
+ */
+export interface SequentialAgentState {
+  /** The name of the current sub-agent to run. */
+  currentSubAgent: string;
+}
+
+/**
+ * Creates a {@link SequentialAgentState} with default values.
+ *
+ * @param params Optional partial state overriding defaults.
+ * @returns A {@link SequentialAgentState} object.
+ */
+export function createSequentialAgentState(
+  params: Partial<SequentialAgentState> = {},
+): SequentialAgentState {
+  return {
+    currentSubAgent: '',
+    ...params,
+  };
+}
 
 const TASK_COMPLETED_TOOL_NAME = 'task_completed';
 
@@ -57,9 +80,31 @@ export class SequentialAgent extends BaseAgent {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (this.subAgents.length === 0) {
+      return;
+    }
+
     for (const subAgent of this.subAgents) {
-      for await (const event of subAgent.runAsync(context)) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
+      const pauseTracker = new PauseTracker();
+      for await (const event of new Aclosing(subAgent.runAsync(context))) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
+        pauseTracker.observe(context, event);
         yield event;
+
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+      }
+
+      if (pauseTracker.shouldPause) {
+        return;
       }
     }
   }
@@ -78,11 +123,22 @@ export class SequentialAgent extends BaseAgent {
   protected async *runLiveImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (context.abortSignal?.aborted || this.subAgents.length === 0) {
+      return;
+    }
+
     for (const subAgent of this.subAgents) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       if (isLlmAgent(subAgent)) {
         const agentTools = await subAgent.canonicalTools(
           new ReadonlyContext(context),
         );
+        if (context.abortSignal?.aborted) {
+          return;
+        }
         const taskCompletedToolAlreadyAdded = agentTools.some(
           (tool) => tool.name === TASK_COMPLETED_TOOL_NAME,
         );
@@ -91,7 +147,7 @@ export class SequentialAgent extends BaseAgent {
           subAgent.tools.push(
             new FunctionTool({
               name: TASK_COMPLETED_TOOL_NAME,
-              description: `Signals that the model has successfully completed the user's question or task.`,
+              description: `Signals that the agent has successfully completed the user's question or task.`,
               execute: () => 'Task completion signaled.',
             }),
           );
@@ -103,8 +159,20 @@ export class SequentialAgent extends BaseAgent {
     }
 
     for (const subAgent of this.subAgents) {
-      for await (const event of subAgent.runLive(context)) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
+      for await (const event of new Aclosing(subAgent.runLive(context))) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
         yield event;
+
+        if (context.abortSignal?.aborted) {
+          return;
+        }
       }
     }
   }

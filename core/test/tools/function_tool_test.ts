@@ -4,19 +4,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {Schema, Type} from '@google/genai';
-import {beforeEach, describe, expect, it} from 'vitest';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
+
+import {Context, FunctionTool, isFunctionTool} from '@google/adk';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 
 import {
+  ActiveStreamingTool,
   buildFunctionDeclarationForLangchain,
   buildFunctionDeclarationForParamsForCrewai,
   buildFunctionDeclarationUtil,
+  createSession,
   functionsExportedForTestingOnly,
   GoogleLLMVariant,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   PluginManager,
   Session,
@@ -56,6 +60,25 @@ describe('FunctionTool', () => {
     it('returns false for null or undefined', () => {
       expect(isFunctionTool(null)).toBe(false);
       expect(isFunctionTool(undefined)).toBe(false);
+    });
+  });
+
+  describe('customMetadata', () => {
+    it('defaults customMetadata to undefined and forwards configured metadata to BaseTool', () => {
+      const defaultTool = new FunctionTool({
+        name: 'defaultMetaTool',
+        description: 'Tool without custom metadata.',
+        execute: () => 'ok',
+      });
+      expect(defaultTool.customMetadata).toBeUndefined();
+
+      const metadataTool = new FunctionTool({
+        name: 'configuredMetaTool',
+        description: 'Tool with custom metadata.',
+        customMetadata: {domain: 'billing', tier: 2},
+        execute: () => 'ok',
+      });
+      expect(metadataTool.customMetadata).toEqual({domain: 'billing', tier: 2});
     });
   });
 
@@ -657,6 +680,159 @@ describe('FunctionTool', () => {
       expect(responseDeclaration(response)).toBe(response);
     });
 
+    describe.each([
+      {
+        version: 'Zod 3',
+        voidSchema: z3.void(),
+        undefinedSchema: z3.undefined(),
+        optionalVoidSchema: z3.void().optional(),
+        nullableVoidSchema: z3.void().nullable(),
+        describedVoidSchema: z3.void().describe('No return payload'),
+        describedUndefinedSchema: z3
+          .undefined()
+          .describe('Undefined return payload'),
+        innerDescribedOptionalVoidSchema: z3
+          .void()
+          .describe('Inner void description')
+          .optional(),
+        outerDescribedOptionalVoidSchema: z3
+          .void()
+          .optional()
+          .describe('Outer void description'),
+        describedOptionalUndefinedSchema: z3
+          .undefined()
+          .describe('Optional undefined description')
+          .optional(),
+        nullSchema: z3.null(),
+        describedNullSchema: z3.null().describe('Empty response payload'),
+        anySchema: z3.any(),
+        unknownSchema: z3.unknown(),
+      },
+      {
+        version: 'Zod 4',
+        voidSchema: z4.void(),
+        undefinedSchema: z4.undefined(),
+        optionalVoidSchema: z4.void().optional(),
+        nullableVoidSchema: z4.void().nullable(),
+        describedVoidSchema: z4.void().describe('No return payload'),
+        describedUndefinedSchema: z4
+          .undefined()
+          .describe('Undefined return payload'),
+        innerDescribedOptionalVoidSchema: z4
+          .void()
+          .describe('Inner void description')
+          .optional(),
+        outerDescribedOptionalVoidSchema: z4
+          .void()
+          .optional()
+          .describe('Outer void description'),
+        describedOptionalUndefinedSchema: z4
+          .undefined()
+          .describe('Optional undefined description')
+          .optional(),
+        nullSchema: z4.null(),
+        describedNullSchema: z4.null().describe('Empty response payload'),
+        anySchema: z4.any(),
+        unknownSchema: z4.unknown(),
+      },
+    ])('$version void, null, and unconstrained response schemas', (cases) => {
+      it('maps void, undefined, and null response schemas to Type.NULL', () => {
+        expect(responseDeclaration(cases.voidSchema)).toEqual({
+          type: Type.NULL,
+        });
+        expect(responseDeclaration(cases.undefinedSchema)).toEqual({
+          type: Type.NULL,
+        });
+        expect(responseDeclaration(cases.optionalVoidSchema)).toEqual({
+          type: Type.NULL,
+        });
+        expect(responseDeclaration(cases.nullableVoidSchema)).toEqual({
+          type: Type.NULL,
+        });
+        expect(responseDeclaration(cases.describedVoidSchema)).toEqual({
+          type: Type.NULL,
+          description: 'No return payload',
+        });
+        expect(responseDeclaration(cases.describedUndefinedSchema)).toEqual({
+          type: Type.NULL,
+          description: 'Undefined return payload',
+        });
+        expect(
+          responseDeclaration(cases.innerDescribedOptionalVoidSchema),
+        ).toEqual({
+          type: Type.NULL,
+          description: 'Inner void description',
+        });
+        expect(
+          responseDeclaration(cases.outerDescribedOptionalVoidSchema),
+        ).toEqual({
+          type: Type.NULL,
+          description: 'Outer void description',
+        });
+        expect(
+          responseDeclaration(cases.describedOptionalUndefinedSchema),
+        ).toEqual({
+          type: Type.NULL,
+          description: 'Optional undefined description',
+        });
+        expect(responseDeclaration(cases.nullSchema)).toEqual({
+          type: Type.NULL,
+        });
+        expect(responseDeclaration(cases.describedNullSchema)).toEqual({
+          type: Type.NULL,
+          description: 'Empty response payload',
+        });
+
+        const vertexVoidDecl = buildFunctionDeclarationUtil(
+          true,
+          'voidResponseFn',
+          'Returns void on Vertex AI.',
+          function voidResponseFn() {},
+          {
+            properties: {},
+            response: cases.voidSchema,
+          },
+        );
+        expect(vertexVoidDecl.response).toEqual({type: Type.NULL});
+
+        const vertexDescribedVoidDecl = buildFunctionDeclarationUtil(
+          true,
+          'describedVoidResponseFn',
+          'Returns described void on Vertex AI.',
+          function describedVoidResponseFn() {},
+          {
+            properties: {},
+            response: cases.innerDescribedOptionalVoidSchema,
+          },
+        );
+        expect(vertexDescribedVoidDecl.response).toEqual({
+          type: Type.NULL,
+          description: 'Inner void description',
+        });
+
+        const vertexUndefinedDecl = buildFunctionDeclarationUtil(
+          true,
+          'undefinedResponseFn',
+          'Returns undefined on Vertex AI.',
+          function undefinedResponseFn() {},
+          {
+            properties: {},
+            response: cases.undefinedSchema,
+          },
+        );
+        expect(vertexUndefinedDecl.response).toEqual({type: Type.NULL});
+      });
+
+      it('maps any and unknown response schemas to Type.TYPE_UNSPECIFIED', () => {
+        expect(responseDeclaration(cases.anySchema)).toEqual({
+          type: Type.TYPE_UNSPECIFIED,
+        });
+        expect(responseDeclaration(cases.unknownSchema)).toEqual({
+          type: Type.TYPE_UNSPECIFIED,
+        });
+      });
+    });
+
     it('streams async generator items and injects inputStream in _callLive', async () => {
       const receivedStreams: unknown[] = [];
       const liveTool = new FunctionTool({
@@ -690,6 +866,46 @@ describe('FunctionTool', () => {
       expect(chunks).toEqual(['chunk-1', 'chunk-2']);
       expect(receivedStreams).toEqual([fakeStream]);
       expect(callerArgs).toEqual({prefix: 'chunk'});
+    });
+
+    it('ignores inherited activeStreamingTools properties in _callLive', async () => {
+      const receivedStreams: unknown[] = [];
+      const liveTool = new FunctionTool({
+        name: 'constructor',
+        description: 'Checks own activeStreamingTools entries only.',
+        parameters: {type: Type.OBJECT, properties: {}},
+        execute: async function* (args) {
+          receivedStreams.push(
+            typeof args === 'object' && args !== null && 'inputStream' in args
+              ? args.inputStream
+              : undefined,
+          );
+          yield 'ok';
+        },
+      });
+
+      const inheritedTools = Object.create({
+        constructor: new ActiveStreamingTool({stream: new LiveRequestQueue()}),
+      }) as Record<string, ActiveStreamingTool>;
+      const invocationContext = new InvocationContext({
+        invocationId: 'inv-live-proto',
+        agent: new LlmAgent({name: 'testAgent', model: 'gemini-flash-latest'}),
+        session: createSession({id: 'session-1', appName: 'testApp'}),
+        pluginManager: new PluginManager(),
+        activeStreamingTools: inheritedTools,
+      });
+
+      const chunks: unknown[] = [];
+      for await (const item of liveTool._callLive({
+        args: {},
+        toolContext: new Context({invocationContext}),
+        invocationContext,
+      })) {
+        chunks.push(item);
+      }
+
+      expect(chunks).toEqual(['ok']);
+      expect(receivedStreams).toEqual([undefined]);
     });
 
     it('yields single resolved value and validates args in _callLive', async () => {
@@ -865,6 +1081,59 @@ describe('FunctionTool', () => {
         },
         required: ['input_str'],
       });
+    });
+
+    it('maps inherited prototype keys in property types, anyOf branches, and returnType to Type.TYPE_UNSPECIFIED', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'prototypeTypeTool',
+        'Maps inherited prototype keys to unspecified.',
+        Object.assign(function prototypeTypeTool() {}, {
+          returnType: 'constructor',
+        }),
+        {
+          properties: {
+            directProto: {type: 'constructor'},
+            unionProto: {anyOf: [{type: 'toString'}]},
+          },
+        },
+      );
+
+      expect(decl.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          directProto: {type: Type.TYPE_UNSPECIFIED},
+          unionProto: {
+            type: Type.TYPE_UNSPECIFIED,
+            anyOf: [{type: Type.TYPE_UNSPECIFIED}],
+          },
+        },
+      });
+      expect(decl.response).toEqual({type: Type.TYPE_UNSPECIFIED});
+    });
+
+    it('preserves own "__proto__" keys on anyOf branches without mutating property schema prototypes', () => {
+      const schemaWithProtoBranch = JSON.parse(
+        '{"properties":{"field":{"anyOf":[{"type":"string","__proto__":{"polluted":true}},{"type":"null"}]}}}',
+      ) as Record<string, unknown>;
+
+      const decl = buildFunctionDeclarationForParamsForCrewai(
+        false,
+        'protoAnyOfTool',
+        'Strips anyOf without mutating prototypes.',
+        function protoAnyOfTool() {},
+        schemaWithProtoBranch,
+      );
+
+      const fieldSchema = decl.parameters?.properties?.['field'] as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(fieldSchema)).toBe(Object.prototype);
+      expect(Object.hasOwn(fieldSchema, '__proto__')).toBe(true);
+      expect(fieldSchema['__proto__']).toEqual({polluted: true});
+      expect('polluted' in fieldSchema).toBe(false);
+      expect(fieldSchema['type']).toBe(Type.STRING);
     });
 
     it('maps a nested object schema input to Type.OBJECT', () => {
@@ -1192,6 +1461,358 @@ describe('FunctionTool', () => {
         },
         required: ['requiredStr'],
       });
+    });
+
+    it('omits response schema on Gemini API when returnType and response are omitted', () => {
+      const decl = buildFunctionDeclarationUtil(
+        false,
+        'functionNoReturn',
+        'A function with no return schema.',
+        function functionNoReturn() {},
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+        },
+      );
+      expect(decl).toEqual({
+        name: 'functionNoReturn',
+        description: 'A function with no return schema.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {param: {type: Type.STRING}},
+          required: ['param'],
+        },
+      });
+      expect(decl.response).toBeUndefined();
+    });
+
+    it('sets an unspecified response schema on Vertex AI when returnType and response are omitted', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'functionNoReturn',
+        'A function with no return schema.',
+        function functionNoReturn() {},
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+        },
+      );
+      expect(decl).toEqual({
+        name: 'functionNoReturn',
+        description: 'A function with no return schema.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {param: {type: Type.STRING}},
+          required: ['param'],
+        },
+        response: {type: Type.TYPE_UNSPECIFIED},
+      });
+    });
+
+    it('sets a null response schema on Vertex AI when returnType or response is explicitly null or void', () => {
+      const nullReturnTypeDecl = buildFunctionDeclarationUtil(
+        true,
+        'functionNullReturn',
+        'A function that explicitly returns null.',
+        Object.assign(function functionNullReturn() {}, {returnType: null}),
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+        },
+      );
+      expect(nullReturnTypeDecl.response).toEqual({type: Type.NULL});
+
+      const voidReturnTypeDecl = buildFunctionDeclarationUtil(
+        true,
+        'functionVoidReturn',
+        'A function that explicitly returns void.',
+        function functionVoidReturn() {},
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+          returnType: 'void',
+        },
+      );
+      expect(voidReturnTypeDecl.response).toEqual({type: Type.NULL});
+
+      const nullResponseDecl = buildFunctionDeclarationUtil(
+        true,
+        'functionNullResponse',
+        'A function with response set to null.',
+        function functionNullResponse() {},
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+          response: null,
+        },
+      );
+      expect(nullResponseDecl.response).toEqual({type: Type.NULL});
+    });
+
+    it('gives func.response and func.returnType precedence over beforeParamSchema values', () => {
+      const funcResponseOverNullSchema = buildFunctionDeclarationUtil(
+        true,
+        'funcResponseWins',
+        'Function response overrides schema null response.',
+        Object.assign(function funcResponseWins() {}, {
+          response: {type: Type.STRING},
+        }),
+        {
+          properties: {},
+          response: null,
+        },
+      );
+      expect(funcResponseOverNullSchema.response).toEqual({type: Type.STRING});
+
+      const funcNullResponseOverSchema = buildFunctionDeclarationUtil(
+        true,
+        'funcNullResponseWins',
+        'Function null response overrides schema response.',
+        Object.assign(function funcNullResponseWins() {}, {
+          response: null,
+        }),
+        {
+          properties: {},
+          response: {type: Type.STRING},
+        },
+      );
+      expect(funcNullResponseOverSchema.response).toEqual({type: Type.NULL});
+
+      const funcReturnTypeOverNullSchema = buildFunctionDeclarationUtil(
+        true,
+        'funcReturnTypeWins',
+        'Function returnType overrides schema null returnType.',
+        Object.assign(function funcReturnTypeWins() {}, {
+          returnType: 'string',
+        }),
+        {
+          properties: {},
+          returnType: null,
+        },
+      );
+      expect(funcReturnTypeOverNullSchema.response).toEqual({
+        type: Type.STRING,
+      });
+
+      const funcNullReturnTypeOverSchema = buildFunctionDeclarationUtil(
+        true,
+        'funcNullReturnTypeWins',
+        'Function null returnType overrides schema returnType.',
+        Object.assign(function funcNullReturnTypeWins() {}, {
+          returnType: null,
+        }),
+        {
+          properties: {},
+          returnType: 'string',
+        },
+      );
+      expect(funcNullReturnTypeOverSchema.response).toEqual({type: Type.NULL});
+    });
+
+    it('omits response schema on Gemini API when returnType or response is explicitly null or void', () => {
+      const decl = buildFunctionDeclarationUtil(
+        false,
+        'functionNullReturn',
+        'A function that explicitly returns null.',
+        Object.assign(function functionNullReturn() {}, {returnType: null}),
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+          returnType: 'void',
+          response: null,
+        },
+      );
+      expect(decl.response).toBeUndefined();
+    });
+
+    it('sets string and object response schemas on Vertex AI for string and object return types', () => {
+      const stringDecl = buildFunctionDeclarationUtil(
+        true,
+        'functionStringReturn',
+        'A function that returns a string.',
+        Object.assign(function functionStringReturn() {}, {
+          returnType: 'string',
+        }),
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+        },
+      );
+      expect(stringDecl.response).toEqual({type: Type.STRING});
+
+      const objectDecl = buildFunctionDeclarationUtil(
+        true,
+        'functionObjectReturn',
+        'A function that returns an object.',
+        Object.assign(function functionObjectReturn() {}, {
+          returnType: 'object',
+        }),
+        {
+          properties: {
+            param: {type: 'string'},
+          },
+          required: ['param'],
+        },
+      );
+      expect(objectDecl.response).toEqual({type: Type.OBJECT});
+    });
+
+    it('builds a Vertex AI declaration for a parameterless function returning null without parameters', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'testFunction',
+        'A test function with no parameters that returns null.',
+        Object.assign(function testFunction() {}, {returnType: null}),
+        {properties: {}},
+      );
+      expect(decl.name).toBe('testFunction');
+      expect(decl.parameters).toBeUndefined();
+      expect(decl.response).toEqual({type: Type.NULL});
+    });
+
+    it('sets an unspecified response schema on Vertex AI for a transfer_to_agent declaration', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'transfer_to_agent',
+        'Transfer the question to another agent.',
+        function transferToAgent() {},
+        {
+          properties: {
+            agent_name: {type: 'string'},
+          },
+          required: ['agent_name'],
+        },
+      );
+      expect(decl.name).toBe('transfer_to_agent');
+      expect(decl.parameters).toEqual({
+        type: Type.OBJECT,
+        properties: {
+          agent_name: {type: Type.STRING},
+        },
+        required: ['agent_name'],
+      });
+      expect(decl.response).toEqual({type: Type.TYPE_UNSPECIFIED});
+    });
+
+    it('maps any parameter and any returnType to Type.TYPE_UNSPECIFIED on Vertex AI', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'anyAnnotationFunction',
+        'A function that uses any parameter and return annotations.',
+        Object.assign(function anyAnnotationFunction() {}, {
+          returnType: 'any',
+        }),
+        {
+          properties: {
+            param: {type: 'any'},
+          },
+          required: ['param'],
+        },
+      );
+      expect(decl).toEqual({
+        name: 'anyAnnotationFunction',
+        description:
+          'A function that uses any parameter and return annotations.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            param: {type: Type.TYPE_UNSPECIFIED},
+          },
+          required: ['param'],
+        },
+        response: {type: Type.TYPE_UNSPECIFIED},
+      });
+    });
+
+    it('maps mixed string, integer, and any parameter types with string returnType on Vertex AI', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'mixedParamsFunction',
+        'A function with mixed parameter types and a string return type.',
+        Object.assign(function mixedParamsFunction() {}, {
+          returnType: 'string',
+        }),
+        {
+          properties: {
+            stringParam: {type: 'string'},
+            integerParam: {type: 'integer'},
+            anyParam: {type: 'any'},
+          },
+          required: ['stringParam', 'integerParam', 'anyParam'],
+        },
+      );
+      expect(decl).toEqual({
+        name: 'mixedParamsFunction',
+        description:
+          'A function with mixed parameter types and a string return type.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            stringParam: {type: Type.STRING},
+            integerParam: {type: Type.INTEGER},
+            anyParam: {type: Type.TYPE_UNSPECIFIED},
+          },
+          required: ['stringParam', 'integerParam', 'anyParam'],
+        },
+        response: {type: Type.STRING},
+      });
+    });
+
+    it('omits parameters and sets string response schema for a parameterless function on Vertex AI', () => {
+      const decl = buildFunctionDeclarationUtil(
+        true,
+        'parameterlessStringFunction',
+        'A function with no parameters that returns a string.',
+        Object.assign(function parameterlessStringFunction() {}, {
+          returnType: 'string',
+        }),
+        {properties: {}},
+      );
+      expect(decl).toEqual({
+        name: 'parameterlessStringFunction',
+        description: 'A function with no parameters that returns a string.',
+        response: {type: Type.STRING},
+      });
+      expect(decl.parameters).toBeUndefined();
+    });
+
+    it('maps undefined returnType to Type.NULL on Vertex AI', () => {
+      const funcReturnDecl = buildFunctionDeclarationUtil(
+        true,
+        'undefinedReturnFunction',
+        'A function that explicitly returns undefined.',
+        Object.assign(function undefinedReturnFunction() {}, {
+          returnType: 'undefined',
+        }),
+        {properties: {}},
+      );
+      expect(funcReturnDecl.response).toEqual({type: Type.NULL});
+
+      const schemaReturnDecl = buildFunctionDeclarationUtil(
+        true,
+        'undefinedSchemaReturnFunction',
+        'A function whose schema returnType is undefined.',
+        function undefinedSchemaReturnFunction() {},
+        {
+          properties: {},
+          returnType: 'undefined',
+        },
+      );
+      expect(schemaReturnDecl.response).toEqual({type: Type.NULL});
     });
   });
 
@@ -1626,5 +2247,243 @@ describe('FunctionTool', () => {
       });
       expect(result).toBe('test_value_1,test_value_3');
     });
+
+    it('preserves undefined and empty object return values in runAsync', async () => {
+      const undefinedTool = new FunctionTool({
+        name: 'function_returning_undefined',
+        description: 'Function returning undefined.',
+        execute: (): undefined => undefined,
+      });
+      const undefinedResult = await undefinedTool.runAsync({
+        args: {},
+        toolContext: emptyContext,
+      });
+      expect(undefinedResult).toBeUndefined();
+
+      const emptyObjectTool = new FunctionTool({
+        name: 'function_returning_empty_object',
+        description: 'Function returning empty object.',
+        execute: (): Record<string, string> => ({}),
+      });
+      const emptyObjectResult = await emptyObjectTool.runAsync({
+        args: {},
+        toolContext: emptyContext,
+      });
+      expect(emptyObjectResult).toEqual({});
+    });
+
+    it('filters out unexpected arguments such as parameters when running a function', async () => {
+      let receivedArgs: Record<string, unknown> | undefined;
+      const tool = new FunctionTool({
+        name: 'sample_func',
+        description: 'Sample function with one expected argument.',
+        parameters: z4.object({
+          expectedArg: z4.string(),
+        }),
+        execute: (args) => {
+          receivedArgs = args;
+          return {receivedArg: args.expectedArg};
+        },
+      });
+
+      const result = await tool.runAsync({
+        args: {expectedArg: 'hello', parameters: 'should_be_filtered'},
+        toolContext: emptyContext,
+      });
+
+      expect(result).toEqual({receivedArg: 'hello'});
+      expect(receivedArgs).toEqual({expectedArg: 'hello'});
+      expect(receivedArgs).not.toHaveProperty('parameters');
+    });
+
+    it('filters out unexpected arguments and passes toolContext when running a function with toolContext', async () => {
+      let receivedArgs: Record<string, unknown> | undefined;
+      const tool = new FunctionTool({
+        name: 'sample_func_with_context',
+        description: 'Sample function receiving toolContext.',
+        parameters: z4.object({
+          expectedArg: z4.string(),
+        }),
+        execute: (args, toolContext) => {
+          receivedArgs = args;
+          return {
+            receivedArg: args.expectedArg,
+            contextPresent: Boolean(toolContext),
+          };
+        },
+      });
+
+      const toolContext = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+      const result = await tool.runAsync({
+        args: {expectedArg: 'world', parameters: 'should_also_be_filtered'},
+        toolContext,
+      });
+
+      expect(result).toEqual({
+        receivedArg: 'world',
+        contextPresent: true,
+      });
+      expect(receivedArgs).toEqual({expectedArg: 'world'});
+      expect(receivedArgs).not.toHaveProperty('parameters');
+    });
+
+    it('rethrows invocation cancellation unwrapped when abortSignal is aborted', async () => {
+      const abortController = new AbortController();
+      const abortReason = new DOMException('cancelled by caller', 'AbortError');
+      const tool = new FunctionTool({
+        name: 'abortableFunc',
+        description: 'Cancels on abort',
+        execute: async () => {
+          abortController.abort(abortReason);
+          throw abortReason;
+        },
+      });
+
+      const baseContext = createTestInvocationContext();
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: baseContext.invocationId,
+          agent: baseContext.agent,
+          session: baseContext.session,
+          pluginManager: baseContext.pluginManager,
+          abortSignal: abortController.signal,
+        }),
+      });
+
+      await expect(tool.runAsync({args: {}, toolContext})).rejects.toBe(
+        abortReason,
+      );
+    });
+
+    it('includes root-cause details via formatError and preserves error cause', async () => {
+      const rootCause = new Error('connection reset');
+      const outerError = new Error('request failed', {cause: rootCause});
+      const tool = new FunctionTool({
+        name: 'failingFunc',
+        description: 'Throws nested cause error',
+        execute: async () => {
+          throw outerError;
+        },
+      });
+
+      const toolContext = new Context({
+        invocationContext: createTestInvocationContext(),
+      });
+
+      let caught: Error | undefined;
+      try {
+        await tool.runAsync({args: {}, toolContext});
+      } catch (error) {
+        caught = error as Error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught?.message).toBe(
+        "Error in tool 'failingFunc': request failed: connection reset",
+      );
+      expect(caught?.cause).toBe(outerError);
+    });
+
+    it.each([false, true])(
+      'closes async generator returned from _callLive across completion, rejection, and early break (awaited=%s)',
+      async (isAwaited) => {
+        const createSpyStream = (
+          onSecondNext: () => Promise<IteratorResult<string, void>>,
+        ) => {
+          let step = 0;
+          const returnSpy = vi.fn(async () => ({
+            done: true as const,
+            value: undefined,
+          }));
+          const generator: AsyncGenerator<string, void, void> = {
+            next: async () => {
+              step += 1;
+              if (step === 1) {
+                return {done: false, value: 'first'};
+              }
+              return onSecondNext();
+            },
+            return: returnSpy,
+            throw: async (error?: unknown) => {
+              throw error;
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+          return {generator, returnSpy};
+        };
+
+        const invocationContext = createTestInvocationContext();
+        const toolContext = new Context({invocationContext});
+
+        const normalStream = createSpyStream(async () => ({
+          done: true,
+          value: undefined,
+        }));
+        const normalTool = new FunctionTool({
+          name: 'closableNormalLiveTool',
+          description: 'Closes custom AsyncGenerator on normal exhaustion.',
+          execute: isAwaited
+            ? async () => normalStream.generator
+            : () => normalStream.generator,
+        });
+        const collected: unknown[] = [];
+        for await (const item of normalTool._callLive({
+          args: {},
+          toolContext,
+          invocationContext,
+        })) {
+          collected.push(item);
+        }
+        expect(collected).toEqual(['first']);
+        expect(normalStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const nextError = new Error('live stream failed');
+        const rejectingStream = createSpyStream(async () => {
+          throw nextError;
+        });
+        const rejectingTool = new FunctionTool({
+          name: 'closableRejectingLiveTool',
+          description: 'Closes custom AsyncGenerator when next() rejects.',
+          execute: isAwaited
+            ? async () => rejectingStream.generator
+            : () => rejectingStream.generator,
+        });
+        await expect(async () => {
+          for await (const _item of rejectingTool._callLive({
+            args: {},
+            toolContext,
+            invocationContext,
+          })) {
+            // drain until next() rejects
+          }
+        }).rejects.toBe(nextError);
+        expect(rejectingStream.returnSpy).toHaveBeenCalledTimes(1);
+
+        const earlyExitStream = createSpyStream(async () => ({
+          done: false,
+          value: 'second',
+        }));
+        const earlyExitTool = new FunctionTool({
+          name: 'closableBreakLiveTool',
+          description: 'Closes custom AsyncGenerator on early consumer break.',
+          execute: isAwaited
+            ? async () => earlyExitStream.generator
+            : () => earlyExitStream.generator,
+        });
+        for await (const item of earlyExitTool._callLive({
+          args: {},
+          toolContext,
+          invocationContext,
+        })) {
+          expect(item).toBe('first');
+          break;
+        }
+        expect(earlyExitStream.returnSpy).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });

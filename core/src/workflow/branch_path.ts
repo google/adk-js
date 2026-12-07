@@ -28,6 +28,26 @@ export class BranchPath {
     return [...this.segments];
   }
 
+  /**
+   * Extracts all non-empty run IDs (the trailing part after `@`) from every
+   * segment in the path.
+   *
+   * @example branchPathFromString('parent@1.child@2.node').getRunIds() // Set {'1', '2'}
+   */
+  getRunIds(): Set<string> {
+    const runIds = new Set<string>();
+    for (const segment of this.segments) {
+      const atIndex = segment.lastIndexOf('@');
+      if (atIndex !== -1) {
+        const runId = segment.slice(atIndex + 1);
+        if (runId.length > 0) {
+          runIds.add(runId);
+        }
+      }
+    }
+    return runIds;
+  }
+
   /** Whether this path is a strict descendant of `ancestor`. */
   isDescendantOf(ancestor: BranchPath): boolean {
     if (this.segments.length <= ancestor.segments.length) {

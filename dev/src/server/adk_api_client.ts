@@ -4,15 +4,134 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Event} from '@google/adk';
-import {Session} from '@google/adk';
+import type {Event, Session} from '@google/adk';
+import {InputValidationError} from '@google/adk';
 import {Content, createUserContent} from '@google/genai';
+
+import type {ApiCreateSessionRequest} from './adk_api_server.js';
+import {
+  encodePathSegment,
+  validateArtifactNameSegment,
+  validateRequestPathSegment,
+  validateServerUrl,
+} from './path_validation_utils.js';
+
+function encodeArtifactName(value: string): string {
+  validateArtifactNameSegment(value, 'artifactName');
+  return encodeURIComponent(value);
+}
+
+function validateArtifactVersion(version: number): string {
+  if (
+    typeof version !== 'number' ||
+    !Number.isSafeInteger(version) ||
+    version < 0
+  ) {
+    throw new InputValidationError(
+      'version must be a non-negative safe integer.',
+    );
+  }
+  return encodeURIComponent(String(version));
+}
+
+const HEADER_TOKEN_VALUE_RE = /^[\x21-\x7e]+$/;
+
+/**
+ * Validates and trims an optional bearer token string for HTTP `Authorization`
+ * headers.
+ */
+export function validateAuthToken(authToken: unknown): string | undefined {
+  if (authToken === undefined) {
+    return undefined;
+  }
+  if (typeof authToken !== 'string') {
+    throw new InputValidationError('authToken must be a non-empty string.');
+  }
+  const trimmed = authToken.trim();
+  if (trimmed.length === 0) {
+    throw new InputValidationError('authToken must be a non-empty string.');
+  }
+  if (!HEADER_TOKEN_VALUE_RE.test(trimmed)) {
+    throw new InputValidationError(
+      'authToken must contain only printable non-whitespace ASCII characters.',
+    );
+  }
+  return trimmed;
+}
+
+function isHeadersInstance(
+  headers: globalThis.HeadersInit,
+): headers is Headers {
+  return (
+    typeof headers === 'object' &&
+    headers !== null &&
+    !Array.isArray(headers) &&
+    'forEach' in headers &&
+    typeof headers.forEach === 'function'
+  );
+}
+
+function headerEntries(
+  headers: globalThis.HeadersInit | undefined,
+): Array<[string, string]> {
+  if (!headers) {
+    return [];
+  }
+  if (Array.isArray(headers)) {
+    return headers.map(([name, value]) => [name, value]);
+  }
+  if (isHeadersInstance(headers)) {
+    const entries: Array<[string, string]> = [];
+    headers.forEach((value, name) => {
+      entries.push([name, value]);
+    });
+    return entries;
+  }
+  return Object.entries(headers);
+}
+
+/**
+ * Returns a plain header object combining `headers` with an
+ * `Authorization: Bearer` credential, removing any existing `Authorization`
+ * entry case-insensitively without mutating the input.
+ */
+export function mergeAuthHeaders(
+  headers: globalThis.HeadersInit | undefined,
+  authToken: string,
+): Record<string, string> {
+  const otherHeaders = new Headers();
+  const originalNames = new Map<string, string>();
+
+  for (const [name, value] of headerEntries(headers)) {
+    const lowerName = name.toLowerCase();
+    if (lowerName === 'authorization') {
+      continue;
+    }
+    if (!originalNames.has(lowerName)) {
+      originalNames.set(lowerName, name);
+    }
+    otherHeaders.append(name, value);
+  }
+
+  const mergedEntries = new Map<string, string>();
+  otherHeaders.forEach((value, lowerName) => {
+    mergedEntries.set(originalNames.get(lowerName) ?? lowerName, value);
+  });
+  mergedEntries.set('Authorization', `Bearer ${authToken}`);
+
+  return Object.fromEntries(mergedEntries);
+}
 
 /**
  * ADK web client config interface.
  */
 export interface AdkApiClientConfig {
   backendUrl: string;
+  /**
+   * Optional bearer token attached as `Authorization: Bearer <token>` on all
+   * HTTP and SSE requests sent by {@link AdkApiClient}.
+   */
+  authToken?: string;
 }
 
 /**
@@ -41,9 +160,11 @@ export interface RunAgentRequest {
  */
 export class AdkApiClient {
   private readonly backendUrl: string;
+  private readonly authToken?: string;
 
   constructor(config: AdkApiClientConfig) {
-    this.backendUrl = config.backendUrl;
+    this.backendUrl = validateServerUrl(config?.backendUrl, 'backendUrl');
+    this.authToken = validateAuthToken(config?.authToken);
   }
 
   async listApps(): Promise<string[]> {
@@ -55,8 +176,11 @@ export class AdkApiClient {
     userId: string;
     sessionId: string;
   }): Promise<Session> {
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
     return this.fetch<Session>(
-      `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions/${params.sessionId}`,
+      `${this.backendUrl}/apps/${appName}/users/${userId}/sessions/${sessionId}`,
       {
         method: 'GET',
         headers: {
@@ -66,25 +190,34 @@ export class AdkApiClient {
     );
   }
 
-  async createSession(params: {
-    appName: string;
-    userId: string;
-    sessionId?: string;
-    state?: Record<string, unknown>;
-  }): Promise<Session> {
-    let url = `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions`;
-    if (params.sessionId) {
-      url += `/${params.sessionId}`;
+  /**
+   * Creates a session by sending `sessionId`, `state`, and `events` in the
+   * JSON body of `POST /apps/:appName/users/:userId/sessions`.
+   */
+  async createSession(
+    params: ApiCreateSessionRequest & {appName: string; userId: string},
+  ): Promise<Session> {
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    if (params.sessionId !== undefined) {
+      validateRequestPathSegment(params.sessionId, 'sessionId');
     }
-    return this.fetch<Session>(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
+    return this.fetch<Session>(
+      `${this.backendUrl}/apps/${appName}/users/${userId}/sessions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          ...(params.sessionId !== undefined
+            ? {sessionId: params.sessionId}
+            : {}),
+          state: params.state,
+          ...(params.events !== undefined ? {events: params.events} : {}),
+        }),
       },
-      body: JSON.stringify({
-        state: params.state,
-      }),
-    });
+    );
   }
 
   async deleteSession(params: {
@@ -92,8 +225,11 @@ export class AdkApiClient {
     userId: string;
     sessionId: string;
   }): Promise<void> {
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
     return this.fetch<void>(
-      `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions/${params.sessionId}`,
+      `${this.backendUrl}/apps/${appName}/users/${userId}/sessions/${sessionId}`,
       {
         method: 'DELETE',
         headers: {
@@ -104,6 +240,7 @@ export class AdkApiClient {
   }
 
   async listAllSessions(params: {userId: string}): Promise<Session[]> {
+    validateRequestPathSegment(params.userId, 'userId');
     const apps = await this.listApps();
 
     return Promise.all(
@@ -117,8 +254,10 @@ export class AdkApiClient {
     appName: string;
     userId: string;
   }): Promise<Session[]> {
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
     const sessions = await this.fetch<Session[] | {sessions: Session[]}>(
-      `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions`,
+      `${this.backendUrl}/apps/${appName}/users/${userId}/sessions`,
       {
         method: 'GET',
         headers: {
@@ -137,11 +276,18 @@ export class AdkApiClient {
   async *runAsync(
     params: RunAgentRequest,
   ): AsyncGenerator<Event, void, undefined> {
+    validateRequestPathSegment(params.appName, 'appName');
+    validateRequestPathSegment(params.userId, 'userId');
+    validateRequestPathSegment(params.sessionId, 'sessionId');
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
     const response = await fetch(`${this.backendUrl}/run_sse`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers:
+        this.authToken !== undefined
+          ? mergeAuthHeaders(baseHeaders, this.authToken)
+          : baseHeaders,
       body: JSON.stringify({
         appName: params.appName,
         userId: params.userId,
@@ -156,9 +302,14 @@ export class AdkApiClient {
     });
 
     if (!response.ok) {
-      const error = await response.json();
+      let error: {error?: string} | undefined;
+      try {
+        error = (await response.json()) as {error?: string};
+      } catch (_e: unknown) {
+        // Body is not json or empty
+      }
       throw new Error(
-        error.error || `Request failed with status ${response.status}`,
+        error?.error || `Request failed with status ${response.status}`,
       );
     }
 
@@ -199,8 +350,11 @@ export class AdkApiClient {
     userId: string;
     sessionId: string;
   }): Promise<Array<{filename: string}>> {
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
     return this.fetch<Array<{filename: string}>>(
-      `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions/${params.sessionId}/artifacts`,
+      `${this.backendUrl}/apps/${appName}/users/${userId}/sessions/${sessionId}/artifacts`,
       {
         method: 'GET',
         headers: {
@@ -217,9 +371,13 @@ export class AdkApiClient {
     artifactName: string;
     version?: number;
   }): Promise<unknown> {
-    let url = `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions/${params.sessionId}/artifacts/${params.artifactName}`;
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
+    const artifactName = encodeArtifactName(params.artifactName);
+    let url = `${this.backendUrl}/apps/${appName}/users/${userId}/sessions/${sessionId}/artifacts/${artifactName}`;
     if (params.version !== undefined) {
-      url += `/versions/${params.version}`;
+      url += `/versions/${validateArtifactVersion(params.version)}`;
     }
     return this.fetch<unknown>(url, {
       method: 'GET',
@@ -235,7 +393,11 @@ export class AdkApiClient {
     sessionId: string;
     artifactName: string;
   }): Promise<number[]> {
-    const url = `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions/${params.sessionId}/artifacts/${params.artifactName}/versions`;
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
+    const artifactName = encodeArtifactName(params.artifactName);
+    const url = `${this.backendUrl}/apps/${appName}/users/${userId}/sessions/${sessionId}/artifacts/${artifactName}/versions`;
     return this.fetch<number[]>(url, {
       method: 'GET',
       headers: {
@@ -250,7 +412,11 @@ export class AdkApiClient {
     sessionId: string;
     artifactName: string;
   }): Promise<void> {
-    const url = `${this.backendUrl}/apps/${params.appName}/users/${params.userId}/sessions/${params.sessionId}/artifacts/${params.artifactName}`;
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
+    const artifactName = encodeArtifactName(params.artifactName);
+    const url = `${this.backendUrl}/apps/${appName}/users/${userId}/sessions/${sessionId}/artifacts/${artifactName}`;
     return this.fetch<void>(url, {
       method: 'DELETE',
       headers: {
@@ -264,7 +430,14 @@ export class AdkApiClient {
     // eslint-disable-next-line no-undef
     options?: RequestInit,
   ): Promise<T> {
-    const response = await fetch(url, options);
+    const requestOptions =
+      this.authToken !== undefined
+        ? {
+            ...options,
+            headers: mergeAuthHeaders(options?.headers, this.authToken),
+          }
+        : options;
+    const response = await fetch(url, requestOptions);
 
     if (!response.ok) {
       let error;
@@ -276,6 +449,10 @@ export class AdkApiClient {
       throw new Error(
         error?.error ?? `Request failed with status ${response.status}`,
       );
+    }
+
+    if (response.status === 204) {
+      return undefined as T;
     }
 
     return response.json();

@@ -65,22 +65,15 @@ export interface NodeInfo {
   messageAsOutput?: boolean;
 }
 
+// BEGIN_GENERATED_CODE: Event
+// Do not edit, code generation overwrites it.
 /**
  * Represents an event in a conversation between agents and users.
-
-  It is used to store the content of the conversation, as well as the actions
-  taken by the agents like function calls, etc.
+ *
+ * It is used to store the content of the conversation, as well as the actions
+ * taken by the agents like function calls, etc.
  */
 export interface Event extends LlmResponse {
-  /**
-   * Signature brand identifying this object as an ADK {@link Event}.
-   *
-   * Set by {@link createEvent} and checked by `isEvent`. Optional because
-   * events are also reconstructed from storage/session payloads, where the
-   * (non-serializable) brand is absent.
-   */
-  readonly [EVENT_SIGNATURE_SYMBOL]?: true;
-
   /**
    * The unique identifier of the event.
    * Do not assign the ID. It will be assigned by the session.
@@ -125,6 +118,16 @@ export interface Event extends LlmResponse {
    * The timestamp of the event.
    */
   timestamp: number;
+  // END_GENERATED_CODE: Event
+
+  /**
+   * Signature brand identifying this object as an ADK {@link Event}.
+   *
+   * Set by {@link createEvent} and checked by `isEvent`. Optional because
+   * events are also reconstructed from storage/session payloads, where the
+   * (non-serializable) brand is absent.
+   */
+  readonly [EVENT_SIGNATURE_SYMBOL]?: true;
 
   /**
    * Workflow: the structured output produced by the emitting node, if any.
@@ -397,6 +400,7 @@ const PRESERVE_KEYS_CAMEL_CASE = [
   'output',
   'route',
   'actions.agentState',
+  'actions.setModelResponse',
 ];
 
 /**
@@ -421,6 +425,7 @@ const PRESERVE_KEYS_SNAKE_CASE = [
   'output',
   'route',
   'actions.agent_state',
+  'actions.set_model_response',
 ];
 
 /**

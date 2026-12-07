@@ -5,10 +5,55 @@
  */
 
 import {Client} from '@google-cloud/vertexai';
+import {InputValidationError} from '../errors/input_validation_error.js';
+import {describeValueType, formatError} from '../utils/error_utils.js';
 import {experimental} from '../utils/experimental.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '../utils/resource_name_validation.js';
 import {loadSkillFromZipBuffer} from './loader.js';
 import {Frontmatter, Skill} from './skill.js';
 import {SkillRegistry} from './skill_registry.js';
+
+const MAX_SKILL_NAME_LENGTH = 128;
+const MAX_SKILL_NAME_ERROR_PREVIEW_LENGTH = 64;
+const UNSAFE_ERROR_CHAR_PATTERN = /[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+function escapeCodePointForJson(ch: string): string {
+  let out = '';
+  for (let i = 0; i < ch.length; i++) {
+    out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
+  }
+  return out;
+}
+
+function safeDescribeValueType(value: unknown): string {
+  try {
+    return describeValueType(value);
+  } catch {
+    return 'object';
+  }
+}
+
+/**
+ * Formats an untrusted skill name candidate into a truncated, JSON-escaped
+ * preview safe for error messages without throwing on symbols, BigInt,
+ * circular objects, or null-prototype objects.
+ */
+function formatSkillNameForError(value: unknown): string {
+  const raw =
+    typeof value === 'string' ? value : `<${safeDescribeValueType(value)}>`;
+  const truncated =
+    raw.length > MAX_SKILL_NAME_ERROR_PREVIEW_LENGTH
+      ? `${raw.slice(0, MAX_SKILL_NAME_ERROR_PREVIEW_LENGTH)}...`
+      : raw;
+  return JSON.stringify(truncated).replace(
+    UNSAFE_ERROR_CHAR_PATTERN,
+    escapeCodePointForJson,
+  );
+}
 
 export interface GCPSkillRegistryOptions {
   projectId?: string;
@@ -26,8 +71,22 @@ export class GCPSkillRegistry implements SkillRegistry {
   private readonly client: Client;
 
   constructor(options: GCPSkillRegistryOptions = {}) {
-    this.projectId = options.projectId || process.env.GOOGLE_CLOUD_PROJECT;
-    this.location = options.location || process.env.GOOGLE_CLOUD_LOCATION;
+    if (options.projectId !== undefined) {
+      this.projectId = assertSafeGcpProjectId(options.projectId, 'projectId');
+    } else if (process.env.GOOGLE_CLOUD_PROJECT) {
+      this.projectId = assertSafeGcpProjectId(
+        process.env.GOOGLE_CLOUD_PROJECT,
+        'projectId',
+      );
+    }
+    if (options.location !== undefined) {
+      this.location = assertSafeGcpLocation(options.location, 'location');
+    } else if (process.env.GOOGLE_CLOUD_LOCATION) {
+      this.location = assertSafeGcpLocation(
+        process.env.GOOGLE_CLOUD_LOCATION,
+        'location',
+      );
+    }
     this.client =
       options.client ||
       new Client({
@@ -37,6 +96,19 @@ export class GCPSkillRegistry implements SkillRegistry {
   }
 
   async getSkill(name: string): Promise<Skill> {
+    let validatedName: string;
+    try {
+      validatedName = assertSafeGcpResourceId(name, 'skillName', {
+        allowDot: true,
+        maxLength: MAX_SKILL_NAME_LENGTH,
+      });
+    } catch (err: unknown) {
+      throw new InputValidationError(
+        `Invalid skill name ${formatSkillNameForError(name)}: ${formatError(err)}`,
+        {cause: err},
+      );
+    }
+
     const apiClient = (this.client as unknown as {apiClient: unknown})
       .apiClient as {
       request(req: {
@@ -47,7 +119,7 @@ export class GCPSkillRegistry implements SkillRegistry {
     };
 
     const httpResponse = await apiClient.request({
-      path: `skills/${name}`,
+      path: `skills/${encodeURIComponent(validatedName)}`,
       httpMethod: 'GET',
       httpOptions: {apiVersion: 'v1beta1'},
     });
@@ -58,7 +130,9 @@ export class GCPSkillRegistry implements SkillRegistry {
       (response.zipped_filesystem as string | undefined);
 
     if (!zippedFilesystem) {
-      throw new Error(`Skill '${name}' does not contain zipped filesystem.`);
+      throw new Error(
+        `Skill '${validatedName}' does not contain zipped filesystem.`,
+      );
     }
 
     const zipBuffer = Buffer.from(zippedFilesystem, 'base64');
@@ -66,6 +140,10 @@ export class GCPSkillRegistry implements SkillRegistry {
   }
 
   async searchSkills(query: string): Promise<Frontmatter[]> {
+    if (typeof query !== 'string') {
+      throw new InputValidationError('query must be a string.');
+    }
+
     const apiClient = (this.client as unknown as {apiClient: unknown})
       .apiClient as {
       request(req: {

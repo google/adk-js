@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getBooleanEnvVar} from './env_aware_utils.js';
+import {isEnvEnabled} from './env_aware_utils.js';
 
 const MODEL_NAME_PATTERN =
   '^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$';
+
+const GEMINI_1_NAME_PATTERN = /^gemini-1\.\d/;
 
 /**
  * Extract the actual model name from either simple or path-based format.
@@ -32,10 +34,12 @@ export function extractModelName(modelString: string): string {
  * @param modelString Either a simple model name or path - based model name
  * @return true if it's a Gemini model, false otherwise.
  */
-export function isGeminiModel(modelString: string): boolean {
-  const modelName = extractModelName(modelString);
+export function isGeminiModel(modelString: string | undefined): boolean {
+  if (!modelString) {
+    return false;
+  }
 
-  return modelName.startsWith('gemini-');
+  return extractModelName(modelString).startsWith('gemini-');
 }
 
 interface ParsedVersion {
@@ -82,15 +86,20 @@ export function getGeminiMajorVersion(
 }
 
 /**
- * Check if the model is a Gemini 1.x model using regex patterns.
+ * Check if the model is a Gemini 1.x model.
+ *
+ * Only a `gemini-1.<digit>` version matches, so `gemini-10.0-pro` and
+ * `gemini-1-pro` are not Gemini 1.x models.
  *
  * @param modelString Either a simple model name or path - based model name
  * @return true if it's a Gemini 1.x model, false otherwise.
  */
-export function isGemini1Model(modelString: string): boolean {
-  const modelName = extractModelName(modelString);
+export function isGemini1Model(modelString: string | undefined): boolean {
+  if (!modelString) {
+    return false;
+  }
 
-  return modelName.startsWith('gemini-1');
+  return GEMINI_1_NAME_PATTERN.test(extractModelName(modelString));
 }
 
 /**
@@ -99,7 +108,7 @@ export function isGemini1Model(modelString: string): boolean {
  * @param modelString Either a simple model name or path - based model name
  * @return true if it's a Gemini 2.x model, false otherwise.
  */
-export function isGemini2OrAbove(modelString: string): boolean {
+export function isGemini2OrAbove(modelString: string | undefined): boolean {
   if (!modelString) {
     return false;
   }
@@ -174,8 +183,11 @@ export function isGemini3xFlashLive(modelString: string | undefined): boolean {
 }
 
 /**
- * Returns True when Gemini model-id validation should be bypassed.
+ * Returns `true` when Gemini model-id validation should be bypassed.
+ *
+ * The check is bypassed when `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is `1`,
+ * `true`, `yes` or `on`, ignoring case and surrounding whitespace.
  */
 export function isGeminiModelIdCheckDisabled(): boolean {
-  return getBooleanEnvVar('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
+  return isEnvEnabled('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
 }

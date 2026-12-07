@@ -31,6 +31,7 @@ export enum GenAiAttr {
   USAGE_INPUT_TOKENS = 'gen_ai.usage.input_tokens',
   USAGE_OUTPUT_TOKENS = 'gen_ai.usage.output_tokens',
   USAGE_CACHE_READ_INPUT_TOKENS = 'gen_ai.usage.cache_read.input_tokens',
+  USAGE_CACHE_CREATION_INPUT_TOKENS = 'gen_ai.usage.cache_creation.input_tokens',
   USAGE_REASONING_OUTPUT_TOKENS = 'gen_ai.usage.reasoning.output_tokens',
   SKILL_NAME = 'gen_ai.skill.name',
   SKILL_DESCRIPTION = 'gen_ai.skill.description',
@@ -86,6 +87,12 @@ export const ERROR_TYPE_ATTR = 'error.type';
 
 /** Standard OpenTelemetry end-user identifier attribute key. */
 export const USER_ID_ATTR = 'user.id';
+
+/**
+ * Attribute on the top span of a trace that holds the caller's `traceparent`
+ * header, so a support request can be matched to the trace.
+ */
+export const SUPPORT_ID_ATTR = 'supportID';
 
 /** Instrumentation scope name identifying ADK as the emitter. */
 export const GEN_AI_SYSTEM_VALUE = 'gcp.vertex.agent';

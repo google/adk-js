@@ -6,8 +6,31 @@
 
 import {Client} from '@google-cloud/vertexai';
 import {Language} from '@google-cloud/vertexai/build/src/genai/types.js';
+import {createHash, createHmac, timingSafeEqual} from 'node:crypto';
+import {InvocationContext} from '../agents/invocation_context.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
+import {internalStateKey} from '../sessions/internal_state.js';
+import {formatError} from '../utils/error_utils.js';
 import {experimental} from '../utils/experimental.js';
 import {guessMimeType} from '../utils/file_utils.js';
+import {logger} from '../utils/logger.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  matchesConfiguredProject,
+  parseReasoningEngineResourceName,
+  parseSandboxResourceName,
+  validateScopedOperationName,
+  type ReasoningEngineResourceName,
+  type SandboxResourceName,
+} from '../utils/resource_name_validation.js';
+import {BaseCodeExecutor, ExecuteCodeParams} from './base_code_executor.js';
+import {
+  CodeExecutionLanguage,
+  CodeExecutionResult,
+  File,
+} from './code_execution_utils.js';
+import {CONTEXT_KEY} from './code_executor_context.js';
 
 interface LocalChunk {
   data?: string;
@@ -17,26 +40,166 @@ interface LocalChunk {
   };
 }
 
-const SANDBOX_PATTERN =
-  /^projects\/([a-zA-Z0-9-_]+)\/locations\/([a-zA-Z0-9-_]+)\/reasoningEngines\/(\d+)\/sandboxEnvironments\/(\d+)$/;
-const ENGINE_PATTERN =
-  /^projects\/([a-zA-Z0-9-_]+)\/locations\/([a-zA-Z0-9-_]+)\/reasoningEngines\/(\d+)$/;
+interface SessionIdentity {
+  appName: string;
+  userId: string;
+  sessionId: string;
+}
 
-import {InvocationContext} from '../agents/invocation_context.js';
-import {logger} from '../utils/logger.js';
-
-import {BaseCodeExecutor, ExecuteCodeParams} from './base_code_executor.js';
-import {
-  CodeExecutionLanguage,
-  CodeExecutionResult,
-  File,
-} from './code_execution_utils.js';
-import {CONTEXT_KEY} from './code_executor_context.js';
+interface ComputeSandboxDisplayNameParams {
+  engineLocation: string;
+  engineId: string;
+  appName: string;
+  userId: string;
+  sessionId: string;
+  language: Language;
+  secret?: string;
+}
 
 const DEFAULT_MAX_ATTEMPTS = 180;
 const DEFAULT_SANDBOX_TTL = '31536000s';
 const DEFAULT_SANDBOX_DISPLAY_NAME = 'default_sandbox';
 const DEFAULT_ENGINE_DISPLAY_NAME = 'default_engine';
+const MAX_SANDBOX_RESOURCE_NAME_LENGTH = 256;
+const SANDBOX_DISPLAY_NAME_PREFIX = 'adk_sandbox_';
+const SANDBOX_DISPLAY_NAME_DIGEST_LENGTH = 32;
+const NUMERIC_PROJECT_RE = /^\d+$/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return (
+    proto === null ||
+    (Object.getPrototypeOf(proto) === null &&
+      Object.prototype.toString.call(value) === '[object Object]')
+  );
+}
+
+function matchesProjectAlias(first: string, second: string): boolean {
+  return (
+    first === second ||
+    NUMERIC_PROJECT_RE.test(first) !== NUMERIC_PROJECT_RE.test(second)
+  );
+}
+
+/**
+ * Validates that `candidate` is a sandbox resource name belonging to
+ * `agentEngineName` and returns a canonically reconstructed resource name so
+ * untrusted state strings are never forwarded directly to API calls.
+ */
+function resolveScopedSandboxName(
+  candidate: unknown,
+  agentEngineName: string,
+): string | undefined {
+  if (
+    typeof candidate !== 'string' ||
+    candidate.length === 0 ||
+    candidate.length > MAX_SANDBOX_RESOURCE_NAME_LENGTH
+  ) {
+    return undefined;
+  }
+
+  let parsedSandbox;
+  let parsedEngine;
+  try {
+    parsedSandbox = parseSandboxResourceName(candidate);
+    parsedEngine = parseReasoningEngineResourceName(agentEngineName);
+  } catch {
+    return undefined;
+  }
+
+  if (
+    parsedSandbox.location !== parsedEngine.location ||
+    parsedSandbox.reasoningEngineId !== parsedEngine.reasoningEngineId
+  ) {
+    return undefined;
+  }
+
+  if (
+    !matchesConfiguredProject(parsedSandbox.projectId, parsedEngine.projectId)
+  ) {
+    return undefined;
+  }
+
+  return `${agentEngineName}/sandboxEnvironments/${parsedSandbox.sandboxEnvironmentId}`;
+}
+
+function extractSessionIdentity(
+  invocationContext: InvocationContext,
+): SessionIdentity | undefined {
+  const session = invocationContext.session;
+  if (
+    !session ||
+    typeof session.appName !== 'string' ||
+    session.appName.length === 0 ||
+    typeof session.userId !== 'string' ||
+    session.userId.length === 0 ||
+    typeof session.id !== 'string' ||
+    session.id.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    appName: session.appName,
+    userId: session.userId,
+    sessionId: session.id,
+  };
+}
+
+/**
+ * Computes a deterministic, session-scoped `SandboxEnvironment.displayName`
+ * token, excluding `engineProject` so project-ID and project-number configs
+ * remain compatible.
+ */
+function computeSandboxDisplayName({
+  engineLocation,
+  engineId,
+  appName,
+  userId,
+  sessionId,
+  language,
+  secret,
+}: ComputeSandboxDisplayNameParams): string {
+  const payload = JSON.stringify([
+    engineLocation,
+    engineId,
+    appName,
+    userId,
+    sessionId,
+    language,
+  ]);
+  const digest =
+    secret !== undefined
+      ? createHmac('sha256', secret).update(payload).digest('hex')
+      : createHash('sha256').update(payload).digest('hex');
+  return `${SANDBOX_DISPLAY_NAME_PREFIX}${digest.slice(0, SANDBOX_DISPLAY_NAME_DIGEST_LENGTH)}`;
+}
+
+function matchesDisplayName(actual: unknown, expected: string): boolean {
+  if (typeof actual !== 'string') {
+    return false;
+  }
+  const actualBuf = Buffer.from(actual, 'utf8');
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  if (actualBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function formatOperationError(error: Record<string, unknown>): string {
+  const formatted = formatError(error);
+  if (formatted !== '[object Object]' && formatted !== 'Unknown error') {
+    return formatted;
+  }
+  try {
+    return JSON.stringify(error);
+  } catch {
+    return formatted;
+  }
+}
 
 /**
  * Options for AgentEngineSandboxCodeExecutor.
@@ -69,6 +232,13 @@ export interface AgentEngineSandboxCodeExecutorOptions {
    * Primarily for testing.
    */
   client?: Client;
+
+  /**
+   * Optional secret key used to HMAC-SHA256 sign per-session sandbox ownership
+   * tokens stored in `SandboxEnvironment.displayName`. When omitted, tokens are
+   * derived with SHA-256. Must be a non-empty, non-whitespace string when set.
+   */
+  sessionBindingSecret?: string;
 }
 
 /**
@@ -94,45 +264,140 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
   agentEngineResourceName?: string;
   private projectId?: string;
   private location?: string;
+  private readonly sessionBindingSecret?: string;
   private client: Client;
   private agentEngineCreationPromise?: Promise<string>;
 
   constructor(options: AgentEngineSandboxCodeExecutorOptions = {}) {
     super();
+
+    if (options.sessionBindingSecret !== undefined) {
+      if (
+        typeof options.sessionBindingSecret !== 'string' ||
+        options.sessionBindingSecret.trim().length === 0
+      ) {
+        throw new InputValidationError(
+          'sessionBindingSecret must be a non-empty string when provided.',
+        );
+      }
+      this.sessionBindingSecret = options.sessionBindingSecret;
+    }
+
+    const explicitProjectId =
+      options.projectId !== undefined
+        ? assertSafeGcpProjectId(options.projectId, 'projectId')
+        : undefined;
+    const explicitLocation =
+      options.location !== undefined
+        ? assertSafeGcpLocation(options.location, 'location')
+        : undefined;
+
     this.sandboxResourceName = options.sandboxResourceName;
     this.agentEngineResourceName = options.agentEngineResourceName;
-    this.projectId = options.projectId || process.env.GOOGLE_CLOUD_PROJECT;
-    this.location =
-      options.location || process.env.GOOGLE_CLOUD_LOCATION || 'us-central1';
 
-    if (this.sandboxResourceName) {
-      const match = this.sandboxResourceName.match(SANDBOX_PATTERN);
-      if (match) {
-        this.projectId = match[1];
-        this.location = match[2];
-      } else {
-        throw new Error(
-          `Invalid sandbox resource name: ${this.sandboxResourceName}`,
+    let parsedSandbox: SandboxResourceName | undefined;
+    if (this.sandboxResourceName !== undefined) {
+      try {
+        parsedSandbox = parseSandboxResourceName(this.sandboxResourceName);
+      } catch (err: unknown) {
+        throw new InputValidationError(
+          `Invalid sandbox resource name: ${formatError(err)}`,
+          {cause: err},
         );
       }
-    } else if (this.agentEngineResourceName) {
-      const match = this.agentEngineResourceName.match(ENGINE_PATTERN);
-      if (match) {
-        this.projectId = match[1];
-        this.location = match[2];
-      } else {
-        throw new Error(
-          `Invalid agent engine resource name: ${this.agentEngineResourceName}`,
+      if (
+        explicitProjectId !== undefined &&
+        !matchesProjectAlias(parsedSandbox.projectId, explicitProjectId)
+      ) {
+        throw new InputValidationError(
+          `Explicit projectId '${explicitProjectId}' conflicts with sandboxResourceName project '${parsedSandbox.projectId}'.`,
         );
       }
+      if (
+        explicitLocation !== undefined &&
+        parsedSandbox.location !== explicitLocation
+      ) {
+        throw new InputValidationError(
+          `Explicit location '${explicitLocation}' conflicts with sandboxResourceName location '${parsedSandbox.location}'.`,
+        );
+      }
+    }
+
+    let parsedEngine: ReasoningEngineResourceName | undefined;
+    if (this.agentEngineResourceName !== undefined) {
+      try {
+        parsedEngine = parseReasoningEngineResourceName(
+          this.agentEngineResourceName,
+        );
+      } catch (err: unknown) {
+        throw new InputValidationError(
+          `Invalid agent engine resource name: ${formatError(err)}`,
+          {cause: err},
+        );
+      }
+      if (
+        explicitProjectId !== undefined &&
+        !matchesProjectAlias(parsedEngine.projectId, explicitProjectId)
+      ) {
+        throw new InputValidationError(
+          `Explicit projectId '${explicitProjectId}' conflicts with agentEngineResourceName project '${parsedEngine.projectId}'.`,
+        );
+      }
+      if (
+        explicitLocation !== undefined &&
+        parsedEngine.location !== explicitLocation
+      ) {
+        throw new InputValidationError(
+          `Explicit location '${explicitLocation}' conflicts with agentEngineResourceName location '${parsedEngine.location}'.`,
+        );
+      }
+    }
+
+    if (parsedSandbox !== undefined && parsedEngine !== undefined) {
+      if (
+        !matchesProjectAlias(parsedSandbox.projectId, parsedEngine.projectId)
+      ) {
+        throw new InputValidationError(
+          `sandboxResourceName project '${parsedSandbox.projectId}' conflicts with agentEngineResourceName project '${parsedEngine.projectId}'.`,
+        );
+      }
+      if (parsedSandbox.location !== parsedEngine.location) {
+        throw new InputValidationError(
+          `sandboxResourceName location '${parsedSandbox.location}' conflicts with agentEngineResourceName location '${parsedEngine.location}'.`,
+        );
+      }
+      if (parsedSandbox.reasoningEngineId !== parsedEngine.reasoningEngineId) {
+        throw new InputValidationError(
+          `sandboxResourceName reasoning engine '${parsedSandbox.reasoningEngineId}' conflicts with agentEngineResourceName reasoning engine '${parsedEngine.reasoningEngineId}'.`,
+        );
+      }
+    }
+
+    this.projectId =
+      parsedSandbox?.projectId ??
+      parsedEngine?.projectId ??
+      explicitProjectId ??
+      (process.env.GOOGLE_CLOUD_PROJECT || undefined);
+    this.location =
+      parsedSandbox?.location ??
+      parsedEngine?.location ??
+      explicitLocation ??
+      (process.env.GOOGLE_CLOUD_LOCATION || 'us-central1');
+
+    if (!options.client && !this.projectId) {
+      throw new Error('Project ID is required.');
+    }
+
+    if (this.projectId) {
+      this.projectId = assertSafeGcpProjectId(this.projectId, 'projectId');
+    }
+    if (this.location) {
+      this.location = assertSafeGcpLocation(this.location, 'location');
     }
 
     if (options.client) {
       this.client = options.client;
     } else {
-      if (!this.projectId) {
-        throw new Error('Project ID is required.');
-      }
       this.client = new Client({
         project: this.projectId,
         location: this.location,
@@ -147,12 +412,13 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
 
     const language = mapLanguage(codeExecutionInput.language);
 
-    const agentEngineName = await this.getOrCreateAgentEngine();
-    const sandboxName = await this.getOrCreateSandbox(
-      invocationContext,
-      agentEngineName,
-      language,
-    );
+    const sandboxName = this.sandboxResourceName
+      ? this.sandboxResourceName
+      : await this.getOrCreateSandbox(
+          invocationContext,
+          await this.getOrCreateAgentEngine(),
+          language,
+        );
 
     const inputs: LocalChunk[] = [
       {
@@ -247,38 +513,76 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
 
     if (!this.agentEngineCreationPromise) {
       this.agentEngineCreationPromise = (async () => {
-        logger.debug(
-          'No Agent Engine resource name provided. Creating a new one...',
-        );
-        const operation = await this.client.agentEnginesInternal.createInternal(
-          {
-            config: {
-              displayName: DEFAULT_ENGINE_DISPLAY_NAME,
-            },
-          },
-        );
-
-        let apiResponse = operation;
-        let attempts = 0;
-        while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
-          await new Promise((resolve) => setTimeout(resolve, 1000));
-          apiResponse =
-            await this.client.agentEnginesInternal.getAgentOperationInternal({
-              operationName: operation.name!,
-            });
-          attempts++;
-        }
-
-        if (!apiResponse.done) {
-          throw new Error(
-            `Agent Engine creation operation ${operation.name} did not complete in time.`,
+        try {
+          logger.warn(
+            'No Agent Engine resource name provided. Auto-creating an ephemeral Agent Engine for sandbox code execution.',
           );
-        }
+          const operation =
+            await this.client.agentEnginesInternal.createInternal({
+              config: {
+                displayName: DEFAULT_ENGINE_DISPLAY_NAME,
+              },
+            });
 
-        const response = apiResponse.response as {name?: string};
-        this.agentEngineResourceName = response.name;
-        logger.debug(`Created Agent Engine: ${this.agentEngineResourceName}`);
-        return this.agentEngineResourceName!;
+          let apiResponse = operation;
+          let attempts = 0;
+          if (!apiResponse.done) {
+            const operationName = validateScopedOperationName({
+              rawName: operation.name,
+              configuredProjectId: this.projectId,
+              configuredLocation: this.location,
+            });
+            while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+              apiResponse =
+                await this.client.agentEnginesInternal.getAgentOperationInternal(
+                  {
+                    operationName,
+                  },
+                );
+              attempts++;
+            }
+          }
+
+          if (!apiResponse.done) {
+            throw new Error(
+              `Agent Engine creation operation ${operation.name} did not complete in time.`,
+            );
+          }
+
+          if (apiResponse.error) {
+            throw new Error(
+              `Agent Engine creation failed: ${formatOperationError(apiResponse.error)}`,
+            );
+          }
+
+          const engineName = apiResponse.response?.name;
+          if (typeof engineName !== 'string') {
+            throw new InputValidationError(
+              'Agent Engine creation response is missing a valid resource name.',
+            );
+          }
+          const parsedEngine = parseReasoningEngineResourceName(engineName);
+          if (this.location && parsedEngine.location !== this.location) {
+            throw new InputValidationError(
+              `Agent Engine creation response location '${parsedEngine.location}' does not match configured location '${this.location}'.`,
+            );
+          }
+          if (
+            this.projectId &&
+            !matchesConfiguredProject(parsedEngine.projectId, this.projectId)
+          ) {
+            throw new InputValidationError(
+              `Agent Engine creation response project '${parsedEngine.projectId}' does not match configured project '${this.projectId}'.`,
+            );
+          }
+          this.agentEngineResourceName = engineName;
+          logger.debug(`Created Agent Engine: ${this.agentEngineResourceName}`);
+          return engineName;
+        } catch (err: unknown) {
+          this.agentEngineCreationPromise = undefined;
+          throw err;
+        }
       })();
     }
 
@@ -294,37 +598,81 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
       return this.sandboxResourceName;
     }
 
-    // Try to get from session state with language-specific key, falling back to
-    // the persisted code execution context.
-    const stateKey = `sandbox_name_${language.toLowerCase()}`;
-    const state = invocationContext.session?.state;
-    const codeExecutionContext = state?.[CONTEXT_KEY] as
-      Record<string, unknown> | undefined;
-    let sandboxName = (state?.[stateKey] ??
-      codeExecutionContext?.[stateKey]) as string | undefined;
-    let createNewSandbox = false;
+    const stateKey = internalStateKey(`sandbox_name_${language.toLowerCase()}`);
+    const sessionIdentity = extractSessionIdentity(invocationContext);
+    const parsedEngine = parseReasoningEngineResourceName(agentEngineName);
+    const expectedDisplayName = sessionIdentity
+      ? computeSandboxDisplayName({
+          engineLocation: parsedEngine.location,
+          engineId: parsedEngine.reasoningEngineId,
+          appName: sessionIdentity.appName,
+          userId: sessionIdentity.userId,
+          sessionId: sessionIdentity.sessionId,
+          language,
+          secret: this.sessionBindingSecret,
+        })
+      : undefined;
 
-    if (!sandboxName) {
-      createNewSandbox = true;
-    } else {
-      try {
-        const sandbox =
-          await this.client.agentEnginesInternal.sandboxes.getInternal({
-            name: sandboxName,
-          });
-        if (!sandbox || sandbox.state !== 'STATE_RUNNING') {
-          createNewSandbox = true;
+    let rawCandidate: unknown = undefined;
+    if (sessionIdentity) {
+      const state = invocationContext.session?.state;
+      if (isPlainRecord(state)) {
+        // Read persisted CONTEXT_KEY before top-level state so poisoned
+        // top-level state cannot force repeated sandbox creation across turns.
+        const rawContext = Object.prototype.hasOwnProperty.call(
+          state,
+          CONTEXT_KEY,
+        )
+          ? state[CONTEXT_KEY]
+          : undefined;
+        if (
+          isPlainRecord(rawContext) &&
+          Object.prototype.hasOwnProperty.call(rawContext, stateKey)
+        ) {
+          rawCandidate = rawContext[stateKey];
         }
-      } catch (error) {
-        logger.debug(
-          `Failed to get sandbox ${sandboxName}, will create a new one`,
-          error,
-        );
-        createNewSandbox = true;
+        if (
+          rawCandidate === undefined &&
+          Object.prototype.hasOwnProperty.call(state, stateKey)
+        ) {
+          rawCandidate = state[stateKey];
+        }
       }
     }
 
-    if (createNewSandbox) {
+    const scopedSandboxName =
+      expectedDisplayName !== undefined
+        ? resolveScopedSandboxName(rawCandidate, agentEngineName)
+        : undefined;
+
+    let sandboxName: string | undefined;
+    if (scopedSandboxName !== undefined && expectedDisplayName !== undefined) {
+      try {
+        const sandbox =
+          await this.client.agentEnginesInternal.sandboxes.getInternal({
+            name: scopedSandboxName,
+          });
+        const sandboxLanguage =
+          sandbox?.spec?.codeExecutionEnvironment?.codeLanguage;
+        const languageMatches =
+          sandboxLanguage === undefined || sandboxLanguage === language;
+        if (
+          sandbox &&
+          sandbox.state === 'STATE_RUNNING' &&
+          matchesDisplayName(sandbox.displayName, expectedDisplayName) &&
+          languageMatches
+        ) {
+          sandboxName = scopedSandboxName;
+        }
+      } catch (error: unknown) {
+        logger.debug(
+          `Failed to get sandbox ${scopedSandboxName}, will create a new one`,
+          error,
+        );
+      }
+    }
+
+    if (!sandboxName) {
       logger.debug(`Creating a new ${language} code execution sandbox...`);
       const operation =
         await this.client.agentEnginesInternal.sandboxes.createInternal({
@@ -335,22 +683,30 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
             },
           },
           config: {
-            displayName: DEFAULT_SANDBOX_DISPLAY_NAME,
+            displayName: expectedDisplayName ?? DEFAULT_SANDBOX_DISPLAY_NAME,
             ttl: DEFAULT_SANDBOX_TTL,
           },
         });
 
       let apiResponse = operation;
       let attempts = 0;
-      while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        apiResponse =
-          await this.client.agentEnginesInternal.sandboxes.getSandboxOperationInternal(
-            {
-              operationName: operation.name!,
-            },
-          );
-        attempts++;
+      if (!apiResponse.done) {
+        const operationName = validateScopedOperationName({
+          rawName: operation.name,
+          configuredProjectId: parsedEngine.projectId,
+          configuredLocation: parsedEngine.location,
+          configuredReasoningEngineId: parsedEngine.reasoningEngineId,
+        });
+        while (!apiResponse.done && attempts < DEFAULT_MAX_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          apiResponse =
+            await this.client.agentEnginesInternal.sandboxes.getSandboxOperationInternal(
+              {
+                operationName,
+              },
+            );
+          attempts++;
+        }
       }
 
       if (!apiResponse.done) {
@@ -359,22 +715,48 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
         );
       }
 
-      const response = apiResponse.response as {name?: string};
-      sandboxName = response.name!;
+      if (apiResponse.error) {
+        throw new Error(
+          `Sandbox creation failed: ${formatOperationError(apiResponse.error)}`,
+        );
+      }
 
-      if (invocationContext.session) {
-        if (!invocationContext.session.state) {
+      const createdName = resolveScopedSandboxName(
+        apiResponse.response?.name,
+        agentEngineName,
+      );
+      if (!createdName) {
+        throw new InputValidationError(
+          'Sandbox creation response returned an invalid or out-of-scope sandbox resource name.',
+        );
+      }
+      sandboxName = createdName;
+
+      if (sessionIdentity && invocationContext.session) {
+        if (!isPlainRecord(invocationContext.session.state)) {
           invocationContext.session.state = {};
         }
-        invocationContext.session.state[stateKey] = sandboxName;
+        const state = invocationContext.session.state;
+        state[stateKey] = sandboxName;
         // Mutate in-place so CodeExecutorContext.context reference aliasing is
         // preserved and CodeExecutorContext.getStateDelta() persists the name.
-        const context = (invocationContext.session.state[CONTEXT_KEY] ??=
-          {}) as Record<string, unknown>;
+        const existingContext = Object.prototype.hasOwnProperty.call(
+          state,
+          CONTEXT_KEY,
+        )
+          ? state[CONTEXT_KEY]
+          : undefined;
+        let context: Record<string, unknown>;
+        if (isPlainRecord(existingContext)) {
+          context = existingContext;
+        } else {
+          context = {};
+          state[CONTEXT_KEY] = context;
+        }
         context[stateKey] = sandboxName;
       }
     }
 
-    return sandboxName!;
+    return sandboxName;
   }
 }

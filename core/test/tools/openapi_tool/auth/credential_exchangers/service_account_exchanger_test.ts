@@ -4,26 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Ported from adk-python v0.1.0:
-// src/google/adk/tests/unittests/tools/openapi_tool/auth/credential_exchangers/test_service_account_exchanger.py
-//
-// Four of the five reference tests port, under adk-js naming:
-//   test_exchange_credential_success
-//     -> 'should exchange explicit key material for a bearer token'
-//   test_exchange_credential_use_default_credential_success
-//     -> 'should exchange application default credentials for a bearer token'
-//   test_exchange_credential_missing_service_account_info
-//     -> 'should report the missing credentials when serviceAccount is absent'
-//   test_exchange_credential_exchange_failure
-//     -> 'should wrap a failure from the JWT client'
-//
-// test_exchange_credential_missing_auth_credential does not port. adk-python's
-// parameter defaults to `None`, and adk-js declares `authCredential` as
-// required on `BaseCredentialExchanger`, so no caller reaches that state
-// without defeating the type. Both Python cases assert the same message from
-// the same guard, which 'should report the missing credentials when
-// serviceAccount is absent' pins here.
-
 import {
   AuthCredential,
   AuthCredentialMissingError,
@@ -32,6 +12,7 @@ import {
 } from '@google/adk';
 import {GoogleAuth, JWT} from 'google-auth-library';
 import {createVerify, generateKeyPairSync} from 'node:crypto';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {
   afterEach,
   beforeEach,
@@ -43,6 +24,17 @@ import {
   vi,
 } from 'vitest';
 import {ServiceAccountCredentialExchanger} from '../../../../../src/tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 vi.mock('google-auth-library', () => ({
   JWT: vi.fn().mockImplementation(function () {
@@ -66,7 +58,7 @@ function stubJwtOnce(authorize: Mock): void {
   });
 }
 
-/** Mirrors the ten-field service account block the reference test builds. */
+/** Builds a complete service account credential fixture. */
 function serviceAccountCredential(): ServiceAccountCredential {
   return {
     type: 'service_account',
@@ -93,7 +85,7 @@ function explicitCredential(): AuthCredential {
   };
 }
 
-describe('ServiceAccountCredentialExchanger (adk-python v0.1.0 parity)', () => {
+describe('ServiceAccountCredentialExchanger', () => {
   let exchanger: ServiceAccountCredentialExchanger;
 
   beforeEach(() => {
@@ -120,7 +112,6 @@ describe('ServiceAccountCredentialExchanger (adk-python v0.1.0 parity)', () => {
         authType: AuthCredentialTypes.SERVICE_ACCOUNT,
         serviceAccount: {
           useDefaultCredential: true,
-          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
         },
       },
     });
@@ -129,6 +120,9 @@ describe('ServiceAccountCredentialExchanger (adk-python v0.1.0 parity)', () => {
     expect(result.credential.http?.scheme).toBe('bearer');
     expect(result.credential.http?.credentials.token).toBe('mock_access_token');
     expect(GoogleAuth).toHaveBeenCalledTimes(1);
+    expect(GoogleAuth).toHaveBeenCalledWith({
+      scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+    });
     expect(JWT).not.toHaveBeenCalled();
   });
 
@@ -140,10 +134,7 @@ describe('ServiceAccountCredentialExchanger (adk-python v0.1.0 parity)', () => {
     ).rejects.toThrow('Service account credentials are missing');
   });
 
-  // The TYPE, not just the message. Every other assertion in this file pins the
-  // text, which is why the error class could change twice without a single test
-  // noticing -- and why it could change back just as quietly.
-  it('throws AuthCredentialMissingError, the type adk-python raises', async () => {
+  it('throws AuthCredentialMissingError when serviceAccount is absent', async () => {
     await expect(
       exchanger.exchange({
         authCredential: {authType: AuthCredentialTypes.SERVICE_ACCOUNT},
@@ -171,17 +162,12 @@ describe('ServiceAccountCredentialExchanger (adk-python v0.1.0 parity)', () => {
       vi.fn().mockRejectedValue(new Error('Failed to load credentials')),
     );
 
-    // adk-python reports `Failed to exchange service account token`. adk-js
-    // names the path it took, and that extra word is kept.
     // One rejection, asserted twice: `stubJwtOnce` only stubs the next call,
     // so a second `exchange()` would take the success mock.
     const failed = exchanger.exchange({authCredential: explicitCredential()});
     await expect(failed).rejects.toThrow(
       'Failed to exchange explicit service account token: Failed to load credentials',
     );
-    // The TYPE, not only the message. Asserting the message alone let this
-    // site sit on the wrong error class for two review rounds: reverting it to
-    // `CredentialExchangeError` kept every test green.
     await expect(failed).rejects.toThrow(AuthCredentialMissingError);
     expect(JWT).toHaveBeenCalledTimes(1);
   });
@@ -226,6 +212,8 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
   let fetchSpy: MockInstance<typeof fetch>;
 
   beforeEach(() => {
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
     vi.mocked(JWT).mockClear();
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({access_token: 'custom_access_token'}), {
@@ -259,6 +247,7 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const [url, init] = fetchSpy.mock.calls[0];
     expect(init?.method).toBe('POST');
+    expect(init?.redirect).toBe('error');
     return {url: String(url), form: new URLSearchParams(String(init?.body))};
   }
 
@@ -401,5 +390,90 @@ describe('ServiceAccountCredentialExchanger custom token URI', () => {
     expect(result.credential.http?.credentials?.token).toBe(
       'mock_access_token',
     );
+  });
+
+  it.each([
+    'http://sts.example.com/token',
+    'https://169.254.169.254/computeMetadata/v1/',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://localhost/token',
+    'http://localhost/token',
+    'https://10.0.0.1/token',
+    'https://127.0.0.1/token',
+  ])(
+    'rejects unsafe custom tokenUri %j with AuthCredentialMissingError before signing JWT or calling fetch',
+    async (badTokenUri) => {
+      const exchanger = new ServiceAccountCredentialExchanger();
+      // A non-PEM privateKey would throw a crypto error if JWT signing ran;
+      // checking for the SSRF validation message proves validation failed first.
+      const credential: AuthCredential = {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          serviceAccountCredential: {
+            ...serviceAccountCredential(),
+            privateKey: 'not-a-valid-pem-key',
+            tokenUri: badTokenUri,
+          },
+          scopes: ['scope-a'],
+        },
+      };
+
+      const exchange = exchanger.exchange({authCredential: credential});
+      await expect(exchange).rejects.toBeInstanceOf(AuthCredentialMissingError);
+      await expect(exchange).rejects.toThrow(
+        /Disallowed outbound URL protocol|Blocked (?:non-global )?outbound/,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(JWT).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+    'rejects custom tokenUri resolving to non-global IP %j with AuthCredentialMissingError before signing JWT or calling fetch',
+    async (ip) => {
+      lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+      const exchanger = new ServiceAccountCredentialExchanger();
+      const credential: AuthCredential = {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          serviceAccountCredential: {
+            ...serviceAccountCredential(),
+            privateKey: 'not-a-valid-pem-key',
+            tokenUri: customTokenUri,
+          },
+          scopes: ['scope-a'],
+        },
+      };
+
+      const exchange = exchanger.exchange({authCredential: credential});
+      await expect(exchange).rejects.toBeInstanceOf(AuthCredentialMissingError);
+      await expect(exchange).rejects.toThrow(
+        /resolves to a non-global IP address/,
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('wraps transient DNS failures on custom tokenUri in AuthCredentialMissingError before signing JWT or calling fetch', async () => {
+    lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+    const exchanger = new ServiceAccountCredentialExchanger();
+    const credential: AuthCredential = {
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      serviceAccount: {
+        serviceAccountCredential: {
+          ...serviceAccountCredential(),
+          privateKey: 'not-a-valid-pem-key',
+          tokenUri: customTokenUri,
+        },
+        scopes: ['scope-a'],
+      },
+    };
+
+    const exchange = exchanger.exchange({authCredential: credential});
+    await expect(exchange).rejects.toBeInstanceOf(AuthCredentialMissingError);
+    await expect(exchange).rejects.toThrow(
+      /Failed to resolve outbound URL host/,
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

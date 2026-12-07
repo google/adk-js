@@ -11,6 +11,7 @@ import {z as z4} from 'zod/v4';
 import {AuthCredentialTypes} from '../../src/auth/auth_credential.js';
 import {AuthConfig} from '../../src/auth/auth_tool.js';
 import type {Event} from '../../src/events/event.js';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 import {State} from '../../src/sessions/state.js';
 import {toJsonSchema} from '../../src/utils/schema.js';
 import {
@@ -177,10 +178,11 @@ describe('auth gate', () => {
     await processAuthResume({responseData: 'my-key', authConfig, state});
 
     expect(hasAuthCredential(authConfig, state)).toBe(true);
-    expect(state.get('temp:testKey')).toEqual({
+    expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
       authType: 'apiKey',
       apiKey: 'my-key',
     });
+    expect(state.get('temp:testKey')).toBeUndefined();
   });
 });
 

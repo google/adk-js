@@ -17,6 +17,7 @@ import {
   getFunctionResponses,
 } from '../../events/event.js';
 import {isSegmentPrefix} from '../../utils/branch_trie.js';
+import {isLiveArtifactPart} from '../../utils/content_utils.js';
 
 import {isEventVisibleInIsolationScope} from '../../context/compaction_utils.js';
 import {
@@ -50,11 +51,11 @@ export function removeClientFunctionCallId(content: Content): void {
 /**
  * Get the contents for the LLM request.
  *
- * @param events: A list of all session events.
- * @param agentName: The name of the agent.
- * @param currentBranch: The current branch of the agent.
- * @param currentIsolationScope: The isolation scope of the current node, if any.
- * @param preserveFunctionCallIds: Whether to preserve client-generated
+ * @param events A list of all session events.
+ * @param agentName The name of the agent.
+ * @param currentBranch The current branch of the agent.
+ * @param currentIsolationScope The isolation scope of the current node, if any.
+ * @param preserveFunctionCallIds Whether to preserve client-generated
  *     `adk-*` function call and response IDs instead of stripping them.
  *
  * @returns A list of processed contents.
@@ -66,23 +67,19 @@ export function getContents(
   currentIsolationScope?: string,
   preserveFunctionCallIds = false,
 ): Content[] {
+  const includedEvents = events.filter((event) =>
+    isEventInContents(event, currentBranch, currentIsolationScope),
+  );
+
   const filteredEvents: Event[] = [];
 
-  for (const event of events) {
-    if (!isEventVisibleInIsolationScope(event, currentIsolationScope)) {
-      continue;
-    }
-    if (isCompactedEvent(event)) {
-      filteredEvents.push(convertCompactedEvent(event));
+  for (const includedEvent of mergeTranscriptionEvents(includedEvents)) {
+    if (isCompactedEvent(includedEvent)) {
+      filteredEvents.push(convertCompactedEvent(includedEvent));
       continue;
     }
 
-    if (
-      !shouldIncludeEventInContext(event, currentBranch, currentIsolationScope)
-    ) {
-      continue;
-    }
-
+    const event = withoutLiveArtifactParts(includedEvent);
     if (isEventFromAnotherAgent(agentName, event)) {
       const converted = convertForeignEvent(event);
       if (converted) {
@@ -108,21 +105,159 @@ export function getContents(
 }
 
 /**
- * Whether an event may appear in an LLM request at all: it carries content,
- * belongs to the current branch and isolation scope, and is not an internal
- * auth/confirmation event.
+ * Whether {@link getContents} builds a content from the event: the event is
+ * visible in the isolation scope, and it is a compaction summary or passes
+ * {@link shouldIncludeEventInContext}.
+ */
+function isEventInContents(
+  event: Event,
+  currentBranch?: string,
+  currentIsolationScope?: string,
+): boolean {
+  return (
+    isEventVisibleInIsolationScope(event, currentIsolationScope) &&
+    (isCompactedEvent(event) ||
+      shouldIncludeEventInContext(event, currentBranch, currentIsolationScope))
+  );
+}
+
+/**
+ * Whether the event is a transcription of live audio: it has no content, and
+ * the text of what the user or the model said.
+ */
+function isTranscriptionEvent(event: Event): boolean {
+  return (
+    !event.content &&
+    !!(event.inputTranscription?.text || event.outputTranscription?.text)
+  );
+}
+
+/**
+ * Returns the event without the parts that reference an artifact which a live
+ * session saved for its own record. A model cannot resolve these references.
+ * The same event is returned when it has no such part.
+ */
+function withoutLiveArtifactParts(event: Event): Event {
+  if (!event.content?.parts?.some(isLiveArtifactPart)) {
+    return event;
+  }
+  return createEvent({
+    ...event,
+    content: {
+      ...event.content,
+      parts: event.content.parts.filter((part) => !isLiveArtifactPart(part)),
+    },
+  });
+}
+
+/** Whether the event is a transcription of what the user said. */
+function isInputTranscriptionEvent(event: Event): boolean {
+  return isTranscriptionEvent(event) && !!event.inputTranscription?.text;
+}
+
+/**
+ * Whether two transcription events are parts of one utterance: both are input
+ * transcriptions, or both are output transcriptions with the same author.
+ * What two agents said in sequence is two utterances.
+ */
+function isSameUtterance(event: Event, other: Event): boolean {
+  if (!isTranscriptionEvent(event) || !isTranscriptionEvent(other)) {
+    return false;
+  }
+  const isInput = isInputTranscriptionEvent(event);
+  return (
+    isInputTranscriptionEvent(other) === isInput &&
+    (isInput || other.author === event.author)
+  );
+}
+
+/**
+ * Replaces each run of consecutive transcription events of one utterance (see
+ * {@link isSameUtterance}) with one event. The content of that event is the
+ * joined text, with the role `user` for an input transcription and `model`
+ * for an output transcription.
+ *
+ * A live session stores what was said as transcription events without
+ * content, and can store one utterance as several events.
+ */
+function mergeTranscriptionEvents(events: Event[]): Event[] {
+  const mergedEvents: Event[] = [];
+  let text = '';
+  events.forEach((event, index) => {
+    if (!isTranscriptionEvent(event)) {
+      mergedEvents.push(event);
+      return;
+    }
+    const isInput = isInputTranscriptionEvent(event);
+    const nextEvent = events.at(index + 1);
+    text +=
+      (isInput
+        ? event.inputTranscription?.text
+        : event.outputTranscription?.text) ?? '';
+    if (nextEvent && isSameUtterance(event, nextEvent)) {
+      return;
+    }
+    mergedEvents.push(
+      createEvent({
+        ...event,
+        inputTranscription: undefined,
+        outputTranscription: undefined,
+        content: {role: isInput ? 'user' : 'model', parts: [{text}]},
+      }),
+    );
+    text = '';
+  });
+  return mergedEvents;
+}
+
+/**
+ * Whether a part carries no visible context for the model.
+ *
+ * `functionCall`, `functionResponse`, server-side `toolCall`/`toolResponse`,
+ * and `thoughtSignature` parts stay visible so tool pairings, server tool
+ * records, and opaque reasoning signatures survive history rebuilds. Standalone
+ * `thought` parts and parts with neither text nor non-text payloads are
+ * invisible.
+ */
+function isInvisibleContextPart(part: Part): boolean {
+  if (
+    part.functionCall ||
+    part.functionResponse ||
+    part.thoughtSignature ||
+    part.toolCall ||
+    part.toolResponse
+  ) {
+    return false;
+  }
+  if (part.thought) {
+    return true;
+  }
+  return !part.text && !hasNonTextPayload(part);
+}
+
+/**
+ * Whether an event may appear in an LLM request at all: it carries content or
+ * a transcription, belongs to the current branch and isolation scope, and is
+ * not an internal auth/confirmation event or a reference to audio that a live
+ * session saved.
  *
  * Shared by {@link getContents} and {@link getCurrentTurnContents} so the scan
  * for where a turn starts cannot settle on an event the build then drops —
- * which yields empty contents. Mirrors Python's
- * `_should_include_event_in_context`, which its equivalent scan also applies.
+ * which yields empty contents.
  */
 function shouldIncludeEventInContext(
   event: Event,
   currentBranch?: string,
   currentIsolationScope?: string,
 ): boolean {
-  if (!event.content?.role || event.content.parts?.[0]?.text === '') {
+  if (
+    !isTranscriptionEvent(event) &&
+    (!event.content?.role ||
+      !event.content.parts?.length ||
+      event.content.parts.every(
+        (part) => isLiveArtifactPart(part) || isInvisibleContextPart(part),
+      ))
+  ) {
     return false;
   }
   if (
@@ -177,9 +312,9 @@ function isRequestInputEvent(event: Event): boolean {
  * In multi-agent scenarios, the "current turn" for an agent starts from an
  * actual user or from another agent.
  *
- * @param events: A list of all session events.
- * @param agentName: The name of the agent.
- * @param currentBranch: The current branch of the agent.
+ * @param events A list of all session events.
+ * @param agentName The name of the agent.
+ * @param currentBranch The current branch of the agent.
  *
  * @returns A list of contents for the current turn only, preserving context
  *     needed for proper tool execution while excluding conversation history.
@@ -202,10 +337,18 @@ export function getCurrentTurnContents(
     if (
       event.author === 'user' ||
       (isEventFromAnotherAgent(agentName, event) &&
-        event.content!.parts?.some(isVisibleForeignPart))
+        (isTranscriptionEvent(event) ||
+          withoutLiveArtifactParts(event).content?.parts?.some(
+            isVisibleForeignPart,
+          )))
     ) {
       return getContents(
-        events.slice(turnStart(events, i)),
+        events.slice(
+          turnStart(
+            events,
+            spokenTurnStart(events, i, currentBranch, currentIsolationScope),
+          ),
+        ),
         agentName,
         currentBranch,
         currentIsolationScope,
@@ -215,6 +358,39 @@ export function getCurrentTurnContents(
   }
 
   return [];
+}
+
+/**
+ * Moves the start of a turn back to the first event of a spoken turn.
+ *
+ * A live session can store one utterance, of the user or of another agent, as
+ * several transcription events, which {@link getContents} joins into one
+ * content. The join runs after the events that a request leaves out are
+ * removed, so the walk steps over those events and stops at the first event
+ * that a request keeps and that is not a part of the same utterance.
+ */
+function spokenTurnStart(
+  events: Event[],
+  anchor: number,
+  currentBranch?: string,
+  currentIsolationScope?: string,
+): number {
+  const anchorEvent = events[anchor];
+  if (!isTranscriptionEvent(anchorEvent)) {
+    return anchor;
+  }
+  let start = anchor;
+  for (let i = anchor - 1; i >= 0; i--) {
+    const event = events[i];
+    if (!isEventInContents(event, currentBranch, currentIsolationScope)) {
+      continue;
+    }
+    if (!isSameUtterance(anchorEvent, event)) {
+      break;
+    }
+    start = i;
+  }
+  return start;
 }
 
 /**
@@ -309,18 +485,47 @@ function isEventFromAnotherAgent(agentName: string, event: Event): boolean {
 }
 
 /**
+ * Returns a copy of the part without its `text`, `thought` and
+ * `thoughtSignature` fields.
+ */
+function withoutTextAndThought(part: Part): Part {
+  const {
+    text: _text,
+    thought: _thought,
+    thoughtSignature: _thoughtSignature,
+    ...rest
+  } = part;
+  return rest;
+}
+
+/**
+ * Whether the part has a non-nullish field other than `text`, `thought` and
+ * `thoughtSignature`, such as `inlineData` or `fileData`.
+ */
+function hasNonTextPayload(part: Part): boolean {
+  return Object.values(withoutTextAndThought(part)).some((v) => v != null);
+}
+
+/**
  * Whether a part from another agent's event produces visible context.
  *
- * Thought parts and empty-text parts (such as trailing `{text: '',
- * thoughtSignature}` chunks from streamed responses) are excluded unless they
- * carry a `functionCall` or `functionResponse`, which are summarized as plain
- * text without thought metadata.
+ * Parts with a `functionCall` or `functionResponse` are always visible, because
+ * they are summarized as plain text without thought metadata. Other thought
+ * parts are invisible. Parts with no text and no other payload, such as
+ * signature-only `{thoughtSignature}` parts, empty-text signature parts and
+ * empty `{}` parts, are also invisible.
  */
 function isVisibleForeignPart(part: Part): boolean {
   if (part.functionCall || part.functionResponse) {
     return true;
   }
-  return !part.thought && part.text !== '';
+  if (part.thought) {
+    return false;
+  }
+  if (part.text) {
+    return true;
+  }
+  return hasNonTextPayload(part);
 }
 
 /**
@@ -357,29 +562,34 @@ function convertForeignEvent(event: Event): Event | undefined {
     if (!isVisibleForeignPart(part)) {
       continue;
     }
-    if (part.text) {
-      content.parts?.push({
-        text: `[${event.author}] said: ${part.text}`,
-      });
-    } else if (part.functionCall) {
+    if (part.functionCall) {
+      if (!part.thought && part.text) {
+        content.parts?.push({
+          text: `[${event.author}] said: ${part.text}`,
+        });
+      }
       content.parts?.push({
         text: `[${event.author}] called tool \`${part.functionCall.name}\` with parameters: ${safeStringify(
           part.functionCall.args,
         )}`,
       });
     } else if (part.functionResponse) {
+      if (!part.thought && part.text) {
+        content.parts?.push({
+          text: `[${event.author}] said: ${part.text}`,
+        });
+      }
       content.parts?.push({
         text: `[${event.author}] tool \`${part.functionResponse.name}\` returned result: ${safeStringify(
           part.functionResponse.response,
         )}`,
       });
-    } else {
-      const {
-        thought: _thought,
-        thoughtSignature: _thoughtSignature,
-        ...rest
-      } = part;
-      content.parts?.push(cloneDeep(rest));
+    } else if (!part.thought && part.text) {
+      content.parts?.push({
+        text: `[${event.author}] said: ${part.text}`,
+      });
+    } else if (hasNonTextPayload(part)) {
+      content.parts?.push(cloneDeep(withoutTextAndThought(part)));
     }
   }
 
@@ -405,7 +615,7 @@ function convertForeignEvent(event: Event): Event | undefined {
  *  1. function_call and function_response are always of the same number.
  *  2. The function_call and function_response are consecutively in the content.
  *
- * @param events: A list of function_response events.
+ * @param events A list of function_response events.
  *
  * NOTE:
  * function_response_events must fulfill these requirements:
@@ -437,11 +647,11 @@ export function mergeFunctionResponseEvents(events: Event[]): Event {
     throw new Error('There should be at least one function_response part.');
   }
 
-  const partIndicesInMergedEvent: Record<string, number> = {};
+  const partIndicesInMergedEvent = new Map<string, number>();
   for (let i = 0; i < partsInMergedEvent.length; i++) {
     const part = partsInMergedEvent[i];
     if (part.functionResponse && part.functionResponse.id) {
-      partIndicesInMergedEvent[part.functionResponse.id] = i;
+      partIndicesInMergedEvent.set(part.functionResponse.id, i);
     }
   }
 
@@ -453,13 +663,15 @@ export function mergeFunctionResponseEvents(events: Event[]): Event {
       const clonedPart = cloneDeep(part);
       if (clonedPart.functionResponse && clonedPart.functionResponse.id) {
         const functionCallId = clonedPart.functionResponse.id;
-        if (functionCallId in partIndicesInMergedEvent) {
-          partsInMergedEvent[partIndicesInMergedEvent[functionCallId]] =
-            clonedPart;
+        const existingIndex = partIndicesInMergedEvent.get(functionCallId);
+        if (existingIndex !== undefined) {
+          partsInMergedEvent[existingIndex] = clonedPart;
         } else {
           partsInMergedEvent.push(clonedPart);
-          partIndicesInMergedEvent[functionCallId] =
-            partsInMergedEvent.length - 1;
+          partIndicesInMergedEvent.set(
+            functionCallId,
+            partsInMergedEvent.length - 1,
+          );
         }
       } else {
         partsInMergedEvent.push(clonedPart);
@@ -587,7 +799,7 @@ function rearrangeEventsForLatestFunctionResponse(events: Event[]): Event[] {
  * between the initial function_call and the latest function_response will be
  * removed.
  *
- * @param event: A list of events.
+ * @param events A list of events.
  *
  * @returns A list of events with the latest function_response rearranged.
  */

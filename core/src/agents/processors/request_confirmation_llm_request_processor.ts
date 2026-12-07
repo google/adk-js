@@ -11,6 +11,7 @@ import {
   getFunctionCalls,
   getFunctionResponses,
 } from '../../events/event.js';
+import {registerTool} from '../../models/llm_request.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {
   IntentMismatchError,
@@ -18,6 +19,7 @@ import {
   ToolConfirmation,
 } from '../../tools/tool_confirmation.js';
 import {isSegmentPrefix} from '../../utils/branch_trie.js';
+import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {Context} from '../context.js';
 import {
@@ -27,6 +29,10 @@ import {
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
+import {
+  buildTransferTool,
+  getTransferTargets,
+} from './agent_transfer_llm_request_processor.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
 
 /** A pinned tool call an approval unlocked, with the decision it carries. */
@@ -112,9 +118,22 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
     const toolsList = await agent.canonicalTools(
       new ReadonlyContext(invocationContext),
     );
-    const toolsDict = Object.fromEntries(
-      toolsList.map((tool) => [tool.name, tool]),
-    );
+    const toolsDict: Record<string, BaseTool> = Object.create(null);
+
+    // Register `transfer_to_agent` before canonical tools when transfer targets
+    // exist so a confirmed or denied transfer passes intent binding while
+    // keeping user-defined tool precedence consistent with
+    // `LlmAgent.runOneStepAsync`. When confirmed, the emitted function response
+    // carries `actions.transferToAgent`, which `LlmAgent.runOneStepAsync`
+    // dispatches to the target agent during preprocess.
+    const transferTargets = getTransferTargets(agent);
+    if (transferTargets.length > 0) {
+      registerTool(toolsDict, buildTransferTool(transferTargets));
+    }
+
+    for (const tool of toolsList) {
+      registerTool(toolsDict, tool);
+    }
 
     // Step 4: check that each approval binds to the action it claims, and only
     // then run it.
@@ -126,6 +145,12 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
       invocationContext,
     });
 
+    const toolConfirmationDict: Record<string, ToolConfirmation> =
+      Object.create(null);
+    for (const [id, entry] of resumable) {
+      toolConfirmationDict[id] = entry.confirmation;
+    }
+
     const functionResponseEvent = await handleFunctionCallList({
       invocationContext,
       functionCalls: [...resumable.values()].map((entry) => entry.call),
@@ -133,9 +158,7 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
       beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
       afterToolCallbacks: agent.canonicalAfterToolCallbacks,
       filters: new Set(resumable.keys()),
-      toolConfirmationDict: Object.fromEntries(
-        [...resumable].map(([id, entry]) => [id, entry.confirmation]),
-      ),
+      toolConfirmationDict,
     });
 
     if (!functionResponseEvent) {
@@ -244,15 +267,24 @@ function collectApprovals(
 function parseToolConfirmation(
   response: Record<string, unknown>,
 ): ToolConfirmation {
-  const fields =
-    Object.keys(response).length === 1 && 'response' in response
-      ? (JSON.parse(response['response'] as string) as Record<string, unknown>)
-      : response;
+  let fields: Record<string, unknown> = response;
+  if (
+    Object.keys(response).length === 1 &&
+    Object.hasOwn(response, 'response') &&
+    typeof response['response'] === 'string'
+  ) {
+    const parsed: unknown = JSON.parse(response['response']);
+    fields = isJsonObject(parsed) ? parsed : Object.create(null);
+  }
 
   return new ToolConfirmation({
-    hint: fields['hint'] as string,
-    payload: fields['payload'],
-    confirmed: fields['confirmed'] === true,
+    hint:
+      Object.hasOwn(fields, 'hint') && typeof fields['hint'] === 'string'
+        ? fields['hint']
+        : undefined,
+    payload: Object.hasOwn(fields, 'payload') ? fields['payload'] : undefined,
+    confirmed:
+      Object.hasOwn(fields, 'confirmed') && fields['confirmed'] === true,
   });
 }
 
@@ -350,7 +382,10 @@ async function bindApprovedCalls(options: {
     if (!original) {
       throw refuse('unknown_original_call');
     }
-    const tool = toolsDict[pinned.name!];
+    const tool =
+      pinned.name && Object.hasOwn(toolsDict, pinned.name)
+        ? toolsDict[pinned.name]
+        : undefined;
     if (!tool) {
       throw refuse('unregistered_tool');
     }

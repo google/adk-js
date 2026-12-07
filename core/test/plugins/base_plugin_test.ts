@@ -16,7 +16,7 @@ import {
   LlmResponse,
 } from '@google/adk';
 import {Content} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {ContextCompactionTrigger} from '../../src/plugins/base_plugin.js';
 import {resetLogger, setLogger} from '../../src/utils/logger.js';
 
@@ -151,6 +151,14 @@ describe('BasePlugin', () => {
   const mockEvent = {} as Event;
   const mockError = new Error('mock error');
 
+  beforeEach(() => {
+    vi.stubEnv('ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('should initialize with the correct name', () => {
     const pluginName = 'my_test_plugin';
     const plugin = new TestablePlugin(pluginName);
@@ -236,6 +244,23 @@ describe('BasePlugin', () => {
         error: mockError,
       }),
     ).toBeUndefined();
+  });
+
+  it('provides no-op lifecycle error hooks for existing plugins', async () => {
+    const plugin = new TestablePlugin();
+    await expect(
+      plugin.onAgentErrorCallback({
+        agent: mockAgent,
+        callbackContext: mockCallbackContext,
+        error: mockError,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      plugin.onRunErrorCallback({
+        invocationContext: mockInvocationContext,
+        error: mockError,
+      }),
+    ).resolves.toBeUndefined();
   });
 
   it('all callbacks can be overridden', async () => {

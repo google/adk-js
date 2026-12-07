@@ -43,8 +43,9 @@ graph TD
     HandbookAssistant -.->|optional| Files(search_documents)
 ```
 
-The dotted edge is present once `llamaindex` and `@llamaindex/readers` are
-installed. Without them the agent runs with `employee_handbook` alone.
+The dotted edge is present once the optional peer dependencies (`llamaindex`,
+`@llamaindex/readers`, and `@llamaindex/google`) are installed. Without them
+the agent runs with `employee_handbook` alone.
 
 ## How To
 
@@ -101,15 +102,21 @@ uses `FilesRetrieval`, which builds a real vector index from a directory.
 Only the second needs anything installed:
 
 ```bash
-npm install llamaindex @llamaindex/readers
+npm install llamaindex @llamaindex/readers @llamaindex/google
 ```
 
-Those are peer dependencies of `FilesRetrieval`, not of `@google/adk`. Without
-them the sample prints a line saying `search_documents` is off and runs with
-`employee_handbook` alone, so the interesting half is never blocked by a
-package you have not installed. `FilesRetrieval.create` also needs a configured
-LlamaIndex embedding model; `VectorStoreIndex.fromDocuments` fails without one,
-and that failure is caught the same way.
+Those are peer dependencies of `FilesRetrieval`, not of `@google/adk`. When you
+omit `embeddingModel` and have not set LlamaIndex's global `Settings.embedModel`,
+`FilesRetrieval.create` loads `GeminiEmbedding` with
+`'gemini-embedding-2-preview'` and `embedBatchSize = 1` from
+`@llamaindex/google`; you can also configure `Settings.embedModel` or pass a
+LlamaIndexTS `BaseEmbedding` instance (such as `OpenAIEmbedding` or
+`GeminiEmbedding`) via `embeddingModel`. Without the optional packages the
+sample prints a line saying `search_documents` is off and runs with
+`employee_handbook` alone, so the interesting half is never blocked by a package
+you have not installed.
+
+To type-check the sample, run `npm run ts:check:samples`.
 
 ### Changing the corpus
 

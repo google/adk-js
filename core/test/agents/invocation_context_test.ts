@@ -7,16 +7,24 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  type ContextCacheConfig,
   Event,
+  InMemoryCredentialService,
   InvocationContext,
   LlmCallsLimitExceededError,
   LoopAgent,
   PluginManager,
+  type RealtimeCacheEntry,
   Session,
+  createContextCacheConfig,
   createEvent,
+  createEventActions,
+  createResumabilityConfig,
+  createSession,
   isLlmCallsLimitExceededError,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {PauseTracker} from '../../src/agents/invocation_context.js';
 
 function makeSession(): Session {
   return {
@@ -206,5 +214,536 @@ describe('LlmCallsLimitExceededError', () => {
     expect(isLlmCallsLimitExceededError(new Error('other'))).toBe(false);
     expect(isLlmCallsLimitExceededError(null)).toBe(false);
     expect(isLlmCallsLimitExceededError('limit exceeded')).toBe(false);
+  });
+});
+
+describe('InvocationContext services', () => {
+  it('keeps the credential service passed to the constructor and to clones', () => {
+    const credentialService = new InMemoryCredentialService();
+    const context = new InvocationContext({
+      invocationId: 'inv-credential-service',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+    const withService = context.clone({credentialService});
+
+    expect(context.credentialService).toBeUndefined();
+    expect(withService.credentialService).toBe(credentialService);
+    expect(withService.clone().credentialService).toBe(credentialService);
+  });
+
+  it('keeps the credential service passed straight to the constructor', () => {
+    const credentialService = new InMemoryCredentialService();
+    const context = new InvocationContext({
+      invocationId: 'inv-credential-service-constructor',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      credentialService,
+    });
+
+    expect(context.credentialService).toBe(credentialService);
+  });
+});
+
+describe('InvocationContext realtime caches', () => {
+  it('defaults inputRealtimeCache and outputRealtimeCache to undefined', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-default',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+
+    expect(context.inputRealtimeCache).toBeUndefined();
+    expect(context.outputRealtimeCache).toBeUndefined();
+  });
+
+  it('creates both caches when runConfig.saveLiveBlob is true, and shares them with a copy', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-save',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      runConfig: {saveLiveBlob: true},
+    });
+
+    expect(context.inputRealtimeCache).toEqual([]);
+    expect(context.outputRealtimeCache).toEqual([]);
+    expect(context.inputRealtimeCache).not.toBe(context.outputRealtimeCache);
+
+    const copy = context.clone();
+
+    expect(copy.inputRealtimeCache).toBe(context.inputRealtimeCache);
+    expect(copy.outputRealtimeCache).toBe(context.outputRealtimeCache);
+  });
+
+  it('does not create the caches when runConfig.saveLiveBlob is false', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-off',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      runConfig: {saveLiveBlob: false},
+    });
+
+    expect(context.inputRealtimeCache).toBeUndefined();
+    expect(context.outputRealtimeCache).toBeUndefined();
+  });
+
+  it('stores and propagates realtime caches across clone and child agent contexts', async () => {
+    const inputEntry: RealtimeCacheEntry = {
+      role: 'user',
+      data: {mimeType: 'audio/pcm', data: 'AQID'},
+      timestamp: 1000,
+    };
+    const outputEntry: RealtimeCacheEntry = {
+      role: 'model',
+      data: {mimeType: 'audio/pcm', data: 'BAUG'},
+      timestamp: 2000,
+    };
+    const inputRealtimeCache: RealtimeCacheEntry[] = [inputEntry];
+    const outputRealtimeCache: RealtimeCacheEntry[] = [outputEntry];
+
+    let capturedChildInputCache: RealtimeCacheEntry[] | undefined;
+    let capturedChildOutputCache: RealtimeCacheEntry[] | undefined;
+
+    class CacheInspectingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedChildInputCache = ctx.inputRealtimeCache;
+        capturedChildOutputCache = ctx.outputRealtimeCache;
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'inspected'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const agent = new CacheInspectingAgent({name: 'cacheInspectingAgent'});
+    const context = new InvocationContext({
+      invocationId: 'inv-realtime-caches',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      inputRealtimeCache,
+      outputRealtimeCache,
+    });
+
+    expect(context.inputRealtimeCache).toBe(inputRealtimeCache);
+    expect(context.outputRealtimeCache).toBe(outputRealtimeCache);
+
+    const cloned = context.clone();
+    expect(cloned.inputRealtimeCache).toBe(inputRealtimeCache);
+    expect(cloned.outputRealtimeCache).toBe(outputRealtimeCache);
+
+    const updatedEntry: RealtimeCacheEntry = {
+      role: 'user',
+      data: {mimeType: 'audio/pcm', data: 'BwgJ'},
+      timestamp: 3000,
+    };
+    const overridden = context.clone({inputRealtimeCache: [updatedEntry]});
+    expect(overridden.inputRealtimeCache).toEqual([updatedEntry]);
+    expect(overridden.outputRealtimeCache).toBe(outputRealtimeCache);
+
+    for await (const _ of agent.runAsync(context)) {
+      // Consumes the single event emitted by CacheInspectingAgent.
+    }
+
+    expect(capturedChildInputCache).toBe(inputRealtimeCache);
+    expect(capturedChildOutputCache).toBe(outputRealtimeCache);
+  });
+});
+
+describe('InvocationContext contextCacheConfig', () => {
+  it('defaults contextCacheConfig to undefined', () => {
+    const context = new InvocationContext({
+      invocationId: 'inv-cache-default',
+      agent: new LoopAgent({name: 'root'}),
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+    });
+
+    expect(context.contextCacheConfig).toBeUndefined();
+  });
+
+  it('normalizes contextCacheConfig and preserves it across clone and child contexts', async () => {
+    let childCapturedConfig: ContextCacheConfig | undefined;
+
+    class CacheConfigInspectingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        childCapturedConfig = ctx.contextCacheConfig;
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const agent = new CacheConfigInspectingAgent({name: 'cacheInspectAgent'});
+    const rawContext = new InvocationContext({
+      invocationId: 'inv-cache-raw',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      contextCacheConfig: {ttlSeconds: 900, minTokens: 512},
+    });
+    expect(rawContext.contextCacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 900, minTokens: 512}),
+    );
+    expect(Object.isFrozen(rawContext.contextCacheConfig)).toBe(true);
+
+    const expected = createContextCacheConfig({
+      ttlSeconds: 900,
+      minTokens: 512,
+      createHttpOptions: {timeout: 5000},
+    });
+    const context = new InvocationContext({
+      invocationId: 'inv-cache-set',
+      agent,
+      session: makeSession(),
+      pluginManager: new PluginManager(),
+      contextCacheConfig: expected,
+    });
+
+    expect(context.contextCacheConfig).toBe(expected);
+    expect(Object.isFrozen(context.contextCacheConfig)).toBe(true);
+    expect(context.clone().contextCacheConfig).toBe(expected);
+    expect(
+      context.clone({contextCacheConfig: {ttlSeconds: 300}}).contextCacheConfig,
+    ).toEqual(createContextCacheConfig({ttlSeconds: 300}));
+    expect(
+      context.clone({contextCacheConfig: undefined}).contextCacheConfig,
+    ).toBeUndefined();
+
+    for await (const _ of agent.runAsync(context)) {
+      // Consumes event emitted by CacheConfigInspectingAgent.
+    }
+    expect(childCapturedConfig).toBe(expected);
+  });
+});
+
+describe('InvocationContext resumability, agent states, getEvents, and pause detection', () => {
+  it('exposes isResumable and preserves resumabilityConfig across clone', () => {
+    const defaultCtx = new InvocationContext({
+      invocationId: 'inv-res-default',
+      session: createSession({id: 'sess-res-default', appName: 'res-app'}),
+      pluginManager: new PluginManager(),
+    });
+    expect(defaultCtx.isResumable).toBe(false);
+
+    const resumableConfig = createResumabilityConfig({isResumable: true});
+    const resumableCtx = new InvocationContext({
+      invocationId: 'inv-res-enabled',
+      session: createSession({id: 'sess-res-enabled', appName: 'res-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: resumableConfig,
+    });
+    expect(resumableCtx.isResumable).toBe(true);
+    expect(resumableCtx.clone().isResumable).toBe(true);
+    expect(resumableCtx.clone().resumabilityConfig).toBe(resumableConfig);
+  });
+
+  it('sets, resets, and populates invocation agent states safely', () => {
+    const grandChild = new LoopAgent({name: 'grandChild'});
+    const child = new LoopAgent({name: 'child', subAgents: [grandChild]});
+    const root = new LoopAgent({name: 'root', subAgents: [child]});
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-states',
+      agent: root,
+      session: createSession({id: 'sess-states', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    const sourceState = {currentSubAgent: 'child'};
+    ctx.setAgentState('root', {agentState: sourceState});
+    expect(ctx.agentStates['root']).toEqual({currentSubAgent: 'child'});
+    expect(ctx.agentStates['root']).not.toBe(sourceState);
+    expect(ctx.endOfAgents['root']).toBe(false);
+
+    ctx.setAgentState('child', {agentState: {step: 1}});
+    ctx.setAgentState('grandChild', {endOfAgent: true});
+    expect(ctx.endOfAgents['grandChild']).toBe(true);
+    expect(Object.hasOwn(ctx.agentStates, 'grandChild')).toBe(false);
+
+    ctx.resetSubAgentStates('root');
+    expect(Object.hasOwn(ctx.agentStates, 'root')).toBe(true);
+    expect(Object.hasOwn(ctx.agentStates, 'child')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'child')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'grandChild')).toBe(false);
+
+    // populateInvocationAgentStates replays current-invocation events and isolates copies.
+    const storedState = {step: 2};
+    const protoKey = '__proto__';
+    const session = createSession({
+      id: 'sess-populate',
+      appName: 'states-app',
+      events: [
+        createEvent({
+          invocationId: 'inv-other',
+          author: 'ignoredAgent',
+          actions: createEventActions({agentState: {step: 99}}),
+        }),
+        createEvent({
+          invocationId: 'inv-pop',
+          author: 'workerA',
+          actions: createEventActions({agentState: storedState}),
+        }),
+        createEvent({
+          invocationId: 'inv-pop',
+          author: 'workerB',
+          content: {role: 'model', parts: [{text: 'hello'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-pop',
+          author: 'workerC',
+          actions: createEventActions({endOfAgent: true}),
+        }),
+        createEvent({
+          invocationId: 'inv-pop',
+          author: protoKey,
+          actions: createEventActions({agentState: {safe: true}}),
+        }),
+      ],
+    });
+    const popCtx = new InvocationContext({
+      invocationId: 'inv-pop',
+      session,
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    popCtx.populateInvocationAgentStates();
+
+    expect(popCtx.agentStates['workerA']).toEqual({step: 2});
+    expect(popCtx.agentStates['workerA']).not.toBe(storedState);
+    expect(popCtx.endOfAgents['workerA']).toBe(false);
+    expect(popCtx.agentStates['workerB']).toEqual({});
+    expect(popCtx.endOfAgents['workerB']).toBe(false);
+    expect(popCtx.endOfAgents['workerC']).toBe(true);
+    expect(Object.hasOwn(popCtx.agentStates, 'ignoredAgent')).toBe(false);
+    expect(Object.hasOwn(popCtx.agentStates, protoKey)).toBe(true);
+    expect(Object.getPrototypeOf(popCtx.agentStates)).toBe(Object.prototype);
+
+    // Non-resumable context skips population.
+    const nonResumableCtx = new InvocationContext({
+      invocationId: 'inv-pop',
+      session,
+      pluginManager: new PluginManager(),
+    });
+    nonResumableCtx.populateInvocationAgentStates();
+    expect(nonResumableCtx.agentStates).toEqual({});
+  });
+
+  it('filters session events by invocation, branch, descendant user branch, and branch-scoped function responses', () => {
+    const e1 = createEvent({
+      invocationId: 'inv-1',
+      author: 'agentA',
+      branch: 'branchA',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'call-a', name: 'toolA', args: {}}}],
+      },
+    });
+    const e2 = createEvent({
+      invocationId: 'inv-1',
+      author: 'agentB',
+      branch: 'branchB',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'call-b', name: 'toolB', args: {}}}],
+      },
+    });
+    const e3 = createEvent({
+      invocationId: 'inv-2',
+      author: 'agentA',
+      branch: 'branchA',
+    });
+    const e4 = createEvent({
+      invocationId: 'inv-2',
+      author: 'agentB',
+      branch: 'branchB',
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-1',
+      branch: 'branchA',
+      session: createSession({
+        id: 'sess-events',
+        appName: 'events-app',
+        events: [e1, e2, e3, e4],
+      }),
+      pluginManager: new PluginManager(),
+    });
+
+    expect(ctx.getEvents()).toEqual([e1, e2, e3, e4]);
+    expect(ctx.getEvents({currentInvocation: true})).toEqual([e1, e2]);
+    expect(ctx.getEvents({currentBranch: true})).toEqual([e1, e3]);
+    expect(
+      ctx.getEvents({currentInvocation: true, currentBranch: true}),
+    ).toEqual([e1]);
+
+    // Empty session and no-match filters.
+    const emptyCtx = new InvocationContext({
+      invocationId: 'inv-3',
+      branch: 'branchC',
+      session: createSession({
+        id: 'sess-empty',
+        appName: 'events-app',
+        events: [],
+      }),
+      pluginManager: new PluginManager(),
+    });
+    expect(emptyCtx.getEvents()).toEqual([]);
+
+    const noMatchCtx = ctx.clone({invocationId: 'inv-3', branch: 'branchC'});
+    expect(noMatchCtx.getEvents({currentInvocation: true})).toEqual([]);
+    expect(noMatchCtx.getEvents({currentBranch: true})).toEqual([]);
+    expect(
+      noMatchCtx.getEvents({currentInvocation: true, currentBranch: true}),
+    ).toEqual([]);
+
+    // Descendant user event matching branch call is included, while cross-branch functionResponse is isolated.
+    const descendantUserReply = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      branch: 'branchA.toolNode@call-a',
+      content: {
+        role: 'user',
+        parts: [
+          {functionResponse: {id: 'call-a', name: 'toolA', response: {ok: 1}}},
+        ],
+      },
+    });
+    const leakedCrossBranchReply = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      branch: 'branchA',
+      content: {
+        role: 'user',
+        parts: [
+          {functionResponse: {id: 'call-b', name: 'toolB', response: {ok: 2}}},
+        ],
+      },
+    });
+    const branchSession = createSession({
+      id: 'sess-branch-isolation',
+      appName: 'events-app',
+      events: [e1, e2, descendantUserReply, leakedCrossBranchReply],
+    });
+    const branchCtx = new InvocationContext({
+      invocationId: 'inv-1',
+      branch: 'branchA',
+      session: branchSession,
+      pluginManager: new PluginManager(),
+    });
+    expect(branchCtx.getEvents({currentBranch: true})).toEqual([
+      e1,
+      descendantUserReply,
+    ]);
+  });
+
+  it('detects when to pause an invocation and tracks unresolved calls with PauseTracker', () => {
+    const longRunningEvent = createEvent({
+      id: 'evt-lro-1',
+      invocationId: 'inv-pause',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-lro-1', name: 'slowTool', args: {}}}],
+      },
+      longRunningToolIds: ['fc-lro-1'],
+    });
+
+    const resumableCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({id: 'sess-pause', appName: 'pause-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    const nonResumableCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({id: 'sess-pause', appName: 'pause-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: false}),
+    });
+
+    expect(resumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
+    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+    expect(
+      resumableCtx.shouldPauseInvocation({
+        ...longRunningEvent,
+        longRunningToolIds: [],
+      }),
+    ).toBe(false);
+    expect(
+      resumableCtx.shouldPauseInvocation({
+        ...longRunningEvent,
+        longRunningToolIds: ['fc-other'],
+      }),
+    ).toBe(false);
+    expect(
+      resumableCtx.shouldPauseInvocation({
+        ...longRunningEvent,
+        content: {role: 'user', parts: [{text: 'plain text'}]},
+      }),
+    ).toBe(false);
+    expect(
+      resumableCtx.shouldPauseInvocation({...longRunningEvent, partial: true}),
+    ).toBe(false);
+
+    // Resolved by a later user event on a sub-branch whose run ID matches fc-lro-1.
+    const subBranchCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({
+        id: 'sess-sub-branch',
+        appName: 'pause-app',
+        events: [
+          longRunningEvent,
+          createEvent({
+            invocationId: 'inv-pause',
+            author: 'user',
+            branch: 'agent.nodeTool@fc-lro-1',
+            content: {role: 'user', parts: [{text: 'resumed input'}]},
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    expect(subBranchCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+
+    // PauseTracker stays paused for unresolved calls and clears synchronously completed NodeTool calls.
+    const tracker = new PauseTracker();
+    tracker.observe(resumableCtx, longRunningEvent);
+    expect(tracker.shouldPause).toBe(true);
+
+    const childCtx = resumableCtx.clone({branch: 'child'});
+    childCtx.markCompletedNodeToolCall('fc-lro-1');
+    expect(resumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+    expect(tracker.shouldPause).toBe(false);
   });
 });

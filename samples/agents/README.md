@@ -9,7 +9,7 @@ This sample demonstrates how to compose model-backed, workflow, and LangGraph-ba
 1. `ParallelAgent` (`parallel_collectors`), running an `LlmAgent` (`topic_summarizer`) and a `LangGraphAgent` (`graph_classifier`) concurrently on isolated branch contexts while sharing `session.state`.
 2. `LoopAgent` (`quality_review_loop`), repeating a custom `BaseAgent` subclass (`QualityCheckAgent`) until it writes an approval artifact via `ctx.artifactService.saveArtifact` and sets `actions.escalate = true`.
 
-In addition to exporting `rootAgent` for `npm run sample` and `adk web`, the direct `main()` driver verifies the agent type guards (`isSequentialAgent`, `isParallelAgent`, `isLlmAgent`, `isLangGraphAgent`, and `isLoopAgent`) and triggers `LlmCallsLimitExceededError` via `runConfig: {maxLlmCalls: 1}`.
+In addition to exporting `rootAgent` for `npm run sample` and `adk web`, the direct `main()` driver verifies the agent type guards (`isSequentialAgent`, `isParallelAgent`, `isLlmAgent`, `isLangGraphAgent`, and `isLoopAgent`), triggers `LlmCallsLimitExceededError` via `runConfig: {maxLlmCalls: 1}`, exercises `ctx.saveCredential` and `ctx.loadCredential` via `Runner` with `InMemoryCredentialService`, and runs `structuredBriefAgent` combining `outputSchema` with a prefixed `BaseToolset` (`CityGuideToolset`, `toolNamePrefix: 'cityGuide'`, and `SET_MODEL_RESPONSE_TOOL_NAME`) before calling `await structuredRunner.close()` (while the topic summarizer agent verifies `ctx.listArtifacts()` after `ctx.saveArtifact`).
 
 ## Sample Inputs
 
@@ -80,7 +80,7 @@ try {
 
 The sample uses an offline `BaseLlm` (`DeterministicDemoLlm`) and an in-memory `CompiledGraphLike`, so no API key or network access is required.
 
-Run the self-contained script directly to execute all three sections (type guards, multi-agent pipeline execution, and `LlmCallsLimitExceededError` enforcement):
+Run the self-contained script directly to execute all five sections (type guards, multi-agent pipeline execution, `LlmCallsLimitExceededError` enforcement, callback credential persistence, and `outputSchema` with a prefixed `BaseToolset`):
 
 ```bash
 npm run build

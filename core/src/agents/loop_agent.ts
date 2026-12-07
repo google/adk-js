@@ -5,10 +5,36 @@
  */
 
 import {Event} from '../events/event.js';
-
+import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
-import {InvocationContext} from './invocation_context.js';
+import {InvocationContext, PauseTracker} from './invocation_context.js';
+
+/**
+ * Serialized checkpoint state for {@link LoopAgent}.
+ */
+export interface LoopAgentState {
+  /** The name of the current sub-agent to run in the loop. */
+  currentSubAgent: string;
+  /** The number of completed loop iterations. */
+  timesLooped: number;
+}
+
+/**
+ * Creates a {@link LoopAgentState} with default values.
+ *
+ * @param params Optional partial state overriding defaults.
+ * @returns A {@link LoopAgentState} object.
+ */
+export function createLoopAgentState(
+  params: Partial<LoopAgentState> = {},
+): LoopAgentState {
+  return {
+    currentSubAgent: '',
+    timesLooped: 0,
+    ...params,
+  };
+}
 
 /**
  * The configuration options for creating a loop agent.
@@ -73,24 +99,42 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (this.subAgents.length === 0) {
+      return;
+    }
+
     let iteration = 0;
 
     while (iteration < this.maxIterations) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       for (const subAgent of this.subAgents) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
         let shouldExit = false;
-        for await (const event of subAgent.runAsync(context)) {
+        const pauseTracker = new PauseTracker();
+        for await (const event of new Aclosing(subAgent.runAsync(context))) {
           if (context.abortSignal?.aborted) {
             return;
           }
 
+          pauseTracker.observe(context, event);
           yield event;
+
+          if (context.abortSignal?.aborted) {
+            return;
+          }
 
           if (event.actions.escalate) {
             shouldExit = true;
           }
         }
 
-        if (shouldExit) {
+        if (shouldExit || pauseTracker.shouldPause) {
           return;
         }
       }
@@ -104,14 +148,30 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
   protected async *runLiveImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (this.subAgents.length === 0) {
+      return;
+    }
+
     for (let iteration = 0; iteration < this.maxIterations; iteration++) {
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+
       for (const subAgent of this.subAgents) {
-        for await (const event of subAgent.runLive(context)) {
+        if (context.abortSignal?.aborted) {
+          return;
+        }
+
+        for await (const event of new Aclosing(subAgent.runLive(context))) {
           if (context.abortSignal?.aborted) {
             return;
           }
 
           yield event;
+
+          if (context.abortSignal?.aborted) {
+            return;
+          }
 
           if (event.actions?.escalate) {
             return;

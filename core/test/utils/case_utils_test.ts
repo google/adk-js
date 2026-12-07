@@ -8,6 +8,10 @@ import {renameReservedKeywords, toSnakeCaseName} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {camelCaseKeys} from '../../src/utils/case_utils.js';
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
 describe('case_utils', () => {
   describe('camelCaseKeys', () => {
     it('should convert simple object keys', () => {
@@ -91,6 +95,66 @@ describe('case_utils', () => {
       expect(camelCaseKeys('hello')).toBe('hello');
       expect(camelCaseKeys(true)).toBe(true);
     });
+
+    it('should handle __proto__ without mutating prototypes', () => {
+      const input: unknown = JSON.parse('{"__proto__": {"polluted": true}}');
+      const result = camelCaseKeys(input);
+      if (!isRecord(result)) {
+        throw new Error('Expected camelCaseKeys result to be an object');
+      }
+
+      expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+      expect(Object.hasOwn(result, '_Proto__')).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(result, '_Proto__')).toEqual({
+        value: {polluted: true},
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect('polluted' in result).toBe(false);
+      expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    });
+
+    it('should convert plain objects with own constructor and toString keys', () => {
+      const input: unknown = JSON.parse(
+        '{"constructor": {"nested_key": 1}, "snake_key": 2, "toString": "ok"}',
+      );
+      const result = camelCaseKeys(input);
+      if (!isRecord(result)) {
+        throw new Error('Expected camelCaseKeys result to be an object');
+      }
+
+      expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+      expect(Object.hasOwn(result, 'constructor')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(result, 'constructor')?.value,
+      ).toEqual({nestedKey: 1});
+      expect(result['snakeKey']).toBe(2);
+      expect(Object.hasOwn(result, 'toString')).toBe(true);
+      expect(result['toString']).toBe('ok');
+    });
+
+    it('should convert null-prototype objects', () => {
+      const input: Record<string, unknown> = Object.create(null);
+      input['snake_key'] = {nested_value: 1};
+
+      const result = camelCaseKeys(input);
+      if (!isRecord(result)) {
+        throw new Error('Expected camelCaseKeys result to be an object');
+      }
+
+      expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+      expect(result).toEqual({snakeKey: {nestedValue: 1}});
+    });
+
+    it('should leave custom class instances untouched', () => {
+      class CustomBox {
+        readonly snake_key = 1;
+      }
+      const instance = new CustomBox();
+
+      expect(camelCaseKeys(instance)).toBe(instance);
+    });
   });
 
   describe('toSnakeCaseName', () => {
@@ -151,6 +215,41 @@ describe('case_utils', () => {
 
     it('collapses mixed dashes and underscores', () => {
       expect(toSnakeCaseName('a -- b__c')).toBe('a_b_c');
+    });
+
+    it.each([
+      ['lowerCamelCase', 'lower_camel_case'],
+      ['UpperCamelCase', 'upper_camel_case'],
+      ['space separated', 'space_separated'],
+      ['REST API', 'rest_api'],
+      ['Mixed_CASE with_Spaces', 'mixed_case_with_spaces'],
+      ['__init__', 'init'],
+      ['APIKey', 'api_key'],
+      ['SomeLongURL', 'some_long_url'],
+      ['CONSTANT_CASE', 'constant_case'],
+      ['already_snake_case', 'already_snake_case'],
+      ['single', 'single'],
+      ['', ''],
+      ['  spaced  ', 'spaced'],
+      ['with123numbers', 'with123numbers'],
+      ['With_Mixed_123_and_SPACES', 'with_mixed_123_and_spaces'],
+      ['HTMLParser', 'html_parser'],
+      ['HTTPResponseCode', 'http_response_code'],
+      ['a_b_c', 'a_b_c'],
+      ['A_B_C', 'a_b_c'],
+      ['fromAtoB', 'from_ato_b'],
+      ['XMLHTTPRequest', 'xmlhttp_request'],
+      ['_leading', 'leading'],
+      ['trailing_', 'trailing'],
+      ['  leading_and_trailing_  ', 'leading_and_trailing'],
+      ['Multiple___Underscores', 'multiple_underscores'],
+      ['  spaces_and___underscores  ', 'spaces_and_underscores'],
+      ['  _mixed_Case  ', 'mixed_case'],
+      ['123Start', '123_start'],
+      ['End123', 'end123'],
+      ['Mid123dle', 'mid123dle'],
+    ])('converts %j to %j', (input, expected) => {
+      expect(toSnakeCaseName(input)).toBe(expected);
     });
   });
 
