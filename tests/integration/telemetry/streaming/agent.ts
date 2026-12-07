@@ -8,6 +8,7 @@ import {type LlmAgent} from '@google/adk';
 
 import {
   buildTestAgent,
+  FINAL_TEXT,
   FIRST_TURN_USAGE,
   makePartResponse,
   ScriptedModel,
@@ -32,14 +33,22 @@ export function createStreamingAgent(): LlmAgent {
         turnComplete: true,
       }),
     ],
-    STREAMED_TEXT_CHUNKS.map((chunk, index) =>
+    [
+      ...STREAMED_TEXT_CHUNKS.map((chunk) =>
+        makePartResponse({
+          part: {text: chunk},
+          usageMetadata: SECOND_TURN_USAGE,
+          partial: true,
+          turnComplete: false,
+        }),
+      ),
       makePartResponse({
-        part: {text: chunk},
+        part: {text: FINAL_TEXT},
         usageMetadata: SECOND_TURN_USAGE,
-        partial: index < STREAMED_TEXT_CHUNKS.length - 1,
-        turnComplete: index === STREAMED_TEXT_CHUNKS.length - 1,
+        partial: false,
+        turnComplete: true,
       }),
-    ),
+    ],
   ];
   return buildTestAgent(new ScriptedModel(streamingTurns));
 }
