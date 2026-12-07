@@ -99,11 +99,36 @@ function findCacheInfoFromEvents({
   return {cacheMetadata, previousTokenCount};
 }
 
+const CONTEXT_CACHE_REQUEST_PROCESSOR_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.contextCacheRequestProcessor',
+);
+
+/**
+ * Type guard to check if an object is an instance of
+ * {@link ContextCacheRequestProcessor}.
+ *
+ * @param obj The object to check.
+ * @returns True if the object is an instance of
+ *     {@link ContextCacheRequestProcessor}, false otherwise.
+ */
+export function isContextCacheRequestProcessor(
+  obj: unknown,
+): obj is ContextCacheRequestProcessor {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    CONTEXT_CACHE_REQUEST_PROCESSOR_SIGNATURE_SYMBOL in obj &&
+    obj[CONTEXT_CACHE_REQUEST_PROCESSOR_SIGNATURE_SYMBOL] === true
+  );
+}
+
 /**
  * Request processor that populates context-caching configuration, prior cache
  * metadata, and the previous prompt token count on an {@link LlmRequest}.
  */
 export class ContextCacheRequestProcessor extends BaseLlmRequestProcessor {
+  /** A unique symbol to identify ContextCacheRequestProcessor instances. */
+  readonly [CONTEXT_CACHE_REQUEST_PROCESSOR_SIGNATURE_SYMBOL] = true;
   /**
    * Attaches `contextCacheConfig`, clones the latest active, visible,
    * author-matched `cacheMetadata`, and records `cacheableContentsTokenCount`

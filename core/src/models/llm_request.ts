@@ -78,6 +78,40 @@ export interface LlmRequest {
 }
 
 /**
+ * Tracks whether non-text static instruction content was appended to an
+ * {@link LlmRequest} and where its stable prefix ends in `contents`.
+ */
+export interface StaticInstructionPrefixState {
+  hasStaticPrefix: boolean;
+  staticPrefixEndIndex?: number;
+}
+
+const STATIC_INSTRUCTION_PREFIX_STATES = new WeakMap<
+  LlmRequest,
+  StaticInstructionPrefixState
+>();
+
+function markStaticInstructionPrefix(llmRequest: LlmRequest): void {
+  const existing = STATIC_INSTRUCTION_PREFIX_STATES.get(llmRequest);
+  if (existing) {
+    existing.hasStaticPrefix = true;
+    return;
+  }
+  STATIC_INSTRUCTION_PREFIX_STATES.set(llmRequest, {hasStaticPrefix: true});
+}
+
+/**
+ * Returns the static-instruction prefix state for an {@link LlmRequest}, if
+ * non-text static instruction content was appended via
+ * {@link appendInstructions}.
+ */
+export function getStaticInstructionPrefixState(
+  llmRequest: LlmRequest,
+): StaticInstructionPrefixState | undefined {
+  return STATIC_INSTRUCTION_PREFIX_STATES.get(llmRequest);
+}
+
+/**
  * Distinguishes a `Content` object from a `Part` within `ContentUnion`.
  * Neither `parts` nor `role` exists on `@google/genai`'s `Part`.
  */
@@ -228,6 +262,7 @@ function appendContentInstructions(
 
   if (userContents.length > 0) {
     llmRequest.contents.push(...userContents);
+    markStaticInstructionPrefix(llmRequest);
   }
 
   return userContents;

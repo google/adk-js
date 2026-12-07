@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Content} from '@google/genai';
 import {getActiveEvents} from '../../context/compaction_utils.js';
 import {Event} from '../../events/event.js';
 import {BaseLlm, isBaseLlm} from '../../models/base_llm.js';
 import {isGemini} from '../../models/google_llm.js';
-import {LlmRequest} from '../../models/llm_request.js';
+import {
+  getStaticInstructionPrefixState,
+  LlmRequest,
+} from '../../models/llm_request.js';
 import {BaseAgent} from '../base_agent.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
@@ -70,6 +74,58 @@ function shouldPreserveFunctionCallIds(
 }
 
 /**
+ * Inserts instruction-related contents into `llmRequest.contents`.
+ *
+ * Non-text static instruction contents are pinned at index `0` on the first
+ * insertion to keep the request prefix stable for context caching. Dynamic or
+ * subsequent instruction contents are placed before the trailing continuous
+ * batch of ordinary user contents, after any non-user content or
+ * `functionResponse` content, and never ahead of an already-placed static
+ * prefix.
+ */
+export function addInstructionsToUserContent(
+  llmRequest: LlmRequest,
+  instructionContents: readonly Content[],
+): void {
+  if (instructionContents.length === 0) {
+    return;
+  }
+
+  const prefixState = getStaticInstructionPrefixState(llmRequest);
+  if (
+    prefixState?.hasStaticPrefix &&
+    prefixState.staticPrefixEndIndex === undefined
+  ) {
+    llmRequest.contents.splice(0, 0, ...instructionContents);
+    prefixState.staticPrefixEndIndex = instructionContents.length;
+    return;
+  }
+
+  let insertIndex = llmRequest.contents.length;
+  for (let i = llmRequest.contents.length - 1; i >= 0; i--) {
+    const content = llmRequest.contents[i];
+    if (content.role !== 'user') {
+      insertIndex = i + 1;
+      break;
+    }
+    if (content.parts?.some((part) => Boolean(part.functionResponse))) {
+      insertIndex = i + 1;
+      break;
+    }
+    insertIndex = i;
+  }
+
+  if (
+    prefixState?.hasStaticPrefix &&
+    prefixState.staticPrefixEndIndex !== undefined
+  ) {
+    insertIndex = Math.max(insertIndex, prefixState.staticPrefixEndIndex);
+  }
+
+  llmRequest.contents.splice(insertIndex, 0, ...instructionContents);
+}
+
+/**
  * Populates {@link LlmRequest.contents} from the session event history.
  *
  * When a {@link CompactedEvent} exists in the session, only the most recent
@@ -95,6 +151,8 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
     if (!agent || !isLlmAgent(agent)) {
       return;
     }
+
+    const instructionRelatedContents = llmRequest.contents;
 
     const events = getActiveEvents(
       invocationContext.session.events,
@@ -124,6 +182,8 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
         preserveFunctionCallIds,
       );
     }
+
+    addInstructionsToUserContent(llmRequest, instructionRelatedContents);
 
     return;
   }

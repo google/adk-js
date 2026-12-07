@@ -29,6 +29,7 @@ import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {QUOTED_CONTENT_ELIDED} from '../utils/fencing_utils.js';
 import {fetchWithTimeout} from '../utils/fetch_utils.js';
 import {logger} from '../utils/logger.js';
 import {
@@ -180,7 +181,6 @@ const MAX_CARD_DESCRIPTION_CHARS = 1024;
 const CARD_DESCRIPTION_TRUNCATION_SUFFIX = '... [truncated]';
 const QUOTED_CONTENT_BEGIN = '<<<BEGIN_QUOTED_AGENT_CONTENT>>>';
 const QUOTED_CONTENT_END = '<<<END_QUOTED_AGENT_CONTENT>>>';
-const QUOTED_CONTENT_ELIDED = '<<<ELIDED_MARKER>>>';
 
 /**
  * Quotes a fetched remote agent card description so it is treated as

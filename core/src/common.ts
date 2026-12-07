@@ -108,6 +108,7 @@ export {
 export {
   CONTEXT_CACHE_REQUEST_PROCESSOR,
   ContextCacheRequestProcessor,
+  isContextCacheRequestProcessor,
 } from './agents/processors/context_cache_request_processor.js';
 export {ContextCompactorRequestProcessor} from './agents/processors/context_compactor_request_processor.js';
 export {
