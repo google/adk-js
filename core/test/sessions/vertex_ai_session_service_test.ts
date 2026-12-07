@@ -976,6 +976,58 @@ describe('VertexAiSessionService', () => {
       );
     });
 
+    it('lists sessions without filter if userId is undefined', async () => {
+      await service.listSessions({
+        appName: '12345',
+        userId: undefined,
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        config: {},
+      });
+    });
+
+    it('filters by user_id when userId is a non-empty string', async () => {
+      mockClient.listInternal.mockResolvedValue({sessions: []});
+
+      await service.listSessions({
+        appName: '12345',
+        userId: 'alice',
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id="alice"'},
+      });
+    });
+
+    it('filters by user_id="" when userId is an empty string, including across paginated requests', async () => {
+      mockClient.listInternal
+        .mockResolvedValueOnce({
+          sessions: [],
+          nextPageToken: 'next-page-token',
+        })
+        .mockResolvedValueOnce({
+          sessions: [],
+        });
+
+      await service.listSessions({
+        appName: '12345',
+        userId: '',
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledTimes(2);
+      expect(mockClient.listInternal).toHaveBeenNthCalledWith(1, {
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id=""'},
+      });
+      expect(mockClient.listInternal).toHaveBeenNthCalledWith(2, {
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id=""', pageToken: 'next-page-token'},
+      });
+    });
+
     it('falls back to defaults in listSessions when state or updateTime is missing', async () => {
       mockClient.listInternal.mockResolvedValue({
         sessions: [{name: 'projects/p/locations/l/sessions/s1', userId: 'u1'}],
