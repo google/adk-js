@@ -1,27 +1,28 @@
 # Auth
 
-The auth units describe a credential, ask the user for one when a tool needs it, and turn what the user or the configuration supplies into the credential a request carries. This guide covers the credential and config shapes, `CredentialManager`, `InMemoryCredentialService`, `SessionStateCredentialService`, `AuthHandler`, the scheme helpers, and the credential exchangers and refreshers.
+The auth units describe a credential, discover OAuth2 server metadata, ask the user for a credential when a tool needs one, and turn what the user or the configuration supplies into the credential a request carries. This guide covers the credential and config shapes, `ExtendedOAuth2`, `OAuth2DiscoveryManager`, `CredentialManager`, `InMemoryCredentialService`, `SessionStateCredentialService`, `AuthHandler`, the scheme helpers, and the credential exchangers and refreshers.
 
 ## Introduction
 
-A tool that calls a protected API needs two things: a description of how the API authenticates, and a credential that satisfies it. adk-js models the first as an `AuthScheme`, which is an OpenAPI security scheme object or an `OpenIdConnectWithConfig`. It models the second as an `AuthCredential`. An `AuthConfig` pairs the two under a `credentialKey`, and it is the object that travels to the client when the agent has to ask the user for a credential.
+A tool that calls a protected API needs two things: a description of how the API authenticates, and a credential that satisfies it. adk-js models the first as an `AuthScheme`, which is an OpenAPI security scheme object, an `OpenIdConnectWithConfig`, or an `ExtendedOAuth2` carrying an optional `issuerUrl`. It models the second as an `AuthCredential`. An `AuthConfig` pairs the two under a `credentialKey`, and it is the object that travels to the client when the agent has to ask the user for a credential.
 
-Some credentials work as configured, such as an API key. Others have to be exchanged or refreshed first. An OAuth2 client ID and secret become an authorization URI the user visits, the user's sign-in becomes an access token, an expired token is refreshed with its refresh token, and the access token becomes an HTTP bearer credential. A service account key becomes an access token in the same way. The units below each own one step of that chain:
+Some credentials work as configured, such as an API key. Others have to be discovered, exchanged, or refreshed first. An `ExtendedOAuth2` scheme with `issuerUrl` lets `CredentialManager` discover missing authorization and token endpoints via `OAuth2DiscoveryManager`. An OAuth2 client ID and secret become an authorization URI the user visits, the user's sign-in becomes an access token, an expired token is refreshed with its refresh token, and the access token becomes an HTTP bearer credential. A service account key becomes an access token in the same way. The units below each own one step of that chain:
 
-| Unit                                                       | Step                                                                                                      |
-| :--------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `AuthCredential`, `AuthConfig`                             | The shapes every other unit reads and writes.                                                             |
-| `AuthSchemeType`, `OAuthGrantType`                         | Runtime values for the OpenAPI scheme types and the OAuth2 grant types.                                   |
-| `CredentialManager`                                        | Loads, exchanges, refreshes, and persists credentials through `BaseCredentialService`.                    |
-| `BaseCredentialService`, `InMemoryCredentialService`       | Stores and loads exchanged credentials scoped by application, user, and `credentialKey`.                  |
-| `SessionStateCredentialService`                            | Stores and loads exchanged credentials in internal session state (`__adk_internal_cred_<credentialKey>`). |
-| `CredentialExchangerRegistry`, `OAuth2CredentialExchanger` | Maps credential types to `BaseCredentialExchanger` instances and exchanges OAuth2 responses.              |
-| `CredentialRefresherRegistry`, `OAuth2CredentialRefresher` | Maps credential types to `BaseCredentialRefresher` instances and refreshes expired tokens.                |
-| `AuthHandler`                                              | Builds the auth request for the client and stores the client's response.                                  |
-| `AuthPreprocessor`                                         | Hands a credential response from the client to `AuthHandler` and resumes the tool.                        |
-| `AutoAuthCredentialExchanger`                              | Picks the exchanger for a credential type. OpenAPI tools use it by default.                               |
-| `OAuth2BearerExchanger`                                    | Turns an OAuth2 or OpenID Connect access token into an HTTP bearer credential.                            |
-| `ServiceAccountCredentialExchanger`                        | Turns a Google service account key, or application default credentials, into a bearer token.              |
+| Unit                                                                                 | Step                                                                                                        |
+| :----------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| `AuthCredential`, `AuthConfig`, `ExtendedOAuth2`                                     | The shapes every other unit reads and writes, including `ExtendedOAuth2.issuerUrl` for discovery.           |
+| `AuthSchemeType`, `OAuthGrantType`                                                   | Runtime values for the OpenAPI scheme types and the OAuth2 grant types.                                     |
+| `OAuth2DiscoveryManager`, `AuthorizationServerMetadata`, `ProtectedResourceMetadata` | Discovers RFC 8414 authorization server metadata and RFC 9728 protected resource metadata over HTTPS.       |
+| `CredentialManager`                                                                  | Validates configs (running endpoint auto-discovery), loads, exchanges, refreshes, and persists credentials. |
+| `BaseCredentialService`, `InMemoryCredentialService`                                 | Stores and loads exchanged credentials scoped by application, user, and `credentialKey`.                    |
+| `SessionStateCredentialService`                                                      | Stores and loads exchanged credentials in internal session state (`__adk_internal_cred_<credentialKey>`).   |
+| `CredentialExchangerRegistry`, `OAuth2CredentialExchanger`                           | Maps credential types to `BaseCredentialExchanger` instances and exchanges OAuth2 responses.                |
+| `CredentialRefresherRegistry`, `OAuth2CredentialRefresher`                           | Maps credential types to `BaseCredentialRefresher` instances and refreshes expired tokens.                  |
+| `AuthHandler`                                                                        | Builds the auth request for the client and stores the client's response.                                    |
+| `AuthPreprocessor`                                                                   | Hands a credential response from the client to `AuthHandler` and resumes the tool.                          |
+| `AutoAuthCredentialExchanger`                                                        | Picks the exchanger for a credential type. OpenAPI tools use it by default.                                 |
+| `OAuth2BearerExchanger`                                                              | Turns an OAuth2 or OpenID Connect access token into an HTTP bearer credential.                              |
+| `ServiceAccountCredentialExchanger`                                                  | Turns a Google service account key, or application default credentials, into a bearer token.                |
 
 ## Get started
 
@@ -97,7 +98,7 @@ The copy matters because the client fills in the request. When the user finishes
 
 `CredentialManager` coordinates loading, exchanging, refreshing, and persisting a credential for one `AuthConfig`:
 
-1. It validates that an `oauth2` or `openIdConnect` scheme has a `rawAuthCredential` with an `oauth2` block.
+1. It validates that an `oauth2` or `openIdConnect` scheme has a `rawAuthCredential` with an `oauth2` block. If an `oauth2` scheme has any configured flow missing its `authorizationUrl` (`implicit`, `authorizationCode`) or `tokenUrl` (`password`, `clientCredentials`, `authorizationCode`), it calls `OAuth2DiscoveryManager.discoverAuthServerMetadata(issuerUrl)` on an `ExtendedOAuth2` scheme, validates each required discovered endpoint with `assertSafeOutboundUrl(..., {requireHttps: true})`, and populates only the empty URLs in-place (preserving any URLs already set). It throws `'OAuth scheme info is missing, and auto-discovery has failed to fill them in.'` without mutating `flows` if `issuerUrl` is missing, discovery returns `undefined`, or a required endpoint is empty or unsafe.
 2. For simple credentials (`API_KEY` and `HTTP`), `getAuthCredential(context)` returns a deep copy of `rawAuthCredential` immediately.
 3. For other types, it loads an existing credential from `context.invocationContext.credentialService` (skipped when `rawAuthCredential` is `SERVICE_ACCOUNT`), falling back to `context.getAuthResponse(authConfig)`.
 4. When no stored or auth-response credential exists, it uses a deep copy of `rawAuthCredential` for OAuth2/OIDC client-credentials flows, or returns `undefined` so the caller can call `requestCredential(context)`.
@@ -105,6 +106,56 @@ The copy matters because the client fills in the request. When the user finishes
 6. When the credential came from an auth response, was exchanged, or was refreshed (and is not a `SERVICE_ACCOUNT` raw credential), it saves the updated credential to `credentialService` without mutating the shared `AuthConfig`.
 
 `CredentialManager` never returns `authConfig.exchangedAuthCredential` as a cached credential, because one `AuthConfig` is shared by every user of a tool. Parallel `getAuthCredential` calls for the same app, user, and `credentialKey` run one at a time, so a later call reuses the credential an earlier call saved instead of exchanging or refreshing the token again. Calls for other keys or users do not wait.
+
+### Discovering OAuth2 metadata with `OAuth2DiscoveryManager`
+
+`OAuth2DiscoveryManager` discovers OAuth2 authorization server and protected resource metadata over HTTPS:
+
+- `discoverAuthServerMetadata(issuerUrl)` returns `Promise<AuthorizationServerMetadata | undefined>`. When `issuerUrl` has a non-root path, it probes `/.well-known/oauth-authorization-server<path>`, `/.well-known/openid-configuration<path>`, and `<path>/.well-known/openid-configuration` in order; for a root URL, it probes `/.well-known/oauth-authorization-server` and `/.well-known/openid-configuration`. It rejects responses whose `issuer` does not match `issuerUrl` (ignoring trailing slashes) to guard against mix-up attacks.
+- `discoverResourceMetadata(resourceUrl)` returns `Promise<ProtectedResourceMetadata | undefined>` by probing `/.well-known/oauth-protected-resource<path>` (or `/.well-known/oauth-protected-resource` for root URLs) and verifying that `metadata.resource` matches `resourceUrl` (ignoring trailing slashes).
+
+Both discovery methods validate the target URL — and `discoverAuthServerMetadata` validates every non-empty `authorization_endpoint`, `token_endpoint`, and `registration_endpoint` returned in the metadata — with `assertSafeOutboundUrl(..., {requireHttps: true})` (blocking non-HTTPS URLs, embedded credentials, localhost, cloud metadata endpoints, and non-global IPs), set `redirect: 'error'`, and bound each `fetch` request with a 5-second timeout (`AbortSignal.timeout(5_000)`).
+
+```ts
+import {
+  AuthConfig,
+  AuthCredentialTypes,
+  AuthorizationServerMetadata,
+  ExtendedOAuth2,
+  OAuth2DiscoveryManager,
+  ProtectedResourceMetadata,
+} from '@google/adk';
+
+const discoveryManager = new OAuth2DiscoveryManager();
+const resourceMetadata: ProtectedResourceMetadata | undefined =
+  await discoveryManager.discoverResourceMetadata('https://api.example.com');
+const issuerUrl = resourceMetadata?.authorization_servers[0];
+const authMetadata: AuthorizationServerMetadata | undefined = issuerUrl
+  ? await discoveryManager.discoverAuthServerMetadata(issuerUrl)
+  : undefined;
+
+// Or let CredentialManager auto-discover empty flow URLs from ExtendedOAuth2.issuerUrl:
+const authScheme: ExtendedOAuth2 = {
+  type: 'oauth2',
+  issuerUrl: 'https://auth.example.com',
+  flows: {
+    authorizationCode: {
+      authorizationUrl: '',
+      tokenUrl: '',
+      scopes: {'items:read': 'Read items'},
+    },
+  },
+};
+
+const authConfig: AuthConfig = {
+  credentialKey: 'items_api_discovered',
+  authScheme,
+  rawAuthCredential: {
+    authType: AuthCredentialTypes.OAUTH2,
+    oauth2: {clientId: 'your-client-id', clientSecret: 'your-client-secret'},
+  },
+};
+```
 
 ### Storing credentials in session state
 
@@ -177,6 +228,8 @@ The OpenAPI helpers also export the `OpenIdConfig` interface, with the client se
 
 `AuthSchemeType` has the members `API_KEY`, `HTTP`, `OAUTH2` and `OPEN_ID_CONNECT`. Their values are the OpenAPI `type` strings, `'apiKey'`, `'http'`, `'oauth2'` and `'openIdConnect'`, so a member compares equal to `authScheme.type`. `getOAuthGrantTypeFromFlow(flows)` returns the `OAuthGrantType` of the first flow present, checked in the order `clientCredentials`, `authorizationCode`, `implicit` and `password`, or `undefined` when there is none.
 
+`ExtendedOAuth2` extends OpenAPI's `OAuth2SecurityScheme` with `issuerUrl?: string` (default `undefined`). `AuthorizationServerMetadata` carries `issuer`, `authorization_endpoint`, `token_endpoint`, optional `scopes_supported`, and optional `registration_endpoint`. `ProtectedResourceMetadata` carries `resource` and `authorization_servers` (default `[]`).
+
 ## Advanced applications
 
 You can change how one credential type is exchanged without rebuilding the exchanger. For example, a tool that receives tokens from your own identity service can register an exchanger for `OAUTH2` after construction:
@@ -213,7 +266,7 @@ To implement an exchanger for the older synchronous interface, extend `BaseAuthC
 
 ## Related samples
 
-- [samples/auth/](../../../samples/auth/README.md) - Builds the auth request for an OAuth2 config with no redirect URI, and converts an access token into a bearer credential, offline.
+- [samples/auth/](../../../samples/auth/README.md) - Builds the auth request for an OAuth2 config with no redirect URI, converts an access token into a bearer credential, and demonstrates `ExtendedOAuth2` and `OAuth2DiscoveryManager` validation offline.
 
 ## Related guides
 

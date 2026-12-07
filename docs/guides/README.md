@@ -36,7 +36,7 @@ Versioned binary and text storage (`Part` payloads) scoped to an individual sess
 
 Credentials for tools that call protected APIs: how a credential is described, how the agent asks the user for one, and how it is exchanged for the credential a request carries.
 
-- [Auth](auth/index.md) - `AuthCredential`, `AuthConfig`, `AuthHandler`, `AuthPreprocessor`, `AuthSchemeType`, and the OpenAPI credential exchangers.
+- [Auth](auth/index.md) - `AuthCredential`, `AuthConfig`, `ExtendedOAuth2`, `CredentialManager`, `OAuth2DiscoveryManager`, `AuthorizationServerMetadata`, `ProtectedResourceMetadata`, `AuthHandler`, `AuthPreprocessor`, `AuthSchemeType`, and the OpenAPI credential exchangers.
 
 ### CLI
 
@@ -146,7 +146,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`) over stdio, Streamable HTTP, or SSE, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix` and `prefix`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 

@@ -24,11 +24,19 @@ export interface OpenIdConnectWithConfig
 }
 
 /**
- * AuthSchemes contains SecuritySchemes from OpenAPI 3.0 and an extra flattened
- * OpenIdConnectWithConfig.
+ * OAuth2 scheme that incorporates auto-discovery for endpoints.
+ */
+export interface ExtendedOAuth2 extends OpenAPIV3.OAuth2SecurityScheme {
+  /** Issuer URL used for OAuth2 metadata auto-discovery. */
+  issuerUrl?: string;
+}
+
+/**
+ * AuthSchemes contains SecuritySchemes from OpenAPI 3.0, an extra flattened
+ * {@link OpenIdConnectWithConfig}, and {@link ExtendedOAuth2}.
  */
 export type AuthScheme =
-  OpenAPIV3.SecuritySchemeObject | OpenIdConnectWithConfig;
+  OpenAPIV3.SecuritySchemeObject | OpenIdConnectWithConfig | ExtendedOAuth2;
 
 /**
  * The OpenAPI security scheme types an {@link AuthScheme} can declare.

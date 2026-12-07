@@ -165,7 +165,11 @@ export {
   OAuthGrantType,
   getOAuthGrantTypeFromFlow,
 } from './auth/auth_schemes.js';
-export type {AuthScheme, OpenIdConnectWithConfig} from './auth/auth_schemes.js';
+export type {
+  AuthScheme,
+  ExtendedOAuth2,
+  OpenIdConnectWithConfig,
+} from './auth/auth_schemes.js';
 export type {AuthConfig} from './auth/auth_tool.js';
 export type {BaseAuthProvider} from './auth/base_auth_provider.js';
 export {CredentialManager} from './auth/credential_manager.js';
@@ -181,6 +185,10 @@ export {CredentialExchangerRegistry} from './auth/exchanger/credential_exchanger
 export {OAuth2CredentialExchanger} from './auth/oauth2/oauth2_credential_exchanger.js';
 export {OAuth2CredentialRefresher} from './auth/oauth2/oauth2_credential_refresher.js';
 export {OAuth2DiscoveryManager} from './auth/oauth2/oauth2_discovery.js';
+export type {
+  AuthorizationServerMetadata,
+  ProtectedResourceMetadata,
+} from './auth/oauth2/oauth2_discovery.js';
 export {CredentialRefresherError} from './auth/refresher/base_credential_refresher.js';
 export type {BaseCredentialRefresher} from './auth/refresher/base_credential_refresher.js';
 export {CredentialRefresherRegistry} from './auth/refresher/credential_refresher_registry.js';
