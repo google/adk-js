@@ -13,6 +13,7 @@ import {
   GroundingMetadata,
   LiveServerGoAway,
   LiveServerSessionResumptionUpdate,
+  LogprobsResult,
   Transcription,
 } from '@google/genai';
 
@@ -121,6 +122,16 @@ export interface LlmResponse {
   /** Number of prompt tokens written to the prompt cache for this response. */
   cacheCreationTokenCount?: number;
 
+  /**
+   * Average log probability of the generated tokens.
+   */
+  avgLogprobs?: number;
+
+  /**
+   * Detailed log probabilities for chosen and top candidate tokens.
+   */
+  logprobsResult?: LogprobsResult;
+
   /** Context cache metadata if caching was used for this response. */
   cacheMetadata?: CacheMetadata;
 }
@@ -171,6 +182,8 @@ export function createLlmResponse(
         citationMetadata: candidate.citationMetadata,
         usageMetadata: usageMetadata,
         finishReason: candidate.finishReason,
+        avgLogprobs: candidate.avgLogprobs,
+        logprobsResult: candidate.logprobsResult,
       };
     }
 
@@ -180,6 +193,8 @@ export function createLlmResponse(
       usageMetadata: usageMetadata,
       citationMetadata: candidate.citationMetadata,
       finishReason: candidate.finishReason,
+      avgLogprobs: candidate.avgLogprobs,
+      logprobsResult: candidate.logprobsResult,
     };
   }
 
