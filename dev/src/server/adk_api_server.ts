@@ -688,6 +688,7 @@ export class AdkApiServer {
           req.headers.host,
           this.host,
           this.allowedRequestHosts,
+          req.rawHeaders,
         )
       ) {
         this.logger.warn(
@@ -2877,6 +2878,7 @@ export class AdkApiServer {
         req.headers.host,
         this.host,
         this.allowedRequestHosts,
+        req.rawHeaders,
       )
     ) {
       this.logger.warn(

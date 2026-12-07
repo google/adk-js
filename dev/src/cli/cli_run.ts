@@ -30,6 +30,7 @@ import {
   type ToolConfirmation,
   UserInputKind,
   UserInputRequest,
+  validatePathSegment,
 } from '@google/adk';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -452,6 +453,9 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
   // as failed, rather than being swallowed or printed to stdout with exit 0.
   let watcher: fs.FSWatcher | undefined;
   try {
+    if (options.saveSession && options.sessionId !== undefined) {
+      validatePathSegment(options.sessionId, 'sessionId');
+    }
     const absAgentPath = getAbsolutePath(options.agentPath);
     loadDotenvForAgent(path.basename(absAgentPath), path.dirname(absAgentPath));
 
@@ -569,7 +573,8 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
 
     if (options.saveSession) {
       const sessionId =
-        options.sessionId || (await getUserInput('Session ID to save: '));
+        options.sessionId ?? (await getUserInput('Session ID to save: '));
+      validatePathSegment(sessionId, 'sessionId');
       // Sibling of the agent file, not inside it: joining onto the agent path
       // itself yields `<cwd>/agent.ts/<id>.session.json`, and saveToFile does
       // no mkdir, so the write failed with ENOTDIR.

@@ -31,6 +31,7 @@ import {
 } from './agent_engine_config.js';
 import {
   assertSafeDockerfileToken,
+  assertSafeTempFolder,
   assertValidDeployAuthToken,
   BaseDeployOptions,
   copyAgentFiles,
@@ -490,6 +491,14 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       `Cannot combine --allow_unauthenticated_api with ${AUTH_TOKEN_ENV_VAR}.`,
     );
   }
+  const validatedTempFolder =
+    options.tempFolder !== undefined
+      ? await assertSafeTempFolder({
+          tempFolder: options.tempFolder,
+          agentDir,
+          agentPath: options.agentPath,
+        })
+      : undefined;
 
   const agentLoader = new AgentLoader(
     options.agentPath,
@@ -501,9 +510,9 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
   console.info('Starting deployment to Agent Engine...');
 
   const tempFolder =
-    options.tempFolder ?? (await createTempDir('agent_engine_deploy_src'));
+    validatedTempFolder ?? (await createTempDir('agent_engine_deploy_src'));
 
-  if (options.tempFolder && (await isFolderExists(tempFolder))) {
+  if (validatedTempFolder !== undefined && (await isFolderExists(tempFolder))) {
     await fs.rm(tempFolder, {recursive: true, force: true});
   }
 
