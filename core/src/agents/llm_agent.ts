@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GenerateContentConfig, Modality, Schema} from '@google/genai';
+import {
+  GenerateContentConfig,
+  Modality,
+  Schema,
+  type ContentUnion,
+} from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
 import {
   isSetModelResponseTool,
@@ -424,6 +429,12 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   instruction?: string | InstructionProvider;
 
   /**
+   * Literal static instructions sent unchanged to the model, keeping the
+   * system prompt prefix stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
+
+  /**
    * Instructions for all the agents in the entire agent tree.
    *
    * ONLY the globalInstruction in root agent will take effect.
@@ -692,6 +703,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
   model?: string | BaseLlm;
   instruction: string | InstructionProvider;
+  /**
+   * Literal static instructions sent unchanged to the model, keeping the
+   * system prompt prefix stable for context caching.
+   */
+  staticInstruction?: ContentUnion;
   /** @deprecated Use GlobalInstructionPlugin instead. */
   globalInstruction: string | InstructionProvider;
   tools: ToolUnion[];
@@ -749,6 +765,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     });
     this.model = config.model;
     this.instruction = config.instruction ?? '';
+    this.staticInstruction = config.staticInstruction;
     this.globalInstruction = config.globalInstruction ?? '';
     this.tools = config.tools ?? [];
     this.disallowTransferToParent = config.disallowTransferToParent ?? false;
@@ -2141,12 +2158,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Builds the merged model response event
     // =========================================================================
-    // A response with NO content that carries usageMetadata is the stream
-    // aggregator's end-of-turn usage report, not an absent model response. In
-    // SSE streaming, close() reports a turn's token counts this way whenever the
-    // turn's parts were already yielded (i.e. any turn ending in a tool call),
-    // so skipping it loses that turn's usage entirely -- silently, because
-    // downstream "no usage reported" and "zero tokens used" are the same value.
+    // A response with NO content that carries usageMetadata or cacheMetadata
+    // is a stream-end metadata report, not an absent model response. In SSE
+    // streaming, close() reports token counts this way whenever the turn's
+    // parts were already yielded (for example, a tool-call-only turn), and
+    // Gemini.generateContentAsync synthesizes {partial: false, cacheMetadata}
+    // when a stream finishes without emitting usageMetadata so session history
+    // records the active cache for reuse instead of orphaning it.
     //
     // Deliberately narrow: this covers `content === undefined` ONLY. A response
     // with an empty PARTS ARRAY stays suppressed, because emitting one puts
@@ -2154,8 +2172,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // NEXT request with HTTP 400 (#21, #22). A content-less event carries no
     // such content, and buildContents() skips events without `content.role`, so
     // it never enters history at all.
-    const isUsageOnlyReport =
-      !llmResponse.content && !!llmResponse.usageMetadata;
+    const isMetadataOnlyReport =
+      !llmResponse.content &&
+      (!!llmResponse.usageMetadata || !!llmResponse.cacheMetadata);
 
     // If no model response, skip.
     if (
@@ -2163,7 +2182,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       !llmResponse.errorCode &&
       !llmResponse.errorMessage &&
       !llmResponse.interrupted &&
-      !isUsageOnlyReport
+      !isMetadataOnlyReport
     ) {
       return;
     }

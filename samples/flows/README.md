@@ -1,10 +1,10 @@
-# Flows Sample (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, Concurrent Parallel Tools, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, and `saveLiveBlob`)
+# Flows Sample (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, Concurrent Parallel Tools, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, `saveLiveBlob`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, and `staticInstruction`)
 
-This sample demonstrates how the ADK LLM flow subsystem prepares requests (including excluding foreign-agent `thought` parts), transforms responses, executes multiple `functionCall` parts concurrently while preserving call-order responses and out-of-order `toolContext.state` updates, runs live streaming tools with `stop_streaming`, resumes dropped live sessions via `sessionResumption`, routes Compositional Function Calling (`runConfig.supportCfc`) through the live flow, pairs `outputSchema` with tools (`SetModelResponseTool`), `isAgentTransferLlmRequestProcessor`, and deterministic `Aclosing` stream consumption, and saves the audio of a live turn as artifacts (`runConfig.saveLiveBlob`).
+This sample demonstrates how the ADK LLM flow subsystem prepares requests (including excluding foreign-agent `thought` parts), transforms responses, executes multiple `functionCall` parts concurrently while preserving call-order responses and out-of-order `toolContext.state` updates, runs live streaming tools with `stop_streaming`, resumes dropped live sessions via `sessionResumption`, routes Compositional Function Calling (`runConfig.supportCfc`) through the live flow, pairs `outputSchema` with tools (`SetModelResponseTool`), `isAgentTransferLlmRequestProcessor`, and deterministic `Aclosing` stream consumption, saves the audio of a live turn as artifacts (`runConfig.saveLiveBlob`), and pairs `CONTEXT_CACHE_REQUEST_PROCESSOR` with multimodal `staticInstruction` and fenced dynamic instructions.
 
 ## Overview
 
-`flowsShowcaseAgent` (`rootAgent`) is an `LlmAgent` configured with a custom `BaseLlmRequestProcessor` (`RequestAuditProcessor`), `CONTENT_REQUEST_PROCESSOR`, and a custom `BaseLlmResponseProcessor` (`ResponseStampProcessor`) backed by a deterministic offline `BaseLlm` (`FlowDemoLlm`). In addition to exporting `rootAgent` for the ADK CLI, the direct `main()` script demonstrates concurrent parallel tool calls (`lookupServiceStatus`), live streaming tool execution and cancellation via `handleFunctionCallsLive` (`monitorMetric` and `stop_streaming`), live session resumption across `goAway` (`createRunConfig({sessionResumption: {transparent: true}})`), Compositional Function Calling (`createRunConfig({supportCfc: true})`), structured output with tools (`SetModelResponseTool`) consumed through `Aclosing`, and live audio storage (`createRunConfig({saveLiveBlob: true})` with `InMemoryArtifactService`).
+`flowsShowcaseAgent` (`rootAgent`) is an `LlmAgent` configured with a custom `BaseLlmRequestProcessor` (`RequestAuditProcessor`), `CONTENT_REQUEST_PROCESSOR`, and a custom `BaseLlmResponseProcessor` (`ResponseStampProcessor`) backed by a deterministic offline `BaseLlm` (`FlowDemoLlm`). In addition to exporting `rootAgent` for the ADK CLI, the direct `main()` script demonstrates concurrent parallel tool calls (`lookupServiceStatus`), live streaming tool execution and cancellation via `handleFunctionCallsLive` (`monitorMetric` and `stop_streaming`), live session resumption across `goAway` (`createRunConfig({sessionResumption: {transparent: true}})`), Compositional Function Calling (`createRunConfig({supportCfc: true})`), structured output with tools (`SetModelResponseTool`) consumed through `Aclosing`, live audio storage (`createRunConfig({saveLiveBlob: true})` with `InMemoryArtifactService`), and context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`, `isContextCacheRequestProcessor`, `createContextCacheConfig`, `createCacheMetadata`) with `staticInstruction` and fenced dynamic `instruction`.
 
 ## Sample Inputs
 
@@ -117,11 +117,26 @@ for await (const event of runner.runLive({
 }
 ```
 
+**Combine context caching with `staticInstruction` and dynamic `instruction`.** Pass `staticInstruction` on `LlmAgent` and `contextCacheConfig` on `InvocationContext` (`CacheMetadata.expireTime` and `createdAt` use Unix epoch seconds):
+
+```ts
+const nowSeconds = Math.floor(Date.now() / 1000);
+const priorCache = createCacheMetadata({
+  cacheName:
+    'projects/example-project/locations/us-central1/cachedContents/handbook-cache',
+  expireTime: nowSeconds + 1800,
+  fingerprint: 'handbook-v1',
+  invocationsUsed: 1,
+  contentsCount: 2,
+  createdAt: nowSeconds - 60,
+});
+```
+
 ## Running the Sample
 
-The sample uses offline `BaseLlm` implementations (`FlowDemoLlm`, `ResumableLiveDemoLlm`, and `LiveAudioDemoLlm`), so no API key is required.
+The sample uses offline `BaseLlm` implementations (`FlowDemoLlm`, `ResumableLiveDemoLlm`, `LiveAudioDemoLlm`, and `StaticCacheDemoLlm`), so no API key is required.
 
-Run the self-contained script directly to execute all six flow demos (processors + concurrent parallel tools, live streaming tools + `stop_streaming`, live session resumption, `supportCfc`, `outputSchema` with tools + `Aclosing`, and live audio storage with `saveLiveBlob`):
+Run the self-contained script directly to execute all seven flow demos (processors + concurrent parallel tools, live streaming tools + `stop_streaming`, live session resumption, `supportCfc`, `outputSchema` with tools + `Aclosing`, live audio storage with `saveLiveBlob`, and context caching with `staticInstruction`):
 
 ```bash
 npm run build
@@ -143,4 +158,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Flows](../../docs/guides/flows/index.md) - Request and response processors, concurrent parallel function-call handling, live session resumption, `handleFunctionCallsLive`, `supportCfc`, and `saveLiveBlob`.
+- [Flows](../../docs/guides/flows/index.md) - Request and response processors, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`), `staticInstruction` routing, concurrent parallel function-call handling, live session resumption, `handleFunctionCallsLive`, `supportCfc`, and `saveLiveBlob`.

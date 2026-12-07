@@ -22,6 +22,7 @@ import {
   CONTEXT_CACHE_REQUEST_PROCESSOR,
   ContextCompactorRequestProcessor,
   createCacheMetadata,
+  createContextCacheConfig,
   createEvent,
   createRunConfig,
   createSession,
@@ -100,6 +101,10 @@ import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../src/agents/proce
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../src/agents/processors/request_input_llm_request_processor.js';
 import {TOOL_FILTER_REQUEST_PROCESSOR} from '../../src/agents/processors/tool_filter_request_processor.js';
 import {systemInstructionIncludes} from '../../src/models/llm_request.js';
+import {
+  INSTRUCTION_BEGIN,
+  INSTRUCTION_END,
+} from '../../src/utils/fencing_utils.js';
 import {logger} from '../../src/utils/logger.js';
 
 class MockLlmConnection implements BaseLlmConnection {
@@ -8276,5 +8281,383 @@ describe('LlmAgent preprocess transfer, short-circuit, and confirmation ordering
         args: {},
       },
     ]);
+  });
+});
+
+describe('LlmAgent context caching and static instructions', () => {
+  const BASE_EPOCH_SECONDS = 1_700_000_000;
+
+  class RequestCapturingLlm extends BaseLlm {
+    readonly capturedRequests: LlmRequest[] = [];
+    private callIndex = 0;
+
+    constructor(private readonly turns: LlmResponse[][]) {
+      super({model: 'gemini-flash-latest'});
+    }
+
+    override async *generateContentAsync(
+      llmRequest: LlmRequest,
+    ): AsyncGenerator<LlmResponse, void, void> {
+      this.capturedRequests.push({
+        ...llmRequest,
+        contents: llmRequest.contents.map((content) => ({
+          ...content,
+          parts: content.parts ? [...content.parts] : undefined,
+        })),
+        config: llmRequest.config ? {...llmRequest.config} : undefined,
+        cacheMetadata: llmRequest.cacheMetadata
+          ? {...llmRequest.cacheMetadata}
+          : undefined,
+      });
+      const responses = this.turns[this.callIndex] ?? [];
+      this.callIndex += 1;
+      for (const response of responses) {
+        yield response;
+      }
+    }
+
+    override async connect(): Promise<BaseLlmConnection> {
+      throw new Error('Live connection is not used in these tests.');
+    }
+  }
+
+  it('populates cacheConfig, incremented cacheMetadata, and cacheableContentsTokenCount via default request processors', async () => {
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    });
+    const priorCache = createCacheMetadata({
+      cacheName:
+        'projects/test-project/locations/us-central1/cachedContents/cache-1',
+      expireTime: BASE_EPOCH_SECONDS + 1800,
+      fingerprint: 'fp-1',
+      invocationsUsed: 2,
+      contentsCount: 4,
+      createdAt: BASE_EPOCH_SECONDS - 60,
+    });
+    const model = new RequestCapturingLlm([
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Cached answer'}]},
+          partial: false,
+        },
+      ],
+    ]);
+    const agent = new LlmAgent({
+      name: 'cachingAgent',
+      model,
+    });
+    const session = createSession({
+      id: 'sess-cache-default',
+      appName: 'cache-app',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-prev',
+          author: 'cachingAgent',
+          cacheMetadata: priorCache,
+          usageMetadata: {promptTokenCount: 2048},
+        }),
+        createEvent({
+          invocationId: 'inv-curr',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Continue'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-curr',
+      agent,
+      session,
+      contextCacheConfig: cacheConfig,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const _ of agent.runAsync(ctx)) {
+      // consume stream
+    }
+
+    expect(model.capturedRequests).toHaveLength(1);
+    const req = model.capturedRequests[0];
+    expect(req?.cacheConfig).toEqual(cacheConfig);
+    expect(req?.cacheMetadata).toEqual({
+      ...priorCache,
+      invocationsUsed: 3,
+    });
+    expect(req?.cacheableContentsTokenCount).toBe(2048);
+  });
+
+  it('routes multimodal staticInstruction to index 0 and fences dynamic instruction through the default processor chain', async () => {
+    const fileUri = 'gs://test-bucket/manual.pdf';
+    const model = new RequestCapturingLlm([
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Reviewed manual'}]},
+          partial: false,
+        },
+      ],
+    ]);
+    const agent = new LlmAgent({
+      name: 'staticFlowAgent',
+      model,
+      staticInstruction: {
+        role: 'user',
+        parts: [
+          {text: 'Literal {placeholder} policy'},
+          {fileData: {fileUri, mimeType: 'application/pdf'}},
+        ],
+      },
+      instruction: 'Active customer tier: {tier}',
+    });
+    const session = createSession({
+      id: 'sess-static-flow',
+      appName: 'static-app',
+      userId: 'user-1',
+      state: {placeholder: 'ignored', tier: 'gold'},
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Turn 1'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'staticFlowAgent',
+          content: {role: 'model', parts: [{text: 'Reply 1'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-2',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'Turn 2'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-2',
+      agent,
+      session,
+      pluginManager: new PluginManager([]),
+    });
+
+    for await (const _ of agent.runAsync(ctx)) {
+      // consume stream
+    }
+
+    expect(model.capturedRequests).toHaveLength(1);
+    const req = model.capturedRequests[0];
+    expect(req?.config?.systemInstruction).toContain(
+      'Literal {placeholder} policy',
+    );
+    expect(req?.config?.systemInstruction).toContain(
+      `[Reference to file data: file_data_0 (URI: ${fileUri}, type: application/pdf)]`,
+    );
+    expect(req?.contents).toHaveLength(5);
+    expect(req?.contents[0]?.parts?.[0]?.text).toBe(
+      'Referenced file data: file_data_0',
+    );
+    expect(req?.contents[0]?.parts?.[1]?.fileData?.fileUri).toBe(fileUri);
+    const dynamicText = req?.contents[1]?.parts?.[0]?.text ?? '';
+    expect(dynamicText).toContain(INSTRUCTION_BEGIN);
+    expect(dynamicText).toContain(INSTRUCTION_END);
+    expect(dynamicText).toContain('Active customer tier: gold');
+    expect(req?.contents[2]?.parts?.[0]?.text).toBe('Turn 1');
+    expect(req?.contents[3]?.parts?.[0]?.text).toBe('Reply 1');
+    expect(req?.contents[4]?.parts?.[0]?.text).toBe('Turn 2');
+  });
+
+  it('emits content-less cacheMetadata responses in postprocess while suppressing empty content parts', async () => {
+    const cacheMetadata = createCacheMetadata({
+      cacheName:
+        'projects/test-project/locations/us-central1/cachedContents/cache-meta',
+      expireTime: BASE_EPOCH_SECONDS + 1800,
+      fingerprint: 'fp-meta',
+      invocationsUsed: 1,
+      contentsCount: 2,
+      createdAt: BASE_EPOCH_SECONDS,
+    });
+
+    const contentlessModel = new RequestCapturingLlm([
+      [{partial: false, cacheMetadata}],
+    ]);
+    const contentlessAgent = new LlmAgent({
+      name: 'contentlessCacheAgent',
+      model: contentlessModel,
+    });
+    const contentlessEvents: Event[] = [];
+    for await (const event of contentlessAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-meta-only',
+        agent: contentlessAgent,
+        session: createSession({
+          id: 'sess-meta-only',
+          appName: 'cache-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      }),
+    )) {
+      contentlessEvents.push(event);
+    }
+
+    expect(contentlessEvents).toHaveLength(1);
+    expect(contentlessEvents[0]?.cacheMetadata).toEqual(cacheMetadata);
+    expect(contentlessEvents[0]?.content).toBeUndefined();
+
+    const emptyPartsModel = new RequestCapturingLlm([
+      [
+        {
+          content: {role: 'model', parts: []},
+          partial: false,
+          cacheMetadata,
+        },
+      ],
+    ]);
+    const emptyPartsAgent = new LlmAgent({
+      name: 'emptyPartsCacheAgent',
+      model: emptyPartsModel,
+    });
+    const emptyPartsEvents: Event[] = [];
+    for await (const event of emptyPartsAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-empty-parts',
+        agent: emptyPartsAgent,
+        session: createSession({
+          id: 'sess-empty-parts',
+          appName: 'cache-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager([]),
+      }),
+    )) {
+      emptyPartsEvents.push(event);
+    }
+
+    expect(emptyPartsEvents).toEqual([]);
+  });
+
+  it('persists and reuses streamed cacheMetadata without usageMetadata across steps and increments on the next turn', async () => {
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    });
+    const createdCache = createCacheMetadata({
+      cacheName:
+        'projects/test-project/locations/us-central1/cachedContents/stream-cache',
+      expireTime: BASE_EPOCH_SECONDS + 1800,
+      fingerprint: 'fp-stream',
+      invocationsUsed: 1,
+      contentsCount: 3,
+      createdAt: BASE_EPOCH_SECONDS,
+    });
+
+    const lookupTool = new FunctionTool({
+      name: 'lookupOrder',
+      description: 'Looks up an order status.',
+      execute: async () => ({status: 'shipped'}),
+    });
+
+    const model = new RequestCapturingLlm([
+      // Turn 1, Step 1: tool-call-only SSE stream ending with synthesized cacheMetadata without usageMetadata.
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'call-order-1',
+                  name: 'lookupOrder',
+                  args: {},
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+        {
+          partial: false,
+          cacheMetadata: createdCache,
+        },
+      ],
+      // Turn 1, Step 2: final answer within the same invocation.
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Your order has shipped.'}]},
+          partial: false,
+        },
+      ],
+      // Turn 2: new invocation on the same session.
+      [
+        {
+          content: {role: 'model', parts: [{text: 'Anything else?'}]},
+          partial: false,
+        },
+      ],
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'streamCacheAgent',
+      model,
+      tools: [lookupTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'stream-cache-app',
+      userId: 'user-1',
+    });
+
+    async function runTurn(invocationId: string, text: string): Promise<void> {
+      await sessionService.appendEvent({
+        session,
+        event: createEvent({
+          invocationId,
+          author: 'user',
+          content: {role: 'user', parts: [{text}]},
+        }),
+      });
+      const ctx = new InvocationContext({
+        invocationId,
+        agent,
+        session,
+        sessionService,
+        contextCacheConfig: cacheConfig,
+        runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+        pluginManager: new PluginManager([]),
+      });
+      for await (const event of agent.runAsync(ctx)) {
+        if (!event.partial) {
+          await sessionService.appendEvent({session, event});
+        }
+      }
+    }
+
+    await runTurn('inv-turn-1', 'Check my order.');
+    await runTurn('inv-turn-2', 'Thanks!');
+
+    expect(model.capturedRequests).toHaveLength(3);
+    // Step 1 had no prior cache metadata.
+    expect(model.capturedRequests[0]?.cacheMetadata).toBeUndefined();
+    // Step 2 in the same invocation reused persisted cacheMetadata without incrementing.
+    expect(model.capturedRequests[1]?.cacheMetadata).toEqual(createdCache);
+    expect(model.capturedRequests[1]?.cacheMetadata?.invocationsUsed).toBe(1);
+    // Turn 2 in a new invocation incremented invocationsUsed.
+    expect(model.capturedRequests[2]?.cacheMetadata).toEqual({
+      ...createdCache,
+      invocationsUsed: 2,
+    });
+
+    const persistedSession = await sessionService.getSession({
+      appName: 'stream-cache-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    const persistedCacheEvents =
+      persistedSession?.events.filter((e) => e.cacheMetadata !== undefined) ??
+      [];
+    expect(persistedCacheEvents).toHaveLength(1);
+    expect(persistedCacheEvents[0]?.cacheMetadata).toEqual(createdCache);
+    expect(persistedCacheEvents[0]?.content).toBeUndefined();
   });
 });

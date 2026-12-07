@@ -5,10 +5,12 @@
  */
 
 import {
+  CONTENT_REQUEST_PROCESSOR,
   CONTEXT_CACHE_REQUEST_PROCESSOR,
   type CacheMetadata,
   type CompactedEvent,
   type ContextCacheConfig,
+  ContextCacheRequestProcessor,
   type Event,
   InMemorySessionService,
   InvocationContext,
@@ -19,6 +21,7 @@ import {
   createContextCacheConfig,
   createEvent,
   createSession,
+  isContextCacheRequestProcessor,
   resolveCacheConfig,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
@@ -979,5 +982,36 @@ describe('ContextCacheRequestProcessor', () => {
     expect(request.cacheMetadata?.cacheName).toBe(scopeBCache.cacheName);
     expect(request.cacheMetadata?.invocationsUsed).toBe(2);
     expect(request.cacheableContentsTokenCount).toBe(2048);
+  });
+
+  it('identifies ContextCacheRequestProcessor instances via isContextCacheRequestProcessor', async () => {
+    const constructed = new ContextCacheRequestProcessor();
+    const agent = new LlmAgent({name: 'testAgent'});
+    const invocationContext = createContext({
+      agent,
+      contextCacheConfig: TEST_CACHE_CONFIG,
+    });
+    const llmRequest = createRequest();
+
+    const events: Event[] = [];
+    for await (const event of constructed.runAsync(
+      invocationContext,
+      llmRequest,
+    )) {
+      events.push(event);
+    }
+
+    expect(events).toEqual([]);
+    expect(llmRequest.cacheConfig).toEqual(TEST_CACHE_CONFIG);
+    expect(isContextCacheRequestProcessor(constructed)).toBe(true);
+    expect(
+      isContextCacheRequestProcessor(CONTEXT_CACHE_REQUEST_PROCESSOR),
+    ).toBe(true);
+    expect(isContextCacheRequestProcessor(CONTENT_REQUEST_PROCESSOR)).toBe(
+      false,
+    );
+    expect(isContextCacheRequestProcessor(null)).toBe(false);
+    expect(isContextCacheRequestProcessor(undefined)).toBe(false);
+    expect(isContextCacheRequestProcessor({})).toBe(false);
   });
 });

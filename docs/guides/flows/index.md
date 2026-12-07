@@ -3,7 +3,7 @@
 The LLM flow pipeline in the Agent Development Kit builds each `LlmRequest`, invokes the model, processes each `LlmResponse`, executes tool calls concurrently across turn-by-turn and live streaming sessions, reconnects dropped live sessions via resumption handles, and routes agent transfers. In `@google/adk`, the flow engine is integrated directly into `LlmAgent`, while processors and function-call helpers are exposed as composable units:
 
 - `BaseLlmRequestProcessor` and `BaseLlmResponseProcessor` - Abstract base classes for processors that inspect or mutate `LlmRequest` before the model call and `LlmResponse` after the model call, optionally yielding `Event` objects.
-- `CONTENT_REQUEST_PROCESSOR`, `INTERACTIONS_REQUEST_PROCESSOR`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `ContextCompactorRequestProcessor`, `CodeExecutionResponseProcessor`, and `injectSessionState` - Built-in request and response processors, cross-package type guards, and instruction state-interpolation utility exported from `@google/adk`.
+- `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `INTERACTIONS_REQUEST_PROCESSOR`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `ContextCompactorRequestProcessor`, `CodeExecutionResponseProcessor`, and `injectSessionState` - Built-in request and response processors, cross-package type guards, and instruction state-interpolation utility exported from `@google/adk`.
 - `SetModelResponseTool`, `SET_MODEL_RESPONSE_TOOL_NAME`, and `isSetModelResponseTool` - Structured-output tool injected automatically when `outputSchema` is combined with tools or transfer targets on models that do not support both natively.
 - `Aclosing` and `isAclosing` - Deterministic `AsyncGenerator` wrapper ensuring `return(undefined)` runs on early exit, downstream failure, and `next()` rejection across flow, processor, and live streaming loops.
 - `handleFunctionCallsLive`, `findEventByFunctionCallId`, `findMatchingFunctionCall`, and `isToolNotFound` - Function-calling helpers for live sessions, event correlation, and unresolvable tool detection.
@@ -81,9 +81,10 @@ export const agent = new LlmAgent({
    - `REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR`: Resumes tool calls gated by `adk_request_confirmation` before instruction interpolation so confirmed `stateDelta` writes are visible to `{state_key}` placeholders. It registers `transfer_to_agent` before canonical tools when the agent has reachable transfer targets so user-defined tools keep precedence, and `LlmAgent` dispatches confirmed `actions.transferToAgent` events directly during turn-by-turn preprocess.
    - `REQUEST_INPUT_LLM_REQUEST_PROCESSOR`: Resumes workflow and tool input interrupts for `adk_request_input` before instruction interpolation.
    - `IDENTITY_LLM_REQUEST_PROCESSOR`: Appends the agent `name` and `description` to the system instruction.
-   - `INSTRUCTIONS_LLM_REQUEST_PROCESSOR`: Resolves `agent.globalInstruction` and `agent.instruction` as a string or `InstructionProvider`, interpolates `{state}` and `{artifact.*}` placeholders on string instructions via `injectSessionState(template, readonlyContext)` (or lets custom `InstructionProvider` functions call `injectSessionState` directly), and appends them to `llmRequest`. When the `SetModelResponseTool` workaround applies (including when `llmRequest.toolsDict` already holds tools), it appends the `set_model_response` prompt instruction only if not already present across `string`, `Part[]`, `Content`, or `Part` values.
+   - `INSTRUCTIONS_LLM_REQUEST_PROCESSOR`: Resolves `agent.globalInstruction`, literal `agent.staticInstruction` (`ContentUnion`, sent unchanged without session-state interpolation, with non-text `inlineData` and `fileData` parts emitted as sequential references in `systemInstruction` and user contents in `llmRequest.contents`), and `agent.instruction` as a string or `InstructionProvider` (interpolating `{state}` and `{artifact.*}` placeholders on string instructions via `injectSessionState(template, readonlyContext)`). When `staticInstruction` is set (non-empty `string`, non-empty `PartUnion[]`, `Part`, or `Content`), dynamic `agent.instruction` is fenced inside `<<<BEGIN_SYSTEM_INSTRUCTION>>>` / `<<<END_SYSTEM_INSTRUCTION>>>` markers (eliding embedded markers with `<<<ELIDED_MARKER>>>`) and appended as `role: 'user'` content so `systemInstruction` stays stable for context caching. When the `SetModelResponseTool` workaround applies (including when `llmRequest.toolsDict` already holds tools), it appends the `set_model_response` prompt instruction only if not already present across `string`, `Part[]`, `Content`, or `Part` values.
    - `ContextCompactorRequestProcessor`: Inserted immediately before `CONTENT_REQUEST_PROCESSOR` when `config.contextCompactors` is non-empty, compacting older session events.
-   - `CONTENT_REQUEST_PROCESSOR`: Builds `llmRequest.contents` from `session.events`, filtering incomplete or internal branches, skipping events with missing, empty, or exclusively invisible parts (empty parts with no payload, or `thought: true` parts without a function call/response, thought signature, or server tool call/response, including events mixing those with live audio artifact references), and re-attributing events authored by other agents as user-role context (`For context:`). When converting another agent's event, `CONTENT_REQUEST_PROCESSOR` excludes `thought: true` text parts and `thoughtSignature` metadata, drops foreign events that contain only thoughts or signatures, and summarizes foreign `functionCall` and `functionResponse` parts as plain text without leaking thought metadata. For the events of a live session, it turns each stored `inputTranscription` into `user` text and each stored `outputTranscription` into `model` text, joins consecutive transcription events of the same kind into one content, and leaves out the references to audio that `saveLiveBlob` saved.
+   - `CONTENT_REQUEST_PROCESSOR`: Preserves instruction contents populated by earlier processors across both `includeContents: 'default'` and `'none'`, builds `llmRequest.contents` from `session.events`, filtering incomplete or internal branches, skipping events with missing, empty, or exclusively invisible parts (empty parts with no payload, or `thought: true` parts without a function call/response, thought signature, or server tool call/response, including events mixing those with live audio artifact references), and re-attributing events authored by other agents as user-role context (`For context:`). When converting another agent's event, `CONTENT_REQUEST_PROCESSOR` excludes `thought: true` text parts and `thoughtSignature` metadata, drops foreign events that contain only thoughts or signatures, and summarizes foreign `functionCall` and `functionResponse` parts as plain text without leaking thought metadata. For the events of a live session, it turns each stored `inputTranscription` into `user` text and each stored `outputTranscription` into `model` text, joins consecutive transcription events of the same kind into one content, and leaves out the references to audio that `saveLiveBlob` saved. After building session contents, it pins non-text `staticInstruction` contents at index `0` ahead of history for prefix stability and places dynamic or subsequent instruction contents before the trailing continuous batch of ordinary user contents (after any non-user or `functionResponse` content and never ahead of a placed static prefix).
+   - `CONTEXT_CACHE_REQUEST_PROCESSOR`: When `invocationContext.contextCacheConfig` is set, populates `llmRequest.cacheConfig` and scans active visible session events in reverse—filtering by agent author, branch prefix, and isolation scope while skipping compacted events—to clone the latest `cacheMetadata` (incrementing `invocationsUsed` for active caches across different invocations) and record `llmRequest.cacheableContentsTokenCount` from `initialPromptTokenCount ?? promptTokenCount`. Use `isContextCacheRequestProcessor` for safe cross-package detection. During streaming, `LlmAgent.postprocess` passes through content-less `{partial: false, cacheMetadata}` responses so session history records active caches for reuse on follow-up steps and turns.
    - `NL_PLANNING_REQUEST_PROCESSOR`: Applies `thinkingConfig` and leaves request contents and `thought` flags untouched for `BuiltInPlanner`; for `PlanReActPlanner` and other `BasePlanner` subclasses, appends `buildPlanningInstruction` and strips `thought` flags from historical request parts.
    - `INTERACTIONS_REQUEST_PROCESSOR`: Populates interaction metadata when configured.
    - `CODE_EXECUTION_REQUEST_PROCESSOR`: Extracts inline data files, converts historical code blocks when using a client-side `BaseCodeExecutor`, or attaches `BuiltInCodeExecutor` to `llmRequest`.
@@ -128,17 +129,18 @@ The flow pipeline is configured through `LlmAgentConfig`, `RunConfig`, and `hand
 
 The `LlmAgentConfig` interface configures the request and response processor chains, agent transfer rules, and model or tool callbacks on `new LlmAgent(config)`.
 
-| Option                     | Type                         | Default       | Description                                                                                                            |
-| :------------------------- | :--------------------------- | :------------ | :--------------------------------------------------------------------------------------------------------------------- |
-| `requestProcessors`        | `BaseLlmRequestProcessor[]`  | Default chain | Ordered list of processors that build or mutate `LlmRequest` before each model call.                                   |
-| `responseProcessors`       | `BaseLlmResponseProcessor[]` | Default chain | Ordered list of processors that inspect or mutate `LlmResponse` after each model call.                                 |
-| `disallowTransferToParent` | `boolean`                    | `false`       | Prevents `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR` from offering the parent agent as a transfer target.                   |
-| `disallowTransferToPeers`  | `boolean`                    | `false`       | Prevents `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR` from offering sibling agents as transfer targets.                      |
-| `includeContents`          | `'default' \| 'none'`        | `'default'`   | Controls whether `CONTENT_REQUEST_PROCESSOR` includes prior conversation history or only the current turn.             |
-| `beforeModelCallback`      | `BeforeModelCallback`        | `undefined`   | Callback or array of callbacks invoked before calling the model; returning an `LlmResponse` skips the model call.      |
-| `afterModelCallback`       | `AfterModelCallback`         | `undefined`   | Callback or array of callbacks invoked after receiving an `LlmResponse`; returning an `LlmResponse` replaces it.       |
-| `beforeToolCallback`       | `BeforeToolCallback`         | `undefined`   | Callback or array of callbacks invoked before executing a tool; returning a response object skips the tool execution.  |
-| `afterToolCallback`        | `AfterToolCallback`          | `undefined`   | Callback or array of callbacks invoked after executing a tool; returning a response object replaces the tool response. |
+| Option                     | Type                         | Default       | Description                                                                                                                         |
+| :------------------------- | :--------------------------- | :------------ | :---------------------------------------------------------------------------------------------------------------------------------- |
+| `requestProcessors`        | `BaseLlmRequestProcessor[]`  | Default chain | Ordered list of processors that build or mutate `LlmRequest` before each model call.                                                |
+| `responseProcessors`       | `BaseLlmResponseProcessor[]` | Default chain | Ordered list of processors that inspect or mutate `LlmResponse` after each model call.                                              |
+| `disallowTransferToParent` | `boolean`                    | `false`       | Prevents `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR` from offering the parent agent as a transfer target.                                |
+| `disallowTransferToPeers`  | `boolean`                    | `false`       | Prevents `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR` from offering sibling agents as transfer targets.                                   |
+| `includeContents`          | `'default' \| 'none'`        | `'default'`   | Controls whether `CONTENT_REQUEST_PROCESSOR` includes prior conversation history or only the current turn.                          |
+| `staticInstruction`        | `ContentUnion`               | `undefined`   | Literal static instructions sent unchanged for cache-prefix stability; when set, dynamic `instruction` is fenced into user content. |
+| `beforeModelCallback`      | `BeforeModelCallback`        | `undefined`   | Callback or array of callbacks invoked before calling the model; returning an `LlmResponse` skips the model call.                   |
+| `afterModelCallback`       | `AfterModelCallback`         | `undefined`   | Callback or array of callbacks invoked after receiving an `LlmResponse`; returning an `LlmResponse` replaces it.                    |
+| `beforeToolCallback`       | `BeforeToolCallback`         | `undefined`   | Callback or array of callbacks invoked before executing a tool; returning a response object skips the tool execution.               |
+| `afterToolCallback`        | `AfterToolCallback`          | `undefined`   | Callback or array of callbacks invoked after executing a tool; returning a response object replaces the tool response.              |
 
 When `requestProcessors` or `responseProcessors` is omitted, `LlmAgent` constructs the default chain described in the previous section. Setting `disallowTransferToParent` and `disallowTransferToPeers` to `true` on an agent with no `subAgents` omits `AGENT_TRANSFER_LLM_REQUEST_PROCESSOR`, keeping the agent in single-agent flow mode so the runner returns control to the parent on the next turn.
 
@@ -177,7 +179,7 @@ When `handleFunctionCallsLive` executes an async-generator `FunctionTool`, it re
 
 ## Advanced applications
 
-The examples below show how to execute parallel tool calls that share `toolContext.state`, how to run streaming tools with `stop_streaming` in live mode, how to configure live session resumption, how to save the audio of a live session, and how to run Compositional Function Calling (`supportCfc: true`) on `LlmAgent`.
+The examples below show how to execute parallel tool calls that share `toolContext.state`, how to run streaming tools with `stop_streaming` in live mode, how to configure live session resumption, how to save the audio of a live session, how to run Compositional Function Calling (`supportCfc: true`) on `LlmAgent`, and how to combine context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`) with `staticInstruction`.
 
 ### Concurrent parallel tool calls and `toolContext.state`
 
@@ -517,6 +519,97 @@ export async function readFirstEventWithAclosing(
 }
 ```
 
+### Context caching and static instructions (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `staticInstruction`)
+
+Set `staticInstruction` on `LlmAgent` to keep static text and multimodal references stable at the front of each request while routing dynamic `instruction` text into fenced user content. `CONTEXT_CACHE_REQUEST_PROCESSOR` is included in `LlmAgent`'s default request processor chain and populates `cacheConfig`, `cacheMetadata`, and `cacheableContentsTokenCount` whenever `invocationContext.contextCacheConfig` is configured (`CacheMetadata.expireTime` and `createdAt` use Unix epoch seconds):
+
+```ts
+import {
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
+  ContextCacheRequestProcessor,
+  InvocationContext,
+  LlmAgent,
+  PluginManager,
+  createCacheMetadata,
+  createContextCacheConfig,
+  createEvent,
+  createSession,
+  isContextCacheRequestProcessor,
+} from '@google/adk';
+
+export const cachedPolicyAgent = new LlmAgent({
+  name: 'cachedPolicyAgent',
+  model: 'gemini-flash-latest',
+  staticInstruction: {
+    role: 'user',
+    parts: [
+      {text: 'Follow the attached handbook verbatim.'},
+      {
+        fileData: {
+          fileUri: 'gs://example-bucket/handbook.pdf',
+          mimeType: 'application/pdf',
+        },
+      },
+    ],
+  },
+  instruction: 'Active customer tier: {tier}.',
+});
+
+export const hasContextCacheProcessor =
+  cachedPolicyAgent.requestProcessors.some(isContextCacheRequestProcessor);
+export const customCacheProcessor = new ContextCacheRequestProcessor();
+export const matchesSingleton = isContextCacheRequestProcessor(
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
+);
+
+export function buildCachedInvocationContext(
+  invocationId: string,
+): InvocationContext {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const priorCache = createCacheMetadata({
+    cacheName:
+      'projects/example-project/locations/us-central1/cachedContents/handbook-1',
+    expireTime: nowSeconds + 1800,
+    fingerprint: 'handbook-v1',
+    invocationsUsed: 1,
+    contentsCount: 2,
+    createdAt: nowSeconds - 60,
+  });
+
+  const session = createSession({
+    id: 's-cache',
+    appName: 'policy-app',
+    userId: 'u-1',
+    state: {tier: 'enterprise'},
+    events: [
+      createEvent({
+        invocationId: 'inv-previous',
+        author: cachedPolicyAgent.name,
+        cacheMetadata: priorCache,
+        usageMetadata: {promptTokenCount: 2048},
+      }),
+      createEvent({
+        invocationId,
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Summarize escalation steps.'}]},
+      }),
+    ],
+  });
+
+  return new InvocationContext({
+    invocationId,
+    agent: cachedPolicyAgent,
+    session,
+    contextCacheConfig: createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    }),
+    pluginManager: new PluginManager(),
+  });
+}
+```
+
 ## Limitations
 
 - **`outputSchema` is ignored in live sessions and skipped under `supportCfc`**: Outside `'task'` mode, `runLiveFlow` logs a warning and ignores `agent.outputSchema` (and `BasicLlmRequestProcessor`, `InstructionsLlmRequestProcessor`, and `LlmAgent.runOneStepAsync` skip `outputSchema` and `SetModelResponseTool` when `liveRequestQueue` or `runConfig.supportCfc` is active). Use a tool that writes to `toolContext.state` during live sessions instead.
@@ -531,7 +624,7 @@ export async function readFirstEventWithAclosing(
 
 ## Related samples
 
-- [samples/flows/](../../../samples/flows/README.md) - Runnable offline sample demonstrating custom `BaseLlmRequestProcessor` and `BaseLlmResponseProcessor` stages with concurrent parallel tool execution and foreign-agent thought filtering, live streaming tool execution and `stop_streaming` via `handleFunctionCallsLive`, live session resumption on `goAway`, Compositional Function Calling (`supportCfc`), `outputSchema` combined with tools (`SetModelResponseTool`), `isAgentTransferLlmRequestProcessor`, `Aclosing`, and live audio storage (`saveLiveBlob`).
+- [samples/flows/](../../../samples/flows/README.md) - Runnable offline sample demonstrating custom `BaseLlmRequestProcessor` and `BaseLlmResponseProcessor` stages with concurrent parallel tool execution and foreign-agent thought filtering, live streaming tool execution and `stop_streaming` via `handleFunctionCallsLive`, live session resumption on `goAway`, Compositional Function Calling (`supportCfc`), `outputSchema` combined with tools (`SetModelResponseTool`), `isAgentTransferLlmRequestProcessor`, `Aclosing`, live audio storage (`saveLiveBlob`), and context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`, `isContextCacheRequestProcessor`) with `staticInstruction` and fenced dynamic instructions.
 
 ## Related guides
 

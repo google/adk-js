@@ -5,10 +5,10 @@
  */
 
 /**
- * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, and `saveLiveBlob`)
+ * Flows (`BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, concurrent tool execution, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, `SetModelResponseTool`, `Aclosing`, `saveLiveBlob`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, and `staticInstruction`)
  * ../../docs/guides/flows/index.md
  *
- * Demonstrates six core parts of the ADK LLM flow subsystem without requiring
+ * Demonstrates seven core parts of the ADK LLM flow subsystem without requiring
  * an API key:
  * 1. An `LlmAgent` (`rootAgent`) configured with a custom
  *    `BaseLlmRequestProcessor` (`RequestAuditProcessor`),
@@ -32,6 +32,11 @@
  *    `createRunConfig({saveLiveBlob: true})` and an artifact service, saving
  *    the user audio and the model audio of a turn as artifacts and yielding
  *    an event with a `fileData` reference to each saved file.
+ * 7. Context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR`,
+ *    `isContextCacheRequestProcessor`, `createContextCacheConfig`,
+ *    `createCacheMetadata`) combined with multimodal `staticInstruction`
+ *    (pinned at index `0`) and fenced dynamic `instruction` routing through
+ *    `LlmAgent`'s default processor chain.
  *
  * Run (offline, no API key):
  *   npm run build
@@ -47,6 +52,7 @@ import {
   BaseLlmRequestProcessor,
   BaseLlmResponseProcessor,
   CONTENT_REQUEST_PROCESSOR,
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
   Event,
   FunctionTool,
   InMemoryArtifactService,
@@ -62,6 +68,8 @@ import {
   SET_MODEL_RESPONSE_TOOL_NAME,
   StreamingMode,
   appendInstructions,
+  createCacheMetadata,
+  createContextCacheConfig,
   createEvent,
   createLlmResponse,
   createRunConfig,
@@ -70,6 +78,7 @@ import {
   getFunctionResponses,
   handleFunctionCallsLive,
   isAgentTransferLlmRequestProcessor,
+  isContextCacheRequestProcessor,
   stringifyContent,
 } from '@google/adk';
 import {
@@ -858,6 +867,125 @@ async function runLiveAudioStorageDemo(): Promise<void> {
   process.stdout.write(`Artifact keys: ${JSON.stringify(artifactKeys)}\n`);
 }
 
+class StaticCacheDemoLlm extends BaseLlm {
+  lastCapturedRequest?: LlmRequest;
+
+  constructor() {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    this.lastCapturedRequest = llmRequest;
+    const rawResponse = new GenerateContentResponse();
+    rawResponse.candidates = [
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              text: `Cache reuse count=${llmRequest.cacheMetadata?.invocationsUsed ?? 0}, prefix=${llmRequest.contents[0]?.parts?.[0]?.text ?? 'none'}`,
+            },
+          ],
+        },
+        finishReason: FinishReason.STOP,
+      },
+    ];
+    yield createLlmResponse(rawResponse);
+  }
+
+  override async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    throw new Error('Live connection is not used by StaticCacheDemoLlm.');
+  }
+}
+
+async function runContextCachingAndStaticInstructionDemo(): Promise<void> {
+  process.stdout.write(
+    '\n=== 7. Context Caching & Static Instructions (CONTEXT_CACHE_REQUEST_PROCESSOR & staticInstruction) ===\n',
+  );
+  const demoLlm = new StaticCacheDemoLlm();
+  const cachedAgent = new LlmAgent({
+    name: 'staticCacheDemoAgent',
+    model: demoLlm,
+    staticInstruction: {
+      role: 'user',
+      parts: [
+        {text: 'Follow the attached handbook literally ({literalKey}).'},
+        {
+          fileData: {
+            fileUri: 'gs://example-bucket/handbook.pdf',
+            mimeType: 'application/pdf',
+          },
+        },
+      ],
+    },
+    instruction: 'Active customer tier: {customerTier}.',
+  });
+
+  const hasContextCacheProcessor = cachedAgent.requestProcessors.some(
+    isContextCacheRequestProcessor,
+  );
+  process.stdout.write(
+    `Has ContextCacheRequestProcessor: ${hasContextCacheProcessor} (singleton guard=${isContextCacheRequestProcessor(CONTEXT_CACHE_REQUEST_PROCESSOR)})\n`,
+  );
+
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const priorCache = createCacheMetadata({
+    cacheName:
+      'projects/example-project/locations/us-central1/cachedContents/handbook-cache',
+    expireTime: nowSeconds + 1800,
+    fingerprint: 'handbook-v1',
+    invocationsUsed: 1,
+    contentsCount: 2,
+    createdAt: nowSeconds - 60,
+  });
+
+  const session = createSession({
+    id: 'sess-static-cache-demo',
+    appName: 'flows-sample-app',
+    userId: 'user-1',
+    state: {literalKey: 'not-injected', customerTier: 'enterprise'},
+    events: [
+      createEvent({
+        invocationId: 'inv-previous',
+        author: cachedAgent.name,
+        cacheMetadata: priorCache,
+        usageMetadata: {promptTokenCount: 2048},
+      }),
+      createEvent({
+        invocationId: 'inv-current',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: 'Summarize the escalation rules.'}],
+        },
+      }),
+    ],
+  });
+
+  const ctx = new InvocationContext({
+    invocationId: 'inv-current',
+    agent: cachedAgent,
+    session,
+    contextCacheConfig: createContextCacheConfig({
+      cacheIntervals: 10,
+      ttlSeconds: 1800,
+      minTokens: 1024,
+    }),
+    pluginManager: new PluginManager(),
+  });
+
+  for await (const event of cachedAgent.runAsync(ctx)) {
+    process.stdout.write(`[${event.author}] ${stringifyContent(event)}\n`);
+  }
+
+  const req = demoLlm.lastCapturedRequest;
+  process.stdout.write(
+    `Cache config ttlSeconds=${req?.cacheConfig?.ttlSeconds}, cacheableContentsTokenCount=${req?.cacheableContentsTokenCount}, contentsCount=${req?.contents.length}\n`,
+  );
+}
+
 async function main(): Promise<void> {
   await runProcessorAndParallelToolsDemo();
   await runLiveStreamingToolsDemo();
@@ -865,6 +993,7 @@ async function main(): Promise<void> {
   await runSupportCfcDemo();
   await runStructuredToolsDemo();
   await runLiveAudioStorageDemo();
+  await runContextCachingAndStaticInstructionDemo();
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
