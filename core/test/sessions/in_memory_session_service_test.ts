@@ -5,12 +5,15 @@
  */
 
 import {
+  AlreadyExistsError,
   InMemorySessionService,
   Session,
   State,
   createEvent,
   createEventActions,
   mergeStates,
+  resetIdProvider,
+  setIdProvider,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {isInMemoryConnectionString} from '../../src/sessions/in_memory_session_service.js';
@@ -62,6 +65,106 @@ describe('InMemorySessionService', () => {
       });
 
       expect(session.id).toBe(sessionId);
+    });
+
+    it('rejects a duplicate sessionId and keeps the existing session and shared state', async () => {
+      const key = {appName: 'app', userId: 'user'};
+      const session = await service.createSession({
+        ...key,
+        sessionId: 's1',
+        state: {k: 1, 'app:a': 1, 'user:u': 1},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({invocationId: 'i1', author: 'user'}),
+      });
+
+      for (const sessionId of ['s1', ' s1 ']) {
+        await expect(
+          service.createSession({
+            ...key,
+            sessionId,
+            state: {k: 2, 'app:a': 2, 'user:u': 2},
+          }),
+        ).rejects.toThrow(
+          new AlreadyExistsError('Session with id s1 already exists.'),
+        );
+      }
+
+      const stored = await service.getSession({...key, sessionId: 's1'});
+      expect(stored!.events).toHaveLength(1);
+      expect(stored!.state).toEqual({k: 1, 'app:a': 1, 'user:u': 1});
+    });
+
+    it('rejects a generated id that is already taken', async () => {
+      setIdProvider(() => 'fixed');
+      try {
+        await service.createSession({appName: 'app', userId: 'user'});
+        await expect(
+          service.createSession({appName: 'app', userId: 'user'}),
+        ).rejects.toThrow(AlreadyExistsError);
+      } finally {
+        resetIdProvider();
+      }
+    });
+
+    it('allows the same sessionId under another user or app', async () => {
+      await service.createSession({
+        appName: 'app',
+        userId: 'u1',
+        sessionId: 's',
+      });
+      await service.createSession({
+        appName: 'app',
+        userId: 'u2',
+        sessionId: 's',
+      });
+      await service.createSession({
+        appName: 'app2',
+        userId: 'u1',
+        sessionId: 's',
+      });
+
+      for (const [appName, userId] of [
+        ['app', 'u1'],
+        ['app', 'u2'],
+        ['app2', 'u1'],
+      ]) {
+        expect(
+          await service.getSession({appName, userId, sessionId: 's'}),
+        ).toBeDefined();
+      }
+    });
+
+    it('generates an id for an empty or blank sessionId', async () => {
+      for (const sessionId of ['', '   ']) {
+        const session = await service.createSession({
+          appName: 'app',
+          userId: 'user',
+          sessionId,
+        });
+        expect(session.id.trim()).not.toBe('');
+      }
+    });
+
+    it('getOrCreateSession returns the existing session for a padded id', async () => {
+      const key = {appName: 'app', userId: 'user'};
+      const session = await service.createSession({
+        ...key,
+        sessionId: 's2',
+        state: {k: 2},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({invocationId: 'i2', author: 'user'}),
+      });
+
+      for (const sessionId of ['s2', ' s2 ']) {
+        const got = await service.getOrCreateSession({...key, sessionId});
+        expect(got.id).toBe('s2');
+        expect(got.events).toHaveLength(1);
+        expect(got.state).toEqual({k: 2});
+      }
     });
 
     it('merges existing app and user state into new session', async () => {
@@ -847,6 +950,27 @@ describe('InMemorySessionService', () => {
         sessionId: session.id,
       });
       expect(retrievedSession).toBeUndefined();
+    });
+
+    it('deletes a session addressed by a padded id', async () => {
+      await service.createSession({
+        appName: 'app',
+        userId: 'user',
+        sessionId: 's',
+      });
+      await service.deleteSession({
+        appName: 'app',
+        userId: 'user',
+        sessionId: ' s ',
+      });
+
+      expect(
+        await service.getSession({
+          appName: 'app',
+          userId: 'user',
+          sessionId: 's',
+        }),
+      ).toBeUndefined();
     });
 
     it('does nothing if session does not exist', async () => {
