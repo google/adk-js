@@ -525,6 +525,7 @@ export class AgentTool extends BaseTool {
     }
 
     let lastContent: Content | undefined;
+    let lastErrorMessage: string | undefined;
     for await (const event of new Aclosing(
       runner.runAsync({
         userId: session.userId,
@@ -551,13 +552,16 @@ export class AgentTool extends BaseTool {
         }
       }
 
+      if (event.errorMessage) {
+        lastErrorMessage = event.errorMessage;
+      }
       if (event.content?.parts?.length) {
         lastContent = event.content;
       }
     }
 
     if (!lastContent?.parts?.length) {
-      return '';
+      return lastErrorMessage ?? '';
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
@@ -567,6 +571,10 @@ export class AgentTool extends BaseTool {
       .map((part) => part.text)
       .filter((text) => text)
       .join('\n');
+
+    if (!mergedText && lastErrorMessage) {
+      return lastErrorMessage;
+    }
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
       return validateAndStripAgentOutput(this.agent, mergedText);
