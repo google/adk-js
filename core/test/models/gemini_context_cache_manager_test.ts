@@ -1185,6 +1185,54 @@ describe('GeminiContextCacheManager', () => {
     expect(mockCaches.create).not.toHaveBeenCalled();
   });
 
+  it('creates a cache when cacheableContentsTokenCount meets the exact minTokens boundary', async () => {
+    const strictConfig = createContextCacheConfig({minTokens: 2048});
+    const turn1 = createTestRequest({
+      cacheConfig: strictConfig,
+      contentsCount: 0,
+    });
+    const meta1 = await manager.handleContextCaching(turn1);
+
+    mockCaches.create.mockResolvedValue({
+      name: 'projects/test/locations/us-central1/cachedContents/exactBoundary',
+    });
+    const turn2 = createTestRequest({
+      cacheConfig: strictConfig,
+      cacheMetadata: meta1,
+      contentsCount: 0,
+    });
+    turn2.cacheableContentsTokenCount = 2048;
+
+    const meta2 = await manager.handleContextCaching(turn2);
+
+    expect(meta2?.cacheName).toBe(
+      'projects/test/locations/us-central1/cachedContents/exactBoundary',
+    );
+    expect(mockCaches.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips cache creation when cacheableContentsTokenCount is undefined on a fingerprint-only turn', async () => {
+    const strictConfig = createContextCacheConfig({minTokens: 2048});
+    const turn1 = createTestRequest({
+      cacheConfig: strictConfig,
+      contentsCount: 0,
+    });
+    const meta1 = await manager.handleContextCaching(turn1);
+
+    const turn2 = createTestRequest({
+      cacheConfig: strictConfig,
+      cacheMetadata: meta1,
+      contentsCount: 0,
+    });
+    turn2.cacheableContentsTokenCount = undefined;
+
+    const meta2 = await manager.handleContextCaching(turn2);
+
+    expect(meta2?.cacheName).toBeUndefined();
+    expect(meta2?.fingerprint).toBeDefined();
+    expect(mockCaches.create).not.toHaveBeenCalled();
+  });
+
   it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
     'skips cache creation when cacheableContentsTokenCount is non-finite (%s)',
     async (nonFiniteCount) => {

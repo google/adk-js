@@ -1,10 +1,11 @@
-# Models (`BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, and `LLMRegistry`)
+# Models (`BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, `LLMRegistry`, `Gemini`, and `Gemma`)
 
 A model in the Agent Development Kit (ADK) is a `BaseLlm` subclass that turns an `LlmRequest` into a stream of `LlmResponse` objects. An `LlmAgent` gets its model from the `model` option, as an instance or as a name that `LLMRegistry` resolves.
 
 All models extend `BaseLlm`. The package exports these implementations:
 
 - `Gemini` - Calls Gemini through the Gemini API or Vertex AI. It is registered by default, so a `gemini-…` or `model-optimizer-…` name (as well as Vertex AI endpoint and publisher model paths) resolves to it.
+- `Gemma` (`isGemma`, `GemmaParams`, `GemmaFunctionCallModel`) - A `Gemini` subclass for Gemma 3 models exposed through the Gemini API (`GoogleLLMVariant.GEMINI_API`). It is registered by default, so a `gemma-3…` name resolves to it.
 - `ApigeeLlm` - A `Gemini` subclass that reaches the provider through an Apigee proxy. It is registered by default, so an `apigee/…` name resolves to it.
 - `ChromeBuiltInLlm` - Calls Chrome's built-in on-device model through the Prompt API. It is registered by default, so a `chrome-on-device` or `chrome/…` name resolves to it.
 - `RoutedLlm` - Delegates each request to one of several models that a router function selects. You create it directly; it has no name pattern.
@@ -68,7 +69,7 @@ export const rootAgent = new LlmAgent({
 
 `LlmRequest` is a plain object. `appendInstructions(llmRequest, instructions)` accepts either `readonly string[]` or a multimodal `Content` object, initializes `llmRequest.config` only when something is appended, and returns `Content[]` (an empty array or a `Content` with no text, `inlineData`, or `fileData` parts is a no-op that leaves `config` untouched). String arrays are joined with a blank line (`\n\n`) and appended to `config.systemInstruction`. For a `Content` object, non-empty `text` parts are extracted into `config.systemInstruction`, while `inlineData` and `fileData` parts are replaced with placeholder reference strings and appended to `llmRequest.contents` as user `Content` entries (which are also returned). `LlmRequest` also carries `liveConnectConfig` for bidirectional live settings such as `sessionResumption`, plus optional `cacheConfig` (`ContextCacheConfig`), `cacheMetadata` (`CacheMetadata`), and `cacheableContentsTokenCount` for Gemini context caching.
 
-`LlmResponse` is a plain object too. A model sets `partial: true` on a streamed chunk, `turnComplete: true` at the end of a turn, and `errorCode` and `errorMessage` when the model returns no content. `createLlmResponse(response)` makes an `LlmResponse` from a `GenerateContentResponse` of the `@google/genai` SDK. It copies the first candidate—including `avgLogprobs` and `logprobsResult` when present—or sets the error fields (while preserving any candidate logprobs) when there is no candidate content. When `Gemini` streams, the final aggregated response carries `errorCode` and `errorMessage` only when the finish reason is not `STOP`, accumulates `logprobsResult` across chunks, and computes a token-weighted `avgLogprobs` when `chosenCandidates` counts are present (falling back to the last chunk's value otherwise). `LlmResponse` also exposes `cacheMetadata` when Gemini context caching is active. In the default `LlmAgent` flow, final streaming responses that carry only `cacheMetadata` or logprobs (with no `content`, error, or `usageMetadata`) are skipped and not saved to the session; those metadata-only responses reach callers that invoke `Gemini.generateContentAsync` directly.
+`LlmResponse` is a plain object too. A model sets `partial: true` on a streamed chunk, `turnComplete: true` at the end of a turn, and `errorCode` and `errorMessage` when the model returns no content. `createLlmResponse(response)` makes an `LlmResponse` from a `GenerateContentResponse` of the `@google/genai` SDK. It copies the first candidate—including `citationMetadata`, `avgLogprobs`, and `logprobsResult` when present—or sets the error fields (while preserving any candidate `citationMetadata` and logprobs) when there is no candidate content. When `Gemini` streams, the final aggregated response carries `errorCode` and `errorMessage` only when the finish reason is not `STOP`, preserves `citationMetadata`, accumulates `logprobsResult` across chunks, and computes a token-weighted `avgLogprobs` when `chosenCandidates` counts are present (falling back to the last chunk's value otherwise). `LlmResponse` also exposes `cacheMetadata` when Gemini context caching is active. In the default `LlmAgent` flow, final streaming responses that carry only `citationMetadata` or logprobs (with no `content`, error, `interrupted`, `usageMetadata`, or `cacheMetadata`) are skipped and not saved to the session, while `usageMetadata`-only and `cacheMetadata`-only reports are kept; all metadata-only responses reach callers that invoke `Gemini.generateContentAsync` directly.
 
 On live connections, an `LlmResponse` can also carry `liveSessionResumptionUpdate` and `goAway`.
 
@@ -108,6 +109,19 @@ Pass a `GeminiParams` object to `new Gemini(...)` when you need custom credentia
 | `retryOptions`       | `HttpRetryOptions`       | `undefined`          | Retry settings forwarded to the underlying `@google/genai` client `httpOptions`.                 |
 | `useInteractionsApi` | `boolean`                | `false`              | Sends requests through the stateful Interactions API instead of `generateContent`.               |
 
+### Gemma options
+
+`Gemma` adapts Gemma 3 models on the Gemini API by moving `systemInstruction` and `config.tools` function declarations into user prompt text, converting `functionCall` and `functionResponse` history parts to text, and parsing inline JSON (`GemmaFunctionCallModel`) from completed responses back into `functionCall` parts. Pass a `GemmaParams` object to `new Gemma(...)` when configuring options directly:
+
+| Option         | Type                     | Default            | Description                                                                                      |
+| :------------- | :----------------------- | :----------------- | :----------------------------------------------------------------------------------------------- |
+| `model`        | `string`                 | `'gemma-3-27b-it'` | The Gemma 3 model ID (must start with `'gemma-'`).                                               |
+| `apiKey`       | `string`                 | `undefined`        | The Gemini API key; falls back to `GOOGLE_GENAI_API_KEY`, `GOOGLE_API_KEY`, or `GEMINI_API_KEY`. |
+| `headers`      | `Record<string, string>` | `undefined`        | Additional HTTP headers merged with the ADK tracking headers.                                    |
+| `retryOptions` | `HttpRetryOptions`       | `undefined`        | Retry settings forwarded to the underlying `@google/genai` client `httpOptions`.                 |
+
+Vertex AI is not supported for `Gemma`; `apiBackend` always resolves to `GoogleLLMVariant.GEMINI_API` even if Vertex AI environment variables are set. Use `isGemma(model)` to detect `Gemma` instances across package copies.
+
 ### Streaming with Gemini
 
 With streaming on, `Gemini` yields each text chunk as a partial response, and then yields one merged response that holds all of the text of the turn. When a chunk starts with inline data, such as audio, `Gemini` yields it as it arrives and keeps the text before it buffered, instead of yielding that text as a separate merged response first. Text that comes before and after the audio is still in the merged response at the end of the turn. A chunk that starts with text and also carries inline data still flushes the buffered text first.
@@ -122,7 +136,7 @@ When the model is interrupted, the connection yields the text it has so far, and
 
 ## Related samples
 
-- [samples/models/](../../../samples/models/README.md) - A `BaseAgent` that builds an `LlmRequest`, calls `appendInstructions` with both string arrays and multimodal `Content`, creates a custom `BaseLlm` with `LLMRegistry.newLlm`, and converts its response (including `avgLogprobs` and `logprobsResult`) with `createLlmResponse`, with no API key.
+- [samples/models/](../../../samples/models/README.md) - A `BaseAgent` that builds an `LlmRequest`, calls `appendInstructions` with both string arrays and multimodal `Content`, creates a custom `BaseLlm` with `LLMRegistry.newLlm`, and converts its response (including `citationMetadata`, `avgLogprobs`, and `logprobsResult`) with `createLlmResponse`, with no API key (or runs `Gemma` via `ADK_SAMPLE_MODEL=gemma-3-27b-it`).
 
 ## Related guides
 

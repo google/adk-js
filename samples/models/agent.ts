@@ -5,14 +5,15 @@
  */
 
 /**
- * Models (`BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, and `LLMRegistry`)
+ * Models (`BaseLlm`, `LlmRequest`, `LlmResponse`, `CacheMetadata`, `GeminiContextCacheManager`, `LLMRegistry`, `Gemini`, and `Gemma`)
  * ../../docs/guides/models/index.md
  *
  * A `BaseAgent` that drives a model directly, without `LlmAgent`. For each
  * user message it builds an `LlmRequest`, adds string and multimodal `Content`
  * system instructions with `appendInstructions`, creates the model with
- * `LLMRegistry.newLlm`, and turns each `LlmResponse` (including `avgLogprobs`
- * and `logprobsResult`) into an event with `createEvent`.
+ * `LLMRegistry.newLlm`, and turns each `LlmResponse` (including
+ * `citationMetadata`, `avgLogprobs`, and `logprobsResult`) into an event with
+ * `createEvent`.
  *
  * The default model, `EchoLlm`, answers without a network call. It builds a
  * `GenerateContentResponse` that repeats the last user message, and converts
@@ -28,9 +29,10 @@
  * Try "Hello models".
  *
  * Set ADK_SAMPLE_MODEL to use another registered model instead, for example
- * ADK_SAMPLE_MODEL=gemini-flash-latest. That REQUIRES an API key. Set
- * GEMINI_API_KEY, then:
+ * ADK_SAMPLE_MODEL=gemini-flash-latest or ADK_SAMPLE_MODEL=gemma-3-27b-it.
+ * Those REQUIRE an API key. Set GEMINI_API_KEY, then:
  *   ADK_SAMPLE_MODEL=gemini-flash-latest npm run sample -- samples/models/agent.ts
+ *   ADK_SAMPLE_MODEL=gemma-3-27b-it npm run sample -- samples/models/agent.ts
  */
 
 import {
@@ -61,6 +63,15 @@ class EchoLlm extends BaseLlm {
       {
         content: {role: 'model', parts: [{text: reply}]},
         finishReason: FinishReason.STOP,
+        citationMetadata: {
+          citations: [
+            {
+              startIndex: 0,
+              endIndex: reply.length,
+              uri: 'https://google.github.io/adk-docs/',
+            },
+          ],
+        },
         avgLogprobs: -0.1,
         logprobsResult: {
           chosenCandidates: [{token: reply, logProbability: -0.1, tokenId: 1}],
