@@ -259,6 +259,16 @@ export function getFunctionResponses(event: Event): FunctionResponse[] {
 }
 
 /**
+ * Returns whether `event` is a user-authored event without content parts, such
+ * as a `stateDelta`-only resume marker.
+ *
+ * @internal
+ */
+export function isContentlessUserEvent(event: Event): boolean {
+  return event.author === 'user' && !event.content?.parts?.length;
+}
+
+/**
  * Returns whether the event has a trailing code execution result.
  */
 export function hasTrailingCodeExecutionResult(event: Event): boolean {

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {CompactedEvent, createEvent} from '@google/adk';
+import {CompactedEvent, createEvent, createEventActions} from '@google/adk';
 import {Content, Language, Outcome, Part} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {
@@ -1122,6 +1122,33 @@ describe('getContents', () => {
         ]);
       },
     );
+
+    it('should skip trailing contentless stateDelta user events without truncating the turn', () => {
+      const e0 = createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'start task'}]},
+      });
+      const e1 = createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-1', name: 'toolOne', args: {}}}],
+        },
+      });
+      const e2 = createEvent({
+        author: 'user',
+        actions: createEventActions({stateDelta: {checkpoint: 1}}),
+      });
+
+      const contents = getCurrentTurnContents([e0, e1, e2], 'myAgent');
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'start task'}]},
+        {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-1', name: 'toolOne', args: {}}}],
+        },
+      ]);
+    });
   });
 
   it('should handle media parts in convertForeignEvent', () => {

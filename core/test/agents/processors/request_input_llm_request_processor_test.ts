@@ -16,6 +16,7 @@ import {
   REQUEST_INPUT_FUNCTION_CALL_NAME,
   SecurityPlugin,
   createEvent,
+  createEventActions,
   createSession,
   internalStateKey,
   node,
@@ -161,6 +162,26 @@ describe('RequestInputLlmRequestProcessor provenance', () => {
         invocationId: 'inv-1',
         author: 'user',
         content: {role: 'user', parts: [{text: 'Pacific'}]},
+      }),
+    ]);
+
+    expect(runs).toEqual([{topic: 'kelp'}]);
+  });
+
+  it('answers a genuine interrupt by plain text even when a contentless stateDelta user event trails it', async () => {
+    const {tool, runs} = makeNodeTool();
+
+    await run(tool, [
+      ...pausedNodeToolEvents(AGENT_NAME),
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Pacific'}]},
+      }),
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        actions: createEventActions({stateDelta: {audit: true}}),
       }),
     ]);
 

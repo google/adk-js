@@ -715,7 +715,7 @@ describe('Resumable LlmAgent', () => {
     expect(Object.hasOwn(ctx.agentStates, 'toString')).toBe(false);
   });
 
-  it('throws when active agent state encounters an unmatched user message', async () => {
+  it('throws when active agent state encounters an unmatched user function response', async () => {
     const rootAgent = new LlmAgent({
       name: 'rootAgent',
       model: new ScriptedLlm(['unreachable']),
@@ -730,7 +730,18 @@ describe('Resumable LlmAgent', () => {
           createEvent({
             invocationId: 'inv-unmatched-user',
             author: 'user',
-            content: {role: 'user', parts: [{text: 'plain user input'}]},
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'unmatched-call-1',
+                    name: 'missingTool',
+                    response: {},
+                  },
+                },
+              ],
+            },
           }),
         ],
       }),
@@ -742,6 +753,74 @@ describe('Resumable LlmAgent', () => {
     await expect(resumeAndCollect(rootAgent, ctx)).rejects.toThrow(
       'No agent to transfer to for resuming agent from function response rootAgent',
     );
+  });
+
+  it('falls through to transfer-history scan when active agent state sees plain-text user input or contentless stateDelta events', async () => {
+    const subAgent = new LlmAgent({
+      name: 'subAgent',
+      model: new ScriptedLlm(['subAgent handled plain reply']),
+    });
+    const rootAgent = new LlmAgent({
+      name: 'rootAgent',
+      model: new ScriptedLlm(['rootAgent handled plain reply']),
+      subAgents: [subAgent],
+    });
+
+    const singleAgentCtx = await createResumableInvocationContext(
+      rootAgent,
+      [
+        createEvent({
+          invocationId: 'inv-plain-root',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'plain user input'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-plain-root',
+          author: 'user',
+          actions: createEventActions({stateDelta: {marker: 'kept'}}),
+        }),
+      ],
+      'inv-plain-root',
+    );
+    singleAgentCtx.agentStates[rootAgent.name] = createBaseAgentState();
+
+    const singleEvents = await resumeAndCollect(rootAgent, singleAgentCtx);
+    expect(simplifyEvents(singleEvents)).toEqual([
+      {author: 'rootAgent', text: 'rootAgent handled plain reply'},
+      {author: 'rootAgent', endOfAgent: true},
+    ]);
+
+    const delegatedCtx = await createResumableInvocationContext(
+      rootAgent,
+      [
+        createEvent({
+          invocationId: 'inv-plain-delegated',
+          author: 'rootAgent',
+          content: {role: 'model', parts: [transferResponsePart()]},
+          actions: createEventActions({transferToAgent: 'subAgent'}),
+        }),
+        createEvent({
+          invocationId: 'inv-plain-delegated',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'yes'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-plain-delegated',
+          author: 'user',
+          actions: createEventActions({stateDelta: {audit: true}}),
+        }),
+      ],
+      'inv-plain-delegated',
+    );
+    delegatedCtx.agentStates[rootAgent.name] = createBaseAgentState();
+    delegatedCtx.agentStates[subAgent.name] = createBaseAgentState();
+
+    const delegatedEvents = await resumeAndCollect(rootAgent, delegatedCtx);
+    expect(simplifyEvents(delegatedEvents)).toEqual([
+      {author: 'subAgent', text: 'subAgent handled plain reply'},
+      {author: 'subAgent', endOfAgent: true},
+      {author: 'rootAgent', endOfAgent: true},
+    ]);
   });
 
   it('omits endOfAgent when exiting early while one of the last two events has an unresolved long-running tool call', async () => {
@@ -3738,6 +3817,86 @@ describe('Resumable LlmAgent', () => {
         {author: 'rootAgent', endOfAgent: true},
       ]);
       expect(turn2Ctx.endOfAgents[rootAgent.name]).toBe(true);
+    });
+
+    it('replays unexecuted non-long-running calls when a contentless stateDelta user event trails the LRO response', async () => {
+      const fastSpy = vi.fn(async () => ({fastResult: 'recovered'}));
+      const lroSpy = vi.fn(async () => ({status: 'pending'}));
+      const fastTool = new FunctionTool({
+        name: 'fastTool',
+        description: 'Fast synchronous tool.',
+        execute: fastSpy,
+      });
+      const lroTool = new FunctionTool({
+        name: 'lroTool',
+        description: 'Long-running tool.',
+        isLongRunning: true,
+        execute: lroSpy,
+      });
+
+      const llm = new ScriptedLlm(['completed after trailing stateDelta']);
+      const rootAgent = new LlmAgent({
+        name: 'rootAgent',
+        model: llm,
+        tools: [fastTool, lroTool],
+      });
+      const ctx = await createResumableInvocationContext(
+        rootAgent,
+        [
+          createEvent({
+            invocationId: 'inv-crash-state-delta',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'run fast and lro'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-crash-state-delta',
+            author: 'rootAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'fast-1', name: 'fastTool', args: {}}},
+                {functionCall: {id: 'lro-1', name: 'lroTool', args: {}}},
+              ],
+            },
+            longRunningToolIds: ['lro-1'],
+          }),
+          createEvent({
+            invocationId: 'inv-crash-state-delta',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'lro-1',
+                    name: 'lroTool',
+                    response: {status: 'done'},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            invocationId: 'inv-crash-state-delta',
+            author: 'user',
+            actions: createEventActions({stateDelta: {resumedNote: 'ok'}}),
+          }),
+        ],
+        'inv-crash-state-delta',
+      );
+      ctx.agentStates[rootAgent.name] = createBaseAgentState();
+
+      const resumedEvents = await resumeAndCollect(rootAgent, ctx);
+      expect(fastSpy).toHaveBeenCalledTimes(1);
+      expect(lroSpy).not.toHaveBeenCalled();
+      expect(simplifyEvents(resumedEvents)).toEqual([
+        {author: 'rootAgent', functionResponseName: 'fastTool'},
+        {
+          author: 'rootAgent',
+          text: 'completed after trailing stateDelta',
+        },
+        {author: 'rootAgent', endOfAgent: true},
+      ]);
     });
   });
 });

@@ -10,6 +10,7 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  isContentlessUserEvent,
 } from '../../events/event.js';
 import type {BaseTool} from '../../tools/base_tool.js';
 import {ResumeInputs} from '../../tools/resume_inputs.js';
@@ -160,7 +161,7 @@ function collectResumeInputs(events: Event[]): Record<string, unknown> {
   let isCurrentTurn = true;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.author !== 'user') {
+    if (event.author !== 'user' || isContentlessUserEvent(event)) {
       continue;
     }
     const structured: Record<string, unknown> = Object.create(null);
@@ -192,7 +193,9 @@ function collectResumeInputs(events: Event[]): Record<string, unknown> {
   if (pending.size === 0) {
     return Object.create(null);
   }
-  const lastUser = [...events].reverse().find((e) => e.author === 'user');
+  const lastUser = [...events]
+    .reverse()
+    .find((e) => e.author === 'user' && !isContentlessUserEvent(e));
   const parts = lastUser?.content?.parts ?? [];
   const isPlainText =
     parts.length > 0 && parts.every((p) => typeof p.text === 'string');

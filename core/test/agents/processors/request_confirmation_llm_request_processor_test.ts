@@ -887,6 +887,21 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
     expect(decisions['call-1']?.confirmed).toBe(true);
   });
 
+  it('resumes the pinned call even when a contentless stateDelta user event trails a structured approval', async () => {
+    await run([
+      ...pausedCallEvents(),
+      approvalEvent(['gate-1']),
+      createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        actions: createEventActions({stateDelta: {approvedNote: 'ok'}}),
+      }),
+    ]);
+
+    expect(resumedCalls).toEqual([wireTransferCall]);
+    expect(decisions['call-1']?.confirmed).toBe(true);
+  });
+
   it('spends an approval once, so a replay does not run the tool again', async () => {
     await run([
       ...pausedCallEvents(),
@@ -1379,6 +1394,30 @@ describe('RequestConfirmationLlmRequestProcessor approval lifecycle', () => {
       );
 
       expect(resumedCalls).toEqual([]);
+    });
+
+    it('skips trailing or intervening contentless stateDelta user events when resolving plain-text confirmation', async () => {
+      const stateDeltaUserEvent = createEvent({
+        invocationId: 'test-invocation',
+        author: 'user',
+        actions: createEventActions({stateDelta: {audit: 'checked'}}),
+      });
+
+      await run(
+        [...pausedCallEvents(), userTextEvent('yes'), stateDeltaUserEvent],
+        {plainText: true},
+      );
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(true);
+
+      resumedCalls = [];
+      decisions = {};
+      await run(
+        [...pausedCallEvents(), stateDeltaUserEvent, userTextEvent('yes')],
+        {plainText: true},
+      );
+      expect(resumedCalls).toEqual([wireTransferCall]);
+      expect(decisions['call-1'].confirmed).toBe(true);
     });
 
     it('skips a gate an earlier turn already answered', async () => {

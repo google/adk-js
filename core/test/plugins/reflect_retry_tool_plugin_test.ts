@@ -1842,8 +1842,10 @@ describe('ReflectAndRetryToolPlugin extended behavior', () => {
         expect(failingCalls).toBe(2);
         const turn2InvId = turn2Events[0]?.invocationId ?? '';
         expect(turn2InvId.length).toBeGreaterThan(0);
-        expect(turn2InvId).not.toBe(turn1InvId);
-        // Turn 2 received a fresh retry budget and finished cleanly.
+        // Answering waitForApproval infers and reuses turn1InvId, while Turn 1's
+        // afterRunCallback already cleared that scope, so Turn 2 receives a
+        // fresh retry budget and finishes cleanly.
+        expect(turn2InvId).toBe(turn1InvId);
         const turn2ContentEvents = turn2Events.filter(
           (event) => event.content !== undefined,
         );
@@ -1852,24 +1854,15 @@ describe('ReflectAndRetryToolPlugin extended behavior', () => {
             ?.text,
         ).toBe('all done');
 
-        // Neither turn's invocation scope remains in the tracker after completion.
-        const probeTurn1 = await plugin.onToolErrorCallback({
-          tool: failingTool,
-          toolArgs: {},
-          toolContext: createRealContext({invocationId: turn1InvId})
-            .toolContext,
-          error: new Error('probe-1'),
-        });
-        expect(probeTurn1?.['retry_count']).toBe(1);
-
-        const probeTurn2 = await plugin.onToolErrorCallback({
+        // The shared invocation scope does not remain in the tracker after completion.
+        const probeAfterCompletion = await plugin.onToolErrorCallback({
           tool: failingTool,
           toolArgs: {},
           toolContext: createRealContext({invocationId: turn2InvId})
             .toolContext,
-          error: new Error('probe-2'),
+          error: new Error('probe-after-completion'),
         });
-        expect(probeTurn2?.['retry_count']).toBe(1);
+        expect(probeAfterCompletion?.['retry_count']).toBe(1);
       }
 
       await runPauseThenAnswerScenario({isResumable: true});
