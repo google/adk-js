@@ -11,13 +11,18 @@ import {
   RequestContext,
 } from '@a2a-js/sdk/server';
 import {RunConfig} from '../agents/run_config.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {Event as AdkEvent} from '../events/event.js';
 import {isRunner, Runner, RunnerConfig} from '../runner/runner.js';
-import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {
+  assertAllowedContentFileUris,
+  denyAllFileUris,
+  type FileUriPolicy,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {
   createTask,
@@ -99,16 +104,34 @@ export interface AgentExecutorConfig {
    * values for outgoing artifact and paused-task status updates.
    */
   genAIPartConverter?: GenAIPartToA2APartConverter;
+  /**
+   * Policy controlling which caller-supplied `fileData.fileUri` values (from
+   * incoming A2A `FilePart` URIs, `DataPart` function responses, or a custom
+   * `a2aPartConverter`) may be forwarded to the runner. Defaults to
+   * {@link denyAllFileUris}.
+   */
+  fileUriPolicy?: FileUriPolicy;
 }
 
 /**
  * AgentExecutor invokes an ADK agent and translates session events to A2A events.
  */
 export class A2AAgentExecutor implements AgentExecutor {
+  private readonly fileUriPolicy: FileUriPolicy;
   private runnerPromise?: Promise<Runner>;
   private warnedUnauthenticatedUserName = false;
 
-  constructor(private readonly config: AgentExecutorConfig) {}
+  constructor(private readonly config: AgentExecutorConfig) {
+    if (
+      config.fileUriPolicy !== undefined &&
+      typeof config.fileUriPolicy !== 'function'
+    ) {
+      throw new TypeError(
+        'A2AAgentExecutor: fileUriPolicy must be a function.',
+      );
+    }
+    this.fileUriPolicy = config.fileUriPolicy ?? denyAllFileUris;
+  }
 
   async execute(
     ctx: RequestContext,
@@ -124,12 +147,19 @@ export class A2AAgentExecutor implements AgentExecutor {
     );
     const sessionId = ctx.contextId;
     const adkRunner = await this.resolveRunner();
-    const session = await getAdkSession(
+    const existingSession = await adkRunner.sessionService.getSession({
+      appName: adkRunner.appName,
       userId,
       sessionId,
-      adkRunner.sessionService,
-      adkRunner.appName,
-    );
+    });
+    let session: Session = existingSession ?? {
+      id: sessionId,
+      appName: adkRunner.appName,
+      userId,
+      state: {},
+      events: [],
+      lastUpdateTime: 0,
+    };
     const a2aMetadata = getA2aRequestMetadata(ctx);
     const executorContext = createExecutorContext({
       session,
@@ -140,6 +170,7 @@ export class A2AAgentExecutor implements AgentExecutor {
       requestContext: ctx,
       a2aMetadata,
     });
+    let taskPublished = Boolean(ctx.task);
 
     try {
       const genAIUserMessage = toGenAIContent(
@@ -147,6 +178,43 @@ export class A2AAgentExecutor implements AgentExecutor {
         this.config.a2aPartConverter,
       );
       executorContext.userContent = genAIUserMessage;
+
+      await assertAllowedContentFileUris(genAIUserMessage, this.fileUriPolicy, {
+        source: 'a2a',
+        appName: adkRunner.appName,
+        userId,
+        sessionId,
+      });
+
+      if (!existingSession) {
+        try {
+          session = await adkRunner.sessionService.createSession({
+            appName: adkRunner.appName,
+            userId,
+            sessionId,
+          });
+        } catch (createError: unknown) {
+          let racedSession: Session | undefined;
+          try {
+            racedSession = await adkRunner.sessionService.getSession({
+              appName: adkRunner.appName,
+              userId,
+              sessionId,
+            });
+          } catch {
+            throw createError;
+          }
+          if (!racedSession) {
+            throw createError;
+          }
+          session = racedSession;
+        }
+        executorContext.appName = session.appName;
+        executorContext.userId = session.userId;
+        executorContext.sessionId = session.id;
+        executorContext.readonlyState = session.state;
+        executorContext.events = session.events;
+      }
 
       if (this.config.beforeExecuteCallback) {
         await this.config.beforeExecuteCallback(ctx, a2aMetadata);
@@ -183,6 +251,7 @@ export class A2AAgentExecutor implements AgentExecutor {
             metadata: getA2ASessionMetadata(executorContext),
           }),
         );
+        taskPublished = true;
       }
 
       eventBus.publish(
@@ -240,6 +309,18 @@ export class A2AAgentExecutor implements AgentExecutor {
       });
     } catch (e: unknown) {
       const error = e instanceof Error ? e : new Error(getErrorMessage(e));
+
+      if (e instanceof InputValidationError && !taskPublished) {
+        eventBus.publish(
+          createTask({
+            taskId: ctx.taskId,
+            contextId: ctx.contextId,
+            message: a2aUserMessage,
+            metadata: getA2ASessionMetadata(executorContext),
+          }),
+        );
+        taskPublished = true;
+      }
 
       await this.publishFinalTaskStatus({
         executorContext,
@@ -384,31 +465,6 @@ export function resolveA2aUserId(
   }
 
   return `A2A_USER_${ctx.contextId}`;
-}
-
-/**
- * Gets or creates new ADK session.
- */
-async function getAdkSession(
-  userId: string,
-  sessionId: string,
-  sessionService: BaseSessionService,
-  appName: string,
-): Promise<Session> {
-  const session = await sessionService.getSession({
-    appName,
-    userId,
-    sessionId,
-  });
-  if (session) {
-    return session;
-  }
-
-  return sessionService.createSession({
-    appName,
-    userId,
-    sessionId,
-  });
 }
 
 /**

@@ -20,10 +20,12 @@ import {
   A2AAgentExecutor,
   type A2APartToGenAIPartConverter,
   Event as AdkEvent,
+  allowFileUriPrefixes,
   BaseSessionService,
   createEvent,
   createEventActions,
   createSession,
+  type FileUriPolicy,
   type GenAIPartToA2APartConverter,
   Runner,
   RunnerConfig,
@@ -1356,6 +1358,414 @@ describe('A2AAgentExecutor', () => {
           },
         },
         metadata: EXPECTED_SESSION_METADATA,
+      });
+    });
+  });
+
+  describe('fileUriPolicy enforcement', () => {
+    it('throws TypeError when fileUriPolicy is not a function', () => {
+      expect(
+        () =>
+          new A2AAgentExecutor({
+            runner: {
+              appName: 'test-app',
+              sessionService: mockSessionService,
+            } as unknown as RunnerConfig,
+            fileUriPolicy: 'invalid' as unknown as FileUriPolicy,
+          }),
+      ).toThrow(TypeError);
+    });
+
+    it('rejects incoming A2A FilePart file.uri by default without creating a session or running the agent', async () => {
+      mockSessionService.getSession.mockResolvedValue(undefined);
+      const runAsyncSpy = vi.fn();
+      vi.mocked(Runner).mockImplementationOnce(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: runAsyncSpy,
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          sessionService: mockSessionService,
+        } as unknown as RunnerConfig,
+      });
+      const ctx = createRequestContext({
+        contextId: 'ctx-file-uri',
+        taskId: 'task-file-uri',
+        userMessage: {
+          role: 'user',
+          parts: [
+            {
+              kind: 'file',
+              file: {
+                uri: 'gs://victim-bucket/secret.csv',
+                mimeType: 'text/csv',
+              },
+            },
+          ],
+        },
+      });
+
+      await executor.execute(ctx, mockEventBus);
+
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+      expect(runAsyncSpy).not.toHaveBeenCalled();
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(2);
+      expect(mockEventBus.publish.mock.calls[0][0]).toMatchObject({
+        kind: 'task',
+        id: 'task-file-uri',
+        contextId: 'ctx-file-uri',
+      });
+      expect(mockEventBus.publish.mock.calls[1][0]).toMatchObject({
+        kind: 'status-update',
+        final: true,
+        status: {
+          state: 'failed',
+          message: {
+            parts: [
+              {
+                kind: 'text',
+                text: expect.stringContaining(
+                  'Caller-supplied fileData.fileUri is not allowed by server policy.',
+                ),
+              },
+            ],
+          },
+        },
+      });
+    });
+
+    it('rejects incoming DataPart FUNCTION_RESPONSE with nested fileData.fileUri without creating a session', async () => {
+      mockSessionService.getSession.mockResolvedValue(undefined);
+      const runAsyncSpy = vi.fn();
+      vi.mocked(Runner).mockImplementationOnce(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: runAsyncSpy,
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          sessionService: mockSessionService,
+        } as unknown as RunnerConfig,
+      });
+      const ctx = createRequestContext({
+        contextId: 'ctx-fn-resp',
+        taskId: 'task-fn-resp',
+        userMessage: {
+          role: 'user',
+          parts: [
+            {
+              kind: 'data',
+              metadata: {adk_type: 'function_response'},
+              data: {
+                name: 'fetchFile',
+                response: {ok: true},
+                parts: [
+                  {
+                    fileData: {
+                      fileUri: 'gs://victim-bucket/nested.pdf',
+                      mimeType: 'application/pdf',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+
+      await executor.execute(ctx, mockEventBus);
+
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+      expect(runAsyncSpy).not.toHaveBeenCalled();
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(2);
+      expect(mockEventBus.publish.mock.calls[1][0]).toMatchObject({
+        kind: 'status-update',
+        final: true,
+        status: {state: 'failed'},
+      });
+    });
+
+    it('passes a2a context to custom fileUriPolicy and allows matching URIs', async () => {
+      const createdSession = createSession({
+        id: 'ctx-allowed',
+        userId: 'alice',
+        appName: 'test-app',
+      });
+      mockSessionService.getSession.mockResolvedValue(undefined);
+      mockSessionService.createSession.mockResolvedValue(createdSession);
+      const runAsyncSpy = vi.fn(async function* () {
+        yield createEvent({
+          author: 'model',
+          content: {role: 'model', parts: [{text: 'done'}]},
+          actions: createEventActions(),
+        });
+      });
+      vi.mocked(Runner).mockImplementationOnce(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: runAsyncSpy,
+        } as unknown as Runner;
+      });
+
+      const prefixPolicy = allowFileUriPrefixes([
+        'gs://allowed-bucket/uploads/',
+      ]);
+      const policySpy = vi.fn((uri, context) => prefixPolicy(uri, context));
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          sessionService: mockSessionService,
+        } as unknown as RunnerConfig,
+        fileUriPolicy: policySpy,
+      });
+
+      const ctx = createRequestContext({
+        contextId: 'ctx-allowed',
+        taskId: 'task-allowed',
+        context: new ServerCallContext(undefined, {
+          isAuthenticated: true,
+          userName: 'alice',
+        } as User),
+        userMessage: {
+          role: 'user',
+          parts: [
+            {
+              kind: 'file',
+              file: {
+                uri: 'gs://allowed-bucket/uploads/report.csv',
+                mimeType: 'text/csv',
+              },
+            },
+          ],
+        },
+      });
+
+      await executor.execute(ctx, mockEventBus);
+
+      expect(policySpy).toHaveBeenCalledWith(
+        'gs://allowed-bucket/uploads/report.csv',
+        {
+          source: 'a2a',
+          appName: 'test-app',
+          userId: 'alice',
+          sessionId: 'ctx-allowed',
+          mimeType: 'text/csv',
+        },
+      );
+      expect(mockSessionService.createSession).toHaveBeenCalledTimes(1);
+      expect(runAsyncSpy).toHaveBeenCalledTimes(1);
+      const lastEvent = mockEventBus.publish.mock.calls.at(
+        -1,
+      )?.[0] as TaskStatusUpdateEvent;
+      expect(lastEvent.status.state).toBe('completed');
+    });
+
+    it('updates executorContext session metadata from deferred createSession output', async () => {
+      const normalizedSession = createSession({
+        id: 'normalized-session-id',
+        userId: 'normalized-user',
+        appName: 'normalized-app',
+      });
+      mockSessionService.getSession.mockResolvedValue(undefined);
+      mockSessionService.createSession.mockResolvedValue(normalizedSession);
+      const runAsyncSpy = vi.fn(async function* () {
+        yield createEvent({
+          author: 'model',
+          content: {role: 'model', parts: [{text: 'done'}]},
+          actions: createEventActions(),
+        });
+      });
+      vi.mocked(Runner).mockImplementationOnce(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: runAsyncSpy,
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          sessionService: mockSessionService,
+        } as unknown as RunnerConfig,
+      });
+
+      await executor.execute(
+        createRequestContext({
+          contextId: '  raw-ctx  ',
+          taskId: 'task-normalized',
+        }),
+        mockEventBus,
+      );
+
+      expect(mockEventBus.publish.mock.calls[0][0]).toMatchObject({
+        kind: 'task',
+        metadata: {
+          adk_app_name: 'normalized-app',
+          adk_user_id: 'normalized-user',
+          adk_session_id: 'normalized-session-id',
+        },
+      });
+    });
+
+    it('falls back to getSession when concurrent first requests race on deferred createSession', async () => {
+      const createdSession = createSession({
+        id: 'ctx-race',
+        userId: 'A2A_USER_ctx-race',
+        appName: 'test-app',
+      });
+      let releasePolicies: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        releasePolicies = resolve;
+      });
+      let sessionCreated = false;
+      mockSessionService.getSession.mockImplementation(async () =>
+        sessionCreated ? createdSession : undefined,
+      );
+      mockSessionService.createSession.mockImplementation(async () => {
+        if (sessionCreated) {
+          throw new Error('Session with id ctx-race already exists.');
+        }
+        sessionCreated = true;
+        return createdSession;
+      });
+      const runAsyncSpy = vi.fn(async function* () {
+        yield createEvent({
+          author: 'model',
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          actions: createEventActions(),
+        });
+      });
+      vi.mocked(Runner).mockImplementationOnce(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: runAsyncSpy,
+        } as unknown as Runner;
+      });
+
+      let policyCount = 0;
+      let bothPoliciesStarted: () => void = () => {};
+      const bothStartedPromise = new Promise<void>((resolve) => {
+        bothPoliciesStarted = resolve;
+      });
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          sessionService: mockSessionService,
+        } as unknown as RunnerConfig,
+        fileUriPolicy: async () => {
+          policyCount++;
+          if (policyCount === 2) {
+            bothPoliciesStarted();
+          }
+          await gate;
+          return true;
+        },
+      });
+
+      const makeRaceCtx = (taskId: string) =>
+        createRequestContext({
+          contextId: 'ctx-race',
+          taskId,
+          userMessage: {
+            role: 'user',
+            parts: [
+              {
+                kind: 'file',
+                file: {
+                  uri: 'gs://allowed-bucket/file.csv',
+                  mimeType: 'text/csv',
+                },
+              },
+            ],
+          },
+        });
+      const makeEventBus = (): Mocked<ExecutionEventBus> => {
+        const bus: Mocked<ExecutionEventBus> = {
+          publish: vi.fn(),
+          finished: vi.fn(),
+          on: vi.fn(() => bus),
+          off: vi.fn(() => bus),
+          once: vi.fn(() => bus),
+          removeAllListeners: vi.fn(() => bus),
+        };
+        return bus;
+      };
+      const eventBus1 = makeEventBus();
+      const eventBus2 = makeEventBus();
+
+      const exec1 = executor.execute(makeRaceCtx('task-1'), eventBus1);
+      const exec2 = executor.execute(makeRaceCtx('task-2'), eventBus2);
+      await bothStartedPromise;
+      releasePolicies();
+      await Promise.all([exec1, exec2]);
+
+      expect(runAsyncSpy).toHaveBeenCalledTimes(2);
+      expect(
+        (eventBus1.publish.mock.calls.at(-1)?.[0] as TaskStatusUpdateEvent)
+          .status.state,
+      ).toBe('completed');
+      expect(
+        (eventBus2.publish.mock.calls.at(-1)?.[0] as TaskStatusUpdateEvent)
+          .status.state,
+      ).toBe('completed');
+    });
+
+    it('fails the task when deferred createSession throws and getSession still returns undefined', async () => {
+      mockSessionService.getSession.mockResolvedValue(undefined);
+      mockSessionService.createSession.mockRejectedValue(
+        new Error('session backend unavailable'),
+      );
+      const runAsyncSpy = vi.fn();
+      vi.mocked(Runner).mockImplementationOnce(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: runAsyncSpy,
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          sessionService: mockSessionService,
+        } as unknown as RunnerConfig,
+      });
+
+      await executor.execute(
+        createRequestContext({
+          contextId: 'ctx-create-fail',
+          taskId: 'task-create-fail',
+        }),
+        mockEventBus,
+      );
+
+      expect(runAsyncSpy).not.toHaveBeenCalled();
+      expect(mockEventBus.publish.mock.calls.at(-1)?.[0]).toMatchObject({
+        kind: 'status-update',
+        final: true,
+        status: {
+          state: 'failed',
+          message: {
+            parts: [
+              {
+                kind: 'text',
+                text: expect.stringContaining('session backend unavailable'),
+              },
+            ],
+          },
+        },
       });
     });
   });

@@ -592,6 +592,16 @@ export class BoundedLiveRequestQueue extends LiveRequestQueue {
     this.onResume = options.onResume;
   }
 
+  /** Number of inbound messages currently buffered in the queue. */
+  get bufferedMessages(): number {
+    return this.queuedCount;
+  }
+
+  /** Total serialized byte cost of inbound messages currently buffered in the queue. */
+  get bufferedBytes(): number {
+    return this.queuedBytes;
+  }
+
   /**
    * Attempts to enqueue an inbound request with its serialized byte cost,
    * invoking `onPause` at the high-water mark or returning `'overflow'` when

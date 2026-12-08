@@ -32,6 +32,7 @@ import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {runWithRemoteTraceContext} from '../telemetry/api/instrumentation.js';
 import {describeValueType} from '../utils/error_utils.js';
+import type {FileUriPolicy} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
 import {
@@ -294,6 +295,13 @@ export interface ToA2aOptions {
   /** Optional factory function that creates an {@link A2AAgentExecutor} from a {@link Runner}. */
   agentExecutorFactory?: (runner: Runner) => A2AAgentExecutor;
   /**
+   * Policy controlling which caller-supplied `fileData.fileUri` values may be
+   * forwarded to the agent runner over A2A. Defaults to {@link denyAllFileUris}.
+   * Ignored with a warning when {@link ToA2aOptions.agentExecutorFactory} is
+   * provided.
+   */
+  fileUriPolicy?: FileUriPolicy;
+  /**
    * Optional security scheme definitions included on the generated `AgentCard`.
    * Ignored with a warning when {@link ToA2aOptions.agentCard} is provided.
    */
@@ -402,6 +410,12 @@ export async function toA2a(
       `toA2a requires a BaseAgent or Workflow, got ${describeValueType(agent)}.`,
     );
   }
+  if (
+    options.fileUriPolicy !== undefined &&
+    typeof options.fileUriPolicy !== 'function'
+  ) {
+    throw new TypeError('toA2a: fileUriPolicy must be a function.');
+  }
 
   const {express: expressFactory, a2aExpress} = await loadExpressBindings();
 
@@ -474,6 +488,14 @@ export async function toA2a(
       options.credentialService ?? new InMemoryCredentialService(),
   };
 
+  if (options.agentExecutorFactory && options.fileUriPolicy !== undefined) {
+    logger.warn(
+      'Both agentExecutorFactory and fileUriPolicy were provided; ' +
+        'agentExecutorFactory is used as-is, so fileUriPolicy must be ' +
+        'configured on the executor created by agentExecutorFactory.',
+    );
+  }
+
   const agentExecutor = options.agentExecutorFactory
     ? options.agentExecutorFactory(
         options.runner ?? new Runner(defaultRunnerConfig),
@@ -483,6 +505,9 @@ export async function toA2a(
         runConfig: {
           streamingMode: StreamingMode.SSE,
         },
+        ...(options.fileUriPolicy !== undefined
+          ? {fileUriPolicy: options.fileUriPolicy}
+          : {}),
       });
 
   const taskStore =

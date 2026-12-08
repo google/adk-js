@@ -9,7 +9,9 @@ import {
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
+  allowFileUriPrefixes,
   App,
+  assertAllowedContentFileUris,
   type AuthenticatedCaller,
   type AuthRequestLike,
   BaseArtifactService,
@@ -19,8 +21,11 @@ import {
   BaseSessionService,
   bearerTokenAuthenticator,
   closeRunners,
+  collectContentFileUris,
+  type CollectedFileUri,
   convertSessionToEvalInvocations,
   createEmptyState,
+  denyAllFileUris,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -28,6 +33,8 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   Event,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
   getFunctionCalls,
   getFunctionResponses,
   getRegisteredEvalMetrics,
@@ -43,6 +50,7 @@ import {
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
+  type LiveRequest,
   loadDotenvForAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
@@ -139,13 +147,25 @@ import {
   endSocketWithTimeout,
   isAllowedLiveModality,
   isLiveRequestObject,
+  MAX_WS_INBOUND_QUEUE_BYTES,
+  MAX_WS_INBOUND_QUEUE_MESSAGES,
   parseUpgradeRequestUrl,
   rejectUpgrade,
   tryWriteWsPong,
   tryWriteWsText,
   validateWebSocketHandshakeHeaders,
   WebSocketFrameParser,
+  WS_CLOSE_FLUSH_TIMEOUT_MS,
+  WS_INBOUND_QUEUE_HIGH_WATER_BYTES,
+  WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
 } from './websocket_utils.js';
+
+const WS_INBOUND_QUEUE_LOW_WATER_BYTES = Math.floor(
+  WS_INBOUND_QUEUE_HIGH_WATER_BYTES / 2,
+);
+const WS_INBOUND_QUEUE_LOW_WATER_MESSAGES = Math.floor(
+  WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES / 2,
+);
 
 /**
  * Environment variable holding the shared bearer token used to authenticate
@@ -160,6 +180,14 @@ export const AUTH_TOKEN_ENV_VAR = 'ADK_AUTH_TOKEN';
  * command line.
  */
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
+
+/**
+ * Environment variable holding a comma-separated list of URI prefixes allowed
+ * in caller-supplied `fileData.fileUri` parts when `ServerOptions.fileUriPolicy`
+ * is not explicitly configured.
+ */
+export const ALLOWED_FILE_URI_PREFIXES_ENV_VAR =
+  'ADK_ALLOWED_FILE_URI_PREFIXES';
 
 /**
  * HTTP request body for `POST /apps/:appName/users/:userId/sessions` in
@@ -267,6 +295,18 @@ export interface ServerOptions {
    * empty `ADK_A2A_AUTH_TOKEN` environment variable is treated as unset.
    */
   a2aAuthToken?: string;
+  /**
+   * Policy controlling which caller-supplied `fileData.fileUri` values may be
+   * accepted across HTTP, SSE, Reasoning Engine, WebSocket `/run_live`,
+   * session initialization, eval upload, and mounted A2A endpoints.
+   *
+   * Defaults to {@link denyAllFileUris} when neither `fileUriPolicy` nor the
+   * `ADK_ALLOWED_FILE_URI_PREFIXES` environment variable is set. Operators can
+   * opt in with a custom {@link FileUriPolicy}, {@link allowFileUriPrefixes},
+   * the `--allowed_file_uri_prefixes` CLI flag, or
+   * `ADK_ALLOWED_FILE_URI_PREFIXES`.
+   */
+  fileUriPolicy?: FileUriPolicy;
   reloadAgents?: boolean;
   /**
    * Extra plugins to attach to every agent {@link Runner} created by this
@@ -376,6 +416,7 @@ export class AdkApiServer {
   private readonly logger: Logger;
   private readonly a2a: boolean;
   private readonly extraPlugins: Array<string | BasePlugin>;
+  private readonly fileUriPolicy: FileUriPolicy;
   private requestHooks?: AgentRuntimeRequestHooks;
 
   constructor(options: ServerOptions) {
@@ -479,6 +520,27 @@ export class AdkApiServer {
         this.a2aAuthenticator = bearerTokenAuthenticator(envA2aAuthToken, {
           userId: 'a2a-bearer-token',
         });
+      }
+    }
+
+    if (options.fileUriPolicy !== undefined) {
+      if (typeof options.fileUriPolicy !== 'function') {
+        throw new TypeError('AdkApiServer: fileUriPolicy must be a function.');
+      }
+      this.fileUriPolicy = options.fileUriPolicy;
+    } else {
+      const envAllowedPrefixes = process.env[ALLOWED_FILE_URI_PREFIXES_ENV_VAR];
+      if (
+        envAllowedPrefixes !== undefined &&
+        envAllowedPrefixes.trim() !== ''
+      ) {
+        const prefixes = envAllowedPrefixes
+          .split(',')
+          .map((prefix) => prefix.trim())
+          .filter((prefix) => prefix.length > 0);
+        this.fileUriPolicy = allowFileUriPrefixes(prefixes);
+      } else {
+        this.fileUriPolicy = denyAllFileUris;
       }
     }
 
@@ -620,6 +682,7 @@ export class AdkApiServer {
           app: this.app,
           authentication,
           allowUnauthenticated: allowUnauthenticatedA2a,
+          fileUriPolicy: this.fileUriPolicy,
         });
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
@@ -1276,6 +1339,18 @@ export class AdkApiServer {
           const {state, events} = parseCreateSessionBody(
             req.body,
           ) satisfies ApiCreateSessionRequest;
+          for (const event of events) {
+            await assertAllowedContentFileUris(
+              event.content,
+              this.fileUriPolicy,
+              {
+                source: 'session_init',
+                appName,
+                userId,
+                sessionId,
+              },
+            );
+          }
 
           const existingSession = await this.sessionService.getSession({
             appName,
@@ -1330,6 +1405,20 @@ export class AdkApiServer {
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
+          }
+          for (const event of events) {
+            await assertAllowedContentFileUris(
+              event.content,
+              this.fileUriPolicy,
+              {
+                source: 'session_init',
+                appName,
+                userId,
+                ...(sessionId !== undefined ? {sessionId} : {}),
+              },
+            );
+          }
+          if (sessionId !== undefined) {
             const existingSession = await this.sessionService.getSession({
               appName,
               userId,
@@ -1926,6 +2015,16 @@ export class AdkApiServer {
                 'sessionInput.state',
               );
             }
+            for (const invocation of updatedEvalCase.conversation) {
+              await assertAllowedContentFileUris(
+                invocation.userContent,
+                this.fileUriPolicy,
+                {
+                  source: 'eval',
+                  appName,
+                },
+              );
+            }
             await this.evalSetsManager.updateEvalCase(
               appName,
               evalSetId,
@@ -2147,6 +2246,23 @@ export class AdkApiServer {
         return;
       }
       if (!this.authorizeTargetUser(req, res, userId)) {
+        return;
+      }
+      try {
+        await assertAllowedContentFileUris(newMessage, this.fileUriPolicy, {
+          source: 'http',
+          appName,
+          userId,
+          sessionId,
+        });
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        const error = `Failed to validate message: ${getErrorMessage(e)}`;
+        res.status(500).json({error});
+        this.logger.error(error);
         return;
       }
       let session: Session | undefined;
@@ -2585,6 +2701,16 @@ export class AdkApiServer {
         }
 
         const effectiveSessionId = sessionId ?? 'default-session';
+        await assertAllowedContentFileUris(
+          request.newMessage,
+          this.fileUriPolicy,
+          {
+            source: 'reasoning_engine',
+            appName,
+            userId,
+            sessionId: effectiveSessionId,
+          },
+        );
         await this.sessionService.getOrCreateSession({
           appName,
           userId,
@@ -2650,10 +2776,22 @@ export class AdkApiServer {
             return;
           }
 
+          const effectiveSessionId = sessionId ?? 'default-session';
+          await assertAllowedContentFileUris(
+            request.newMessage,
+            this.fileUriPolicy,
+            {
+              source: 'reasoning_engine',
+              appName,
+              userId,
+              sessionId: effectiveSessionId,
+            },
+          );
+
           const session = await this.sessionService.getOrCreateSession({
             appName,
             userId,
-            sessionId: sessionId ?? 'default-session',
+            sessionId: effectiveSessionId,
             state: {},
           });
           const abortController = new AbortController();
@@ -2733,6 +2871,24 @@ export class AdkApiServer {
         return;
       }
       if (!this.authorizeTargetUser(req, res, userId)) {
+        return;
+      }
+
+      try {
+        await assertAllowedContentFileUris(newMessage, this.fileUriPolicy, {
+          source: 'http',
+          appName,
+          userId,
+          sessionId,
+        });
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        const error = `Failed to validate message: ${getErrorMessage(e)}`;
+        res.status(500).json({error});
+        this.logger.error(error);
         return;
       }
 
@@ -3116,18 +3272,64 @@ export class AdkApiServer {
     const frameParser = new WebSocketFrameParser();
     let clientRequestedClose = false;
     let protocolClosed = false;
-    const liveRequestQueue = new BoundedLiveRequestQueue({
-      onPause: () => {
+    let socketTerminated = false;
+    let validationStopped = false;
+    let liveQueueBackpressured = false;
+    let validationBackpressured = false;
+    let inboundSocketPaused = false;
+    let pendingValidationMessages = 0;
+    let pendingValidationBytes = 0;
+
+    const syncInboundSocketBackpressure = () => {
+      if (protocolClosed || clientRequestedClose || socketTerminated) {
+        return;
+      }
+      const shouldPause = liveQueueBackpressured || validationBackpressured;
+      if (shouldPause && !inboundSocketPaused) {
+        inboundSocketPaused = true;
         if (!socket.destroyed) {
           socket.pause();
         }
-      },
-      onResume: () => {
-        if (!protocolClosed && !clientRequestedClose && !socket.destroyed) {
+      } else if (!shouldPause && inboundSocketPaused) {
+        inboundSocketPaused = false;
+        if (!socket.destroyed) {
           socket.resume();
         }
+      }
+    };
+
+    const liveRequestQueue = new BoundedLiveRequestQueue({
+      onPause: () => {
+        liveQueueBackpressured = true;
+        syncInboundSocketBackpressure();
+      },
+      onResume: () => {
+        liveQueueBackpressured = false;
+        updateValidationBackpressure();
       },
     });
+
+    const updateValidationBackpressure = () => {
+      const totalMessages =
+        liveRequestQueue.bufferedMessages + pendingValidationMessages;
+      const totalBytes =
+        liveRequestQueue.bufferedBytes + pendingValidationBytes;
+      if (
+        !validationBackpressured &&
+        (totalMessages >= WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES ||
+          totalBytes >= WS_INBOUND_QUEUE_HIGH_WATER_BYTES)
+      ) {
+        validationBackpressured = true;
+      } else if (
+        validationBackpressured &&
+        ((pendingValidationMessages === 0 && pendingValidationBytes === 0) ||
+          (totalMessages <= WS_INBOUND_QUEUE_LOW_WATER_MESSAGES &&
+            totalBytes <= WS_INBOUND_QUEUE_LOW_WATER_BYTES))
+      ) {
+        validationBackpressured = false;
+      }
+      syncInboundSocketBackpressure();
+    };
 
     let closeFrameSent = false;
     const sendWsText = (text: string): boolean => {
@@ -3145,10 +3347,14 @@ export class AdkApiServer {
           'Closing run_live WebSocket: outbound buffer limit exceeded.',
         );
         protocolClosed = true;
+        validationStopped = true;
+        clearCloseDrainGraceTimer();
+        clearPendingValidations();
         socket.pause();
         frameParser.close();
         liveRequestQueue.clearAndClose();
         abortController.abort();
+        notifyValidationStopped();
         socket.destroy();
         return false;
       }
@@ -3178,14 +3384,327 @@ export class AdkApiServer {
       return pendingProtocolClose;
     };
 
+    type PendingWsAction =
+      | {
+          readonly kind: 'message';
+          readonly request: LiveRequest;
+          readonly payloadBytes: number;
+          readonly pendingUris?: readonly CollectedFileUri[];
+          readonly firstUriPromise?: PromiseLike<boolean>;
+        }
+      | {readonly kind: 'close'}
+      | {readonly kind: 'fence'; readonly resolve: () => void};
+
+    let pendingValidationQueue: Array<PendingWsAction | undefined> = [];
+    let pendingValidationHead = 0;
+    let asyncValidationDrain: Promise<void> | null = null;
+    let clientCloseQueued = false;
+    let closeDrainGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    const stopListeners = new Set<() => void>();
+
+    const clearCloseDrainGraceTimer = () => {
+      if (closeDrainGraceTimer !== undefined) {
+        clearTimeout(closeDrainGraceTimer);
+        closeDrainGraceTimer = undefined;
+      }
+    };
+
+    const notifyValidationStopped = () => {
+      for (const listener of stopListeners) {
+        listener();
+      }
+      stopListeners.clear();
+    };
+
+    const clearPendingValidations = () => {
+      for (
+        let i = pendingValidationHead;
+        i < pendingValidationQueue.length;
+        i++
+      ) {
+        const item = pendingValidationQueue[i];
+        if (item?.kind === 'fence') {
+          item.resolve();
+        }
+      }
+      pendingValidationQueue = [];
+      pendingValidationHead = 0;
+      pendingValidationMessages = 0;
+      pendingValidationBytes = 0;
+      validationBackpressured = false;
+    };
+
+    const terminateSocket = () => {
+      socketTerminated = true;
+      validationStopped = true;
+      clearCloseDrainGraceTimer();
+      clearPendingValidations();
+      frameParser.close();
+      liveRequestQueue.clearAndClose();
+      abortController.abort();
+      notifyValidationStopped();
+    };
+
+    const awaitPolicyWithTermination = async (
+      policyResult: PromiseLike<boolean> | boolean,
+    ): Promise<boolean> => {
+      if (protocolClosed || socketTerminated || validationStopped) {
+        if (isPromiseLike(policyResult)) {
+          void Promise.resolve(policyResult).catch(() => {});
+        }
+        return false;
+      }
+      if (!isPromiseLike(policyResult)) {
+        return policyResult === true;
+      }
+      const policyPromise = Promise.resolve(policyResult);
+      policyPromise.catch(() => {});
+      let onStop: (() => void) | undefined;
+      try {
+        const stopPromise = new Promise<false>((resolve) => {
+          onStop = () => resolve(false);
+          stopListeners.add(onStop);
+        });
+        const result = await Promise.race([policyPromise, stopPromise]);
+        return (
+          !protocolClosed &&
+          !socketTerminated &&
+          !validationStopped &&
+          result === true
+        );
+      } finally {
+        if (onStop !== undefined) {
+          stopListeners.delete(onStop);
+        }
+      }
+    };
+
+    const rejectWsProtocol = (code: number, reason: string) => {
+      protocolClosed = true;
+      validationStopped = true;
+      clearCloseDrainGraceTimer();
+      clearPendingValidations();
+      socket.pause();
+      frameParser.close();
+      liveRequestQueue.clearAndClose();
+      abortController.abort();
+      notifyValidationStopped();
+      void flushAndSendWsClose(code, reason);
+    };
+
+    const tryEnqueueOrOverflow = (
+      request: LiveRequest,
+      payloadBytes: number,
+    ): boolean => {
+      const enqueueResult = liveRequestQueue.tryEnqueue(request, payloadBytes);
+      if (enqueueResult === 'overflow') {
+        this.logger.warn(
+          'Closing run_live WebSocket: inbound message queue limit exceeded.',
+        );
+        rejectWsProtocol(1009, 'Inbound message queue limit exceeded');
+        return false;
+      }
+      return true;
+    };
+
+    const startAsyncValidationDrain = () => {
+      if (asyncValidationDrain !== null) {
+        return;
+      }
+      asyncValidationDrain = (async () => {
+        try {
+          while (pendingValidationHead < pendingValidationQueue.length) {
+            if (protocolClosed || socketTerminated || validationStopped) {
+              clearPendingValidations();
+              return;
+            }
+            const item = pendingValidationQueue[pendingValidationHead];
+            pendingValidationQueue[pendingValidationHead] = undefined;
+            pendingValidationHead++;
+            if (pendingValidationHead === pendingValidationQueue.length) {
+              pendingValidationQueue = [];
+              pendingValidationHead = 0;
+            } else if (
+              pendingValidationHead * 2 >=
+              pendingValidationQueue.length
+            ) {
+              pendingValidationQueue = pendingValidationQueue.slice(
+                pendingValidationHead,
+              );
+              pendingValidationHead = 0;
+            }
+            if (item === undefined) {
+              continue;
+            }
+            if (item.kind === 'fence') {
+              item.resolve();
+              continue;
+            }
+            if (item.kind === 'close') {
+              liveRequestQueue.close();
+              abortController.abort();
+              clientRequestedClose = true;
+              clearPendingValidations();
+              return;
+            }
+
+            let allowed = true;
+            let rejectReason = 'fileData.fileUri is not allowed';
+            try {
+              if (item.firstUriPromise !== undefined) {
+                const firstAllowed = await awaitPolicyWithTermination(
+                  item.firstUriPromise,
+                );
+                if (!firstAllowed) {
+                  allowed = false;
+                }
+              }
+              if (
+                allowed &&
+                !protocolClosed &&
+                !socketTerminated &&
+                !validationStopped
+              ) {
+                let remainingUris: readonly CollectedFileUri[];
+                if (item.pendingUris !== undefined) {
+                  remainingUris = item.pendingUris;
+                } else if (
+                  Object.hasOwn(item.request, 'content') &&
+                  item.request.content !== undefined &&
+                  item.request.content !== null
+                ) {
+                  try {
+                    remainingUris = collectContentFileUris(
+                      item.request.content,
+                    );
+                  } catch (e: unknown) {
+                    if (e instanceof InputValidationError) {
+                      allowed = false;
+                      rejectReason = 'Invalid LiveRequest content';
+                      remainingUris = [];
+                    } else {
+                      throw e;
+                    }
+                  }
+                } else {
+                  remainingUris = [];
+                }
+                for (const {uri, mimeType} of remainingUris) {
+                  if (protocolClosed || socketTerminated || validationStopped) {
+                    break;
+                  }
+                  const policyContext: FileUriPolicyContext = {
+                    source: 'websocket',
+                    appName,
+                    userId,
+                    sessionId,
+                    ...(mimeType !== undefined ? {mimeType} : {}),
+                  };
+                  const resultAllowed = await awaitPolicyWithTermination(
+                    this.fileUriPolicy(uri, policyContext),
+                  );
+                  if (!resultAllowed) {
+                    allowed = false;
+                    break;
+                  }
+                }
+              }
+            } catch {
+              allowed = false;
+            }
+
+            if (protocolClosed || socketTerminated || validationStopped) {
+              clearPendingValidations();
+              return;
+            }
+
+            pendingValidationMessages--;
+            pendingValidationBytes -= item.payloadBytes;
+
+            if (!allowed) {
+              if (!clientRequestedClose) {
+                rejectWsProtocol(1008, rejectReason);
+              }
+              return;
+            }
+
+            if (!tryEnqueueOrOverflow(item.request, item.payloadBytes)) {
+              return;
+            }
+            updateValidationBackpressure();
+          }
+        } finally {
+          asyncValidationDrain = null;
+          if (
+            !protocolClosed &&
+            !clientRequestedClose &&
+            !socketTerminated &&
+            !validationStopped
+          ) {
+            updateValidationBackpressure();
+          }
+          if (
+            pendingValidationHead < pendingValidationQueue.length &&
+            !protocolClosed &&
+            !socketTerminated &&
+            !validationStopped
+          ) {
+            startAsyncValidationDrain();
+          } else {
+            clearCloseDrainGraceTimer();
+          }
+        }
+      })();
+    };
+
+    const enqueuePendingMessage = (
+      request: LiveRequest,
+      payloadBytes: number,
+      pendingUris?: readonly CollectedFileUri[],
+      firstUriPromise?: PromiseLike<boolean>,
+    ): boolean => {
+      if (firstUriPromise !== undefined) {
+        void Promise.resolve(firstUriPromise).catch(() => {});
+      }
+      if (
+        liveRequestQueue.bufferedMessages + pendingValidationMessages + 1 >
+          MAX_WS_INBOUND_QUEUE_MESSAGES ||
+        liveRequestQueue.bufferedBytes + pendingValidationBytes + payloadBytes >
+          MAX_WS_INBOUND_QUEUE_BYTES
+      ) {
+        this.logger.warn(
+          'Closing run_live WebSocket: inbound message queue limit exceeded.',
+        );
+        rejectWsProtocol(1009, 'Inbound message queue limit exceeded');
+        return false;
+      }
+      pendingValidationMessages++;
+      pendingValidationBytes += payloadBytes;
+      pendingValidationQueue.push({
+        kind: 'message',
+        request,
+        payloadBytes,
+        pendingUris,
+        firstUriPromise,
+      });
+      updateValidationBackpressure();
+      startAsyncValidationDrain();
+      return true;
+    };
+
     const processIncomingChunk = (chunk: Buffer) => {
-      if (protocolClosed || clientRequestedClose) {
+      if (protocolClosed || clientRequestedClose || clientCloseQueued) {
         return;
       }
       const events = frameParser.push(chunk);
       for (const event of events) {
         switch (event.type) {
           case 'close':
+            if (asyncValidationDrain !== null && !validationStopped) {
+              clientCloseQueued = true;
+              pendingValidationQueue.push({kind: 'close'});
+              return;
+            }
             liveRequestQueue.close();
             abortController.abort();
             // The close frame is answered in the `finally` block below, after
@@ -3194,21 +3713,24 @@ export class AdkApiServer {
             clientRequestedClose = true;
             return;
           case 'ping':
-            if (!closeFrameSent && !clientRequestedClose && !protocolClosed) {
+            if (
+              !closeFrameSent &&
+              !clientRequestedClose &&
+              !clientCloseQueued &&
+              !protocolClosed
+            ) {
               tryWriteWsPong({socket, payload: event.payload});
             }
             break;
           case 'pong':
             break;
           case 'error':
-            protocolClosed = true;
-            socket.pause();
-            frameParser.close();
-            liveRequestQueue.clearAndClose();
-            abortController.abort();
-            void flushAndSendWsClose(event.code, event.reason);
+            rejectWsProtocol(event.code, event.reason);
             return;
           case 'message': {
+            if (validationStopped) {
+              break;
+            }
             let parsed: unknown;
             try {
               parsed = JSON.parse(event.payload.toString('utf-8'));
@@ -3224,23 +3746,85 @@ export class AdkApiServer {
               );
               break;
             }
-            const enqueueResult = liveRequestQueue.tryEnqueue(
-              parsed,
-              event.payload.length,
-            );
-            if (enqueueResult === 'overflow') {
-              this.logger.warn(
-                'Closing run_live WebSocket: inbound message queue limit exceeded.',
-              );
-              protocolClosed = true;
-              socket.pause();
-              frameParser.close();
-              liveRequestQueue.clearAndClose();
-              abortController.abort();
-              void flushAndSendWsClose(
-                1009,
-                'Inbound message queue limit exceeded',
-              );
+            const payloadBytes = event.payload.length;
+            if (asyncValidationDrain !== null) {
+              if (!enqueuePendingMessage(parsed, payloadBytes)) {
+                return;
+              }
+              break;
+            }
+            if (
+              !Object.hasOwn(parsed, 'content') ||
+              parsed.content === undefined ||
+              parsed.content === null
+            ) {
+              if (!tryEnqueueOrOverflow(parsed, payloadBytes)) {
+                return;
+              }
+              break;
+            }
+
+            let uris: CollectedFileUri[];
+            try {
+              uris = collectContentFileUris(parsed.content);
+            } catch (e: unknown) {
+              if (e instanceof InputValidationError) {
+                rejectWsProtocol(1008, 'Invalid LiveRequest content');
+                return;
+              }
+              throw e;
+            }
+            if (uris.length === 0) {
+              if (!tryEnqueueOrOverflow(parsed, payloadBytes)) {
+                return;
+              }
+              break;
+            }
+            if (this.fileUriPolicy === denyAllFileUris) {
+              rejectWsProtocol(1008, 'fileData.fileUri is not allowed');
+              return;
+            }
+
+            let deferredToAsync = false;
+            for (let i = 0; i < uris.length; i++) {
+              const {uri, mimeType} = uris[i];
+              const policyContext: FileUriPolicyContext = {
+                source: 'websocket',
+                appName,
+                userId,
+                sessionId,
+                ...(mimeType !== undefined ? {mimeType} : {}),
+              };
+              let result: boolean | Promise<boolean>;
+              try {
+                result = this.fileUriPolicy(uri, policyContext);
+              } catch {
+                rejectWsProtocol(1008, 'fileData.fileUri is not allowed');
+                return;
+              }
+              if (isPromiseLike(result)) {
+                deferredToAsync = true;
+                if (
+                  !enqueuePendingMessage(
+                    parsed,
+                    payloadBytes,
+                    uris.slice(i + 1),
+                    result,
+                  )
+                ) {
+                  return;
+                }
+                break;
+              }
+              if (result !== true) {
+                rejectWsProtocol(1008, 'fileData.fileUri is not allowed');
+                return;
+              }
+            }
+            if (
+              !deferredToAsync &&
+              !tryEnqueueOrOverflow(parsed, payloadBytes)
+            ) {
               return;
             }
             break;
@@ -3259,22 +3843,69 @@ export class AdkApiServer {
       processIncomingChunk(chunk);
     });
     socket.on('end', () => {
+      if (protocolClosed || clientRequestedClose || socketTerminated) {
+        return;
+      }
+      if (asyncValidationDrain !== null) {
+        if (clientCloseQueued) {
+          if (closeDrainGraceTimer === undefined) {
+            closeDrainGraceTimer = setTimeout(() => {
+              closeDrainGraceTimer = undefined;
+              if (protocolClosed || clientRequestedClose || socketTerminated) {
+                return;
+              }
+              terminateSocket();
+              if (!socket.destroyed && !socket.writableEnded) {
+                socket.destroy();
+              }
+            }, WS_CLOSE_FLUSH_TIMEOUT_MS);
+            closeDrainGraceTimer.unref?.();
+          }
+          return;
+        }
+        terminateSocket();
+        if (!socket.destroyed && !socket.writableEnded) {
+          socket.destroy();
+        }
+        return;
+      }
       liveRequestQueue.close();
       abortController.abort();
     });
-    socket.on('close', () => {
-      frameParser.close();
-      liveRequestQueue.clearAndClose();
-      abortController.abort();
-    });
-    socket.on('error', () => {
-      frameParser.close();
-      liveRequestQueue.clearAndClose();
-      abortController.abort();
-    });
+    socket.on('close', terminateSocket);
+    socket.on('error', terminateSocket);
+    if (socket.destroyed) {
+      terminateSocket();
+    }
 
     if (head.length > 0) {
       processIncomingChunk(head);
+      if (
+        asyncValidationDrain !== null &&
+        !protocolClosed &&
+        !socketTerminated
+      ) {
+        let resolveFence: () => void = () => {};
+        const fencePromise = new Promise<void>((resolve) => {
+          resolveFence = resolve;
+        });
+        pendingValidationQueue.push({
+          kind: 'fence',
+          resolve: resolveFence,
+        });
+        let onStop: (() => void) | undefined;
+        try {
+          const stopPromise = new Promise<void>((resolve) => {
+            onStop = resolve;
+            stopListeners.add(onStop);
+          });
+          await Promise.race([fencePromise, stopPromise]);
+        } finally {
+          if (onStop !== undefined) {
+            stopListeners.delete(onStop);
+          }
+        }
+      }
     }
     if (protocolClosed) {
       if (pendingProtocolClose !== null) {
@@ -3284,6 +3915,13 @@ export class AdkApiServer {
         if (!socket.destroyed && !socket.writableEnded) {
           socket.destroy();
         }
+      }
+      return;
+    }
+    if (socketTerminated) {
+      await endRequest();
+      if (!socket.destroyed && !socket.writableEnded) {
+        socket.destroy();
       }
       return;
     }
@@ -3340,6 +3978,10 @@ export class AdkApiServer {
         sendWsClose(1011, 'Internal server error');
       }
     } finally {
+      validationStopped = true;
+      clearCloseDrainGraceTimer();
+      clearPendingValidations();
+      notifyValidationStopped();
       liveRequestQueue.clearAndClose();
       if (pendingProtocolClose !== null) {
         await pendingProtocolClose;
@@ -4010,4 +4652,13 @@ function filterCallerAllowedState(
     }
   }
   return filtered;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    'then' in value &&
+    typeof value.then === 'function'
+  );
 }

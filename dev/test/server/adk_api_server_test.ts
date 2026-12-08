@@ -7,7 +7,9 @@
 import {AGENT_CARD_PATH, AgentCard} from '@a2a-js/sdk';
 import * as adk from '@google/adk';
 import {
+  allowFileUriPrefixes,
   App,
+  BaseAgent,
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
@@ -24,6 +26,7 @@ import {
   EvalSetsManager,
   EvalStatus,
   Event,
+  type FileUriPolicy,
   FunctionTool,
   getRegisteredEvalMetrics,
   InMemoryArtifactService,
@@ -36,6 +39,7 @@ import {
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
+  type LiveRequest,
   LlmAgent,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
@@ -83,12 +87,17 @@ import type {UpdateMemoryRequest as PublicUpdateMemoryRequest} from '@google/adk
 import {
   A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiServer,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
   type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type ServerOptions,
   type UpdateMemoryRequest,
 } from '../../src/server/adk_api_server.js';
 import type {CreateSessionBody} from '../../src/server/session_event_utils.js';
+import {
+  MAX_WS_INBOUND_QUEUE_MESSAGES,
+  WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
+} from '../../src/server/websocket_utils.js';
 import type {CachingAgentLoader} from '../../src/utils/agent_change_handler.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
 import {
@@ -9469,6 +9478,1657 @@ export class CustomFilePlugin {
         releaseRetireClose();
         await slowServer.stop();
       }
+    });
+  });
+
+  describe('fileUriPolicy enforcement', () => {
+    const WS_KEY = Buffer.from('1234567890123456').toString('base64');
+    const WS_MASK = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+
+    class FileUriTestAgent extends BaseAgent {
+      readonly receivedAsyncContents: unknown[] = [];
+      readonly receivedLiveRequests: LiveRequest[] = [];
+      onLiveRequest?: (req: LiveRequest) => void;
+      onRunLiveStart?: () => void;
+
+      constructor(name = 'testApp') {
+        super({name});
+      }
+
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        this.receivedAsyncContents.push(ctx.userContent);
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'agent-ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        this.onRunLiveStart?.();
+        const queue = ctx.liveRequestQueue;
+        if (!queue) {
+          return;
+        }
+        while (!ctx.abortSignal?.aborted) {
+          let req: LiveRequest;
+          try {
+            req = await queue.get(ctx.abortSignal);
+          } catch {
+            break;
+          }
+          if (req.close) {
+            break;
+          }
+          this.receivedLiveRequests.push(req);
+          this.onLiveRequest?.(req);
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  text:
+                    req.content?.parts?.[0]?.text ??
+                    req.content?.parts?.[0]?.fileData?.fileUri ??
+                    'ack',
+                },
+              ],
+            },
+          });
+        }
+      }
+    }
+
+    class StaticAgentLoader extends BaseAgentLoader {
+      readonly getAgentFileSpy = vi.fn<(agentName: string) => void>();
+
+      constructor(private readonly agent: BaseAgent) {
+        super();
+      }
+
+      override async listAgents(): Promise<string[]> {
+        return [this.agent.name];
+      }
+
+      override async getAgentFile(agentName: string): Promise<AgentFileHandle> {
+        this.getAgentFileSpy(agentName);
+        if (agentName !== this.agent.name) {
+          throw new Error(`Agent '${agentName}' not found.`);
+        }
+        return {
+          load: async () => this.agent,
+          retain: () => ({
+            async [Symbol.asyncDispose](): Promise<void> {},
+          }),
+          async [Symbol.asyncDispose](): Promise<void> {},
+        };
+      }
+    }
+
+    function encodeClientTextFrame(text: string): Buffer {
+      const payload = Buffer.from(text, 'utf-8');
+      let header: Buffer;
+      if (payload.length >= 65536) {
+        header = Buffer.alloc(10);
+        header[0] = 0x81;
+        header[1] = 0x80 | 127;
+        header.writeBigUInt64BE(BigInt(payload.length), 2);
+      } else if (payload.length >= 126) {
+        header = Buffer.alloc(4);
+        header[0] = 0x81;
+        header[1] = 0x80 | 126;
+        header.writeUInt16BE(payload.length, 2);
+      } else {
+        header = Buffer.from([0x81, 0x80 | payload.length]);
+      }
+      const masked = Buffer.alloc(payload.length);
+      for (let i = 0; i < payload.length; i++) {
+        masked[i] = payload[i] ^ WS_MASK[i & 3];
+      }
+      return Buffer.concat([header, WS_MASK, masked]);
+    }
+
+    function encodeClientCloseFrame(code = 1000): Buffer {
+      const payload = Buffer.alloc(2);
+      payload.writeUInt16BE(code, 0);
+      const masked = Buffer.alloc(2);
+      for (let i = 0; i < 2; i++) {
+        masked[i] = payload[i] ^ WS_MASK[i & 3];
+      }
+      return Buffer.concat([Buffer.from([0x88, 0x82]), WS_MASK, masked]);
+    }
+
+    function decodeServerFrames(buf: Buffer): Array<{
+      opcode: number;
+      payload: Buffer;
+    }> {
+      const frames: Array<{opcode: number; payload: Buffer}> = [];
+      let offset = 0;
+      while (offset + 2 <= buf.length) {
+        const opcode = buf[offset] & 0x0f;
+        let len = buf[offset + 1] & 0x7f;
+        let headerLen = 2;
+        if (len === 126) {
+          if (offset + 4 > buf.length) {
+            break;
+          }
+          len = buf.readUInt16BE(offset + 2);
+          headerLen = 4;
+        } else if (len === 127) {
+          if (offset + 10 > buf.length) {
+            break;
+          }
+          len = Number(buf.readBigUInt64BE(offset + 2));
+          headerLen = 10;
+        }
+        if (offset + headerLen + len > buf.length) {
+          break;
+        }
+        frames.push({
+          opcode,
+          payload: buf.subarray(offset + headerLen, offset + headerLen + len),
+        });
+        offset += headerLen + len;
+      }
+      return frames;
+    }
+
+    async function openRawWs(options: {
+      baseUrl: string;
+      path: string;
+      initialFrames?: Buffer;
+    }): Promise<{
+      socket: net.Socket;
+      allFramesPromise: Promise<Array<{opcode: number; payload: Buffer}>>;
+    }> {
+      const url = new URL(options.baseUrl);
+      const socket = net.createConnection({
+        host: url.hostname,
+        port: Number(url.port),
+      });
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+
+      const upgradeReq = Buffer.from(
+        `GET ${options.path} HTTP/1.1\r\n` +
+          `Host: ${url.host}\r\n` +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          `Sec-WebSocket-Key: ${WS_KEY}\r\n` +
+          'Sec-WebSocket-Version: 13\r\n\r\n',
+        'utf-8',
+      );
+      socket.write(
+        options.initialFrames
+          ? Buffer.concat([upgradeReq, options.initialFrames])
+          : upgradeReq,
+      );
+
+      let handshakeDone = false;
+      let rawBuffer = Buffer.alloc(0);
+      const frameChunks: Buffer[] = [];
+      let resolveHandshake: () => void = () => {};
+      let rejectHandshake: (err: Error) => void = () => {};
+      const handshakePromise = new Promise<void>((resolve, reject) => {
+        resolveHandshake = resolve;
+        rejectHandshake = reject;
+      });
+      const allFramesPromise = new Promise<
+        Array<{opcode: number; payload: Buffer}>
+      >((resolve) => {
+        const finish = () => {
+          resolve(decodeServerFrames(Buffer.concat(frameChunks)));
+        };
+        socket.on('data', (chunk: Buffer) => {
+          if (!handshakeDone) {
+            rawBuffer = Buffer.concat([rawBuffer, chunk]);
+            const headerEnd = rawBuffer.indexOf('\r\n\r\n');
+            if (headerEnd !== -1) {
+              const headerText = rawBuffer
+                .subarray(0, headerEnd)
+                .toString('utf-8');
+              if (!headerText.startsWith('HTTP/1.1 101')) {
+                rejectHandshake(
+                  new Error(`Expected 101 upgrade, got: ${headerText}`),
+                );
+                return;
+              }
+              handshakeDone = true;
+              const trailing = rawBuffer.subarray(headerEnd + 4);
+              if (trailing.length > 0) {
+                frameChunks.push(trailing);
+              }
+              resolveHandshake();
+            }
+            return;
+          }
+          frameChunks.push(chunk);
+        });
+        socket.once('close', finish);
+      });
+
+      await handshakePromise;
+      return {socket, allFramesPromise};
+    }
+
+    beforeEach(() => {
+      vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, '');
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('throws TypeError when fileUriPolicy is not a function and fails fast on invalid env var prefixes', () => {
+      const loader = new StaticAgentLoader(new FileUriTestAgent());
+      expect(
+        () =>
+          new AdkApiServer({
+            agentLoader: loader,
+            fileUriPolicy: 'invalid' as unknown as FileUriPolicy,
+          }),
+      ).toThrow(TypeError);
+
+      vi.stubEnv(ALLOWED_FILE_URI_PREFIXES_ENV_VAR, 'gs://');
+      expect(() => new AdkApiServer({agentLoader: loader})).toThrow(
+        InputValidationError,
+      );
+
+      vi.stubEnv(
+        ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+        'gs://allowed-bucket/uploads/,not-a-valid-uri',
+      );
+      expect(() => new AdkApiServer({agentLoader: loader})).toThrow(
+        InputValidationError,
+      );
+
+      // Trailing commas and empty segments are ignored like --allowed_hosts.
+      vi.stubEnv(
+        ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+        'gs://allowed-bucket/uploads/, ',
+      );
+      expect(() => new AdkApiServer({agentLoader: loader})).not.toThrow();
+    });
+
+    it('enforces fail-closed default across /run, /run_sse, reasoning engine, sessions, and eval upload', async () => {
+      const agent = new FileUriTestAgent('testApp');
+      const agentLoader = new StaticAgentLoader(agent);
+      const sessionService = new InMemorySessionService();
+      const evalTempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-file-uri-eval-'),
+      );
+      const evalSetsManager = new LocalEvalSetsManager(evalTempDir);
+      const evalSetResultsManager = new LocalEvalSetResultsManager(evalTempDir);
+      const server = new AdkApiServer({
+        agentLoader,
+        sessionService,
+        evalSetsManager,
+        evalSetResultsManager,
+        enableDevRoutes: true,
+      });
+      await server.start();
+      onTestFinished(async () => {
+        await server.stop();
+        fs.rmSync(evalTempDir, {recursive: true, force: true});
+      });
+
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+      const createSessionSpy = vi.spyOn(sessionService, 'createSession');
+      const getOrCreateSpy = vi.spyOn(sessionService, 'getOrCreateSession');
+
+      // 1. POST /run rejects top-level fileData and nested functionResponse fileData BEFORE getSession (even for nonexistent session)
+      for (const badMessage of [
+        {
+          role: 'user',
+          parts: [
+            {
+              fileData: {
+                fileUri: 'gs://victim-bucket/secret.csv',
+                mimeType: 'text/csv',
+              },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                name: 'fetchFile',
+                response: {ok: true},
+                parts: [{fileData: {fileUri: 'gs://victim-bucket/nested.csv'}}],
+              },
+            },
+          ],
+        },
+      ]) {
+        const runRes = await fetch(`${server.url}/run`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'nonexistent-session',
+            newMessage: badMessage,
+          }),
+        });
+        expect(runRes.status).toBe(400);
+        expect(await runRes.json()).toEqual({
+          error:
+            'Caller-supplied fileData.fileUri is not allowed by server policy.',
+        });
+      }
+      expect(getSessionSpy).not.toHaveBeenCalled();
+
+      // 2. POST /run_sse returns HTTP 400 JSON before SSE headers and before getSession
+      const sseRes = await fetch(`${server.url}/run_sse`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'nonexistent-session',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://victim-bucket/secret.csv'}}],
+          },
+        }),
+      });
+      expect(sseRes.status).toBe(400);
+      expect(sseRes.headers.get('content-type')).toContain('application/json');
+      expect(await sseRes.json()).toEqual({
+        error:
+          'Caller-supplied fileData.fileUri is not allowed by server policy.',
+      });
+      expect(getSessionSpy).not.toHaveBeenCalled();
+
+      // 3. POST /api/reasoning_engine rejects camelCase & snake_case fileData without creating a session, while preserving Unsupported class_method
+      const badMethodRes = await fetch(`${server.url}/api/reasoning_engine`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          class_method: 'invalid_method',
+          input: {
+            app_name: 'testApp',
+            user_id: 'u1',
+            message: {
+              role: 'user',
+              parts: [{file_data: {file_uri: 'gs://victim-bucket/secret.csv'}}],
+            },
+          },
+        }),
+      });
+      expect(badMethodRes.status).toBe(400);
+      expect(await badMethodRes.json()).toEqual({
+        error: 'Unsupported class_method: invalid_method',
+      });
+
+      const reRes = await fetch(`${server.url}/api/reasoning_engine`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          class_method: 'query',
+          input: {
+            app_name: 'testApp',
+            user_id: 'u1',
+            session_id: 're-session',
+            message: {
+              role: 'user',
+              parts: [{file_data: {file_uri: 'gs://victim-bucket/secret.csv'}}],
+            },
+          },
+        }),
+      });
+      expect(reRes.status).toBe(400);
+      expect(await reRes.json()).toEqual({
+        error:
+          'Caller-supplied fileData.fileUri is not allowed by server policy.',
+      });
+      expect(getOrCreateSpy).not.toHaveBeenCalled();
+
+      // 4. POST /api/stream_reasoning_engine rejects before creating a session or starting stream
+      const streamReRes = await fetch(
+        `${server.url}/api/stream_reasoning_engine`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            class_method: 'stream_query',
+            input: {
+              app_name: 'testApp',
+              user_id: 'u1',
+              session_id: 'stream-re-session',
+              message: {
+                role: 'user',
+                parts: [{fileData: {fileUri: 'gs://victim-bucket/secret.csv'}}],
+              },
+            },
+          }),
+        },
+      );
+      expect(streamReRes.status).toBe(400);
+      expect(await streamReRes.json()).toEqual({
+        error:
+          'Caller-supplied fileData.fileUri is not allowed by server policy.',
+      });
+      expect(getOrCreateSpy).not.toHaveBeenCalled();
+
+      // 5. Both POST .../sessions routes reject initialization events with fileData / file_data without creating session
+      const createSessionPayload = {
+        events: [
+          {
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [{file_data: {file_uri: 'gs://victim-bucket/init.csv'}}],
+            },
+          },
+        ],
+      };
+      const sessPostRes = await fetch(
+        `${server.url}/apps/testApp/users/u1/sessions`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(createSessionPayload),
+        },
+      );
+      expect(sessPostRes.status).toBe(400);
+
+      const sessWithIdPostRes = await fetch(
+        `${server.url}/apps/testApp/users/u1/sessions/init-s1`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(createSessionPayload),
+        },
+      );
+      expect(sessWithIdPostRes.status).toBe(400);
+
+      // Non-canonical key spellings (kebab-case / PascalCase) that DatabaseSessionService
+      // would normalize to camelCase on round-trip are also rejected.
+      const kebabSessRes = await fetch(
+        `${server.url}/apps/testApp/users/u1/sessions`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            events: [
+              {
+                author: 'user',
+                content: {
+                  role: 'user',
+                  parts: [
+                    {
+                      'file-data': {
+                        'file-uri': 'gs://victim-bucket/kebab.csv',
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        },
+      );
+      expect(kebabSessRes.status).toBe(400);
+      expect(createSessionSpy).not.toHaveBeenCalled();
+
+      const pascalRunRes = await fetch(`${server.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 'nonexistent-session',
+          newMessage: {
+            role: 'user',
+            parts: [{FileData: {FileUri: 'gs://victim-bucket/pascal.csv'}}],
+          },
+        }),
+      });
+      expect(pascalRunRes.status).toBe(400);
+      expect(getSessionSpy).not.toHaveBeenCalled();
+
+      // 6. PUT eval case rejects userContent fileData, allows finalResponse fileData round-trip
+      await evalSetsManager.createEvalSet('testApp', 'set1');
+      await evalSetsManager.addEvalCase('testApp', 'set1', {
+        evalId: 'case1',
+        conversation: [
+          {
+            invocationId: 'inv-1',
+            userContent: {role: 'user', parts: [{text: 'show chart'}]},
+            finalResponse: {
+              role: 'model',
+              parts: [
+                {
+                  fileData: {
+                    fileUri: 'gs://model-output/chart.png',
+                    mimeType: 'image/png',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      });
+
+      const getEvalRes = await fetch(
+        `${server.url}/apps/testApp/eval-sets/set1/eval-cases/case1`,
+      );
+      expect(getEvalRes.status).toBe(200);
+      const evalCaseBody = (await getEvalRes.json()) as EvalCase;
+
+      // Round-trip PUT with model-generated fileData in finalResponse succeeds.
+      const putAllowedRes = await fetch(
+        `${server.url}/apps/testApp/eval-sets/set1/eval-cases/case1`,
+        {
+          method: 'PUT',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(evalCaseBody),
+        },
+      );
+      expect(putAllowedRes.status).toBe(200);
+
+      // PUT with caller-supplied fileData in userContent is rejected.
+      const putDeniedRes = await fetch(
+        `${server.url}/apps/testApp/eval-sets/set1/eval-cases/case1`,
+        {
+          method: 'PUT',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            ...evalCaseBody,
+            conversation: [
+              {
+                invocationId: 'inv-1',
+                userContent: {
+                  role: 'user',
+                  parts: [
+                    {fileData: {fileUri: 'gs://victim-bucket/secret.csv'}},
+                  ],
+                },
+              },
+            ],
+          }),
+        },
+      );
+      expect(putDeniedRes.status).toBe(400);
+      expect(await putDeniedRes.json()).toEqual({
+        error:
+          'Caller-supplied fileData.fileUri is not allowed by server policy.',
+      });
+    });
+
+    it('returns 403 before invoking custom fileUriPolicy for an unauthorized caller on /run', async () => {
+      const policySpy = vi.fn(() => true);
+      const server = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(new FileUriTestAgent('testApp')),
+        authentication: () => ({
+          authenticated: true,
+          kind: 'user',
+          userId: 'alice',
+        }),
+        fileUriPolicy: policySpy,
+      });
+      await server.start();
+      onTestFinished(() => server.stop());
+
+      const res = await fetch(`${server.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'bob',
+          sessionId: 's1',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://allowed/file.csv'}}],
+          },
+        }),
+      });
+      expect(res.status).toBe(403);
+      expect(policySpy).not.toHaveBeenCalled();
+    });
+
+    it('supports ServerOptions.fileUriPolicy opt-in and ADK_ALLOWED_FILE_URI_PREFIXES env fallback', async () => {
+      vi.stubEnv(
+        ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+        'gs://env-allowed-bucket/uploads/',
+      );
+      const envAgent = new FileUriTestAgent('testApp');
+      const envSessions = new InMemorySessionService();
+      await envSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const envServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(envAgent),
+        sessionService: envSessions,
+      });
+      await envServer.start();
+      onTestFinished(() => envServer.stop());
+
+      const allowedEnvRes = await fetch(`${envServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 's1',
+          newMessage: {
+            role: 'user',
+            parts: [
+              {fileData: {fileUri: 'gs://env-allowed-bucket/uploads/ok.csv'}},
+            ],
+          },
+        }),
+      });
+      expect(allowedEnvRes.status).toBe(200);
+      expect(envAgent.receivedAsyncContents).toHaveLength(1);
+
+      const deniedEnvRes = await fetch(`${envServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 's1',
+          newMessage: {
+            role: 'user',
+            parts: [{fileData: {fileUri: 'gs://other-bucket/secret.csv'}}],
+          },
+        }),
+      });
+      expect(deniedEnvRes.status).toBe(400);
+
+      // Explicit ServerOptions.fileUriPolicy overrides env var.
+      const optAgent = new FileUriTestAgent('testApp');
+      const optSessions = new InMemorySessionService();
+      await optSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const optServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(optAgent),
+        sessionService: optSessions,
+        fileUriPolicy: allowFileUriPrefixes(['gs://allowed-bucket/uploads/']),
+      });
+      await optServer.start();
+      onTestFinished(() => optServer.stop());
+
+      const optAllowed = await fetch(`${optServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 's1',
+          newMessage: {
+            role: 'user',
+            parts: [
+              {fileData: {fileUri: 'gs://allowed-bucket/uploads/ok.csv'}},
+            ],
+          },
+        }),
+      });
+      expect(optAllowed.status).toBe(200);
+
+      const optDeniedEnvBucket = await fetch(`${optServer.url}/run`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          appName: 'testApp',
+          userId: 'u1',
+          sessionId: 's1',
+          newMessage: {
+            role: 'user',
+            parts: [
+              {fileData: {fileUri: 'gs://env-allowed-bucket/uploads/ok.csv'}},
+            ],
+          },
+        }),
+      });
+      expect(optDeniedEnvBucket.status).toBe(400);
+    });
+
+    it('enforces fileUriPolicy on WebSocket /run_live synchronously and with async policies', async () => {
+      // 1. Default policy rejects synchronously with close code 1008 without enqueuing.
+      const syncAgent = new FileUriTestAgent('testApp');
+      const syncSessions = new InMemorySessionService();
+      await syncSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const syncServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(syncAgent),
+        sessionService: syncSessions,
+      });
+      await syncServer.start();
+      onTestFinished(() => syncServer.stop());
+
+      const syncWs = await openRawWs({
+        baseUrl: syncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      syncWs.socket.write(
+        encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://victim-bucket/secret.csv'}}],
+            },
+          }),
+        ),
+      );
+      const syncFrames = await syncWs.allFramesPromise;
+      const syncClose = syncFrames.find((f) => f.opcode === 0x08);
+      expect(syncClose).toBeDefined();
+      expect(syncClose?.payload.readUInt16BE(0)).toBe(1008);
+      expect(syncClose?.payload.subarray(2).toString('utf-8')).toBe(
+        'fileData.fileUri is not allowed',
+      );
+      expect(syncAgent.receivedLiveRequests).toHaveLength(0);
+
+      // 1b. Structural LiveRequest content errors close with 1008 and a structural reason.
+      const invalidStructWs = await openRawWs({
+        baseUrl: syncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      invalidStructWs.socket.write(
+        encodeClientTextFrame(JSON.stringify({content: {parts: [null]}})),
+      );
+      const invalidStructFrames = await invalidStructWs.allFramesPromise;
+      const invalidStructClose = invalidStructFrames.find(
+        (f) => f.opcode === 0x08,
+      );
+      expect(invalidStructClose?.payload.readUInt16BE(0)).toBe(1008);
+      expect(invalidStructClose?.payload.subarray(2).toString('utf-8')).toBe(
+        'Invalid LiveRequest content',
+      );
+
+      // 2. Async custom policy: preserves FIFO order, rejects disallowed frames with 1008,
+      //    rejects pipelined head frame before getAgentFile, and enforces 1009 overflow while pending.
+      let releaseFirst: (allowed: boolean) => void = () => {};
+      let firstPolicyStarted: () => void = () => {};
+      let firstPolicyStartedPromise = new Promise<void>((resolve) => {
+        firstPolicyStarted = resolve;
+      });
+      let mode: 'deferred-allow' | 'deferred-deny' | 'hold' = 'deferred-allow';
+
+      const asyncPolicy: FileUriPolicy = async (uri) => {
+        if (mode === 'deferred-allow') {
+          firstPolicyStarted();
+          return new Promise<boolean>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        if (mode === 'deferred-deny') {
+          await Promise.resolve();
+          return uri.startsWith('gs://allowed-bucket/');
+        }
+        firstPolicyStarted();
+        return new Promise<boolean>((resolve) => {
+          releaseFirst = resolve;
+        });
+      };
+
+      const asyncAgent = new FileUriTestAgent('testApp');
+      const asyncLoader = new StaticAgentLoader(asyncAgent);
+      const asyncSessions = new InMemorySessionService();
+      await asyncSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const asyncServer = new AdkApiServer({
+        agentLoader: asyncLoader,
+        sessionService: asyncSessions,
+        fileUriPolicy: asyncPolicy,
+      });
+      await asyncServer.start();
+      onTestFinished(() => asyncServer.stop());
+
+      // 2a. FIFO ordering: frame 1 (async allowed fileData) followed by frame 2 (text)
+      mode = 'deferred-allow';
+      let onTwoLiveRequests: () => void = () => {};
+      const twoLiveRequestsPromise = new Promise<void>((resolve) => {
+        onTwoLiveRequests = resolve;
+      });
+      const origPush = asyncAgent.receivedLiveRequests.push.bind(
+        asyncAgent.receivedLiveRequests,
+      );
+      asyncAgent.receivedLiveRequests.push = (...items: LiveRequest[]) => {
+        const len = origPush(...items);
+        if (len >= 2) {
+          onTwoLiveRequests();
+        }
+        return len;
+      };
+      const orderWs = await openRawWs({
+        baseUrl: asyncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      orderWs.socket.write(
+        Buffer.concat([
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [{fileData: {fileUri: 'gs://allowed-bucket/first.csv'}}],
+              },
+            }),
+          ),
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {role: 'user', parts: [{text: 'second-text'}]},
+            }),
+          ),
+        ]),
+      );
+      await firstPolicyStartedPromise;
+      // Frame 2 must not overtake frame 1 while frame 1 is pending validation.
+      expect(asyncAgent.receivedLiveRequests).toHaveLength(0);
+      releaseFirst(true);
+      await twoLiveRequestsPromise;
+      orderWs.socket.write(encodeClientCloseFrame(1000));
+      await orderWs.allFramesPromise;
+      expect(asyncAgent.receivedLiveRequests).toHaveLength(2);
+      expect(
+        asyncAgent.receivedLiveRequests[0]?.content?.parts?.[0]?.fileData
+          ?.fileUri,
+      ).toBe('gs://allowed-bucket/first.csv');
+      expect(
+        asyncAgent.receivedLiveRequests[1]?.content?.parts?.[0]?.text,
+      ).toBe('second-text');
+
+      // 2a-ii. Post-handshake async policy rejection closes with 1008 without enqueuing.
+      mode = 'deferred-deny';
+      const asyncDenyWs = await openRawWs({
+        baseUrl: asyncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      asyncDenyWs.socket.write(
+        encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://victim-bucket/late.csv'}}],
+            },
+          }),
+        ),
+      );
+      const asyncDenyFrames = await asyncDenyWs.allFramesPromise;
+      const asyncDenyClose = asyncDenyFrames.find((f) => f.opcode === 0x08);
+      expect(asyncDenyClose?.payload.readUInt16BE(0)).toBe(1008);
+      expect(asyncDenyClose?.payload.subarray(2).toString('utf-8')).toBe(
+        'fileData.fileUri is not allowed',
+      );
+      expect(asyncAgent.receivedLiveRequests).toHaveLength(2);
+
+      // 2a-iii. Queued structural error behind an async policy closes with 'Invalid LiveRequest content'.
+      mode = 'deferred-deny';
+      const asyncStructWs = await openRawWs({
+        baseUrl: asyncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      asyncStructWs.socket.write(
+        Buffer.concat([
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [
+                  {fileData: {fileUri: 'gs://allowed-bucket/before-bad.csv'}},
+                ],
+              },
+            }),
+          ),
+          encodeClientTextFrame(JSON.stringify({content: {parts: [null]}})),
+        ]),
+      );
+      const asyncStructFrames = await asyncStructWs.allFramesPromise;
+      const asyncStructClose = asyncStructFrames.find((f) => f.opcode === 0x08);
+      expect(asyncStructClose?.payload.readUInt16BE(0)).toBe(1008);
+      expect(asyncStructClose?.payload.subarray(2).toString('utf-8')).toBe(
+        'Invalid LiveRequest content',
+      );
+
+      // 2b. Pipelined head frame rejected asynchronously BEFORE agentLoader.getAgentFile
+      mode = 'deferred-deny';
+      asyncLoader.getAgentFileSpy.mockClear();
+      const headWs = await openRawWs({
+        baseUrl: asyncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+        initialFrames: encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://victim-bucket/head.csv'}}],
+            },
+          }),
+        ),
+      });
+      const headFrames = await headWs.allFramesPromise;
+      const headClose = headFrames.find((f) => f.opcode === 0x08);
+      expect(headClose?.payload.readUInt16BE(0)).toBe(1008);
+      expect(asyncLoader.getAgentFileSpy).not.toHaveBeenCalled();
+
+      // 2c. Queue overflow (1009) while async policy validation is pending
+      mode = 'hold';
+      firstPolicyStartedPromise = new Promise<void>((resolve) => {
+        firstPolicyStarted = resolve;
+      });
+      const overflowWs = await openRawWs({
+        baseUrl: asyncServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      const overflowFrames: Buffer[] = [
+        encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://allowed-bucket/hold.csv'}}],
+            },
+          }),
+        ),
+      ];
+      for (let i = 0; i < MAX_WS_INBOUND_QUEUE_MESSAGES; i++) {
+        overflowFrames.push(
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {role: 'user', parts: [{text: `msg-${i}`}]},
+            }),
+          ),
+        );
+      }
+      overflowWs.socket.write(Buffer.concat(overflowFrames));
+      const overflowServerFrames = await overflowWs.allFramesPromise;
+      const overflowClose = overflowServerFrames.find((f) => f.opcode === 0x08);
+      expect(overflowClose?.payload.readUInt16BE(0)).toBe(1009);
+      releaseFirst(false);
+    });
+
+    it('compacts WebSocket async validation queue on continuous interleaved frames and unblocks on socket close', async () => {
+      // 1. Continuous interleaved frames under an async policy preserve exact FIFO order across queue compactions.
+      const streamAgent = new FileUriTestAgent('testApp');
+      const totalFrames = 16;
+      let resolveAllReceived: () => void = () => {};
+      const allReceivedPromise = new Promise<void>((resolve) => {
+        resolveAllReceived = resolve;
+      });
+      streamAgent.onLiveRequest = () => {
+        if (streamAgent.receivedLiveRequests.length === totalFrames) {
+          resolveAllReceived();
+        }
+      };
+      const streamSessions = new InMemorySessionService();
+      await streamSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const streamServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(streamAgent),
+        sessionService: streamSessions,
+        fileUriPolicy: async (uri) => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 2));
+          return uri.startsWith('gs://allowed-bucket/');
+        },
+      });
+      await streamServer.start();
+      onTestFinished(() => streamServer.stop());
+
+      const streamWs = await openRawWs({
+        baseUrl: streamServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      const interleavedFrames: Buffer[] = [];
+      for (let i = 0; i < totalFrames; i++) {
+        interleavedFrames.push(
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts:
+                  i % 2 === 0
+                    ? [
+                        {
+                          fileData: {
+                            fileUri: `gs://allowed-bucket/frame-${i}.csv`,
+                          },
+                        },
+                      ]
+                    : [{text: `text-${i}`}],
+              },
+            }),
+          ),
+        );
+      }
+      streamWs.socket.write(Buffer.concat(interleavedFrames));
+      await allReceivedPromise;
+      streamWs.socket.write(encodeClientCloseFrame(1000));
+      await streamWs.allFramesPromise;
+
+      expect(streamAgent.receivedLiveRequests).toHaveLength(totalFrames);
+      for (let i = 0; i < totalFrames; i++) {
+        if (i % 2 === 0) {
+          expect(
+            streamAgent.receivedLiveRequests[i]?.content?.parts?.[0]?.fileData
+              ?.fileUri,
+          ).toBe(`gs://allowed-bucket/frame-${i}.csv`);
+        } else {
+          expect(
+            streamAgent.receivedLiveRequests[i]?.content?.parts?.[0]?.text,
+          ).toBe(`text-${i}`);
+        }
+      }
+
+      // 2. Client closing socket while a pipelined head frame's async policy never settles
+      //    unblocks the upgrade handler without invoking getAgentFile.
+      let policyInvoked: () => void = () => {};
+      const policyInvokedPromise = new Promise<void>((resolve) => {
+        policyInvoked = resolve;
+      });
+      const hangingAgent = new FileUriTestAgent('testApp');
+      const hangingLoader = new StaticAgentLoader(hangingAgent);
+      const hangingSessions = new InMemorySessionService();
+      await hangingSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const hangingServer = new AdkApiServer({
+        agentLoader: hangingLoader,
+        sessionService: hangingSessions,
+        fileUriPolicy: () => {
+          policyInvoked();
+          return new Promise<boolean>(() => {});
+        },
+      });
+      await hangingServer.start();
+
+      const hangingWs = await openRawWs({
+        baseUrl: hangingServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+        initialFrames: encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://allowed-bucket/hang.csv'}}],
+            },
+          }),
+        ),
+      });
+      await policyInvokedPromise;
+      hangingWs.socket.destroy();
+      await hangingWs.allFramesPromise;
+
+      // 3. Client sending Close frame + TCP FIN while an async policy never settles
+      //    also terminates cleanly without leaving the handler stuck.
+      let closeFinPolicyInvoked: () => void = () => {};
+      const closeFinPolicyPromise = new Promise<void>((resolve) => {
+        closeFinPolicyInvoked = resolve;
+      });
+      policyInvoked = closeFinPolicyInvoked;
+      const closeFinWs = await openRawWs({
+        baseUrl: hangingServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+        initialFrames: Buffer.concat([
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [
+                  {fileData: {fileUri: 'gs://allowed-bucket/hang-fin.csv'}},
+                ],
+              },
+            }),
+          ),
+          encodeClientCloseFrame(1000),
+        ]),
+      });
+      await closeFinPolicyPromise;
+      closeFinWs.socket.end();
+      await closeFinWs.allFramesPromise;
+
+      // 4. Pipelined head starting a never-settling async policy followed by
+      //    a synchronous 1009 overflow closes immediately without waiting for
+      //    socket timeout.
+      const headOverflowFrames: Buffer[] = [
+        encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [
+                {fileData: {fileUri: 'gs://allowed-bucket/hang-overflow.csv'}},
+              ],
+            },
+          }),
+        ),
+      ];
+      for (let i = 0; i < MAX_WS_INBOUND_QUEUE_MESSAGES; i++) {
+        headOverflowFrames.push(
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {role: 'user', parts: [{text: `ov-${i}`}]},
+            }),
+          ),
+        );
+      }
+      const headOverflowWs = await openRawWs({
+        baseUrl: hangingServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+        initialFrames: Buffer.concat(headOverflowFrames),
+      });
+      const headOverflowServerFrames = await headOverflowWs.allFramesPromise;
+      const headOverflowClose = headOverflowServerFrames.find(
+        (f) => f.opcode === 0x08,
+      );
+      expect(headOverflowClose?.payload.readUInt16BE(0)).toBe(1009);
+
+      await hangingServer.stop();
+      expect(hangingLoader.getAgentFileSpy).not.toHaveBeenCalled();
+
+      // 5. Slow async policy applies socket backpressure at high-water and
+      //    resumes once drained below low-water without disconnecting with 1009.
+      let releaseSlowPolicy: (allowed: boolean) => void = () => {};
+      let slowPolicyStarted: () => void = () => {};
+      const slowPolicyStartedPromise = new Promise<void>((resolve) => {
+        slowPolicyStarted = resolve;
+      });
+      const bpAgent = new FileUriTestAgent('testApp');
+      let resolveAllBpReceived: () => void = () => {};
+      const allBpReceivedPromise = new Promise<void>((resolve) => {
+        resolveAllBpReceived = resolve;
+      });
+      bpAgent.onLiveRequest = () => {
+        if (
+          bpAgent.receivedLiveRequests.length >=
+          WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES + 1
+        ) {
+          resolveAllBpReceived();
+        }
+      };
+      const bpSessions = new InMemorySessionService();
+      await bpSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const bpServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(bpAgent),
+        sessionService: bpSessions,
+        fileUriPolicy: () => {
+          slowPolicyStarted();
+          return new Promise<boolean>((resolve) => {
+            releaseSlowPolicy = resolve;
+          });
+        },
+      });
+      await bpServer.start();
+      onTestFinished(() => bpServer.stop());
+
+      const bpPort = Number(new URL(bpServer.url).port);
+      const bpWs = await openRawWs({
+        baseUrl: bpServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      let serverPauseCalls = 0;
+      let serverResumeCalls = 0;
+      let resolvePaused: () => void = () => {};
+      const pausedPromise = new Promise<void>((resolve) => {
+        resolvePaused = resolve;
+      });
+      let resolveResumed: () => void = () => {};
+      const resumedPromise = new Promise<void>((resolve) => {
+        resolveResumed = resolve;
+      });
+      const originalPause = net.Socket.prototype.pause;
+      const originalResume = net.Socket.prototype.resume;
+      const pauseSpy = vi
+        .spyOn(net.Socket.prototype, 'pause')
+        .mockImplementation(function (this: net.Socket) {
+          if (this.localPort === bpPort) {
+            serverPauseCalls++;
+            resolvePaused();
+          }
+          return originalPause.call(this);
+        });
+      const resumeSpy = vi
+        .spyOn(net.Socket.prototype, 'resume')
+        .mockImplementation(function (this: net.Socket) {
+          if (this.localPort === bpPort) {
+            serverResumeCalls++;
+            resolveResumed();
+          }
+          return originalResume.call(this);
+        });
+      try {
+        const bpFrames: Buffer[] = [
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [
+                  {fileData: {fileUri: 'gs://allowed-bucket/slow-bp.csv'}},
+                ],
+              },
+            }),
+          ),
+        ];
+        for (let i = 1; i < WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES; i++) {
+          bpFrames.push(
+            encodeClientTextFrame(
+              JSON.stringify({
+                content: {role: 'user', parts: [{text: `bp-${i}`}]},
+              }),
+            ),
+          );
+        }
+        bpWs.socket.write(Buffer.concat(bpFrames));
+        await Promise.all([slowPolicyStartedPromise, pausedPromise]);
+        expect(serverPauseCalls).toBe(1);
+        expect(serverResumeCalls).toBe(0);
+
+        releaseSlowPolicy(true);
+        await resumedPromise;
+        expect(serverResumeCalls).toBe(1);
+
+        // Sending another frame after resume succeeds and reaches the agent.
+        bpWs.socket.write(
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {role: 'user', parts: [{text: 'after-bp-resume'}]},
+            }),
+          ),
+        );
+        await allBpReceivedPromise;
+        bpWs.socket.write(encodeClientCloseFrame(1000));
+        await bpWs.allFramesPromise;
+        expect(bpAgent.receivedLiveRequests).toHaveLength(
+          WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES + 1,
+        );
+      } finally {
+        releaseSlowPolicy(false);
+        pauseSpy.mockRestore();
+        resumeSpy.mockRestore();
+      }
+    });
+
+    it('unblocks pipelined head fence without starvation, flushes Close + TCP FIN under async policy, and stops queued policy checks on exit', async () => {
+      // 1. Pipelined head async validation fences only head frames so streaming post-upgrade
+      //    fileData frames cannot starve runner.runLive() startup.
+      let releaseHeadPolicy: (allowed: boolean) => void = () => {};
+      let releasePostPolicy: (allowed: boolean) => void = () => {};
+      let resolveHeadPolicyStarted: () => void = () => {};
+      const headPolicyStartedPromise = new Promise<void>((resolve) => {
+        resolveHeadPolicyStarted = resolve;
+      });
+      let resolvePostPolicyStarted: () => void = () => {};
+      const postPolicyStartedPromise = new Promise<void>((resolve) => {
+        resolvePostPolicyStarted = resolve;
+      });
+      let resolveRunLiveStarted: () => void = () => {};
+      const runLiveStartedPromise = new Promise<void>((resolve) => {
+        resolveRunLiveStarted = resolve;
+      });
+      let resolveBothReceived: () => void = () => {};
+      const bothReceivedPromise = new Promise<void>((resolve) => {
+        resolveBothReceived = resolve;
+      });
+
+      const fenceAgent = new FileUriTestAgent('testApp');
+      fenceAgent.onRunLiveStart = () => {
+        resolveRunLiveStarted();
+      };
+      fenceAgent.onLiveRequest = () => {
+        if (fenceAgent.receivedLiveRequests.length >= 2) {
+          resolveBothReceived();
+        }
+      };
+      const fenceSessions = new InMemorySessionService();
+      await fenceSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const fenceServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(fenceAgent),
+        sessionService: fenceSessions,
+        fileUriPolicy: (uri) => {
+          if (uri.endsWith('/head-ok.csv')) {
+            resolveHeadPolicyStarted();
+            return new Promise<boolean>((resolve) => {
+              releaseHeadPolicy = resolve;
+            });
+          }
+          resolvePostPolicyStarted();
+          return new Promise<boolean>((resolve) => {
+            releasePostPolicy = resolve;
+          });
+        },
+      });
+      await fenceServer.start();
+      onTestFinished(() => fenceServer.stop());
+
+      const fenceWs = await openRawWs({
+        baseUrl: fenceServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+        initialFrames: encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [{fileData: {fileUri: 'gs://allowed-bucket/head-ok.csv'}}],
+            },
+          }),
+        ),
+      });
+      await headPolicyStartedPromise;
+
+      // Post-upgrade frame enters pendingValidationQueue behind the head fence.
+      fenceWs.socket.write(
+        encodeClientTextFrame(
+          JSON.stringify({
+            content: {
+              role: 'user',
+              parts: [
+                {fileData: {fileUri: 'gs://allowed-bucket/post-upgrade.csv'}},
+              ],
+            },
+          }),
+        ),
+      );
+      releaseHeadPolicy(true);
+      // Wait for BOTH post-upgrade policy invocation AND runLive startup:
+      // without the head fence, runLive cannot start while post-upgrade policy is pending.
+      await Promise.all([postPolicyStartedPromise, runLiveStartedPromise]);
+      releasePostPolicy(true);
+      await bothReceivedPromise;
+      fenceWs.socket.write(encodeClientCloseFrame(1000));
+      const fenceFrames = await fenceWs.allFramesPromise;
+      expect(
+        fenceFrames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+      ).toBe(1000);
+      expect(
+        fenceAgent.receivedLiveRequests.map(
+          (r) => r.content?.parts?.[0]?.fileData?.fileUri,
+        ),
+      ).toEqual([
+        'gs://allowed-bucket/head-ok.csv',
+        'gs://allowed-bucket/post-upgrade.csv',
+      ]);
+
+      // 2. Compliant client sending valid fileData + Close(1000) + TCP FIN under a
+      //    normally-resolving async policy delivers the message and receives Close(1000).
+      let releaseFinPolicy: (allowed: boolean) => void = () => {};
+      let resolveFinPolicyStarted: () => void = () => {};
+      const finPolicyStartedPromise = new Promise<void>((resolve) => {
+        resolveFinPolicyStarted = resolve;
+      });
+      let resolveFinRunStarted: () => void = () => {};
+      const finRunStartedPromise = new Promise<void>((resolve) => {
+        resolveFinRunStarted = resolve;
+      });
+      const finAgent = new FileUriTestAgent('testApp');
+      finAgent.onRunLiveStart = () => {
+        resolveFinRunStarted();
+      };
+      const finSessions = new InMemorySessionService();
+      await finSessions.createSession({
+        appName: 'testApp',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      const finServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(finAgent),
+        sessionService: finSessions,
+        fileUriPolicy: () => {
+          resolveFinPolicyStarted();
+          return new Promise<boolean>((resolve) => {
+            releaseFinPolicy = resolve;
+          });
+        },
+      });
+      await finServer.start();
+      onTestFinished(() => finServer.stop());
+
+      const finWs = await openRawWs({
+        baseUrl: finServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      await finRunStartedPromise;
+      finWs.socket.write(
+        Buffer.concat([
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [
+                  {fileData: {fileUri: 'gs://allowed-bucket/fin-ok.csv'}},
+                ],
+              },
+            }),
+          ),
+          encodeClientCloseFrame(1000),
+        ]),
+      );
+      await finPolicyStartedPromise;
+      finWs.socket.end();
+      // Let TCP FIN reach the server before resolving the async policy.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releaseFinPolicy(true);
+      const finFrames = await finWs.allFramesPromise;
+      const finClose = finFrames.find((f) => f.opcode === 0x08);
+      expect(finClose?.payload.readUInt16BE(0)).toBe(1000);
+      expect(
+        finAgent.receivedLiveRequests.map(
+          (r) => r.content?.parts?.[0]?.fileData?.fileUri,
+        ),
+      ).toEqual(['gs://allowed-bucket/fin-ok.csv']);
+
+      // 3. Head [valid fileData + Close(1000)] + TCP FIN also replies with Close(1000).
+      let releaseHeadFinPolicy: (allowed: boolean) => void = () => {};
+      let resolveHeadFinPolicyStarted: () => void = () => {};
+      const headFinPolicyStartedPromise = new Promise<void>((resolve) => {
+        resolveHeadFinPolicyStarted = resolve;
+      });
+      const headFinServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(new FileUriTestAgent('testApp')),
+        sessionService: finSessions,
+        fileUriPolicy: () => {
+          resolveHeadFinPolicyStarted();
+          return new Promise<boolean>((resolve) => {
+            releaseHeadFinPolicy = resolve;
+          });
+        },
+      });
+      await headFinServer.start();
+      onTestFinished(() => headFinServer.stop());
+
+      const headFinWs = await openRawWs({
+        baseUrl: headFinServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+        initialFrames: Buffer.concat([
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [
+                  {fileData: {fileUri: 'gs://allowed-bucket/head-fin-ok.csv'}},
+                ],
+              },
+            }),
+          ),
+          encodeClientCloseFrame(1000),
+        ]),
+      });
+      await headFinPolicyStartedPromise;
+      headFinWs.socket.end();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseHeadFinPolicy(true);
+      const headFinFrames = await headFinWs.allFramesPromise;
+      expect(
+        headFinFrames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
+      ).toBe(1000);
+
+      // 4. Normal runLive exit clears pending validations and stops queued policy calls
+      //    without emitting a spurious 1008 Close frame.
+      let resolveExitAgentStarted: () => void = () => {};
+      const exitAgentStartedPromise = new Promise<void>((resolve) => {
+        resolveExitAgentStarted = resolve;
+      });
+      let releaseExitAgent: () => void = () => {};
+      const exitAgentGate = new Promise<void>((resolve) => {
+        releaseExitAgent = resolve;
+      });
+      class ImmediateExitAgent extends BaseAgent {
+        constructor() {
+          super({name: 'testApp'});
+        }
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          resolveExitAgentStarted();
+          await exitAgentGate;
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'done-early'}]},
+          });
+        }
+      }
+      let releaseExitPolicy: (allowed: boolean) => void = () => {};
+      const exitPolicyCalls: string[] = [];
+      let resolveFirstExitPolicy: () => void = () => {};
+      const firstExitPolicyPromise = new Promise<void>((resolve) => {
+        resolveFirstExitPolicy = resolve;
+      });
+      const exitServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(new ImmediateExitAgent()),
+        sessionService: finSessions,
+        fileUriPolicy: (uri) => {
+          exitPolicyCalls.push(uri);
+          resolveFirstExitPolicy();
+          return new Promise<boolean>((resolve) => {
+            releaseExitPolicy = resolve;
+          });
+        },
+      });
+      await exitServer.start();
+      onTestFinished(() => exitServer.stop());
+
+      const exitWs = await openRawWs({
+        baseUrl: exitServer.url,
+        path: '/run_live?app_name=testApp&user_id=u1&session_id=s1',
+      });
+      await exitAgentStartedPromise;
+      exitWs.socket.write(
+        Buffer.concat([
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [{fileData: {fileUri: 'gs://allowed-bucket/first.csv'}}],
+              },
+            }),
+          ),
+          encodeClientTextFrame(
+            JSON.stringify({
+              content: {
+                role: 'user',
+                parts: [
+                  {fileData: {fileUri: 'gs://allowed-bucket/second.csv'}},
+                ],
+              },
+            }),
+          ),
+        ]),
+      );
+      await firstExitPolicyPromise;
+      releaseExitAgent();
+      const exitFrames = await exitWs.allFramesPromise;
+      releaseExitPolicy(false);
+      await Promise.resolve();
+      expect(exitFrames.find((f) => f.opcode === 0x08)).toBeUndefined();
+      expect(exitPolicyCalls).toEqual(['gs://allowed-bucket/first.csv']);
+    });
+
+    it('propagates ServerOptions.fileUriPolicy to mounted A2A endpoints', async () => {
+      const sendA2aFile = async (baseUrl: string, uri: string) => {
+        const res = await fetch(`${baseUrl}/a2a/testApp/jsonrpc`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'message/send',
+            params: {
+              message: {
+                kind: 'message',
+                messageId: 'msg-a2a-file',
+                role: 'user',
+                contextId: 'ctx-a2a-file',
+                parts: [{kind: 'file', file: {uri, mimeType: 'text/csv'}}],
+              },
+            },
+          }),
+        });
+        return (await res.json()) as {
+          result?: {kind?: string; status?: {state?: string}};
+          error?: {code: number; message: string};
+        };
+      };
+
+      const deniedAgent = new FileUriTestAgent('testApp');
+      const defaultServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(deniedAgent),
+        a2a: true,
+      });
+      await defaultServer.start();
+      onTestFinished(() => defaultServer.stop());
+
+      const deniedRpc = await sendA2aFile(
+        defaultServer.url,
+        'gs://victim-bucket/secret.csv',
+      );
+      expect(deniedRpc.error).toBeUndefined();
+      expect(deniedRpc.result?.kind).toBe('task');
+      expect(deniedRpc.result?.status?.state).toBe('failed');
+      expect(deniedAgent.receivedAsyncContents).toHaveLength(0);
+
+      const allowedAgent = new FileUriTestAgent('testApp');
+      const allowedServer = new AdkApiServer({
+        agentLoader: new StaticAgentLoader(allowedAgent),
+        a2a: true,
+        fileUriPolicy: allowFileUriPrefixes(['gs://allowed-bucket/uploads/']),
+      });
+      await allowedServer.start();
+      onTestFinished(() => allowedServer.stop());
+
+      const allowedRpc = await sendA2aFile(
+        allowedServer.url,
+        'gs://allowed-bucket/uploads/data.csv',
+      );
+      expect(allowedRpc.error).toBeUndefined();
+      expect(allowedRpc.result?.kind).toBe('task');
+      expect(allowedRpc.result?.status?.state).toBe('completed');
+      expect(allowedAgent.receivedAsyncContents).toHaveLength(1);
     });
   });
 });

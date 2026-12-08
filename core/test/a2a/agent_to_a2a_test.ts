@@ -36,6 +36,10 @@ import {InMemoryMemoryService} from '../../src/memory/in_memory_memory_service.j
 import {Runner} from '../../src/runner/runner.js';
 import {BaseSessionService} from '../../src/sessions/base_session_service.js';
 import {InMemorySessionService} from '../../src/sessions/in_memory_session_service.js';
+import {
+  allowFileUriPrefixes,
+  type FileUriPolicy,
+} from '../../src/utils/file_uri_policy.js';
 import {logger} from '../../src/utils/logger.js';
 import {START} from '../../src/workflow/base_node.js';
 import {node} from '../../src/workflow/node.js';
@@ -1342,6 +1346,52 @@ describe('toA2a', () => {
       await expect(taskStore.load('task-both-fail', bobCtx)).resolves.toEqual(
         bobTask,
       );
+    });
+  });
+
+  describe('fileUriPolicy option', () => {
+    it('forwards fileUriPolicy to the default A2AAgentExecutor', async () => {
+      const policy = allowFileUriPrefixes(['gs://allowed-bucket/uploads/']);
+
+      await toA2a(agent, {
+        allowUnauthenticated: true,
+        fileUriPolicy: policy,
+      });
+
+      expect(A2AAgentExecutor).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fileUriPolicy: policy,
+        }),
+      );
+    });
+
+    it('throws TypeError when fileUriPolicy is not a function', async () => {
+      await expect(
+        toA2a(agent, {
+          allowUnauthenticated: true,
+          fileUriPolicy: 'invalid' as unknown as FileUriPolicy,
+        }),
+      ).rejects.toThrow(TypeError);
+    });
+
+    it('logs a warning when both agentExecutorFactory and fileUriPolicy are provided', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const customExecutor = {} as unknown as A2AAgentExecutor;
+        await toA2a(agent, {
+          allowUnauthenticated: true,
+          agentExecutorFactory: () => customExecutor,
+          fileUriPolicy: allowFileUriPrefixes(['gs://allowed-bucket/']),
+        });
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'Both agentExecutorFactory and fileUriPolicy were provided',
+          ),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
   });
 });

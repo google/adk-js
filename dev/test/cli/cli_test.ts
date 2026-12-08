@@ -3911,6 +3911,7 @@ describe('CLI Entrypoint', () => {
         'a2a_auth_token',
         'allow_origins',
         'allow_unauthenticated_api',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4028,6 +4029,7 @@ describe('CLI Entrypoint', () => {
         'a2a_auth_token',
         'allow_origins',
         'allow_unauthenticated_api',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4137,6 +4139,101 @@ describe('CLI Entrypoint', () => {
         reloadAgents: true,
         extraPlugins: ['@google/adk#LoggingPlugin'],
       });
+    });
+
+    it('passes parsed fileUriPolicy to AdkApiServer for --allowed_file_uri_prefixes and --allowed-file-uri-prefixes', async () => {
+      await parse([
+        'web',
+        './agents-web',
+        '--allowed_file_uri_prefixes',
+        'gs://allowed-bucket/uploads/, https://files.example.com/docs/',
+      ]);
+
+      const webCall = vi.mocked(AdkApiServer).mock.calls.at(-1)?.[0];
+      expect(typeof webCall?.fileUriPolicy).toBe('function');
+      expect(
+        webCall?.fileUriPolicy?.('gs://allowed-bucket/uploads/a.csv'),
+      ).toBe(true);
+      expect(
+        webCall?.fileUriPolicy?.('https://files.example.com/docs/a.pdf'),
+      ).toBe(true);
+      expect(webCall?.fileUriPolicy?.('gs://victim-bucket/secret.csv')).toBe(
+        false,
+      );
+
+      await parse([
+        'api_server',
+        './agents-api',
+        '--allowed-file-uri-prefixes',
+        'gs://api-bucket/public/',
+      ]);
+
+      const apiCall = vi.mocked(AdkApiServer).mock.calls.at(-1)?.[0];
+      expect(typeof apiCall?.fileUriPolicy).toBe('function');
+      expect(apiCall?.fileUriPolicy?.('gs://api-bucket/public/a.csv')).toBe(
+        true,
+      );
+      expect(apiCall?.fileUriPolicy?.('gs://api-bucket/private/a.csv')).toBe(
+        false,
+      );
+    });
+
+    it('filters empty entries on trailing commas and treats empty --allowed_file_uri_prefixes as deny-all', async () => {
+      await parse([
+        'api_server',
+        './agents-api',
+        '--allowed_file_uri_prefixes',
+        'gs://api-bucket/public/, ',
+      ]);
+
+      const trailingCall = vi.mocked(AdkApiServer).mock.calls.at(-1)?.[0];
+      expect(typeof trailingCall?.fileUriPolicy).toBe('function');
+      expect(
+        trailingCall?.fileUriPolicy?.('gs://api-bucket/public/a.csv'),
+      ).toBe(true);
+      expect(
+        trailingCall?.fileUriPolicy?.('gs://api-bucket/private/a.csv'),
+      ).toBe(false);
+
+      await parse([
+        'api_server',
+        './agents-api',
+        '--allowed_file_uri_prefixes',
+        '',
+      ]);
+
+      const emptyCall = vi.mocked(AdkApiServer).mock.calls.at(-1)?.[0];
+      expect(typeof emptyCall?.fileUriPolicy).toBe('function');
+      expect(emptyCall?.fileUriPolicy?.('gs://api-bucket/public/a.csv')).toBe(
+        false,
+      );
+    });
+
+    it('omits fileUriPolicy when --allowed_file_uri_prefixes is not provided', async () => {
+      await parse(['api_server', './agents-api']);
+
+      const apiCall = vi.mocked(AdkApiServer).mock.calls.at(-1)?.[0];
+      expect(apiCall).toBeDefined();
+      expect(Object.hasOwn(apiCall ?? {}, 'fileUriPolicy')).toBe(false);
+    });
+
+    it('fails fast on invalid --allowed_file_uri_prefixes values', async () => {
+      const exitSpy = vi
+        .spyOn(process, 'exit')
+        .mockImplementation((() => undefined) as never);
+      try {
+        await parse([
+          'api_server',
+          './agents-api',
+          '--allowed_file_uri_prefixes',
+          'gs://',
+        ]);
+
+        expect(exitSpy).toHaveBeenCalledWith(1);
+        expect(vi.mocked(AdkApiServer)).not.toHaveBeenCalled();
+      } finally {
+        exitSpy.mockRestore();
+      }
     });
 
     it('parses kebab-case auth and dev-route flags without consuming positional agents_dir', async () => {
