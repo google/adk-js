@@ -8,6 +8,7 @@ import {
   ActiveStreamingTool,
   AsyncQueue,
   AUTH_PREPROCESSOR,
+  AuthCredentialTypes,
   BaseAgent,
   BaseLlm,
   BaseLlmConnection,
@@ -24,6 +25,7 @@ import {
   createCacheMetadata,
   createContextCacheConfig,
   createEvent,
+  createEventActions,
   createResumabilityConfig,
   createRunConfig,
   createSession,
@@ -51,10 +53,14 @@ import {
   LlmResponse,
   LongRunningFunctionTool,
   node,
+  NodeTool,
   PlanReActPlanner,
   PluginManager,
   ReadonlyContext,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
+  RequestInput,
   RunAsyncToolRequest,
   Runner,
   Session,
@@ -70,7 +76,9 @@ import {
   ToolProcessLlmRequest,
   validateGenerateContentConfig,
   VertexAiSearchTool,
+  type AuthConfig,
   type LiveRequest,
+  type NodeContext,
 } from '@google/adk';
 import {
   Content,
@@ -3157,6 +3165,89 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
         },
       },
     ]);
+  });
+
+  it('initializes activeStreamingTools with a null prototype in runLive for prototype-named streaming tools', async () => {
+    const protoStreamTool = new FunctionTool({
+      name: '__proto__',
+      description: 'yields live updates for __proto__',
+      parameters: z4.object({topic: z4.string()}),
+      execute: async function* ({topic}) {
+        yield `proto:${topic}`;
+      },
+    });
+    let observedActiveTools: InvocationContext['activeStreamingTools'];
+    class CaptureActiveToolsPlugin extends BasePlugin {
+      constructor() {
+        super('capture_active_tools');
+      }
+
+      override async afterToolCallback({
+        toolContext,
+      }: {
+        tool: BaseTool;
+        toolArgs: {[key: string]: unknown};
+        toolContext: Context;
+        result: {[key: string]: unknown};
+      }) {
+        observedActiveTools =
+          toolContext.invocationContext.activeStreamingTools;
+        return undefined;
+      }
+    }
+    const connection = new ScriptedLiveConnection([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-proto-1',
+                name: '__proto__',
+                args: {topic: 'check'},
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'live_proto_agent',
+      model: new ScriptedLiveLlm(connection),
+      tools: [protoStreamTool],
+    });
+    const session = createSession({
+      id: 'sess_live_proto',
+      appName: 'test-app',
+      userId: 'test-user',
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    try {
+      const ctx = new InvocationContext({
+        invocationId: 'inv_live_proto',
+        session,
+        agent,
+        liveRequestQueue,
+        pluginManager: new PluginManager([new CaptureActiveToolsPlugin()]),
+      });
+
+      for await (const _ of agent.runLive(ctx)) {
+        // drain
+      }
+
+      expect(observedActiveTools).toBeDefined();
+      if (observedActiveTools) {
+        expect(Object.getPrototypeOf(observedActiveTools)).toBeNull();
+        expect(Object.hasOwn(observedActiveTools, '__proto__')).toBe(true);
+        const activeEntry = observedActiveTools['__proto__'];
+        await activeEntry?.task?.promise;
+      }
+      expect(
+        Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')?.value,
+      ).toBeUndefined();
+    } finally {
+      liveRequestQueue.close();
+    }
   });
 
   it('executes a tool call and responseProcessors exactly once when supportCfc is true', async () => {
@@ -9490,5 +9581,516 @@ describe('LlmAgent search tool multi-tool bypass wrapping', () => {
     } finally {
       registerGoogleSearchAgentToolFactory(previous);
     }
+  });
+});
+
+describe('LlmAgent preprocess endInvocation transfer guard', () => {
+  it('does not dispatch transferToAgent when RequestConfirmationLlmRequestProcessor emits a follow-up confirmation gate', async () => {
+    const targetModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Should not run'}]}}],
+    ]);
+    const targetAgent = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Target agent.',
+      model: targetModel,
+    });
+    const reconfirmTool = new FunctionTool({
+      name: 'stepTwo',
+      description: 'Requests follow-up confirmation on resume.',
+      execute: (_args, toolContext) => {
+        toolContext?.requestConfirmation({hint: 'Confirm step 2?'});
+        return {pending: true};
+      },
+    });
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-transfer-parallel',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'pausedTarget'},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-step-two',
+                  name: 'stepTwo',
+                  args: {},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [targetAgent],
+      tools: [reconfirmTool],
+      beforeToolCallback: ({tool, context}) => {
+        if (
+          (tool.name === 'transfer_to_agent' || tool.name === 'stepTwo') &&
+          !context.toolConfirmation
+        ) {
+          context.requestConfirmation({hint: `Approve ${tool.name}?`});
+          return {error: 'Requires confirmation'};
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'confirmTransferPauseApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'confirmTransferPauseApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const turn1Events: Event[] = [];
+    for await (const ev of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Start parallel transfer'}]},
+    })) {
+      turn1Events.push(ev);
+    }
+
+    const gateCalls = turn1Events
+      .flatMap((ev) => getFunctionCalls(ev))
+      .filter((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(gateCalls).toHaveLength(2);
+
+    const turn2Events: Event[] = [];
+    for await (const ev of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: gateCalls.map((fc) => ({
+          functionResponse: {
+            id: fc.id,
+            name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+            response: {confirmed: true},
+          },
+        })),
+      },
+    })) {
+      turn2Events.push(ev);
+    }
+
+    expect(targetModel.callCount).toBe(0);
+    expect(coordinatorModel.callCount).toBe(1);
+    const followUpGates = turn2Events
+      .flatMap((ev) => getFunctionCalls(ev))
+      .filter((fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME);
+    expect(followUpGates).toHaveLength(1);
+  });
+
+  it('does not dispatch transferToAgent when RequestInputLlmRequestProcessor pauses for pending input', async () => {
+    const targetModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Should not run'}]}}],
+    ]);
+    const targetAgent = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Target agent.',
+      model: targetModel,
+    });
+    const doneNodeTool = new NodeTool(
+      node(
+        (ctx: NodeContext) => {
+          if (ctx.resumeInputs['int-done'] === undefined) {
+            return new RequestInput({
+              interruptId: 'int-done',
+              message: 'Approve done?',
+            });
+          }
+          return 'done';
+        },
+        {name: 'doneNode', inputSchema: z3.object({topic: z3.string()})},
+      ),
+    );
+    const pauseNodeTool = new NodeTool(
+      node(
+        () =>
+          new RequestInput({
+            interruptId: 'int-still-open',
+            message: 'Need follow-up input?',
+          }),
+        {name: 'pauseNode', inputSchema: z3.object({topic: z3.string()})},
+      ),
+    );
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-done-node',
+                  name: 'doneNode',
+                  args: {topic: 'a'},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-pause-node',
+                  name: 'pauseNode',
+                  args: {topic: 'b'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [targetAgent],
+      tools: [doneNodeTool, pauseNodeTool],
+      afterToolCallback: ({tool, response, context}) => {
+        if (tool.name === 'doneNode' && Object.hasOwn(response, 'result')) {
+          context.actions.transferToAgent = 'pausedTarget';
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'inputTransferPauseApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'inputTransferPauseApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Start parallel nodes'}]},
+    })) {
+      // drain turn 1
+    }
+
+    const turn2Events: Event[] = [];
+    for await (const ev of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'int-done',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'proceed'},
+            },
+          },
+        ],
+      },
+    })) {
+      turn2Events.push(ev);
+    }
+
+    expect(targetModel.callCount).toBe(0);
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(
+      turn2Events
+        .flatMap((ev) => getFunctionCalls(ev))
+        .some(
+          (fc) =>
+            fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME &&
+            fc.id === 'int-still-open',
+        ),
+    ).toBe(true);
+  });
+
+  it('does not dispatch transferToAgent when a request processor marks endInvocation before yielding', async () => {
+    const targetModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Should not run'}]}}],
+    ]);
+    const targetAgent = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Target agent.',
+      model: targetModel,
+    });
+    class PausingTransferProcessor extends BaseLlmRequestProcessor {
+      override async *runAsync(
+        invocationContext: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        invocationContext.endInvocation = true;
+        yield createEvent({
+          invocationId: invocationContext.invocationId,
+          author: invocationContext.agent?.name ?? 'coordinatorAgent',
+          branch: invocationContext.branch,
+          actions: createEventActions({transferToAgent: 'pausedTarget'}),
+        });
+      }
+    }
+    const coordinatorModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Unexpected'}]}}],
+    ]);
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [targetAgent],
+      requestProcessors: [new PausingTransferProcessor()],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-guard',
+      agent: coordinatorAgent,
+      session: createSession({
+        id: 'sess-guard',
+        appName: 'app',
+        userId: 'u',
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const events: Event[] = [];
+    for await (const ev of coordinatorAgent.runAsync(ctx)) {
+      events.push(ev);
+    }
+
+    expect(events).toHaveLength(1);
+    expect(events[0]?.actions.transferToAgent).toBe('pausedTarget');
+    expect(targetModel.callCount).toBe(0);
+    expect(coordinatorModel.callCount).toBe(0);
+  });
+});
+
+describe('LlmAgent postprocess endInvocation transfer guard', () => {
+  it('pauses instead of dispatching transferToAgent when transfer_to_agent runs in parallel with a pausing NodeTool', async () => {
+    const targetBeforeAgentSpy = vi.fn(async () => undefined);
+    const targetModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Should not run'}]}}],
+    ]);
+    const targetAgent = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Target agent.',
+      model: targetModel,
+      beforeAgentCallback: targetBeforeAgentSpy,
+    });
+    const afterAgentSpy = vi.fn(async () => undefined);
+    const pauseNodeTool = new NodeTool(
+      node(
+        () =>
+          new RequestInput({
+            interruptId: 'int-parallel-pause',
+            message: 'Need input before transfer?',
+          }),
+        {name: 'pauseNode', inputSchema: z3.object({topic: z3.string()})},
+      ),
+    );
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-transfer-node',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'pausedTarget'},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-pause-node',
+                  name: 'pauseNode',
+                  args: {topic: 'alpha'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [targetAgent],
+      tools: [pauseNodeTool],
+      afterAgentCallback: afterAgentSpy,
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'postprocessNodeTransferPauseApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'postprocessNodeTransferPauseApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const ev of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Start parallel pause'}]},
+    })) {
+      events.push(ev);
+    }
+
+    expect(targetModel.callCount).toBe(0);
+    expect(targetBeforeAgentSpy).not.toHaveBeenCalled();
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(afterAgentSpy).not.toHaveBeenCalled();
+    expect(
+      events
+        .flatMap((ev) => getFunctionCalls(ev))
+        .some(
+          (fc) =>
+            fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME &&
+            fc.id === 'int-parallel-pause',
+        ),
+    ).toBe(true);
+    expect(
+      events.some((ev) => ev.actions.transferToAgent === 'pausedTarget'),
+    ).toBe(true);
+  });
+
+  it('pauses instead of dispatching transferToAgent when transfer_to_agent runs in parallel with a tool calling requestCredential', async () => {
+    const targetBeforeAgentSpy = vi.fn(async () => undefined);
+    const targetModel = new CountingMockLlm([
+      [{content: {role: 'model', parts: [{text: 'Should not run'}]}}],
+    ]);
+    const targetAgent = new LlmAgent({
+      name: 'pausedTarget',
+      description: 'Target agent.',
+      model: targetModel,
+      beforeAgentCallback: targetBeforeAgentSpy,
+    });
+    const afterAgentSpy = vi.fn(async () => undefined);
+    const authConfig: AuthConfig = {
+      credentialKey: 'parallel-cred',
+      authScheme: {
+        type: 'apiKey',
+        in: 'header',
+        name: 'X-Api-Key',
+      },
+      rawAuthCredential: {authType: AuthCredentialTypes.API_KEY},
+    };
+    const requestCredentialTool = new FunctionTool({
+      name: 'fetchToken',
+      description: 'Requests credentials before proceeding.',
+      execute: (_args, toolContext) => {
+        toolContext?.requestCredential(authConfig);
+        return {status: 'auth_required'};
+      },
+    });
+    const coordinatorModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-transfer-auth',
+                  name: 'transfer_to_agent',
+                  args: {agent_name: 'pausedTarget'},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-fetch-token',
+                  name: 'fetchToken',
+                  args: {},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected coordinator follow-up'}],
+          },
+        },
+      ],
+    ]);
+    const coordinatorAgent = new LlmAgent({
+      name: 'coordinatorAgent',
+      model: coordinatorModel,
+      subAgents: [targetAgent],
+      tools: [requestCredentialTool],
+      afterAgentCallback: afterAgentSpy,
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName: 'postprocessAuthTransferPauseApp',
+      userId: 'user-1',
+    });
+    const runner = new Runner({
+      appName: 'postprocessAuthTransferPauseApp',
+      agent: coordinatorAgent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const ev of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'Start parallel auth'}]},
+    })) {
+      events.push(ev);
+    }
+
+    expect(targetModel.callCount).toBe(0);
+    expect(targetBeforeAgentSpy).not.toHaveBeenCalled();
+    expect(coordinatorModel.callCount).toBe(1);
+    expect(afterAgentSpy).not.toHaveBeenCalled();
+    expect(
+      events
+        .flatMap((ev) => getFunctionCalls(ev))
+        .some((fc) => fc.name === REQUEST_CREDENTIAL_FUNCTION_CALL_NAME),
+    ).toBe(true);
+    expect(
+      events.some((ev) => ev.actions.transferToAgent === 'pausedTarget'),
+    ).toBe(true);
   });
 });

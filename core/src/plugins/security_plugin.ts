@@ -10,6 +10,7 @@ import type {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {REQUEST_CONFIRMATION_FUNCTION_CALL_NAME} from '../agents/functions.js';
 import type {InvocationContext} from '../agents/invocation_context.js';
+import {isParallelAgent} from '../agents/parallel_agent.js';
 import {
   Event,
   getFunctionCalls,
@@ -30,7 +31,9 @@ import {
   recordStateWrite,
 } from '../sessions/state_write_order.js';
 import {BaseTool} from '../tools/base_tool.js';
+import {isSegmentPrefix} from '../utils/branch_trie.js';
 import {isNodeTool} from '../workflow/nodes/node_tool.js';
+import {isPlainRecord} from '../workflow/utils/hitl_utils.js';
 
 // Constants
 // Re-exported, not redefined: `agents/functions.ts` is the single definition.
@@ -40,6 +43,8 @@ const TOOL_CALL_SECURITY_CHECK_STATES = internalStateKey(
   'orcas_tool_call_security_check_states',
 );
 const FUNCTION_CALL_STATE_KEY_PREFIX = 'fc:';
+const AGENT_CALL_STATE_KEY_PREFIX = 'agent:';
+const AGENT_CALL_KEY_SEPARATOR = ':fc:';
 // Cap recursion depth and visited nodes per call so adversarial deeply nested
 // or oversized argument graphs fail closed within bounded CPU and stack.
 const MAX_CANONICALIZE_DEPTH = 128;
@@ -74,6 +79,7 @@ interface ToolCallCheckEntry {
   reason?: string;
   callToken?: string;
   author?: string;
+  branch?: string;
 }
 
 interface RecordedEntryState {
@@ -84,23 +90,81 @@ interface RecordedEntryState {
 
 type HashToolArgsResult = {ok: true; hash: string} | {ok: false; error: string};
 
-/**
- * Namespaces a function call ID so stored keys cannot collide with
- * `Object.prototype` properties or `mergeEventActions` unsafe-key filters.
- */
-function toolCallStateKey(functionCallId: string): string {
-  return `${FUNCTION_CALL_STATE_KEY_PREFIX}${functionCallId}`;
+function getInvocationAuthor(
+  invocationContext: InvocationContext | undefined,
+): string | undefined {
+  const rawAgentName = invocationContext?.agent?.name;
+  return typeof rawAgentName === 'string' && rawAgentName.length > 0
+    ? rawAgentName
+    : undefined;
+}
+
+function getContextAuthor(toolContext: Context): string | undefined {
+  return getInvocationAuthor(toolContext.invocationContext);
+}
+
+function getInvocationBranch(
+  invocationContext: InvocationContext | undefined,
+): string | undefined {
+  const rawBranch = invocationContext?.branch;
+  return typeof rawBranch === 'string' && rawBranch.length > 0
+    ? rawBranch
+    : undefined;
+}
+
+function getContextBranch(toolContext: Context): string | undefined {
+  return getInvocationBranch(toolContext.invocationContext);
 }
 
 /**
- * Returns whether `value` is a plain or null-prototype object record.
+ * Namespaces a function call ID (and optional owning agent name) so stored
+ * keys cannot collide across agents, with `Object.prototype` properties, or
+ * with `mergeEventActions` unsafe-key filters.
  */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) {
+function toolCallStateKey(functionCallId: string, author?: string): string {
+  if (typeof author === 'string' && author.length > 0) {
+    return `${AGENT_CALL_STATE_KEY_PREFIX}${encodeURIComponent(author)}${AGENT_CALL_KEY_SEPARATOR}${functionCallId}`;
+  }
+  return `${FUNCTION_CALL_STATE_KEY_PREFIX}${functionCallId}`;
+}
+
+function parseToolCallStateKey(
+  key: string,
+): {callId: string; author?: string; isLegacy: boolean} | undefined {
+  if (key.startsWith(FUNCTION_CALL_STATE_KEY_PREFIX)) {
+    const callId = key.slice(FUNCTION_CALL_STATE_KEY_PREFIX.length);
+    return callId.length > 0 ? {callId, isLegacy: true} : undefined;
+  }
+  if (key.startsWith(AGENT_CALL_STATE_KEY_PREFIX)) {
+    const rest = key.slice(AGENT_CALL_STATE_KEY_PREFIX.length);
+    const separatorIndex = rest.indexOf(AGENT_CALL_KEY_SEPARATOR);
+    if (separatorIndex <= 0) {
+      return undefined;
+    }
+    const encodedAuthor = rest.slice(0, separatorIndex);
+    const callId = rest.slice(separatorIndex + AGENT_CALL_KEY_SEPARATOR.length);
+    if (callId.length === 0) {
+      return undefined;
+    }
+    try {
+      const author = decodeURIComponent(encodedAuthor);
+      return author.length > 0 ? {callId, author, isLegacy: false} : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function isMatchingLegacyEntry(
+  entry: unknown,
+  author: string | undefined,
+): boolean {
+  if (!isToolCallCheckEntry(entry)) {
     return false;
   }
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  const entryAuthor = getEntryAuthor(entry);
+  return entryAuthor === undefined || entryAuthor === author;
 }
 
 function cloneSecurityStates(
@@ -190,6 +254,13 @@ function isToolCallCheckEntry(value: unknown): value is ToolCallCheckEntry {
   ) {
     return false;
   }
+  if (
+    Object.hasOwn(value, 'branch') &&
+    value['branch'] !== undefined &&
+    (typeof value['branch'] !== 'string' || value['branch'].length === 0)
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -229,6 +300,10 @@ function getEntryAuthor(entry: ToolCallCheckEntry): string | undefined {
   return Object.hasOwn(entry, 'author') ? entry.author : undefined;
 }
 
+function getEntryBranch(entry: ToolCallCheckEntry): string | undefined {
+  return Object.hasOwn(entry, 'branch') ? entry.branch : undefined;
+}
+
 function areToolCallCheckEntriesEqual(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) {
     return true;
@@ -243,7 +318,8 @@ function areToolCallCheckEntriesEqual(left: unknown, right: unknown): boolean {
       (Object.hasOwn(right, 'reason') ? right.reason : undefined) ||
     (Object.hasOwn(left, 'callToken') ? left.callToken : undefined) !==
       (Object.hasOwn(right, 'callToken') ? right.callToken : undefined) ||
-    getEntryAuthor(left) !== getEntryAuthor(right)
+    getEntryAuthor(left) !== getEntryAuthor(right) ||
+    getEntryBranch(left) !== getEntryBranch(right)
   ) {
     return false;
   }
@@ -307,6 +383,9 @@ function cloneRecordedEntryValue(value: unknown): unknown {
       : {}),
     ...(Object.hasOwn(value, 'author') && value.author !== undefined
       ? {author: value.author}
+      : {}),
+    ...(Object.hasOwn(value, 'branch') && value.branch !== undefined
+      ? {branch: value.branch}
       : {}),
   };
 }
@@ -468,13 +547,9 @@ async function hashToolArgs(
 function isIntermediateConfirmationResponse(
   response: Record<string, unknown> | undefined,
 ): boolean {
-  if (!isPlainRecord(response)) {
-    return false;
-  }
-  const keys = Object.keys(response);
   return (
-    keys.length === 1 &&
-    keys[0] === 'partial' &&
+    isPlainRecord(response) &&
+    Object.hasOwn(response, 'partial') &&
     response['partial'] === INTERMEDIATE_REQUIRE_TOOL_CALL_CONFIRMATION_ERROR
   );
 }
@@ -563,6 +638,7 @@ function hasNonConfirmationFunctionCall(
 function inspectLatestFunctionCall(
   events: Event[] | undefined,
   functionCallId: string | undefined,
+  author?: string,
 ): {callToken?: string; hasDuplicateIdInLatestEvent: boolean} {
   if (!functionCallId || !Array.isArray(events)) {
     return {callToken: undefined, hasDuplicateIdInLatestEvent: false};
@@ -571,7 +647,11 @@ function inspectLatestFunctionCall(
   let latestMatchingCount = 0;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.partial || event.author === 'user') {
+    if (
+      event.partial ||
+      event.author === 'user' ||
+      (author !== undefined && event.author !== author)
+    ) {
       continue;
     }
     const count = countNonConfirmationFunctionCalls(event, functionCallId);
@@ -596,6 +676,7 @@ function inspectLatestFunctionCall(
     if (
       event.partial ||
       event.author === 'user' ||
+      (author !== undefined && event.author !== author) ||
       event.invocationId !== latestEvent.invocationId
     ) {
       continue;
@@ -613,17 +694,233 @@ function inspectLatestFunctionCall(
   };
 }
 
+function isMatchingNodeEventBranch({
+  event,
+  entryBranch,
+  fallbackBranch,
+  expectedAuthor,
+  fallbackAgentName,
+}: {
+  event: Event;
+  entryBranch?: string;
+  fallbackBranch?: string;
+  expectedAuthor?: string;
+  fallbackAgentName?: string;
+}): boolean {
+  const normalizedEventBranch =
+    typeof event.branch === 'string' && event.branch.length > 0
+      ? event.branch
+      : undefined;
+  const normalizedEntryBranch =
+    typeof entryBranch === 'string' && entryBranch.length > 0
+      ? entryBranch
+      : undefined;
+  const normalizedFallbackBranch =
+    typeof fallbackBranch === 'string' && fallbackBranch.length > 0
+      ? fallbackBranch
+      : undefined;
+
+  if (normalizedEntryBranch !== undefined) {
+    if (!normalizedEventBranch) {
+      return false;
+    }
+    if (
+      isSegmentPrefix(normalizedEventBranch, normalizedEntryBranch) ||
+      isSegmentPrefix(normalizedEntryBranch, normalizedEventBranch)
+    ) {
+      return true;
+    }
+    // Runner.determineAgentForResumption resumes a sub-agent directly without
+    // its ParallelAgent branch prefix; allow suffix matching only for the
+    // owning agent when the resumption context itself is unbranched.
+    if (
+      normalizedFallbackBranch === undefined &&
+      expectedAuthor !== undefined &&
+      fallbackAgentName === expectedAuthor &&
+      normalizedEntryBranch.endsWith(`.${normalizedEventBranch}`)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  if (normalizedFallbackBranch !== undefined) {
+    return (
+      !normalizedEventBranch ||
+      isSegmentPrefix(normalizedEventBranch, normalizedFallbackBranch) ||
+      isSegmentPrefix(normalizedFallbackBranch, normalizedEventBranch)
+    );
+  }
+
+  return true;
+}
+
+function isToolNodeCallEvent(event: Event, functionCallId: string): boolean {
+  const nodePath = event.nodeInfo?.path;
+  return Boolean(nodePath && functionCallId.startsWith(`${nodePath}:`));
+}
+
+function isMatchingNodeEventForEntry({
+  event,
+  functionCallId,
+  expectedAuthor,
+  entryBranch,
+  fallbackAgentName,
+  fallbackBranch,
+}: {
+  event: Event;
+  functionCallId: string;
+  expectedAuthor?: string;
+  entryBranch?: string;
+  fallbackAgentName?: string;
+  fallbackBranch?: string;
+}): boolean {
+  const nodePath = event.nodeInfo?.path;
+  if (!nodePath) {
+    return false;
+  }
+  const normalizedEntryBranch =
+    typeof entryBranch === 'string' && entryBranch.length > 0
+      ? entryBranch
+      : undefined;
+  const normalizedEventBranch =
+    typeof event.branch === 'string' && event.branch.length > 0
+      ? event.branch
+      : undefined;
+  if (expectedAuthor !== undefined && event.author !== expectedAuthor) {
+    if (!functionCallId.startsWith(`${nodePath}:`)) {
+      return false;
+    }
+    if (normalizedEntryBranch === undefined) {
+      if (
+        normalizedEventBranch !== undefined ||
+        fallbackAgentName !== expectedAuthor
+      ) {
+        return false;
+      }
+    }
+  }
+  return isMatchingNodeEventBranch({
+    event,
+    entryBranch,
+    fallbackBranch,
+    expectedAuthor,
+    fallbackAgentName,
+  });
+}
+
+function isBranchSegment(branch: string, segment: string): boolean {
+  return (
+    branch === segment ||
+    branch.endsWith(`.${segment}`) ||
+    branch.startsWith(`${segment}.`) ||
+    branch.includes(`.${segment}.`)
+  );
+}
+
+function deriveParallelBranchFromAncestors(
+  agent: BaseAgent | undefined,
+): string | undefined {
+  if (!agent) {
+    return undefined;
+  }
+  const segments: string[] = [];
+  const visited = new Set<BaseAgent>();
+  let child: BaseAgent = agent;
+  while (child.parentAgent && !visited.has(child)) {
+    visited.add(child);
+    const parent = child.parentAgent;
+    if (isParallelAgent(parent)) {
+      segments.push(`${parent.name}.${child.name}`);
+    }
+    child = parent;
+  }
+  if (segments.length === 0) {
+    return undefined;
+  }
+  return segments.reverse().join('.');
+}
+
+function isMatchingCallBranch({
+  entryBranch,
+  currentBranch,
+  entryAuthor,
+  currentAuthor,
+  currentAgent,
+}: {
+  entryBranch?: string;
+  currentBranch?: string;
+  entryAuthor?: string;
+  currentAuthor?: string;
+  currentAgent?: BaseAgent;
+}): boolean {
+  if (!entryBranch) {
+    return true;
+  }
+  const sameAuthor =
+    entryAuthor !== undefined &&
+    currentAuthor !== undefined &&
+    entryAuthor === currentAuthor;
+  if (!currentBranch) {
+    if (!sameAuthor || currentAuthor === undefined) {
+      return false;
+    }
+    if (!currentAgent?.parentAgent) {
+      return isBranchSegment(entryBranch, currentAuthor);
+    }
+    const expectedBranch = deriveParallelBranchFromAncestors(currentAgent);
+    return (
+      expectedBranch !== undefined &&
+      (entryBranch === expectedBranch ||
+        entryBranch.endsWith(`.${expectedBranch}`))
+    );
+  }
+  if (
+    isSegmentPrefix(currentBranch, entryBranch) ||
+    isSegmentPrefix(entryBranch, currentBranch)
+  ) {
+    return true;
+  }
+  return sameAuthor && entryBranch.endsWith(`.${currentBranch}`);
+}
+
+function isCompatibleEventBranch(
+  eventBranch: string | undefined,
+  entryBranch: string | undefined,
+): boolean {
+  return (
+    !entryBranch ||
+    !eventBranch ||
+    isSegmentPrefix(eventBranch, entryBranch) ||
+    isSegmentPrefix(entryBranch, eventBranch)
+  );
+}
+
 function findLatestCycleStartIndex(
   events: Event[],
   functionCallId: string,
   requiredAuthor?: string,
+  requiredBranch?: string,
+  fallbackAgentName?: string,
+  fallbackBranch?: string,
 ): number {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (event.partial || event.author === 'user') {
       continue;
     }
-    if (requiredAuthor && event.author !== requiredAuthor) {
+    const matchesOwner = event.nodeInfo?.path
+      ? isMatchingNodeEventForEntry({
+          event,
+          functionCallId,
+          expectedAuthor: requiredAuthor,
+          entryBranch: requiredBranch,
+          fallbackAgentName,
+          fallbackBranch,
+        })
+      : (!requiredAuthor || event.author === requiredAuthor) &&
+        isCompatibleEventBranch(event.branch, requiredBranch);
+    if (!matchesOwner) {
       continue;
     }
     if (isConfirmationGateEventForCall(event, functionCallId)) {
@@ -677,54 +974,88 @@ function isPairedConfirmationPlaceholder(
  * `functionCallId` already has a settled response.
  *
  * When `allowUserResponse` is `false` (for pending `PolicyOutcome.CONFIRM`
- * gates), only a non-partial, non-placeholder response authored by the owning
- * agent (`agentName` or cycle owner, or any non-user author when neither is
- * known) counts as settled, preventing user-authored or foreign-agent
- * `functionResponse` parts from invalidating a pending gate.
+ * gates), user-authored `functionResponse` parts never count as settled;
+ * non-user responses count only when non-partial and non-placeholder, and
+ * either authored by the owning agent (`agentName`, cycle owner, or
+ * `fallbackAgentName` when unowned; or any non-user author when no owner is
+ * known) on a compatible branch, or emitted as a `ToolNode` `nodeInfo.path`
+ * event (`${nodePath}:...` call ID) matching the entry's branch/subtree
+ * provenance. When `allowUserResponse` is `true`, user responses count as
+ * settled alongside non-user responses from the owning agent on a compatible
+ * branch or matching `ToolNode` `nodeInfo.path` branch.
  */
 function hasSettledFunctionResponse({
   events,
   functionCallId,
   agentName,
+  branch,
   fallbackAgentName,
+  fallbackBranch,
   allowUserResponse = true,
 }: {
   events: Event[] | undefined;
   functionCallId: string | undefined;
   agentName?: string;
+  branch?: string;
   fallbackAgentName?: string;
+  fallbackBranch?: string;
   allowUserResponse?: boolean;
 }): boolean {
   if (!functionCallId || !Array.isArray(events)) {
     return false;
   }
-  const requiredAuthor =
-    !allowUserResponse && agentName ? agentName : undefined;
   const cycleStartIndex = findLatestCycleStartIndex(
     events,
     functionCallId,
-    requiredAuthor,
+    agentName,
+    branch,
+    fallbackAgentName,
+    fallbackBranch,
   );
   const scanStartIndex = cycleStartIndex >= 0 ? cycleStartIndex + 1 : 0;
+  const cycleEvent = cycleStartIndex >= 0 ? events[cycleStartIndex] : undefined;
   const cycleOwner =
-    cycleStartIndex >= 0 ? events[cycleStartIndex].author : undefined;
-  const expectedAuthor = !allowUserResponse
-    ? (requiredAuthor ??
-      (cycleOwner && cycleOwner !== 'user' ? cycleOwner : fallbackAgentName))
-    : undefined;
+    cycleEvent && !isToolNodeCallEvent(cycleEvent, functionCallId)
+      ? cycleEvent.author
+      : undefined;
+  const expectedAuthor =
+    agentName ??
+    (cycleOwner && cycleOwner !== 'user' ? cycleOwner : fallbackAgentName);
 
   for (let i = scanStartIndex; i < events.length; i++) {
     const event = events[i];
     if (event.partial) {
       continue;
     }
-    if (!allowUserResponse) {
-      if (event.author === 'user') {
+    if (event.author === 'user') {
+      if (!allowUserResponse) {
         continue;
       }
-      if (expectedAuthor ? event.author !== expectedAuthor : !event.author) {
+    } else if (event.nodeInfo?.path) {
+      if (
+        !isMatchingNodeEventForEntry({
+          event,
+          functionCallId,
+          expectedAuthor,
+          entryBranch: branch,
+          fallbackAgentName,
+          fallbackBranch,
+        })
+      ) {
         continue;
       }
+    } else if (!allowUserResponse) {
+      if (
+        (expectedAuthor ? event.author !== expectedAuthor : !event.author) ||
+        !isCompatibleEventBranch(event.branch, branch)
+      ) {
+        continue;
+      }
+    } else if (
+      (agentName !== undefined && event.author !== agentName) ||
+      !isCompatibleEventBranch(event.branch, branch)
+    ) {
+      continue;
     }
     for (const response of getFunctionResponses(event)) {
       if (
@@ -1042,10 +1373,17 @@ export class SecurityPlugin extends BasePlugin {
     }
     const events = callbackContext.invocationContext?.session?.events;
     const fallbackAgentName =
-      callbackContext.invocationContext?.agent?.name ?? agent?.name;
+      getInvocationAuthor(callbackContext.invocationContext) ??
+      (typeof agent?.name === 'string' && agent.name.length > 0
+        ? agent.name
+        : undefined);
+    const fallbackBranch = getInvocationBranch(
+      callbackContext.invocationContext,
+    );
     const keysToPrune = new Set<string>();
     for (const key of Object.keys(rawStates)) {
-      if (!key.startsWith(FUNCTION_CALL_STATE_KEY_PREFIX)) {
+      const parsedKey = parseToolCallStateKey(key);
+      if (!parsedKey) {
         continue;
       }
       const entry = rawStates[key];
@@ -1056,14 +1394,16 @@ export class SecurityPlugin extends BasePlugin {
       ) {
         continue;
       }
-      const callId = key.slice(FUNCTION_CALL_STATE_KEY_PREFIX.length);
-      const entryAuthor = getEntryAuthor(entry);
+      const entryAuthor = getEntryAuthor(entry) ?? parsedKey.author;
+      const entryBranch = getEntryBranch(entry);
       if (
         hasSettledFunctionResponse({
           events,
-          functionCallId: callId,
+          functionCallId: parsedKey.callId,
           agentName: entryAuthor,
+          branch: entryBranch,
           fallbackAgentName,
+          fallbackBranch,
           allowUserResponse: entry.state !== PolicyOutcome.CONFIRM,
         })
       ) {
@@ -1139,18 +1479,16 @@ export class SecurityPlugin extends BasePlugin {
       return {error: hashResult.error};
     }
     const argsHash = hashResult.hash;
+    const currentAuthor = getContextAuthor(toolContext);
+    const currentBranch = getContextBranch(toolContext);
     const {callToken: currentCallToken, hasDuplicateIdInLatestEvent} =
       inspectLatestFunctionCall(
         toolContext.invocationContext?.session?.events,
         toolContext.functionCallId,
+        currentAuthor,
       );
     const isConcurrentOrDuplicate =
       hasDuplicateIdInLatestEvent || this.hasOtherInFlightContext(toolContext);
-    const rawAgentName = toolContext.invocationContext?.agent?.name;
-    const currentAuthor =
-      typeof rawAgentName === 'string' && rawAgentName.length > 0
-        ? rawAgentName
-        : undefined;
 
     const rawEntry = this.getToolCallCheckState(toolContext);
 
@@ -1173,13 +1511,19 @@ export class SecurityPlugin extends BasePlugin {
       ? rawEntry.callToken
       : undefined;
     const entryAuthor = getEntryAuthor(rawEntry);
+    const entryBranch = getEntryBranch(rawEntry);
     if (
       rawEntry.toolName !== tool.name ||
       rawEntry.argsHash !== argsHash ||
       entryCallToken !== currentCallToken ||
-      (entryAuthor !== undefined &&
-        currentAuthor !== undefined &&
-        entryAuthor !== currentAuthor)
+      (entryAuthor !== undefined && entryAuthor !== currentAuthor) ||
+      !isMatchingCallBranch({
+        entryBranch,
+        currentBranch,
+        entryAuthor,
+        currentAuthor,
+        currentAgent: toolContext.invocationContext?.agent,
+      })
     ) {
       return this.checkToolCallPolicy({
         tool,
@@ -1204,7 +1548,9 @@ export class SecurityPlugin extends BasePlugin {
         events: toolContext.invocationContext?.session?.events,
         functionCallId: toolContext.functionCallId,
         agentName: entryAuthor,
+        branch: entryBranch,
         fallbackAgentName: currentAuthor,
+        fallbackBranch: currentBranch,
         allowUserResponse: checkState !== PolicyOutcome.CONFIRM,
       })
     ) {
@@ -1265,6 +1611,7 @@ export class SecurityPlugin extends BasePlugin {
         state: {confirmed},
         callToken: currentCallToken,
         author: currentAuthor ?? entryAuthor,
+        branch: currentBranch ?? entryBranch,
       });
       if (!confirmed) {
         return {error: REJECTED_FROM_CONFIRMATION_ERROR};
@@ -1402,18 +1749,19 @@ export class SecurityPlugin extends BasePlugin {
     }
 
     const events = invocationContext?.session?.events;
-    const fallbackAgentName = invocationContext?.agent?.name;
+    const fallbackAgentName = getInvocationAuthor(invocationContext);
+    const fallbackBranch = getInvocationBranch(invocationContext);
     const shouldPruneForResponse = (key: string, entry: unknown): boolean => {
-      if (
-        !key.startsWith(FUNCTION_CALL_STATE_KEY_PREFIX) ||
-        !isToolCallCheckEntry(entry)
-      ) {
+      const parsedKey = parseToolCallStateKey(key);
+      if (!parsedKey || !isToolCallCheckEntry(entry)) {
         return false;
       }
-      const callId = key.slice(FUNCTION_CALL_STATE_KEY_PREFIX.length);
+      const callId = parsedKey.callId;
       if (!nonPendingResponseIds.has(callId)) {
         return false;
       }
+      const entryAuthor = getEntryAuthor(entry) ?? parsedKey.author;
+      const entryBranch = getEntryBranch(entry);
       if (entry.state === PolicyOutcome.CONFIRM) {
         if (
           event.author === 'user' ||
@@ -1421,24 +1769,73 @@ export class SecurityPlugin extends BasePlugin {
         ) {
           return false;
         }
-        const entryAuthor = getEntryAuthor(entry);
         const cycleStartIndex = Array.isArray(events)
-          ? findLatestCycleStartIndex(events, callId, entryAuthor)
+          ? findLatestCycleStartIndex(
+              events,
+              callId,
+              entryAuthor,
+              entryBranch,
+              fallbackAgentName,
+              fallbackBranch,
+            )
           : -1;
-        const cycleOwner =
+        const cycleEvent =
           cycleStartIndex >= 0 && Array.isArray(events)
-            ? events[cycleStartIndex].author
+            ? events[cycleStartIndex]
+            : undefined;
+        const cycleOwner =
+          cycleEvent && !isToolNodeCallEvent(cycleEvent, callId)
+            ? cycleEvent.author
             : undefined;
         const expectedAuthor =
           entryAuthor ??
           (cycleOwner && cycleOwner !== 'user'
             ? cycleOwner
             : fallbackAgentName);
-        return expectedAuthor
-          ? event.author === expectedAuthor
-          : Boolean(event.author);
+        if (event.nodeInfo?.path) {
+          return isMatchingNodeEventForEntry({
+            event,
+            functionCallId: callId,
+            expectedAuthor,
+            entryBranch,
+            fallbackAgentName,
+            fallbackBranch,
+          });
+        }
+        if (expectedAuthor) {
+          return (
+            event.author === expectedAuthor &&
+            isCompatibleEventBranch(event.branch, entryBranch)
+          );
+        }
+        return (
+          Boolean(event.author) &&
+          isCompatibleEventBranch(event.branch, entryBranch)
+        );
       }
-      return isSettledCheckState(entry.state);
+      if (!isSettledCheckState(entry.state)) {
+        return false;
+      }
+      if (event.author === 'user') {
+        return true;
+      }
+      if (event.nodeInfo?.path) {
+        return isMatchingNodeEventForEntry({
+          event,
+          functionCallId: callId,
+          expectedAuthor: entryAuthor,
+          entryBranch,
+          fallbackAgentName,
+          fallbackBranch,
+        });
+      }
+      if (entryAuthor !== undefined) {
+        return (
+          event.author === entryAuthor &&
+          isCompatibleEventBranch(event.branch, entryBranch)
+        );
+      }
+      return isCompatibleEventBranch(event.branch, entryBranch);
     };
 
     const trackingTarget = getClearedEntryTrackingTarget(invocationContext);
@@ -1539,7 +1936,7 @@ export class SecurityPlugin extends BasePlugin {
     }
     const contexts = this.inFlightContextsBySession
       .get(trackingTarget)
-      ?.get(toolCallStateKey(functionCallId));
+      ?.get(toolCallStateKey(functionCallId, getContextAuthor(toolContext)));
     if (!contexts || contexts.size === 0) {
       return false;
     }
@@ -1564,31 +1961,60 @@ export class SecurityPlugin extends BasePlugin {
     if (!trackingTarget) {
       return;
     }
-    const contexts = this.inFlightContextsBySession
-      .get(trackingTarget)
-      ?.get(toolCallStateKey(functionCallId));
-    if (!contexts || contexts.size === 0) {
+    const sessionMap = this.inFlightContextsBySession.get(trackingTarget);
+    if (!sessionMap) {
       return;
     }
-    const matchingByActions = [...contexts].filter(
-      (ctx) => ctx.actions === event.actions,
-    );
-    const toClear =
-      matchingByActions.length > 0
-        ? matchingByActions
-        : typeof event.actions === 'object' &&
-            event.actions !== null &&
-            this.completedInFlightActions.has(event.actions)
-          ? []
-          : [...contexts].filter(
-              (ctx) =>
-                ctx.invocationContext?.invocationId === event.invocationId &&
-                ctx.invocationContext?.branch === event.branch &&
-                (ctx.invocationContext?.agent?.name ?? '') ===
-                  (event.author ?? ''),
-            );
-    for (const ctx of toClear) {
-      this.clearInFlightContext(ctx);
+    const invAuthor = getInvocationAuthor(invocationContext);
+    const eventAuthor =
+      typeof event.author === 'string' && event.author.length > 0
+        ? event.author
+        : undefined;
+    const eventBranch =
+      typeof event.branch === 'string' && event.branch.length > 0
+        ? event.branch
+        : undefined;
+    const candidateKeys = new Set<string>([
+      toolCallStateKey(functionCallId, invAuthor),
+      toolCallStateKey(functionCallId, eventAuthor),
+      toolCallStateKey(functionCallId),
+    ]);
+    if (
+      isToolNodeCallEvent(event, functionCallId) &&
+      eventBranch !== undefined
+    ) {
+      for (const existingKey of sessionMap.keys()) {
+        if (parseToolCallStateKey(existingKey)?.callId === functionCallId) {
+          candidateKeys.add(existingKey);
+        }
+      }
+    }
+    for (const entryKey of candidateKeys) {
+      const contexts = sessionMap.get(entryKey);
+      if (!contexts || contexts.size === 0) {
+        continue;
+      }
+      const matchingByActions = [...contexts].filter(
+        (ctx) => ctx.actions === event.actions,
+      );
+      const toClear =
+        matchingByActions.length > 0
+          ? matchingByActions
+          : typeof event.actions === 'object' &&
+              event.actions !== null &&
+              this.completedInFlightActions.has(event.actions)
+            ? []
+            : [...contexts].filter(
+                (ctx) =>
+                  ctx.invocationContext?.invocationId === event.invocationId &&
+                  getInvocationBranch(ctx.invocationContext) === eventBranch &&
+                  (isToolNodeCallEvent(event, functionCallId) ||
+                    (ctx.invocationContext?.agent?.name ?? '') ===
+                      (event.author ?? '')),
+              );
+      for (const ctx of toClear) {
+        this.clearInFlightContext(ctx);
+      }
     }
   }
 
@@ -1606,7 +2032,10 @@ export class SecurityPlugin extends BasePlugin {
     ) {
       this.completedInFlightActions.delete(toolContext.actions);
     }
-    const entryKey = toolCallStateKey(functionCallId);
+    const entryKey = toolCallStateKey(
+      functionCallId,
+      getContextAuthor(toolContext),
+    );
     const existing = this.inFlightContextEntry.get(toolContext);
     if (
       existing &&
@@ -1813,10 +2242,24 @@ export class SecurityPlugin extends BasePlugin {
     }
 
     const rawStates = this.getToolCallCheckStatesWithStamps(toolContext).value;
-    const entryKey = toolCallStateKey(functionCallId);
-    return isPlainRecord(rawStates) && Object.hasOwn(rawStates, entryKey)
-      ? rawStates[entryKey]
-      : undefined;
+    if (!isPlainRecord(rawStates)) {
+      return undefined;
+    }
+    const currentAuthor = getContextAuthor(toolContext);
+    const entryKey = toolCallStateKey(functionCallId, currentAuthor);
+    if (Object.hasOwn(rawStates, entryKey)) {
+      return rawStates[entryKey];
+    }
+    if (currentAuthor !== undefined) {
+      const legacyKey = toolCallStateKey(functionCallId);
+      if (
+        Object.hasOwn(rawStates, legacyKey) &&
+        isMatchingLegacyEntry(rawStates[legacyKey], currentAuthor)
+      ) {
+        return rawStates[legacyKey];
+      }
+    }
+    return undefined;
   }
 
   private setToolCallCheckState({
@@ -1827,6 +2270,7 @@ export class SecurityPlugin extends BasePlugin {
     reason,
     callToken,
     author,
+    branch,
   }: {
     toolContext: Context;
     toolName: string;
@@ -1835,13 +2279,19 @@ export class SecurityPlugin extends BasePlugin {
     reason?: string;
     callToken?: string;
     author?: string;
+    branch?: string;
   }): void {
     const {functionCallId} = toolContext;
     if (!functionCallId) {
       return;
     }
 
-    const entryKey = toolCallStateKey(functionCallId);
+    const currentAuthor = getContextAuthor(toolContext);
+    const entryKey = toolCallStateKey(functionCallId, currentAuthor);
+    const legacyKey =
+      currentAuthor !== undefined
+        ? toolCallStateKey(functionCallId)
+        : undefined;
     const trackingTarget = getClearedEntryTrackingTarget(
       toolContext.invocationContext,
     );
@@ -1858,21 +2308,31 @@ export class SecurityPlugin extends BasePlugin {
     const {value: rawStates, stamps: baseStamps} =
       this.getToolCallCheckStatesWithStamps(toolContext);
     const nextStates = cloneSecurityStates(rawStates);
+    const deletedKeys: string[] = [];
+    if (
+      legacyKey &&
+      Object.hasOwn(nextStates, legacyKey) &&
+      isMatchingLegacyEntry(nextStates[legacyKey], currentAuthor)
+    ) {
+      delete nextStates[legacyKey];
+      deletedKeys.push(legacyKey);
+      this.recordClearedEntryKey(toolContext.invocationContext, legacyKey);
+    }
     // Refresh insertion order so capacity eviction drops the stalest entry.
     if (Object.hasOwn(nextStates, entryKey)) {
       delete nextStates[entryKey];
     }
-    const evictedKeys: string[] = [];
     const existingKeys = Object.keys(nextStates);
     if (existingKeys.length >= MAX_SECURITY_CHECK_STATE_ENTRIES) {
       const excessCount =
         existingKeys.length - MAX_SECURITY_CHECK_STATE_ENTRIES + 1;
       for (const evictedKey of selectEvictionKeys(nextStates, excessCount)) {
         delete nextStates[evictedKey];
-        evictedKeys.push(evictedKey);
+        deletedKeys.push(evictedKey);
         this.recordClearedEntryKey(toolContext.invocationContext, evictedKey);
       }
     }
+    const resolvedBranch = branch ?? getContextBranch(toolContext);
     const entry: ToolCallCheckEntry = {
       toolName,
       argsHash,
@@ -1880,6 +2340,9 @@ export class SecurityPlugin extends BasePlugin {
       ...(reason !== undefined ? {reason} : {}),
       ...(callToken !== undefined ? {callToken} : {}),
       ...(author !== undefined && author.length > 0 ? {author} : {}),
+      ...(resolvedBranch !== undefined && resolvedBranch.length > 0
+        ? {branch: resolvedBranch}
+        : {}),
     };
     defineStateProperty(nextStates, entryKey, entry);
     toolContext.state.set(TOOL_CALL_SECURITY_CHECK_STATES, nextStates);
@@ -1890,7 +2353,7 @@ export class SecurityPlugin extends BasePlugin {
       nextStates,
       baseStamps,
       updatedKeys: [entryKey],
-      deletedKeys: evictedKeys,
+      deletedKeys,
     });
   }
 
@@ -1902,15 +2365,33 @@ export class SecurityPlugin extends BasePlugin {
 
     const {value: rawStates, stamps: baseStamps} =
       this.getToolCallCheckStatesWithStamps(toolContext);
-    const entryKey = toolCallStateKey(functionCallId);
-    if (!isPlainRecord(rawStates) || !Object.hasOwn(rawStates, entryKey)) {
+    if (!isPlainRecord(rawStates)) {
+      return;
+    }
+    const currentAuthor = getContextAuthor(toolContext);
+    const entryKey = toolCallStateKey(functionCallId, currentAuthor);
+    const keysToDelete = new Set<string>();
+    if (Object.hasOwn(rawStates, entryKey)) {
+      keysToDelete.add(entryKey);
+    }
+    if (currentAuthor !== undefined) {
+      const legacyKey = toolCallStateKey(functionCallId);
+      if (
+        Object.hasOwn(rawStates, legacyKey) &&
+        isMatchingLegacyEntry(rawStates[legacyKey], currentAuthor)
+      ) {
+        keysToDelete.add(legacyKey);
+      }
+    }
+    if (keysToDelete.size === 0) {
       return;
     }
 
-    this.recordClearedEntryKey(toolContext.invocationContext, entryKey);
-    const cleanedStates = cloneSecurityStates(
-      rawStates,
-      (key) => key === entryKey,
+    for (const key of keysToDelete) {
+      this.recordClearedEntryKey(toolContext.invocationContext, key);
+    }
+    const cleanedStates = cloneSecurityStates(rawStates, (key) =>
+      keysToDelete.has(key),
     );
     toolContext.state.set(TOOL_CALL_SECURITY_CHECK_STATES, cleanedStates);
     this.recordSecurityEntryUpdates({
@@ -1921,7 +2402,7 @@ export class SecurityPlugin extends BasePlugin {
       stateDelta: toolContext.actions?.stateDelta,
       nextStates: cleanedStates,
       baseStamps,
-      deletedKeys: [entryKey],
+      deletedKeys: keysToDelete,
     });
   }
 
@@ -1969,11 +2450,8 @@ export class SecurityPlugin extends BasePlugin {
       tool,
       toolArgs,
     });
-    const rawAgentName = toolContext.invocationContext?.agent?.name;
-    const author =
-      typeof rawAgentName === 'string' && rawAgentName.length > 0
-        ? rawAgentName
-        : undefined;
+    const author = getContextAuthor(toolContext);
+    const branch = getContextBranch(toolContext);
     const concurrentOrDuplicate =
       isConcurrentOrDuplicate || this.hasOtherInFlightContext(toolContext);
 
@@ -1996,6 +2474,7 @@ export class SecurityPlugin extends BasePlugin {
             reason: policyCheckResult.reason,
             callToken,
             author,
+            branch,
           });
         }
         return {
@@ -2010,6 +2489,7 @@ export class SecurityPlugin extends BasePlugin {
           state: PolicyOutcome.CONFIRM,
           callToken,
           author,
+          branch,
         });
         toolContext.requestConfirmation({
           hint: `Policy engine requires confirmation calling tool: ${
@@ -2026,6 +2506,7 @@ export class SecurityPlugin extends BasePlugin {
             state: PolicyOutcome.ALLOW,
             callToken,
             author,
+            branch,
           });
         }
         return;

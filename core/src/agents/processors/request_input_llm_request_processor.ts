@@ -13,7 +13,6 @@ import {
 } from '../../events/event.js';
 import type {BaseTool} from '../../tools/base_tool.js';
 import {ResumeInputs} from '../../tools/resume_inputs.js';
-import {AsyncQueue} from '../../utils/async_queue.js';
 import {isNodeTool} from '../../workflow/nodes/node_tool.js';
 import {
   interruptResponseMismatch,
@@ -21,7 +20,10 @@ import {
   responseSchemasByInterruptId,
 } from '../../workflow/utils/hitl_utils.js';
 import {unwrapResponse} from '../../workflow/utils/rehydration_utils.js';
-import {handleFunctionCallList} from '../functions.js';
+import {
+  handleFunctionCallList,
+  runResumedToolsWithEventQueue,
+} from '../functions.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
@@ -75,6 +77,9 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
     // 3. Find pending node-tool function calls (raised but not yet answered).
     const answeredIds = new Set<string>();
     for (const event of events) {
+      if (event.partial) {
+        continue;
+      }
       for (const fr of getFunctionResponses(event)) {
         if (fr.id) {
           answeredIds.add(fr.id);
@@ -88,7 +93,7 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
       // not reminding the agent of unfinished work — it is asking for work to
       // start, with arguments and resume inputs of its own choosing — and a
       // sibling agent's call is that agent's to resume.
-      if (event.author !== agent.name) {
+      if (event.partial || event.author !== agent.name) {
         continue;
       }
       for (const fc of getFunctionCalls(event)) {
@@ -118,28 +123,26 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
       resumeInputsDict[id] = resumeInputs;
     }
 
-    const eventQueue = new AsyncQueue<Event>();
-    invocationContext.eventQueue = eventQueue;
-    const task = (async (): Promise<Event | null> => {
-      try {
-        return await handleFunctionCallList({
-          invocationContext,
-          functionCalls: [...pending.values()],
-          toolsDict,
-          beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
-          afterToolCallbacks: agent.canonicalAfterToolCallbacks,
-          filters: new Set(pending.keys()),
-          resumeInputsDict,
-        });
-      } finally {
-        eventQueue.close();
-      }
-    })();
-    for await (const queuedEvent of eventQueue) {
-      yield queuedEvent;
+    const pendingCalls = [...pending.values()];
+    const {event: functionResponseEvent, pausedForInput} =
+      yield* runResumedToolsWithEventQueue({
+        invocationContext,
+        calls: pendingCalls,
+        toolsDict,
+        run: () =>
+          handleFunctionCallList({
+            invocationContext,
+            functionCalls: pendingCalls,
+            toolsDict,
+            beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
+            afterToolCallbacks: agent.canonicalAfterToolCallbacks,
+            filters: new Set(pending.keys()),
+            resumeInputsDict,
+          }),
+      });
+    if (pausedForInput) {
+      invocationContext.endInvocation = true;
     }
-    const functionResponseEvent = await task;
-    invocationContext.eventQueue = undefined;
     if (functionResponseEvent) {
       yield functionResponseEvent;
     }
@@ -147,52 +150,69 @@ export class RequestInputLlmRequestProcessor extends BaseLlmRequestProcessor {
 }
 
 /**
- * Collects resume inputs from the session: structured `adk_request_input`
- * function responses take precedence; otherwise a plain-text reply is mapped to
- * every still-pending interrupt id.
+ * Collects resume inputs from the latest non-partial user event, filtering
+ * replies to interrupts still open in prior events. Structured
+ * `adk_request_input` function responses take precedence; otherwise a
+ * plain-text reply is mapped to every still-open interrupt id.
  *
- * A reply that does not match its interrupt's schema is rejected loudly while
- * it is the turn being processed, and skipped on later turns — it never
- * resolved its interrupt, so the pause is still open for the next answer.
+ * Only the latest non-partial user turn is inspected, and any earlier
+ * schema-valid user reply closes its interrupt so stale or already-answered
+ * replies cannot re-trigger a pending `NodeTool`. As an intentional trade-off
+ * for that strictness, if a turn throws or aborts after a valid user reply was
+ * recorded in session history, a later turn does not replay that earlier reply.
+ * A reply that fails schema validation throws on the turn being processed and
+ * leaves the interrupt open for a retry on the next turn.
  */
 function collectResumeInputs(events: Event[]): Record<string, unknown> {
-  const responseSchemas = responseSchemasByInterruptId(events);
-  let isCurrentTurn = true;
+  let latestUserIndex = -1;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.author !== 'user') {
-      continue;
+    if (!event.partial && event.author === 'user') {
+      latestUserIndex = i;
+      break;
     }
-    const structured: Record<string, unknown> = Object.create(null);
-    let found = false;
-    for (const fr of getFunctionResponses(event)) {
-      if (fr.name === REQUEST_INPUT_FUNCTION_CALL_NAME && fr.id) {
-        const schema = responseSchemas.get(fr.id);
-        const response = unwrapResponse(fr.response, schema);
-        const mismatch = interruptResponseMismatch(fr.id, response, schema);
-        if (mismatch) {
-          if (isCurrentTurn) {
-            throw new Error(mismatch);
-          }
-          continue;
-        }
-        structured[fr.id] = response;
-        found = true;
+  }
+  if (latestUserIndex < 0) {
+    return Object.create(null);
+  }
+
+  const priorEvents = events.slice(0, latestUserIndex);
+  const responseSchemas = responseSchemasByInterruptId(priorEvents);
+  const openPending = pendingInterruptIds(priorEvents, responseSchemas);
+  if (openPending.size === 0) {
+    return Object.create(null);
+  }
+
+  const lastUser = events[latestUserIndex];
+  const structured: Record<string, unknown> = Object.create(null);
+  let found = false;
+  for (const fr of getFunctionResponses(lastUser)) {
+    if (
+      fr.name === REQUEST_INPUT_FUNCTION_CALL_NAME &&
+      fr.id &&
+      openPending.has(fr.id)
+    ) {
+      const schema = responseSchemas.get(fr.id);
+      const response = unwrapResponse(fr.response, schema);
+      const mismatch = interruptResponseMismatch(fr.id, response, schema);
+      if (mismatch) {
+        throw new Error(mismatch);
       }
+      Object.defineProperty(structured, fr.id, {
+        value: response,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      found = true;
     }
-    if (found) {
-      return structured;
-    }
-    isCurrentTurn = false;
+  }
+  if (found) {
+    return structured;
   }
 
   // Plain-text fallback: map the latest plain-text user turn to pending
   // interrupts (mirrors a workflow root's interactive resume).
-  const pending = pendingInterruptIds(events, responseSchemas);
-  if (pending.size === 0) {
-    return Object.create(null);
-  }
-  const lastUser = [...events].reverse().find((e) => e.author === 'user');
   const parts = lastUser?.content?.parts ?? [];
   const isPlainText =
     parts.length > 0 && parts.every((p) => typeof p.text === 'string');
@@ -201,44 +221,52 @@ function collectResumeInputs(events: Event[]): Record<string, unknown> {
   }
   const text = parts.map((p) => p.text).join('');
   const inputs: Record<string, unknown> = Object.create(null);
-  for (const id of pending) {
-    inputs[id] = text;
+  for (const id of openPending) {
+    Object.defineProperty(inputs, id, {
+      value: text,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return inputs;
 }
 
 /**
- * Interrupt ids raised via `adk_request_input` that have no user response.
+ * Interrupt ids raised via `adk_request_input` that remain open.
  *
- * A reply rejected by its schema does not count as one: it was never handed to
- * the waiting node, so the interrupt is still owed an answer.
+ * A reply rejected by its schema does not close an interrupt: it was never
+ * handed to the waiting node, so the interrupt is still owed an answer.
  */
 function pendingInterruptIds(
   events: Event[],
   responseSchemas: Map<string, unknown>,
 ): Set<string> {
-  const answered = new Set<string>();
+  const open = new Set<string>();
   for (const event of events) {
-    if (event.author !== 'user') {
+    if (event.partial) {
       continue;
     }
-    for (const fr of getFunctionResponses(event)) {
-      if (!fr.id) {
-        continue;
+    if (event.author === 'user') {
+      for (const fr of getFunctionResponses(event)) {
+        if (fr.name !== REQUEST_INPUT_FUNCTION_CALL_NAME || !fr.id) {
+          continue;
+        }
+        if (!open.has(fr.id)) {
+          continue;
+        }
+        const schema = responseSchemas.get(fr.id);
+        const mismatch = interruptResponseMismatch(
+          fr.id,
+          unwrapResponse(fr.response, schema),
+          schema,
+        );
+        if (!mismatch) {
+          open.delete(fr.id);
+        }
       }
-      const schema = responseSchemas.get(fr.id);
-      const mismatch = interruptResponseMismatch(
-        fr.id,
-        unwrapResponse(fr.response, schema),
-        schema,
-      );
-      if (!mismatch) {
-        answered.add(fr.id);
-      }
+      continue;
     }
-  }
-  const pending = new Set<string>();
-  for (const event of events) {
     // An interrupt is raised by the framework, never by the party answering it:
     // a client-authored one is a question the client asked itself.
     //
@@ -247,20 +275,13 @@ function pendingInterruptIds(
     // interrupt under the node's name (`workflow/node_runner.ts` stamps it), so
     // an agent-name test would never match one. The distinction that matters
     // here is only that the party answering is not the party that asked.
-    if (event.author === 'user') {
-      continue;
-    }
     for (const fc of getFunctionCalls(event)) {
-      if (
-        fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME &&
-        fc.id &&
-        !answered.has(fc.id)
-      ) {
-        pending.add(fc.id);
+      if (fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME && fc.id) {
+        open.add(fc.id);
       }
     }
   }
-  return pending;
+  return open;
 }
 
 export const REQUEST_INPUT_LLM_REQUEST_PROCESSOR =

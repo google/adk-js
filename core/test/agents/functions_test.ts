@@ -64,11 +64,14 @@ import {
   getLongRunningFunctionCalls,
   handleFunctionCallsAsync,
   mergeParallelFunctionResponseEvents,
+  runResumedToolsWithEventQueue,
+  runWithEventQueue,
 } from '../../src/agents/functions.js';
 import {
   getDeltaWriteStamp,
   getStateWriteStamp,
 } from '../../src/sessions/state_write_order.js';
+import {AsyncQueue} from '../../src/utils/async_queue.js';
 import {logger} from '../../src/utils/logger.js';
 import {Task} from '../../src/utils/task.js';
 
@@ -1483,6 +1486,155 @@ describe('generateRequestConfirmationEvent', () => {
       'adk_request_confirmation',
     );
   });
+
+  it('pins the last matching functionCall when duplicate call IDs exist in one event', () => {
+    const functionCallEvent = createEvent({
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {name: 'tool_1', args: {attempt: 'first'}, id: 'dup'}},
+          {functionCall: {name: 'tool_1', args: {attempt: 'last'}, id: 'dup'}},
+        ],
+      },
+    });
+    const functionResponseEvent = createEvent({
+      actions: createEventActions({
+        requestedToolConfirmations: {
+          dup: new ToolConfirmation({hint: 'confirm last?', confirmed: false}),
+        },
+      }),
+    });
+
+    const event = generateRequestConfirmationEvent({
+      invocationContext,
+      functionCallEvent,
+      functionResponseEvent,
+    });
+
+    const calls = event ? getFunctionCalls(event) : [];
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.args?.['originalFunctionCall']).toEqual({
+      name: 'tool_1',
+      args: {attempt: 'last'},
+      id: 'dup',
+    });
+  });
+});
+
+describe('runWithEventQueue and runResumedToolsWithEventQueue', () => {
+  it('closes queue on early consumer exit so pushAndWait unblocks and restores prior eventQueue', async () => {
+    const previousQueue = new AsyncQueue<Event>();
+    const agent = new LlmAgent({
+      name: 'queue_agent',
+      model: 'gemini-flash-latest',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-queue-exit',
+      session: createSession({id: 's-queue', appName: 'app', userId: 'u1'}),
+      agent,
+      pluginManager: new PluginManager([]),
+    });
+    invocationContext.eventQueue = previousQueue;
+
+    const queuedEvent = createEvent({
+      invocationId: 'inv-queue-exit',
+      author: 'queue_agent',
+      content: {role: 'model', parts: [{text: 'queued'}]},
+    });
+
+    let pushAndWaitResolved = false;
+    let pushPromise = Promise.resolve();
+    const seen: Event[] = [];
+    for await (const ev of runWithEventQueue(invocationContext, async () => {
+      const queue = invocationContext.eventQueue;
+      if (!queue) {
+        throw new Error('Expected active eventQueue inside runWithEventQueue');
+      }
+      pushPromise = queue.pushAndWait(queuedEvent).then(() => {
+        pushAndWaitResolved = true;
+      });
+      await pushPromise;
+      return null;
+    })) {
+      seen.push(ev);
+      break;
+    }
+
+    expect(seen).toEqual([queuedEvent]);
+    expect(invocationContext.eventQueue).toBe(previousQueue);
+    const raceOutcome = await Promise.race([
+      pushPromise.then(() => 'unblocked'),
+      new Promise<string>((resolve) =>
+        setImmediate(() => resolve('still-blocked')),
+      ),
+    ]);
+    expect(raceOutcome).toBe('unblocked');
+    expect(pushAndWaitResolved).toBe(true);
+  });
+
+  it('marks resumed tool run as paused when queued event raises adk_request_credential', async () => {
+    const agent = new LlmAgent({
+      name: 'cred_agent',
+      model: 'gemini-flash-latest',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-cred-pause',
+      session: createSession({id: 's-cred', appName: 'app', userId: 'u1'}),
+      agent,
+      pluginManager: new PluginManager([]),
+    });
+    const nodeToolLike = new LongRunningFunctionTool({
+      name: 'gatedNodeTool',
+      description: 'long running node tool',
+      execute: async () => undefined,
+    });
+    const toolsDict: Record<string, BaseTool> = {
+      [nodeToolLike.name]: nodeToolLike,
+    };
+    const calls: FunctionCall[] = [
+      {id: 'fc-node-1', name: 'gatedNodeTool', args: {}},
+    ];
+    const credEvent = createEvent({
+      invocationId: 'inv-cred-pause',
+      author: 'cred_agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'cred-1',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              args: {functionCallId: 'cred-1'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['cred-1'],
+    });
+
+    const runner = runResumedToolsWithEventQueue({
+      invocationContext,
+      calls,
+      toolsDict,
+      run: async () => {
+        invocationContext.eventQueue?.push(credEvent);
+        return null;
+      },
+    });
+    const emitted: Event[] = [];
+    let finalResult: {event: Event | null; pausedForInput: boolean} | undefined;
+    while (true) {
+      const step = await runner.next();
+      if (step.done) {
+        finalResult = step.value;
+        break;
+      }
+      emitted.push(step.value);
+    }
+
+    expect(emitted).toEqual([credEvent]);
+    expect(finalResult).toEqual({event: null, pausedForInput: true});
+  });
 });
 
 describe('generateClientFunctionCallId', () => {
@@ -2436,6 +2588,114 @@ describe('handleFunctionCallsLive and processFunctionLiveHelper', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['__proto__', 'constructor', 'toString'] as const)(
+    'safely tracks and stops streaming tools named %s without prototype collision',
+    async (toolName) => {
+      const ctx = createLiveInvocationContext();
+      let releaseStream: (() => void) | undefined;
+      const protoStreamTool = new FunctionTool({
+        name: toolName,
+        description: 'streaming tool with prototype property name',
+        parameters: z.object({}),
+        execute: async function* () {
+          yield 'first-chunk';
+          await new Promise<void>((resolve) => {
+            releaseStream = resolve;
+          });
+          yield 'second-chunk';
+        },
+      });
+      const stopStreamingTool = new FunctionTool({
+        name: 'stop_streaming',
+        description: 'stops a streaming tool',
+        parameters: z.object({function_name: z.string()}),
+        execute: async () => ({}),
+      });
+
+      await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'live_test_agent',
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {id: 'fc-proto-start', name: toolName, args: {}}},
+            ],
+          },
+        }),
+        toolsDict: {
+          [toolName]: protoStreamTool,
+          stop_streaming: stopStreamingTool,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      const activeMap = ctx.activeStreamingTools;
+      expect(activeMap).toBeDefined();
+      if (activeMap) {
+        expect(Object.getPrototypeOf(activeMap)).toBeNull();
+        expect(Object.hasOwn(activeMap, toolName)).toBe(true);
+      }
+      expect(typeof Object.prototype.toString).toBe('function');
+      expect(Object.prototype.constructor).toBe(Object);
+      expect(
+        Object.getOwnPropertyDescriptor(Object.prototype, '__proto__')?.value,
+      ).toBeUndefined();
+
+      const firstChunk = await ctx.liveRequestQueue?.get();
+      expect(firstChunk?.content?.parts?.[0]?.text).toBe(
+        `Function ${toolName} returned: first-chunk`,
+      );
+
+      const stopResponseEvent = await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'live_test_agent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-proto-stop',
+                  name: 'stop_streaming',
+                  args: {function_name: toolName},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          [toolName]: protoStreamTool,
+          stop_streaming: stopStreamingTool,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      releaseStream?.();
+      expect(stopResponseEvent?.content?.parts).toEqual([
+        {
+          functionResponse: {
+            id: 'fc-proto-stop',
+            name: 'stop_streaming',
+            response: {
+              status: `Successfully stopped streaming function ${toolName}`,
+            },
+          },
+        },
+      ]);
+      expect(
+        ctx.activeStreamingTools &&
+          Object.hasOwn(ctx.activeStreamingTools, toolName)
+          ? ctx.activeStreamingTools[toolName]?.task
+          : undefined,
+      ).toBeUndefined();
+    },
+  );
 
   it('executes an AgentTool in handleFunctionCallsLive and returns the sub-agent output', async () => {
     class StubSubAgent extends BaseAgent {

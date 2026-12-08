@@ -4,15 +4,34 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {FunctionCall} from '@google/genai';
+import {
+  AuthCredential,
+  AuthCredentialTypes,
+  OAuth2Auth,
+} from '../../auth/auth_credential.js';
+import {AuthSchemeType} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
-import {createEvent, Event, isEvent} from '../../events/event.js';
+import {
+  createEvent,
+  Event,
+  getFunctionCalls,
+  getFunctionResponses,
+  isEvent,
+} from '../../events/event.js';
 import {carryDeltaStamp} from '../../sessions/state_write_order.js';
+import {isSegmentPrefix} from '../../utils/branch_trie.js';
+import {camelCaseKeys} from '../../utils/case_utils.js';
 import {BaseNode, BaseNodeConfig, isContent, toContent} from '../base_node.js';
 import {NodeContext} from '../node_context.js';
 import {
   createAuthRequestEvent,
   hasAuthCredential,
+  isApiKeyAuthConfig,
+  isOAuthAuthConfig,
+  isPlainRecord,
   processAuthResume,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
 } from '../utils/hitl_utils.js';
 
 /**
@@ -141,9 +160,19 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
       ? ctx.resumeInputs[authConfig.credentialKey]
       : undefined;
     if (resumeResponse !== undefined) {
+      const pendingAuthConfig = findPendingAuthConfig(ctx, authConfig);
+      if (isOAuthAuthConfig(authConfig) && !pendingAuthConfig) {
+        return createAuthRequestEvent(authConfig, authConfig.credentialKey);
+      }
+      const resolvedAuthConfig = pendingAuthConfig ?? authConfig;
+      const responseData = recoverRawApiKeyResumeValue(
+        ctx,
+        resolvedAuthConfig,
+        resumeResponse,
+      );
       await processAuthResume({
-        responseData: resumeResponse,
-        authConfig,
+        responseData,
+        authConfig: resolvedAuthConfig,
         state: ctx.state,
       });
       if (hasAuthCredential(authConfig, ctx.state)) {
@@ -266,6 +295,238 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
       actions: stateDelta ? {stateDelta} : undefined,
     });
   }
+}
+
+function isEventFromCurrentOrAncestorBranch(
+  event: Event,
+  currentBranch: string,
+): boolean {
+  return !event.branch || isSegmentPrefix(currentBranch, event.branch);
+}
+
+function readOptionalString(
+  record: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  if (!Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  const value = record[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function isMatchingCredentialRequestCall(
+  functionCall: FunctionCall,
+  credentialKey: string,
+): Record<string, unknown> | undefined {
+  if (functionCall.name !== REQUEST_CREDENTIAL_FUNCTION_CALL_NAME) {
+    return undefined;
+  }
+  if (!isPlainRecord(functionCall.args)) {
+    return undefined;
+  }
+  const normalizedArgs = camelCaseKeys(functionCall.args);
+  if (!isPlainRecord(normalizedArgs)) {
+    return undefined;
+  }
+  const callIdMatches =
+    functionCall.id === credentialKey ||
+    (Object.hasOwn(normalizedArgs, 'functionCallId') &&
+      normalizedArgs['functionCallId'] === credentialKey);
+  if (!callIdMatches) {
+    return undefined;
+  }
+  return normalizedArgs;
+}
+
+function buildPendingOAuth2Auth(
+  configuredOAuth2: OAuth2Auth | undefined,
+  eventOAuth2: Record<string, unknown>,
+): OAuth2Auth {
+  const oauth2: OAuth2Auth = {};
+  for (const key of [
+    'clientId',
+    'clientSecret',
+    'redirectUri',
+    'codeChallengeMethod',
+    'audience',
+    'prompt',
+    'tokenEndpointAuthMethod',
+  ] as const) {
+    const value =
+      configuredOAuth2?.[key] ?? readOptionalString(eventOAuth2, key);
+    if (value !== undefined) {
+      oauth2[key] = value;
+    }
+  }
+  for (const key of ['authUri', 'state', 'codeVerifier', 'nonce'] as const) {
+    const value = readOptionalString(eventOAuth2, key);
+    if (value !== undefined) {
+      oauth2[key] = value;
+    }
+  }
+  return oauth2;
+}
+
+function findPendingAuthConfig(
+  ctx: NodeContext,
+  authConfig: AuthConfig,
+): AuthConfig | undefined {
+  const events = ctx.invocationContext.session?.events;
+  if (!Array.isArray(events)) {
+    return undefined;
+  }
+  const currentBranch = ctx.branch ?? '';
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (
+      event.partial ||
+      event.author === 'user' ||
+      !isEventFromCurrentOrAncestorBranch(event, currentBranch)
+    ) {
+      continue;
+    }
+    const calls = getFunctionCalls(event);
+    for (let j = calls.length - 1; j >= 0; j--) {
+      const args = isMatchingCredentialRequestCall(
+        calls[j],
+        authConfig.credentialKey,
+      );
+      if (!args) {
+        continue;
+      }
+      const eventAuthConfig = Object.hasOwn(args, 'authConfig')
+        ? args['authConfig']
+        : undefined;
+      if (
+        !isPlainRecord(eventAuthConfig) ||
+        !Object.hasOwn(eventAuthConfig, 'credentialKey') ||
+        eventAuthConfig['credentialKey'] !== authConfig.credentialKey
+      ) {
+        continue;
+      }
+      if (!isOAuthAuthConfig(authConfig)) {
+        return {
+          authScheme: authConfig.authScheme,
+          credentialKey: authConfig.credentialKey,
+          rawAuthCredential: authConfig.rawAuthCredential,
+        };
+      }
+      const eventCredential = Object.hasOwn(
+        eventAuthConfig,
+        'exchangedAuthCredential',
+      )
+        ? eventAuthConfig['exchangedAuthCredential']
+        : undefined;
+      if (!isPlainRecord(eventCredential)) {
+        return undefined;
+      }
+      const eventOAuth2 = Object.hasOwn(eventCredential, 'oauth2')
+        ? eventCredential['oauth2']
+        : undefined;
+      if (!isPlainRecord(eventOAuth2)) {
+        return undefined;
+      }
+      const authUri = readOptionalString(eventOAuth2, 'authUri');
+      if (!authUri) {
+        return undefined;
+      }
+      const rawAuthType = readOptionalString(eventCredential, 'authType');
+      const authType =
+        rawAuthType === AuthCredentialTypes.OAUTH2 ||
+        rawAuthType === AuthCredentialTypes.OPEN_ID_CONNECT
+          ? rawAuthType
+          : authConfig.rawAuthCredential?.authType ===
+                AuthCredentialTypes.OAUTH2 ||
+              authConfig.rawAuthCredential?.authType ===
+                AuthCredentialTypes.OPEN_ID_CONNECT
+            ? authConfig.rawAuthCredential.authType
+            : authConfig.authScheme.type === AuthSchemeType.OPEN_ID_CONNECT
+              ? AuthCredentialTypes.OPEN_ID_CONNECT
+              : AuthCredentialTypes.OAUTH2;
+      const exchangedAuthCredential: AuthCredential = {
+        authType,
+        oauth2: buildPendingOAuth2Auth(
+          authConfig.rawAuthCredential?.oauth2,
+          eventOAuth2,
+        ),
+      };
+      return {
+        authScheme: authConfig.authScheme,
+        credentialKey: authConfig.credentialKey,
+        rawAuthCredential: authConfig.rawAuthCredential,
+        exchangedAuthCredential,
+      };
+    }
+  }
+  return undefined;
+}
+
+function recoverRawApiKeyResumeValue(
+  ctx: NodeContext,
+  authConfig: AuthConfig,
+  resumeResponse: unknown,
+): unknown {
+  if (
+    !isApiKeyAuthConfig(authConfig) ||
+    (typeof resumeResponse !== 'number' &&
+      typeof resumeResponse !== 'boolean' &&
+      resumeResponse !== null)
+  ) {
+    return resumeResponse;
+  }
+  const events = ctx.invocationContext.session?.events;
+  if (!Array.isArray(events)) {
+    return resumeResponse;
+  }
+  const currentBranch = ctx.branch ?? '';
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (
+      event.partial ||
+      !isEventFromCurrentOrAncestorBranch(event, currentBranch)
+    ) {
+      continue;
+    }
+    if (event.author === 'user') {
+      for (const fr of getFunctionResponses(event)) {
+        if (
+          fr.name !== REQUEST_CREDENTIAL_FUNCTION_CALL_NAME ||
+          fr.id !== authConfig.credentialKey
+        ) {
+          continue;
+        }
+        if (
+          isPlainRecord(fr.response) &&
+          Object.keys(fr.response).length === 1 &&
+          Object.hasOwn(fr.response, 'result')
+        ) {
+          const rawResult = fr.response['result'];
+          if (typeof rawResult === 'string') {
+            try {
+              if (JSON.parse(rawResult) === resumeResponse) {
+                return rawResult;
+              }
+            } catch {
+              // Ignore non-JSON strings.
+            }
+          }
+        }
+        return resumeResponse;
+      }
+      continue;
+    }
+    if (
+      getFunctionCalls(event).some(
+        (fc) =>
+          isMatchingCredentialRequestCall(fc, authConfig.credentialKey) !==
+          undefined,
+      )
+    ) {
+      break;
+    }
+  }
+  return resumeResponse;
 }
 
 function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {

@@ -10,10 +10,12 @@ import {
   Event,
   InvocationContext,
   LlmAgent,
+  NodeContext,
   NodeTool,
   PluginManager,
   PolicyOutcome,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
+  RequestInput,
   SecurityPlugin,
   createEvent,
   createSession,
@@ -23,6 +25,7 @@ import {
 import {describe, expect, it} from 'vitest';
 import {z} from 'zod/v3';
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_input_llm_request_processor.js';
+import {AsyncQueue} from '../../../src/utils/async_queue.js';
 
 const AGENT_NAME = 'assistant';
 
@@ -518,4 +521,499 @@ describe('RequestInputLlmRequestProcessor resume inputs', () => {
       expect(runs).toEqual([{topic: 'kelp'}]);
     },
   );
+});
+
+describe('RequestInputLlmRequestProcessor interrupt tracking and queue isolation', () => {
+  it('filters unknown and already-answered interrupt IDs while keeping still-open replies', async () => {
+    const seenInputs: Record<string, unknown>[] = [];
+    const multiNode = node(
+      (ctx: NodeContext, input: {topic: string}) => {
+        seenInputs.push({...ctx.resumeInputs});
+        return `ok: ${input.topic}`;
+      },
+      {name: 'research', inputSchema: z.object({topic: z.string()})},
+    );
+    const tool = new NodeTool(multiNode);
+
+    const callEvent = pausedNodeToolEvents(AGENT_NAME)[0];
+    const interrupt1 = createEvent({
+      invocationId: 'inv-1',
+      author: AGENT_NAME,
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'int-already-answered',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {prompt: 'Q1?'},
+            },
+          },
+          {
+            functionCall: {
+              id: 'int-still-open',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {prompt: 'Q2?'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['int-already-answered', 'int-still-open'],
+    });
+    const priorAnswer = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'int-already-answered',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'old-q1'},
+            },
+          },
+        ],
+      },
+    });
+    const latestMixedReply = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'int-already-answered',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'spoofed-reanswer'},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'int-unknown',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'unknown'},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'int-still-open',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'real-q2'},
+            },
+          },
+        ],
+      },
+    });
+
+    await run(tool, [callEvent, interrupt1, priorAnswer, latestMixedReply]);
+
+    expect(seenInputs).toEqual([{'int-still-open': 'real-q2'}]);
+  });
+
+  it('routes plain-text replies only to still-open interrupts and supports re-asking the same interrupt ID', async () => {
+    const seenInputs: Record<string, unknown>[] = [];
+    const trackedNode = node(
+      (ctx: NodeContext, input: {topic: string}) => {
+        seenInputs.push({...ctx.resumeInputs});
+        return `ok: ${input.topic}`;
+      },
+      {name: 'research', inputSchema: z.object({topic: z.string()})},
+    );
+    const tool = new NodeTool(trackedNode);
+
+    const callEvent = pausedNodeToolEvents(AGENT_NAME)[0];
+    const askFirst = createEvent({
+      invocationId: 'inv-1',
+      author: AGENT_NAME,
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'int-reask',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {prompt: 'Q1?'},
+            },
+          },
+          {
+            functionCall: {
+              id: 'int-closed',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {prompt: 'Closed Q?'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['int-reask', 'int-closed'],
+    });
+    const answerBoth = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'int-reask',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'first'},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'int-closed',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              response: {result: 'closed'},
+            },
+          },
+        ],
+      },
+    });
+    // Non-request_input functionResponse sharing 'int-reask' id must NOT close int-reask.
+    const unrelatedResponse = createEvent({
+      invocationId: 'inv-1',
+      author: AGENT_NAME,
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'int-reask',
+              name: 'someOtherTool',
+              response: {done: true},
+            },
+          },
+        ],
+      },
+    });
+    const reAskSameId = createEvent({
+      invocationId: 'inv-1',
+      author: AGENT_NAME,
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'int-reask',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {prompt: 'Ask again?'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['int-reask'],
+    });
+    const plainTextUserReply = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'Pacific'}]},
+    });
+
+    await run(tool, [
+      callEvent,
+      askFirst,
+      answerBoth,
+      reAskSameId,
+      unrelatedResponse,
+      plainTextUserReply,
+    ]);
+
+    expect(seenInputs).toEqual([{'int-reask': 'Pacific'}]);
+  });
+
+  it('ignores user-authored schema events and partial node-call or interrupt events', async () => {
+    const seenInputs: Record<string, unknown>[] = [];
+    const trackedNode = node(
+      (ctx: NodeContext, input: {topic: string}) => {
+        seenInputs.push({...ctx.resumeInputs});
+        return `done: ${input.topic}`;
+      },
+      {name: 'research', inputSchema: z.object({topic: z.string()})},
+    );
+    const tool = new NodeTool(trackedNode);
+
+    const userSpoofedSchema = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionCall: {
+              id: 'interrupt-1',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {response_schema: {type: 'number'}},
+            },
+          },
+        ],
+      },
+    });
+    const partialCall = {
+      ...pausedNodeToolEvents(AGENT_NAME)[0],
+      partial: true,
+    };
+    const partialInterrupt = {
+      ...pausedNodeToolEvents(AGENT_NAME)[1],
+      partial: true,
+    };
+
+    // Partial events alone must NOT resume the node.
+    await run(tool, [partialCall, partialInterrupt, structuredAnswerEvent()]);
+    expect(seenInputs).toEqual([]);
+
+    // User-authored schema must NOT constrain the real agent interrupt's
+    // structured object reply (interruptResponseMismatch rejects objects
+    // against {type: 'number'}, so this fails if user schemas are not ignored).
+    await run(tool, [
+      ...pausedNodeToolEvents(AGENT_NAME),
+      userSpoofedSchema,
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'interrupt-1',
+                name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                response: {region: 'Pacific'},
+              },
+            },
+          ],
+        },
+      }),
+    ]);
+    expect(seenInputs).toEqual([{'interrupt-1': {region: 'Pacific'}}]);
+  });
+
+  it('restores pre-existing eventQueue after multi-step RequestInput pause and on error', async () => {
+    const twoStepNode = node(
+      (ctx: NodeContext, input: {topic: string}) => {
+        if (input.topic === 'boom') {
+          throw new Error('node boom');
+        }
+        const second = ctx.resumeInputs['interrupt-2'];
+        if (second === undefined) {
+          return new RequestInput({
+            interruptId: 'interrupt-2',
+            message: 'Second question?',
+          });
+        }
+        return `complete: ${String(second)}`;
+      },
+      {name: 'research', inputSchema: z.object({topic: z.string()})},
+    );
+    const tool = new NodeTool(twoStepNode);
+    const existingQueue = new AsyncQueue<Event>();
+    const agent = new LlmAgent({
+      name: AGENT_NAME,
+      model: 'gemini-2.5-flash',
+      tools: [tool],
+    });
+
+    const icPause = new InvocationContext({
+      invocationId: 'inv-1',
+      agent,
+      session: createSession({
+        id: 's-queue-pause',
+        appName: 'app',
+        userId: 'u1',
+        events: [...pausedNodeToolEvents(AGENT_NAME), structuredAnswerEvent()],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    icPause.eventQueue = existingQueue;
+
+    const emitted: Event[] = [];
+    for await (const ev of REQUEST_INPUT_LLM_REQUEST_PROCESSOR.runAsync(
+      icPause,
+    )) {
+      emitted.push(ev);
+    }
+
+    expect(icPause.eventQueue).toBe(existingQueue);
+    expect(icPause.endInvocation).toBe(true);
+    expect(
+      emitted.some((e) =>
+        e.content?.parts?.some((p) => p.functionCall?.id === 'interrupt-2'),
+      ),
+    ).toBe(true);
+
+    // Pre-existing queue is also restored when a resumed node throws or errors cleanly.
+    const throwingTool = new NodeTool(twoStepNode);
+    const throwingAgent = new LlmAgent({
+      name: AGENT_NAME,
+      model: 'gemini-2.5-flash',
+      tools: [throwingTool],
+    });
+    const boomCall = createEvent({
+      invocationId: 'inv-1',
+      author: AGENT_NAME,
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'node-call-1',
+              name: 'research',
+              args: {topic: 'boom'},
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['node-call-1'],
+    });
+    const icErr = new InvocationContext({
+      invocationId: 'inv-1',
+      agent: throwingAgent,
+      session: createSession({
+        id: 's-queue-err',
+        appName: 'app',
+        userId: 'u1',
+        events: [
+          boomCall,
+          pausedNodeToolEvents(AGENT_NAME)[1],
+          structuredAnswerEvent(),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    icErr.eventQueue = existingQueue;
+
+    for await (const _ of REQUEST_INPUT_LLM_REQUEST_PROCESSOR.runAsync(icErr)) {
+      // drain
+    }
+    expect(icErr.eventQueue).toBe(existingQueue);
+  });
+
+  it('sets endInvocation before yielding functionResponseEvent when a parallel NodeTool pauses for input', async () => {
+    const doneTool = new NodeTool(
+      node(() => 'completed', {
+        name: 'doneNode',
+        inputSchema: z.object({topic: z.string()}),
+      }),
+    );
+    const askAgainTool = new NodeTool(
+      node(
+        () =>
+          new RequestInput({
+            interruptId: 'int-still-paused',
+            message: 'Need more input?',
+          }),
+        {name: 'pauseNode', inputSchema: z.object({topic: z.string()})},
+      ),
+    );
+    class TransferOnDonePlugin extends BasePlugin {
+      constructor() {
+        super('transfer_on_done');
+      }
+      override async afterToolCallback({
+        toolContext,
+        result,
+      }: {
+        toolContext: Context;
+        result: {[key: string]: unknown};
+      }) {
+        if (Object.hasOwn(result, 'result')) {
+          toolContext.actions.transferToAgent = 'targetAgent';
+        }
+        return undefined;
+      }
+    }
+
+    const targetAgent = new LlmAgent({
+      name: 'targetAgent',
+      model: 'gemini-2.5-flash',
+    });
+    const agent = new LlmAgent({
+      name: AGENT_NAME,
+      model: 'gemini-2.5-flash',
+      tools: [doneTool, askAgainTool],
+      subAgents: [targetAgent],
+    });
+    const ic = new InvocationContext({
+      invocationId: 'inv-parallel-pause',
+      agent,
+      session: createSession({
+        id: 's-parallel-pause',
+        appName: 'app',
+        userId: 'u1',
+        events: [
+          createEvent({
+            invocationId: 'inv-parallel-pause',
+            author: AGENT_NAME,
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'node-done-1',
+                    name: 'doneNode',
+                    args: {topic: 'a'},
+                  },
+                },
+                {
+                  functionCall: {
+                    id: 'node-pause-2',
+                    name: 'pauseNode',
+                    args: {topic: 'b'},
+                  },
+                },
+              ],
+            },
+            longRunningToolIds: ['node-done-1', 'node-pause-2'],
+          }),
+          createEvent({
+            invocationId: 'inv-parallel-pause',
+            author: AGENT_NAME,
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'int-done-1',
+                    name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                    args: {prompt: 'Proceed?'},
+                  },
+                },
+              ],
+            },
+            longRunningToolIds: ['int-done-1'],
+          }),
+          createEvent({
+            invocationId: 'inv-parallel-pause',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'int-done-1',
+                    name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                    response: {result: 'go'},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([new TransferOnDonePlugin()]),
+    });
+
+    const yields: Array<{event: Event; endInvocationAtYield: boolean}> = [];
+    for await (const ev of REQUEST_INPUT_LLM_REQUEST_PROCESSOR.runAsync(ic)) {
+      yields.push({event: ev, endInvocationAtYield: ic.endInvocation});
+    }
+
+    expect(yields.length).toBeGreaterThanOrEqual(2);
+    const responseYield = yields.find(
+      (entry) => entry.event.actions.transferToAgent === 'targetAgent',
+    );
+    expect(responseYield).toBeDefined();
+    expect(responseYield?.endInvocationAtYield).toBe(true);
+  });
 });

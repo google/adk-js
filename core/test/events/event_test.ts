@@ -18,7 +18,7 @@ import {
   stringifyContent,
 } from '@google/adk';
 import {Outcome} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it} from 'vitest';
 import {
   createNewEventId,
   generateClientFunctionCallId,
@@ -26,6 +26,7 @@ import {
   transformToCamelCaseEvent,
   transformToSnakeCaseEvent,
 } from '../../src/events/event.js';
+import {resetIdProvider, setIdProvider} from '../../src/utils/id_provider.js';
 
 describe('Event Utils', () => {
   describe('createEvent', () => {
@@ -539,6 +540,75 @@ describe('Event Utils', () => {
       });
       populateClientFunctionCallId(event);
       expect(event.content!.parts![0].text).toBe('hello');
+    });
+
+    describe('duplicate ID deduplication', () => {
+      afterEach(() => {
+        resetIdProvider();
+      });
+
+      it('preserves the first duplicate ID and assigns unique IDs to subsequent repeats', () => {
+        const event = createEvent({
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {name: 'toolA', args: {i: 1}, id: 'dup-id'}},
+              {functionCall: {name: 'toolB', args: {i: 2}, id: 'dup-id'}},
+              {functionCall: {name: 'toolC', args: {i: 3}, id: 'dup-id'}},
+            ],
+          },
+        });
+
+        populateClientFunctionCallId(event);
+
+        const ids = getFunctionCalls(event).map((fc) => fc.id);
+        expect(ids[0]).toBe('dup-id');
+        expect(new Set(ids).size).toBe(3);
+        expect(ids[1]).toMatch(/^adk-/);
+        expect(ids[2]).toMatch(/^adk-/);
+      });
+
+      it('avoids colliding with pre-existing adk-* IDs appearing later in the same event', () => {
+        const seq = ['pre-used', 'fresh-1'];
+        let idx = 0;
+        setIdProvider(() => seq[idx++] ?? 'fallback');
+
+        const event = createEvent({
+          id: 'evt-1',
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {name: 'missing', args: {}}},
+              {functionCall: {name: 'later', args: {}, id: 'adk-pre-used'}},
+            ],
+          },
+        });
+
+        populateClientFunctionCallId(event);
+
+        const ids = getFunctionCalls(event).map((fc) => fc.id);
+        expect(ids).toEqual(['adk-fresh-1', 'adk-pre-used']);
+      });
+
+      it('falls back to numeric suffix when idProvider keeps repeating reserved IDs past retry limit', () => {
+        setIdProvider(() => 'fixed');
+
+        const event = createEvent({
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {name: 'first', args: {}, id: 'adk-fixed'}},
+              {functionCall: {name: 'second', args: {}, id: 'adk-fixed'}},
+              {functionCall: {name: 'third', args: {}, id: 'adk-fixed'}},
+            ],
+          },
+        });
+
+        populateClientFunctionCallId(event);
+
+        const ids = getFunctionCalls(event).map((fc) => fc.id);
+        expect(ids).toEqual(['adk-fixed', 'adk-fixed-1', 'adk-fixed-2']);
+      });
     });
 
     it('preserves user keys inside actions.setModelResponse across snakeCase and camelCase conversion', () => {

@@ -836,4 +836,29 @@ describe('ToolCallIntegrityPlugin', () => {
       },
     );
   });
+
+  describe('prototype-safe stamp storage', () => {
+    it('stamps and verifies __proto__, constructor, and toString call IDs without prototype pollution', async () => {
+      const plugin = new ToolCallIntegrityPlugin({secretKey: KEY});
+      const context = ctx();
+      const protoIds = ['__proto__', 'constructor', 'toString'] as const;
+      const e = event(protoIds.map((id) => fc(id)));
+
+      await mint(plugin, context, e);
+
+      const stamps = stampsOf(e);
+      expect(Object.getPrototypeOf(stamps)).toBeNull();
+      for (const id of protoIds) {
+        expect(Object.hasOwn(stamps, id)).toBe(true);
+        expect(typeof ({} as Record<string, unknown>)[id]).not.toBe('string');
+      }
+
+      await expect(validate(plugin, context)).resolves.toBeUndefined();
+      for (const id of protoIds) {
+        await expect(
+          gate(plugin, context, {callId: id}),
+        ).resolves.toBeUndefined();
+      }
+    });
+  });
 });

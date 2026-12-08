@@ -26,7 +26,6 @@ import {
   isVertexAiSearchTool,
   type DiscoveryEngineSearchToolConstructor,
 } from '../tools/vertex_ai_search_tool.js';
-import {AsyncQueue} from '../utils/async_queue.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {isBaseNode, type BaseNode} from '../workflow/base_node.js';
 import {NodeContext} from '../workflow/node_context.js';
@@ -99,6 +98,8 @@ import {
   getLongRunningFunctionCalls,
   handleFunctionCallsAsync,
   handleFunctionCallsLive,
+  hasSettledResponses,
+  runResumedToolsWithEventQueue,
 } from './functions.js';
 
 import {AUTH_PREPROCESSOR} from '../auth/auth_preprocessor.js';
@@ -202,17 +203,6 @@ async function* closeableStream<T>(
   for await (const item of new Aclosing(generator)) {
     yield item;
   }
-}
-
-/**
- * Whether a function response event answers a call that is not waiting for
- * confirmation, i.e. a parallel call that already ran.
- */
-function hasSettledResponses(functionResponseEvent: Event): boolean {
-  const awaiting = functionResponseEvent.actions.requestedToolConfirmations;
-  return getFunctionResponses(functionResponseEvent).some(
-    (response) => !response.id || !Object.hasOwn(awaiting, response.id),
-  );
 }
 
 const INHERITED_MODEL_RESPONSE_FIELDS = [
@@ -1688,7 +1678,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           {once: true},
         );
       }
-      invocationContext.activeStreamingTools ??= {};
+      if (!invocationContext.activeStreamingTools) {
+        const streamingTools: Record<string, ActiveStreamingTool> =
+          Object.create(null);
+        invocationContext.activeStreamingTools = streamingTools;
+      }
       const sendTask = this.runSendLoop(
         invocationContext,
         connection,
@@ -2250,7 +2244,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         const nextAgentName = ownEvent
           ? event.actions.transferToAgent
           : undefined;
-        if (nextAgentName) {
+        if (nextAgentName && !invocationContext.endInvocation) {
           const nextAgent = this.getAgentByName(
             invocationContext,
             nextAgentName,
@@ -2536,52 +2530,36 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Call functions
     // TODO - b/425992518: bloated funciton input, fix.
     // Tool callback passed to get rid of cyclic dependency.
-    // A NodeTool (running a node/workflow) streams the node's intermediate and
-    // interrupt events into `invocationContext.eventQueue`; drain it concurrently
-    // so those events interleave into this agent's output stream. The tool runs
-    // in a self-contained task that captures its result/error and always closes
-    // the queue, so there is a single error path (no unhandled rejection).
-    const eventQueue = new AsyncQueue<Event>();
-    invocationContext.eventQueue = eventQueue;
-    const toolTask = (async (): Promise<{
-      event: Event | null;
-      error?: unknown;
-    }> => {
-      try {
-        const event = await handleFunctionCallsAsync({
-          invocationContext: invocationContext,
-          functionCallEvent: mergedEvent,
-          toolsDict: llmRequest.toolsDict,
-          beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
-          afterToolCallbacks: this.canonicalAfterToolCallbacks,
-        });
-        return {event};
-      } catch (error) {
-        return {event: null, error};
-      } finally {
-        eventQueue.close();
-      }
-    })();
-    for await (const queuedEvent of eventQueue) {
-      yield queuedEvent;
-    }
-    const {event: functionResponseEvent, error: toolError} = await toolTask;
-    invocationContext.eventQueue = undefined;
-    if (toolError) {
-      throw toolError;
-    }
+    const {event: functionResponseEvent, pausedForInput} =
+      yield* runResumedToolsWithEventQueue({
+        invocationContext,
+        calls: getFunctionCalls(mergedEvent),
+        toolsDict: llmRequest.toolsDict,
+        run: () =>
+          handleFunctionCallsAsync({
+            invocationContext: invocationContext,
+            functionCallEvent: mergedEvent,
+            toolsDict: llmRequest.toolsDict,
+            beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
+            afterToolCallbacks: this.canonicalAfterToolCallbacks,
+          }),
+      });
 
     if (!functionResponseEvent || invocationContext.abortSignal?.aborted) {
+      if (pausedForInput && !invocationContext.abortSignal?.aborted) {
+        invocationContext.endInvocation = true;
+      }
       return;
     }
 
-    // Yiels an authentication event if any.
+    // Yields an authentication event if any.
     // TODO - b/425992518: transaction log session, simplify.
     const authEvent = generateAuthEvent(
       invocationContext,
       functionResponseEvent,
     );
     if (authEvent) {
+      invocationContext.endInvocation = true;
       yield authEvent;
     }
 
@@ -2592,6 +2570,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       functionResponseEvent: functionResponseEvent,
     });
     if (toolConfirmationEvent) {
+      invocationContext.endInvocation = true;
       // Parallel calls that needed no confirmation have already run. Their
       // responses are stored before the pause, or the resumed request carries
       // those calls without responses, which the model rejects. Each action is
@@ -2612,16 +2591,18 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         yield functionResponseEvent;
       }
       yield toolConfirmationEvent;
-      invocationContext.endInvocation = true;
       return;
     }
 
+    if (pausedForInput) {
+      invocationContext.endInvocation = true;
+    }
     yield functionResponseEvent;
 
     const structuredResponse = getStructuredModelResponse(
       functionResponseEvent,
     );
-    if (structuredResponse !== undefined) {
+    if (structuredResponse !== undefined && !invocationContext.endInvocation) {
       yield createFinalModelResponseEvent({
         invocationContext,
         author: this.name,
@@ -2632,7 +2613,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     // If model instruct to transfer to an agent, run the transferred agent.
     const nextAgentName = functionResponseEvent.actions.transferToAgent;
-    if (nextAgentName) {
+    if (nextAgentName && !invocationContext.endInvocation) {
       const nextAgent = this.getAgentByName(invocationContext, nextAgentName);
       for await (const event of new Aclosing(
         nextAgent.runAsync(invocationContext),

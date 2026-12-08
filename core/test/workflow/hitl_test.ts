@@ -9,8 +9,9 @@ import {describe, expect, it} from 'vitest';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
 import {AuthCredentialTypes} from '../../src/auth/auth_credential.js';
+import {AuthSchemeType} from '../../src/auth/auth_schemes.js';
 import {AuthConfig} from '../../src/auth/auth_tool.js';
-import type {Event} from '../../src/events/event.js';
+import {createEvent, type Event} from '../../src/events/event.js';
 import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 import {State} from '../../src/sessions/state.js';
 import {toJsonSchema} from '../../src/utils/schema.js';
@@ -184,6 +185,186 @@ describe('auth gate', () => {
     });
     expect(state.get('temp:testKey')).toBeUndefined();
   });
+
+  it('stores an API-key credential from a plain resume value when rawAuthCredential is omitted', async () => {
+    const authConfig: AuthConfig = {
+      credentialKey: 'apiKeyNoRaw',
+      authScheme: {
+        type: AuthSchemeType.API_KEY,
+        name: 'X-API-Key',
+        in: 'header',
+      },
+    };
+    const state = new State();
+
+    await processAuthResume({responseData: 'my-key', authConfig, state});
+
+    expect(hasAuthCredential(authConfig, state)).toBe(true);
+    expect(state.get(tempInternalStateKey('auth_apiKeyNoRaw'))).toEqual({
+      authType: 'apiKey',
+      apiKey: 'my-key',
+    });
+  });
+
+  it('rejects a plain string on a non-API-key auth config', async () => {
+    const authConfig: AuthConfig = {
+      credentialKey: 'httpKey',
+      authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+      rawAuthCredential: {authType: AuthCredentialTypes.HTTP},
+    };
+    const state = new State();
+
+    await processAuthResume({responseData: 'bearer-tok', authConfig, state});
+
+    expect(hasAuthCredential(authConfig, state)).toBe(false);
+    expect(state.get(tempInternalStateKey('auth_httpKey'))).toBeUndefined();
+  });
+
+  it('rejects bare strings and unsolicited resumes on OAuth2/OIDC configs', async () => {
+    const activeOAuthConfig: AuthConfig = {
+      credentialKey: 'oauthKey',
+      authScheme: {
+        type: AuthSchemeType.OAUTH2,
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://auth.example.com/authorize',
+            tokenUrl: 'https://auth.example.com/token',
+            scopes: {read: 'read'},
+          },
+        },
+      },
+      rawAuthCredential: {authType: AuthCredentialTypes.OAUTH2},
+      exchangedAuthCredential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {authUri: 'https://auth.example.com/authorize?state=abc'},
+      },
+    };
+    const state = new State();
+
+    // Bare authorization code / token string is rejected for OAuth2/OIDC.
+    await processAuthResume({
+      responseData: 'bare-auth-code',
+      authConfig: activeOAuthConfig,
+      state,
+    });
+    expect(hasAuthCredential(activeOAuthConfig, state)).toBe(false);
+
+    // Full OAuth2 config without an active pending authUri is rejected.
+    const unrequestedOAuthConfig: AuthConfig = {
+      ...activeOAuthConfig,
+      exchangedAuthCredential: {authType: AuthCredentialTypes.OAUTH2},
+    };
+    await processAuthResume({
+      responseData: {
+        authScheme: unrequestedOAuthConfig.authScheme,
+        credentialKey: 'oauthKey',
+        exchangedAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {accessToken: 'spoofed-token'},
+        },
+      },
+      authConfig: unrequestedOAuthConfig,
+      state,
+    });
+    expect(hasAuthCredential(unrequestedOAuthConfig, state)).toBe(false);
+  });
+
+  it('rejects mismatched non-OAuth credential authTypes and inherited auth config fields', async () => {
+    const httpConfig: AuthConfig = {
+      credentialKey: 'httpKey',
+      authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+      rawAuthCredential: {authType: AuthCredentialTypes.HTTP},
+    };
+    const state = new State();
+
+    // API key credential supplied for an HTTP auth request must be rejected.
+    await processAuthResume({
+      responseData: {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'wrong-type',
+      },
+      authConfig: httpConfig,
+      state,
+    });
+    expect(hasAuthCredential(httpConfig, state)).toBe(false);
+
+    // Spoofed authConfig-like payload whose fields live on the prototype must fail own-property checks.
+    const inheritedConfig = Object.assign(
+      Object.create({
+        authScheme: httpConfig.authScheme,
+        credentialKey: 'httpKey',
+      }),
+      {
+        exchangedAuthCredential: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'ok'}},
+        },
+      },
+    );
+    await processAuthResume({
+      responseData: inheritedConfig,
+      authConfig: httpConfig,
+      state,
+    });
+    expect(hasAuthCredential(httpConfig, state)).toBe(false);
+  });
+
+  it('stores an OAuth2 credential on an HTTP auth scheme when rawAuthCredential declares OAUTH2, and rejects it when rawAuthCredential is omitted', async () => {
+    const httpWithOAuthCredConfig: AuthConfig = {
+      credentialKey: 'httpOAuthKey',
+      authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+      rawAuthCredential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {clientId: 'cid'},
+      },
+    };
+    const state = new State();
+
+    // Plain string and mismatched API_KEY credentials remain rejected.
+    await processAuthResume({
+      responseData: 'raw-token',
+      authConfig: httpWithOAuthCredConfig,
+      state,
+    });
+    await processAuthResume({
+      responseData: {authType: AuthCredentialTypes.API_KEY, apiKey: 'wrong'},
+      authConfig: httpWithOAuthCredConfig,
+      state,
+    });
+    expect(hasAuthCredential(httpWithOAuthCredConfig, state)).toBe(false);
+
+    // Matching OAUTH2 credential is stored directly because HTTP scheme does
+    // not perform an authorization-code authUri flow.
+    await processAuthResume({
+      responseData: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {accessToken: 'bearer-oauth-token'},
+      },
+      authConfig: httpWithOAuthCredConfig,
+      state,
+    });
+    expect(hasAuthCredential(httpWithOAuthCredConfig, state)).toBe(true);
+    expect(state.get(tempInternalStateKey('auth_httpOAuthKey'))).toEqual({
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {accessToken: 'bearer-oauth-token'},
+    });
+
+    // When rawAuthCredential is omitted on an HTTP scheme, OAUTH2 credentials
+    // remain rejected.
+    const httpNoRawConfig: AuthConfig = {
+      credentialKey: 'httpNoRawKey',
+      authScheme: {type: AuthSchemeType.HTTP, scheme: 'bearer'},
+    };
+    await processAuthResume({
+      responseData: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {accessToken: 'unexpected-oauth-token'},
+      },
+      authConfig: httpNoRawConfig,
+      state,
+    });
+    expect(hasAuthCredential(httpNoRawConfig, state)).toBe(false);
+  });
 });
 
 describe('responseSchemasByInterruptId', () => {
@@ -206,6 +387,143 @@ describe('responseSchemasByInterruptId', () => {
     );
 
     expect(responseSchemasByInterruptId([event]).has('i1')).toBe(false);
+  });
+
+  it('ignores partial, user-authored, and prototype-inherited schema events', () => {
+    const valid = createRequestInputEvent(
+      new RequestInput({
+        interruptId: 'real-i1',
+        responseSchema: z4.object({ok: z4.boolean()}),
+      }),
+    );
+    const partialEvent: Event = {
+      ...valid,
+      partial: true,
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'partial-i1',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {response_schema: {type: 'number'}},
+            },
+          },
+        ],
+      },
+    };
+    const userAuthoredEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionCall: {
+              id: 'user-i1',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {response_schema: {type: 'string'}},
+            },
+          },
+        ],
+      },
+    });
+    const inheritedArgs = Object.create({
+      response_schema: {type: 'string'},
+    }) as Record<string, unknown>;
+    const inheritedEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'proto-i1',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: inheritedArgs,
+            },
+          },
+        ],
+      },
+    });
+
+    const schemas = responseSchemasByInterruptId([
+      partialEvent,
+      userAuthoredEvent,
+      inheritedEvent,
+      valid,
+    ]);
+
+    expect(schemas.has('partial-i1')).toBe(false);
+    expect(schemas.has('user-i1')).toBe(false);
+    expect(schemas.has('proto-i1')).toBe(false);
+    expect(schemas.get('real-i1')).toMatchObject({type: 'object'});
+  });
+
+  it('clears a prior schema when an interrupt ID is re-asked without one, ignoring user events', () => {
+    const withSchema = createRequestInputEvent(
+      new RequestInput({
+        interruptId: 'reask-i1',
+        message: 'Provide structured data',
+        responseSchema: z4.object({answer: z4.string()}),
+      }),
+    );
+    const userClearAttempt = createEvent({
+      invocationId: 'inv-2',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionCall: {
+              id: 'reask-i1',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {response_schema: null},
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      responseSchemasByInterruptId([withSchema, userClearAttempt]).get(
+        'reask-i1',
+      ),
+    ).toMatchObject({type: 'object'});
+
+    const reaskNullSchema = createRequestInputEvent(
+      new RequestInput({
+        interruptId: 'reask-i1',
+        message: 'Now answer in free text',
+      }),
+    );
+    expect(
+      responseSchemasByInterruptId([withSchema, reaskNullSchema]).has(
+        'reask-i1',
+      ),
+    ).toBe(false);
+
+    const reaskOmittedSchema = createEvent({
+      invocationId: 'inv-4',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'reask-i1',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {message: 'No schema field'},
+            },
+          },
+        ],
+      },
+    });
+    expect(
+      responseSchemasByInterruptId([withSchema, reaskOmittedSchema]).has(
+        'reask-i1',
+      ),
+    ).toBe(false);
   });
 });
 

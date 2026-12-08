@@ -6,8 +6,10 @@
 
 import {
   BaseAgent,
+  BasePlugin,
   BaseSessionService,
   BaseTool,
+  Context,
   Event,
   FunctionTool,
   InMemorySessionService,
@@ -15,20 +17,27 @@ import {
   IntentMismatchReason,
   InvocationContext,
   LlmAgent,
+  NodeTool,
   PluginManager,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
+  RequestInput,
   RunConfig,
   ToolConfirmation,
   createEvent,
   createEventActions,
   createSession,
+  getFunctionCalls,
   getFunctionResponses,
   isIntentMismatchError,
+  node,
 } from '@google/adk';
 import {FunctionCall} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';
 import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_confirmation_llm_request_processor.js';
+import {AsyncQueue} from '../../../src/utils/async_queue.js';
 
 vi.mock('../../../src/agents/functions.js', async (importOriginal) => {
   const original =
@@ -1987,5 +1996,1232 @@ describe('RequestConfirmationLlmRequestProcessor transfer_to_agent confirmation'
       },
     ]);
     expect(events[0].actions.transferToAgent).toBeUndefined();
+  });
+});
+
+describe('RequestConfirmationLlmRequestProcessor node tools and follow-up confirmations', () => {
+  beforeEach(async () => {
+    const actualFunctions = await vi.importActual<
+      typeof import('../../../src/agents/functions.js')
+    >('../../../src/agents/functions.js');
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const mocked = vi.mocked(handleFunctionCallList);
+    mocked.mockReset();
+    mocked.mockImplementation(actualFunctions.handleFunctionCallList);
+  });
+
+  afterEach(async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const mocked = vi.mocked(handleFunctionCallList);
+    mocked.mockReset();
+    mocked.mockResolvedValue(null);
+  });
+
+  async function runProcessor(
+    invocationContext: InvocationContext,
+  ): Promise<Event[]> {
+    const out: Event[] = [];
+    for await (const ev of REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR.runAsync(
+      invocationContext,
+    )) {
+      out.push(ev);
+    }
+    return out;
+  }
+
+  it('runs a confirmed NodeTool with an eventQueue, streams its events, and restores any pre-existing queue', async () => {
+    const innerRuns: string[] = [];
+    const streamingNode = node(
+      async (ctx, input: {item: string}) => {
+        innerRuns.push(input.item);
+        return `completed:${input.item}`;
+      },
+      {name: 'confirmedNode', inputSchema: z.object({item: z.string()})},
+    );
+    const nodeTool = new NodeTool(streamingNode);
+    const agent = new LlmAgent({
+      name: 'node_agent',
+      model: 'gemini-flash-latest',
+      tools: [nodeTool],
+    });
+    const call: FunctionCall = {
+      id: 'node-fc-1',
+      name: 'confirmedNode',
+      args: {item: 'alpha'},
+    };
+    const gateCall = {
+      id: 'gate-node-1',
+      name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+      args: {
+        originalFunctionCall: call,
+        toolConfirmation: {confirmed: false, hint: 'Run node?'},
+      },
+    };
+    const buildNodeEvents = (): Event[] => [
+      createEvent({
+        invocationId: 'inv-1',
+        author: agent.name,
+        content: {role: 'model', parts: [{functionCall: call}]},
+      }),
+      createEvent({
+        invocationId: 'inv-1',
+        author: agent.name,
+        content: {role: 'model', parts: [{functionCall: gateCall}]},
+        longRunningToolIds: ['gate-node-1'],
+        actions: createEventActions({
+          requestedToolConfirmations: {
+            'node-fc-1': new ToolConfirmation({
+              confirmed: false,
+              hint: 'Run node?',
+            }),
+          },
+        }),
+      }),
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'gate-node-1',
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: {confirmed: true},
+              },
+            },
+          ],
+        },
+      }),
+    ];
+    const priorQueue = new AsyncQueue<Event>();
+    const ic = new InvocationContext({
+      invocationId: 'inv-1',
+      agent,
+      session: createSession({
+        id: 's-node-1',
+        appName: 'app',
+        userId: 'u',
+        events: buildNodeEvents(),
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    ic.eventQueue = priorQueue;
+
+    const emitted = await runProcessor(ic);
+
+    expect(ic.eventQueue).toBe(priorQueue);
+    expect(innerRuns).toEqual(['alpha']);
+    expect(
+      emitted.at(-1)?.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({
+      result: 'completed:alpha',
+    });
+
+    // Also pauses with endInvocation=true when confirmed NodeTool requests input.
+    const pausingNode = node(
+      (_ctx, input: {item: string}) =>
+        new RequestInput({
+          interruptId: 'int-after-confirm',
+          message: input.item,
+        }),
+      {name: 'confirmedNode', inputSchema: z.object({item: z.string()})},
+    );
+    const pausingAgent = new LlmAgent({
+      name: 'node_agent',
+      model: 'gemini-flash-latest',
+      tools: [new NodeTool(pausingNode)],
+    });
+    const pauseIc = new InvocationContext({
+      invocationId: 'inv-2',
+      agent: pausingAgent,
+      session: createSession({
+        id: 's-node-2',
+        appName: 'app',
+        userId: 'u',
+        events: buildNodeEvents(),
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    pauseIc.eventQueue = priorQueue;
+
+    const pauseEmitted = await runProcessor(pauseIc);
+
+    expect(pauseIc.eventQueue).toBe(priorQueue);
+    expect(pauseIc.endInvocation).toBe(true);
+    expect(
+      pauseEmitted.some((e) =>
+        getFunctionCalls(e).some(
+          (fc) =>
+            fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME &&
+            fc.id === 'int-after-confirm',
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('splits settled parallel responses from follow-up confirmation gates and stages settled state', async () => {
+    const fastTool = new FunctionTool({
+      name: 'fastTool',
+      description: 'Completes immediately.',
+      parameters: z.object({x: z.string()}),
+      execute: ({x}) => ({done: x}),
+    });
+    const doubleConfirmTool = new FunctionTool({
+      name: 'doubleConfirmTool',
+      description: 'Requests another confirmation inside callback.',
+      parameters: z.object({x: z.string()}),
+      execute: ({x}) => ({ran: x}),
+    });
+    class FollowUpConfirmPlugin extends BasePlugin {
+      constructor() {
+        super('follow_up_confirm');
+      }
+
+      override async beforeToolCallback({
+        tool,
+        toolContext,
+      }: {
+        tool: BaseTool;
+        toolArgs: {[key: string]: unknown};
+        toolContext: Context;
+      }) {
+        if (tool.name === 'fastTool') {
+          toolContext.state.set('fastRan', true);
+          return undefined;
+        }
+        if (tool.name === 'doubleConfirmTool') {
+          toolContext.requestConfirmation({hint: 'Second confirmation needed'});
+          return {partial: 'waiting second confirmation'};
+        }
+        return undefined;
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'split_agent',
+      model: 'gemini-flash-latest',
+      tools: [fastTool, doubleConfirmTool],
+    });
+    const callFast: FunctionCall = {
+      id: 'c-fast',
+      name: 'fastTool',
+      args: {x: '1'},
+    };
+    const callFollowUp: FunctionCall = {
+      id: 'c-followup',
+      name: 'doubleConfirmTool',
+      args: {x: '2'},
+    };
+    const session = createSession({
+      id: 's-split',
+      appName: 'app',
+      userId: 'u',
+      events: [
+        createEvent({
+          invocationId: 'inv-1',
+          author: agent.name,
+          content: {
+            role: 'model',
+            parts: [{functionCall: callFast}, {functionCall: callFollowUp}],
+          },
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: agent.name,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'g-fast',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  args: {
+                    originalFunctionCall: callFast,
+                    toolConfirmation: {confirmed: false, hint: 'Approve fast?'},
+                  },
+                },
+              },
+              {
+                functionCall: {
+                  id: 'g-followup',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  args: {
+                    originalFunctionCall: callFollowUp,
+                    toolConfirmation: {
+                      confirmed: false,
+                      hint: 'Approve second?',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+          longRunningToolIds: ['g-fast', 'g-followup'],
+          actions: createEventActions({
+            requestedToolConfirmations: {
+              'c-fast': new ToolConfirmation({
+                confirmed: false,
+                hint: 'Approve fast?',
+              }),
+              'c-followup': new ToolConfirmation({
+                confirmed: false,
+                hint: 'Approve second?',
+              }),
+            },
+          }),
+        }),
+        createEvent({
+          invocationId: 'inv-1',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'g-fast',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response: {confirmed: true},
+                },
+              },
+              {
+                functionResponse: {
+                  id: 'g-followup',
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response: {confirmed: true},
+                },
+              },
+            ],
+          },
+        }),
+      ],
+    });
+    const ic = new InvocationContext({
+      invocationId: 'inv-2',
+      agent,
+      session,
+      pluginManager: new PluginManager([new FollowUpConfirmPlugin()]),
+    });
+
+    const emitted = await runProcessor(ic);
+
+    expect(ic.endInvocation).toBe(true);
+    expect(emitted).toHaveLength(2);
+    // Settled response event retains non-confirmation stateDelta and is staged in session.events.
+    expect(emitted[0].actions.stateDelta).toEqual({fastRan: true});
+    expect(emitted[0].actions.requestedToolConfirmations).toEqual({});
+    expect(session.events.some((e) => e.id === emitted[0].id)).toBe(true);
+    // Second event carries the follow-up adk_request_confirmation gate.
+    const followUpGates = getFunctionCalls(emitted[1]).filter(
+      (fc) => fc.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+    );
+    expect(followUpGates).toHaveLength(1);
+    expect(
+      Object.hasOwn(
+        emitted[1].actions.requestedToolConfirmations ?? {},
+        'c-followup',
+      ),
+    ).toBe(true);
+  });
+
+  it('skips partial model call events and aligns duplicate-ID pinning with the last call', async () => {
+    const ranArgs: unknown[] = [];
+    const dupTool = new FunctionTool({
+      name: 'dupTool',
+      description: 'Test duplicate IDs.',
+      parameters: z.object({step: z.string()}),
+      execute: (args) => {
+        ranArgs.push(args);
+        return args;
+      },
+    });
+    const agent = new LlmAgent({
+      name: 'dup_agent',
+      model: 'gemini-flash-latest',
+      tools: [dupTool],
+    });
+
+    // Partial model call event is skipped by agentAuthoredCalls.
+    const partialCall: FunctionCall = {
+      id: 'c-dup',
+      name: 'dupTool',
+      args: {step: 'partial'},
+    };
+    const gateForPartial = {
+      id: 'g-partial',
+      name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+      args: {
+        originalFunctionCall: partialCall,
+        toolConfirmation: {confirmed: false, hint: 'Approve?'},
+      },
+    };
+    const partialIc = new InvocationContext({
+      invocationId: 'inv-partial',
+      agent,
+      session: createSession({
+        id: 's-partial',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          createEvent({
+            invocationId: 'inv-partial',
+            author: agent.name,
+            partial: true,
+            content: {role: 'model', parts: [{functionCall: partialCall}]},
+          }),
+          createEvent({
+            invocationId: 'inv-partial',
+            author: agent.name,
+            content: {role: 'model', parts: [{functionCall: gateForPartial}]},
+            longRunningToolIds: ['g-partial'],
+          }),
+          createEvent({
+            invocationId: 'inv-partial',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'g-partial',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: true},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    await expect(runProcessor(partialIc)).rejects.toThrow();
+    expect(ranArgs).toEqual([]);
+
+    // Non-partial event with duplicate call ID pins the LAST matching call,
+    // exercising generateRequestConfirmationEvent and agentAuthoredCalls together.
+    const {generateRequestConfirmationEvent} =
+      await import('../../../src/agents/functions.js');
+    const firstDup: FunctionCall = {
+      id: 'c-dup',
+      name: 'dupTool',
+      args: {step: 'first'},
+    };
+    const lastDup: FunctionCall = {
+      id: 'c-dup',
+      name: 'dupTool',
+      args: {step: 'last'},
+    };
+    const dupCallEvent = createEvent({
+      invocationId: 'inv-dup',
+      author: agent.name,
+      content: {
+        role: 'model',
+        parts: [{functionCall: firstDup}, {functionCall: lastDup}],
+      },
+    });
+    const dupGateSourceIc = new InvocationContext({
+      invocationId: 'inv-dup',
+      agent,
+      session: createSession({
+        id: 's-dup-gate',
+        appName: 'app',
+        userId: 'u',
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    const dupGateEvent = generateRequestConfirmationEvent({
+      invocationContext: dupGateSourceIc,
+      functionCallEvent: dupCallEvent,
+      functionResponseEvent: createEvent({
+        invocationId: 'inv-dup',
+        author: agent.name,
+        actions: createEventActions({
+          requestedToolConfirmations: {
+            'c-dup': new ToolConfirmation({
+              confirmed: false,
+              hint: 'Approve last?',
+            }),
+          },
+        }),
+      }),
+    });
+    if (!dupGateEvent) {
+      throw new Error(
+        'Expected generateRequestConfirmationEvent to return a gate event',
+      );
+    }
+    const dupGateId = getFunctionCalls(dupGateEvent)[0]?.id;
+    expect(dupGateId).toBeDefined();
+    const dupEvents: Event[] = [
+      dupCallEvent,
+      dupGateEvent,
+      createEvent({
+        invocationId: 'inv-dup',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: dupGateId,
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: {confirmed: true},
+              },
+            },
+          ],
+        },
+      }),
+    ];
+    const dupIc = new InvocationContext({
+      invocationId: 'inv-dup',
+      agent,
+      session: createSession({
+        id: 's-dup',
+        appName: 'app',
+        userId: 'u',
+        events: dupEvents,
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    await runProcessor(dupIc);
+    expect(ranArgs).toEqual([{step: 'last'}]);
+  });
+
+  it('yields adk_request_credential when a confirmed tool requests credentials on resume', async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const authConfig = {
+      authScheme: {
+        type: 'apiKey' as const,
+        in: 'header' as const,
+        name: 'X-Key',
+      },
+      credentialKey: 'cred-on-resume',
+    };
+    const responseEvent = createEvent({
+      invocationId: 'inv-auth-resume',
+      author: 'test_agent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-auth-1',
+              name: 'my_tool',
+              response: {error: 'Authentication required'},
+            },
+          },
+        ],
+      },
+      actions: createEventActions({
+        requestedAuthConfigs: {'call-auth-1': authConfig},
+      }),
+    });
+    vi.mocked(handleFunctionCallList).mockResolvedValueOnce(responseEvent);
+
+    const call: FunctionCall = {
+      id: 'call-auth-1',
+      name: 'my_tool',
+      args: {x: 1},
+    };
+    const ic = new InvocationContext({
+      invocationId: 'inv-auth-resume',
+      agent: new LlmAgent({
+        name: 'test_agent',
+        model: 'gemini-flash-latest',
+        tools: [myTool],
+      }),
+      session: createSession({
+        id: 's-auth-resume',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          agentCallEvent(call),
+          createEvent({
+            invocationId: 'inv-auth-resume',
+            author: 'test_agent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'gate-auth-1',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    args: {
+                      originalFunctionCall: call,
+                      toolConfirmation: {confirmed: false, hint: 'Approve?'},
+                    },
+                  },
+                },
+              ],
+            },
+            longRunningToolIds: ['gate-auth-1'],
+            actions: createEventActions({
+              requestedToolConfirmations: {
+                'call-auth-1': new ToolConfirmation({
+                  confirmed: false,
+                  hint: 'Approve?',
+                }),
+              },
+            }),
+          }),
+          createEvent({
+            invocationId: 'inv-auth-resume',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'gate-auth-1',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: true},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const yielded = await runProcessor(ic);
+
+    expect(yielded).toHaveLength(2);
+    const authCalls = getFunctionCalls(yielded[0]);
+    expect(authCalls).toHaveLength(1);
+    expect(authCalls[0].name).toBe(REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
+    expect(authCalls[0].args).toEqual({
+      function_call_id: 'call-auth-1',
+      auth_config: authConfig,
+    });
+    expect(yielded[0].longRunningToolIds).toEqual([authCalls[0].id]);
+    expect(yielded[1]).toBe(responseEvent);
+    expect(ic.endInvocation).toBe(true);
+  });
+
+  it('sets endInvocation when a confirmed long-running tool requests credentials and returns undefined', async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const authConfig = {
+      authScheme: {
+        type: 'apiKey' as const,
+        in: 'header' as const,
+        name: 'X-Key',
+      },
+      credentialKey: 'cred-long-running',
+    };
+    // A LongRunningFunctionTool calling requestCredential() and returning
+    // undefined produces a content-less event with requestedAuthConfigs.
+    const responseEvent = createEvent({
+      invocationId: 'inv-auth-lr-resume',
+      author: 'test_agent',
+      actions: createEventActions({
+        requestedAuthConfigs: {'call-auth-lr': authConfig},
+      }),
+    });
+    vi.mocked(handleFunctionCallList).mockResolvedValueOnce(responseEvent);
+
+    const call: FunctionCall = {
+      id: 'call-auth-lr',
+      name: 'my_tool',
+      args: {x: 1},
+    };
+    const ic = new InvocationContext({
+      invocationId: 'inv-auth-lr-resume',
+      agent: new LlmAgent({
+        name: 'test_agent',
+        model: 'gemini-flash-latest',
+        tools: [myTool],
+      }),
+      session: createSession({
+        id: 's-auth-lr-resume',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          agentCallEvent(call),
+          createEvent({
+            invocationId: 'inv-auth-lr-resume',
+            author: 'test_agent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'gate-auth-lr',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    args: {
+                      originalFunctionCall: call,
+                      toolConfirmation: {confirmed: false, hint: 'Approve?'},
+                    },
+                  },
+                },
+              ],
+            },
+            longRunningToolIds: ['gate-auth-lr'],
+            actions: createEventActions({
+              requestedToolConfirmations: {
+                'call-auth-lr': new ToolConfirmation({
+                  confirmed: false,
+                  hint: 'Approve?',
+                }),
+              },
+            }),
+          }),
+          createEvent({
+            invocationId: 'inv-auth-lr-resume',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'gate-auth-lr',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: true},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+
+    const yielded = await runProcessor(ic);
+
+    expect(yielded).toHaveLength(2);
+    expect(getFunctionCalls(yielded[0])[0]?.name).toBe(
+      REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+    );
+    expect(yielded[1]).toBe(responseEvent);
+    expect(getFunctionResponses(yielded[1])).toEqual([]);
+    expect(ic.endInvocation).toBe(true);
+  });
+
+  it('ignores partial events across confirmation approval, gate, response, and plain-text scans', async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const call: FunctionCall = {
+      id: 'call-partial-1',
+      name: 'my_tool',
+      args: {x: 1},
+    };
+    const gateEvent = createEvent({
+      invocationId: 'inv-partial',
+      author: 'test_agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'gate-partial-1',
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              args: {
+                originalFunctionCall: call,
+                toolConfirmation: {confirmed: false, hint: 'Approve?'},
+              },
+            },
+          },
+        ],
+      },
+      longRunningToolIds: ['gate-partial-1'],
+      actions: createEventActions({
+        requestedToolConfirmations: {
+          'call-partial-1': new ToolConfirmation({
+            confirmed: false,
+            hint: 'Approve?',
+          }),
+        },
+      }),
+    });
+    const responseEvent = createEvent({
+      invocationId: 'inv-partial',
+      author: 'test_agent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-partial-1',
+              name: 'my_tool',
+              response: {ok: true},
+            },
+          },
+        ],
+      },
+    });
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model: 'gemini-flash-latest',
+      tools: [myTool],
+    });
+
+    // 1. A partial gate event must not produce a resumable candidate.
+    vi.mocked(handleFunctionCallList).mockClear();
+    const partialGateIc = new InvocationContext({
+      invocationId: 'inv-partial-gate',
+      agent,
+      session: createSession({
+        id: 's-partial-gate',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          agentCallEvent(call),
+          {...gateEvent, id: 'ev-partial-gate', partial: true},
+          createEvent({
+            invocationId: 'inv-partial-gate',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'gate-partial-1',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: true},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    expect(await runProcessor(partialGateIc)).toEqual([]);
+    expect(handleFunctionCallList).not.toHaveBeenCalled();
+
+    // 2. A partial agent functionResponse after the gate and a trailing
+    // partial user event must not drop or mask a real structured approval.
+    vi.mocked(handleFunctionCallList).mockResolvedValueOnce(responseEvent);
+    const trailingPartialIc = new InvocationContext({
+      invocationId: 'inv-partial-structured',
+      agent,
+      session: createSession({
+        id: 's-partial-structured',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          agentCallEvent(call),
+          gateEvent,
+          createEvent({
+            invocationId: 'inv-partial-structured',
+            author: 'test_agent',
+            partial: true,
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'call-partial-1',
+                    name: 'my_tool',
+                    response: {streaming: true},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            invocationId: 'inv-partial-structured',
+            author: 'user',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'gate-partial-1',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: true},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            invocationId: 'inv-partial-structured',
+            author: 'user',
+            partial: true,
+            content: {
+              role: 'user',
+              parts: [{text: 'streaming partial user chunk'}],
+            },
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    const structuredYielded = await runProcessor(trailingPartialIc);
+    expect(structuredYielded).toEqual([responseEvent]);
+    expect(handleFunctionCallList).toHaveBeenCalledOnce();
+
+    // 3. Plain-text confirmation ignores partial user/response/intervening
+    // events when locating the latest plain-text reply and pending gate.
+    vi.mocked(handleFunctionCallList).mockClear();
+    vi.mocked(handleFunctionCallList).mockResolvedValueOnce(responseEvent);
+    const plainTextPartialIc = new InvocationContext({
+      invocationId: 'inv-partial-plaintext',
+      agent,
+      runConfig: {plainTextToolConfirmation: true},
+      session: createSession({
+        id: 's-partial-plaintext',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          agentCallEvent(call),
+          gateEvent,
+          createEvent({
+            invocationId: 'inv-partial-plaintext',
+            author: 'user',
+            partial: true,
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'gate-partial-1',
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: false},
+                  },
+                },
+              ],
+            },
+          }),
+          createEvent({
+            invocationId: 'inv-partial-plaintext',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'yes'}]},
+          }),
+          createEvent({
+            invocationId: 'inv-partial-plaintext',
+            author: 'user',
+            partial: true,
+            content: {role: 'user', parts: [{text: 'trailing partial'}]},
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    const plainTextYielded = await runProcessor(plainTextPartialIc);
+    expect(plainTextYielded).toEqual([responseEvent]);
+    expect(handleFunctionCallList).toHaveBeenCalledOnce();
+  });
+
+  it('sets endInvocation before yielding functionResponseEvent on follow-up confirmation, auth pause, and NodeTool input pause', async () => {
+    const {handleFunctionCallList} =
+      await import('../../../src/agents/functions.js');
+    const subTarget = new LlmAgent({
+      name: 'sub_target',
+      model: 'gemini-flash-latest',
+    });
+    const nodeAsk = new NodeTool(
+      node(
+        () => new RequestInput({interruptId: 'int-node', message: 'Input?'}),
+        {
+          name: 'ask_node',
+          inputSchema: z.object({x: z.string()}),
+        },
+      ),
+    );
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model: 'gemini-flash-latest',
+      tools: [myTool, nodeAsk],
+      subAgents: [subTarget],
+    });
+
+    const transferCall: FunctionCall = {
+      id: 'call-transfer',
+      name: 'transfer_to_agent',
+      args: {agent_name: 'sub_target'},
+    };
+    const secondCall: FunctionCall = {
+      id: 'call-second',
+      name: 'my_tool',
+      args: {x: 1},
+    };
+    const gateEvent = (calls: FunctionCall[]) =>
+      createEvent({
+        invocationId: 'inv-order',
+        author: 'test_agent',
+        content: {
+          role: 'model',
+          parts: calls.map((call, idx) => ({
+            functionCall: {
+              id: `gate-${idx}`,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              args: {
+                originalFunctionCall: call,
+                toolConfirmation: {confirmed: false, hint: 'Approve?'},
+              },
+            },
+          })),
+        },
+        longRunningToolIds: calls.map((_, idx) => `gate-${idx}`),
+        actions: createEventActions({
+          requestedToolConfirmations: Object.fromEntries(
+            calls.map((call) => [
+              call.id!,
+              new ToolConfirmation({confirmed: false, hint: 'Approve?'}),
+            ]),
+          ),
+        }),
+      });
+    const approvalTurn = (count: number) =>
+      createEvent({
+        invocationId: 'inv-order',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: Array.from({length: count}, (_, idx) => ({
+            functionResponse: {
+              id: `gate-${idx}`,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          })),
+        },
+      });
+
+    // 1. Follow-up confirmation alongside settled transferToAgent response.
+    const followUpResponseEvent = createEvent({
+      invocationId: 'inv-order',
+      author: 'test_agent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-transfer',
+              name: 'transfer_to_agent',
+              response: {result: null},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'call-second',
+              name: 'my_tool',
+              response: {partial: 'waiting second confirmation'},
+            },
+          },
+        ],
+      },
+      actions: createEventActions({
+        transferToAgent: 'sub_target',
+        requestedToolConfirmations: {
+          'call-second': new ToolConfirmation({
+            confirmed: false,
+            hint: 'Confirm again?',
+          }),
+        },
+      }),
+    });
+    vi.mocked(handleFunctionCallList).mockResolvedValueOnce(
+      followUpResponseEvent,
+    );
+    const followUpIc = new InvocationContext({
+      invocationId: 'inv-order',
+      agent,
+      session: createSession({
+        id: 's-order-followup',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          createEvent({
+            invocationId: 'inv-order',
+            author: 'test_agent',
+            content: {
+              role: 'model',
+              parts: [{functionCall: transferCall}, {functionCall: secondCall}],
+            },
+          }),
+          gateEvent([transferCall, secondCall]),
+          approvalTurn(2),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    const followUpYields: Array<{event: Event; endInvocationAtYield: boolean}> =
+      [];
+    for await (const ev of REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR.runAsync(
+      followUpIc,
+    )) {
+      followUpYields.push({
+        event: ev,
+        endInvocationAtYield: followUpIc.endInvocation,
+      });
+    }
+    expect(followUpYields).toHaveLength(2);
+    expect(followUpYields[0].event).toBe(followUpResponseEvent);
+    expect(followUpYields[0].endInvocationAtYield).toBe(true);
+    expect(followUpYields[1].endInvocationAtYield).toBe(true);
+    expect(getFunctionCalls(followUpYields[1].event)[0]?.name).toBe(
+      REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+    );
+
+    // 2. Auth request alongside settled transferToAgent response.
+    const authResponseEvent = createEvent({
+      invocationId: 'inv-order',
+      author: 'test_agent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-transfer',
+              name: 'transfer_to_agent',
+              response: {result: null},
+            },
+          },
+          {
+            functionResponse: {
+              id: 'call-second',
+              name: 'my_tool',
+              response: {error: 'Auth required'},
+            },
+          },
+        ],
+      },
+      actions: createEventActions({
+        transferToAgent: 'sub_target',
+        requestedAuthConfigs: {
+          'call-second': {
+            authScheme: {
+              type: 'apiKey' as const,
+              in: 'header' as const,
+              name: 'X-Key',
+            },
+            credentialKey: 'cred-order',
+          },
+        },
+      }),
+    });
+    vi.mocked(handleFunctionCallList).mockResolvedValueOnce(authResponseEvent);
+    const authIc = new InvocationContext({
+      invocationId: 'inv-order',
+      agent,
+      session: createSession({
+        id: 's-order-auth',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          createEvent({
+            invocationId: 'inv-order',
+            author: 'test_agent',
+            content: {
+              role: 'model',
+              parts: [{functionCall: transferCall}, {functionCall: secondCall}],
+            },
+          }),
+          gateEvent([transferCall, secondCall]),
+          approvalTurn(2),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    const authYields: Array<{event: Event; endInvocationAtYield: boolean}> = [];
+    for await (const ev of REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR.runAsync(
+      authIc,
+    )) {
+      authYields.push({
+        event: ev,
+        endInvocationAtYield: authIc.endInvocation,
+      });
+    }
+    expect(authYields).toHaveLength(2);
+    expect(authYields[0].endInvocationAtYield).toBe(true);
+    expect(authYields[1].event).toBe(authResponseEvent);
+    expect(authYields[1].endInvocationAtYield).toBe(true);
+
+    // 3. Paused NodeTool input alongside settled transferToAgent response.
+    const askNodeCall: FunctionCall = {
+      id: 'call-ask-node',
+      name: 'ask_node',
+      args: {x: 'q'},
+    };
+    const pausedNodeResponseEvent = createEvent({
+      invocationId: 'inv-order',
+      author: 'test_agent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-transfer',
+              name: 'transfer_to_agent',
+              response: {result: null},
+            },
+          },
+        ],
+      },
+      actions: createEventActions({transferToAgent: 'sub_target'}),
+    });
+    const pausedInputIc = new InvocationContext({
+      invocationId: 'inv-order',
+      agent,
+      session: createSession({
+        id: 's-order-paused-input',
+        appName: 'app',
+        userId: 'u',
+        events: [
+          createEvent({
+            invocationId: 'inv-order',
+            author: 'test_agent',
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: transferCall},
+                {functionCall: askNodeCall},
+              ],
+            },
+          }),
+          gateEvent([transferCall, askNodeCall]),
+          approvalTurn(2),
+        ],
+      }),
+      pluginManager: new PluginManager([]),
+    });
+    vi.mocked(handleFunctionCallList).mockImplementationOnce(async () => {
+      pausedInputIc.eventQueue?.push(
+        createEvent({
+          invocationId: 'inv-order',
+          author: 'test_agent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'int-node',
+                  name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                  args: {prompt: 'Input?'},
+                },
+              },
+            ],
+          },
+          longRunningToolIds: ['int-node'],
+        }),
+      );
+      return pausedNodeResponseEvent;
+    });
+    const pausedYields: Array<{event: Event; endInvocationAtYield: boolean}> =
+      [];
+    for await (const ev of REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR.runAsync(
+      pausedInputIc,
+    )) {
+      pausedYields.push({
+        event: ev,
+        endInvocationAtYield: pausedInputIc.endInvocation,
+      });
+    }
+    expect(pausedYields).toHaveLength(2);
+    expect(pausedYields[1].event).toBe(pausedNodeResponseEvent);
+    expect(pausedYields[1].endInvocationAtYield).toBe(true);
   });
 });

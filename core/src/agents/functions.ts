@@ -37,6 +37,7 @@ import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
 import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
+import {AsyncQueue} from '../utils/async_queue.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
@@ -161,6 +162,150 @@ export function generateAuthEvent(
   });
 }
 
+function findLastFunctionCallById(
+  functionCalls: readonly FunctionCall[],
+  functionCallId: string,
+): FunctionCall | undefined {
+  for (let i = functionCalls.length - 1; i >= 0; i--) {
+    if (functionCalls[i].id === functionCallId) {
+      return functionCalls[i];
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether a function response event answers a call that is not waiting for
+ * confirmation, i.e. a parallel call that already ran.
+ */
+export function hasSettledResponses(functionResponseEvent: Event): boolean {
+  const awaiting = functionResponseEvent.actions.requestedToolConfirmations;
+  return getFunctionResponses(functionResponseEvent).some(
+    (response) =>
+      !response.id || !awaiting || !Object.hasOwn(awaiting, response.id),
+  );
+}
+
+/**
+ * Attaches a fresh `eventQueue` to `invocationContext` while `run` executes,
+ * streaming queued intermediate and interrupt events and restoring any prior
+ * queue on completion, error, or early consumer exit.
+ */
+export async function* runWithEventQueue(
+  invocationContext: InvocationContext,
+  run: () => Promise<Event | null>,
+): AsyncGenerator<Event, Event | null, void> {
+  const previousEventQueue = invocationContext.eventQueue;
+  const eventQueue = new AsyncQueue<Event>();
+  invocationContext.eventQueue = eventQueue;
+  try {
+    const task = (async (): Promise<
+      {ok: true; event: Event | null} | {ok: false; error: unknown}
+    > => {
+      try {
+        return {ok: true, event: await run()};
+      } catch (error) {
+        return {ok: false, error};
+      } finally {
+        eventQueue.close();
+      }
+    })();
+    for await (const queuedEvent of eventQueue) {
+      yield queuedEvent;
+    }
+    const result = await task;
+    if (!result.ok) {
+      throw result.error;
+    }
+    return result.event;
+  } finally {
+    eventQueue.close();
+    invocationContext.eventQueue = previousEventQueue;
+  }
+}
+
+/**
+ * Returns whether a queued event raises a blocking long-running function call
+ * (such as `adk_request_input` or `adk_request_credential`) that requires a
+ * subsequent user reply before model generation continues.
+ */
+function hasLongRunningInterrupt(event: Event): boolean {
+  const longRunning = event.longRunningToolIds;
+  if (!longRunning || longRunning.length === 0) {
+    return false;
+  }
+  return getFunctionCalls(event).some((fc) =>
+    Boolean(fc.id && longRunning.includes(fc.id)),
+  );
+}
+
+function hasUnansweredLongRunningCall(
+  calls: readonly FunctionCall[],
+  toolsDict: Record<string, BaseTool>,
+  functionResponseEvent: Event | null,
+): boolean {
+  const responded = new Set<string>();
+  if (functionResponseEvent) {
+    for (const fr of getFunctionResponses(functionResponseEvent)) {
+      if (fr.id) {
+        responded.add(fr.id);
+      }
+    }
+  }
+  return calls.some(
+    (fc) =>
+      fc.id &&
+      fc.name &&
+      Object.hasOwn(toolsDict, fc.name) &&
+      toolsDict[fc.name].isLongRunning &&
+      !responded.has(fc.id),
+  );
+}
+
+/**
+ * Streams queued events while executing resumed tool calls, returning both the
+ * merged `functionResponseEvent` and whether an unanswered long-running
+ * interrupt paused the invocation.
+ */
+export async function* runResumedToolsWithEventQueue({
+  invocationContext,
+  calls,
+  toolsDict,
+  run,
+}: {
+  invocationContext: InvocationContext;
+  calls: readonly FunctionCall[];
+  toolsDict: Record<string, BaseTool>;
+  run: () => Promise<Event | null>;
+}): AsyncGenerator<
+  Event,
+  {event: Event | null; pausedForInput: boolean},
+  void
+> {
+  const queueRunner = runWithEventQueue(invocationContext, run);
+  let sawLongRunningInterrupt = false;
+  try {
+    while (true) {
+      const step = await queueRunner.next();
+      if (step.done) {
+        const event = step.value;
+        return {
+          event,
+          pausedForInput:
+            sawLongRunningInterrupt &&
+            hasUnansweredLongRunningCall(calls, toolsDict, event),
+        };
+      }
+      if (hasLongRunningInterrupt(step.value)) {
+        sawLongRunningInterrupt = true;
+      }
+      yield step.value;
+    }
+  } finally {
+    await queueRunner.return(null);
+  }
+}
+
 /**
  * Generates a request confirmation event from a function response event.
  */
@@ -186,8 +331,10 @@ export function generateRequestConfirmationEvent({
   for (const [functionCallId, toolConfirmation] of Object.entries(
     functionResponseEvent.actions.requestedToolConfirmations,
   )) {
-    const originalFunctionCall =
-      functionCalls.find((call) => call.id === functionCallId) ?? undefined;
+    const originalFunctionCall = findLastFunctionCallById(
+      functionCalls,
+      functionCallId,
+    );
     if (!originalFunctionCall) {
       continue;
     }
@@ -1229,12 +1376,20 @@ async function processFunctionLiveHelper({
       }
     });
 
-    invocationContext.activeStreamingTools ??= {};
+    if (!invocationContext.activeStreamingTools) {
+      const streamingTools: Record<string, ActiveStreamingTool> =
+        Object.create(null);
+      invocationContext.activeStreamingTools = streamingTools;
+    }
     if (Object.hasOwn(invocationContext.activeStreamingTools, tool.name)) {
       invocationContext.activeStreamingTools[tool.name].task = task;
     } else {
-      invocationContext.activeStreamingTools[tool.name] =
-        new ActiveStreamingTool({task});
+      Object.defineProperty(invocationContext.activeStreamingTools, tool.name, {
+        value: new ActiveStreamingTool({task}),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     functionResponse = {
       status:

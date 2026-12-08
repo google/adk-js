@@ -333,27 +333,35 @@ export class ToolCallIntegrityPlugin extends BasePlugin {
     event: Event;
   }): Promise<Event | undefined> {
     const session = invocationContext.session;
-    const calls = getFunctionCalls(event).filter((fc) => fc.id);
+    const calls = getFunctionCalls(event).filter(
+      (fc): fc is FunctionCall & {id: string} => Boolean(fc.id),
+    );
     // Stamps are keyed by call ID, so a response that repeats an ID cannot be
     // stamped, and beforeRunCallback would reject the session on every later
-    // run. This is hypothetical: model provider APIs emit unique IDs, and ADK
-    // fills in missing ones. The response is refused before it is stored, so
+    // run. ADK fills missing IDs and deduplicates repeated IDs in LlmAgent
+    // model responses, so this guard covers events emitted directly by custom
+    // agents or other producers: the event is refused before it is stored so
     // none of its calls run and the session stays usable. Partial events are
     // neither stored nor executed.
     if (!event.partial) {
       const seen = new Set<string>();
       for (const fc of calls) {
-        if (seen.has(fc.id!)) {
+        if (seen.has(fc.id)) {
           throw new ToolCallIntegrityError(
             `Event '${event.id}' repeats function call ID '${fc.id}'.`,
           );
         }
-        seen.add(fc.id!);
+        seen.add(fc.id);
       }
     }
-    const stamps: Record<string, string> = {};
+    const stamps: Record<string, string> = Object.create(null);
     for (const fc of calls) {
-      stamps[fc.id!] = await this.sign(canonicalPayload(session, event, fc));
+      Object.defineProperty(stamps, fc.id, {
+        value: await this.sign(canonicalPayload(session, event, fc)),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     if (Object.keys(stamps).length > 0) {
       event.customMetadata = {

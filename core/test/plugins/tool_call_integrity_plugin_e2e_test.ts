@@ -556,23 +556,56 @@ describe('ToolCallIntegrityPlugin end to end', () => {
       it.each([false, true])(
         'refuses a response repeating a call ID and keeps the session usable (allowUnstampedCalls=%s)',
         async (allowUnstampedCalls) => {
-          const duplicate: LlmResponse = {
-            content: {
-              role: 'model',
-              parts: [
-                transferResponse(2).content!.parts![0],
-                transferResponse(999).content!.parts![0],
-              ].map((part) => ({
-                functionCall: {...part.functionCall!, id: 'dup'},
-              })),
-            },
-          };
-          const transfers: Transfer[] = [];
-          const {runner, sessionService} = bankRunner({
-            transfers,
-            responses: [duplicate, transferResponse(3), textResponse('done')],
-            integrity: plugin(allowUnstampedCalls),
-          });
+          class DuplicateCallAgent extends BaseAgent {
+            private turn = 0;
+
+            protected override async *runAsyncImpl(
+              context: InvocationContext,
+            ): AsyncGenerator<Event, void, void> {
+              if (this.turn++ === 0) {
+                yield createEvent({
+                  invocationId: context.invocationId,
+                  author: this.name,
+                  content: {
+                    role: 'model',
+                    parts: [
+                      {
+                        functionCall: {
+                          id: 'dup',
+                          name: 'transfer_money',
+                          args: {amount: 2, recipient: 'bob'},
+                        },
+                      },
+                      {
+                        functionCall: {
+                          id: 'dup',
+                          name: 'transfer_money',
+                          args: {amount: 999, recipient: 'bob'},
+                        },
+                      },
+                    ],
+                  },
+                });
+                return;
+              }
+              yield createEvent({
+                invocationId: context.invocationId,
+                author: this.name,
+                content: {role: 'model', parts: [{text: 'recovered'}]},
+              });
+            }
+
+            protected override async *runLiveImpl(): AsyncGenerator<
+              Event,
+              void,
+              void
+            > {}
+          }
+
+          const {runner, sessionService} = makeRunner(
+            new DuplicateCallAgent({name: AGENT}),
+            plugin(allowUnstampedCalls),
+          );
           const session = await newSession(sessionService);
 
           await expectRejectedByPlugin(
@@ -580,16 +613,88 @@ describe('ToolCallIntegrityPlugin end to end', () => {
             'onEventCallback',
             'repeats function call',
           );
-          expect(transfers).toEqual([]);
           expect(
             storedEvents(sessionService, session.id).some(
               (e) => getFunctionCalls(e).length > 0,
             ),
           ).toBe(false);
 
-          await run(runner, session.id, userMessage('pay bob 3'), mode);
+          const recoveryEvents = await run(
+            runner,
+            session.id,
+            userMessage('recover'),
+            mode,
+          );
+          expect(
+            recoveryEvents.some(
+              (e) => e.content?.parts?.[0]?.text === 'recovered',
+            ),
+          ).toBe(true);
+        },
+      );
 
-          expect(transfers).toEqual([{amount: 3, recipient: 'bob'}]);
+      it.each([false, true])(
+        'deduplicates repeated model-supplied call IDs in LlmAgent before stamping (allowUnstampedCalls=%s)',
+        async (allowUnstampedCalls) => {
+          const duplicate: LlmResponse = {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'dup',
+                    name: 'transfer_money',
+                    args: {amount: 2, recipient: 'bob'},
+                  },
+                },
+                {
+                  functionCall: {
+                    id: 'dup',
+                    name: 'transfer_money',
+                    args: {amount: 999, recipient: 'bob'},
+                  },
+                },
+              ],
+            },
+          };
+          const transfers: Transfer[] = [];
+          const {runner, sessionService} = bankRunner({
+            transfers,
+            responses: [duplicate, textResponse('done')],
+            integrity: plugin(allowUnstampedCalls),
+          });
+          const session = await newSession(sessionService);
+
+          await run(runner, session.id, userMessage('pay bob twice'), mode);
+
+          expect(transfers).toHaveLength(2);
+          expect(transfers).toEqual(
+            expect.arrayContaining([
+              {amount: 2, recipient: 'bob'},
+              {amount: 999, recipient: 'bob'},
+            ]),
+          );
+          const callEvents = storedEvents(sessionService, session.id).filter(
+            (e) => getFunctionCalls(e).length > 0,
+          );
+          expect(callEvents).toHaveLength(1);
+          const ids = getFunctionCalls(callEvents[0]).map((fc) => fc.id);
+          expect(ids).toHaveLength(2);
+          const [firstId, secondId] = ids;
+          expect(firstId).toBe('dup');
+          expect(secondId).toBeDefined();
+          expect(secondId).not.toBe('dup');
+          const stamps = callEvents[0].customMetadata?.[HMAC_KEY];
+          expect(typeof stamps === 'object' && stamps !== null).toBe(true);
+          if (
+            typeof stamps === 'object' &&
+            stamps !== null &&
+            firstId &&
+            secondId
+          ) {
+            expect(Object.hasOwn(stamps, firstId)).toBe(true);
+            expect(Object.hasOwn(stamps, secondId)).toBe(true);
+          }
         },
       );
 

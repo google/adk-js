@@ -228,16 +228,50 @@ export function generateClientFunctionCallId(): string {
   return `${AF_FUNCTION_CALL_ID_PREFIX}${newId()}`;
 }
 
+const MAX_FUNCTION_CALL_ID_RETRIES = 16;
+
+function generateUniqueFunctionCallId(reservedIds: Set<string>): string {
+  for (let attempt = 0; attempt < MAX_FUNCTION_CALL_ID_RETRIES; attempt++) {
+    const candidate = generateClientFunctionCallId();
+    if (!reservedIds.has(candidate)) {
+      reservedIds.add(candidate);
+      return candidate;
+    }
+  }
+  const base = generateClientFunctionCallId();
+  let suffix = 1;
+  while (reservedIds.has(`${base}-${suffix}`)) {
+    suffix++;
+  }
+  const unique = `${base}-${suffix}`;
+  reservedIds.add(unique);
+  return unique;
+}
+
 /**
  * Populates client-side function call IDs.
  *
- * It iterates through all function calls in the event and assigns a
- * unique client-side ID to each one that doesn't already have an ID.
+ * Preserves the first occurrence of each non-empty function call ID in the
+ * event and assigns a unique client-side ID to any call whose ID is missing or
+ * repeated within the same event.
  */
 export function populateClientFunctionCallId(modelResponseEvent: Event): void {
-  for (const functionCall of getFunctionCalls(modelResponseEvent)) {
-    if (!functionCall.id) {
-      functionCall.id = generateClientFunctionCallId();
+  const functionCalls = getFunctionCalls(modelResponseEvent);
+  if (functionCalls.length === 0) {
+    return;
+  }
+  const reservedIds = new Set<string>();
+  for (const functionCall of functionCalls) {
+    if (functionCall.id) {
+      reservedIds.add(functionCall.id);
+    }
+  }
+  const seenIds = new Set<string>();
+  for (const functionCall of functionCalls) {
+    if (!functionCall.id || seenIds.has(functionCall.id)) {
+      functionCall.id = generateUniqueFunctionCallId(reservedIds);
+    } else {
+      seenIds.add(functionCall.id);
     }
   }
 }

@@ -10,11 +10,13 @@ import {
   Context,
   createSession,
   InvocationContext,
+  LlmAgent,
   PluginManager,
   tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import {getConsolidateContextStateKeys} from '../../src/tools/consolidate_context_tool.js';
 
 const CONSOLIDATE_CONTEXT_KEY = tempInternalStateKey('consolidate_context');
 const CONSOLIDATE_CONTEXT_DETAIL_KEY = tempInternalStateKey(
@@ -200,5 +202,65 @@ describe('ConsolidateContextTool', () => {
     expect(
       secondContext.state.get(CONSOLIDATE_CONTEXT_FUNCTION_CALL_ID_KEY),
     ).toBeUndefined();
+  });
+
+  it('computes unscoped keys when scope is empty and isolated keys for agentName and branch', () => {
+    expect(getConsolidateContextStateKeys()).toEqual({
+      flag: CONSOLIDATE_CONTEXT_KEY,
+      detail: CONSOLIDATE_CONTEXT_DETAIL_KEY,
+      invocationId: CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY,
+      functionCallId: CONSOLIDATE_CONTEXT_FUNCTION_CALL_ID_KEY,
+    });
+
+    const agentOnly = getConsolidateContextStateKeys({agentName: 'alpha'});
+    const branchOnly = getConsolidateContextStateKeys({branch: 'root.alpha'});
+    const bothA = getConsolidateContextStateKeys({
+      agentName: 'alpha:v1',
+      branch: 'root.alpha',
+    });
+    const bothB = getConsolidateContextStateKeys({
+      agentName: 'alpha',
+      branch: 'v1.root.alpha',
+    });
+
+    expect(agentOnly.flag).not.toBe(CONSOLIDATE_CONTEXT_KEY);
+    expect(branchOnly.flag).not.toBe(CONSOLIDATE_CONTEXT_KEY);
+    expect(agentOnly.flag).not.toBe(branchOnly.flag);
+    expect(bothA.flag).not.toBe(bothB.flag);
+    expect(bothA.detail).not.toBe(bothB.detail);
+  });
+
+  it('writes branch- and agent-scoped flags in runAsync when invoked from a named/branched context', async () => {
+    const tool = new ConsolidateContextTool();
+    const session = createSession({id: 'test-session', appName: 'test-app'});
+    const agent = new LlmAgent({
+      name: 'alpha_agent',
+      model: 'gemini-2.5-flash',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-scoped-1',
+      agent,
+      branch: 'parallelRoot.alpha_agent',
+      session,
+      pluginManager: new PluginManager([]),
+    });
+    const toolContext = new Context({
+      invocationContext,
+      functionCallId: 'fc-scoped-1',
+    });
+
+    await tool.runAsync({args: {detail: 'Scoped detail'}, toolContext});
+
+    const scopedKeys = getConsolidateContextStateKeys({
+      agentName: 'alpha_agent',
+      branch: 'parallelRoot.alpha_agent',
+    });
+    expect(toolContext.state.get(scopedKeys.flag)).toBe(true);
+    expect(toolContext.state.get(scopedKeys.detail)).toBe('Scoped detail');
+    expect(toolContext.state.get(scopedKeys.invocationId)).toBe('inv-scoped-1');
+    expect(toolContext.state.get(scopedKeys.functionCallId)).toBe(
+      'fc-scoped-1',
+    );
+    expect(toolContext.state.get(CONSOLIDATE_CONTEXT_KEY)).toBeUndefined();
   });
 });

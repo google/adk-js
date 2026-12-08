@@ -19,8 +19,10 @@ import {
 import {
   AuthCredential,
   AuthCredentialTypes,
+  isAuthCredential,
 } from '../../auth/auth_credential.js';
 import {AuthHandler} from '../../auth/auth_handler.js';
+import {AuthSchemeType} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
 import {bindCredentialResponse} from '../../auth/credential_response_binding.js';
 import {createEvent, Event} from '../../events/event.js';
@@ -90,16 +92,26 @@ export function responseSchemasByInterruptId(
 ): Map<string, unknown> {
   const schemas = new Map<string, unknown>();
   for (const event of events) {
+    if (event.partial || event.author === 'user') {
+      continue;
+    }
     for (const part of event.content?.parts ?? []) {
       const fc = part.functionCall;
       if (fc?.name !== REQUEST_INPUT_FUNCTION_CALL_NAME || !fc.id) {
         continue;
       }
-      const schema = (fc.args as Record<string, unknown> | undefined)?.[
-        RESPONSE_SCHEMA_ARG
-      ];
+      if (
+        !isPlainRecord(fc.args) ||
+        !Object.hasOwn(fc.args, RESPONSE_SCHEMA_ARG)
+      ) {
+        schemas.delete(fc.id);
+        continue;
+      }
+      const schema = fc.args[RESPONSE_SCHEMA_ARG];
       if (schema) {
         schemas.set(fc.id, schema);
+      } else {
+        schemas.delete(fc.id);
       }
     }
   }
@@ -260,6 +272,42 @@ export interface ProcessAuthResumeParams {
 }
 
 /**
+ * Reports whether `value` is a plain or null-prototype object record.
+ */
+export function isPlainRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Reports whether `authConfig` expects an API key credential.
+ */
+export function isApiKeyAuthConfig(authConfig: AuthConfig): boolean {
+  if (authConfig.rawAuthCredential?.authType !== undefined) {
+    return (
+      authConfig.rawAuthCredential.authType === AuthCredentialTypes.API_KEY
+    );
+  }
+  return authConfig.authScheme?.type === AuthSchemeType.API_KEY;
+}
+
+/**
+ * Reports whether `authConfig` uses an OAuth2 or OpenID Connect auth scheme
+ * (matching {@link AuthHandler}).
+ */
+export function isOAuthAuthConfig(authConfig: AuthConfig): boolean {
+  return (
+    authConfig.authScheme?.type === AuthSchemeType.OAUTH2 ||
+    authConfig.authScheme?.type === AuthSchemeType.OPEN_ID_CONNECT
+  );
+}
+
+/**
  * Stores credentials from an auth resume response into session state. Accepts a
  * full {@link AuthConfig} (web UI flow) or a plain value (e.g. an API key
  * string), mirroring `google/adk-python` `process_auth_resume`.
@@ -269,21 +317,39 @@ export async function processAuthResume({
   authConfig,
   state,
 }: ProcessAuthResumeParams): Promise<void> {
+  if (
+    isOAuthAuthConfig(authConfig) &&
+    !authConfig.exchangedAuthCredential?.oauth2?.authUri
+  ) {
+    logger.warn(
+      `Ignoring auth resume response for '${authConfig.credentialKey}': no pending authorization request is active.`,
+    );
+    return;
+  }
+
   let responseConfig: AuthConfig | undefined;
   if (isAuthConfigLike(responseData)) {
     // A full config from the web UI flow answers the request; it does not get
     // to restate it. Same reconciliation the LLM-agent resume path applies.
     responseConfig = bindCredentialResponse(authConfig, responseData);
   } else {
-    responseConfig = {
-      ...authConfig,
-      exchangedAuthCredential: buildCredentialFromValue(
-        authConfig,
-        responseData,
-      ),
-    };
+    const credential = buildCredentialFromValue(authConfig, responseData);
+    if (credential) {
+      responseConfig = bindCredentialResponse(authConfig, {
+        exchangedAuthCredential: credential,
+      });
+    } else if (isPlainRecord(responseData)) {
+      responseConfig = bindCredentialResponse(authConfig, responseData);
+    }
   }
-  if (!responseConfig) {
+  if (
+    !responseConfig ||
+    (!isOAuthAuthConfig(authConfig) &&
+      !isCompatibleNonOAuthCredential(
+        authConfig,
+        responseConfig.exchangedAuthCredential,
+      ))
+  ) {
     logger.warn(
       `Ignoring auth resume response for '${authConfig.credentialKey}': it carries no credential for the request that was raised.`,
     );
@@ -294,21 +360,60 @@ export async function processAuthResume({
 
 function isAuthConfigLike(value: unknown): value is AuthConfig {
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    'authScheme' in value &&
-    'credentialKey' in value
+    isPlainRecord(value) &&
+    Object.hasOwn(value, 'authScheme') &&
+    Object.hasOwn(value, 'credentialKey')
   );
+}
+
+function isCompatibleNonOAuthCredential(
+  authConfig: AuthConfig,
+  value: unknown,
+): value is AuthCredential {
+  if (
+    !isPlainRecord(value) ||
+    !Object.hasOwn(value, 'authType') ||
+    !isAuthCredential(value)
+  ) {
+    return false;
+  }
+  const expectedAuthType = authConfig.rawAuthCredential?.authType;
+  if (expectedAuthType !== undefined) {
+    return value.authType === expectedAuthType;
+  }
+  if (
+    value.authType === AuthCredentialTypes.OAUTH2 ||
+    value.authType === AuthCredentialTypes.OPEN_ID_CONNECT
+  ) {
+    return false;
+  }
+  switch (authConfig.authScheme.type) {
+    case AuthSchemeType.API_KEY:
+      return value.authType === AuthCredentialTypes.API_KEY;
+    case AuthSchemeType.HTTP:
+      return (
+        value.authType === AuthCredentialTypes.HTTP ||
+        value.authType === AuthCredentialTypes.SERVICE_ACCOUNT
+      );
+    default:
+      return false;
+  }
 }
 
 function buildCredentialFromValue(
   authConfig: AuthConfig,
   value: unknown,
-): AuthCredential {
-  if (authConfig.rawAuthCredential?.authType === AuthCredentialTypes.API_KEY) {
-    return {authType: AuthCredentialTypes.API_KEY, apiKey: String(value)};
+): AuthCredential | undefined {
+  if (isOAuthAuthConfig(authConfig)) {
+    return undefined;
   }
-  return value as AuthCredential;
+  if (typeof value === 'string' && isApiKeyAuthConfig(authConfig)) {
+    return {authType: AuthCredentialTypes.API_KEY, apiKey: value};
+  }
+  if (isCompatibleNonOAuthCredential(authConfig, value)) {
+    return value;
+  }
+  return undefined;
 }
 
 function buildAuthMessage(authConfig: AuthConfig): string {

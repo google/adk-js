@@ -6,6 +6,7 @@
 
 import type {
   AppendEventRequest,
+  AuthConfig,
   BaseLlmConnection,
   CreateSessionRequest,
   Event,
@@ -16,6 +17,8 @@ import type {
   Session,
 } from '@google/adk';
 import {
+  AuthCredentialTypes,
+  AuthSchemeType,
   BaseAgent,
   BaseLlm,
   BasePlugin,
@@ -35,11 +38,15 @@ import {
   NodeTool,
   ParallelAgent,
   PluginManager,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
   RequestInput,
   Runner,
+  SequentialAgent,
   State,
+  ToolNode,
   trimTempDeltaState,
+  Workflow,
 } from '@google/adk';
 import {createUserContent} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
@@ -73,8 +80,10 @@ const PROTOTYPE_FUNCTION_CALL_IDS = [
   'prototype',
 ] as const;
 
-function namespacedCallKey(callId: string): string {
-  return `fc:${callId}`;
+function namespacedCallKey(callId: string, author?: string): string {
+  return author
+    ? `agent:${encodeURIComponent(author)}:fc:${callId}`
+    : `fc:${callId}`;
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -4927,7 +4936,7 @@ describe('SecurityPlugin', () => {
           turn1SecurityState !== null &&
           Object.hasOwn(
             turn1SecurityState,
-            namespacedCallKey('fc-lro-bypass-after'),
+            namespacedCallKey('fc-lro-bypass-after', 'lroBypassAfterAgent'),
           ),
       ).toBe(true);
 
@@ -5054,7 +5063,7 @@ describe('SecurityPlugin', () => {
       expect(
         Object.hasOwn(
           afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY] as object,
-          namespacedCallKey('fc-node-lro'),
+          namespacedCallKey('fc-node-lro', 'nodeToolAgent'),
         ),
       ).toBe(true);
 
@@ -5429,7 +5438,7 @@ describe('SecurityPlugin', () => {
       );
       if (typeof turn1States === 'object' && turn1States !== null) {
         expect(Object.keys(turn1States)).toEqual([
-          namespacedCallKey('fc-sib-confirm'),
+          namespacedCallKey('fc-sib-confirm', 'parallelLroConfirmAgent'),
         ]);
       }
 
@@ -5600,7 +5609,7 @@ describe('SecurityPlugin', () => {
       );
       if (typeof turn1States === 'object' && turn1States !== null) {
         expect(Object.keys(turn1States)).toEqual([
-          namespacedCallKey('fc-sib-node'),
+          namespacedCallKey('fc-sib-node', 'parallelLroNodeAgent'),
         ]);
       }
 
@@ -6204,11 +6213,13 @@ describe('SecurityPlugin', () => {
       }
 
       expect(stateAfterParallelMerge).toEqual({
-        [namespacedCallKey('outerWithInnerNode.innerPublish:innerPublish')]:
-          expect.objectContaining({
-            toolName: 'innerPublish',
-            state: PolicyOutcome.CONFIRM,
-          }),
+        [namespacedCallKey(
+          'outerWithInnerNode.innerPublish:innerPublish',
+          'parallelNodeStampAgent',
+        )]: expect.objectContaining({
+          toolName: 'innerPublish',
+          state: PolicyOutcome.CONFIRM,
+        }),
       });
       expect(outerEmptyRuns).toEqual(['alpha']);
       expect(innerRuns).toEqual([]);
@@ -6232,16 +6243,22 @@ describe('SecurityPlugin', () => {
         INTERNAL_SECURITY_STATES_KEY
       ] as Record<string, unknown>;
       expect(
-        Object.hasOwn(persistedStates, namespacedCallKey('fc-par-empty')),
+        Object.hasOwn(
+          persistedStates,
+          namespacedCallKey('fc-par-empty', 'parallelNodeStampAgent'),
+        ),
       ).toBe(false);
       expect(
         Object.hasOwn(
           persistedStates,
-          namespacedCallKey('fc-par-inner-wrapper'),
+          namespacedCallKey('fc-par-inner-wrapper', 'parallelNodeStampAgent'),
         ),
       ).toBe(false);
       expect(Object.keys(persistedStates)).toEqual([
-        namespacedCallKey('outerWithInnerNode.innerPublish:innerPublish'),
+        namespacedCallKey(
+          'outerWithInnerNode.innerPublish:innerPublish',
+          'parallelNodeStampAgent',
+        ),
       ]);
     });
 
@@ -6658,10 +6675,11 @@ describe('SecurityPlugin', () => {
         sessionId: session.id,
       });
       expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
-        [namespacedCallKey('fc-db-node-second')]: expect.objectContaining({
-          toolName: 'researchDbNode',
-          state: PolicyOutcome.ALLOW,
-        }),
+        [namespacedCallKey('fc-db-node-second', 'dbParallelAgent')]:
+          expect.objectContaining({
+            toolName: 'researchDbNode',
+            state: PolicyOutcome.ALLOW,
+          }),
       });
 
       // Turn 2: resume NodeTool while LRO remains deferred; state clears cleanly.
@@ -6944,14 +6962,16 @@ describe('SecurityPlugin', () => {
         sessionId: session.id,
       });
       expect(afterTurn2?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
-        [namespacedCallKey('fc-db-prev-confirm')]: expect.objectContaining({
-          toolName: 'sensitiveAction',
-          state: PolicyOutcome.CONFIRM,
-        }),
-        [namespacedCallKey('fc-db-node-emits-first')]: expect.objectContaining({
-          toolName: 'researchOlderMapNode',
-          state: PolicyOutcome.ALLOW,
-        }),
+        [namespacedCallKey('fc-db-prev-confirm', 'dbOlderMapAgent')]:
+          expect.objectContaining({
+            toolName: 'sensitiveAction',
+            state: PolicyOutcome.CONFIRM,
+          }),
+        [namespacedCallKey('fc-db-node-emits-first', 'dbOlderMapAgent')]:
+          expect.objectContaining({
+            toolName: 'researchOlderMapNode',
+            state: PolicyOutcome.ALLOW,
+          }),
       });
 
       // Turn 3: resume NodeTool while keeping fc-db-prev-confirm persisted.
@@ -6980,10 +7000,11 @@ describe('SecurityPlugin', () => {
         sessionId: session.id,
       });
       expect(afterTurn3?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
-        [namespacedCallKey('fc-db-prev-confirm')]: expect.objectContaining({
-          toolName: 'sensitiveAction',
-          state: PolicyOutcome.CONFIRM,
-        }),
+        [namespacedCallKey('fc-db-prev-confirm', 'dbOlderMapAgent')]:
+          expect.objectContaining({
+            toolName: 'sensitiveAction',
+            state: PolicyOutcome.CONFIRM,
+          }),
       });
 
       // Turn 4: replaying fc-db-lro-after-replace must re-evaluate and deny.
@@ -7369,11 +7390,12 @@ describe('SecurityPlugin', () => {
           sessionId: session.id,
         });
         expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
-          [namespacedCallKey('fc-peer-confirm')]: expect.objectContaining({
-            toolName: 'deployRelease',
-            state: PolicyOutcome.CONFIRM,
-            author: 'guardedAgent',
-          }),
+          [namespacedCallKey('fc-peer-confirm', 'guardedAgent')]:
+            expect.objectContaining({
+              toolName: 'deployRelease',
+              state: PolicyOutcome.CONFIRM,
+              author: 'guardedAgent',
+            }),
         });
 
         // For rejection, flip dynamic policy to ALLOW to verify rejection cannot be bypassed.
@@ -7668,13 +7690,16 @@ describe('SecurityPlugin', () => {
           throw new Error('Expected persisted security check states object');
         }
         expect(
-          Object.hasOwn(persistedAfterTurn1, namespacedCallKey('fc-branch-b')),
+          Object.hasOwn(
+            persistedAfterTurn1,
+            namespacedCallKey('fc-branch-b', 'branchBAgent'),
+          ),
         ).toBe(true);
         if (mode === 'confirm-overlap') {
           expect(
             Object.hasOwn(
               persistedAfterTurn1,
-              namespacedCallKey('fc-branch-a'),
+              namespacedCallKey('fc-branch-a', 'branchAAgent'),
             ),
           ).toBe(true);
         } else {
@@ -7682,7 +7707,7 @@ describe('SecurityPlugin', () => {
           expect(
             Object.hasOwn(
               persistedAfterTurn1,
-              namespacedCallKey('fc-branch-a'),
+              namespacedCallKey('fc-branch-a', 'branchAAgent'),
             ),
           ).toBe(false);
         }
@@ -7880,11 +7905,12 @@ describe('SecurityPlugin', () => {
         sessionId: session.id,
       });
       expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
-        [namespacedCallKey('fc-shared-key')]: expect.objectContaining({
-          toolName: 'branchBTool',
-          state: PolicyOutcome.CONFIRM,
-          author: 'branchBAgent',
-        }),
+        [namespacedCallKey('fc-shared-key', 'branchBAgent')]:
+          expect.objectContaining({
+            toolName: 'branchBTool',
+            state: PolicyOutcome.CONFIRM,
+            author: 'branchBAgent',
+          }),
       });
 
       denyBOnTurn2 = true;
@@ -8132,7 +8158,7 @@ describe('SecurityPlugin', () => {
       });
       const expectedV2Hash = await sha256Hex('{"target":"v2"}');
       expect(afterTurn2?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
-        [namespacedCallKey('fc-c1')]: expect.objectContaining({
+        [namespacedCallKey('fc-c1', 'branchBAgent')]: expect.objectContaining({
           toolName: 'branchBTool',
           argsHash: expectedV2Hash,
           state: PolicyOutcome.CONFIRM,
@@ -8909,7 +8935,10 @@ describe('SecurityPlugin', () => {
         sessionId: session.id,
       });
       expect(afterTurn2?.state[INTERNAL_SECURITY_STATES_KEY]).toMatchObject({
-        [namespacedCallKey('fc-reused-after-shortcircuit')]: {
+        [namespacedCallKey(
+          'fc-reused-after-shortcircuit',
+          'shortCircuitAgent',
+        )]: {
           toolName: 'researchNode',
           state: PolicyOutcome.ALLOW,
         },
@@ -9086,6 +9115,2393 @@ describe('SecurityPlugin', () => {
       });
       expect(thirdRes?.['error']).toContain('Isolated deny');
       expect(isolatedEval).toBe(3);
+    });
+  });
+
+  describe('Runner integration — agent and branch state isolation', () => {
+    it.each(['confirm-first', 'allow-first'] as const)(
+      'isolates identical functionCallId entries across parallel agents (%s)',
+      async (ordering) => {
+        const confirmRuns: string[] = [];
+        const allowRuns: string[] = [];
+        const confirmTool = new FunctionTool({
+          name: 'confirmAction',
+          description: 'Needs approval.',
+          parameters: z.object({target: z.string()}),
+          execute: ({target}) => {
+            confirmRuns.push(target);
+            return {confirmedTarget: target};
+          },
+        });
+        const allowTool = new FunctionTool({
+          name: 'allowAction',
+          description: 'Allowed immediately.',
+          parameters: z.object({target: z.string()}),
+          execute: ({target}) => {
+            allowRuns.push(target);
+            return {allowedTarget: target};
+          },
+        });
+
+        let turn2Deny = false;
+        const evaluate = vi.fn(async ({tool}) => {
+          if (tool.name === 'confirmAction') {
+            return turn2Deny
+              ? {outcome: PolicyOutcome.DENY, reason: 'Unexpected re-eval'}
+              : {outcome: PolicyOutcome.CONFIRM, reason: 'Approve action'};
+          }
+          return {outcome: PolicyOutcome.ALLOW};
+        });
+
+        const sharedId = 'fc-cross-agent-same-id';
+        const confirmAgent = new LlmAgent({
+          name: 'confirmAgent',
+          model: new ScriptedLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: sharedId,
+                      name: 'confirmAction',
+                      args: {target: 'prod'},
+                    },
+                  },
+                ],
+              },
+            },
+            {content: {role: 'model', parts: [{text: 'Confirm agent done.'}]}},
+          ]),
+          tools: [confirmTool],
+        });
+        const allowAgent = new LlmAgent({
+          name: 'allowAgent',
+          model: new ScriptedLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: sharedId,
+                      name: 'allowAction',
+                      args: {target: 'staging'},
+                    },
+                  },
+                ],
+              },
+            },
+            {content: {role: 'model', parts: [{text: 'Allow agent done.'}]}},
+          ]),
+          tools: [allowTool],
+        });
+
+        const plugin = new SecurityPlugin({policyEngine: {evaluate}});
+        const firstEntered = createDeferred();
+        const secondDone = createDeferred();
+        const firstToolName =
+          ordering === 'confirm-first' ? 'confirmAction' : 'allowAction';
+        const secondToolName =
+          ordering === 'confirm-first' ? 'allowAction' : 'confirmAction';
+
+        const origBefore = plugin.beforeToolCallback.bind(plugin);
+        const origAfter = plugin.afterToolCallback.bind(plugin);
+        const beforeSpy = vi
+          .spyOn(plugin, 'beforeToolCallback')
+          .mockImplementation(async (params) => {
+            if (params.tool.name === secondToolName) {
+              await firstEntered.promise;
+            }
+            try {
+              return await origBefore(params);
+            } finally {
+              if (params.tool.name === firstToolName) {
+                firstEntered.resolve();
+              }
+            }
+          });
+        const afterSpy = vi
+          .spyOn(plugin, 'afterToolCallback')
+          .mockImplementation(async (params) => {
+            if (params.tool.name === firstToolName) {
+              await secondDone.promise;
+            }
+            try {
+              return await origAfter(params);
+            } finally {
+              if (params.tool.name === secondToolName) {
+                secondDone.resolve();
+              }
+            }
+          });
+
+        try {
+          const parallel = new ParallelAgent({
+            name: 'crossAgentSameIdParallel',
+            subAgents: [confirmAgent, allowAgent],
+          });
+          const sessionService = new InMemorySessionService();
+          const runner = new Runner({
+            appName: `sameId-${ordering}`,
+            agent: parallel,
+            sessionService,
+            plugins: [plugin],
+          });
+          const session = await sessionService.createSession({
+            appName: `sameId-${ordering}`,
+            userId: 'user-1',
+          });
+
+          const turn1Events = [];
+          for await (const ev of runner.runAsync({
+            userId: 'user-1',
+            sessionId: session.id,
+            newMessage: createUserContent('Run both agents'),
+          })) {
+            turn1Events.push(ev);
+          }
+
+          expect(allowRuns).toEqual(['staging']);
+          expect(confirmRuns).toEqual([]);
+          const confirmCalls = turn1Events.flatMap(
+            getAskUserConfirmationFunctionCalls,
+          );
+          expect(confirmCalls).toHaveLength(1);
+
+          const afterTurn1 = await sessionService.getSession({
+            appName: `sameId-${ordering}`,
+            userId: 'user-1',
+            sessionId: session.id,
+          });
+          expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
+            [namespacedCallKey(sharedId, 'confirmAgent')]:
+              expect.objectContaining({
+                toolName: 'confirmAction',
+                state: PolicyOutcome.CONFIRM,
+                author: 'confirmAgent',
+              }),
+          });
+
+          turn2Deny = true;
+          for await (const _ of runner.runAsync({
+            userId: 'user-1',
+            sessionId: session.id,
+            newMessage: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: confirmCalls[0]?.id,
+                    name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                    response: {confirmed: true},
+                  },
+                },
+              ],
+            },
+          })) {
+            // drain turn 2
+          }
+
+          expect(confirmRuns).toEqual(['prod']);
+          expect(evaluate).toHaveBeenCalledTimes(2);
+          const afterTurn2 = await sessionService.getSession({
+            appName: `sameId-${ordering}`,
+            userId: 'user-1',
+            sessionId: session.id,
+          });
+          expect(afterTurn2?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+        } finally {
+          beforeSpy.mockRestore();
+          afterSpy.mockRestore();
+        }
+      },
+    );
+
+    it('isolates colon-containing agent names sharing call-ID boundary delimiters', async () => {
+      const alphaTool = new FunctionTool({
+        name: 'colonConfirmTool',
+        description: 'Requires confirm.',
+        parameters: z.object({v: z.string()}),
+        execute: ({v}) => ({alpha: v}),
+      });
+      const betaTool = new FunctionTool({
+        name: 'colonAllowTool',
+        description: 'Allowed.',
+        parameters: z.object({v: z.string()}),
+        execute: ({v}) => ({beta: v}),
+      });
+      const evaluate = vi.fn(async ({tool}) =>
+        tool.name === 'colonConfirmTool'
+          ? {outcome: PolicyOutcome.CONFIRM, reason: 'Confirm alpha'}
+          : {outcome: PolicyOutcome.ALLOW},
+      );
+      const alpha = new LlmAgent({
+        name: 'ops_colon_alpha',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'x',
+                    name: 'colonConfirmTool',
+                    args: {v: 'one'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'alpha done'}]}},
+        ]),
+        tools: [alphaTool],
+      });
+      Object.defineProperty(alpha, 'name', {value: 'ops:fc:shared'});
+
+      const beta = new LlmAgent({
+        name: 'ops',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'shared:fc:x',
+                    name: 'colonAllowTool',
+                    args: {v: 'two'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'beta done'}]}},
+        ]),
+        tools: [betaTool],
+      });
+      const parallel = new ParallelAgent({
+        name: 'colonParallel',
+        subAgents: [alpha, beta],
+      });
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'colonApp',
+        agent: parallel,
+        sessionService,
+        plugins: [new SecurityPlugin({policyEngine: {evaluate}})],
+      });
+      const session = await sessionService.createSession({
+        appName: 'colonApp',
+        userId: 'user-1',
+      });
+
+      for await (const _ of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('Go'),
+      })) {
+        // drain
+      }
+
+      const afterTurn1 = await sessionService.getSession({
+        appName: 'colonApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
+        [namespacedCallKey('x', 'ops:fc:shared')]: expect.objectContaining({
+          toolName: 'colonConfirmTool',
+          author: 'ops:fc:shared',
+          state: PolicyOutcome.CONFIRM,
+        }),
+      });
+      expect(namespacedCallKey('x', 'ops:fc:shared')).not.toBe(
+        namespacedCallKey('shared:fc:x', 'ops'),
+      );
+    });
+
+    it('reads and clears legacy fc:<callId> state only for matching author while rejecting foreign authors', async () => {
+      const targetArgs = {action: 'rotate'};
+      const legacyHash = await sha256Hex('{"action":"rotate"}');
+      const legacyKey = namespacedCallKey('fc-legacy-1');
+      const seededStates = {
+        [legacyKey]: {
+          toolName: 'rotateKey',
+          argsHash: legacyHash,
+          state: PolicyOutcome.CONFIRM,
+          author: 'legacyOwner',
+        },
+      };
+
+      const evaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.DENY,
+        reason: 'Denied by dynamic policy',
+      }));
+      const plugin = new SecurityPlugin({policyEngine: {evaluate}});
+
+      const session = createSession({
+        id: 'legacy-session',
+        appName: 'legacyApp',
+        userId: 'user-1',
+        state: {
+          [INTERNAL_SECURITY_STATES_KEY]: {...seededStates},
+        },
+      });
+      const tool = new FunctionTool({
+        name: 'rotateKey',
+        description: 'Rotates keys.',
+        parameters: z.object({action: z.string()}),
+        execute: () => ({ok: true}),
+      });
+
+      // Foreign agent must NOT consume or delete legacyOwner's legacy key.
+      const foreignAgent = new LlmAgent({name: 'foreignAgent', tools: [tool]});
+      const foreignIc = new InvocationContext({
+        invocationId: 'inv-foreign',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: foreignAgent,
+      });
+      const foreignCtx = new Context({
+        invocationContext: foreignIc,
+        functionCallId: 'fc-legacy-1',
+      });
+      foreignCtx.toolConfirmation = new ToolConfirmation({
+        confirmed: true,
+        hint: 'spoof',
+      });
+      const foreignResult = await plugin.beforeToolCallback({
+        tool,
+        toolArgs: targetArgs,
+        toolContext: foreignCtx,
+      });
+      expect(foreignResult?.['error']).toContain('Denied by dynamic policy');
+      expect(evaluate).toHaveBeenCalledOnce();
+      const afterForeignStates = session.state[
+        INTERNAL_SECURITY_STATES_KEY
+      ] as Record<string, unknown>;
+      expect(Object.hasOwn(afterForeignStates, legacyKey)).toBe(true);
+
+      // Matching author resumes legacy CONFIRM entry and tombstones legacyKey.
+      const ownerAgent = new LlmAgent({name: 'legacyOwner', tools: [tool]});
+      const ownerIc = new InvocationContext({
+        invocationId: 'inv-owner',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: ownerAgent,
+      });
+      const ownerCtx = new Context({
+        invocationContext: ownerIc,
+        functionCallId: 'fc-legacy-1',
+      });
+      ownerCtx.toolConfirmation = new ToolConfirmation({
+        confirmed: true,
+        hint: 'approved',
+      });
+      const ownerBefore = await plugin.beforeToolCallback({
+        tool,
+        toolArgs: targetArgs,
+        toolContext: ownerCtx,
+      });
+      expect(ownerBefore).toBeUndefined();
+      expect(evaluate).toHaveBeenCalledOnce();
+
+      await plugin.afterToolCallback({
+        tool,
+        toolArgs: targetArgs,
+        toolContext: ownerCtx,
+        result: {ok: true},
+      });
+      const ownerEvent = createEvent({
+        invocationId: 'inv-owner',
+        author: 'legacyOwner',
+        actions: ownerCtx.actions,
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'fc-legacy-1',
+                name: 'rotateKey',
+                response: {ok: true},
+              },
+            },
+          ],
+        },
+      });
+      await plugin.onEventCallback({
+        invocationContext: ownerIc,
+        event: ownerEvent,
+      });
+      const afterOwnerStates = session.state[
+        INTERNAL_SECURITY_STATES_KEY
+      ] as Record<string, unknown>;
+      expect(Object.hasOwn(afterOwnerStates, legacyKey)).toBe(false);
+    });
+
+    it('clears ParallelAgent sub-agent in-flight tracking in onEventCallback when afterToolCallback is short-circuited', async () => {
+      let evalCount = 0;
+      const evaluate = vi.fn(async () => {
+        evalCount++;
+        return {outcome: PolicyOutcome.ALLOW};
+      });
+      const plugin = new SecurityPlugin({policyEngine: {evaluate}});
+
+      const session = createSession({
+        id: 'par-inflight-session',
+        appName: 'parInflightApp',
+        userId: 'user-1',
+        state: {},
+      });
+      const mockTool = new FunctionTool({
+        name: 'subAction',
+        description: 'Sub action.',
+        parameters: z.object({x: z.number()}),
+        execute: ({x}) => ({x}),
+      });
+      const subAgent = new LlmAgent({name: 'subA', tools: [mockTool]});
+      const parAgent = new ParallelAgent({
+        name: 'parRoot',
+        subAgents: [subAgent],
+      });
+      const subIc = new InvocationContext({
+        invocationId: 'inv-par-sub',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: subAgent,
+        branch: 'parRoot.subA',
+      });
+      // Runner invokes onEventCallback with the root ParallelAgent context.
+      const parIc = new InvocationContext({
+        invocationId: 'inv-par-sub',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: parAgent,
+      });
+      const subCtx1 = new Context({
+        invocationContext: subIc,
+        functionCallId: 'fc-par-inflight',
+      });
+
+      expect(
+        await plugin.beforeToolCallback({
+          tool: mockTool,
+          toolArgs: {x: 1},
+          toolContext: subCtx1,
+        }),
+      ).toBeUndefined();
+      const subKey = namespacedCallKey('fc-par-inflight', 'subA');
+      expect(
+        Object.hasOwn(
+          session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          subKey,
+        ),
+      ).toBe(true);
+
+      // Earlier plugin skipped afterToolCallback, so onEventCallback clears both
+      // session.state and inFlightContextsBySession via event.author='subA'.
+      const bypassedEvent = createEvent({
+        invocationId: 'inv-par-sub',
+        author: 'subA',
+        branch: 'parRoot.subA',
+        actions: subCtx1.actions,
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'fc-par-inflight',
+                name: 'subAction',
+                response: {x: 1},
+              },
+            },
+          ],
+        },
+      });
+      await plugin.onEventCallback({
+        invocationContext: parIc,
+        event: bypassedEvent,
+      });
+      expect(session.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+
+      const subCtx2 = new Context({
+        invocationContext: subIc,
+        functionCallId: 'fc-par-inflight',
+      });
+      const secondRes = await plugin.beforeToolCallback({
+        tool: mockTool,
+        toolArgs: {x: 1},
+        toolContext: subCtx2,
+      });
+      expect(secondRes).toBeUndefined();
+      expect(evalCount).toBe(2);
+      // Only written when subCtx1 is no longer tracked as in-flight.
+      expect(
+        Object.hasOwn(
+          subCtx2.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          subKey,
+        ),
+      ).toBe(true);
+    });
+
+    it('preserves CONFIRM entry in onEventCallback when intermediate confirmation placeholder has extra keys', async () => {
+      const evaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Confirm action',
+      }));
+      const plugin = new SecurityPlugin({policyEngine: {evaluate}});
+      const tool = new FunctionTool({
+        name: 'guardedAction',
+        description: 'Guarded.',
+        parameters: z.object({item: z.string()}),
+        execute: ({item}) => ({item}),
+      });
+
+      const session = createSession({
+        id: 'aug-confirm-session',
+        appName: 'augConfirmApp',
+        userId: 'user-1',
+        state: {},
+      });
+      const agent = new LlmAgent({name: 'augAgent', tools: [tool]});
+      const ic = new InvocationContext({
+        invocationId: 'inv-aug',
+        session,
+        pluginManager: new PluginManager([]),
+        agent,
+      });
+      const callId = 'fc-aug-confirm';
+      const toolContext = new Context({
+        invocationContext: ic,
+        functionCallId: callId,
+      });
+      await plugin.beforeToolCallback({
+        tool,
+        toolArgs: {item: 'secret'},
+        toolContext,
+      });
+      session.state[INTERNAL_SECURITY_STATES_KEY] = {
+        ...(toolContext.actions.stateDelta[
+          INTERNAL_SECURITY_STATES_KEY
+        ] as Record<string, unknown>),
+      };
+
+      const key = namespacedCallKey(callId, 'augAgent');
+      const intermediateEvent = createEvent({
+        invocationId: 'inv-aug',
+        author: 'augAgent',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'guardedAction',
+                response: {
+                  partial:
+                    'This tool call needs external confirmation before completion.',
+                  hint: 'extra-field-should-not-clear-confirm',
+                },
+              },
+            },
+          ],
+        },
+      });
+      await plugin.onEventCallback({
+        invocationContext: ic,
+        event: intermediateEvent,
+      });
+      const preserved = session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+        string,
+        unknown
+      >;
+      expect(Object.hasOwn(preserved, key)).toBe(true);
+
+      // An unrelated partial string still settles and prunes the entry.
+      const settledEvent = createEvent({
+        invocationId: 'inv-aug',
+        author: 'augAgent',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'guardedAction',
+                response: {
+                  partial: 'Different message',
+                  hint: 'settled',
+                },
+              },
+            },
+          ],
+        },
+      });
+      await plugin.onEventCallback({
+        invocationContext: ic,
+        event: settledEvent,
+      });
+      const cleared = session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+        string,
+        unknown
+      >;
+      expect(Object.hasOwn(cleared, key)).toBe(false);
+    });
+
+    it('resumes CONFIRM-gated NodeTool end-to-end through Runner across confirmation and input pause', async () => {
+      const runs: string[] = [];
+      const hitlNode = node(
+        (ctx: NodeContext, input: {topic: string}) => {
+          const region = ctx.resumeInputs['int-region'];
+          if (region === undefined) {
+            return new RequestInput({
+              interruptId: 'int-region',
+              message: 'Which region?',
+            });
+          }
+          const label =
+            typeof region === 'string' ? region : JSON.stringify(region);
+          runs.push(`${input.topic}:${label}`);
+          return {report: `${input.topic}:${label}`};
+        },
+        {name: 'hitlConfirmNode', inputSchema: z.object({topic: z.string()})},
+      );
+      const nodeTool = new NodeTool(hitlNode);
+
+      let turn1Only = true;
+      const evaluate = vi.fn(async () =>
+        turn1Only
+          ? {outcome: PolicyOutcome.CONFIRM, reason: 'Approve HITL node'}
+          : {outcome: PolicyOutcome.DENY, reason: 'Unexpected re-eval'},
+      );
+      const llm = new ScriptedLlm([
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-confirm-nodetool',
+                  name: 'hitlConfirmNode',
+                  args: {topic: 'coral'},
+                },
+              },
+            ],
+          },
+        },
+        {content: {role: 'model', parts: [{text: 'HITL node done.'}]}},
+      ]);
+      const agent = new LlmAgent({
+        name: 'confirmNodeAgent',
+        model: llm,
+        tools: [nodeTool],
+      });
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'confirmNodeApp',
+        agent,
+        sessionService,
+        plugins: [new SecurityPlugin({policyEngine: {evaluate}})],
+      });
+      const session = await sessionService.createSession({
+        appName: 'confirmNodeApp',
+        userId: 'user-1',
+      });
+
+      // Turn 1: pauses at confirmation before node runs.
+      const turn1Events = [];
+      for await (const ev of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('Run HITL node'),
+      })) {
+        turn1Events.push(ev);
+      }
+      expect(runs).toEqual([]);
+      const confirmCalls = turn1Events.flatMap(
+        getAskUserConfirmationFunctionCalls,
+      );
+      expect(confirmCalls).toHaveLength(1);
+
+      // Turn 2: confirm -> NodeTool runs and pauses at adk_request_input.
+      turn1Only = false;
+      const turn2Events = [];
+      for await (const ev of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: confirmCalls[0]?.id,
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: {confirmed: true},
+              },
+            },
+          ],
+        },
+      })) {
+        turn2Events.push(ev);
+      }
+      const inputCalls = turn2Events
+        .flatMap(getFunctionCalls)
+        .filter((fc) => fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME);
+      expect(inputCalls).toHaveLength(1);
+      expect(runs).toEqual([]);
+
+      const afterTurn2 = await sessionService.getSession({
+        appName: 'confirmNodeApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(
+        Object.hasOwn(
+          afterTurn2?.state[INTERNAL_SECURITY_STATES_KEY] as object,
+          namespacedCallKey('fc-confirm-nodetool', 'confirmNodeAgent'),
+        ),
+      ).toBe(true);
+
+      // Turn 3: answer adk_request_input -> completes without re-evaluating policy.
+      const turn3Events = [];
+      for await (const ev of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: inputCalls[0]?.id,
+                name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+                response: {result: 'Pacific'},
+              },
+            },
+          ],
+        },
+      })) {
+        turn3Events.push(ev);
+      }
+      expect(runs).toEqual(['coral:Pacific']);
+      expect(evaluate).toHaveBeenCalledOnce();
+      expect(
+        turn3Events.some(
+          (e) => e.content?.parts?.[0]?.text === 'HITL node done.',
+        ),
+      ).toBe(true);
+      const afterTurn3 = await sessionService.getSession({
+        appName: 'confirmNodeApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(afterTurn3?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+    });
+
+    it.each([true, false])(
+      'resumes ParallelAgent sub-agent directly via author-gated suffix matching (confirmed=%s)',
+      async (confirmed) => {
+        const runsA: string[] = [];
+        const runsB: string[] = [];
+        const toolA = new FunctionTool({
+          name: 'branchDeploy',
+          description: 'Deploys branch A.',
+          parameters: z.object({env: z.string()}),
+          execute: ({env}) => {
+            runsA.push(env);
+            return {deployed: env};
+          },
+        });
+        const toolB = new FunctionTool({
+          name: 'branchDeploy',
+          description: 'Deploys branch B.',
+          parameters: z.object({env: z.string()}),
+          execute: ({env}) => {
+            runsB.push(env);
+            return {deployed: env};
+          },
+        });
+
+        let turn1 = true;
+        const evaluate = vi.fn(async ({tool}) => {
+          if (tool === toolB) {
+            return {outcome: PolicyOutcome.DENY, reason: 'Branch B denied'};
+          }
+          return turn1
+            ? {outcome: PolicyOutcome.CONFIRM, reason: 'Approve branch A'}
+            : {outcome: PolicyOutcome.DENY, reason: 'Unexpected turn 2 eval'};
+        });
+
+        const callPart = {
+          functionCall: {
+            id: 'fc-par-branch-call',
+            name: 'branchDeploy',
+            args: {env: 'prod'},
+          },
+        };
+        const branchSubA = new LlmAgent({
+          name: 'branchSubA',
+          model: new ScriptedLlm([
+            {content: {role: 'model', parts: [callPart]}},
+            {content: {role: 'model', parts: [{text: 'Branch A done.'}]}},
+          ]),
+          tools: [toolA],
+        });
+        const branchSubB = new LlmAgent({
+          name: 'branchSubB',
+          model: new ScriptedLlm([
+            {
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'fc-par-branch-call',
+                      name: 'branchDeploy',
+                      args: {env: 'staging'},
+                    },
+                  },
+                ],
+              },
+            },
+            {content: {role: 'model', parts: [{text: 'Branch B done.'}]}},
+          ]),
+          tools: [toolB],
+        });
+        const parallel = new ParallelAgent({
+          name: 'parConfirmRoot',
+          subAgents: [branchSubA, branchSubB],
+        });
+        const sessionService = new InMemorySessionService();
+        const runner = new Runner({
+          appName: `parBranchSuffix-${String(confirmed)}`,
+          agent: parallel,
+          sessionService,
+          plugins: [new SecurityPlugin({policyEngine: {evaluate}})],
+        });
+        const session = await sessionService.createSession({
+          appName: `parBranchSuffix-${String(confirmed)}`,
+          userId: 'user-1',
+        });
+
+        const turn1Events = [];
+        for await (const ev of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: createUserContent('Deploy'),
+        })) {
+          turn1Events.push(ev);
+        }
+
+        const confirmCalls = turn1Events.flatMap(
+          getAskUserConfirmationFunctionCalls,
+        );
+        expect(confirmCalls).toHaveLength(1);
+        expect(runsA).toEqual([]);
+        expect(runsB).toEqual([]);
+
+        const afterTurn1 = await sessionService.getSession({
+          appName: `parBranchSuffix-${String(confirmed)}`,
+          userId: 'user-1',
+          sessionId: session.id,
+        });
+        expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
+          [namespacedCallKey('fc-par-branch-call', 'branchSubA')]:
+            expect.objectContaining({
+              toolName: 'branchDeploy',
+              author: 'branchSubA',
+              branch: 'parConfirmRoot.branchSubA',
+              state: PolicyOutcome.CONFIRM,
+            }),
+        });
+
+        // Turn 2 resumes branchSubA directly (invocation branch undefined);
+        // flip turn1=false so any re-evaluation would fail closed.
+        turn1 = false;
+        const evalCountBeforeTurn2 = evaluate.mock.calls.length;
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: confirmCalls[0]?.id,
+                  name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response: {confirmed},
+                },
+              },
+            ],
+          },
+        })) {
+          // drain
+        }
+
+        expect(evaluate).toHaveBeenCalledTimes(evalCountBeforeTurn2);
+        expect(runsA).toEqual(confirmed ? ['prod'] : []);
+        const afterTurn2 = await sessionService.getSession({
+          appName: `parBranchSuffix-${String(confirmed)}`,
+          userId: 'user-1',
+          sessionId: session.id,
+        });
+        expect(afterTurn2?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+      },
+    );
+
+    it('isolates deterministic ToolNode CONFIRM and DENY entries across parallel branches and blocks mismatched suffix lookup', async () => {
+      const innerA = new FunctionTool({
+        name: 'sharedInner',
+        description: 'Inner A.',
+        parameters: z.object({env: z.string()}),
+        execute: ({env}) => ({a: env}),
+      });
+      const innerB = new FunctionTool({
+        name: 'sharedInner',
+        description: 'Inner B.',
+        parameters: z.object({env: z.string()}),
+        execute: ({env}) => ({b: env}),
+      });
+      const outerNodeA = node(
+        async (ctx: NodeContext, input: {env: string}) =>
+          ctx.runNode(innerA, {env: input.env}),
+        {name: 'sharedStep', inputSchema: z.object({env: z.string()})},
+      );
+      const outerNodeB = node(
+        async (ctx: NodeContext, input: {env: string}) =>
+          ctx.runNode(innerB, {env: input.env}),
+        {name: 'sharedStep', inputSchema: z.object({env: z.string()})},
+      );
+
+      const evaluate = vi.fn(async ({tool}) => {
+        if (tool === innerB) {
+          return {outcome: PolicyOutcome.DENY, reason: 'Branch B denied'};
+        }
+        if (tool === innerA) {
+          return {
+            outcome: PolicyOutcome.CONFIRM,
+            reason: 'Approve branch A inner',
+          };
+        }
+        return {outcome: PolicyOutcome.ALLOW};
+      });
+
+      const branchSubA = new LlmAgent({
+        name: 'branchSubA',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-outer-a',
+                    name: 'sharedStep',
+                    args: {env: 'prod'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'Branch A done.'}]}},
+        ]),
+        tools: [new NodeTool(outerNodeA)],
+      });
+      const branchSubB = new LlmAgent({
+        name: 'branchSubB',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-outer-b',
+                    name: 'sharedStep',
+                    args: {env: 'dev'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'Branch B done.'}]}},
+        ]),
+        tools: [new NodeTool(outerNodeB)],
+      });
+      const parallel = new ParallelAgent({
+        name: 'parToolNodeRoot',
+        subAgents: [branchSubA, branchSubB],
+      });
+      const sessionService = new InMemorySessionService();
+      const plugin = new SecurityPlugin({policyEngine: {evaluate}});
+      const runner = new Runner({
+        appName: 'parToolNodeApp',
+        agent: parallel,
+        sessionService,
+        plugins: [plugin],
+      });
+      const session = await sessionService.createSession({
+        appName: 'parToolNodeApp',
+        userId: 'user-1',
+      });
+
+      const events = [];
+      for await (const ev of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('Run parallel deterministic ToolNodes'),
+      })) {
+        events.push(ev);
+      }
+
+      const afterTurn1 = await sessionService.getSession({
+        appName: 'parToolNodeApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      const innerCallId = 'sharedStep.sharedInner:sharedInner';
+      expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({
+        [namespacedCallKey(innerCallId, 'branchSubA')]: expect.objectContaining(
+          {
+            toolName: 'sharedInner',
+            author: 'branchSubA',
+            branch: 'parToolNodeRoot.branchSubA.sharedStep@fc-outer-a',
+            state: PolicyOutcome.CONFIRM,
+          },
+        ),
+      });
+
+      // Mismatching branch in direct sub-agent resumption (with matching
+      // callToken and author) must NOT match an entry from another branch.
+      const mismatchSession = createSession({
+        id: 'suffix-mismatch-session',
+        appName: 'parToolNodeApp',
+        userId: 'user-1',
+        state: {
+          [INTERNAL_SECURITY_STATES_KEY]: {
+            [namespacedCallKey(innerCallId, 'branchSubA')]: {
+              toolName: 'sharedInner',
+              argsHash: await sha256Hex('{"env":"prod"}'),
+              state: PolicyOutcome.CONFIRM,
+              callToken: 'inv:1:inv-1',
+              author: 'branchSubA',
+              branch: 'parToolNodeRoot.wrongSuffixAgent',
+            },
+          },
+        },
+        events: [
+          createEvent({
+            invocationId: 'inv-1',
+            author: 'branchSubA',
+            branch: 'parToolNodeRoot.wrongSuffixAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: innerCallId,
+                    name: 'sharedInner',
+                    args: {env: 'prod'},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      });
+      const directSubAIc = new InvocationContext({
+        invocationId: 'inv-direct',
+        session: mismatchSession,
+        pluginManager: new PluginManager([]),
+        agent: branchSubA,
+      });
+      const directCtx = new Context({
+        invocationContext: directSubAIc,
+        functionCallId: innerCallId,
+      });
+      directCtx.toolConfirmation = new ToolConfirmation({confirmed: true});
+      const directEval = vi.fn(async () => ({
+        outcome: PolicyOutcome.DENY,
+        reason: 'Cross-branch suffix mismatch re-evaluated',
+      }));
+      const mismatchPlugin = new SecurityPlugin({
+        policyEngine: {evaluate: directEval},
+      });
+      const mismatchResult = await mismatchPlugin.beforeToolCallback({
+        tool: innerA,
+        toolArgs: {env: 'prod'},
+        toolContext: directCtx,
+      });
+      expect(mismatchResult?.['error']).toContain(
+        'Cross-branch suffix mismatch re-evaluated',
+      );
+      expect(directEval).toHaveBeenCalledOnce();
+    });
+
+    it('prevents a different unbranched agent from pruning a sub-agent branch entry via nodeInfo.path suffix matching', async () => {
+      const branchSubA = new LlmAgent({
+        name: 'branchSubA',
+        model: 'gemini-flash-latest',
+      });
+      const otherAgent = new LlmAgent({
+        name: 'otherAgent',
+        model: 'gemini-flash-latest',
+      });
+      const nodeCallId = 'sharedStep.sharedInner:sharedInner';
+      const entryKey = namespacedCallKey(nodeCallId, 'branchSubA');
+      const settledNodeEvent = createEvent({
+        invocationId: 'inv-node',
+        author: 'sharedInner',
+        branch: 'sharedStep@fc-outer-a',
+        nodeInfo: {path: 'sharedStep.sharedInner'},
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: nodeCallId,
+                name: 'sharedInner',
+                response: {a: 'prod'},
+              },
+            },
+          ],
+        },
+      });
+      const session = createSession({
+        id: 'suffix-guard-session',
+        appName: 'suffixGuardApp',
+        userId: 'user-1',
+        state: {
+          [INTERNAL_SECURITY_STATES_KEY]: {
+            [entryKey]: {
+              toolName: 'sharedInner',
+              argsHash: await sha256Hex('{"env":"prod"}'),
+              state: PolicyOutcome.CONFIRM,
+              author: 'branchSubA',
+              branch: 'parToolNodeRoot.branchSubA.sharedStep@fc-outer-a',
+            },
+          },
+        },
+        events: [settledNodeEvent],
+      });
+      const plugin = new SecurityPlugin();
+      const otherIc = new InvocationContext({
+        invocationId: 'inv-other',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: otherAgent,
+      });
+
+      await plugin.onEventCallback({
+        invocationContext: otherIc,
+        event: settledNodeEvent,
+      });
+      expect(
+        Object.hasOwn(
+          session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          entryKey,
+        ),
+      ).toBe(true);
+
+      await plugin.beforeAgentCallback({
+        agent: otherAgent,
+        callbackContext: new Context({invocationContext: otherIc}),
+      });
+      expect(
+        Object.hasOwn(
+          session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          entryKey,
+        ),
+      ).toBe(true);
+
+      // The owning sub-agent resumed directly still matches and prunes the entry.
+      const subAIc = new InvocationContext({
+        invocationId: 'inv-sub',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: branchSubA,
+      });
+      await plugin.beforeAgentCallback({
+        agent: branchSubA,
+        callbackContext: new Context({invocationContext: subAIc}),
+      });
+      expect(session.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+    });
+
+    it('clears state and in-flight tracking for unbranched ToolNode in a root Workflow while isolating foreign agents', async () => {
+      const toolCalls: number[] = [];
+      const guardedTool = new FunctionTool({
+        name: 'wfAction',
+        description: 'Workflow tool action.',
+        parameters: z.object({step: z.number()}),
+        execute: ({step}) => {
+          toolCalls.push(step);
+          return {step};
+        },
+      });
+      const toolNode = new ToolNode(guardedTool, {name: 'wfActionNode'});
+      const wf = new Workflow({
+        name: 'rootToolWf',
+        edges: [['START', toolNode]],
+      });
+
+      class BypassAfterToolPlugin extends BasePlugin {
+        constructor() {
+          super('bypass_after_tool');
+        }
+        override async afterToolCallback({
+          result,
+        }: {
+          tool: BaseTool;
+          toolArgs: {[key: string]: unknown};
+          toolContext: Context;
+          result: {[key: string]: unknown};
+        }): Promise<{[key: string]: unknown} | undefined> {
+          return {...result, wrapped: true};
+        }
+      }
+
+      let evalCount = 0;
+      const evaluate = vi.fn(async () => {
+        evalCount++;
+        return {outcome: PolicyOutcome.ALLOW};
+      });
+      const securityPlugin = new SecurityPlugin({policyEngine: {evaluate}});
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'rootToolWfApp',
+        agent: wf,
+        sessionService,
+        plugins: [new BypassAfterToolPlugin(), securityPlugin],
+      });
+      const session = await sessionService.createSession({
+        appName: 'rootToolWfApp',
+        userId: 'user-1',
+      });
+
+      for await (const _ of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('{"step": 1}'),
+      })) {
+        // drain Turn 1
+      }
+      expect(toolCalls).toEqual([1]);
+      expect(evalCount).toBe(1);
+
+      const afterTurn1 = await sessionService.getSession({
+        appName: 'rootToolWfApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+
+      // Turn 2 with the same tool call re-evaluates and writes stateDelta cleanly
+      // (only true when Turn 1's in-flight tracking was also cleared).
+      for await (const _ of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('{"step": 1}'),
+      })) {
+        // drain Turn 2
+      }
+      expect(toolCalls).toEqual([1, 1]);
+      expect(evalCount).toBe(2);
+
+      // Verify CONFIRM entry for unbranched root Workflow ToolNode is pruned by
+      // owning workflow and ignored by a foreign unbranched agent.
+      const callId = 'wfActionNode:wfActionNode';
+      const wfKey = namespacedCallKey(callId, 'rootToolWf');
+      const settledToolNodeEvent = createEvent({
+        invocationId: 'inv-wf-confirm',
+        author: 'wfActionNode',
+        nodeInfo: {path: 'wfActionNode'},
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'wfAction',
+                response: {step: 1},
+              },
+            },
+          ],
+        },
+      });
+      const confirmSession = createSession({
+        id: 'root-wf-confirm-session',
+        appName: 'rootToolWfApp',
+        userId: 'user-1',
+        state: {
+          [INTERNAL_SECURITY_STATES_KEY]: {
+            [wfKey]: {
+              toolName: 'wfAction',
+              argsHash: await sha256Hex('{"step":1}'),
+              state: PolicyOutcome.CONFIRM,
+              author: 'rootToolWf',
+            },
+          },
+        },
+        events: [settledToolNodeEvent],
+      });
+      const foreignAgent = new LlmAgent({
+        name: 'foreignAgent',
+        model: 'gemini-flash-latest',
+      });
+      const foreignIc = new InvocationContext({
+        invocationId: 'inv-foreign',
+        session: confirmSession,
+        pluginManager: new PluginManager([]),
+        agent: foreignAgent,
+      });
+      await securityPlugin.onEventCallback({
+        invocationContext: foreignIc,
+        event: settledToolNodeEvent,
+      });
+      await securityPlugin.beforeAgentCallback({
+        agent: foreignAgent,
+        callbackContext: new Context({invocationContext: foreignIc}),
+      });
+      expect(
+        Object.hasOwn(
+          confirmSession.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          wfKey,
+        ),
+      ).toBe(true);
+
+      const ownerAgent = new LlmAgent({
+        name: 'rootToolWf',
+        model: 'gemini-flash-latest',
+      });
+      const ownerIc = new InvocationContext({
+        invocationId: 'inv-wf-confirm',
+        session: confirmSession,
+        pluginManager: new PluginManager([]),
+        agent: ownerAgent,
+      });
+      await securityPlugin.onEventCallback({
+        invocationContext: ownerIc,
+        event: settledToolNodeEvent,
+      });
+      expect(confirmSession.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+
+      // Also verify onEventCallback clears inFlightContextsBySession for an
+      // unbranched ToolNode when afterToolCallback is bypassed.
+      const inFlightSession = createSession({
+        id: 'root-wf-inflight-session',
+        appName: 'rootToolWfApp',
+        userId: 'user-1',
+        state: {},
+      });
+      const inFlightIc = new InvocationContext({
+        invocationId: 'inv-wf-confirm',
+        session: inFlightSession,
+        pluginManager: new PluginManager([]),
+        agent: ownerAgent,
+      });
+      const wfCtx1 = new Context({
+        invocationContext: inFlightIc,
+        functionCallId: callId,
+      });
+      expect(
+        await securityPlugin.beforeToolCallback({
+          tool: guardedTool,
+          toolArgs: {step: 1},
+          toolContext: wfCtx1,
+        }),
+      ).toBeUndefined();
+      await securityPlugin.onEventCallback({
+        invocationContext: inFlightIc,
+        event: settledToolNodeEvent,
+      });
+      expect(inFlightSession.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+      const wfCtx2 = new Context({
+        invocationContext: inFlightIc,
+        functionCallId: callId,
+      });
+      expect(
+        await securityPlugin.beforeToolCallback({
+          tool: guardedTool,
+          toolArgs: {step: 1},
+          toolContext: wfCtx2,
+        }),
+      ).toBeUndefined();
+      expect(
+        Object.hasOwn(
+          wfCtx2.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          wfKey,
+        ),
+      ).toBe(true);
+    });
+
+    it('keeps disjoint branches with the same agent name and functionCallId isolated in beforeAgentCallback and beforeToolCallback', async () => {
+      const evaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Confirm action',
+      }));
+      const securityPlugin = new SecurityPlugin({policyEngine: {evaluate}});
+      const sharedAgent = new LlmAgent({
+        name: 'sharedSub',
+        model: 'gemini-flash-latest',
+      });
+      const guardedTool = new FunctionTool({
+        name: 'deployStep',
+        description: 'Deploys a step.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}) => ({deployed: target}),
+      });
+      const callId = 'fc-disjoint-shared';
+      const stateKey = namespacedCallKey(callId, 'sharedSub');
+
+      const par1CallEvent = createEvent({
+        invocationId: 'inv-par1',
+        author: 'sharedSub',
+        branch: 'par1.sharedSub',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: callId,
+                name: 'deployStep',
+                args: {target: 'prod-a'},
+              },
+            },
+          ],
+        },
+      });
+      const par2SettledResponse = createEvent({
+        invocationId: 'inv-par2',
+        author: 'sharedSub',
+        branch: 'par2.sharedSub',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'deployStep',
+                response: {deployed: 'prod-b'},
+              },
+            },
+          ],
+        },
+      });
+
+      const session = createSession({
+        id: 'disjoint-branch-session',
+        appName: 'disjointBranchApp',
+        userId: 'user-1',
+        state: {},
+        events: [par1CallEvent],
+      });
+
+      const par1InitialIc = new InvocationContext({
+        invocationId: 'inv-par1',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: sharedAgent,
+        branch: 'par1.sharedSub',
+      });
+      const initialCtx = new Context({
+        invocationContext: par1InitialIc,
+        functionCallId: callId,
+      });
+      const confirmPlaceholder = await securityPlugin.beforeToolCallback({
+        tool: guardedTool,
+        toolArgs: {target: 'prod-a'},
+        toolContext: initialCtx,
+      });
+      expect(confirmPlaceholder).toBeDefined();
+      expect(evaluate).toHaveBeenCalledOnce();
+      session.state[INTERNAL_SECURITY_STATES_KEY] =
+        initialCtx.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY];
+
+      // Append par2's settled response for the same agent name and call ID.
+      session.events.push(par2SettledResponse);
+
+      const par1Ic = new InvocationContext({
+        invocationId: 'inv-par1-resume',
+        session,
+        pluginManager: new PluginManager([]),
+        agent: sharedAgent,
+        branch: 'par1.sharedSub',
+      });
+
+      // onEventCallback for par2's response must NOT prune par1's pending entry.
+      await securityPlugin.onEventCallback({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-par2',
+          session,
+          pluginManager: new PluginManager([]),
+          agent: sharedAgent,
+          branch: 'par2.sharedSub',
+        }),
+        event: par2SettledResponse,
+      });
+      expect(
+        Object.hasOwn(
+          session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          stateKey,
+        ),
+      ).toBe(true);
+
+      // beforeAgentCallback on par1 must NOT treat par2's response as settling par1's entry.
+      await securityPlugin.beforeAgentCallback({
+        agent: sharedAgent,
+        callbackContext: new Context({invocationContext: par1Ic}),
+      });
+      expect(
+        Object.hasOwn(
+          session.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          stateKey,
+        ),
+      ).toBe(true);
+
+      // Resuming par1 with confirmation must reuse the pending CONFIRM entry
+      // rather than re-evaluating policy because of par2's disjoint response.
+      const resumeCtx = new Context({
+        invocationContext: par1Ic,
+        functionCallId: callId,
+        toolConfirmation: new ToolConfirmation({confirmed: true}),
+      });
+      const result = await securityPlugin.beforeToolCallback({
+        tool: guardedTool,
+        toolArgs: {target: 'prod-a'},
+        toolContext: resumeCtx,
+      });
+      expect(result).toBeUndefined();
+      expect(evaluate).toHaveBeenCalledOnce();
+    });
+
+    it('resumes a confirmed tool call in a nested ParallelAgent -> SequentialAgent -> LlmAgent tree via Runner', async () => {
+      const executed: string[] = [];
+      const deployTool = new FunctionTool({
+        name: 'deployNested',
+        description: 'Deploys a nested service.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}) => {
+          executed.push(target);
+          return {deployed: target};
+        },
+      });
+      const evaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Confirm nested deploy',
+      }));
+      const securityPlugin = new SecurityPlugin({policyEngine: {evaluate}});
+
+      const workerA = new LlmAgent({
+        name: 'workerA',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-nested-a',
+                    name: 'deployNested',
+                    args: {target: 'prod-a'},
+                  },
+                },
+              ],
+            },
+          },
+          {
+            content: {
+              role: 'model',
+              parts: [{text: 'Deploy complete for prod-a.'}],
+            },
+          },
+        ]),
+        tools: [deployTool],
+      });
+      const seqA = new SequentialAgent({
+        name: 'seqA',
+        subAgents: [workerA],
+      });
+      const workerB = new LlmAgent({
+        name: 'workerB',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [{text: 'Sibling B finished.'}],
+            },
+          },
+        ]),
+      });
+      const seqB = new SequentialAgent({
+        name: 'seqB',
+        subAgents: [workerB],
+      });
+      const parRoot = new ParallelAgent({
+        name: 'parRoot',
+        subAgents: [seqA, seqB],
+      });
+
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'nestedParallelConfirmApp',
+        agent: parRoot,
+        sessionService,
+        plugins: [securityPlugin],
+      });
+      const session = await sessionService.createSession({
+        appName: 'nestedParallelConfirmApp',
+        userId: 'user-1',
+      });
+
+      const turn1Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('Run nested parallel deploy'),
+      })) {
+        turn1Events.push(event);
+      }
+
+      const confirmCalls = turn1Events.flatMap(
+        getAskUserConfirmationFunctionCalls,
+      );
+      expect(confirmCalls).toHaveLength(1);
+      const confirmCallId = confirmCalls[0]?.id;
+      expect(confirmCallId).toBeDefined();
+      expect(executed).toEqual([]);
+      expect(evaluate).toHaveBeenCalledOnce();
+
+      const sessionAfterTurn1 = await sessionService.getSession({
+        appName: 'nestedParallelConfirmApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      const gateEvent = sessionAfterTurn1?.events.find((e) =>
+        getAskUserConfirmationFunctionCalls(e).some(
+          (fc) => fc.id === confirmCallId,
+        ),
+      );
+      expect(gateEvent?.author).toBe('workerA');
+      expect(gateEvent?.branch).toBe('parRoot.seqA');
+
+      // Turn 2: Runner.determineAgentForResumption resumes workerA directly
+      // with branch === undefined. SecurityPlugin must derive 'parRoot.seqA'
+      // from workerA's parentAgent chain and honor the user's confirmation.
+      const turn2Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: confirmCallId,
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: {confirmed: true},
+              },
+            },
+          ],
+        },
+      })) {
+        turn2Events.push(event);
+      }
+
+      expect(executed).toEqual(['prod-a']);
+      expect(evaluate).toHaveBeenCalledOnce();
+      expect(
+        turn2Events.flatMap(getAskUserConfirmationFunctionCalls),
+      ).toHaveLength(0);
+      expect(
+        turn2Events.some((e) =>
+          e.content?.parts?.some((p) =>
+            p.text?.includes('Deploy complete for prod-a.'),
+          ),
+        ),
+      ).toBe(true);
+
+      const sessionAfterTurn2 = await sessionService.getSession({
+        appName: 'nestedParallelConfirmApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(sessionAfterTurn2?.state[INTERNAL_SECURITY_STATES_KEY]).toEqual(
+        {},
+      );
+    });
+
+    it('rejects a mismatched parallel branch on branchless resumption when parentAgent is set', async () => {
+      const evaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Confirm action',
+      }));
+      const securityPlugin = new SecurityPlugin({policyEngine: {evaluate}});
+      const guardedTool = new FunctionTool({
+        name: 'deployStep',
+        description: 'Deploys a step.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}) => ({deployed: target}),
+      });
+      const workerA = new LlmAgent({
+        name: 'workerA',
+        model: 'gemini-flash-latest',
+      });
+      const seqA = new SequentialAgent({
+        name: 'seqA',
+        subAgents: [workerA],
+      });
+      new ParallelAgent({
+        name: 'parRoot',
+        subAgents: [seqA],
+      });
+
+      const callId = 'fc-mismatch-parent-chain';
+      const foreignCallEvent = createEvent({
+        invocationId: 'inv-other',
+        author: 'workerA',
+        branch: 'otherPar.workerA',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: callId,
+                name: 'deployStep',
+                args: {target: 'prod-a'},
+              },
+            },
+          ],
+        },
+      });
+      const session = createSession({
+        id: 'parent-chain-mismatch-session',
+        appName: 'parentChainMismatchApp',
+        userId: 'user-1',
+        state: {},
+        events: [foreignCallEvent],
+      });
+      const initialCtx = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-other',
+          session,
+          pluginManager: new PluginManager([]),
+          agent: workerA,
+          branch: 'otherPar.workerA',
+        }),
+        functionCallId: callId,
+      });
+      await securityPlugin.beforeToolCallback({
+        tool: guardedTool,
+        toolArgs: {target: 'prod-a'},
+        toolContext: initialCtx,
+      });
+      session.state[INTERNAL_SECURITY_STATES_KEY] =
+        initialCtx.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY];
+      expect(evaluate).toHaveBeenCalledOnce();
+
+      // Even though 'workerA' appears as a segment in 'otherPar.workerA',
+      // workerA has a parentAgent chain yielding 'parRoot.seqA', so branchless
+      // resumption must NOT fall back to isBranchSegment and must re-evaluate.
+      const resumeCtx = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-resume',
+          session,
+          pluginManager: new PluginManager([]),
+          agent: workerA,
+        }),
+        functionCallId: callId,
+        toolConfirmation: new ToolConfirmation({confirmed: true}),
+      });
+      const resumeResult = await securityPlugin.beforeToolCallback({
+        tool: guardedTool,
+        toolArgs: {target: 'prod-a'},
+        toolContext: resumeCtx,
+      });
+      expect(resumeResult).toEqual({
+        partial:
+          'This tool call needs external confirmation before completion.',
+      });
+      expect(evaluate).toHaveBeenCalledTimes(2);
+    });
+
+    it('pauses without invoking the LLM when a confirmed LongRunningFunctionTool requests credentials and returns undefined', async () => {
+      const authConfig: AuthConfig = {
+        authScheme: {
+          type: AuthSchemeType.API_KEY,
+          in: 'header',
+          name: 'X-Api-Key',
+        },
+        rawAuthCredential: {authType: AuthCredentialTypes.API_KEY},
+        credentialKey: 'lr_confirmed_cred',
+      };
+      const toolCalls: string[] = [];
+      const lrTool = new LongRunningFunctionTool({
+        name: 'startProvisioning',
+        description: 'Starts provisioning after confirmation and auth.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}, toolContext) => {
+          toolCalls.push(target);
+          toolContext?.requestCredential(authConfig);
+          return undefined;
+        },
+      });
+      let llmCalls = 0;
+      const llm = new ScriptedLlm([
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lr-auth',
+                  name: 'startProvisioning',
+                  args: {target: 'prod'},
+                },
+              },
+            ],
+          },
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Unexpected LLM call while waiting for auth'}],
+          },
+        },
+      ]);
+      const originalGenerate = llm.generateContentAsync.bind(llm);
+      vi.spyOn(llm, 'generateContentAsync').mockImplementation(
+        async function* (req) {
+          llmCalls++;
+          yield* originalGenerate(req);
+        },
+      );
+      const agent = new LlmAgent({
+        name: 'lrAuthAgent',
+        model: llm,
+        tools: [lrTool],
+      });
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'lrAuthApp',
+        agent,
+        sessionService,
+        plugins: [
+          new SecurityPlugin({
+            policyEngine: {
+              evaluate: async () => ({
+                outcome: PolicyOutcome.CONFIRM,
+                reason: 'Approve provisioning',
+              }),
+            },
+          }),
+        ],
+      });
+      const session = await sessionService.createSession({
+        appName: 'lrAuthApp',
+        userId: 'user-1',
+      });
+
+      const turn1Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('Provision prod'),
+      })) {
+        turn1Events.push(event);
+      }
+      const confirmCalls = turn1Events.flatMap(
+        getAskUserConfirmationFunctionCalls,
+      );
+      expect(confirmCalls).toHaveLength(1);
+      expect(toolCalls).toEqual([]);
+      expect(llmCalls).toBe(1);
+
+      const turn2Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: confirmCalls[0].id,
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response: {confirmed: true},
+              },
+            },
+          ],
+        },
+      })) {
+        turn2Events.push(event);
+      }
+
+      expect(toolCalls).toEqual(['prod']);
+      expect(
+        turn2Events
+          .flatMap(getFunctionCalls)
+          .some((fc) => fc.name === REQUEST_CREDENTIAL_FUNCTION_CALL_NAME),
+      ).toBe(true);
+      expect(llmCalls).toBe(1);
+    });
+
+    it('isolates branched and unbranched LlmAgent workflow nodes with nodeInfo.path reusing a functionCallId', async () => {
+      const guardedTool = new FunctionTool({
+        name: 'deployStep',
+        description: 'Deploys a target.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}) => ({deployed: target}),
+      });
+      const callId = 'call-shared-wf';
+
+      // 1. Shared branch ('wf.b1'): agentB's LlmAgent node response carrying
+      // nodeInfo.path must NOT prune or settle agentA's CONFIRM/ALLOW entries
+      // or clear agentA's in-flight tracking.
+      const sharedEvaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Approve shared branch step',
+      }));
+      const sharedPlugin = new SecurityPlugin({
+        policyEngine: {evaluate: sharedEvaluate},
+      });
+      const agentA = new LlmAgent({
+        name: 'agentA',
+        model: 'gemini-flash-latest',
+      });
+      const agentB = new LlmAgent({
+        name: 'agentB',
+        model: 'gemini-flash-latest',
+      });
+      const sharedCallA = createEvent({
+        invocationId: 'inv-shared-wf',
+        author: 'agentA',
+        branch: 'wf.b1',
+        nodeInfo: {path: 'wf.agentA'},
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: callId,
+                name: 'deployStep',
+                args: {target: 'prod'},
+              },
+            },
+          ],
+        },
+      });
+      const sharedRespB = createEvent({
+        invocationId: 'inv-shared-wf',
+        author: 'agentB',
+        branch: 'wf.b1',
+        nodeInfo: {path: 'wf.agentB'},
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'deployStep',
+                response: {deployed: 'staging'},
+              },
+            },
+          ],
+        },
+      });
+      const sharedSession = createSession({
+        id: 'sess-shared-llm-nodes',
+        appName: 'wfNodesApp',
+        userId: 'user-1',
+        events: [sharedCallA],
+      });
+      const sharedIcA = new InvocationContext({
+        invocationId: 'inv-shared-wf',
+        agent: agentA,
+        branch: 'wf.b1',
+        session: sharedSession,
+        pluginManager: new PluginManager([]),
+      });
+      const sharedCtxA = new Context({
+        invocationContext: sharedIcA,
+        functionCallId: callId,
+      });
+      expect(
+        await sharedPlugin.beforeToolCallback({
+          tool: guardedTool,
+          toolArgs: {target: 'prod'},
+          toolContext: sharedCtxA,
+        }),
+      ).toEqual({
+        partial:
+          'This tool call needs external confirmation before completion.',
+      });
+      sharedSession.state[INTERNAL_SECURITY_STATES_KEY] =
+        sharedCtxA.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY];
+      sharedSession.events.push(sharedRespB);
+
+      const keyA = namespacedCallKey(callId, 'agentA');
+      const sharedIcB = new InvocationContext({
+        invocationId: 'inv-shared-wf',
+        agent: agentB,
+        branch: 'wf.b1',
+        session: sharedSession,
+        pluginManager: new PluginManager([]),
+      });
+      await sharedPlugin.onEventCallback({
+        invocationContext: sharedIcB,
+        event: sharedRespB,
+      });
+      await sharedPlugin.onEventCallback({
+        invocationContext: sharedIcA,
+        event: sharedRespB,
+      });
+      await sharedPlugin.beforeAgentCallback({
+        agent: agentA,
+        callbackContext: new Context({invocationContext: sharedIcA}),
+      });
+      expect(
+        Object.hasOwn(
+          sharedSession.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          keyA,
+        ),
+      ).toBe(true);
+
+      // Resuming agentA with ToolConfirmation uses agentA's preserved CONFIRM
+      // gate without re-evaluating policy.
+      sharedEvaluate.mockImplementation(async () => ({
+        outcome: PolicyOutcome.DENY,
+        reason: 'Unexpected re-evaluation after foreign LlmAgent node response',
+      }));
+      const confirmCtxA = new Context({
+        invocationContext: sharedIcA,
+        functionCallId: callId,
+        toolConfirmation: new ToolConfirmation({confirmed: true}),
+      });
+      expect(
+        await sharedPlugin.beforeToolCallback({
+          tool: guardedTool,
+          toolArgs: {target: 'prod'},
+          toolContext: confirmCtxA,
+        }),
+      ).toBeUndefined();
+      expect(sharedEvaluate).toHaveBeenCalledOnce();
+
+      // Foreign agentB's nodeInfo.path response must not clear agentA's in-flight
+      // context or prune agentA's settled entry either; agentA's own response does.
+      await sharedPlugin.onEventCallback({
+        invocationContext: sharedIcB,
+        event: sharedRespB,
+      });
+      const inFlightCheckCtx = new Context({
+        invocationContext: sharedIcA,
+        functionCallId: callId,
+        toolConfirmation: new ToolConfirmation({confirmed: true}),
+      });
+      // Because confirmCtxA is still in-flight (afterToolCallback has not run),
+      // another concurrent agentA call with the same callId re-evaluates.
+      await sharedPlugin.beforeToolCallback({
+        tool: guardedTool,
+        toolArgs: {target: 'prod'},
+        toolContext: inFlightCheckCtx,
+      });
+      expect(sharedEvaluate).toHaveBeenCalledTimes(2);
+
+      const sharedRespA = createEvent({
+        invocationId: 'inv-shared-wf',
+        author: 'agentA',
+        branch: 'wf.b1',
+        nodeInfo: {path: 'wf.agentA'},
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'deployStep',
+                response: {deployed: 'prod'},
+              },
+            },
+          ],
+        },
+      });
+      sharedSession.state[INTERNAL_SECURITY_STATES_KEY] =
+        confirmCtxA.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY];
+      sharedSession.events.push(sharedRespA);
+      await sharedPlugin.onEventCallback({
+        invocationContext: sharedIcA,
+        event: sharedRespA,
+      });
+      expect(sharedSession.state[INTERNAL_SECURITY_STATES_KEY]).toEqual({});
+
+      // 2. Unbranched workflow (entryBranch === undefined): agentB's LlmAgent
+      // node response carrying nodeInfo.path must NOT settle or prune agentA's
+      // pending CONFIRM entry when agentA resumes.
+      const unbranchedEvaluate = vi.fn(async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Approve unbranched node step',
+      }));
+      const unbranchedPlugin = new SecurityPlugin({
+        policyEngine: {evaluate: unbranchedEvaluate},
+      });
+      const unbranchedCallA = createEvent({
+        invocationId: 'inv-unbranched-wf',
+        author: 'agentA',
+        nodeInfo: {path: 'wf.agentA'},
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: callId,
+                name: 'deployStep',
+                args: {target: 'prod'},
+              },
+            },
+          ],
+        },
+      });
+      const unbranchedRespB = createEvent({
+        invocationId: 'inv-unbranched-wf',
+        author: 'agentB',
+        nodeInfo: {path: 'wf.agentB'},
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: callId,
+                name: 'deployStep',
+                response: {deployed: 'staging'},
+              },
+            },
+          ],
+        },
+      });
+      const unbranchedSession = createSession({
+        id: 'sess-unbranched-llm-nodes',
+        appName: 'wfNodesApp',
+        userId: 'user-1',
+        events: [unbranchedCallA],
+      });
+      const unbranchedIcA = new InvocationContext({
+        invocationId: 'inv-unbranched-wf',
+        agent: agentA,
+        session: unbranchedSession,
+        pluginManager: new PluginManager([]),
+      });
+      const unbranchedCtxA = new Context({
+        invocationContext: unbranchedIcA,
+        functionCallId: callId,
+      });
+      expect(
+        await unbranchedPlugin.beforeToolCallback({
+          tool: guardedTool,
+          toolArgs: {target: 'prod'},
+          toolContext: unbranchedCtxA,
+        }),
+      ).toEqual({
+        partial:
+          'This tool call needs external confirmation before completion.',
+      });
+      unbranchedSession.state[INTERNAL_SECURITY_STATES_KEY] =
+        unbranchedCtxA.actions.stateDelta[INTERNAL_SECURITY_STATES_KEY];
+      unbranchedSession.events.push(unbranchedRespB);
+
+      await unbranchedPlugin.onEventCallback({
+        invocationContext: unbranchedIcA,
+        event: unbranchedRespB,
+      });
+      await unbranchedPlugin.beforeAgentCallback({
+        agent: agentA,
+        callbackContext: new Context({invocationContext: unbranchedIcA}),
+      });
+      expect(
+        Object.hasOwn(
+          unbranchedSession.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          keyA,
+        ),
+      ).toBe(true);
+
+      unbranchedEvaluate.mockImplementation(async () => ({
+        outcome: PolicyOutcome.DENY,
+        reason: 'Unexpected re-evaluation in unbranched workflow',
+      }));
+      const unbranchedConfirmCtx = new Context({
+        invocationContext: unbranchedIcA,
+        functionCallId: callId,
+        toolConfirmation: new ToolConfirmation({confirmed: true}),
+      });
+      expect(
+        await unbranchedPlugin.beforeToolCallback({
+          tool: guardedTool,
+          toolArgs: {target: 'prod'},
+          toolContext: unbranchedConfirmCtx,
+        }),
+      ).toBeUndefined();
+      expect(unbranchedEvaluate).toHaveBeenCalledOnce();
+    });
+
+    it('preserves pending CONFIRM across real Workflow LlmAgent nodes with nodeInfo.path sharing a functionCallId', async () => {
+      const guardedRuns: string[] = [];
+      const safeRuns: string[] = [];
+      const guardedTool = new FunctionTool({
+        name: 'deployProd',
+        description: 'Deploys production.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}) => {
+          guardedRuns.push(target);
+          return {deployed: target};
+        },
+      });
+      const safeTool = new FunctionTool({
+        name: 'checkHealth',
+        description: 'Checks health.',
+        parameters: z.object({target: z.string()}),
+        execute: ({target}) => {
+          safeRuns.push(target);
+          return {healthy: target};
+        },
+      });
+      const sharedCallId = 'fc-wf-shared';
+      const agentA = new LlmAgent({
+        name: 'agentA',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: sharedCallId,
+                    name: 'deployProd',
+                    args: {target: 'prod'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'Agent A done.'}]}},
+        ]),
+        tools: [guardedTool],
+      });
+      const agentB = new LlmAgent({
+        name: 'agentB',
+        model: new ScriptedLlm([
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: sharedCallId,
+                    name: 'checkHealth',
+                    args: {target: 'staging'},
+                  },
+                },
+              ],
+            },
+          },
+          {content: {role: 'model', parts: [{text: 'Agent B done.'}]}},
+        ]),
+        tools: [safeTool],
+      });
+      const wf = new Workflow({
+        name: 'parallelLlmNodesWf',
+        edges: [
+          ['START', agentA],
+          ['START', agentB],
+        ],
+      });
+
+      const evaluate = vi.fn(async ({tool}) => {
+        if (tool === guardedTool) {
+          return {
+            outcome: PolicyOutcome.CONFIRM,
+            reason: 'Approve production deploy',
+          };
+        }
+        return {outcome: PolicyOutcome.ALLOW};
+      });
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: 'wfLlmNodesApp',
+        agent: wf,
+        sessionService,
+        plugins: [new SecurityPlugin({policyEngine: {evaluate}})],
+      });
+      const session = await sessionService.createSession({
+        appName: 'wfLlmNodesApp',
+        userId: 'user-1',
+      });
+
+      const turn1Events: Event[] = [];
+      for await (const event of runner.runAsync({
+        userId: 'user-1',
+        sessionId: session.id,
+        newMessage: createUserContent('Run both LlmAgent nodes'),
+      })) {
+        turn1Events.push(event);
+      }
+
+      expect(safeRuns).toEqual(['staging']);
+      expect(guardedRuns).toEqual([]);
+      const confirmCalls = turn1Events.flatMap(
+        getAskUserConfirmationFunctionCalls,
+      );
+      expect(confirmCalls).toHaveLength(1);
+      const afterTurn1 = await sessionService.getSession({
+        appName: 'wfLlmNodesApp',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(
+        afterTurn1?.events.some(
+          (e) =>
+            e.author === 'agentB' &&
+            e.nodeInfo?.path === 'parallelLlmNodesWf.agentB' &&
+            getFunctionResponses(e).some((fr) => fr.id === sharedCallId),
+        ),
+      ).toBe(true);
+      expect(
+        Object.hasOwn(
+          afterTurn1?.state[INTERNAL_SECURITY_STATES_KEY] as Record<
+            string,
+            unknown
+          >,
+          namespacedCallKey(sharedCallId, 'agentA'),
+        ),
+      ).toBe(true);
     });
   });
 });

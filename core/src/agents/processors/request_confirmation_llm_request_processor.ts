@@ -7,10 +7,12 @@
 import {FunctionCall} from '@google/genai';
 import {isEqual} from 'lodash-es';
 import {
+  createEvent,
   Event,
   getFunctionCalls,
   getFunctionResponses,
 } from '../../events/event.js';
+import {createEventActions} from '../../events/event_actions.js';
 import {registerTool} from '../../models/llm_request.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {
@@ -23,8 +25,12 @@ import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {Context} from '../context.js';
 import {
-  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  generateAuthEvent,
+  generateRequestConfirmationEvent,
   handleFunctionCallList,
+  hasSettledResponses,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  runResumedToolsWithEventQueue,
 } from '../functions.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
@@ -151,17 +157,68 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
       toolConfirmationDict[id] = entry.confirmation;
     }
 
-    const functionResponseEvent = await handleFunctionCallList({
-      invocationContext,
-      functionCalls: [...resumable.values()].map((entry) => entry.call),
-      toolsDict,
-      beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
-      afterToolCallbacks: agent.canonicalAfterToolCallbacks,
-      filters: new Set(resumable.keys()),
-      toolConfirmationDict,
-    });
+    const resumableCalls = [...resumable.values()].map((entry) => entry.call);
+    const {event: functionResponseEvent, pausedForInput} =
+      yield* runResumedToolsWithEventQueue({
+        invocationContext,
+        calls: resumableCalls,
+        toolsDict,
+        run: () =>
+          handleFunctionCallList({
+            invocationContext,
+            functionCalls: resumableCalls,
+            toolsDict,
+            beforeToolCallbacks: agent.canonicalBeforeToolCallbacks,
+            afterToolCallbacks: agent.canonicalAfterToolCallbacks,
+            filters: new Set(resumable.keys()),
+            toolConfirmationDict,
+          }),
+      });
 
     if (!functionResponseEvent) {
+      if (pausedForInput) {
+        invocationContext.endInvocation = true;
+      }
+      return;
+    }
+
+    const authEvent = generateAuthEvent(
+      invocationContext,
+      functionResponseEvent,
+    );
+    if (authEvent) {
+      invocationContext.endInvocation = true;
+      yield authEvent;
+    }
+
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      branch: invocationContext.branch,
+      content: {
+        role: 'model',
+        parts: resumableCalls.map((call) => ({functionCall: call})),
+      },
+    });
+    const toolConfirmationEvent = generateRequestConfirmationEvent({
+      invocationContext,
+      functionCallEvent,
+      functionResponseEvent,
+    });
+    if (toolConfirmationEvent) {
+      invocationContext.endInvocation = true;
+      if (hasSettledResponses(functionResponseEvent)) {
+        const {requestedToolConfirmations, skipSummarization, ...settled} =
+          functionResponseEvent.actions;
+        functionResponseEvent.actions = createEventActions(settled);
+        toolConfirmationEvent.actions = createEventActions({
+          requestedToolConfirmations,
+          skipSummarization,
+        });
+        stageSessionEvent(invocationContext, functionResponseEvent);
+        yield functionResponseEvent;
+      }
+      yield toolConfirmationEvent;
       return;
     }
 
@@ -176,16 +233,24 @@ export class RequestConfirmationLlmRequestProcessor extends BaseLlmRequestProces
     // through the session service, and `VertexAiSessionService` posts to
     // the remote store unconditionally rather than deduping by event id,
     // so appending here too would write it twice on Agent Engine.
-    const sessionEvents = invocationContext.session.events;
-    const existing = sessionEvents.findIndex(
-      (e) => e.id === functionResponseEvent.id,
-    );
-    if (existing >= 0) {
-      sessionEvents[existing] = functionResponseEvent;
-    } else {
-      sessionEvents.push(functionResponseEvent);
+    if (pausedForInput) {
+      invocationContext.endInvocation = true;
     }
+    stageSessionEvent(invocationContext, functionResponseEvent);
     yield functionResponseEvent;
+  }
+}
+
+function stageSessionEvent(
+  invocationContext: InvocationContext,
+  event: Event,
+): void {
+  const sessionEvents = invocationContext.session.events;
+  const existing = sessionEvents.findIndex((e) => e.id === event.id);
+  if (existing >= 0) {
+    sessionEvents[existing] = event;
+  } else {
+    sessionEvents.push(event);
   }
 }
 
@@ -306,6 +371,9 @@ function collectGateCandidates(
   const candidates: GateCandidate[] = [];
 
   for (const [index, event] of events.entries()) {
+    if (event.partial) {
+      continue;
+    }
     for (const functionCall of getFunctionCalls(event)) {
       const confirmation = functionCall.id
         ? approvals.get(functionCall.id)
@@ -423,7 +491,7 @@ function agentAuthoredCalls(
 ): Map<string, FunctionCall> {
   const calls = new Map<string, FunctionCall>();
   for (const event of events) {
-    if (event.author !== agentName) {
+    if (event.partial || event.author !== agentName) {
       continue;
     }
     for (const functionCall of getFunctionCalls(event)) {
@@ -463,7 +531,7 @@ function dynamicallyRequestedCallIds(
 ): Set<string> {
   const requested = new Set<string>();
   for (const event of events) {
-    if (event.author !== agentName) {
+    if (event.partial || event.author !== agentName) {
       continue;
     }
     for (const functionCallId of Object.keys(
@@ -515,6 +583,7 @@ function hasRespondedAfter(
     .slice(gateIndex + 1)
     .some(
       (event) =>
+        !event.partial &&
         event.author === agentName &&
         getFunctionResponses(event).some(
           (functionResponse) => functionResponse.id === pinnedCallId,
@@ -522,10 +591,10 @@ function hasRespondedAfter(
     );
 }
 
-/** The most recent user-authored event, if the session has one. */
+/** The most recent non-partial user-authored event, if the session has one. */
 function findLatestUserEvent(events: Event[]): Event | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].author === 'user') {
+    if (!events[i].partial && events[i].author === 'user') {
       return events[i];
     }
   }
@@ -584,7 +653,7 @@ function mapPlainTextConfirmation(
   let text = '';
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.author !== 'user') {
+    if (event.partial || event.author !== 'user') {
       continue;
     }
     const parts = event.content?.parts ?? [];
@@ -602,7 +671,7 @@ function mapPlainTextConfirmation(
 
   const answered = new Set<string>();
   for (const event of events) {
-    if (event.author !== 'user') {
+    if (event.partial || event.author !== 'user') {
       continue;
     }
     for (const fr of getFunctionResponses(event)) {
@@ -618,6 +687,9 @@ function mapPlainTextConfirmation(
   let pendingId: string | undefined;
   for (let i = turnIndex - 1; i >= 0; i--) {
     const event = events[i];
+    if (event.partial) {
+      continue;
+    }
     if (event.author === 'user') {
       break; // another user turn between request and reply -> not immediate
     }
