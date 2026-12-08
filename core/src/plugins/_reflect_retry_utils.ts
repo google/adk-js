@@ -26,8 +26,8 @@ export type PerItemFailuresCounter = Map<string, number>;
 /**
  * Response containing tool failure details and retry guidance.
  *
- * Field names use snake_case to match the model-facing reflection payload schema
- * and maintain parity with ADK Python.
+ * Field names use `snake_case` to match the model-facing reflection payload
+ * schema.
  */
 export interface ToolFailureResponse {
   response_type: string;
@@ -61,6 +61,16 @@ export function resolveScopeKey(
 }
 
 /**
+ * Validates that `maxRetries` is a non-negative integer.
+ */
+export function validateMaxRetries(maxRetries: number): number {
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new RangeError('maxRetries must be a non-negative integer.');
+  }
+  return maxRetries;
+}
+
+/**
  * Thread-safe failure counter scoped by invocation or global key.
  */
 export class ScopedFailureTracker {
@@ -71,14 +81,14 @@ export class ScopedFailureTracker {
   private lockPromise: Promise<void> = Promise.resolve();
 
   private async acquireLock(): Promise<() => void> {
-    let release: () => void;
+    let release: () => void = () => {};
     const nextLock = new Promise<void>((resolve) => {
       release = resolve;
     });
     const currentLock = this.lockPromise;
     this.lockPromise = this.lockPromise.then(() => nextLock);
     await currentLock;
-    return release!;
+    return release;
   }
 
   /**
@@ -135,6 +145,20 @@ export class ScopedFailureTracker {
     const release = await this.acquireLock();
     try {
       return this.scopedFailureCounters.get(scopeKey)?.get(itemName) ?? 0;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Atomically drops every failure count recorded under a scope.
+   *
+   * @param scopeKey - The scope identifier to remove.
+   */
+  async clearScope(scopeKey: string): Promise<void> {
+    const release = await this.acquireLock();
+    try {
+      this.scopedFailureCounters.delete(scopeKey);
     } finally {
       release();
     }

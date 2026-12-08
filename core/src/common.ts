@@ -462,7 +462,10 @@ export {
 } from './plugins/reflect_retry_model_plugin.js';
 export {
   ReflectAndRetryToolPlugin,
+  type PerToolFailuresCounter,
   type ReflectAndRetryToolPluginOptions,
+  type ToolReflectionContext,
+  type ToolReflectionGuidanceProvider,
 } from './plugins/reflect_retry_tool_plugin.js';
 export {SaveFilesAsArtifactsPlugin} from './plugins/save_files_as_artifacts_plugin.js';
 export type {SaveFilesAsArtifactsPluginOptions} from './plugins/save_files_as_artifacts_plugin.js';
