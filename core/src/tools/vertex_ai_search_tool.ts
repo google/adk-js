@@ -15,8 +15,14 @@ import {
 import {ToolProcessLlmRequest} from './base_tool.js';
 import {BuiltInTool} from './built_in_tool.js';
 
+/**
+ * Data store specification restricting which stores are searched in an engine.
+ */
 export interface VertexAISearchDataStoreSpec {
+  /** Full resource name of the data store. */
   dataStore?: string;
+  /** Optional AIP-160 filter expression applied to this data store. */
+  filter?: string;
 }
 
 export interface VertexAISearchConfig {

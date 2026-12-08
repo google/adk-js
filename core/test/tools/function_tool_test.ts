@@ -307,6 +307,90 @@ describe('FunctionTool', () => {
         );
       }
     });
+
+    it('validates required, optional, and mixed nested object arguments in runAsync', async () => {
+      const userSchema = z3.object({
+        name: z3.string(),
+        age: z3.number(),
+        email: z3.string().nullable().optional(),
+      });
+      const preferencesSchema = z3.object({
+        theme: z3.string().default('light'),
+        notifications: z3.boolean().default(true),
+      });
+
+      const userTool = new FunctionTool({
+        name: 'processUser',
+        description: 'Processes a nested user object.',
+        parameters: z3.object({user: userSchema}),
+        execute: async ({user}) => ({
+          name: user.name,
+          age: user.age,
+          email: user.email ?? null,
+        }),
+      });
+      expect(
+        await userTool.runAsync({
+          args: {user: {name: 'Grace', age: 32}},
+          toolContext: emptyContext,
+        }),
+      ).toEqual({name: 'Grace', age: 32, email: null});
+
+      const mixedTool = new FunctionTool({
+        name: 'updateUserSettings',
+        description: 'Processes mixed scalar and nested object arguments.',
+        parameters: z3.object({
+          label: z3.string(),
+          user: userSchema,
+          preferences: preferencesSchema.nullable().optional(),
+          count: z3.number().default(5),
+        }),
+        execute: ({label, user, preferences, count}) => ({
+          label,
+          userName: user.name,
+          preferences,
+          count,
+        }),
+      });
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Henry', age: 50},
+            preferences: {},
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Henry',
+        preferences: {theme: 'light', notifications: true},
+        count: 5,
+      });
+
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Charlie', age: 35},
+            preferences: null,
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Charlie',
+        preferences: null,
+        count: 5,
+      });
+
+      await expect(
+        userTool.runAsync({
+          args: {user: 'invalidString'},
+          toolContext: emptyContext,
+        }),
+      ).rejects.toThrow("Error in tool 'processUser':");
+    });
   });
 
   describe('zod v4', () => {
@@ -533,6 +617,90 @@ describe('FunctionTool', () => {
           "Error in tool 'errorTool': Test error",
         );
       }
+    });
+
+    it('validates required, optional, and mixed nested object arguments in runAsync', async () => {
+      const userSchema = z4.object({
+        name: z4.string(),
+        age: z4.number(),
+        email: z4.string().nullable().optional(),
+      });
+      const preferencesSchema = z4.object({
+        theme: z4.string().default('light'),
+        notifications: z4.boolean().default(true),
+      });
+
+      const userTool = new FunctionTool({
+        name: 'processUserV4',
+        description: 'Processes a nested user object.',
+        parameters: z4.object({user: userSchema}),
+        execute: async ({user}) => ({
+          name: user.name,
+          age: user.age,
+          email: user.email ?? null,
+        }),
+      });
+      expect(
+        await userTool.runAsync({
+          args: {user: {name: 'Grace', age: 32}},
+          toolContext: emptyContext,
+        }),
+      ).toEqual({name: 'Grace', age: 32, email: null});
+
+      const mixedTool = new FunctionTool({
+        name: 'updateUserSettingsV4',
+        description: 'Processes mixed scalar and nested object arguments.',
+        parameters: z4.object({
+          label: z4.string(),
+          user: userSchema,
+          preferences: preferencesSchema.nullable().optional(),
+          count: z4.number().default(5),
+        }),
+        execute: ({label, user, preferences, count}) => ({
+          label,
+          userName: user.name,
+          preferences,
+          count,
+        }),
+      });
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Henry', age: 50},
+            preferences: {},
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Henry',
+        preferences: {theme: 'light', notifications: true},
+        count: 5,
+      });
+
+      expect(
+        await mixedTool.runAsync({
+          args: {
+            label: 'profile',
+            user: {name: 'Charlie', age: 35},
+            preferences: null,
+          },
+          toolContext: emptyContext,
+        }),
+      ).toEqual({
+        label: 'profile',
+        userName: 'Charlie',
+        preferences: null,
+        count: 5,
+      });
+
+      await expect(
+        userTool.runAsync({
+          args: {user: 'invalidString'},
+          toolContext: emptyContext,
+        }),
+      ).rejects.toThrow("Error in tool 'processUserV4':");
     });
   });
 

@@ -122,6 +122,12 @@ export function asSafePartForLlm(
   };
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every((item) => typeof item === 'string')
+  );
+}
+
 /**
  * A tool that loads the artifacts and adds them to the session.
  */
@@ -153,9 +159,16 @@ export class LoadArtifactsTool extends BaseTool {
   }
 
   override async runAsync({args}: RunAsyncToolRequest): Promise<unknown> {
-    const artifactNames = (args['artifact_names'] as string[]) || [];
+    const rawArtifactNames =
+      args?.['artifact_names'] === undefined ? [] : args['artifact_names'];
+    if (!isStringArray(rawArtifactNames)) {
+      return {
+        error: "'artifact_names' must be an array of strings.",
+        error_code: 'INVALID_ARGUMENTS',
+      };
+    }
     return {
-      artifact_names: artifactNames,
+      artifact_names: [...rawArtifactNames],
       status:
         'artifact contents temporarily inserted and removed. to access these artifacts, call load_artifacts tool again.',
     };
@@ -224,11 +237,20 @@ export class LoadArtifactsTool extends BaseTool {
         for (const part of content.parts) {
           const functionResponse = part.functionResponse;
           if (functionResponse && functionResponse.name === this.name) {
-            const response =
-              (functionResponse.response as Record<string, unknown>) || {};
-            const artifactNames =
-              (response['artifact_names'] as string[]) || [];
-            for (const name of artifactNames) {
+            const response = functionResponse.response;
+            const rawArtifactNames =
+              response &&
+              Object.hasOwn(response, 'artifact_names') &&
+              response['artifact_names'] !== undefined
+                ? response['artifact_names']
+                : [];
+            if (!isStringArray(rawArtifactNames)) {
+              logger.warn(
+                'Ignoring invalid artifact_names in load_artifacts response.',
+              );
+              continue;
+            }
+            for (const name of rawArtifactNames) {
               if (name && !namesToLoad.includes(name)) {
                 namesToLoad.push(name);
               }

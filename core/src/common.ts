@@ -627,6 +627,12 @@ export {
   GOOGLE_MAPS_GROUNDING,
   GoogleMapsGroundingTool,
 } from './tools/google_maps_grounding_tool.js';
+export {
+  GoogleSearchAgentTool,
+  createGoogleSearchAgent,
+  isGoogleSearchAgentTool,
+} from './tools/google_search_agent_tool.js';
+export type {GoogleSearchAgentToolConfig} from './tools/google_search_agent_tool.js';
 export {GOOGLE_SEARCH, GoogleSearchTool} from './tools/google_search_tool.js';
 export {GoogleTool, isGoogleTool} from './tools/google_tool.js';
 export type {

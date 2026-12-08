@@ -2007,4 +2007,97 @@ describe('AgentTool', () => {
       });
     });
   });
+
+  describe('groundingMetadata propagation', () => {
+    it('does not propagate groundingMetadata to temp state by default', async () => {
+      await runWithRealRunner(async () => {
+        const subAgent = new LlmAgent({
+          name: 'searchSubAgent',
+          description: 'Returns response with grounding metadata.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {role: 'model', parts: [{text: 'grounded reply'}]},
+              groundingMetadata: {webSearchQueries: ['adk query']},
+            },
+          ]),
+        });
+        const tool = new AgentTool({agent: subAgent});
+        expect(tool.propagateGroundingMetadata).toBe(false);
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-no-propagate-grounding',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([]),
+            sessionService,
+          }),
+        });
+
+        const result = await tool.runAsync({
+          args: {request: 'search'},
+          toolContext,
+        });
+
+        expect(result).toBe('grounded reply');
+        expect(
+          toolContext.state.get('temp:_adk_grounding_metadata'),
+        ).toBeUndefined();
+      });
+    });
+
+    it('propagates groundingMetadata from the last content event when propagateGroundingMetadata is true', async () => {
+      await runWithRealRunner(async () => {
+        const metadata = {webSearchQueries: ['adk grounding query']};
+        const subAgent = new LlmAgent({
+          name: 'groundingSubAgent',
+          description: 'Returns response with grounding metadata.',
+          model: new ScriptedResponseLlm([
+            {
+              content: {role: 'model', parts: [{text: 'grounded reply'}]},
+              groundingMetadata: metadata,
+            },
+          ]),
+          afterAgentCallback: async (callbackContext) => {
+            callbackContext.state.set('completed', true);
+            return undefined;
+          },
+        });
+        const tool = new AgentTool({
+          agent: subAgent,
+          propagateGroundingMetadata: true,
+        });
+        expect(tool.propagateGroundingMetadata).toBe(true);
+        const sessionService = new InMemorySessionService();
+        const session = await sessionService.createSession({
+          appName: 'parentApp',
+          userId: 'parentUser',
+        });
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-propagate-grounding',
+            agent: new LlmAgent({name: 'parentAgent'}),
+            session,
+            pluginManager: new PluginManager([]),
+            sessionService,
+          }),
+        });
+
+        const result = await tool.runAsync({
+          args: {request: 'search'},
+          toolContext,
+        });
+
+        expect(result).toBe('grounded reply');
+        expect(toolContext.state.get('temp:_adk_grounding_metadata')).toEqual(
+          metadata,
+        );
+        expect(toolContext.state.get('completed')).toBe(true);
+      });
+    });
+  });
 });
