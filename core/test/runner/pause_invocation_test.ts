@@ -10,7 +10,9 @@ import {
   BaseLlm,
   type BaseLlmConnection,
   createEvent,
+  createLoopAgentState,
   createResumabilityConfig,
+  createSequentialAgentState,
   type Event,
   EXIT_LOOP,
   FunctionTool,
@@ -599,6 +601,257 @@ describe('Runner pause invocation', () => {
           },
         ],
         ['rootAgent', {functionCall: {name: 'longRunningTask', args: {}}}],
+      ]);
+    });
+  });
+
+  describe('resumable checkpoint events on pause', () => {
+    type SimplifiedResumableItem =
+      SimplifiedPart | {agentState: Record<string, unknown>} | 'endOfAgent';
+
+    function simplifyResumableEvents(
+      events: Event[],
+    ): Array<[string | undefined, SimplifiedResumableItem]> {
+      const simplified: Array<[string | undefined, SimplifiedResumableItem]> =
+        [];
+      for (const event of events) {
+        if (event.actions.endOfAgent) {
+          simplified.push([event.author, 'endOfAgent']);
+          continue;
+        }
+        if (event.actions.agentState != null && !event.content?.parts?.length) {
+          simplified.push([
+            event.author,
+            {agentState: event.actions.agentState},
+          ]);
+          continue;
+        }
+        for (const item of simplifyEvents([event])) {
+          simplified.push(item);
+        }
+      }
+      return simplified;
+    }
+
+    it('omits endOfAgent when a single LlmAgent pauses on a long-running call', async () => {
+      const model = new ScriptedLlm([
+        {functionCall: {name: 'longRunningTask', args: {}}},
+      ]);
+      const agent = new LlmAgent({
+        name: 'rootAgent',
+        model,
+        tools: [createLongRunningTaskTool()],
+      });
+
+      await using runner = new InMemoryRunner({app: createResumableApp(agent)});
+      const events = await runWithNewSession(runner);
+
+      expect(simplifyResumableEvents(events)).toEqual([
+        ['rootAgent', {functionCall: {name: 'longRunningTask', args: {}}}],
+      ]);
+    });
+
+    it('records SequentialAgentState before pausing on the first sub-agent', async () => {
+      const agent = new SequentialAgent({
+        name: 'rootAgent',
+        subAgents: [
+          new LlmAgent({
+            name: 'subAgent1',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'longRunningTask', args: {}}},
+            ]),
+            tools: [createLongRunningTaskTool()],
+          }),
+          new LlmAgent({
+            name: 'subAgent2',
+            model: new ScriptedLlm(['unused']),
+          }),
+        ],
+      });
+
+      await using runner = new InMemoryRunner({app: createResumableApp(agent)});
+      const events = await runWithNewSession(runner);
+
+      expect(simplifyResumableEvents(events)).toEqual([
+        [
+          'rootAgent',
+          {
+            agentState: {
+              ...createSequentialAgentState({currentSubAgent: 'subAgent1'}),
+            },
+          },
+        ],
+        ['subAgent1', {functionCall: {name: 'longRunningTask', args: {}}}],
+      ]);
+    });
+
+    it('records endOfAgent for the finished first sub-agent and SequentialAgentState for the paused second sub-agent', async () => {
+      const agent = new SequentialAgent({
+        name: 'rootAgent',
+        subAgents: [
+          new LlmAgent({
+            name: 'subAgent1',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'quickTask', args: {}}},
+              'model response after tool call',
+            ]),
+            tools: [createQuickTaskTool()],
+          }),
+          new LlmAgent({
+            name: 'subAgent2',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'longRunningTask', args: {}}},
+            ]),
+            tools: [createLongRunningTaskTool()],
+          }),
+        ],
+      });
+
+      await using runner = new InMemoryRunner({app: createResumableApp(agent)});
+      const events = await runWithNewSession(runner);
+
+      expect(simplifyResumableEvents(events)).toEqual([
+        [
+          'rootAgent',
+          {
+            agentState: {
+              ...createSequentialAgentState({currentSubAgent: 'subAgent1'}),
+            },
+          },
+        ],
+        ['subAgent1', {functionCall: {name: 'quickTask', args: {}}}],
+        [
+          'subAgent1',
+          {functionResponse: {name: 'quickTask', response: {result: ''}}},
+        ],
+        ['subAgent1', 'model response after tool call'],
+        ['subAgent1', 'endOfAgent'],
+        [
+          'rootAgent',
+          {
+            agentState: {
+              ...createSequentialAgentState({currentSubAgent: 'subAgent2'}),
+            },
+          },
+        ],
+        ['subAgent2', {functionCall: {name: 'longRunningTask', args: {}}}],
+      ]);
+    });
+
+    it('omits endOfAgent on paused branches of a nested ParallelAgent', async () => {
+      const siblingGate = createDeferred();
+      const nestedParallel = new ParallelAgent({
+        name: 'nestedParallelAgent',
+        subAgents: [
+          new LlmAgent({
+            name: 'nestedSubAgent1',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'longRunningTask', args: {}}},
+            ]),
+            tools: [createLongRunningTaskTool()],
+          }),
+          new GatedDelayedAgent('nestedSubAgent2', siblingGate.promise),
+        ],
+      });
+      const rootParallel = new ParallelAgent({
+        name: 'rootAgent',
+        subAgents: [
+          new LlmAgent({
+            name: 'subAgent1',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'longRunningTask', args: {}}},
+            ]),
+            tools: [createLongRunningTaskTool()],
+          }),
+          nestedParallel,
+        ],
+      });
+
+      await using runner = new InMemoryRunner({
+        app: createResumableApp(rootParallel),
+      });
+      const pausedBranches = new Set<string>();
+      const events = await runWithNewSession(runner, 'test', (event) => {
+        if (
+          event.author === 'subAgent1' ||
+          event.author === 'nestedSubAgent1'
+        ) {
+          pausedBranches.add(event.author);
+        }
+        if (pausedBranches.size === 2) {
+          siblingGate.resolve();
+        }
+      });
+
+      const simplified = simplifyResumableEvents(events);
+      expect(simplified).toContainEqual([
+        'subAgent1',
+        {functionCall: {name: 'longRunningTask', args: {}}},
+      ]);
+      expect(simplified).not.toContainEqual(['subAgent1', 'endOfAgent']);
+      expect(simplified).toContainEqual([
+        'nestedSubAgent1',
+        {functionCall: {name: 'longRunningTask', args: {}}},
+      ]);
+      expect(simplified).not.toContainEqual(['nestedSubAgent1', 'endOfAgent']);
+      expect(simplified).not.toContainEqual(['rootAgent', 'endOfAgent']);
+    });
+
+    it('records LoopAgentState checkpoints and finished sub-agent endOfAgent before pausing', async () => {
+      const agent = new LoopAgent({
+        name: 'rootAgent',
+        subAgents: [
+          new LlmAgent({
+            name: 'subAgent1',
+            model: new ScriptedLlm(['sub agent 1 response']),
+          }),
+          new LlmAgent({
+            name: 'subAgent2',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'longRunningTask', args: {}}},
+            ]),
+            tools: [createLongRunningTaskTool()],
+          }),
+          new LlmAgent({
+            name: 'subAgent3',
+            model: new ScriptedLlm([
+              {functionCall: {name: 'exit_loop', args: {}}},
+            ]),
+            tools: [EXIT_LOOP],
+          }),
+        ],
+        maxIterations: 2,
+      });
+
+      await using runner = new InMemoryRunner({app: createResumableApp(agent)});
+      const events = await runWithNewSession(runner);
+
+      expect(simplifyResumableEvents(events)).toEqual([
+        [
+          'rootAgent',
+          {
+            agentState: {
+              ...createLoopAgentState({
+                currentSubAgent: 'subAgent1',
+                timesLooped: 0,
+              }),
+            },
+          },
+        ],
+        ['subAgent1', 'sub agent 1 response'],
+        ['subAgent1', 'endOfAgent'],
+        [
+          'rootAgent',
+          {
+            agentState: {
+              ...createLoopAgentState({
+                currentSubAgent: 'subAgent2',
+                timesLooped: 0,
+              }),
+            },
+          },
+        ],
+        ['subAgent2', {functionCall: {name: 'longRunningTask', args: {}}}],
       ]);
     });
   });

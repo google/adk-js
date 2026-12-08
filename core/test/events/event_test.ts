@@ -22,6 +22,7 @@ import {describe, expect, it} from 'vitest';
 import {
   createNewEventId,
   generateClientFunctionCallId,
+  isContentlessUserEvent,
   populateClientFunctionCallId,
   transformToCamelCaseEvent,
   transformToSnakeCaseEvent,
@@ -568,6 +569,43 @@ describe('Event Utils', () => {
         lastName: 'Lovelace',
         nested_items: [{item_id: 7}],
       });
+    });
+  });
+
+  describe('isContentlessUserEvent', () => {
+    it('returns true only for user events with no content parts', () => {
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'user',
+            actions: createEventActions({stateDelta: {step: 1}}),
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'user',
+            content: {role: 'user', parts: []},
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'hello'}]},
+          }),
+        ),
+      ).toBe(false);
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'rootAgent',
+            actions: createEventActions({endOfAgent: true}),
+          }),
+        ),
+      ).toBe(false);
     });
   });
 });

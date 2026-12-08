@@ -9,6 +9,7 @@ import {
   BaseLlm,
   type BaseLlmConnection,
   createResumabilityConfig,
+  createSequentialAgentState,
   type Event,
   FunctionTool,
   getFunctionCalls,
@@ -17,6 +18,7 @@ import {
   type LlmRequest,
   type LlmResponse,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  SequentialAgent,
 } from '@google/adk';
 import type {Content, Part} from '@google/genai';
 import {describe, expect, it} from 'vitest';
@@ -346,5 +348,284 @@ describe('Runner tool confirmation', () => {
         }),
       },
     });
+  });
+
+  it('resumes a single-agent resumable App after requestConfirmation with the same invocationId and emits endOfAgent', async () => {
+    const confirmationTool = new FunctionTool({
+      name: 'requestConfirmationAction',
+      description: 'Requests confirmation before returning its status.',
+      execute: (_input, toolContext) => {
+        if (!toolContext?.toolConfirmation) {
+          toolContext?.requestConfirmation({
+            hint: 'test hint for requestConfirmation',
+          });
+          return {error: 'test error for requestConfirmation'};
+        }
+        return {
+          result: `confirmed=${toolContext.toolConfirmation.confirmed}`,
+        };
+      },
+    });
+    const model = new ScriptedLlm([
+      {functionCall: {name: confirmationTool.name, args: {}}},
+      'test llm response after tool call',
+    ]);
+    const agent = new LlmAgent({
+      name: 'rootAgent',
+      model,
+      tools: [confirmationTool],
+    });
+    const app = new App({
+      name: 'resumableSingleAgentApp',
+      rootAgent: agent,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    await using runner = new InMemoryRunner({app});
+    const session = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+    });
+
+    const pausedEvents = await runTurn(runner, session.id, {
+      role: 'user',
+      parts: [{text: 'test user query'}],
+    });
+
+    expect(model.callCount).toBe(1);
+    expect(pausedEvents).toHaveLength(2);
+    const confirmationCall = getFunctionCalls(pausedEvents[1])[0];
+    const invocationId = pausedEvents[1]?.invocationId;
+    expect(typeof invocationId).toBe('string');
+
+    const resumedEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      invocationId,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      resumedEvents.push(event);
+    }
+
+    expect(model.callCount).toBe(2);
+    expect(resumedEvents).toHaveLength(3);
+    for (const event of resumedEvents) {
+      expect(event.invocationId).toBe(invocationId);
+    }
+    expect(resumedEvents[0]?.author).toBe(agent.name);
+    expect(resumedEvents[0]?.content?.parts).toEqual([
+      {
+        functionResponse: {
+          id: pausedEvents[0]?.content?.parts?.[0]?.functionCall?.id,
+          name: confirmationTool.name,
+          response: {result: 'confirmed=true'},
+        },
+      },
+    ]);
+    expect(resumedEvents[1]?.author).toBe(agent.name);
+    expect(resumedEvents[1]?.content?.parts).toEqual([
+      {text: 'test llm response after tool call'},
+    ]);
+    expect(resumedEvents[2]?.author).toBe(agent.name);
+    expect(resumedEvents[2]?.actions.endOfAgent).toBe(true);
+  });
+
+  it('pauses and resumes a SequentialAgent inside a resumable App across tool confirmation', async () => {
+    const confirmationTool = new FunctionTool({
+      name: 'requestConfirmationAction',
+      description: 'Requests confirmation before returning its status.',
+      execute: (_input, toolContext) => {
+        if (!toolContext?.toolConfirmation) {
+          toolContext?.requestConfirmation({
+            hint: 'test hint for requestConfirmation',
+          });
+          return {error: 'test error for requestConfirmation'};
+        }
+        return {
+          result: `confirmed=${toolContext.toolConfirmation.confirmed}`,
+        };
+      },
+    });
+    const firstModel = new ScriptedLlm([
+      {functionCall: {name: confirmationTool.name, args: {}}},
+      'test llm response after tool call',
+    ]);
+    const secondModel = new ScriptedLlm([
+      'test llm response from second agent',
+    ]);
+    const subAgent1 = new LlmAgent({
+      name: 'agent1',
+      model: firstModel,
+      tools: [confirmationTool],
+    });
+    const subAgent2 = new LlmAgent({
+      name: 'agent2',
+      model: secondModel,
+      tools: [],
+    });
+    const rootAgent = new SequentialAgent({
+      name: 'rootAgent',
+      subAgents: [subAgent1, subAgent2],
+    });
+    const app = new App({
+      name: 'resumableSequentialApp',
+      rootAgent,
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    await using runner = new InMemoryRunner({app});
+    const session = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+    });
+
+    const pausedEvents = await runTurn(runner, session.id, {
+      role: 'user',
+      parts: [{text: 'test user query'}],
+    });
+
+    expect(firstModel.callCount).toBe(1);
+    expect(secondModel.callCount).toBe(0);
+    expect(pausedEvents).toHaveLength(3);
+    expect(pausedEvents[0]?.author).toBe(rootAgent.name);
+    expect(pausedEvents[0]?.actions.agentState).toEqual({
+      ...createSequentialAgentState({currentSubAgent: subAgent1.name}),
+    });
+    expect(pausedEvents[1]?.author).toBe(subAgent1.name);
+    expect(pausedEvents[2]?.author).toBe(subAgent1.name);
+
+    const confirmationCall = getFunctionCalls(pausedEvents[2])[0];
+    const invocationId = pausedEvents[2]?.invocationId;
+    expect(typeof invocationId).toBe('string');
+
+    const resumedEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      invocationId,
+      newMessage: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: confirmationCall?.id,
+              name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    })) {
+      resumedEvents.push(event);
+    }
+
+    expect(firstModel.callCount).toBe(2);
+    expect(secondModel.callCount).toBe(1);
+    expect(resumedEvents).toHaveLength(7);
+    for (const event of resumedEvents) {
+      expect(event.invocationId).toBe(invocationId);
+    }
+    expect(resumedEvents[0]?.author).toBe(subAgent1.name);
+    expect(resumedEvents[0]?.content?.parts).toEqual([
+      {
+        functionResponse: {
+          id: pausedEvents[1]?.content?.parts?.[0]?.functionCall?.id,
+          name: confirmationTool.name,
+          response: {result: 'confirmed=true'},
+        },
+      },
+    ]);
+    expect(resumedEvents[1]?.author).toBe(subAgent1.name);
+    expect(resumedEvents[1]?.content?.parts).toEqual([
+      {text: 'test llm response after tool call'},
+    ]);
+    expect(resumedEvents[2]?.author).toBe(subAgent1.name);
+    expect(resumedEvents[2]?.actions.endOfAgent).toBe(true);
+    expect(resumedEvents[3]?.author).toBe(rootAgent.name);
+    expect(resumedEvents[3]?.actions.agentState).toEqual({
+      ...createSequentialAgentState({currentSubAgent: subAgent2.name}),
+    });
+    expect(resumedEvents[4]?.author).toBe(subAgent2.name);
+    expect(resumedEvents[4]?.content?.parts).toEqual([
+      {text: 'test llm response from second agent'},
+    ]);
+    expect(resumedEvents[5]?.author).toBe(subAgent2.name);
+    expect(resumedEvents[5]?.actions.endOfAgent).toBe(true);
+    expect(resumedEvents[6]?.author).toBe(rootAgent.name);
+    expect(resumedEvents[6]?.actions.endOfAgent).toBe(true);
+  });
+
+  it('preserves the original invocationId on a non-resumable tool confirmation resume via functionResponse inference', async () => {
+    const confirmationTool = new FunctionTool({
+      name: 'requestConfirmationAction',
+      description: 'Requests confirmation before returning its status.',
+      execute: (_input, toolContext) => {
+        if (!toolContext?.toolConfirmation) {
+          toolContext?.requestConfirmation({
+            hint: 'test hint for requestConfirmation',
+          });
+          return {error: 'test error for requestConfirmation'};
+        }
+        return {
+          result: `confirmed=${toolContext.toolConfirmation.confirmed}`,
+        };
+      },
+    });
+    const model = new ScriptedLlm([
+      {functionCall: {name: confirmationTool.name, args: {}}},
+      'test llm response after final tool call',
+    ]);
+    const agent = new LlmAgent({
+      name: 'rootAgent',
+      model,
+      tools: [confirmationTool],
+    });
+
+    await using runner = new InMemoryRunner({agent});
+    const session = await runner.sessionService.createSession({
+      appName: runner.appName,
+      userId: TEST_USER_ID,
+    });
+
+    const firstTurnEvents = await runTurn(runner, session.id, {
+      role: 'user',
+      parts: [{text: 'test user query'}],
+    });
+    const confirmationCall = getFunctionCalls(firstTurnEvents[1])[0];
+    const originalInvocationId = firstTurnEvents[1]?.invocationId;
+    expect(typeof originalInvocationId).toBe('string');
+
+    const resumedEvents = await runTurn(runner, session.id, {
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            id: confirmationCall?.id,
+            name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+            response: {confirmed: true},
+          },
+        },
+      ],
+    });
+
+    expect(resumedEvents).toHaveLength(2);
+    for (const event of resumedEvents) {
+      expect(event.invocationId).toBe(originalInvocationId);
+    }
+    expect(resumedEvents[1]?.content?.parts).toEqual([
+      {text: 'test llm response after final tool call'},
+    ]);
   });
 });

@@ -48,6 +48,7 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  isContentlessUserEvent,
   isEvent,
   isFinalResponse,
   populateClientFunctionCallId,
@@ -307,6 +308,9 @@ function getUnexecutedAgentFunctionCallEvent(
     }
 
     if (event.author === 'user') {
+      if (isContentlessUserEvent(event)) {
+        continue;
+      }
       const responses = getFunctionResponses(event);
       if (responses.length === 0) {
         return undefined;
@@ -2969,12 +2973,25 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return undefined;
     }
 
-    const lastEvent = events[events.length - 1];
+    let lastEvent: Event | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (!isContentlessUserEvent(events[i])) {
+        lastEvent = events[i];
+        break;
+      }
+    }
+    if (!lastEvent) {
+      return undefined;
+    }
+
     if (lastEvent.author === this.name) {
       return this.getTransferToAgentOrNone(context, lastEvent, this.name);
     }
 
-    if (lastEvent.author === 'user') {
+    if (
+      lastEvent.author === 'user' &&
+      getFunctionResponses(lastEvent).length > 0
+    ) {
       const functionCallEvent = findMatchingFunctionCall(
         context.getEvents({currentInvocation: true}),
         lastEvent,

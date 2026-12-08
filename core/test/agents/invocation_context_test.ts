@@ -1507,5 +1507,28 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
         }),
       ),
     ).toBe(false);
+
+    // Content-less stateDelta-only user events do not count as user replies in
+    // getTrailingCallPauseState and do not mask a preceding plain-text denial.
+    const stateDeltaOnlyUserEvent = createEvent({
+      id: 'evt-user-state-delta-only',
+      invocationId: 'inv-trail',
+      author: 'user',
+      actions: createEventActions({stateDelta: {note: 'metadata'}}),
+    });
+    expect(
+      getTrailingCallPauseState(makeCtx([lroCall, stateDeltaOnlyUserEvent])),
+    ).toEqual({isPaused: true, hasUserEventAfterCall: false});
+    expect(
+      getTrailingCallPauseState(
+        makeCtx([
+          origLroCall,
+          gateCall,
+          userPlainNo,
+          stateDeltaOnlyUserEvent,
+          agentRejectionResponse,
+        ]),
+      ),
+    ).toEqual({isPaused: false, hasUserEventAfterCall: true});
   });
 });

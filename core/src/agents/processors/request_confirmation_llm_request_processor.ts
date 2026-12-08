@@ -10,6 +10,7 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  isContentlessUserEvent,
 } from '../../events/event.js';
 import {registerTool} from '../../models/llm_request.js';
 import {BaseTool} from '../../tools/base_tool.js';
@@ -515,11 +516,12 @@ function hasRespondedAfter(
     );
 }
 
-/** The most recent user-authored event, if the session has one. */
+/** The most recent user-authored event that has content parts, if the session has one. */
 function findLatestUserEvent(events: Event[]): Event | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].author === 'user') {
-      return events[i];
+    const event = events[i];
+    if (event.author === 'user' && !isContentlessUserEvent(event)) {
+      return event;
     }
   }
   return undefined;
@@ -564,7 +566,7 @@ function mapPlainTextConfirmation(
   let text = '';
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.author !== 'user') {
+    if (event.author !== 'user' || isContentlessUserEvent(event)) {
       continue;
     }
     const parts = event.content?.parts ?? [];
@@ -598,7 +600,7 @@ function mapPlainTextConfirmation(
   let pendingId: string | undefined;
   for (let i = turnIndex - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.author === 'user') {
+    if (event.author === 'user' && !isContentlessUserEvent(event)) {
       break; // another user turn between request and reply -> not immediate
     }
     if (event.author !== agentName) {

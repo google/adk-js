@@ -17,6 +17,7 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  isContentlessUserEvent,
 } from '../events/event.js';
 import {BaseMemoryService} from '../memory/base_memory_service.js';
 import {PluginManager} from '../plugins/plugin_manager.js';
@@ -1118,6 +1119,9 @@ export function getTrailingCallPauseState(
       continue;
     }
     if (event.author === 'user') {
+      if (isContentlessUserEvent(event)) {
+        continue;
+      }
       hasUserEventLater = true;
       nearestUserEvent = event;
       for (const fr of getFunctionResponses(event)) {
