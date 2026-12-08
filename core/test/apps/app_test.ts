@@ -12,7 +12,17 @@ import {
 } from '../../src/agents/context_cache_config.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {App, isApp, validateAppName} from '../../src/apps/app.js';
+import {
+  BaseEventsSummarizer,
+  isBaseEventsSummarizer,
+} from '../../src/apps/base_events_summarizer.js';
+import {
+  createEventsCompactionConfig,
+  type EventsCompactionConfig,
+} from '../../src/apps/events_compaction_config.js';
 import {createResumabilityConfig} from '../../src/apps/resumability_config.js';
+import type {CompactedEvent} from '../../src/events/compacted_event.js';
+import type {Event} from '../../src/events/event.js';
 import {BasePlugin} from '../../src/plugins/base_plugin.js';
 import {node} from '../../src/workflow/node.js';
 import {Workflow} from '../../src/workflow/workflow.js';
@@ -28,6 +38,14 @@ class DummyAgent extends BaseAgent {
 class DummyPlugin extends BasePlugin {
   constructor(name = 'dummy_plugin') {
     super(name);
+  }
+}
+
+class DummyEventsSummarizer extends BaseEventsSummarizer {
+  override async maybeSummarizeEvents(
+    _events: readonly Event[],
+  ): Promise<CompactedEvent | undefined> {
+    return undefined;
   }
 }
 
@@ -282,5 +300,127 @@ describe('App', () => {
           contextCacheConfig: config,
         }),
     ).toThrow(RangeError);
+  });
+
+  it('defaults eventsCompactionConfig to undefined when omitted or explicitly undefined', () => {
+    const rootAgent = new DummyAgent('root');
+    const omittedApp = new App({name: 'noCompactionApp', rootAgent});
+    const explicitUndefinedApp = new App({
+      name: 'explicitUndefinedCompactionApp',
+      rootAgent,
+      eventsCompactionConfig: undefined,
+    });
+
+    expect(omittedApp.eventsCompactionConfig).toBeUndefined();
+    expect(explicitUndefinedApp.eventsCompactionConfig).toBeUndefined();
+  });
+
+  it('normalizes, freezes, and reuses eventsCompactionConfig instances', () => {
+    const rootAgent = new DummyAgent('root');
+    const summarizer = new DummyEventsSummarizer();
+    const compactionConfig = createEventsCompactionConfig({
+      summarizer,
+      compactionInterval: 3,
+      overlapSize: 1,
+    });
+
+    const appFromNormalized = new App({
+      name: 'normalizedCompactionApp',
+      rootAgent,
+      eventsCompactionConfig: compactionConfig,
+    });
+    const appFromRaw = new App({
+      name: 'rawCompactionApp',
+      rootAgent,
+      eventsCompactionConfig: {
+        compactionInterval: 4,
+        overlapSize: 0,
+      },
+    });
+
+    expect(isBaseEventsSummarizer(summarizer)).toBe(true);
+    expect(appFromNormalized.eventsCompactionConfig).toBe(compactionConfig);
+    expect(Object.isFrozen(appFromNormalized.eventsCompactionConfig)).toBe(
+      true,
+    );
+    expect(appFromRaw.eventsCompactionConfig).toEqual({
+      compactionInterval: 4,
+      overlapSize: 0,
+    });
+    expect(Object.isFrozen(appFromRaw.eventsCompactionConfig)).toBe(true);
+  });
+
+  it.each<{label: string; config: EventsCompactionConfig}>([
+    {
+      label: 'zero compactionInterval',
+      config: {compactionInterval: 0, overlapSize: 0},
+    },
+    {
+      label: 'negative compactionInterval',
+      config: {compactionInterval: -1, overlapSize: 0},
+    },
+    {
+      label: 'fractional compactionInterval',
+      config: {compactionInterval: 1.5, overlapSize: 0},
+    },
+    {
+      label: 'NaN compactionInterval',
+      config: {compactionInterval: Number.NaN, overlapSize: 0},
+    },
+    {
+      label: 'Infinity compactionInterval',
+      config: {compactionInterval: Number.POSITIVE_INFINITY, overlapSize: 0},
+    },
+    {
+      label: 'negative overlapSize',
+      config: {compactionInterval: 1, overlapSize: -1},
+    },
+    {
+      label: 'fractional overlapSize',
+      config: {compactionInterval: 1, overlapSize: 1.5},
+    },
+    {
+      label: 'NaN overlapSize',
+      config: {compactionInterval: 1, overlapSize: Number.NaN},
+    },
+    {
+      label: 'Infinity overlapSize',
+      config: {compactionInterval: 1, overlapSize: Number.POSITIVE_INFINITY},
+    },
+  ])('throws RangeError when eventsCompactionConfig has $label', ({config}) => {
+    const rootAgent = new DummyAgent('root');
+
+    expect(
+      () =>
+        new App({
+          name: 'invalidCompactionBoundsApp',
+          rootAgent,
+          eventsCompactionConfig: config,
+        }),
+    ).toThrow(RangeError);
+  });
+
+  it('rejects non-plain-object, unknown-key, and invalid-summarizer eventsCompactionConfig values', () => {
+    const callCreate = (value: unknown) =>
+      Reflect.apply(createEventsCompactionConfig, undefined, [value]);
+
+    expect(() => callCreate(null)).toThrow(TypeError);
+    expect(() => callCreate([])).toThrow(TypeError);
+    expect(() => callCreate('invalid')).toThrow(TypeError);
+    expect(() => callCreate(new Date())).toThrow(TypeError);
+    expect(() =>
+      callCreate({
+        compactionInterval: 2,
+        overlapSize: 1,
+        unknownOption: true,
+      }),
+    ).toThrow(/Unknown EventsCompactionConfig option 'unknownOption'/);
+    expect(() =>
+      callCreate({
+        compactionInterval: 2,
+        overlapSize: 1,
+        summarizer: {maybeSummarizeEvents: async () => undefined},
+      }),
+    ).toThrow(TypeError);
   });
 });

@@ -6,6 +6,10 @@
 
 import type {Blob, Content} from '@google/genai';
 
+import {
+  createEventsCompactionConfig,
+  type EventsCompactionConfig,
+} from '../apps/events_compaction_config.js';
 import type {ResumabilityConfig} from '../apps/resumability_config.js';
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
@@ -160,6 +164,11 @@ export interface InvocationContextParams {
    * Resumability configuration applied to all agents under this invocation.
    */
   resumabilityConfig?: ResumabilityConfig;
+  /**
+   * Sliding-window event compaction configuration applied after this
+   * invocation completes.
+   */
+  eventsCompactionConfig?: EventsCompactionConfig;
 }
 
 /**
@@ -450,6 +459,12 @@ export class InvocationContext {
   readonly resumabilityConfig?: ResumabilityConfig;
 
   /**
+   * Sliding-window event compaction configuration applied after this
+   * invocation completes. Plugins may override this in `beforeRunCallback`.
+   */
+  eventsCompactionConfig?: EventsCompactionConfig;
+
+  /**
    * @param params The parameters for creating an invocation context.
    */
   constructor(params: InvocationContextParams) {
@@ -487,6 +502,10 @@ export class InvocationContext {
     this.agentStates = params.agentStates ?? {};
     this.endOfAgents = params.endOfAgents ?? {};
     this.resumabilityConfig = params.resumabilityConfig;
+    this.eventsCompactionConfig =
+      params.eventsCompactionConfig !== undefined
+        ? createEventsCompactionConfig(params.eventsCompactionConfig)
+        : undefined;
     // Inherit the parent invocation's cost manager when one is available.
 
     // Child contexts created for sub-agents, agent transfers and loop
