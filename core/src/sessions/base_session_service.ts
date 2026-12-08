@@ -173,10 +173,26 @@ export abstract class BaseSessionService {
 
     // Apply the delta before trimming its temp: keys, so they stay in the
     // in-memory session for the rest of the invocation, as in adk-python
-    this.updateSessionState({session, event});
+    this.applyTempState({session, event});
     event = trimTempDeltaState(event);
-    upsertSessionEvent(session, event);
+    return this.commitEventToSession({session, event});
+  }
 
+  /**
+   * Applies temporary (`temp:`) state delta entries to the in-memory session
+   * state.
+   */
+  protected applyTempState(request: AppendEventRequest): void {
+    this.applyStateEntries(request, (key) => key.startsWith(State.TEMP_PREFIX));
+  }
+
+  /**
+   * Applies remaining state delta entries and upserts the event on the
+   * in-memory session.
+   */
+  protected commitEventToSession({session, event}: AppendEventRequest): Event {
+    this.updateSessionState({session, event});
+    upsertSessionEvent(session, event);
     return event;
   }
 
@@ -185,11 +201,21 @@ export abstract class BaseSessionService {
    *
    * @param request The request to update the session state.
    */
-  private updateSessionState({session, event}: AppendEventRequest): void {
+  private updateSessionState(request: AppendEventRequest): void {
+    this.applyStateEntries(request);
+  }
+
+  private applyStateEntries(
+    {session, event}: AppendEventRequest,
+    predicate?: (key: string) => boolean,
+  ): void {
     if (!event.actions || !event.actions.stateDelta) {
       return;
     }
     for (const [key, value] of Object.entries(event.actions.stateDelta)) {
+      if (predicate && !predicate(key)) {
+        continue;
+      }
       // Commits lag the writes they carry, and events arrive here in the order
       // they were streamed rather than the order their writes happened.
       // Applying an entry that a newer write already superseded would roll the
