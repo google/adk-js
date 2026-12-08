@@ -7,6 +7,9 @@
 import {
   type GoogleAuthClient,
   type GoogleCredentials,
+  InputValidationError,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
   isGoogleAuthClient,
   logger,
 } from '@google/adk';
@@ -999,10 +1002,28 @@ export class SpannerClient {
 
   private readonly sdkLoader: () => Promise<unknown>;
 
+  /**
+   * Creates a {@link SpannerClient} configured with the given project,
+   * credentials, user agent, and metrics settings.
+   *
+   * @throws {InputValidationError} If a supplied `options.projectId` is not a
+   *     string or if the resolved project ID fails
+   *     {@link assertSafeGcpProjectId}.
+   */
   constructor(options: GetSpannerClientOptions = {}) {
-    this.projectId =
+    if (
+      options.projectId !== undefined &&
+      typeof options.projectId !== 'string'
+    ) {
+      assertSafeGcpProjectId(options.projectId, 'projectId');
+    }
+    const resolvedProjectId =
       nonEmptyString(options.projectId) ??
       nonEmptyString(process.env['GOOGLE_CLOUD_PROJECT']);
+    this.projectId =
+      resolvedProjectId !== undefined
+        ? assertSafeGcpProjectId(resolvedProjectId, 'projectId')
+        : undefined;
     this.credentials = options.credentials;
     this.userAgent = buildUserAgent(options.userAgent);
     this.disableBuiltInMetrics = options.disableBuiltInMetrics ?? true;
@@ -1014,18 +1035,28 @@ export class SpannerClient {
   /**
    * Opens a Spanner client and database handle, passes a
    * {@link SpannerDatabaseContext} to `fn`, and closes both handles in `finally`.
+   *
+   * @throws {InputValidationError} If `target` is not an object or if
+   *     `target.instanceId` or `target.databaseId` fails
+   *     {@link assertSafeGcpResourceId}.
    */
   async withDatabase<T>(
     target: SpannerDatabaseTarget,
     fn: (database: SpannerDatabaseContext) => Promise<T>,
   ): Promise<T> {
+    if (typeof target !== 'object' || target === null) {
+      throw new InputValidationError('target must be an object.');
+    }
+    const instanceId = assertSafeGcpResourceId(target.instanceId, 'instanceId');
+    const databaseId = assertSafeGcpResourceId(target.databaseId, 'databaseId');
+
     let sdkClient: SpannerSdkClient | undefined;
     let sdkDatabase: SpannerSdkDatabase | undefined;
     try {
       const created = await this.createSdkClient();
       sdkClient = created.sdkClient;
-      const sdkInstance = sdkClient.instance(target.instanceId);
-      sdkDatabase = sdkInstance.database(target.databaseId);
+      const sdkInstance = sdkClient.instance(instanceId);
+      sdkDatabase = sdkInstance.database(databaseId);
       const dbContext = this.createDatabaseContext(
         sdkDatabase,
         created.floatWrappers,
@@ -1038,6 +1069,10 @@ export class SpannerClient {
 
   /**
    * Returns the SQL dialect of the target Spanner database.
+   *
+   * @throws {InputValidationError} If `target` is not an object or if
+   *     `target.instanceId` or `target.databaseId` fails
+   *     {@link assertSafeGcpResourceId}.
    */
   async getDatabaseDialect(
     target: SpannerDatabaseTarget,
@@ -1050,6 +1085,9 @@ export class SpannerClient {
   /**
    * Executes a single-use read-only SQL query against the target Spanner
    * database and returns normalized positional rows.
+   *
+   * @throws {InputValidationError} If `options.instanceId` or
+   *     `options.databaseId` fails {@link assertSafeGcpResourceId}.
    */
   async runReadOnlyQuery(
     options: SpannerDatabaseQueryOptions,
@@ -1210,6 +1248,10 @@ export class SpannerClient {
 /**
  * Creates a {@link SpannerClient} configured with the given project,
  * credentials, user agent, and metrics settings.
+ *
+ * @throws {InputValidationError} If a supplied `options.projectId` is not a
+ *     string or if the resolved project ID fails
+ *     {@link assertSafeGcpProjectId}.
  */
 export function getSpannerClient(
   options: GetSpannerClientOptions = {},

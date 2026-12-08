@@ -213,6 +213,8 @@ function setupFakeSearchSdk(options: FakeSearchSdkOptions = {}) {
     },
   };
 
+  const sdkLoaderSpy = vi.fn(async () => fakeModule);
+
   const withDatabaseSpy = vi
     .spyOn(SpannerClient.prototype, 'withDatabase')
     .mockImplementation(function (this: SpannerClient, target, fn) {
@@ -223,7 +225,7 @@ function setupFakeSearchSdk(options: FakeSearchSdkOptions = {}) {
           credentials: this.credentials,
           userAgent: this.userAgent,
         },
-        async () => fakeModule,
+        sdkLoaderSpy,
       );
       return realWithDatabase.call(clientWithFakeSdk, target, fn);
     });
@@ -231,6 +233,7 @@ function setupFakeSearchSdk(options: FakeSearchSdkOptions = {}) {
   return {
     capturedProjectIds,
     capturedRequests,
+    sdkLoaderSpy,
     withDatabaseSpy,
     getSnapshotSpy,
     endSnapshotSpy,
@@ -1950,4 +1953,50 @@ describe('similaritySearch and Spanner search helpers', () => {
       error_details: 'Failed to embed content: non-cancel embed failure',
     });
   });
+
+  it.each([
+    {
+      override: {project_id: '../proj'},
+      expectedError: 'Invalid projectId',
+      expectWithDatabase: false,
+    },
+    {
+      override: {instance_id: 'bad.instance'},
+      expectedError: 'Invalid instanceId',
+      expectWithDatabase: true,
+    },
+    {
+      override: {database_id: 'db/sub'},
+      expectedError: 'Invalid databaseId',
+      expectWithDatabase: true,
+    },
+  ])(
+    'wraps SpannerClient $expectedError validation error into ERROR without loading SDK or embedding',
+    async ({override, expectedError, expectWithDatabase}) => {
+      const {withDatabaseSpy, sdkLoaderSpy, closeClientSpy} =
+        setupFakeSearchSdk();
+
+      const result = await similaritySearch({
+        ...baseIds,
+        ...override,
+        query: 'test',
+        embedding_column_to_search: 'emb',
+        columns: ['col1'],
+        embedding_options: {
+          vertex_ai_embedding_model_name: 'text-embedding-005',
+        },
+        credentials: mockCredentials,
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining(expectedError),
+      });
+      expect(withDatabaseSpy).toHaveBeenCalledTimes(expectWithDatabase ? 1 : 0);
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+      expect(closeClientSpy).not.toHaveBeenCalled();
+      expect(googleGenAiOptionsSpy).not.toHaveBeenCalled();
+      expect(embedContentMock).not.toHaveBeenCalled();
+    },
+  );
 });
