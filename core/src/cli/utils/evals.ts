@@ -11,6 +11,15 @@ import {Session} from '../../sessions/session.js';
 export {createEmptyState} from './state.js';
 
 /**
+ * Outcome status of an evaluation metric or case.
+ */
+export enum EvalStatus {
+  PASSED = 1,
+  FAILED = 2,
+  NOT_EVALUATED = 3,
+}
+
+/**
  * Represents a single expected tool invocation in an evaluation item.
  */
 export interface ToolUseItem {

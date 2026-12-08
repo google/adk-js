@@ -59,6 +59,7 @@ export type {
   ApiCreateSessionRequest,
   ServerOptions,
   UpdateMemoryRequest,
+  UpdateSessionRequest,
 } from './server/adk_api_server.js';
 export {AgentChangeEventHandler} from './utils/agent_change_handler.js';
 export type {

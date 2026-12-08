@@ -690,6 +690,11 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         {method: 'GET', path: '/apps/testApp/users/alice/sessions'},
         {method: 'POST', path: '/apps/testApp/users/alice/sessions', body: {}},
         {method: 'GET', path: '/apps/testApp/users/alice/sessions/sess-1'},
+        {
+          method: 'PATCH',
+          path: '/apps/testApp/users/alice/sessions/sess-1',
+          body: {stateDelta: {theme: 'dark'}},
+        },
         {method: 'DELETE', path: '/apps/testApp/users/alice/sessions/sess-1'},
         {
           method: 'GET',
@@ -869,6 +874,21 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         expect(
           (await fetch(`${server.url}/dev-ui/${fixtureName}`)).status,
         ).toBe(200);
+        expect(
+          (
+            await fetch(
+              `${server.url}/dev-ui/assets/config/runtime-config.json`,
+            )
+          ).status,
+        ).toBe(200);
+        expect((await fetch(`${server.url}/dev-ui/config`)).status).toBe(200);
+        expect(
+          (
+            await fetch(`${server.url}/dev-ui/config`, {
+              method: 'POST',
+            })
+          ).status,
+        ).toBe(401);
         expect(
           (
             await fetch(`${server.url}/dev-ui/${fixtureName}`, {
@@ -1076,6 +1096,18 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
           )
         ).status,
       ).toBe(200);
+      expect(
+        (
+          await fetch(
+            `${server.url}/apps/testApp/users/alice/sessions/alice-s1`,
+            {
+              method: 'PATCH',
+              headers: {...aliceHeaders, 'Content-Type': 'application/json'},
+              body: JSON.stringify({stateDelta: {theme: 'dark'}}),
+            },
+          )
+        ).status,
+      ).toBe(200);
 
       await artifactService.saveArtifact({
         appName: 'testApp',
@@ -1246,6 +1278,7 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       const createSessionSpy = vi.spyOn(sessionService, 'createSession');
       const deleteSessionSpy = vi.spyOn(sessionService, 'deleteSession');
       const getOrCreateSpy = vi.spyOn(sessionService, 'getOrCreateSession');
+      const appendEventSpy = vi.spyOn(sessionService, 'appendEvent');
       const aliceHeaders = {Authorization: `Bearer ${ALICE_TOKEN}`};
 
       const idorRequests: Array<{
@@ -1255,6 +1288,11 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       }> = [
         {method: 'GET', path: '/apps/testApp/users/bob/sessions'},
         {method: 'GET', path: '/apps/testApp/users/bob/sessions/bob-s1'},
+        {
+          method: 'PATCH',
+          path: '/apps/testApp/users/bob/sessions/bob-s1',
+          body: {stateDelta: {hijacked: true}},
+        },
         {method: 'POST', path: '/apps/testApp/users/bob/sessions', body: {}},
         {
           method: 'POST',
@@ -1369,6 +1407,7 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       expect(createSessionSpy).not.toHaveBeenCalled();
       expect(deleteSessionSpy).not.toHaveBeenCalled();
       expect(getOrCreateSpy).not.toHaveBeenCalled();
+      expect(appendEventSpy).not.toHaveBeenCalled();
 
       // Invalid/non-string/blank body userId returns 400 before 403.
       for (const badUserId of ['', '   ', 123, '../bob']) {
@@ -1510,6 +1549,15 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         (
           await fetch(`${server.url}/apps/testApp/users/bob/sessions/bob-s1`, {
             headers: serviceHeaders,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`${server.url}/apps/testApp/users/bob/sessions/bob-s1`, {
+            method: 'PATCH',
+            headers: {...serviceHeaders, 'Content-Type': 'application/json'},
+            body: JSON.stringify({stateDelta: {updatedByService: true}}),
           })
         ).status,
       ).toBe(200);
@@ -1765,6 +1813,27 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
         headers: {Authorization: 'Bearer ui-secret'},
       });
       expect(res.status).toBe(200);
+    });
+
+    it('gates /dev-ui/config and /dev-ui/assets/config/runtime-config.json behind serveDebugUI', async () => {
+      const {server} = await startServer({
+        serveDebugUI: false,
+        authToken: 'ui-config-secret',
+      });
+      const headers = {Authorization: 'Bearer ui-config-secret'};
+
+      for (const uiPath of [
+        '/dev-ui/config',
+        '/dev-ui/assets/config/runtime-config.json',
+      ]) {
+        expect((await fetch(`${server.url}${uiPath}`)).status, uiPath).toBe(
+          401,
+        );
+        expect(
+          (await fetch(`${server.url}${uiPath}`, {headers})).status,
+          uiPath,
+        ).toBe(404);
+      }
     });
 
     it('gates hyphenated eval routes behind enableDevRoutes, authentication, and requireServiceCaller', async () => {
