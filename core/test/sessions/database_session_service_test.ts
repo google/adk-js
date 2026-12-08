@@ -1840,6 +1840,260 @@ describe('DatabaseSessionService', () => {
     expect(after2?.events[0].id).toBe(e3.id);
   });
 
+  it('preserves append order and numRecentEvents for same-millisecond events regardless of event id order', async () => {
+    const session = await service.createSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'same-ms-session',
+    });
+
+    const ids = ['z-first', 'a-second', 'm-third'];
+    for (const id of ids) {
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id,
+          invocationId: 'inv-same-ms',
+          author: 'user',
+          timestamp: 1000,
+        }),
+      });
+    }
+
+    const all = await service.getSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'same-ms-session',
+    });
+    expect(all?.events.map((e) => e.id)).toEqual(ids);
+
+    const recent = await service.getSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'same-ms-session',
+      config: {numRecentEvents: 2},
+    });
+    expect(recent?.events.map((e) => e.id)).toEqual(['a-second', 'm-third']);
+
+    const afterAndRecent = await service.getSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'same-ms-session',
+      config: {afterTimestamp: 999, numRecentEvents: 2},
+    });
+    expect(afterAndRecent?.events.map((e) => e.id)).toEqual([
+      'a-second',
+      'm-third',
+    ]);
+
+    // Updating an existing event in place preserves its original append order.
+    await service.appendEvent({
+      session,
+      event: createEvent({
+        id: 'a-second',
+        invocationId: 'inv-same-ms',
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'updated'}]},
+        timestamp: 1000,
+      }),
+    });
+    const afterUpdate = await service.getSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'same-ms-session',
+    });
+    expect(afterUpdate?.events.map((e) => e.id)).toEqual(ids);
+    expect(afterUpdate?.events[1].content?.parts?.[0]?.text).toBe('updated');
+  });
+
+  it('preserves append order for same-millisecond events during staleSession reload', async () => {
+    const reloadService = new DatabaseSessionService({
+      dbName: ':memory:',
+      driver: SqliteDriver,
+      allowGlobalContext: true,
+      staleSession: 'reload',
+    });
+    await reloadService.init();
+
+    try {
+      const session = await reloadService.createSession({
+        appName: 'test-app',
+        userId: 'user1',
+        sessionId: 'stale-same-ms',
+      });
+      const otherHandle = await reloadService.getSession({
+        appName: 'test-app',
+        userId: 'user1',
+        sessionId: 'stale-same-ms',
+      });
+
+      await reloadService.appendEvent({
+        session: otherHandle!,
+        event: createEvent({
+          id: 'z-first',
+          invocationId: 'inv-1',
+          author: 'user',
+          timestamp: 2000,
+        }),
+      });
+      await reloadService.appendEvent({
+        session,
+        event: createEvent({
+          id: 'a-second',
+          invocationId: 'inv-2',
+          author: 'user',
+          timestamp: 2000,
+        }),
+      });
+
+      expect(session.events.map((e) => e.id)).toEqual(['z-first', 'a-second']);
+    } finally {
+      const orm = (reloadService as unknown as {orm: MikroORM}).orm;
+      if (orm) {
+        await orm.close();
+      }
+    }
+  });
+
+  it('accepts a markerless session whose latest same-millisecond event has a lexicographically smaller id', async () => {
+    const session = await service.createSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'markerless-same-ms',
+    });
+
+    const first = createEvent({
+      id: 'z-first',
+      invocationId: 'inv-1',
+      author: 'user',
+      timestamp: 5000,
+    });
+    const second = createEvent({
+      id: 'a-second',
+      invocationId: 'inv-1',
+      author: 'user',
+      timestamp: 5000,
+    });
+    await service.appendEvent({session, event: first});
+    await service.appendEvent({session, event: second});
+
+    // Build a markerless session handle with an earlier lastUpdateTime so
+    // appendEvent runs sessionMatchesStorageRevision to verify the latest event.
+    const markerlessSession = createSession({
+      id: session.id,
+      appName: session.appName,
+      userId: session.userId,
+      state: {...session.state},
+      events: [first, second],
+      lastUpdateTime: 4000,
+    });
+
+    const third = createEvent({
+      id: 'm-third',
+      invocationId: 'inv-1',
+      author: 'user',
+      timestamp: 5000,
+    });
+    await expect(
+      service.appendEvent({session: markerlessSession, event: third}),
+    ).resolves.toBe(third);
+
+    const reloaded = await service.getSession({
+      appName: 'test-app',
+      userId: 'user1',
+      sessionId: 'markerless-same-ms',
+    });
+    expect(reloaded?.events.map((e) => e.id)).toEqual([
+      'z-first',
+      'a-second',
+      'm-third',
+    ]);
+  });
+
+  it('falls back to deterministic id tiebreak when SQLite events table has no rowid', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-no-rowid-'));
+    const dbPath = path.join(tmpDir, 'without_rowid.sqlite');
+    let noRowIdService: DatabaseSessionService | undefined;
+
+    try {
+      const setupOrm = await MikroORM.init({
+        dbName: dbPath,
+        driver: SqliteDriver,
+        entities: ENTITIES,
+        allowGlobalContext: true,
+      });
+      try {
+        const conn = setupOrm.driver.getConnection();
+        await conn.execute(
+          'CREATE TABLE adk_internal_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+        );
+        await conn.execute(
+          "INSERT INTO adk_internal_metadata (key, value) VALUES ('schema_version', '1')",
+        );
+        await conn.execute(
+          'CREATE TABLE app_states (app_name TEXT PRIMARY KEY, state JSON NOT NULL, update_time DATETIME NOT NULL)',
+        );
+        await conn.execute(
+          'CREATE TABLE user_states (app_name TEXT NOT NULL, user_id TEXT NOT NULL, state JSON NOT NULL, update_time DATETIME NOT NULL, PRIMARY KEY (app_name, user_id))',
+        );
+        await conn.execute(
+          'CREATE TABLE sessions (id TEXT NOT NULL, app_name TEXT NOT NULL, user_id TEXT NOT NULL, state JSON NOT NULL, create_time DATETIME NOT NULL, update_time DATETIME NOT NULL, PRIMARY KEY (id, app_name, user_id))',
+        );
+        await conn.execute(
+          'CREATE TABLE events (id TEXT NOT NULL, session_id TEXT NOT NULL, app_name TEXT NOT NULL, user_id TEXT NOT NULL, invocation_id TEXT NOT NULL, timestamp DATETIME NOT NULL, event_data JSON NOT NULL, PRIMARY KEY (id, session_id, app_name, user_id)) WITHOUT ROWID',
+        );
+      } finally {
+        await setupOrm.close();
+      }
+
+      noRowIdService = new DatabaseSessionService({
+        dbName: dbPath,
+        driver: SqliteDriver,
+        allowGlobalContext: true,
+      });
+      await noRowIdService.init();
+
+      const session = await noRowIdService.createSession({
+        appName: 'test-app',
+        userId: 'user1',
+        sessionId: 's-no-rowid',
+      });
+      for (const id of ['e1', 'e2', 'e3']) {
+        await noRowIdService.appendEvent({
+          session,
+          event: createEvent({
+            id,
+            invocationId: 'inv-1',
+            author: 'user',
+            timestamp: 1000,
+          }),
+        });
+      }
+
+      const loaded = await noRowIdService.getSession({
+        appName: 'test-app',
+        userId: 'user1',
+        sessionId: 's-no-rowid',
+      });
+      expect(loaded?.events.map((e) => e.id)).toEqual(['e1', 'e2', 'e3']);
+
+      const recent = await noRowIdService.getSession({
+        appName: 'test-app',
+        userId: 'user1',
+        sessionId: 's-no-rowid',
+        config: {numRecentEvents: 2},
+      });
+      expect(recent?.events.map((e) => e.id)).toEqual(['e2', 'e3']);
+    } finally {
+      const orm = (noRowIdService as unknown as {orm?: MikroORM} | undefined)
+        ?.orm;
+      if (orm) {
+        await orm.close();
+      }
+      await fs.rm(tmpDir, {recursive: true, force: true});
+    }
+  });
+
   it('should refresh events on a stale session object in appendEvent when configured with staleSession reload', async () => {
     const reloadService = new DatabaseSessionService({
       dbName: ':memory:',
@@ -4674,6 +4928,145 @@ describe('DatabaseSessionService MSSQL query compilation', () => {
       }
     },
   );
+
+  it('orders events deterministically by timestamp and id without probing rowid on MsSqlDriver', async () => {
+    const {MsSqlDriver} =
+      await vi.importActual<typeof import('@mikro-orm/mssql')>(
+        '@mikro-orm/mssql',
+      );
+    const originalInit = MikroORM.init.bind(MikroORM);
+    let capturedOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+    const executedQueries: Array<{sql: string; params: readonly unknown[]}> =
+      [];
+    const initialTime = new Date('2026-01-01T00:00:01.000Z');
+
+    const initSpy = vi
+      .spyOn(MikroORM, 'init')
+      .mockImplementation(async (options) => {
+        const orm = await originalInit(options);
+        capturedOrm = orm;
+        vi.spyOn(orm.schema, 'ensureDatabase').mockResolvedValue(true);
+        vi.spyOn(orm.schema, 'create').mockResolvedValue();
+
+        const connection = orm.driver.getConnection();
+        vi.spyOn(connection, 'execute').mockImplementation(
+          async (query, params = [], method) => {
+            const sql = query;
+            executedQueries.push({sql, params});
+
+            if (sql.includes('sys.tables')) {
+              return [
+                'adk_internal_metadata',
+                'app_states',
+                'events',
+                'sessions',
+                'user_states',
+              ].map((tableName) => ({
+                table_name: tableName,
+                schema_name: 'dbo',
+              }));
+            }
+            if (sql.includes('[adk_internal_metadata]')) {
+              const row = {key: 'schema_version', value: '1'};
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [sessions]')) {
+              const row = {
+                id: 's1',
+                app_name: 'test-app',
+                user_id: 'test-user',
+                state: '{}',
+                create_time: initialTime,
+                update_time: initialTime,
+              };
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [app_states]')) {
+              const row = {
+                app_name: 'test-app',
+                state: '{}',
+                update_time: initialTime,
+              };
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [user_states]')) {
+              const row = {
+                app_name: 'test-app',
+                user_id: 'test-user',
+                state: '{}',
+                update_time: initialTime,
+              };
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [events]')) {
+              return [
+                {
+                  id: 'e2',
+                  session_id: 's1',
+                  app_name: 'test-app',
+                  user_id: 'test-user',
+                  invocation_id: 'inv-1',
+                  timestamp: initialTime,
+                  event_data: JSON.stringify({
+                    id: 'e2',
+                    invocation_id: 'inv-1',
+                    actions: {},
+                    timestamp: initialTime.getTime(),
+                  }),
+                },
+                {
+                  id: 'e1',
+                  session_id: 's1',
+                  app_name: 'test-app',
+                  user_id: 'test-user',
+                  invocation_id: 'inv-1',
+                  timestamp: initialTime,
+                  event_data: JSON.stringify({
+                    id: 'e1',
+                    invocation_id: 'inv-1',
+                    actions: {},
+                    timestamp: initialTime.getTime(),
+                  }),
+                },
+              ];
+            }
+            return {affectedRows: 1, insertId: 0, row: {}, rows: []};
+          },
+        );
+        return orm;
+      });
+
+    const mssqlService = new DatabaseSessionService({
+      driver: MsSqlDriver,
+      dbName: 'adk',
+      allowGlobalContext: true,
+    });
+
+    try {
+      const loaded = await mssqlService.getSession({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 's1',
+      });
+      expect(loaded?.events.map((e) => e.id)).toEqual(['e1', 'e2']);
+
+      expect(
+        executedQueries.some((entry) => /\browid\b/i.test(entry.sql)),
+      ).toBe(false);
+
+      const eventSelects = executedQueries.filter(
+        (entry) =>
+          /^select\b/i.test(entry.sql) && entry.sql.includes('from [events]'),
+      );
+      expect(eventSelects).toHaveLength(1);
+      expect(eventSelects[0].sql).toMatch(
+        /order by \[s0\]\.\[timestamp\] desc, \[s0\]\.\[id\] desc/i,
+      );
+    } finally {
+      initSpy.mockRestore();
+      await capturedOrm?.close(true);
+    }
+  });
 });
 
 describe('isDatabaseConnectionString', () => {
