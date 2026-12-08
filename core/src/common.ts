@@ -633,7 +633,12 @@ export {
   isGoogleSearchAgentTool,
 } from './tools/google_search_agent_tool.js';
 export type {GoogleSearchAgentToolConfig} from './tools/google_search_agent_tool.js';
-export {GOOGLE_SEARCH, GoogleSearchTool} from './tools/google_search_tool.js';
+export {
+  GOOGLE_SEARCH,
+  GoogleSearchTool,
+  isGoogleSearchTool,
+} from './tools/google_search_tool.js';
+export type {GoogleSearchToolParams} from './tools/google_search_tool.js';
 export {GoogleTool, isGoogleTool} from './tools/google_tool.js';
 export type {
   GoogleToolExecuteFunction,
@@ -674,8 +679,12 @@ export {
 export type {IntentMismatchReason} from './tools/tool_confirmation.js';
 export {CallbackContext, ToolContext} from './tools/tool_context.js';
 export {URL_CONTEXT, UrlContextTool} from './tools/url_context_tool.js';
-export {VertexAiSearchTool} from './tools/vertex_ai_search_tool.js';
+export {
+  VertexAiSearchTool,
+  isVertexAiSearchTool,
+} from './tools/vertex_ai_search_tool.js';
 export type {
+  BaseVertexAiSearchToolParams,
   DataStoreParams,
   SearchEngineParams,
   VertexAISearchConfig,

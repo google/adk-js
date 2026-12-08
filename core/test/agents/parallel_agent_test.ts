@@ -16,7 +16,9 @@ import {
   PluginManager,
   SequentialAgent,
   createEvent,
+  createEventActions,
   createResumabilityConfig,
+  createSequentialAgentState,
   createSession,
   isParallelAgent,
 } from '@google/adk';
@@ -1389,9 +1391,575 @@ describe('ParallelAgent cooperative cancellation and stream cleanup', () => {
     }
 
     expect(events.map((e) => e.author).sort()).toEqual([
+      'parallelStage',
+      'parentSeq',
       'pausingBranch',
       'siblingBranch',
     ]);
+    expect(events.some((e) => e.actions.endOfAgent)).toBe(false);
     expect(downstreamSpy).not.toHaveBeenCalled();
+  });
+
+  describe('resumability and escalation short-circuiting', () => {
+    interface ResumableBranchOptions {
+      readonly waitBeforeYield?: Promise<void>;
+      readonly afterYield?: () => void;
+    }
+
+    class ResumableBranchAgent extends BaseAgent {
+      constructor(
+        config: BaseAgentConfig,
+        private readonly eventsToYield: Event[],
+        private readonly options: ResumableBranchOptions = {},
+      ) {
+        super(config);
+      }
+
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        for (const event of this.eventsToYield) {
+          if (this.options.waitBeforeYield) {
+            await this.options.waitBeforeYield;
+          }
+          if (context.abortSignal?.aborted) {
+            return;
+          }
+          yield {
+            ...event,
+            invocationId: context.invocationId,
+            branch: context.branch,
+          };
+          this.options.afterYield?.();
+        }
+        if (context.isResumable && !context.abortSignal?.aborted) {
+          context.setAgentState(this.name, {endOfAgent: true});
+        }
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {}
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it.each([true, false])(
+      'emits BaseAgentState checkpoints when resumable=%s',
+      async (resumable) => {
+        const fastYielded = createDeferred<void>();
+        const fastAgent = new ResumableBranchAgent(
+          {name: 'fast'},
+          [
+            createEvent({
+              author: 'fast',
+              content: {role: 'model', parts: [{text: 'fast done'}]},
+            }),
+          ],
+          {afterYield: () => fastYielded.resolve()},
+        );
+        const slowAgent = new ResumableBranchAgent(
+          {name: 'slow'},
+          [
+            createEvent({
+              author: 'slow',
+              content: {role: 'model', parts: [{text: 'slow done'}]},
+            }),
+          ],
+          {waitBeforeYield: fastYielded.promise},
+        );
+        const parallelAgent = new ParallelAgent({
+          name: 'parallelCkpt',
+          subAgents: [slowAgent, fastAgent],
+        });
+        const ctx = new InvocationContext({
+          invocationId: 'inv-par-ckpt',
+          agent: parallelAgent,
+          session: createSession({id: 'sess-par-ckpt', appName: 'par-app'}),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({
+            isResumable: resumable,
+          }),
+        });
+
+        const events: Event[] = [];
+        for await (const event of parallelAgent.runAsync(ctx)) {
+          events.push(event);
+        }
+
+        if (resumable) {
+          expect(events).toHaveLength(4);
+          expect(events[0]?.author).toBe('parallelCkpt');
+          expect(events[0]?.actions.agentState).toEqual({});
+          expect(events[0]?.actions.endOfAgent).toBeUndefined();
+          expect(events[1]?.author).toBe('fast');
+          expect(events[1]?.branch).toBe('parallelCkpt.fast');
+          expect(events[2]?.author).toBe('slow');
+          expect(events[2]?.branch).toBe('parallelCkpt.slow');
+          expect(events[3]?.author).toBe('parallelCkpt');
+          expect(events[3]?.actions.endOfAgent).toBe(true);
+        } else {
+          expect(events.map((e) => e.author)).toEqual(['fast', 'slow']);
+        }
+      },
+    );
+
+    it('skips finished branches on resume and continues SequentialAgent child from saved currentSubAgent', async () => {
+      const seqDone = createDeferred<void>();
+      const a1 = new ResumableBranchAgent(
+        {name: 'a1'},
+        [
+          createEvent({
+            author: 'a1',
+            content: {role: 'model', parts: [{text: 'a1 done'}]},
+          }),
+        ],
+        {waitBeforeYield: seqDone.promise},
+      );
+      const a2 = new ResumableBranchAgent({name: 'a2'}, [
+        createEvent({
+          author: 'a2',
+          content: {role: 'model', parts: [{text: 'a2 skipped'}]},
+        }),
+      ]);
+      const a3 = new ResumableBranchAgent({name: 'a3'}, [
+        createEvent({
+          author: 'a3',
+          content: {role: 'model', parts: [{text: 'a3 resumed'}]},
+        }),
+      ]);
+      const finishedAgent = new ResumableBranchAgent({name: 'doneChild'}, [
+        createEvent({
+          author: 'doneChild',
+          content: {role: 'model', parts: [{text: 'already finished'}]},
+        }),
+      ]);
+      const a2Spy = vi.spyOn(a2, 'runAsync');
+      const doneSpy = vi.spyOn(finishedAgent, 'runAsync');
+
+      const seq = new SequentialAgent({
+        name: 'nestedSeq',
+        subAgents: [a2, a3],
+      });
+      const seqOriginalRun = seq.runAsync.bind(seq);
+      vi.spyOn(seq, 'runAsync').mockImplementation(async function* (runCtx) {
+        yield* seqOriginalRun(runCtx);
+        seqDone.resolve();
+      });
+      const parallelAgent = new ParallelAgent({
+        name: 'resumePar',
+        subAgents: [seq, a1, finishedAgent],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-par-resume',
+        agent: parallelAgent,
+        session: createSession({id: 'sess-par-resume', appName: 'par-app'}),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+      ctx.setAgentState('resumePar', {agentState: {}});
+      ctx.setAgentState('nestedSeq', {
+        agentState: createSequentialAgentState({
+          currentSubAgent: 'a3',
+        }),
+      });
+      ctx.endOfAgents['doneChild'] = true;
+
+      const events: Event[] = [];
+      for await (const event of parallelAgent.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(a2Spy).not.toHaveBeenCalled();
+      expect(doneSpy).not.toHaveBeenCalled();
+      expect(events.map((e) => e.author)).toEqual([
+        'a3',
+        'nestedSeq',
+        'a1',
+        'resumePar',
+      ]);
+      expect(events[1]?.actions.endOfAgent).toBe(true);
+      expect(events[3]?.actions.endOfAgent).toBe(true);
+    });
+
+    it('clears stale child endOfAgents when LoopAgent re-enters ParallelAgent fresh after a prior pause', async () => {
+      let step1Runs = 0;
+      let childARuns = 0;
+      let childBRuns = 0;
+
+      class Step1Agent extends BaseAgent {
+        protected override async *runAsyncImpl(
+          context: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          step1Runs++;
+          const shouldPause = step1Runs === 2;
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {
+              role: 'model',
+              parts: shouldPause
+                ? [
+                    {
+                      functionCall: {
+                        id: 'fc-step1-pause',
+                        name: 'waitStep1',
+                        args: {},
+                      },
+                    },
+                  ]
+                : [{text: `step1 run ${step1Runs}`}],
+            },
+            longRunningToolIds: shouldPause ? ['fc-step1-pause'] : undefined,
+          });
+        }
+
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      }
+
+      class CountingParallelChild extends BaseAgent {
+        constructor(
+          config: BaseAgentConfig,
+          private readonly onRun: () => void,
+        ) {
+          super(config);
+        }
+
+        protected override async *runAsyncImpl(
+          context: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          this.onRun();
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {role: 'model', parts: [{text: `${this.name} output`}]},
+          });
+          if (context.isResumable) {
+            context.setAgentState(this.name, {endOfAgent: true});
+            yield this.createAgentStateEvent(context);
+          }
+        }
+
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      }
+
+      const step1 = new Step1Agent({name: 'step1'});
+      const childA = new CountingParallelChild({name: 'childA'}, () => {
+        childARuns++;
+      });
+      const childB = new CountingParallelChild({name: 'childB'}, () => {
+        childBRuns++;
+      });
+      const par = new ParallelAgent({
+        name: 'loopPar',
+        subAgents: [childA, childB],
+      });
+      const loop = new LoopAgent({
+        name: 'outerLoop',
+        maxIterations: 2,
+        subAgents: [step1, par],
+      });
+
+      const session = createSession({
+        id: 'sess-loop-par-stale',
+        appName: 'par-app',
+      });
+      const resumabilityConfig = createResumabilityConfig({isResumable: true});
+      const firstCtx = new InvocationContext({
+        invocationId: 'inv-loop-par',
+        agent: loop,
+        session,
+        pluginManager: new PluginManager(),
+        resumabilityConfig,
+      });
+
+      for await (const event of loop.runAsync(firstCtx)) {
+        session.events.push(event);
+      }
+
+      // Iteration 1 completed both parallel children, and iteration 2 paused at step1.
+      expect(childARuns).toBe(1);
+      expect(childBRuns).toBe(1);
+
+      // User answers step1's long-running call and resumes the same invocation.
+      session.events.push(
+        createEvent({
+          invocationId: 'inv-loop-par',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'fc-step1-pause',
+                  name: 'waitStep1',
+                  response: {ok: true},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const resumeCtx = new InvocationContext({
+        invocationId: 'inv-loop-par',
+        agent: loop,
+        session,
+        pluginManager: new PluginManager(),
+        resumabilityConfig,
+      });
+      resumeCtx.populateInvocationAgentStates();
+
+      const resumedEvents: Event[] = [];
+      for await (const event of loop.runAsync(resumeCtx)) {
+        resumedEvents.push(event);
+      }
+
+      expect(childARuns).toBe(2);
+      expect(childBRuns).toBe(2);
+      expect(resumedEvents.at(-1)?.author).toBe('outerLoop');
+      expect(resumedEvents.at(-1)?.actions.endOfAgent).toBe(true);
+    });
+
+    it.each([true, false])(
+      'short-circuits sibling branches when a direct sub-agent escalates (resumable=%s)',
+      async (resumable) => {
+        const fastDone = createDeferred<void>();
+        const slowStarted = createDeferred<void>();
+        let slowAborted = false;
+
+        class DirectEscalatingAgent extends BaseAgent {
+          protected override async *runAsyncImpl(
+            context: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            await fastDone.promise;
+            await slowStarted.promise;
+            yield createEvent({
+              invocationId: context.invocationId,
+              author: this.name,
+              branch: context.branch,
+              content: {role: 'model', parts: [{text: 'escalate now'}]},
+              actions: createEventActions({escalate: true}),
+            });
+            yield createEvent({
+              invocationId: context.invocationId,
+              author: this.name,
+              branch: context.branch,
+              content: {role: 'model', parts: [{text: 'must not yield'}]},
+            });
+          }
+
+          protected override async *runLiveImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {}
+        }
+
+        class SlowAbortableAgent extends BaseAgent {
+          protected override async *runAsyncImpl(
+            context: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            slowStarted.resolve();
+            try {
+              await rejectOnAbort(context.abortSignal);
+            } catch {
+              slowAborted = true;
+              return;
+            }
+            yield* [];
+          }
+
+          protected override async *runLiveImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {}
+        }
+
+        const fast = new ResumableBranchAgent({name: 'fastSibling'}, [
+          createEvent({
+            author: 'fastSibling',
+            content: {role: 'model', parts: [{text: 'fast'}]},
+          }),
+        ]);
+        const fastOriginalRun = fast.runAsync.bind(fast);
+        vi.spyOn(fast, 'runAsync').mockImplementation(async function* (ctx) {
+          yield* fastOriginalRun(ctx);
+          fastDone.resolve();
+        });
+
+        const esc = new DirectEscalatingAgent({name: 'escChild'});
+        const slow = new SlowAbortableAgent({name: 'slowChild'});
+        const par = new ParallelAgent({
+          name: 'escPar',
+          subAgents: [fast, esc, slow],
+        });
+        const ctx = new InvocationContext({
+          invocationId: 'inv-par-esc',
+          agent: par,
+          session: createSession({id: 'sess-par-esc', appName: 'par-app'}),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({
+            isResumable: resumable,
+          }),
+        });
+
+        const events: Event[] = [];
+        for await (const event of par.runAsync(ctx)) {
+          events.push(event);
+        }
+
+        expect(slowAborted).toBe(true);
+        expect(
+          events.some((e) => e.content?.parts?.[0]?.text === 'must not yield'),
+        ).toBe(false);
+        expect(events.some((e) => e.author === 'slowChild')).toBe(false);
+        if (resumable) {
+          expect(events.at(-1)?.author).toBe('escPar');
+          expect(events.at(-1)?.actions.endOfAgent).toBe(true);
+        } else {
+          expect(events.map((e) => e.author)).toEqual([
+            'fastSibling',
+            'escChild',
+          ]);
+        }
+      },
+    );
+
+    it('keeps sibling branches running when a nested LoopAgent child escalates to exit only its own loop', async () => {
+      let slowRuns = 0;
+      const fastLoopDone = createDeferred<void>();
+
+      class CountingLoopChild extends BaseAgent {
+        constructor(
+          config: BaseAgentConfig,
+          private readonly escalateOnRun: number,
+          private readonly isSlow = false,
+        ) {
+          super(config);
+        }
+
+        protected override async *runAsyncImpl(
+          context: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          if (this.isSlow) {
+            if (slowRuns === 0) {
+              await fastLoopDone.promise;
+            }
+            slowRuns++;
+          }
+          const runNum = this.isSlow ? slowRuns : 1;
+          const escalating = runNum >= this.escalateOnRun;
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {
+              role: 'model',
+              parts: [{text: `${this.name}#${runNum}`}],
+            },
+            actions: escalating
+              ? createEventActions({escalate: true})
+              : undefined,
+          });
+          if (!this.isSlow && escalating) {
+            fastLoopDone.resolve();
+          }
+        }
+
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      }
+
+      const fastChild = new CountingLoopChild({name: 'fastLoopChild'}, 1);
+      const slowChild = new CountingLoopChild({name: 'slowLoopChild'}, 3, true);
+      const par = new ParallelAgent({
+        name: 'nestedLoopPar',
+        subAgents: [
+          new LoopAgent({
+            name: 'fastLoop',
+            maxIterations: 5,
+            subAgents: [fastChild],
+          }),
+          new LoopAgent({
+            name: 'slowLoop',
+            maxIterations: 5,
+            subAgents: [slowChild],
+          }),
+        ],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-nested-loop-par',
+        agent: par,
+        session: createSession({id: 'sess-nested-loop', appName: 'par-app'}),
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of par.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(events.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+        'fastLoopChild#1',
+        'slowLoopChild#1',
+        'slowLoopChild#2',
+        'slowLoopChild#3',
+      ]);
+    });
+
+    it('omits endOfAgent when a sub-agent both escalates and yields an unresolved LRO pause', async () => {
+      const escPauseChild = new ResumableBranchAgent({name: 'escPauseChild'}, [
+        createEvent({
+          author: 'escPauseChild',
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'fc-par-ep', name: 'wait', args: {}}}],
+          },
+          longRunningToolIds: ['fc-par-ep'],
+          actions: createEventActions({escalate: true}),
+        }),
+      ]);
+      const par = new ParallelAgent({
+        name: 'escPausePar',
+        subAgents: [escPauseChild],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-par-esc-pause',
+        agent: par,
+        session: createSession({id: 'sess-par-esc-pause', appName: 'par-app'}),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+
+      const events: Event[] = [];
+      for await (const event of par.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(events.map((e) => e.author)).toEqual([
+        'escPausePar',
+        'escPauseChild',
+      ]);
+      expect(events.some((e) => e.actions.endOfAgent)).toBe(false);
+    });
   });
 });

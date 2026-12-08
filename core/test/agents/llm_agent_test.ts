@@ -27,18 +27,24 @@ import {
   createResumabilityConfig,
   createRunConfig,
   createSession,
+  DiscoveryEngineSearchTool,
   Event,
   FunctionTool,
   Gemini,
   getFunctionCalls,
   getFunctionResponses,
+  GOOGLE_SEARCH,
+  GoogleSearchTool,
   InMemorySessionService,
   InputValidationError,
   INTERACTIONS_REQUEST_PROCESSOR,
   internalStateKey,
   InvocationContext,
+  isDiscoveryEngineSearchTool,
   isFinalResponse,
-  type LiveRequest,
+  isGoogleSearchAgentTool,
+  isGoogleSearchTool,
+  isVertexAiSearchTool,
   LiveRequestQueue,
   LlmAgent,
   LlmRequest,
@@ -63,6 +69,8 @@ import {
   tempInternalStateKey,
   ToolProcessLlmRequest,
   validateGenerateContentConfig,
+  VertexAiSearchTool,
+  type LiveRequest,
 } from '@google/adk';
 import {
   Content,
@@ -103,6 +111,15 @@ import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../src/agents/proce
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../src/agents/processors/request_input_llm_request_processor.js';
 import {TOOL_FILTER_REQUEST_PROCESSOR} from '../../src/agents/processors/tool_filter_request_processor.js';
 import {systemInstructionIncludes} from '../../src/models/llm_request.js';
+import {
+  getRegisteredGoogleSearchAgentToolFactory,
+  registerGoogleSearchAgentToolFactory,
+} from '../../src/tools/google_search_tool.js';
+import {
+  getRegisteredDiscoveryEngineSearchTool,
+  registerDiscoveryEngineSearchTool,
+  type DiscoveryEngineSearchToolConstructor,
+} from '../../src/tools/vertex_ai_search_tool.js';
 import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
@@ -5058,6 +5075,34 @@ describe('LlmAgent canonical fields and config validation', () => {
     });
   });
 
+  it('logs a deprecation warning once per agent when globalInstruction is non-empty and stays silent when unset', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const silentAgent = new LlmAgent({name: 'quietGlobalAgent'});
+      const silentCtx = await createReadonlyContext(silentAgent);
+      await silentAgent.canonicalGlobalInstruction(silentCtx);
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      const agent = new LlmAgent({
+        name: 'warnGlobalAgent',
+        globalInstruction: 'Always respond politely.',
+      });
+      const ctx = await createReadonlyContext(agent);
+      await agent.canonicalGlobalInstruction(ctx);
+      await agent.canonicalGlobalInstruction(ctx);
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('globalInstruction field is deprecated'),
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('GlobalInstructionPlugin'),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('resolves an async global instruction provider without state injection', async () => {
     const agent = new LlmAgent({
       name: 'test_agent',
@@ -8868,5 +8913,582 @@ describe('LlmAgent resumable pause handling', () => {
     expect(
       events.some((e) => e.content?.parts?.[0]?.text === 'Your job is queued.'),
     ).toBe(true);
+  });
+});
+
+describe('LlmAgent search tool multi-tool bypass wrapping', () => {
+  it('wraps GoogleSearchTool with bypassMultiToolsLimit into GoogleSearchAgentTool when paired with another tool', async () => {
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const fakeLlm = new MockLlm(null);
+    const agent = new LlmAgent({
+      name: 'searchMultiAgent',
+      model: fakeLlm,
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const ctx = await createReadonlyContext(agent);
+
+    const resolved = await agent.canonicalTools(ctx);
+
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0]?.name).toBe('helperTool');
+    expect(isGoogleSearchAgentTool(resolved[1])).toBe(true);
+    expect(resolved[1]?.name).toBe('google_search_agent');
+    if (isGoogleSearchAgentTool(resolved[1])) {
+      expect(resolved[1]._getDeclaration()).toEqual(
+        expect.objectContaining({name: 'google_search_agent'}),
+      );
+    }
+
+    vi.stubEnv('GEMINI_API_KEY', 'test-key');
+    try {
+      const stringModelAgent = new LlmAgent({
+        name: 'searchMultiStrModel',
+        model: 'gemini-flash-latest',
+        tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+      });
+      const strResolved = await stringModelAgent.canonicalTools(
+        await createReadonlyContext(stringModelAgent),
+      );
+      expect(isGoogleSearchAgentTool(strResolved[1])).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps GoogleSearchTool unwrapped when bypassMultiToolsLimit is false or when it is the sole tool', async () => {
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const noBypassAgent = new LlmAgent({
+      name: 'searchNoBypassAgent',
+      model: new MockLlm(null),
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: false})],
+    });
+    const noBypassTools = await noBypassAgent.canonicalTools(
+      await createReadonlyContext(noBypassAgent),
+    );
+    expect(noBypassTools).toHaveLength(2);
+    expect(isGoogleSearchTool(noBypassTools[1])).toBe(true);
+    expect(noBypassTools[1]?.name).toBe('google_search');
+
+    // Also verifies canonicalModel is not evaluated prematurely when sole tool has bypass=true.
+    const soleModelLessAgent = new LlmAgent({
+      name: 'soleSearchAgent',
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const soleTools = await soleModelLessAgent.canonicalTools(
+      await createReadonlyContext(soleModelLessAgent),
+    );
+    expect(soleTools).toHaveLength(1);
+    expect(isGoogleSearchTool(soleTools[0])).toBe(true);
+  });
+
+  it('replaces VertexAiSearchTool with DiscoveryEngineSearchTool when bypassMultiToolsLimit is true alongside other tools and forwards custom metadata and options', async () => {
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const dataStoreSpecs = [
+      {
+        dataStore:
+          'projects/p/locations/global/collections/default_collection/dataStores/ds-1',
+        filter: 'category = "docs"',
+      },
+    ];
+    const agent = new LlmAgent({
+      name: 'vaisMultiAgent',
+      model: new MockLlm(null),
+      tools: [
+        otherTool,
+        new VertexAiSearchTool({
+          searchEngineId:
+            'projects/p/locations/global/collections/default_collection/engines/eng-1',
+          dataStoreSpecs,
+          filter: 'lang = "en"',
+          maxResults: 5,
+          bypassMultiToolsLimit: true,
+          name: 'customSearch',
+          description: 'Custom enterprise search description.',
+        }),
+      ],
+    });
+    const resolved = await agent.canonicalTools(
+      await createReadonlyContext(agent),
+    );
+
+    expect(resolved).toHaveLength(2);
+    expect(resolved[0]?.name).toBe('helperTool');
+    const replaced = resolved[1];
+    expect(isDiscoveryEngineSearchTool(replaced)).toBe(true);
+    expect(replaced?.name).toBe('customSearch');
+    expect(replaced?.description).toBe('Custom enterprise search description.');
+    if (isDiscoveryEngineSearchTool(replaced)) {
+      expect(replaced.servingConfig).toBe(
+        'projects/p/locations/global/collections/default_collection/engines/eng-1/servingConfigs/default_config',
+      );
+      expect(replaced.searchEngineId).toBe(
+        'projects/p/locations/global/collections/default_collection/engines/eng-1',
+      );
+      expect(replaced.dataStoreSpecs).toEqual(dataStoreSpecs);
+      expect(replaced.filter).toBe('lang = "en"');
+      expect(replaced.maxResults).toBe(5);
+
+      const request: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const context = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-vais-req',
+          agent,
+          session: createSession({id: 'sess-vais', appName: 'vais-app'}),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      await replaced.processLlmRequest({
+        toolContext: context,
+        llmRequest: request,
+      });
+      expect(request.toolsDict['customSearch']).toBe(replaced);
+      const firstTool = request.config?.tools?.[0];
+      expect(
+        firstTool && 'functionDeclarations' in firstTool
+          ? firstTool.functionDeclarations?.[0]
+          : undefined,
+      ).toMatchObject({
+        name: 'customSearch',
+        description: 'Custom enterprise search description.',
+      });
+    }
+  });
+
+  it('wraps bypassed search tools when reachable transfer targets exist and leaves unbypassed or isolated search tools unwrapped', async () => {
+    const model = new MockLlm(null);
+    const searchWithSubAgent = new LlmAgent({
+      name: 'searchWithSub',
+      model,
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+      subAgents: [new LlmAgent({name: 'childAgent'})],
+    });
+    const subResolved = await searchWithSubAgent.canonicalTools();
+    expect(isGoogleSearchAgentTool(subResolved[0])).toBe(true);
+
+    const vaisInHierarchy = new LlmAgent({
+      name: 'vaisWithParent',
+      model,
+      tools: [
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          bypassMultiToolsLimit: true,
+        }),
+      ],
+    });
+    new LlmAgent({
+      name: 'parentOrchestrator',
+      model,
+      subAgents: [vaisInHierarchy],
+    });
+    const hierarchyResolved = await vaisInHierarchy.canonicalTools();
+    expect(isDiscoveryEngineSearchTool(hierarchyResolved[0])).toBe(true);
+
+    const isolatedLeaf = new LlmAgent({
+      name: 'isolatedLeaf',
+      model,
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
+    });
+    new LlmAgent({
+      name: 'parentWithIsolatedLeaf',
+      model,
+      subAgents: [isolatedLeaf],
+    });
+    const isolatedResolved = await isolatedLeaf.canonicalTools();
+    expect(isGoogleSearchTool(isolatedResolved[0])).toBe(true);
+    expect(isolatedResolved[0]?.name).toBe('google_search');
+
+    const noBypassHierarchy = new LlmAgent({
+      name: 'noBypassLeaf',
+      model,
+      tools: [
+        GOOGLE_SEARCH,
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          bypassMultiToolsLimit: false,
+        }),
+      ],
+    });
+    const noBypassResolved = await noBypassHierarchy.canonicalTools();
+    expect(isGoogleSearchTool(noBypassResolved[0])).toBe(true);
+    expect(isVertexAiSearchTool(noBypassResolved[1])).toBe(true);
+  });
+
+  it('wraps bypassed search tools during runOneStepAsync when task mode or SetModelResponseTool adds a framework tool', async () => {
+    class RequestCapturingLlm extends BaseLlm {
+      readonly capturedRequests: LlmRequest[] = [];
+
+      constructor() {
+        super({model: 'custom-non-gemini-model'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        this.capturedRequests.push(llmRequest);
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: 'done'}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Not used.');
+      }
+    }
+
+    const taskLlm = new RequestCapturingLlm();
+    const taskSearchAgent = new LlmAgent({
+      name: 'taskSearchAgent',
+      model: taskLlm,
+      mode: 'task',
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const taskCtx = new InvocationContext({
+      invocationId: 'inv-task-search',
+      agent: taskSearchAgent,
+      session: createSession({id: 'sess-task-search', appName: 'search-app'}),
+      pluginManager: new PluginManager(),
+      userContent: {role: 'user', parts: [{text: 'search something'}]},
+    });
+    for await (const _ of taskSearchAgent.runAsync(taskCtx)) {
+      // consume stream
+    }
+    expect(taskLlm.capturedRequests).toHaveLength(1);
+    expect(taskLlm.capturedRequests[0]?.toolsDict['finish_task']).toBeDefined();
+    expect(
+      isGoogleSearchAgentTool(
+        taskLlm.capturedRequests[0]?.toolsDict['google_search_agent'],
+      ),
+    ).toBe(true);
+
+    const structuredLlm = new RequestCapturingLlm();
+    const structuredVaisAgent = new LlmAgent({
+      name: 'structuredVaisAgent',
+      model: structuredLlm,
+      outputSchema: z4.object({summary: z4.string()}),
+      tools: [
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          bypassMultiToolsLimit: true,
+        }),
+      ],
+    });
+    const structuredCtx = new InvocationContext({
+      invocationId: 'inv-structured-vais',
+      agent: structuredVaisAgent,
+      session: createSession({
+        id: 'sess-structured-vais',
+        appName: 'search-app',
+      }),
+      pluginManager: new PluginManager(),
+      userContent: {role: 'user', parts: [{text: 'summarize docs'}]},
+    });
+    for await (const _ of structuredVaisAgent.runAsync(structuredCtx)) {
+      // consume stream
+    }
+    expect(structuredLlm.capturedRequests).toHaveLength(1);
+    expect(
+      structuredLlm.capturedRequests[0]?.toolsDict[
+        SET_MODEL_RESPONSE_TOOL_NAME
+      ],
+    ).toBeDefined();
+    expect(
+      isDiscoveryEngineSearchTool(
+        structuredLlm.capturedRequests[0]?.toolsDict['discovery_engine_search'],
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps bypassed search tools across beforeToolSelection filtering in task mode and structured-output runs', async () => {
+    class RequestCapturingLlm extends BaseLlm {
+      readonly capturedRequests: LlmRequest[] = [];
+
+      constructor() {
+        super({model: 'custom-non-gemini-model'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        this.capturedRequests.push(llmRequest);
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: 'done'}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Not used.');
+      }
+    }
+
+    class FilteringPlugin extends BasePlugin {
+      readonly seenToolNames: string[] = [];
+
+      constructor(private readonly keepTools: boolean) {
+        super('searchFilterPlugin');
+      }
+
+      override async beforeToolSelection(params: {
+        callbackContext: Context;
+        tools: Readonly<Record<string, BaseTool>>;
+      }): Promise<Record<string, BaseTool>> {
+        this.seenToolNames.push(...Object.keys(params.tools));
+        return this.keepTools ? {...params.tools} : {};
+      }
+    }
+
+    const taskLlm = new RequestCapturingLlm();
+    const taskAgent = new LlmAgent({
+      name: 'taskFilterSearchAgent',
+      model: taskLlm,
+      mode: 'task',
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const taskCanonical = await taskAgent.canonicalTools(
+      await createReadonlyContext(taskAgent),
+    );
+    expect(taskCanonical).toHaveLength(1);
+    expect(isGoogleSearchAgentTool(taskCanonical[0])).toBe(true);
+
+    const keepTaskPlugin = new FilteringPlugin(true);
+    for await (const _ of taskAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-task-filter-keep',
+        agent: taskAgent,
+        session: createSession({id: 'sess-task-keep', appName: 'search-app'}),
+        pluginManager: new PluginManager([keepTaskPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(keepTaskPlugin.seenToolNames).toEqual(['google_search_agent']);
+    expect(
+      isGoogleSearchAgentTool(
+        taskLlm.capturedRequests[0]?.toolsDict['google_search_agent'],
+      ),
+    ).toBe(true);
+
+    const dropTaskPlugin = new FilteringPlugin(false);
+    for await (const _ of taskAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-task-filter-drop',
+        agent: taskAgent,
+        session: createSession({id: 'sess-task-drop', appName: 'search-app'}),
+        pluginManager: new PluginManager([dropTaskPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(
+      taskLlm.capturedRequests[1]?.toolsDict['google_search_agent'],
+    ).toBeUndefined();
+
+    const structuredLlm = new RequestCapturingLlm();
+    const structuredAgent = new LlmAgent({
+      name: 'structuredFilterSearchAgent',
+      model: structuredLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const keepStructuredPlugin = new FilteringPlugin(true);
+    for await (const _ of structuredAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-structured-filter-keep',
+        agent: structuredAgent,
+        session: createSession({
+          id: 'sess-structured-keep',
+          appName: 'search-app',
+        }),
+        pluginManager: new PluginManager([keepStructuredPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(keepStructuredPlugin.seenToolNames).toEqual(['google_search']);
+    expect(
+      isGoogleSearchAgentTool(
+        structuredLlm.capturedRequests[0]?.toolsDict['google_search_agent'],
+      ),
+    ).toBe(true);
+    expect(
+      structuredLlm.capturedRequests[0]?.toolsDict[
+        SET_MODEL_RESPONSE_TOOL_NAME
+      ],
+    ).toBeDefined();
+
+    const dropStructuredPlugin = new FilteringPlugin(false);
+    for await (const _ of structuredAgent.runAsync(
+      new InvocationContext({
+        invocationId: 'inv-structured-filter-drop',
+        agent: structuredAgent,
+        session: createSession({
+          id: 'sess-structured-drop',
+          appName: 'search-app',
+        }),
+        pluginManager: new PluginManager([dropStructuredPlugin]),
+        userContent: {role: 'user', parts: [{text: 'search'}]},
+      }),
+    )) {
+      // consume stream
+    }
+    expect(
+      structuredLlm.capturedRequests[1]?.toolsDict['google_search_agent'],
+    ).toBeUndefined();
+  });
+
+  it('uses the registered DiscoveryEngineSearchTool constructor before falling back to dynamic import', async () => {
+    expect(getRegisteredDiscoveryEngineSearchTool()).toBe(
+      DiscoveryEngineSearchTool,
+    );
+
+    const receivedOptions: Array<
+      ConstructorParameters<DiscoveryEngineSearchToolConstructor>[0]
+    > = [];
+    const createdInstances: BaseTool[] = [];
+
+    class RegisteredSearchToolStub extends BaseTool {
+      constructor(
+        options: ConstructorParameters<DiscoveryEngineSearchToolConstructor>[0],
+      ) {
+        super({
+          name: options.name ?? 'stubDiscoveryEngineSearch',
+          description: options.description ?? 'Stub description.',
+        });
+        receivedOptions.push(options);
+        createdInstances.push(this);
+      }
+
+      override async runAsync(): Promise<unknown> {
+        return {status: 'success', results: []};
+      }
+    }
+
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const agent = new LlmAgent({
+      name: 'registeredVaisAgent',
+      model: new MockLlm(null),
+      tools: [
+        otherTool,
+        new VertexAiSearchTool({
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          filter: 'lang = "en"',
+          maxResults: 3,
+          bypassMultiToolsLimit: true,
+          name: 'registeredSearch',
+          description: 'Registered enterprise search.',
+        }),
+      ],
+    });
+
+    const previous = getRegisteredDiscoveryEngineSearchTool();
+    try {
+      registerDiscoveryEngineSearchTool(RegisteredSearchToolStub);
+      const resolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(resolved).toHaveLength(2);
+      expect(resolved[1]).toBe(createdInstances[0]);
+      expect(receivedOptions).toEqual([
+        {
+          dataStoreId: 'projects/p/locations/global/collections/c/dataStores/d',
+          dataStoreSpecs: undefined,
+          searchEngineId: undefined,
+          filter: 'lang = "en"',
+          maxResults: 3,
+          name: 'registeredSearch',
+          description: 'Registered enterprise search.',
+        },
+      ]);
+
+      // Clearing the registry exercises the unbundled dynamic import fallback.
+      registerDiscoveryEngineSearchTool(undefined);
+      expect(getRegisteredDiscoveryEngineSearchTool()).toBeUndefined();
+      const fallbackResolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(fallbackResolved).toHaveLength(2);
+      expect(isDiscoveryEngineSearchTool(fallbackResolved[1])).toBe(true);
+    } finally {
+      registerDiscoveryEngineSearchTool(previous);
+    }
+  });
+
+  it('uses the registered GoogleSearchAgentTool factory before falling back to dynamic import', async () => {
+    const previous = getRegisteredGoogleSearchAgentToolFactory();
+    expect(previous).toBeTypeOf('function');
+
+    const receivedModels: Array<string | BaseLlm> = [];
+    const createdStub = new FunctionTool({
+      name: 'registeredGoogleSearchStub',
+      description: 'Stub Google Search agent tool.',
+      execute: async () => ({ok: true}),
+    });
+
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const fakeLlm = new MockLlm(null);
+    const agent = new LlmAgent({
+      name: 'registeredGoogleSearchAgent',
+      model: fakeLlm,
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+
+    try {
+      registerGoogleSearchAgentToolFactory((model) => {
+        receivedModels.push(model);
+        return createdStub;
+      });
+      const resolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(resolved).toHaveLength(2);
+      expect(resolved[1]).toBe(createdStub);
+      expect(receivedModels).toEqual([fakeLlm]);
+
+      // Clearing the registry exercises the unbundled dynamic import fallback.
+      registerGoogleSearchAgentToolFactory(undefined);
+      expect(getRegisteredGoogleSearchAgentToolFactory()).toBeUndefined();
+      const fallbackResolved = await agent.canonicalTools(
+        await createReadonlyContext(agent),
+      );
+      expect(fallbackResolved).toHaveLength(2);
+      expect(isGoogleSearchAgentTool(fallbackResolved[1])).toBe(true);
+    } finally {
+      registerGoogleSearchAgentToolFactory(previous);
+    }
   });
 });

@@ -7,8 +7,13 @@ import {Event} from '../events/event.js';
 import {FunctionTool} from '../tools/function_tool.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
+import {logger} from '../utils/logger.js';
 import {BaseAgent} from './base_agent.js';
-import {InvocationContext, PauseTracker} from './invocation_context.js';
+import {
+  type BaseAgentState,
+  InvocationContext,
+  PauseTracker,
+} from './invocation_context.js';
 import {isLlmAgent} from './llm_agent.js';
 import {ReadonlyContext} from './readonly_context.js';
 
@@ -33,6 +38,13 @@ export function createSequentialAgentState(
     currentSubAgent: '',
     ...params,
   };
+}
+
+function parseSequentialAgentState(raw: BaseAgentState): SequentialAgentState {
+  return createSequentialAgentState({
+    currentSubAgent:
+      typeof raw['currentSubAgent'] === 'string' ? raw['currentSubAgent'] : '',
+  });
 }
 
 const TASK_COMPLETED_TOOL_NAME = 'task_completed';
@@ -80,13 +92,34 @@ export class SequentialAgent extends BaseAgent {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    if (this.subAgents.length === 0) {
+    if (context.abortSignal?.aborted || this.subAgents.length === 0) {
       return;
     }
 
-    for (const subAgent of this.subAgents) {
+    const agentState = this.loadAgentState(context, parseSequentialAgentState);
+    const startIndex = this.getStartIndex(agentState);
+
+    let resumingSubAgent = agentState !== undefined;
+    for (let i = startIndex; i < this.subAgents.length; i++) {
       if (context.abortSignal?.aborted) {
         return;
+      }
+
+      const subAgent = this.subAgents[i];
+      if (!resumingSubAgent) {
+        if (context.isResumable) {
+          context.setAgentState(this.name, {
+            agentState: createSequentialAgentState({
+              currentSubAgent: subAgent.name,
+            }),
+          });
+          yield this.createAgentStateEvent(context);
+          if (context.abortSignal?.aborted) {
+            return;
+          }
+        }
+        context.setAgentState(subAgent.name);
+        context.resetSubAgentStates(subAgent.name);
       }
 
       const pauseTracker = new PauseTracker();
@@ -106,7 +139,35 @@ export class SequentialAgent extends BaseAgent {
       if (pauseTracker.shouldPause) {
         return;
       }
+
+      resumingSubAgent = false;
     }
+
+    if (context.isResumable && !context.abortSignal?.aborted) {
+      context.setAgentState(this.name, {endOfAgent: true});
+      yield this.createAgentStateEvent(context);
+    }
+  }
+
+  private getStartIndex(agentState?: SequentialAgentState): number {
+    if (!agentState) {
+      return 0;
+    }
+
+    if (!agentState.currentSubAgent) {
+      return this.subAgents.length;
+    }
+
+    const index = this.subAgents.findIndex(
+      (subAgent) => subAgent.name === agentState.currentSubAgent,
+    );
+    if (index === -1) {
+      logger.warn(
+        `Sub-agent ${agentState.currentSubAgent} was removed so the agent name is not found. Restarting from the beginning.`,
+      );
+      return 0;
+    }
+    return index;
   }
 
   /**

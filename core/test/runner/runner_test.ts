@@ -1091,6 +1091,70 @@ describe('Runner.determineAgentForResumption', () => {
       );
       warn.mockRestore();
     });
+
+    it('skips agentState and endOfAgent checkpoint events in Case 2 routing', async () => {
+      const session = await sessionWith('sessionCheckpointSkip', [
+        createEvent({
+          invocationId: 'inv1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'route me'}]},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'sub_agent1',
+          content: {role: 'model', parts: [{text: 'sub agent reply'}]},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'root_agent',
+          actions: {endOfAgent: true},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'root_agent',
+          actions: {agentState: {step: 'checkpoint'}},
+        }),
+      ]);
+
+      const result = determineAgentForResumption(
+        session,
+        rootAgent,
+        createResumabilityConfig({isResumable: true}),
+      );
+      expect(result).toBe(subAgent1);
+    });
+
+    it('keeps content-bearing events that carry agentState during Case 2 routing', async () => {
+      const session = await sessionWith('sessionContentAgentState', [
+        createEvent({
+          invocationId: 'inv1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'start'}]},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'sub_agent1',
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'fc-1', name: 'askUser', args: {}}}],
+          },
+          longRunningToolIds: ['fc-1'],
+          actions: {agentState: {input: {prompt: 'start'}}},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'root_agent',
+          actions: {endOfAgent: true},
+        }),
+      ]);
+
+      const result = determineAgentForResumption(
+        session,
+        rootAgent,
+        createResumabilityConfig({isResumable: true}),
+      );
+      expect(result).toBe(subAgent1);
+    });
   });
 });
 

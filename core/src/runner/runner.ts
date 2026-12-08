@@ -1222,9 +1222,15 @@ export function determineAgentForResumption(
   for (let i = session.events.length - 1; i >= 0; i--) {
     logger.debug('event:', stringifyWithRedactedInlineData(session.events[i]));
     const event = session.events[i];
-    // Abort-sealing events are skipped too: the root-authored one would
-    // otherwise route the next turn back to the root.
-    if (event.author === 'user' || !event.author || isAbortEvent(event)) {
+    // Abort-sealing and internal state checkpoint events are skipped: neither
+    // carries user-facing agent turns, and otherwise they would route the next
+    // turn back to the emitting agent.
+    if (
+      event.author === 'user' ||
+      !event.author ||
+      isAbortEvent(event) ||
+      isAgentStateCheckpointEvent(event)
+    ) {
       continue;
     }
 
@@ -1249,6 +1255,18 @@ export function determineAgentForResumption(
   // Case 3: default to root agent.
   // =========================================================================
   return rootAgent;
+}
+
+/**
+ * Whether `event` is a contentless state or end-of-agent checkpoint emitted
+ * by `BaseAgent.createAgentStateEvent`. Interrupt events that carry function
+ * call content alongside `actions.agentState` are not pure checkpoints.
+ */
+function isAgentStateCheckpointEvent(event: Event): boolean {
+  return (
+    (event.actions.agentState != null || Boolean(event.actions.endOfAgent)) &&
+    !event.content?.parts?.length
+  );
 }
 
 /**

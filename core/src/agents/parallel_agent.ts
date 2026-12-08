@@ -8,7 +8,11 @@ import {Event} from '../events/event.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
 import {BaseAgent} from './base_agent.js';
-import {InvocationContext} from './invocation_context.js';
+import {
+  createBaseAgentState,
+  InvocationContext,
+  PauseTracker,
+} from './invocation_context.js';
 
 /**
  * A unique symbol to identify ADK agent classes.
@@ -61,26 +65,56 @@ export class ParallelAgent extends BaseAgent {
       return;
     }
 
+    const agentState = this.loadAgentState(context, (raw) =>
+      createBaseAgentState(raw),
+    );
+    if (context.isResumable && agentState === undefined) {
+      context.setAgentState(this.name, {agentState: createBaseAgentState()});
+      yield this.createAgentStateEvent(context);
+      if (context.abortSignal?.aborted) {
+        return;
+      }
+    }
+
+    const directSubAgentNames = new Set(
+      this.subAgents.map((subAgent) => subAgent.name),
+    );
     const branchAbort = createBranchAbort(context.abortSignal);
+    let escalated = false;
+    const pauseTracker = new PauseTracker();
     try {
-      const agentRuns = this.subAgents.map((subAgent) =>
-        subAgent.runAsync(
-          createBranchCtxForSubAgent({
-            agent: this,
-            subAgent,
-            originalContext: context,
-            abortSignal: branchAbort.controller.signal,
-          }),
-        ),
-      );
+      const agentRuns: AsyncGenerator<Event, void, void>[] = [];
+      for (const subAgent of this.subAgents) {
+        if (agentState === undefined) {
+          context.setAgentState(subAgent.name);
+          context.resetSubAgentStates(subAgent.name);
+        }
+
+        const subAgentCtx = createBranchCtxForSubAgent({
+          agent: this,
+          subAgent,
+          originalContext: context,
+          abortSignal: branchAbort.controller.signal,
+        });
+        const isFinished =
+          Object.hasOwn(subAgentCtx.endOfAgents, subAgent.name) &&
+          Boolean(subAgentCtx.endOfAgents[subAgent.name]);
+        if (!isFinished) {
+          agentRuns.push(subAgent.runAsync(subAgentCtx));
+        }
+      }
 
       for await (const event of new Aclosing(
-        mergeAgentRuns(agentRuns, branchAbort.controller),
+        mergeAgentRuns(agentRuns, branchAbort.controller, directSubAgentNames),
       )) {
         if (context.abortSignal?.aborted) {
           return;
         }
 
+        pauseTracker.observe(context, event);
+        if (asksThisAgentToExit(event, directSubAgentNames)) {
+          escalated = true;
+        }
         yield event;
 
         if (context.abortSignal?.aborted) {
@@ -89,6 +123,20 @@ export class ParallelAgent extends BaseAgent {
       }
     } finally {
       branchAbort.dispose();
+    }
+
+    if (pauseTracker.shouldPause || context.abortSignal?.aborted) {
+      return;
+    }
+
+    const allSubAgentsFinished = this.subAgents.every(
+      (subAgent) =>
+        Object.hasOwn(context.endOfAgents, subAgent.name) &&
+        Boolean(context.endOfAgents[subAgent.name]),
+    );
+    if (context.isResumable && (escalated || allSubAgentsFinished)) {
+      context.setAgentState(this.name, {endOfAgent: true});
+      yield this.createAgentStateEvent(context);
     }
   }
 
@@ -176,6 +224,17 @@ function nextAgentRunStep(
   return promise;
 }
 
+function asksThisAgentToExit(
+  event: Event,
+  directSubAgentNames: ReadonlySet<string>,
+): boolean {
+  return Boolean(
+    event.actions.escalate &&
+    event.author !== undefined &&
+    directSubAgentNames.has(event.author),
+  );
+}
+
 /**
  * Merges the agent run event generator.
  *
@@ -186,12 +245,15 @@ function nextAgentRunStep(
  *     agent.
  * @param branchAbortController Controller aborted before closing sibling runs
  *     when merging terminates early or due to an error.
+ * @param directSubAgentNames Names of direct sub-agents whose escalations
+ *     should stop this parallel agent and cancel sibling branches.
  *
  * @yield The next event from the merged generator.
  */
 async function* mergeAgentRuns(
   agentRuns: AsyncGenerator<Event, void, void>[],
   branchAbortController: AbortController,
+  directSubAgentNames: ReadonlySet<string>,
 ): AsyncGenerator<Event, void, void> {
   const closingRuns = agentRuns.map((run) => new Aclosing(run));
   const pendingPromises = new Map<number, Promise<AgentRunStep>>();
@@ -212,6 +274,9 @@ async function* mergeAgentRuns(
       }
 
       yield result.value;
+      if (asksThisAgentToExit(result.value, directSubAgentNames)) {
+        return;
+      }
 
       pendingPromises.set(index, nextAgentRunStep(closingRuns[index], index));
     }
