@@ -7,10 +7,14 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  BaseLlm,
+  BaseLlmConnection,
   BaseTool,
   BaseToolset,
   Context,
+  createBaseAgentState,
   createEvent,
+  createEventActions,
   createResumabilityConfig,
   createSequentialAgentState,
   createSession,
@@ -20,7 +24,9 @@ import {
   isSequentialAgent,
   LlmAgent,
   LlmAgentConfig,
+  LlmResponse,
   logger,
+  ParallelAgent,
   PluginManager,
   ReadonlyContext,
   SequentialAgent,
@@ -942,6 +948,245 @@ describe('SequentialAgent', () => {
       } finally {
         warnSpy.mockRestore();
       }
+    });
+
+    it('stays paused without advancing when a resumed child LlmAgent or ParallelAgent yields zero events', async () => {
+      class SingleTextLlm extends BaseLlm {
+        constructor(private readonly replyText: string) {
+          super({model: 'single-text-llm'});
+        }
+
+        override async *generateContentAsync(): AsyncGenerator<
+          LlmResponse,
+          void,
+          void
+        > {
+          yield {
+            content: {role: 'model', parts: [{text: this.replyText}]},
+          };
+        }
+
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('Live connection is not supported.');
+        }
+      }
+
+      // Case 1: Active child LlmAgent silently pauses on a pending-response LRO.
+      const step1 = new LlmAgent({
+        name: 'step1',
+        model: new SingleTextLlm('step1 finished'),
+      });
+      const step2 = new MockSubAgent({name: 'step2'}, [
+        createEvent({
+          author: 'step2',
+          content: {role: 'model', parts: [{text: 'step2 finished'}]},
+        }),
+      ]);
+      const step2Spy = vi.spyOn(step2, 'runAsync');
+      const seqWithLlm = new SequentialAgent({
+        name: 'seqSilentLlm',
+        subAgents: [step1, step2],
+      });
+      const llmSession = createSession({
+        id: 'sess-seq-silent-llm',
+        appName: 'seq-app',
+        events: [
+          createEvent({
+            invocationId: 'inv-seq-silent-llm',
+            author: 'step1',
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'lro-step1', name: 'asyncJob', args: {}}},
+              ],
+            },
+            longRunningToolIds: ['lro-step1'],
+          }),
+          createEvent({
+            invocationId: 'inv-seq-silent-llm',
+            author: 'step1',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'lro-step1',
+                    name: 'asyncJob',
+                    response: {status: 'pending'},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      });
+      const llmCtx = new InvocationContext({
+        invocationId: 'inv-seq-silent-llm',
+        agent: seqWithLlm,
+        session: llmSession,
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+      llmCtx.setAgentState(seqWithLlm.name, {
+        agentState: createSequentialAgentState({currentSubAgent: 'step1'}),
+      });
+      llmCtx.agentStates[step1.name] = createBaseAgentState();
+
+      const pausedLlmEvents: Event[] = [];
+      for await (const event of seqWithLlm.runAsync(llmCtx)) {
+        llmSession.events.push(event);
+        pausedLlmEvents.push(event);
+      }
+
+      expect(pausedLlmEvents).toEqual([]);
+      expect(step2Spy).not.toHaveBeenCalled();
+      expect(llmCtx.agentStates[seqWithLlm.name]).toEqual({
+        currentSubAgent: 'step1',
+      });
+      expect(llmCtx.endOfAgents[seqWithLlm.name]).toBeFalsy();
+
+      llmSession.events.push(
+        createEvent({
+          invocationId: 'inv-seq-silent-llm',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'lro-step1',
+                  name: 'asyncJob',
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const resumedLlmEvents: Event[] = [];
+      for await (const event of seqWithLlm.runAsync(llmCtx)) {
+        llmSession.events.push(event);
+        resumedLlmEvents.push(event);
+      }
+
+      expect(step2Spy).toHaveBeenCalledTimes(1);
+      expect(resumedLlmEvents.map((e) => e.author)).toEqual([
+        'step1',
+        'step1',
+        'seqSilentLlm',
+        'step2',
+        'seqSilentLlm',
+      ]);
+      expect(resumedLlmEvents.at(-1)?.actions.endOfAgent).toBe(true);
+
+      // Case 2: Active child ParallelAgent silently pauses on a descendant branch.
+      const workerA = new LlmAgent({
+        name: 'workerA',
+        model: new SingleTextLlm('workerA finished'),
+      });
+      const workerB = new LlmAgent({
+        name: 'workerB',
+        model: new SingleTextLlm('workerB unused'),
+      });
+      const parStage = new ParallelAgent({
+        name: 'parStage',
+        subAgents: [workerA, workerB],
+      });
+      const afterPar = new MockSubAgent({name: 'afterPar'}, [
+        createEvent({
+          author: 'afterPar',
+          content: {role: 'model', parts: [{text: 'after parallel'}]},
+        }),
+      ]);
+      const afterParSpy = vi.spyOn(afterPar, 'runAsync');
+      const seqWithPar = new SequentialAgent({
+        name: 'seqSilentPar',
+        subAgents: [parStage, afterPar],
+      });
+      const parSession = createSession({
+        id: 'sess-seq-silent-par',
+        appName: 'seq-app',
+        events: [
+          createEvent({
+            invocationId: 'inv-seq-silent-par',
+            author: 'workerA',
+            branch: 'parStage.workerA',
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'lro-par-1', name: 'asyncJob', args: {}}},
+              ],
+            },
+            longRunningToolIds: ['lro-par-1'],
+          }),
+          createEvent({
+            invocationId: 'inv-seq-silent-par',
+            author: 'workerB',
+            branch: 'parStage.workerB',
+            actions: createEventActions({endOfAgent: true}),
+          }),
+        ],
+      });
+      const parCtx = new InvocationContext({
+        invocationId: 'inv-seq-silent-par',
+        agent: seqWithPar,
+        session: parSession,
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+      parCtx.setAgentState(seqWithPar.name, {
+        agentState: createSequentialAgentState({currentSubAgent: 'parStage'}),
+      });
+      parCtx.agentStates[parStage.name] = createBaseAgentState();
+      parCtx.agentStates[workerA.name] = createBaseAgentState();
+      parCtx.endOfAgents[workerB.name] = true;
+
+      const pausedParEvents: Event[] = [];
+      for await (const event of seqWithPar.runAsync(parCtx)) {
+        parSession.events.push(event);
+        pausedParEvents.push(event);
+      }
+
+      expect(pausedParEvents).toEqual([]);
+      expect(afterParSpy).not.toHaveBeenCalled();
+      expect(parCtx.endOfAgents[seqWithPar.name]).toBeFalsy();
+
+      parSession.events.push(
+        createEvent({
+          invocationId: 'inv-seq-silent-par',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'lro-par-1',
+                  name: 'asyncJob',
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const resumedParEvents: Event[] = [];
+      for await (const event of seqWithPar.runAsync(parCtx)) {
+        parSession.events.push(event);
+        resumedParEvents.push(event);
+      }
+
+      expect(afterParSpy).toHaveBeenCalledTimes(1);
+      expect(resumedParEvents.map((e) => e.author)).toEqual([
+        'workerA',
+        'workerA',
+        'parStage',
+        'seqSilentPar',
+        'afterPar',
+        'seqSilentPar',
+      ]);
+      expect(resumedParEvents.at(-1)?.actions.endOfAgent).toBe(true);
     });
   });
 });

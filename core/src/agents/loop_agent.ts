@@ -12,6 +12,7 @@ import {BaseAgent, BaseAgentConfig} from './base_agent.js';
 import {
   type BaseAgentState,
   InvocationContext,
+  isLastBranchEventPaused,
   PauseTracker,
 } from './invocation_context.js';
 
@@ -127,13 +128,10 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
     let {timesLooped, startIndex} = this.getStartState(agentState);
 
     let shouldExit = false;
+    let shouldPause = false;
     const pauseTracker = new PauseTracker();
 
-    while (
-      timesLooped < this.maxIterations &&
-      !shouldExit &&
-      !pauseTracker.shouldPause
-    ) {
+    while (timesLooped < this.maxIterations && !shouldExit && !shouldPause) {
       if (context.abortSignal?.aborted) {
         return;
       }
@@ -180,19 +178,25 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
           }
         }
 
-        if (shouldExit || pauseTracker.shouldPause) {
+        const subAgentEnded =
+          Object.hasOwn(context.endOfAgents, subAgent.name) &&
+          Boolean(context.endOfAgents[subAgent.name]);
+        shouldPause =
+          pauseTracker.shouldPause ||
+          (!subAgentEnded && isLastBranchEventPaused(context));
+        if (shouldExit || shouldPause) {
           break;
         }
       }
 
-      if (!pauseTracker.shouldPause && !context.abortSignal?.aborted) {
+      if (!shouldPause && !context.abortSignal?.aborted) {
         startIndex = 0;
         timesLooped++;
         context.resetSubAgentStates(this.name);
       }
     }
 
-    if (pauseTracker.shouldPause || context.abortSignal?.aborted) {
+    if (shouldPause || context.abortSignal?.aborted) {
       return;
     }
 

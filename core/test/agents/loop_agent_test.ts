@@ -7,6 +7,8 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  BaseLlm,
+  BaseLlmConnection,
   createEvent,
   createEventActions,
   createLoopAgentState,
@@ -15,6 +17,8 @@ import {
   Event,
   InvocationContext,
   isLoopAgent,
+  LlmAgent,
+  LlmResponse,
   logger,
   LoopAgent,
   type LoopAgentState,
@@ -1381,6 +1385,143 @@ describe('LoopAgent stream cleanup and abort handling', () => {
     expect(childWithoutEndRuns).toBe(2);
     expect(childWithEndRuns).toBe(2);
     expect(resumedEvents.at(-1)?.author).toBe('loopWithPartialParallel');
+    expect(resumedEvents.at(-1)?.actions.endOfAgent).toBe(true);
+  });
+
+  it('stays paused without advancing steps or loop iterations when a resumed child LlmAgent yields zero events', async () => {
+    let llmCalls = 0;
+    class CountingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'counting-loop-llm'});
+      }
+
+      override async *generateContentAsync(): AsyncGenerator<
+        LlmResponse,
+        void,
+        void
+      > {
+        llmCalls += 1;
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: `step1 pass ${llmCalls}`}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connection is not supported.');
+      }
+    }
+
+    const step1 = new LlmAgent({
+      name: 'step1',
+      model: new CountingLlm(),
+    });
+    const step2 = new MockSubAgent({name: 'step2'}, [
+      createEvent({
+        author: 'step2',
+        content: {role: 'model', parts: [{text: 'step2 pass'}]},
+      }),
+    ]);
+    const step2Spy = vi.spyOn(step2, 'runAsync');
+    const loopAgent = new LoopAgent({
+      name: 'silentPauseLoop',
+      maxIterations: 2,
+      subAgents: [step1, step2],
+    });
+    const session = createSession({
+      id: 'sess-loop-silent-pause',
+      appName: 'loop-app',
+      events: [
+        createEvent({
+          invocationId: 'inv-loop-silent-pause',
+          author: 'step1',
+          content: {
+            role: 'model',
+            parts: [
+              {functionCall: {id: 'lro-loop-1', name: 'asyncJob', args: {}}},
+            ],
+          },
+          longRunningToolIds: ['lro-loop-1'],
+        }),
+        createEvent({
+          invocationId: 'inv-loop-silent-pause',
+          author: 'step1',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'lro-loop-1',
+                  name: 'asyncJob',
+                  response: {status: 'pending'},
+                },
+              },
+            ],
+          },
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-loop-silent-pause',
+      agent: loopAgent,
+      session,
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    ctx.setAgentState(loopAgent.name, {
+      agentState: createLoopAgentState({
+        currentSubAgent: 'step1',
+        timesLooped: 0,
+      }),
+    });
+    ctx.agentStates[step1.name] = {savedStep1: true};
+
+    const pausedEvents: Event[] = [];
+    for await (const event of loopAgent.runAsync(ctx)) {
+      session.events.push(event);
+      pausedEvents.push(event);
+    }
+
+    expect(pausedEvents).toEqual([]);
+    expect(llmCalls).toBe(0);
+    expect(step2Spy).not.toHaveBeenCalled();
+    expect(ctx.agentStates[loopAgent.name]).toEqual({
+      currentSubAgent: 'step1',
+      timesLooped: 0,
+    });
+    expect(ctx.agentStates[step1.name]).toEqual({savedStep1: true});
+    expect(ctx.endOfAgents[loopAgent.name]).toBeFalsy();
+
+    session.events.push(
+      createEvent({
+        invocationId: 'inv-loop-silent-pause',
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'lro-loop-1',
+                name: 'asyncJob',
+                response: {status: 'done'},
+              },
+            },
+          ],
+        },
+      }),
+    );
+
+    const resumedEvents: Event[] = [];
+    for await (const event of loopAgent.runAsync(ctx)) {
+      session.events.push(event);
+      resumedEvents.push(event);
+    }
+
+    expect(llmCalls).toBe(2);
+    expect(step2Spy).toHaveBeenCalledTimes(2);
+    expect(resumedEvents.at(-1)?.author).toBe('silentPauseLoop');
     expect(resumedEvents.at(-1)?.actions.endOfAgent).toBe(true);
   });
 });

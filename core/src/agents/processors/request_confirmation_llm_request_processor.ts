@@ -19,13 +19,14 @@ import {
   ToolConfirmation,
 } from '../../tools/tool_confirmation.js';
 import {isSegmentPrefix} from '../../utils/branch_trie.js';
-import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {Context} from '../context.js';
 import {
+  extractConfirmationResponseFields,
+  NEGATIVE_CONFIRMATION_WORDS,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
-  handleFunctionCallList,
-} from '../functions.js';
+} from '../framework_function_calls.js';
+import {handleFunctionCallList} from '../functions.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
@@ -267,15 +268,7 @@ function collectApprovals(
 function parseToolConfirmation(
   response: Record<string, unknown>,
 ): ToolConfirmation {
-  let fields: Record<string, unknown> = response;
-  if (
-    Object.keys(response).length === 1 &&
-    Object.hasOwn(response, 'response') &&
-    typeof response['response'] === 'string'
-  ) {
-    const parsed: unknown = JSON.parse(response['response']);
-    fields = isJsonObject(parsed) ? parsed : Object.create(null);
-  }
+  const fields = extractConfirmationResponseFields(response);
 
   return new ToolConfirmation({
     hint:
@@ -545,19 +538,6 @@ const AFFIRMATIVE = new Set([
   'confirmed',
 ]);
 
-/** Words interpreted as an explicit denial when a user confirms by plain text. */
-const NEGATIVE = new Set([
-  'no',
-  'n',
-  'false',
-  'reject',
-  'rejected',
-  'deny',
-  'denied',
-  'cancel',
-  'cancelled',
-]);
-
 /**
  * Maps a plain-text user reply to a confirmation for the single pending
  * `adk_request_confirmation` call it is answering, so an interactive user can
@@ -651,7 +631,7 @@ function mapPlainTextConfirmation(
   let confirmed: boolean;
   if (AFFIRMATIVE.has(normalized)) {
     confirmed = true;
-  } else if (NEGATIVE.has(normalized)) {
+  } else if (NEGATIVE_CONFIRMATION_WORDS.has(normalized)) {
     confirmed = false;
   } else {
     return none; // unrecognized -> no decision, leave the gate pending
