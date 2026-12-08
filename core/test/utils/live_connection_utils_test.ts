@@ -500,4 +500,152 @@ describe('LiveResponseAggregator', () => {
       },
     ]);
   });
+
+  it('splits functionCall parts out of a mixed text and functionCall modelTurn', () => {
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+
+    const res1 = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking. '},
+                {
+                  functionCall: {
+                    id: 'fc-1',
+                    name: 'lookup',
+                    args: {q: 'x'},
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      ),
+    );
+
+    expect(res1).toEqual([
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Checking. '}],
+        },
+        partial: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Checking. '}],
+        },
+        partial: false,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-1',
+                name: 'lookup',
+                args: {q: 'x'},
+              },
+            },
+          ],
+        },
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+
+    const res2 = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {turnComplete: true},
+        }),
+      ),
+    );
+    expect(res2).toEqual([
+      {
+        turnComplete: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+  });
+
+  it('splits thought text and functionCall parts when combined in one turnComplete modelTurn', () => {
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+
+    const res = Array.from(
+      aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Thinking...', thought: true},
+                {text: 'Checking. '},
+                {
+                  functionCall: {
+                    id: 'fc-2',
+                    name: 'lookup',
+                    args: {q: 'y'},
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        }),
+      ),
+    );
+
+    expect(res).toEqual([
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Thinking...', thought: true}],
+        },
+        partial: false,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Thinking...', thought: true}, {text: 'Checking. '}],
+        },
+        partial: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Checking. '}],
+        },
+        partial: false,
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-2',
+                name: 'lookup',
+                args: {q: 'y'},
+              },
+            },
+          ],
+        },
+        modelVersion: 'gemini-2.5-flash',
+      },
+      {
+        turnComplete: true,
+        modelVersion: 'gemini-2.5-flash',
+      },
+    ]);
+  });
 });

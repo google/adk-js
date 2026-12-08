@@ -64,8 +64,23 @@ export class LiveResponseAggregator {
       }
 
       if (content && content.parts) {
+        const functionCallParts = content.parts.filter((p) => p.functionCall);
+        const nonFunctionCallParts = content.parts.filter(
+          (p) => !p.functionCall,
+        );
+        const hasText = nonFunctionCallParts.some((p) => Boolean(p.text));
+        // Emit functionCall parts in a separate non-partial response so
+        // partial live chunks carry streamed text only and tool calls still run.
+        const shouldSplitFunctionCalls =
+          hasText && functionCallParts.length > 0;
+        const primaryParts = shouldSplitFunctionCalls
+          ? nonFunctionCallParts
+          : content.parts;
+
         const llmResponse: LlmResponse = {
-          content: content as Content,
+          content: shouldSplitFunctionCalls
+            ? {...content, parts: primaryParts}
+            : (content as Content),
           ...(serverContent.interrupted !== undefined
             ? {interrupted: serverContent.interrupted}
             : {}),
@@ -76,8 +91,8 @@ export class LiveResponseAggregator {
           llmResponse.groundingMetadata = serverContent.groundingMetadata;
         }
 
-        const hasInlineData = content.parts.some((p) => p.inlineData);
-        for (const part of content.parts) {
+        const hasInlineData = primaryParts.some((p) => p.inlineData);
+        for (const part of primaryParts) {
           if (part.text) {
             const currentIsThought = !!part.thought;
             if (this.text && currentIsThought !== this.isThought) {
@@ -92,13 +107,32 @@ export class LiveResponseAggregator {
         }
 
         // don't yield the merged text event when receiving audio data
-        if (this.text && !content.parts.some((p) => p.text) && !hasInlineData) {
+        if (this.text && !hasText && !hasInlineData) {
           yield this.buildFullTextResponse(this.text, this.isThought);
           this.text = '';
           this.isThought = false;
         }
 
         yield llmResponse;
+
+        if (shouldSplitFunctionCalls) {
+          if (this.text) {
+            yield this.buildFullTextResponse(this.text, this.isThought);
+            this.text = '';
+            this.isThought = false;
+          }
+          yield {
+            content: {
+              ...content,
+              role: content.role ?? 'model',
+              parts: functionCallParts,
+            },
+            ...(serverContent.interrupted !== undefined
+              ? {interrupted: serverContent.interrupted}
+              : {}),
+            ...(this.modelVersion ? {modelVersion: this.modelVersion} : {}),
+          };
+        }
       }
 
       if (serverContent.inputTranscription) {

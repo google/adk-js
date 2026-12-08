@@ -860,6 +860,48 @@ describe('GeminiLlmConnection', () => {
       expect((await generator.next()).done).toBe(true);
     });
 
+    it('splits mixed text and functionCall parts within a single modelTurn into a non-partial tool response', async () => {
+      const connection = new GeminiLlmConnection(
+        mockSession,
+        'gemini-2.5-flash',
+        messageQueue,
+      );
+      const generator = connection.receive();
+
+      messageQueue.push(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              parts: [
+                {text: 'Checking. '},
+                {functionCall: {id: 'fc-1', name: 'lookup', args: {q: 'x'}}},
+              ],
+            },
+          },
+        }),
+      );
+      messageQueue.close();
+
+      expect((await generator.next()).value).toEqual({
+        content: {parts: [{text: 'Checking. '}]},
+        partial: true,
+        modelVersion: 'gemini-2.5-flash',
+      });
+      expect((await generator.next()).value).toEqual({
+        content: {role: 'model', parts: [{text: 'Checking. '}]},
+        partial: false,
+        modelVersion: 'gemini-2.5-flash',
+      });
+      expect((await generator.next()).value).toEqual({
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-1', name: 'lookup', args: {q: 'x'}}}],
+        },
+        modelVersion: 'gemini-2.5-flash',
+      });
+      expect((await generator.next()).done).toBe(true);
+    });
+
     it('should buffer tool calls and yield at turnComplete for non-Gemini 3.x', async () => {
       const connection = new GeminiLlmConnection(
         mockSession,

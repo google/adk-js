@@ -124,6 +124,43 @@ describe('Event Utils', () => {
       const event = createEvent();
       expect(isFinalResponse(event)).toBe(true);
     });
+
+    const authConfig: AuthConfig = {
+      authScheme: {
+        type: 'apiKey',
+        in: 'header',
+        name: 'x-api-key',
+      },
+      credentialKey: 'testKey',
+    };
+
+    it.each([
+      {
+        reason: 'longRunningToolIds is set',
+        event: createEvent({
+          partial: true,
+          longRunningToolIds: ['tool-1'],
+        }),
+      },
+      {
+        reason: 'skipSummarization is set',
+        event: createEvent({
+          partial: true,
+          actions: createEventActions({skipSummarization: true}),
+        }),
+      },
+      {
+        reason: 'requestedAuthConfigs is set',
+        event: createEvent({
+          partial: true,
+          actions: createEventActions({
+            requestedAuthConfigs: {'tool-1': authConfig},
+          }),
+        }),
+      },
+    ])('returns false when event is partial even if $reason', ({event}) => {
+      expect(isFinalResponse(event)).toBe(false);
+    });
   });
 
   describe('getFunctionCalls', () => {

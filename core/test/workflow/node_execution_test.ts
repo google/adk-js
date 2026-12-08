@@ -500,3 +500,151 @@ describe('outputFor — which nodes an output answers for', () => {
     }
   });
 });
+
+describe('partial events with longRunningToolIds', () => {
+  async function runChildCollectingEvents(
+    node: BaseNode,
+    input: unknown,
+  ): Promise<{child: NodeContext; events: Event[]}> {
+    const channel = new AsyncQueue<Event>();
+    const root = new NodeContext({
+      invocationContext: createIc(),
+      channel,
+      nodePath: '',
+      runId: 'root',
+    });
+    const events: Event[] = [];
+    const childPromise = executeChildNode({parent: root, node, input});
+    const settle = childPromise.then(
+      () => channel.close(),
+      (err) => channel.fail(err),
+    );
+    for await (const event of channel) {
+      events.push(event);
+    }
+    await settle;
+    return {child: await childPromise, events};
+  }
+
+  it('does not record interruptIds or agentState on a partial event when no final interrupt follows', async () => {
+    class PartialOnlyNode extends BaseNode {
+      protected async *runImpl() {
+        yield createEvent({
+          partial: true,
+          longRunningToolIds: ['partial-1'],
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'partial-1', name: 'ask', args: {}}}],
+          },
+        });
+        yield 'done';
+      }
+    }
+
+    const {child, events} = await runChildCollectingEvents(
+      new PartialOnlyNode({name: 'partialOnly'}),
+      'input-value',
+    );
+
+    const partialEvent = events.find((event) => event.partial);
+    expect(partialEvent).toBeDefined();
+    expect(partialEvent?.actions.agentState).toBeUndefined();
+    expect(child.interruptIds).toEqual([]);
+    expect(
+      events.filter((event) => event.actions.agentState !== undefined),
+    ).toEqual([]);
+  });
+
+  it('records interruptIds and agentState only on the final non-partial interrupt event', async () => {
+    class PartialThenFinalInterruptNode extends BaseNode {
+      protected async *runImpl() {
+        yield createEvent({
+          partial: true,
+          longRunningToolIds: ['partial-1'],
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'partial-1', name: 'ask', args: {}}}],
+          },
+        });
+        yield createEvent({
+          partial: false,
+          longRunningToolIds: ['final-1'],
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'final-1', name: 'ask', args: {}}}],
+          },
+        });
+      }
+    }
+
+    const {child, events} = await runChildCollectingEvents(
+      new PartialThenFinalInterruptNode({name: 'partialThenFinal'}),
+      'my-input',
+    );
+
+    expect(child.interruptIds).toEqual(['final-1']);
+    const partialEvent = events.find((event) => event.partial);
+    const finalEvent = events.find((event) => !event.partial);
+    expect(partialEvent?.actions.agentState).toBeUndefined();
+    expect(finalEvent?.actions.agentState).toEqual({input: 'my-input'});
+  });
+
+  it('still calls recordInputForResume for a child interrupt after a partial event with longRunningToolIds', async () => {
+    class InterruptingLeaf extends BaseNode {
+      protected async *runImpl() {
+        yield createEvent({
+          partial: false,
+          longRunningToolIds: ['child-1'],
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'child-1', name: 'ask', args: {}}}],
+          },
+        });
+      }
+    }
+
+    class ParentWithPartialAndChildInterrupt extends BaseNode {
+      constructor(private readonly leaf: BaseNode) {
+        super({name: 'parentNode'});
+      }
+
+      protected async *runImpl(ctx: NodeContext) {
+        yield createEvent({
+          partial: true,
+          longRunningToolIds: ['partial-1'],
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'partial-1', name: 'ask', args: {}}}],
+          },
+        });
+        const childRun = await ctx.runNode(this.leaf, 'child-in');
+        for (const id of childRun.interruptIds) {
+          if (!ctx.interruptIds.includes(id)) {
+            ctx.interruptIds.push(id);
+          }
+        }
+      }
+    }
+
+    const {child, events} = await runChildCollectingEvents(
+      new ParentWithPartialAndChildInterrupt(
+        new InterruptingLeaf({name: 'leaf'}),
+      ),
+      'parent-in',
+    );
+
+    expect(child.interruptIds).toEqual(['child-1']);
+    const partialEvent = events.find((event) => event.partial);
+    expect(partialEvent?.actions.agentState).toBeUndefined();
+
+    const parentCheckpoint = events.find(
+      (event) =>
+        !event.partial &&
+        event.nodeInfo?.path === 'parentNode' &&
+        event.actions.agentState !== undefined,
+    );
+    expect(parentCheckpoint).toBeDefined();
+    expect(parentCheckpoint?.longRunningToolIds).toEqual(['child-1']);
+    expect(parentCheckpoint?.actions.agentState).toEqual({input: 'parent-in'});
+  });
+});

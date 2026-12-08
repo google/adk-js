@@ -5,6 +5,7 @@
  */
 
 import {
+  DataPart,
   Task,
   TaskArtifactUpdateEvent,
   TaskStatusUpdateEvent,
@@ -25,6 +26,7 @@ import {
   createEventActions,
   createSession,
   type GenAIPartToA2APartConverter,
+  LlmAgent,
   Runner,
   RunnerConfig,
   Session,
@@ -1357,6 +1359,177 @@ describe('A2AAgentExecutor', () => {
         },
         metadata: EXPECTED_SESSION_METADATA,
       });
+    });
+  });
+
+  describe('partial streaming function call events', () => {
+    it('omits adk_is_long_running on partial artifacts and pauses with complete args on the final event', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            yield createEvent({
+              author: 'model',
+              partial: true,
+              longRunningToolIds: ['lr-call-1'],
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'lr-call-1',
+                      name: 'askApproval',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+              actions: createEventActions(),
+            });
+            yield createEvent({
+              author: 'model',
+              partial: false,
+              longRunningToolIds: ['lr-call-1'],
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'lr-call-1',
+                      name: 'askApproval',
+                      args: {approved: true},
+                    },
+                  },
+                ],
+              },
+              actions: createEventActions(),
+            });
+          },
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          agent: new LlmAgent({name: 'model'}),
+          sessionService: mockSessionService,
+        },
+      });
+
+      await executor.execute(createRequestContext(), mockEventBus);
+
+      const published = mockEventBus.publish.mock.calls.map(([event]) => event);
+      const artifactEvents = published.filter(
+        (event): event is TaskArtifactUpdateEvent =>
+          event.kind === 'artifact-update',
+      );
+      expect(artifactEvents).toHaveLength(2);
+
+      const partialArtifact = artifactEvents[0];
+      expect(partialArtifact.append).toBe(true);
+      expect(partialArtifact.lastChunk).toBe(false);
+      expect(partialArtifact.metadata?.adk_partial).toBe(true);
+      expect(partialArtifact.metadata?.adk_is_long_running).toBe(false);
+      const partialDataPart = partialArtifact.artifact.parts[0] as DataPart;
+      expect(partialDataPart.metadata?.adk_is_long_running).toBeUndefined();
+
+      const finalArtifact = artifactEvents[1];
+      expect(finalArtifact.lastChunk).toBe(true);
+      expect(finalArtifact.metadata?.adk_is_long_running).toBe(true);
+      const finalDataPart = finalArtifact.artifact.parts[0] as DataPart;
+      expect(finalDataPart.metadata?.adk_is_long_running).toBe(true);
+
+      const finalStatus = published.at(-1) as TaskStatusUpdateEvent;
+      expect(finalStatus.kind).toBe('status-update');
+      expect(finalStatus.final).toBe(true);
+      expect(finalStatus.status.state).toBe('input-required');
+      const statusDataPart = finalStatus.status.message?.parts[0] as DataPart;
+      expect(statusDataPart.data).toEqual({
+        id: 'lr-call-1',
+        name: 'askApproval',
+        args: {approved: true},
+      });
+    });
+
+    it('completes when a partial long-running call is followed by plain text', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            yield createEvent({
+              author: 'model',
+              partial: true,
+              longRunningToolIds: ['lr-call-2'],
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'lr-call-2',
+                      name: 'askApproval',
+                      args: {},
+                    },
+                  },
+                ],
+              },
+              actions: createEventActions(),
+            });
+            yield createEvent({
+              author: 'model',
+              partial: false,
+              content: {
+                role: 'model',
+                parts: [{text: 'Finished without calling tool'}],
+              },
+              actions: createEventActions(),
+            });
+          },
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {
+          appName: 'test-app',
+          agent: new LlmAgent({name: 'model'}),
+          sessionService: mockSessionService,
+        },
+      });
+
+      await executor.execute(createRequestContext(), mockEventBus);
+
+      const published = mockEventBus.publish.mock.calls.map(([event]) => event);
+      const partialArtifact = published.find(
+        (event): event is TaskArtifactUpdateEvent =>
+          event.kind === 'artifact-update' && Boolean(event.append),
+      );
+      expect(partialArtifact?.metadata?.adk_is_long_running).toBe(false);
+      expect(
+        (partialArtifact?.artifact.parts[0] as DataPart | undefined)?.metadata
+          ?.adk_is_long_running,
+      ).toBeUndefined();
+
+      const finalStatus = published.at(-1) as TaskStatusUpdateEvent;
+      expect(finalStatus.kind).toBe('status-update');
+      expect(finalStatus.final).toBe(true);
+      expect(finalStatus.status.state).toBe('completed');
     });
   });
 });

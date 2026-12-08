@@ -107,7 +107,9 @@ import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
 } from '../../src/utils/fencing_utils.js';
+import {LiveResponseAggregator} from '../../src/utils/live_connection_utils.js';
 import {logger} from '../../src/utils/logger.js';
+import {liveServerMessage} from '../utils/live_server_message_test_utils.js';
 
 class MockLlmConnection implements BaseLlmConnection {
   sendHistory(_history: Content[]): Promise<void> {
@@ -1615,6 +1617,208 @@ describe('LlmAgent partial function call events', () => {
 
     expect(executed).toEqual(['only']);
     expect(history).toEqual(['text', 'call', 'response', 'text']);
+  });
+
+  it('leaves longRunningToolIds empty on partial function call chunks for LongRunningFunctionTool in SSE mode', async () => {
+    const executedArgs: Array<{ticketId: string}> = [];
+    const startApproval = new LongRunningFunctionTool({
+      name: 'startApproval',
+      description: 'Starts an approval task.',
+      parameters: z4.object({ticketId: z4.string()}),
+      execute: async (args) => {
+        executedArgs.push(args);
+        return undefined;
+      },
+    });
+    const model = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lr-stream-1',
+                  name: 'startApproval',
+                  args: {},
+                  partialArgs: [
+                    {
+                      jsonPath: '$.ticketId',
+                      stringValue: 'T-',
+                      willContinue: true,
+                    },
+                  ],
+                  willContinue: true,
+                },
+              },
+            ],
+          },
+          partial: true,
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lr-stream-1',
+                  name: 'startApproval',
+                  args: {},
+                  partialArgs: [
+                    {
+                      jsonPath: '$.ticketId',
+                      stringValue: '42',
+                      willContinue: false,
+                    },
+                  ],
+                  willContinue: true,
+                },
+              },
+            ],
+          },
+          partial: true,
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lr-stream-1',
+                  name: 'startApproval',
+                  args: {ticketId: 'T-42'},
+                  willContinue: false,
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+      ],
+      [{content: {role: 'model', parts: [{text: 'unexpected second turn'}]}}],
+    ]);
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'test-app',
+      agent: new LlmAgent({
+        name: 'lrStreamAgent',
+        model,
+        tools: [startApproval],
+      }),
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start approval'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      events.push(event);
+    }
+
+    const partialEvents = events.filter((event) => event.partial);
+    const finalModelEvents = events.filter(
+      (event) => !event.partial && event.author === 'lrStreamAgent',
+    );
+    expect(partialEvents).toHaveLength(2);
+    for (const partialEvent of partialEvents) {
+      expect(partialEvent.longRunningToolIds).toEqual([]);
+      expect(isFinalResponse(partialEvent)).toBe(false);
+    }
+    expect(finalModelEvents).toHaveLength(1);
+    expect(finalModelEvents[0].longRunningToolIds).toEqual(['fc-lr-stream-1']);
+    expect(isFinalResponse(finalModelEvents[0])).toBe(true);
+    expect(executedArgs).toEqual([{ticketId: 'T-42'}]);
+    expect(model.callCount).toBe(1);
+
+    const stored = await sessionService.getSession({
+      appName: 'test-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(stored?.events).toHaveLength(2);
+    expect(stored?.events[1].partial).toBe(false);
+    expect(stored?.events[1].longRunningToolIds).toEqual(['fc-lr-stream-1']);
+
+    // A consumer stopping on isFinalResponse must not exit on partial chunks.
+    const consumerSession = await sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+    });
+    const consumerModel = new CountingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lr-stream-2',
+                  name: 'startApproval',
+                  args: {},
+                  partialArgs: [
+                    {
+                      jsonPath: '$.ticketId',
+                      stringValue: 'T-9',
+                      willContinue: true,
+                    },
+                  ],
+                  willContinue: true,
+                },
+              },
+            ],
+          },
+          partial: true,
+        },
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-lr-stream-2',
+                  name: 'startApproval',
+                  args: {ticketId: 'T-99'},
+                  willContinue: false,
+                },
+              },
+            ],
+          },
+          partial: false,
+        },
+      ],
+    ]);
+    const consumerRunner = new Runner({
+      appName: 'test-app',
+      agent: new LlmAgent({
+        name: 'lrConsumerAgent',
+        model: consumerModel,
+        tools: [startApproval],
+      }),
+      sessionService,
+    });
+    const consumerEvents: Event[] = [];
+    for await (const event of consumerRunner.runAsync({
+      userId: 'user-1',
+      sessionId: consumerSession.id,
+      newMessage: {role: 'user', parts: [{text: 'start approval'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      consumerEvents.push(event);
+      if (isFinalResponse(event)) {
+        break;
+      }
+    }
+    expect(consumerEvents).toHaveLength(2);
+    expect(consumerEvents[0].partial).toBe(true);
+    expect(consumerEvents[1].partial).toBe(false);
+    expect(consumerEvents[1].longRunningToolIds).toEqual(['fc-lr-stream-2']);
   });
 });
 
@@ -3140,6 +3344,284 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
         },
       },
     ]);
+  });
+
+  it('leaves longRunningToolIds empty and skips execution on partial function calls in postprocessLive', async () => {
+    const execute = vi.fn(async () => ({status: 'started'}));
+    const longRunningTool = new LongRunningFunctionTool({
+      name: 'startLiveJob',
+      description: 'Starts a background job in live mode.',
+      parameters: z4.object({jobId: z4.string()}),
+      execute,
+    });
+    const connection = new ScriptedLiveConnection([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-lr-1',
+                name: 'startLiveJob',
+                args: {},
+                partialArgs: [
+                  {
+                    jsonPath: '$.jobId',
+                    stringValue: 'job-',
+                    willContinue: true,
+                  },
+                ],
+                willContinue: true,
+              },
+            },
+          ],
+        },
+        partial: true,
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-live-lr-1',
+                name: 'startLiveJob',
+                args: {jobId: 'job-42'},
+                willContinue: false,
+              },
+            },
+          ],
+        },
+        partial: false,
+        turnComplete: true,
+      },
+    ]);
+    const llm = new ScriptedLiveLlm(connection);
+    const agent = new LlmAgent({
+      name: 'liveLrAgent',
+      model: llm,
+      tools: [longRunningTool],
+    });
+    const session = createSession({
+      id: 'sess-live-lr',
+      appName: 'test-app',
+      userId: 'test-user',
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-lr',
+      session,
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+    } finally {
+      liveRequestQueue.close();
+    }
+
+    const partialEvent = events.find((event) => event.partial);
+    const finalCallEvent = events.find(
+      (event) =>
+        !event.partial &&
+        event.content?.parts?.some((part) => part.functionCall !== undefined),
+    );
+    expect(partialEvent).toBeDefined();
+    expect(finalCallEvent).toBeDefined();
+    if (!partialEvent || !finalCallEvent) {
+      throw new Error('Expected both partial and final call events.');
+    }
+    expect(partialEvent.longRunningToolIds).toEqual([]);
+    expect(isFinalResponse(partialEvent)).toBe(false);
+    expect(finalCallEvent.longRunningToolIds).toEqual(['fc-live-lr-1']);
+    expect(isFinalResponse(finalCallEvent)).toBe(true);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledWith({jobId: 'job-42'}, expect.anything());
+  });
+
+  it('executes functionCall parts emitted alongside text by LiveResponseAggregator in runLive', async () => {
+    const execute = vi.fn(async ({q}: {q: string}) => ({
+      answer: `result:${q}`,
+    }));
+    const lookupTool = new FunctionTool({
+      name: 'lookup',
+      description: 'Looks up an item.',
+      parameters: z4.object({q: z4.string()}),
+      execute,
+    });
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+    const aggregatedResponses = [
+      ...aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking. '},
+                {
+                  functionCall: {
+                    id: 'fc-mixed-1',
+                    name: 'lookup',
+                    args: {q: 'x'},
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      ),
+      ...aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {turnComplete: true},
+        }),
+      ),
+    ];
+
+    const connection = new ScriptedLiveConnection(aggregatedResponses);
+    const llm = new ScriptedLiveLlm(connection);
+    const agent = new LlmAgent({
+      name: 'liveMixedAgent',
+      model: llm,
+      tools: [lookupTool],
+    });
+    const session = createSession({
+      id: 'sess-live-mixed',
+      appName: 'test-app',
+      userId: 'test-user',
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-mixed',
+      session,
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+    } finally {
+      liveRequestQueue.close();
+    }
+
+    const partialEvents = events.filter((event) => event.partial);
+    expect(partialEvents).toHaveLength(1);
+    expect(partialEvents[0].content?.parts).toEqual([{text: 'Checking. '}]);
+    expect(isFinalResponse(partialEvents[0])).toBe(false);
+
+    const callEvent = events.find((event) =>
+      event.content?.parts?.some((part) => part.functionCall !== undefined),
+    );
+    expect(callEvent?.partial).toBeUndefined();
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledWith({q: 'x'}, expect.anything());
+    expect(connection.sentContents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-mixed-1',
+              name: 'lookup',
+              response: {answer: 'result:x'},
+            },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('marks longRunningToolIds when LiveResponseAggregator splits a LongRunningFunctionTool call from mixed text', async () => {
+    const execute = vi.fn(async () => ({status: 'pending'}));
+    const longRunningTool = new LongRunningFunctionTool({
+      name: 'askApproval',
+      description: 'Requests approval.',
+      parameters: z4.object({ticketId: z4.string()}),
+      execute,
+    });
+    const aggregator = new LiveResponseAggregator('gemini-2.5-flash');
+    const aggregatedResponses = [
+      ...aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking. '},
+                {
+                  functionCall: {
+                    id: 'fc-mixed-lr-1',
+                    name: 'askApproval',
+                    args: {ticketId: 'T-7'},
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      ),
+      ...aggregator.processMessage(
+        liveServerMessage({
+          serverContent: {turnComplete: true},
+        }),
+      ),
+    ];
+
+    const connection = new ScriptedLiveConnection(aggregatedResponses);
+    const llm = new ScriptedLiveLlm(connection);
+    const agent = new LlmAgent({
+      name: 'liveMixedLrAgent',
+      model: llm,
+      tools: [longRunningTool],
+    });
+    const session = createSession({
+      id: 'sess-live-mixed-lr',
+      appName: 'test-app',
+      userId: 'test-user',
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-mixed-lr',
+      session,
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+    } finally {
+      liveRequestQueue.close();
+    }
+
+    const partialEvent = events.find((event) => event.partial);
+    const callEvent = events.find((event) =>
+      event.content?.parts?.some((part) => part.functionCall !== undefined),
+    );
+    expect(partialEvent).toBeDefined();
+    expect(callEvent).toBeDefined();
+    if (!partialEvent || !callEvent) {
+      throw new Error('Expected both partial text and functionCall events.');
+    }
+    expect(partialEvent.longRunningToolIds).toEqual([]);
+    expect(isFinalResponse(partialEvent)).toBe(false);
+    expect(callEvent.longRunningToolIds).toEqual(['fc-mixed-lr-1']);
+    expect(isFinalResponse(callEvent)).toBe(true);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledWith({ticketId: 'T-7'}, expect.anything());
   });
 
   it('executes a tool call and responseProcessors exactly once when supportCfc is true', async () => {

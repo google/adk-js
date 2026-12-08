@@ -168,4 +168,16 @@ describe('toStructuredEvents', () => {
     const result = toStructuredEvents(event);
     expect(result.every((e) => e.type === EventType.FINISHED)).toBe(true);
   });
+
+  it('omits FINISHED when partial is true even if longRunningToolIds is set', () => {
+    const event = createEvent({
+      partial: true,
+      longRunningToolIds: ['tool-1'],
+      content: {
+        parts: [{functionCall: {id: 'tool-1', name: 'myFunc', args: {}}}],
+      },
+    });
+    const result = toStructuredEvents(event);
+    expect(result.map((e) => e.type)).toEqual([EventType.TOOL_CALL]);
+  });
 });

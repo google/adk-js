@@ -434,7 +434,11 @@ async function runOnce({
       };
     }
     // HITL: an interrupt event marks its ids as long-running tool ids.
-    if (event.longRunningToolIds && event.longRunningToolIds.length > 0) {
+    if (
+      !event.partial &&
+      event.longRunningToolIds &&
+      event.longRunningToolIds.length > 0
+    ) {
       for (const id of event.longRunningToolIds) {
         if (!child.interruptIds.includes(id)) {
           child.interruptIds.push(id);

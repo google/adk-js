@@ -1880,9 +1880,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     const functionCalls = getFunctionCalls(mergedEvent);
     if (mergedEvent.content && functionCalls.length) {
       populateClientFunctionCallId(mergedEvent);
-      mergedEvent.longRunningToolIds = Array.from(
-        getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
-      );
+      // Partial live chunks carry incomplete arguments, so only mark
+      // long-running tool IDs and execute calls on the complete event.
+      if (!mergedEvent.partial) {
+        mergedEvent.longRunningToolIds = Array.from(
+          getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
+        );
+      }
     }
 
     yield mergedEvent;
@@ -1895,7 +1899,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     // Execute any function calls returned in this event.
-    if (!functionCalls.length) {
+    if (!functionCalls.length || mergedEvent.partial) {
       return;
     }
 
@@ -2206,11 +2210,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       const functionCalls = getFunctionCalls(mergedEvent);
       if (functionCalls && functionCalls.length) {
         populateClientFunctionCallId(mergedEvent);
-        // TODO - b/425992518: hacky, transaction log, simplify.
-        // Long running is a property of tool in registry.
-        mergedEvent.longRunningToolIds = Array.from(
-          getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
-        );
+        if (!mergedEvent.partial) {
+          // TODO - b/425992518: hacky, transaction log, simplify.
+          // Long running is a property of tool in registry.
+          mergedEvent.longRunningToolIds = Array.from(
+            getLongRunningFunctionCalls(functionCalls, llmRequest.toolsDict),
+          );
+        }
       }
     }
     yield mergedEvent;

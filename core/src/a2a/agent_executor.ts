@@ -327,16 +327,21 @@ function convertAdkEventToA2AEvent({
   partialArtifactIds: Map<string, string>;
   partConverter?: GenAIPartToA2APartConverter;
 }): TaskArtifactUpdateEvent | undefined {
+  // Partial chunks are streaming display hints whose function calls may still
+  // be incomplete, so do not mark them as long-running on outgoing artifacts.
+  const effectiveEvent = adkEvent.partial
+    ? {...adkEvent, longRunningToolIds: []}
+    : adkEvent;
   const a2aParts = toA2AParts(
-    adkEvent.content?.parts,
-    adkEvent.longRunningToolIds,
+    effectiveEvent.content?.parts,
+    effectiveEvent.longRunningToolIds,
     partConverter,
   );
   if (a2aParts.length === 0) {
     return undefined;
   }
 
-  const author = adkEvent.author ?? '';
+  const author = effectiveEvent.author ?? '';
   const artifactId = partialArtifactIds.get(author) ?? randomUUID();
 
   const a2aEvent = createTaskArtifactUpdateEvent({
@@ -344,12 +349,12 @@ function convertAdkEventToA2AEvent({
     contextId: executorContext.requestContext.contextId,
     artifactId,
     parts: a2aParts,
-    metadata: getA2AEventMetadata(adkEvent, executorContext),
-    append: adkEvent.partial,
-    lastChunk: !adkEvent.partial,
+    metadata: getA2AEventMetadata(effectiveEvent, executorContext),
+    append: effectiveEvent.partial,
+    lastChunk: !effectiveEvent.partial,
   });
 
-  if (adkEvent.partial) {
+  if (effectiveEvent.partial) {
     partialArtifactIds.set(author, artifactId);
   } else {
     partialArtifactIds.delete(author);

@@ -108,7 +108,7 @@ function scanForPausedTaskEvent(
   const pendingFunctionCallIds = new Set<string>();
 
   for (const adkEvent of adkEvents) {
-    if (!adkEvent.content?.parts?.length) {
+    if (adkEvent.partial || !adkEvent.content?.parts?.length) {
       continue;
     }
 
@@ -272,12 +272,13 @@ function pendingRequestParts(
     }
   }
 
+  const nonPartialEvents = sessionEvents.filter((event) => !event.partial);
   const pendingIds = new Set(
-    getPendingUserInputRequests(sessionEvents).map(
+    getPendingUserInputRequests(nonPartialEvents).map(
       (request) => request.interruptId,
     ),
   );
-  for (const event of sessionEvents) {
+  for (const event of nonPartialEvents) {
     for (const part of event.content?.parts ?? []) {
       const id = interruptIdOfPart(event, part);
       if (id && pendingIds.has(id)) {
@@ -288,7 +289,7 @@ function pendingRequestParts(
 
   // The task's own parts are not filtered by the scan above, so sweep anything
   // the session has since answered.
-  for (const event of sessionEvents) {
+  for (const event of nonPartialEvents) {
     for (const part of event.content?.parts ?? []) {
       if (part.functionResponse?.id) {
         pending.delete(part.functionResponse.id);

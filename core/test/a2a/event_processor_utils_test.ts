@@ -294,6 +294,83 @@ describe('event_processor_utils', () => {
         },
       ]);
     });
+
+    it('returns completed when only partial events carry longRunningToolIds', () => {
+      const events: AdkEvent[] = [
+        createEvent({
+          partial: true,
+          longRunningToolIds: ['partial-call-1', 'partial-cred-1'],
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'partial-call-1',
+                  name: 'askApproval',
+                  args: {},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'partial-cred-1',
+                  name: 'adk_request_credential',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+      ];
+
+      const result = getFinalTaskStatusUpdate(events, mockContext);
+
+      expect(result.status.state).toBe('completed');
+    });
+
+    it('uses complete args from the non-partial event when a partial event shares the same call id', () => {
+      const events: AdkEvent[] = [
+        createEvent({
+          partial: true,
+          longRunningToolIds: ['call-1'],
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'call-1',
+                  name: 'askApproval',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        createEvent({
+          partial: false,
+          longRunningToolIds: ['call-1'],
+          content: {
+            parts: [
+              {
+                functionCall: {
+                  id: 'call-1',
+                  name: 'askApproval',
+                  args: {step: 'final', count: 2},
+                },
+              },
+            ],
+          },
+        }),
+      ];
+
+      const result = getFinalTaskStatusUpdate(events, mockContext);
+
+      expect(result.status.state).toBe('input-required');
+      const parts = result.status.message?.parts;
+      expect(parts).toHaveLength(1);
+      expect((parts?.[0] as DataPart)?.data).toEqual({
+        id: 'call-1',
+        name: 'askApproval',
+        args: {step: 'final', count: 2},
+      });
+    });
   });
 
   describe('getUnansweredRequestEvent', () => {
@@ -643,6 +720,30 @@ describe('event_processor_utils', () => {
           metadata: {validation_error: true},
         },
       ]);
+    });
+
+    it('ignores partial events in sessionEvents when scanning for unanswered requests', () => {
+      const partialRequest = createEvent({
+        author: 'agent',
+        partial: true,
+        longRunningToolIds: ['partial-gate-1'],
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'partial-gate-1',
+                name: 'adk_request_confirmation',
+                args: {},
+              },
+            },
+          ],
+        },
+      });
+
+      expect(
+        check(undefined, {parts: [{text: 'hello'}]}, [partialRequest]),
+      ).toBeUndefined();
     });
   });
 });

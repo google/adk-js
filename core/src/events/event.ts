@@ -188,7 +188,11 @@ export function createEvent(params: CreateEventParams = {}): Event {
 /**
  * Returns whether the event is the final response of the agent.
  */
-export function isFinalResponse(event: Event) {
+export function isFinalResponse(event: Event): boolean {
+  if (event.partial) {
+    return false;
+  }
+
   if (
     event.actions.skipSummarization ||
     (event.longRunningToolIds && event.longRunningToolIds.length > 0) ||
@@ -201,7 +205,6 @@ export function isFinalResponse(event: Event) {
   return (
     getFunctionCalls(event).length === 0 &&
     getFunctionResponses(event).length === 0 &&
-    !event.partial &&
     !hasTrailingCodeExecutionResult(event)
   );
 }
