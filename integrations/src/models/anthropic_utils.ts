@@ -487,12 +487,13 @@ const VALID_TOOL_USE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
 /**
  * Ensures `tool_use` and `tool_result` IDs match Anthropic's pattern
- * (`^[a-zA-Z0-9_-]{1,128}$`), consistently mapping invalid or missing IDs
- * within a request.
+ * (`^[a-zA-Z0-9_-]{1,128}$`), consistently mapping invalid, missing, or
+ * fallback-colliding IDs within a request.
  */
 export class ToolUseIdSanitizer {
   private nextFallback = 0;
   private readonly usedIds = new Set<string>();
+  private readonly generatedFallbacks = new Set<string>();
   private readonly mapping = new Map<string, string>();
   private readonly unpairedCallsByName = new Map<string, string[]>();
   private readonly unpairedCallsList: string[] = [];
@@ -503,6 +504,7 @@ export class ToolUseIdSanitizer {
       candidate = `toolu_fallback_${this.nextFallback++}`;
     }
     this.usedIds.add(candidate);
+    this.generatedFallbacks.add(candidate);
     return candidate;
   }
 
@@ -511,7 +513,11 @@ export class ToolUseIdSanitizer {
     toolName: string | null | undefined,
     isCall: boolean,
   ): string {
-    if (toolId && VALID_TOOL_USE_ID_PATTERN.test(toolId)) {
+    if (
+      toolId &&
+      VALID_TOOL_USE_ID_PATTERN.test(toolId) &&
+      !this.generatedFallbacks.has(toolId)
+    ) {
       this.usedIds.add(toolId);
       return toolId;
     }

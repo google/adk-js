@@ -148,8 +148,11 @@ function setupFakeSpannerSdk(options: FakeMetadataSdkOptions = {}) {
     },
   };
 
-  vi.spyOn(SpannerClient.prototype, 'withDatabase').mockImplementation(
-    function (this: SpannerClient, target, fn) {
+  const sdkLoaderSpy = vi.fn(async () => fakeModule);
+
+  const withDatabaseSpy = vi
+    .spyOn(SpannerClient.prototype, 'withDatabase')
+    .mockImplementation(function (this: SpannerClient, target, fn) {
       capturedProjectIds.push(this.projectId);
       const clientWithFakeSdk = createClientWithSdk(
         {
@@ -157,15 +160,16 @@ function setupFakeSpannerSdk(options: FakeMetadataSdkOptions = {}) {
           credentials: this.credentials,
           userAgent: this.userAgent,
         },
-        async () => fakeModule,
+        sdkLoaderSpy,
       );
       return realWithDatabase.call(clientWithFakeSdk, target, fn);
-    },
-  );
+    });
 
   return {
     capturedQueries,
     capturedProjectIds,
+    sdkLoaderSpy,
+    withDatabaseSpy,
     getSnapshotSpy,
     closeDatabaseSpy,
     closeClientSpy,
@@ -794,4 +798,67 @@ describe('Spanner metadata tools', () => {
       });
     });
   });
+
+  it.each([
+    {
+      toolName: 'listTableNames',
+      call: (ids: typeof baseIds) =>
+        listTableNames({...ids, credentials: mockCredentials}),
+    },
+    {
+      toolName: 'getTableSchema',
+      call: (ids: typeof baseIds) =>
+        getTableSchema({
+          ...ids,
+          table_name: 'Singers',
+          credentials: mockCredentials,
+        }),
+    },
+    {
+      toolName: 'listTableIndexes',
+      call: (ids: typeof baseIds) =>
+        listTableIndexes({
+          ...ids,
+          table_id: 'Singers',
+          credentials: mockCredentials,
+        }),
+    },
+    {
+      toolName: 'listTableIndexColumns',
+      call: (ids: typeof baseIds) =>
+        listTableIndexColumns({
+          ...ids,
+          table_id: 'Singers',
+          credentials: mockCredentials,
+        }),
+    },
+    {
+      toolName: 'listNamedSchemas',
+      call: (ids: typeof baseIds) =>
+        listNamedSchemas({...ids, credentials: mockCredentials}),
+    },
+  ])(
+    'wraps SpannerClient validation errors into ERROR without loading SDK in $toolName',
+    async ({call}) => {
+      const {withDatabaseSpy, sdkLoaderSpy, closeClientSpy} =
+        setupFakeSpannerSdk();
+
+      expect(await call({...baseIds, project_id: '../proj'})).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining('Invalid projectId'),
+      });
+      expect(withDatabaseSpy).not.toHaveBeenCalled();
+
+      expect(await call({...baseIds, instance_id: 'bad.instance'})).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining('Invalid instanceId'),
+      });
+      expect(await call({...baseIds, database_id: 'db/sub'})).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining('Invalid databaseId'),
+      });
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+      expect(closeClientSpy).not.toHaveBeenCalled();
+    },
+  );
 });

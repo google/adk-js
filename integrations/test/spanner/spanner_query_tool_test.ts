@@ -122,8 +122,11 @@ function setupFakeQuerySdk(options: {
     },
   };
 
-  vi.spyOn(SpannerClient.prototype, 'withDatabase').mockImplementation(
-    function (this: SpannerClient, target, fn) {
+  const sdkLoaderSpy = vi.fn(async () => fakeModule);
+
+  const withDatabaseSpy = vi
+    .spyOn(SpannerClient.prototype, 'withDatabase')
+    .mockImplementation(function (this: SpannerClient, target, fn) {
       capturedProjectIds.push(this.projectId);
       const clientWithFakeSdk = createClientWithSdk(
         {
@@ -131,15 +134,16 @@ function setupFakeQuerySdk(options: {
           credentials: this.credentials,
           userAgent: this.userAgent,
         },
-        async () => fakeModule,
+        sdkLoaderSpy,
       );
       return realWithDatabase.call(clientWithFakeSdk, target, fn);
-    },
-  );
+    });
 
   return {
     capturedProjectIds,
     capturedRequests,
+    sdkLoaderSpy,
+    withDatabaseSpy,
     streamDestroySpy,
     closeDatabaseSpy,
     closeClientSpy,
@@ -542,4 +546,44 @@ describe('executeSpannerSql and getExecuteSpannerSqlDescription', () => {
     expect(Object.hasOwn(request ?? {}, 'types')).toBe(false);
     expect(Object.hasOwn(request ?? {}, 'paramTypes')).toBe(false);
   });
+
+  it.each([
+    {
+      override: {project_id: '../proj'},
+      expectedError: 'Invalid projectId',
+      expectWithDatabase: false,
+    },
+    {
+      override: {instance_id: 'bad.instance'},
+      expectedError: 'Invalid instanceId',
+      expectWithDatabase: true,
+    },
+    {
+      override: {database_id: 'db/sub'},
+      expectedError: 'Invalid databaseId',
+      expectWithDatabase: true,
+    },
+  ])(
+    'wraps SpannerClient $expectedError validation error into ERROR without loading SDK',
+    async ({override, expectedError, expectWithDatabase}) => {
+      const {withDatabaseSpy, sdkLoaderSpy, closeClientSpy} = setupFakeQuerySdk(
+        {rows: [[1]]},
+      );
+
+      const result = await executeSpannerSql({
+        ...baseIds,
+        ...override,
+        query: 'SELECT 1',
+        credentials: mockCredentials,
+      });
+
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details: expect.stringContaining(expectedError),
+      });
+      expect(withDatabaseSpy).toHaveBeenCalledTimes(expectWithDatabase ? 1 : 0);
+      expect(sdkLoaderSpy).not.toHaveBeenCalled();
+      expect(closeClientSpy).not.toHaveBeenCalled();
+    },
+  );
 });
