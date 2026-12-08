@@ -22,9 +22,9 @@ Model-backed, workflow, and graph-backed agents (`BaseAgent`, `LlmAgent`, `Seque
 
 ### Apps
 
-Top-level application container (`App`) bundling a validated name, root agent or workflow, plugins, context cache settings (`ContextCacheConfig`), and resumability settings (`ResumabilityConfig`).
+Top-level application container (`App`) bundling a validated name, root agent or workflow, plugins, context cache settings (`ContextCacheConfig`), sliding-window event compaction (`EventsCompactionConfig`, `BaseEventsSummarizer`, `LlmEventSummarizer`), and resumability settings (`ResumabilityConfig`).
 
-- [Apps](apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ContextCacheConfig`, `ResolvedContextCacheConfig`, `createContextCacheConfig`, `ResumabilityConfig`, `createResumabilityConfig`, `Runner` integration, and CLI discovery.
+- [Apps](apps/index.md) - `App`, `AppOptions`, `isApp`, `validateAppName`, `ContextCacheConfig`, `ResolvedContextCacheConfig`, `createContextCacheConfig`, `EventsCompactionConfig`, `createEventsCompactionConfig`, `BaseEventsSummarizer`, `isBaseEventsSummarizer`, `LlmEventSummarizer`, `LlmEventSummarizerOptions`, `isLlmEventSummarizer`, `ResumabilityConfig`, `createResumabilityConfig`, `Runner` integration, and CLI discovery.
 
 ### Artifacts
 

@@ -30,6 +30,11 @@ import {
   RunConfig,
 } from '../agents/run_config.js';
 import {App} from '../apps/app.js';
+import {runCompactionForSlidingWindowConfig} from '../apps/compaction.js';
+import {
+  createEventsCompactionConfig,
+  type EventsCompactionConfig,
+} from '../apps/events_compaction_config.js';
 import {ResumabilityConfig} from '../apps/resumability_config.js';
 import {BaseArtifactService} from '../artifacts/base_artifact_service.js';
 import {ScopedArtifactService} from '../artifacts/scoped_artifact_service.js';
@@ -59,6 +64,7 @@ import {
   isInternalStateKey,
 } from '../sessions/internal_state.js';
 import {Session} from '../sessions/session.js';
+import {isStaleSessionError} from '../sessions/stale_session_error.js';
 import {State} from '../sessions/state.js';
 import {recordInvocation} from '../telemetry/api/instrumentation.js';
 import {BaseToolset, isBaseToolset} from '../tools/base_toolset.js';
@@ -99,7 +105,8 @@ const TOOLSET_CLEANUP_TIMEOUT_SYMBOL = Symbol(
 export interface RunnerConfig {
   /**
    * The application object. If provided, `appName`, `agent`, `plugins`,
-   * `contextCacheConfig`, and `resumabilityConfig` will default from this app.
+   * `contextCacheConfig`, `eventsCompactionConfig`, and `resumabilityConfig`
+   * will default from this app.
    */
   app?: App;
 
@@ -152,6 +159,12 @@ export interface RunnerConfig {
    * An optional context cache configuration applied to LLM agents in the runner.
    */
   contextCacheConfig?: ContextCacheConfig;
+
+  /**
+   * An optional sliding-window event compaction configuration applied after
+   * invocations complete.
+   */
+  eventsCompactionConfig?: EventsCompactionConfig;
 
   /**
    * Whether to create the session when `runAsync` is given a session id that
@@ -227,6 +240,8 @@ export class Runner implements AsyncDisposable {
   readonly resumabilityConfig?: ResumabilityConfig;
   /** Context cache configuration applied to LLM agents in the runner. */
   readonly contextCacheConfig?: ResolvedContextCacheConfig;
+  /** Sliding-window event compaction configuration applied after invocations complete. */
+  readonly eventsCompactionConfig?: EventsCompactionConfig;
   readonly autoCreateSession: boolean;
   private hasWarnedSaveInputBlobsAsArtifacts = false;
 
@@ -261,6 +276,12 @@ export class Runner implements AsyncDisposable {
     this.contextCacheConfig =
       rawContextCacheConfig !== undefined
         ? createContextCacheConfig(rawContextCacheConfig)
+        : undefined;
+    const rawEventsCompactionConfig =
+      input.app?.eventsCompactionConfig ?? input.eventsCompactionConfig;
+    this.eventsCompactionConfig =
+      rawEventsCompactionConfig !== undefined
+        ? createEventsCompactionConfig(rawEventsCompactionConfig)
         : undefined;
     this.autoCreateSession = input.autoCreateSession ?? false;
   }
@@ -311,15 +332,18 @@ export class Runner implements AsyncDisposable {
     const sessionId = session.id;
 
     try {
-      yield* this.runAsync({
-        userId: params.userId,
-        sessionId,
-        newMessage: params.newMessage,
-        stateDelta: params.stateDelta,
-        allowAppStateDelta: params.allowAppStateDelta,
-        runConfig: params.runConfig,
-        customMetadata: params.customMetadata,
-      });
+      yield* this.runAsyncInternal(
+        {
+          userId: params.userId,
+          sessionId,
+          newMessage: params.newMessage,
+          stateDelta: params.stateDelta,
+          allowAppStateDelta: params.allowAppStateDelta,
+          runConfig: params.runConfig,
+          customMetadata: params.customMetadata,
+        },
+        false,
+      );
     } finally {
       await this.sessionService.deleteSession({
         appName: this.appName,
@@ -356,6 +380,22 @@ export class Runner implements AsyncDisposable {
     abortSignal?: AbortSignal;
     customMetadata?: Record<string, unknown>;
   }): AsyncGenerator<Event, void, undefined> {
+    yield* this.runAsyncInternal(params, true);
+  }
+
+  private async *runAsyncInternal(
+    params: {
+      userId: string;
+      sessionId: string;
+      newMessage: Content;
+      stateDelta?: Record<string, unknown>;
+      allowAppStateDelta?: boolean;
+      runConfig?: RunConfig;
+      abortSignal?: AbortSignal;
+      customMetadata?: Record<string, unknown>;
+    },
+    runCompaction: boolean,
+  ): AsyncGenerator<Event, void, undefined> {
     const {userId, sessionId, stateDelta} = params;
     const runConfig = createRunConfig(params.runConfig);
     let newMessage = params.newMessage;
@@ -428,6 +468,7 @@ export class Runner implements AsyncDisposable {
             abortSignal: params.abortSignal,
             resumabilityConfig: runnerCtx.resumabilityConfig,
             contextCacheConfig: runnerCtx.contextCacheConfig,
+            eventsCompactionConfig: runnerCtx.eventsCompactionConfig,
           });
 
           // =========================================================================
@@ -518,9 +559,11 @@ export class Runner implements AsyncDisposable {
             // =========================================================================
             // Run the agent with the plugins (aka hooks to apply in the lifecycle)
             // =========================================================================
-            yield* runnerCtx.runWithPluginLifecycle(invocationContext, () =>
-              runnerCtx.runAsyncWithPlugins(invocationContext),
-            );
+            yield* runnerCtx.runWithPluginLifecycle({
+              invocationContext,
+              execute: () => runnerCtx.runAsyncWithPlugins(invocationContext),
+              runCompaction,
+            });
           }
         },
       );
@@ -623,10 +666,15 @@ export class Runner implements AsyncDisposable {
   }
 
   /** Finalizes a started run, including when its consumer closes the iterator. */
-  private async *runWithPluginLifecycle(
-    invocationContext: InvocationContext,
-    execute: () => AsyncGenerator<Event, void, void>,
-  ): AsyncGenerator<Event, void, void> {
+  private async *runWithPluginLifecycle({
+    invocationContext,
+    execute,
+    runCompaction,
+  }: {
+    invocationContext: InvocationContext;
+    execute: () => AsyncGenerator<Event, void, void>;
+    runCompaction: boolean;
+  }): AsyncGenerator<Event, void, void> {
     let failed = false;
     let completed = false;
     try {
@@ -640,15 +688,24 @@ export class Runner implements AsyncDisposable {
       throw error;
     } finally {
       if (!failed) {
-        await this.finishRun(invocationContext, !completed);
+        await this.finishRun({
+          invocationContext,
+          closingEarly: !completed,
+          runCompaction,
+        });
       }
     }
   }
 
-  private async finishRun(
-    invocationContext: InvocationContext,
-    closingEarly: boolean,
-  ): Promise<void> {
+  private async finishRun({
+    invocationContext,
+    closingEarly,
+    runCompaction,
+  }: {
+    invocationContext: InvocationContext;
+    closingEarly: boolean;
+    runCompaction: boolean;
+  }): Promise<void> {
     try {
       await this.pluginManager.runAfterRunCallback({invocationContext});
     } catch (error) {
@@ -662,6 +719,60 @@ export class Runner implements AsyncDisposable {
         `afterRunCallback failed while closing invocation ${invocationContext.invocationId}.`,
         error,
       );
+      return;
+    }
+
+    if (
+      runCompaction &&
+      !closingEarly &&
+      !invocationContext.abortSignal?.aborted
+    ) {
+      try {
+        await this.runPostInvocationCompaction(invocationContext);
+      } catch (error) {
+        if (!isInvocationCancellation(error, invocationContext.abortSignal)) {
+          await this.notifyRunError(invocationContext, error);
+        }
+        throw error;
+      }
+    }
+  }
+
+  private async runPostInvocationCompaction(
+    invocationContext: InvocationContext,
+  ): Promise<void> {
+    const rawConfig = invocationContext.eventsCompactionConfig;
+    if (rawConfig === undefined || invocationContext.abortSignal?.aborted) {
+      return;
+    }
+    // Validate configs overridden in beforeRunCallback (hits the WeakMap cache
+    // for already-normalized configs).
+    const config = createEventsCompactionConfig(rawConfig);
+    for await (const compactedEvent of new Aclosing(
+      runCompactionForSlidingWindowConfig({
+        config,
+        session: invocationContext.session,
+        agent: this.agent,
+        abortSignal: invocationContext.abortSignal,
+      }),
+    )) {
+      if (invocationContext.abortSignal?.aborted) {
+        break;
+      }
+      try {
+        await this.sessionService.appendEvent({
+          session: invocationContext.session,
+          event: compactedEvent,
+        });
+      } catch (error: unknown) {
+        if (isStaleSessionError(error)) {
+          logger.info(
+            'Skipping stale post-invocation compaction summary because the session changed concurrently.',
+          );
+          return;
+        }
+        throw error;
+      }
     }
   }
 
@@ -983,6 +1094,7 @@ export class Runner implements AsyncDisposable {
           liveSessionResumptionHandle: params.liveSessionResumptionHandle,
           resumabilityConfig: runnerCtx.resumabilityConfig,
           contextCacheConfig: runnerCtx.contextCacheConfig,
+          eventsCompactionConfig: runnerCtx.eventsCompactionConfig,
         });
 
         invocationContext.agent = runnerCtx.determineAgentForResumption(
@@ -990,9 +1102,11 @@ export class Runner implements AsyncDisposable {
           agent,
         );
 
-        yield* runnerCtx.runWithPluginLifecycle(invocationContext, () =>
-          runnerCtx.runLiveWithPlugins(invocationContext),
-        );
+        yield* runnerCtx.runWithPluginLifecycle({
+          invocationContext,
+          execute: () => runnerCtx.runLiveWithPlugins(invocationContext),
+          runCompaction: false,
+        });
       },
     );
   }
