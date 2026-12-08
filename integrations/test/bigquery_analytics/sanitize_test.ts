@@ -1780,4 +1780,713 @@ describe('sanitizer bounds and fallbacks', () => {
       });
     }
   });
+
+  it('redacts query params on unquoted https?:// values for temp: and __adk_internal_ keys while stopping at delimited keys', () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ['temp:k=https://h/cb?x=1&code=SECRET', 'temp:k=[REDACTED]'],
+      ['temp:k=http://h/cb?x=1&code=SECRET', 'temp:k=[REDACTED]'],
+      [
+        '__adk_internal_k=https://h/cb?x=1&code=SECRET',
+        '__adk_internal_k=[REDACTED]',
+      ],
+      [
+        'user:__adk_internal_k=https://h/cb?x=1&code=SECRET&state=xyz',
+        'user:__adk_internal_k=[REDACTED]',
+      ],
+      [
+        '{"url":"temp:k=https://h/cb?x=1&code=SECRET","ok":true}',
+        '{"url":"temp:k=[REDACTED]","ok":true}',
+      ],
+      ['temp:k=https://', 'temp:k=[REDACTED]'],
+      ['temp:k=v&safe=1', 'temp:k=[REDACTED]&safe=1'],
+      ['__adk_internal_k=v&safe=1', '__adk_internal_k=[REDACTED]&safe=1'],
+      ['api_key=https://h/cb?x=1&safe=1', 'api_key=[REDACTED]&safe=1'],
+      [
+        'temp:k=https://h/cb?x=1&password: hunter2',
+        'temp:k=[REDACTED]&password: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&secret= s3cr3t',
+        'temp:k=[REDACTED]&secret= [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&password = hunter2',
+        'temp:k=[REDACTED]&password = [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&password="hunter2"',
+        'temp:k=[REDACTED]&password="[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&additional_headers={"a":"hunter2"}',
+        'temp:k=[REDACTED]&additional_headers=[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&temp:other= s3cr3t',
+        'temp:k=[REDACTED]&temp:other= [REDACTED]',
+      ],
+      [
+        '__adk_internal_k=https://h/cb?x=1&__adk_internal_other: s3cr3t',
+        '__adk_internal_k=[REDACTED]&__adk_internal_other: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&a=password: SECRET',
+        'temp:k=[REDACTED]=password: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&next=/api_key= SECRET',
+        'temp:k=[REDACTED]/api_key= [REDACTED]',
+      ],
+      [
+        '__adk_internal_k=https://h/cb?x=1&msg=token: SECRET',
+        '__adk_internal_k=[REDACTED]=token: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb%20?x=1&a=password: SECRET',
+        'temp:k=[REDACTED]=password: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:other= SECRET',
+        'temp:k=[REDACTED]:temp:other= [REDACTED]',
+      ],
+      [
+        'temp:k=https://password: SECRET',
+        'temp:k=[REDACTED]password: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&a=password="SECRET"',
+        'temp:k=[REDACTED]=password="[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&a=temp:mcp:server:tool: SECRET',
+        'temp:k=[REDACTED]=temp:mcp:server:tool: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:mcp:server:tool: SECRET',
+        'temp:k=[REDACTED]:temp:mcp:server:tool: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:mcp:server:tool="SECRET"',
+        'temp:k=[REDACTED]:temp:mcp:server:tool="[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:mcp:server:tool : SECRET',
+        'temp:k=[REDACTED]:temp:mcp:server:tool : [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:__adk_internal_mcp:server:tool: SECRET',
+        'temp:k=[REDACTED]:__adk_internal_mcp:server:tool: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:user:__adk_internal_mcp:server:tool="SECRET"',
+        'temp:k=[REDACTED]:user:__adk_internal_mcp:server:tool="[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&a=temp:mcp:server:tool:"SECRET"',
+        'temp:k=[REDACTED]=temp:mcp:server:tool:"[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&a=temp:mcp:server:tool:{"a":"SECRET"}',
+        'temp:k=[REDACTED]=temp:mcp:server:tool:[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:mcp:server:tool:"SECRET"',
+        'temp:k=[REDACTED]:temp:mcp:server:tool:"[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:mcp:server:tool:{"a":"SECRET"}',
+        'temp:k=[REDACTED]:temp:mcp:server:tool:[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&a=__adk_internal_mcp:server:tool:["SECRET"]',
+        'temp:k=[REDACTED]=__adk_internal_mcp:server:tool:[REDACTED]',
+      ],
+      [
+        '{"url":"temp:k=https://h/cb?x=1&a=temp:mcp:server:tool:"}',
+        '{"url":"temp:k=[REDACTED]"}',
+      ],
+      [
+        'temp:k=https://h/cb?scope=openid,email&code=SECRET',
+        'temp:k=[REDACTED]',
+      ],
+      [
+        '__adk_internal_k=https://h/cb?scope=openid,email&code=SECRET',
+        '__adk_internal_k=[REDACTED]',
+      ],
+      ['temp:k=https://h/cb?x=1, next=ok', 'temp:k=[REDACTED], next=ok'],
+      [
+        'temp:k=https://h/cb?x=1,password: hunter2',
+        'temp:k=[REDACTED],password: [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1,password="hunter2"',
+        'temp:k=[REDACTED],password="[REDACTED]"',
+      ],
+      ['temp:k=https://h/cb?x=1,', 'temp:k=[REDACTED],'],
+      ['temp:k=https://h/cb?x=1,]', 'temp:k=[REDACTED],]'],
+      [
+        'api_key=https://h/cb?scope=openid,email&safe=1',
+        'api_key=[REDACTED],email&safe=1',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&password":SECRET',
+        'temp:k=[REDACTED]&password":[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&password"=SECRET',
+        'temp:k=[REDACTED]&password"=[REDACTED]',
+      ],
+      [
+        "temp:k=https://h/cb?x=1&password':SECRET",
+        "temp:k=[REDACTED]&password':[REDACTED]",
+      ],
+      [
+        "temp:k=https://h/cb?x=1&password'=SECRET",
+        "temp:k=[REDACTED]&password'=[REDACTED]",
+      ],
+      [
+        'temp:k=https://h/cb?x=1&temp:other":SECRET',
+        'temp:k=[REDACTED]&temp:other":[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&__adk_internal_other":SECRET',
+        'temp:k=[REDACTED]&__adk_internal_other":[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&temp:mcp:server:tool":SECRET',
+        'temp:k=[REDACTED]&temp:mcp:server:tool":[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1:temp:mcp:server:tool"=SECRET',
+        'temp:k=[REDACTED]:temp:mcp:server:tool"=[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&next=/password":SECRET',
+        'temp:k=[REDACTED]/password":[REDACTED]',
+      ],
+      [
+        'temp:k=https://password":SECRET',
+        'temp:k=[REDACTED]password":[REDACTED]',
+      ],
+      ['temp:k=https://h/cb?x=1&password":}', 'temp:k=[REDACTED]":}'],
+      ['temp:k=https://h/cb?x=1&password":, ok=1', 'temp:k=[REDACTED]":, ok=1'],
+    ];
+    for (const [input, expected] of cases) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    expect(
+      sanitizeSensitiveText({text: 'temp:k=[REDACTED]&next=ok', maxLen: -1}),
+    ).toEqual({
+      text: 'temp:k=[REDACTED]&next=ok',
+      isTruncated: false,
+    });
+  });
+
+  it('fails closed on obfuscated sensitive keys or separators inside unquoted internal or temp: https?:// values while preserving valid URL escapes', () => {
+    for (const input of [
+      'temp:k=https://h/cb?password%3d"SECRET"',
+      'temp:k=https://h/cb?x=1&password%3d"SECRET"',
+      'temp:k=https://h/cb?x=1&password%3d SECRET',
+      String.raw`temp:k=https://h/cb?x=1&password\u003d"SECRET"`,
+      String.raw`temp:k=https://h/cb?x=1&password\x3d SECRET`,
+      'temp:k=https://h/cb?x=1&%70assword="SECRET"',
+      'temp:k=https://h/cb?x=1&password%20= SECRET',
+      'temp:k=https://h/cb?x=1&password%3a%20 SECRET',
+      'temp:k=https://h/cb?x=1&password %3d "SECRET"',
+      String.raw`temp:k=https://h/cb?x=1&password \u003d "SECRET"`,
+      'temp:k=https://h/cb?x=1&basic %20dXNlcjpzZWNyZXQ=',
+      'temp:k=https://h/cb?x=1&basic%20 dXNlcmFtZTEyMzQ1Njc4OnNlY3JldA==',
+      `temp:k=https://h/cb?x=1&basic%20 ${'A'.repeat(16 * 1024 + 1)}`,
+      'temp:k=https://h/cb?x=1&%70assword :               "SECRET"',
+      '__adk_internal_k=https://h/cb?x=1&password%3d"SECRET"',
+      'temp:k=https://h/cb?x=1&temp%3aother= SECRET',
+      'temp:k=https://h/cb?x=1&__adk_internal_other%3d"SECRET"',
+      'temp:k=https://h/cb?x=1%26password%3d"SECRET"',
+      'temp:k=https://h/cb?x=1&code=a%26password%3d"SECRET"',
+      'temp:k=https://h/cb?x=1&Bearer%20 SECRET',
+      'temp:k=https://h/cb?x=1&password%3d{"a":"SECRET"}',
+      'temp:k=https://h/cb?x=1&password%3d{a:1, b:"SECRET"}',
+      'temp:k=https://h/cb?x=1&password%3d[1, "SECRET"]',
+      'temp:k=https://h/cb?x=1&authorization%3a%20foo, SECRET',
+      'temp:k=https://h/cb?x=1&password%3d{a:1; b:"SECRET"}',
+      'temp:k=https://h/cb?x=1&authorization%3a%20foo; SECRET',
+      'temp:k=https://h/cb?x=1&password%3d{a:1\n, b:"SECRET"',
+      `temp:k=https://h/cb?x=1&password ${'%20 '.repeat(16)}%3d "SECRET"`,
+      `temp:k=https://h/cb?x=1&password ${'%20'.repeat(5500)}%3d "SECRET"`,
+      `temp:k=https://h/cb?x=1&password ${'%20 '.repeat(16)}= "SECRET"`,
+      `temp:k=https://h/cb?x=1&password ${'%20'.repeat(25_000)}%3d "SECRET"`,
+      `temp:k=https://h/password${' '.repeat(70_000)}%3d SECRET`,
+      `temp:k=https://h/password${' '.repeat(70_000)}x`,
+      `temp:k=https://h/cb?x=1&password%20=${' '.repeat(70_000)}SECRET`,
+      'temp:k=https://h/cb%20?x=1&a=password%3a SECRET',
+      'temp:k=https://h/cb%20?x=1&a=bearer%20 SECRET',
+      'temp:k=https://h/cb?x=1&password %3d %22 SECRET%22',
+      String.raw`temp:k=https://h/cb?x=1&password %3d \u0022 SECRET\u0022`,
+      'temp:k=https://h/cb?x=1&%70assword= %22 SECRET%22',
+      'temp:k=https://h/cb?x=1&%70assword: %27 SECRET%27',
+      'temp:k=https://h/cb?x=1&%70assword= "\nSECRET"',
+      'temp:k=https://h/cb?x=1&%70assword" : "SECRET"',
+      'temp:k=https://h/cb?x=1&%70assword"\n: SECRET',
+      "temp:k=https://h/cb?x=1&%70assword' : 'SECRET'",
+      'temp:k=https://h/cb?x=1&%70assword" %3d %22 SECRET%22',
+      String.raw`temp:k=https://h/cb?x=1&%70assword"\u0020:\u0020SECRET`,
+      `temp:k=https://h/cb?x=1&%70assword"${' '.repeat(70_000)}: SECRET`,
+      'temp:k=https://h/cb?x=1&%70assword": {"a":"SECRET"}',
+      'temp:k=https://h/cb?x=1&%22temp:foo%20bar%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%27temp:foo%20bar%27 : SECRET',
+      'temp:k=https://h/cb?x=1&%22__adk_internal_foo%20bar%22 = SECRET',
+      'temp:k=https://h/cb?x=1&%22app:__adk_internal_foo%20bar%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%22temp:foo!bar%22 : SECRET',
+      `temp:k=https://h/cb?x=1&%22temp:foo%20bar%22${' '.repeat(70_000)}: SECRET`,
+      'temp:k=https://h/cb?x=1&%22temp:foo%20bar" : "SECRET"',
+      'temp:k=https://h/cb?x=1&%22temp:foo%20bar"\n: SECRET',
+      `temp:k=https://h/cb?x=1&%22temp:foo%20bar"${' '.repeat(70_000)}: SECRET`,
+      'temp:k=https://h/cb?x=1&%22temp:foo%20bar%22 : %22 SECRET%22',
+      'temp:k=https://h/cb?x=1&%22temp:foo bar%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%22temp: foo%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%27temp:foo bar%27 : SECRET',
+      String.raw`temp:k=https://h/cb?x=1&\u0022temp:foo bar\u0022 : SECRET`,
+      'temp:k=https://h/cb?x=1&%22__adk_internal_foo bar%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%22temp:foo;bar%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%22temp:foo bar%22=SECRET',
+      'temp:k=https://h/cb?x=1&%22temp:foo bar%22%3a%20SECRET',
+      'temp:k=https://h/cb?x=1&%22temp:foo, bar%22 : SECRET',
+      'temp:k=https://h/cb?x=1&%22temp:foo}bar%22 : SECRET',
+      `temp:k=https://h/cb?x=1&%22temp:foo bar%22${' '.repeat(70_000)}: SECRET`,
+      `temp:k=https://h/cb?x=1&%22temp:foo ${'a'.repeat(300)}%22 : SECRET`,
+    ]) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: '[REDACTED_SENSITIVE_TEXT]',
+        isTruncated: true,
+      });
+    }
+
+    const safePercentCases: ReadonlyArray<readonly [string, string]> = [
+      [
+        'temp:k=https://h/cb?x=1&redirect_uri=https%3A%2F%2Fh%2Fcb&code=SECRET',
+        'temp:k=[REDACTED]',
+      ],
+      ['temp:k=https://h/cb?x=1&code=SECRET%3D', 'temp:k=[REDACTED]'],
+      ['temp:k=https://h/cb?x=1&code=a%20b', 'temp:k=[REDACTED]'],
+      [
+        'temp:k=https://h/cb?x=1&token=abc%3Ddef&code=SECRET',
+        'temp:k=[REDACTED]',
+      ],
+      [
+        '{"url":"temp:k=https://h/cb?x=1&code=a%20b","ok":true}',
+        '{"url":"temp:k=[REDACTED]","ok":true}',
+      ],
+      ['temp:k=https://h/cb?x=1&%70assword=SECRET', 'temp:k=[REDACTED]'],
+      ['temp:k=https://h/cb?x=1&password%20=SECRET', 'temp:k=[REDACTED]'],
+      ['temp:k=https://h/cb?x=1&password%3a%20SECRET', 'temp:k=[REDACTED]'],
+      [
+        'Upload failed for temp:k=https://h/cb?x=1&token=a%20b: 403 Forbidden',
+        'Upload failed for temp:k=[REDACTED] 403 Forbidden',
+      ],
+      [
+        'Upload failed for temp:k=https://h/cb?sig=abc%2Cdef: 403 Forbidden',
+        'Upload failed for temp:k=[REDACTED] 403 Forbidden',
+      ],
+      [
+        'temp:k=https://h/cb?state=%7B%22token%22%3A%22x%22%7D',
+        'temp:k=[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?redirect=https%3A%2F%2Fh%2F%3Ftoken%3Dabc',
+        'temp:k=[REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&token=a%20b&password= SECRET',
+        'temp:k=[REDACTED]&password= [REDACTED]',
+      ],
+      [
+        'temp:k=https://h/cb?x=1%20&password= SECRET',
+        'temp:k=[REDACTED]&password= [REDACTED]',
+      ],
+      [
+        '{"url":"temp:k=https://h/cb?x=1&%70assword :               ", "ok": true}',
+        '{"url":"temp:k=[REDACTED] :               ", "ok": true}',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&token=a%20b, next=ok',
+        'temp:k=[REDACTED], next=ok',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&%70assword=SECRET, next=ok',
+        'temp:k=[REDACTED], next=ok',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&token=a%20b%c2%a0, next=ok',
+        'temp:k=[REDACTED], next=ok',
+      ],
+      [
+        `temp:k=https://h/cb?x=1&token=1 ${'%20 '.repeat(16)}password="SECRET"`,
+        `temp:k=[REDACTED] ${'%20 '.repeat(16)}password="[REDACTED]"`,
+      ],
+      [
+        `temp:k=https://h/cb?x=1&password ${'a: '.repeat(18)}%3d "SECRET"`,
+        `temp:k=[REDACTED] ${'a: '.repeat(18)}%3d "SECRET"`,
+      ],
+      [
+        `temp:k=https://h/cb?token=1 a: ${'b'.repeat(17_000)}`,
+        `temp:k=[REDACTED] a: ${'b'.repeat(17_000)}`,
+      ],
+      [
+        `temp:k=https://h/cb?sig=1 ${'x= '.repeat(20)}`,
+        `temp:k=[REDACTED] ${'x= '.repeat(20)}`,
+      ],
+      [
+        `temp:k=https://h/cb?token=1${' '.repeat(70_000)}x`,
+        `temp:k=[REDACTED]${' '.repeat(70_000)}x`,
+      ],
+      [
+        `temp:k=https://h/password${' '.repeat(20)}`.repeat(10_000),
+        `temp:k=[REDACTED]${' '.repeat(20)}`.repeat(10_000),
+      ],
+      [
+        `temp:k=https://h/cb?token=1%20 a: ${'b'.repeat(17_000)}`,
+        `temp:k=[REDACTED] a: ${'b'.repeat(17_000)}`,
+      ],
+      [
+        `temp:k=https://h/cb?sig=1%20 ${'x= '.repeat(20)}`,
+        `temp:k=[REDACTED] ${'x= '.repeat(20)}`,
+      ],
+      [
+        `temp:k=https://h/cb?token=1%20${' '.repeat(70_000)}x`,
+        `temp:k=[REDACTED]${' '.repeat(70_000)}x`,
+      ],
+      [
+        '{"url":"temp:k=https://h/cb?x=1&%70assword", "ok": true}',
+        '{"url":"temp:k=[REDACTED]", "ok": true}',
+      ],
+      [
+        '{"temp:k=https://h/cb?x=1&%70assword":"SECRET"}',
+        '{"temp:k=https://h/cb?x=1&%70assword": "[REDACTED]"}',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&%70assword": "[REDACTED]"',
+        'temp:k=[REDACTED]": "[REDACTED]"',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&%22temp:foo%20bar%22, next=ok',
+        'temp:k=[REDACTED], next=ok',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&%22temp:foo bar%22, next=ok',
+        'temp:k=[REDACTED] bar%22, next=ok',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&%22temp:foo bar%22 x',
+        'temp:k=[REDACTED] bar%22 x',
+      ],
+      [
+        'temp:k=https://h/cb?x=1&%22temp:foo\nsafe=ok',
+        'temp:k=[REDACTED]\nsafe=ok',
+      ],
+    ];
+    for (const [input, expected] of safePercentCases) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+  });
+
+  it('keeps outer JSON valid when embedded internal or temp: URLs contain escaped quotes or trailing escaped backslashes', () => {
+    const jsonCases: ReadonlyArray<readonly [string, Record<string, unknown>]> =
+      [
+        [
+          String.raw`{"url":"temp:k=https://h/cb?x=1&code=\"SECRET\"","ok":true}`,
+          {url: 'temp:k=[REDACTED]', ok: true},
+        ],
+        [
+          String.raw`{"url":"temp:k=https://h/cb?x=1&code=\\\"SECRET\\\"","ok":true}`,
+          {url: 'temp:k=[REDACTED]', ok: true},
+        ],
+        [
+          String.raw`{"url":"temp:k=https://h/cb?x=1\\","ok":true}`,
+          {url: 'temp:k=[REDACTED]', ok: true},
+        ],
+        [
+          String.raw`{"url":"__adk_internal_k=https://h/cb?x=1&code=\"SECRET\"","ok":true}`,
+          {url: '__adk_internal_k=[REDACTED]', ok: true},
+        ],
+      ];
+    for (const [input, expectedObj] of jsonCases) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result.isTruncated).toBe(true);
+      expect(result.text).not.toContain('SECRET');
+      expect(pythonJsonLoads(result.text).value).toEqual(expectedObj);
+    }
+
+    expect(
+      sanitizeSensitiveText({
+        text: String.raw`{'url':'temp:k=https://h/cb?x=1&code=\'SECRET\'','ok':true}`,
+        maxLen: -1,
+      }),
+    ).toEqual({
+      text: "{'url':'temp:k=[REDACTED]','ok':true}",
+      isTruncated: true,
+    });
+
+    for (const [input, expected] of [
+      [
+        String.raw`log: {\"url\": \"temp:k=https://h/cb?x=1&code=S\",\"ok\": true}`,
+        String.raw`log: {\"url\": \"temp:k=[REDACTED]\",\"ok\": true}`,
+      ],
+      [
+        String.raw`log: {\"url\": \"temp:k=https://h/cb?x=1&code=S\" , \"ok\": true}`,
+        String.raw`log: {\"url\": \"temp:k=[REDACTED]\" , \"ok\": true}`,
+      ],
+      [
+        String.raw`log: {\"temp:k=https://h/cb?x=1&code=S\": \"ok\"}`,
+        String.raw`log: {\"temp:k=[REDACTED]\": \"ok\"}`,
+      ],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    for (const [input, expectedNested] of [
+      [
+        JSON.stringify({
+          m: '{"url": "temp:k=https://h/cb?x=1&code=S", "ok": true}',
+        }),
+        {url: 'temp:k=[REDACTED]', ok: true},
+      ],
+      [
+        JSON.stringify({
+          m: '{"url": "temp:k=https://h/cb?x=1&code=S"}',
+        }),
+        {url: 'temp:k=[REDACTED]'},
+      ],
+      [
+        JSON.stringify({
+          m: '["temp:k=https://h/cb?x=1&code=S"]',
+        }),
+        ['temp:k=[REDACTED]'],
+      ],
+    ] as const) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result.isTruncated).toBe(true);
+      const outer = pythonJsonLoads(result.text).value;
+      const inner = safeGet(outer, 'm');
+      if (typeof inner !== 'string') {
+        throw new TypeError('expected string field m');
+      }
+      expect(pythonJsonLoads(inner).value).toEqual(expectedNested);
+    }
+  });
+
+  it('scans long internal and temp: URL query strings in linear time', () => {
+    for (const segment of [
+      '&safe=1',
+      '&temp:a',
+      '&code=a%20b',
+      ':temp:a',
+      ':__adk_internal_a',
+      ':app:__adk_internal_a',
+      '=temp:a',
+      '/api_key',
+      '/password',
+    ]) {
+      const input = `temp:k=https://h/cb?x=1${segment.repeat(10_000)}`;
+      const started = performance.now();
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(result).toEqual({
+        text: 'temp:k=[REDACTED]',
+        isTruncated: true,
+      });
+    }
+
+    const nonTrailingKeyCases: ReadonlyArray<readonly [string, string]> = [
+      [
+        `temp:k=https://h/cb?x=1${':temp:a'.repeat(10_000)}&`,
+        'temp:k=[REDACTED]',
+      ],
+      [
+        `temp:k=https://h/cb?x=1${':__adk_internal_a'.repeat(10_000)}!`,
+        'temp:k=[REDACTED]',
+      ],
+      [
+        `temp:k=https://h/?x=${'__adk_internal_a:'.repeat(10_000)}`,
+        'temp:k=[REDACTED]',
+      ],
+      [`temp:k=https://h/?x=${'temp:a:'.repeat(15_000)}`, 'temp:k=[REDACTED]'],
+      [
+        `temp:k=https://h/cb?x=1${':temp:a'.repeat(10_000)}%20; ok`,
+        'temp:k=[REDACTED]; ok',
+      ],
+      [
+        `temp:k=https://h/cb?x=1${'%22temp:a%22'.repeat(10_000)} !`,
+        'temp:k=[REDACTED] !',
+      ],
+    ];
+    for (const [input, expected] of nonTrailingKeyCases) {
+      const started = performance.now();
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(result).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    for (const prefix of [
+      'temp:k=https://h/cb?x=1%20 ',
+      'temp:k=https://h/cb?token=1%20 ',
+    ]) {
+      const manyEscapedUrls = prefix.repeat(5_000);
+      const startedMany = performance.now();
+      const manyResult = sanitizeSensitiveText({
+        text: manyEscapedUrls,
+        maxLen: -1,
+      });
+      expect(performance.now() - startedMany).toBeLessThan(1000);
+      expect(manyResult).toEqual({
+        text: 'temp:k=[REDACTED] '.repeat(5_000),
+        isTruncated: true,
+      });
+    }
+
+    const tailBudgetFlood =
+      `temp:k=https://h/%70assword=${'B'.repeat(16_000)}= `.repeat(240);
+    const startedFlood = performance.now();
+    const floodResult = sanitizeSensitiveText({
+      text: tailBudgetFlood,
+      maxLen: -1,
+    });
+    expect(performance.now() - startedFlood).toBeLessThan(1000);
+    expect(floodResult).toEqual({
+      text: '[REDACTED_SENSITIVE_TEXT]',
+      isTruncated: true,
+    });
+
+    const repeatedUnclosedQuotedKeyUrls =
+      'temp:k=https://h/cb?x=1&%22temp:foo bar%22 '.repeat(3_000);
+    const startedUnclosed = performance.now();
+    const unclosedResult = sanitizeSensitiveText({
+      text: repeatedUnclosedQuotedKeyUrls,
+      maxLen: -1,
+    });
+    expect(performance.now() - startedUnclosed).toBeLessThan(1000);
+    expect(unclosedResult).toEqual({
+      text: 'temp:k=[REDACTED] bar%22 '.repeat(3_000),
+      isTruncated: true,
+    });
+
+    const unclosedBudgetFlood =
+      'temp:k=https://h/cb?x=1&%22temp:foo bar%22 '.repeat(5_000);
+    const startedUnclosedFlood = performance.now();
+    const unclosedFloodResult = sanitizeSensitiveText({
+      text: unclosedBudgetFlood,
+      maxLen: -1,
+    });
+    expect(performance.now() - startedUnclosedFlood).toBeLessThan(1000);
+    expect(unclosedFloodResult).toEqual({
+      text: '[REDACTED_SENSITIVE_TEXT]',
+      isTruncated: true,
+    });
+  });
+
+  // Regression guard: fails if internal/temp keys are moved into a separate
+  // pass ahead of regular sensitive keys, splitting escaped or mismatched outer quotes.
+  it('preserves single-pass redaction for outer quoted and container values containing internal or temp: keys with escaped or mismatched quotes', () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      [
+        String.raw`Failed to save: {"token": "temp:k=\" SECRET_TAIL", "ok": true}`,
+        'Failed to save: {"token": "[REDACTED]", "ok": true}',
+      ],
+      [
+        String.raw`additional_headers={"a": "temp:x=\"}" , "b": "SECRET"}`,
+        'additional_headers=[REDACTED]',
+      ],
+      [
+        String.raw`api_key='prefix temp:k=\' SECRET_TAIL'`,
+        "api_key='[REDACTED]'",
+      ],
+      [
+        String.raw`token="prefix temp:k='val" safe=ok`,
+        'token="[REDACTED]" safe=ok',
+      ],
+      [
+        String.raw`Failed to save: {"token": "__adk_internal_k=\" SECRET_TAIL", "ok": true}`,
+        'Failed to save: {"token": "[REDACTED]", "ok": true}',
+      ],
+      [
+        String.raw`additional_headers={"a": "__adk_internal_x=\"}" , "b": "SECRET"}`,
+        'additional_headers=[REDACTED]',
+      ],
+      [
+        String.raw`api_key='prefix __adk_internal_k=\' SECRET_TAIL'`,
+        "api_key='[REDACTED]'",
+      ],
+      [
+        String.raw`token="prefix __adk_internal_k='val" safe=ok`,
+        'token="[REDACTED]" safe=ok',
+      ],
+    ];
+    for (const [input, expected] of cases) {
+      const result = sanitizeSensitiveText({text: input, maxLen: -1});
+      expect(result).toEqual({text: expected, isTruncated: true});
+      expect(result.text).not.toContain('SECRET');
+    }
+  });
+
+  it('fails closed on unbalanced multi-line containers with leading-comma continuations while bounding non-comma prose', () => {
+    for (const input of [
+      'additionalHeaders={"X-Header-1": "HDR-LINE1"\n  , "X-Header-2": "HDR-LINE2"',
+      'additionalHeaders=[{"X-Header-1": "HDR-LINE1"}\n  , {"X-Header-2": "HDR-LINE2"}',
+      'additionalHeaders={"X-Header-1": "HDR-LINE1"\n\n  , "X-Header-2": "HDR-LINE2"',
+      'additionalHeaders=[{"X-Header-1": "HDR-LINE1"}\n\n  , {"X-Header-2": "HDR-LINE2"}',
+      'additionalHeaders={"X-Header-1": "HDR-LINE1"\r\n\r\n  , "X-Header-2": "HDR-LINE2"',
+      'additionalHeaders=[{"X-Header-1": "HDR-LINE1"}\r\n\r\n  , {"X-Header-2": "HDR-LINE2"}',
+      'additionalHeaders={"X-Header-1": "HDR-LINE1"\n\u00a0\ufeff, "X-Header-2": "HDR-LINE2"',
+      'additionalHeaders={"X-Header-1": "HDR-LINE1"\n\x85, "X-Header-2": "HDR-LINE2"',
+    ]) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: 'additionalHeaders=[REDACTED]',
+        isTruncated: true,
+      });
+    }
+
+    const boundedCases: ReadonlyArray<readonly [string, string]> = [
+      [
+        'additionalHeaders={"X-Header-1": "HDR-LINE1"\nsafe=ok',
+        'additionalHeaders=[REDACTED]\nsafe=ok',
+      ],
+      [
+        'additionalHeaders={"X-Header-1": "HDR-LINE1"\n\nsafe=ok',
+        'additionalHeaders=[REDACTED]\n\nsafe=ok',
+      ],
+      [
+        'additionalHeaders={"X-Header-1": "HDR-LINE1"\r\n\r\nsafe=ok',
+        'additionalHeaders=[REDACTED]\r\n\r\nsafe=ok',
+      ],
+    ];
+    for (const [input, expected] of boundedCases) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+
+    for (const [input, expected] of [
+      ['password=[1,\x85\n"SECRET"', 'password=[REDACTED]'],
+      ['password=[1,\x1c\n"SECRET"', 'password=[REDACTED]'],
+      ['password={\x85\n"SECRET"', 'password=[REDACTED]'],
+    ] as const) {
+      expect(sanitizeSensitiveText({text: input, maxLen: -1})).toEqual({
+        text: expected,
+        isTruncated: true,
+      });
+    }
+  });
 });

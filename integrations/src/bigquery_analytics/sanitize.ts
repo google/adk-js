@@ -65,11 +65,15 @@ const QUOTED_INTERNAL_OR_TEMP_KEY_SOURCE =
   `'(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX}[^'\\\\\\r\\n]*'|` +
   String.raw`"temp:[^"\\\r\n]*"|'temp:[^'\\\r\n]*'`;
 const UNQUOTED_STATE_KEY_CHAR_CLASS = 'A-Za-z0-9_./-';
-const UNQUOTED_STATE_KEY_SUFFIX = `(?:[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+(?::[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)+(?=${PY_SPACE}*=(?!=)${PY_SPACE}*(?:["'][^"'\\r\\n]|[^${PY_SPACE_CHARS},;}"'=])|:${PY_SPACE}+)|[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)`;
+const NOT_CLOSING_QUOTE_LABEL = `(?!${PY_SPACE}*["']${PY_SPACE}*[,}\\]])`;
+const UNQUOTED_KEY_VALUE_CHARS = `[^${PY_SPACE_CHARS},;&}"']`;
+const MULTI_COLON_EQUALS_LOOKAHEAD = `=(?!=)${PY_SPACE}*(?:["'][^"'\\r\\n]|[^${PY_SPACE_CHARS},;}"'=])`;
+const UNQUOTED_STATE_KEY_SUFFIX = `(?:[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+(?::[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)+(?=${PY_SPACE}*(?:${MULTI_COLON_EQUALS_LOOKAHEAD}|:${NOT_CLOSING_QUOTE_LABEL}(?:${PY_SPACE}+|["'{\\[]))|["']${PY_SPACE}*[:=]${NOT_CLOSING_QUOTE_LABEL}(?:${PY_SPACE}+|["'{\\[]|${UNQUOTED_KEY_VALUE_CHARS}))|[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)`;
 const INTERNAL_STATE_TEXT_KEY_SOURCE = `(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX}${UNQUOTED_STATE_KEY_SUFFIX}`;
 const TEMP_STATE_TEXT_KEY_SOURCE = `temp:${UNQUOTED_STATE_KEY_SUFFIX}`;
 
-const KEY_SEPARATOR_SOURCE = `${PY_SPACE}*[:=](?!${PY_SPACE}*["']${PY_SPACE}*[,}\\]])${PY_SPACE}*`;
+const KEY_SEPARATOR_SOURCE = `${PY_SPACE}*[:=]${NOT_CLOSING_QUOTE_LABEL}${PY_SPACE}*`;
+const DELIMITED_KEY_SEPARATOR_SOURCE = `(?:${PY_SPACE}+[:=]${NOT_CLOSING_QUOTE_LABEL}|[:=]${NOT_CLOSING_QUOTE_LABEL}(?:${PY_SPACE}+|["'{\\[]|(?<=["'][:=])${UNQUOTED_KEY_VALUE_CHARS}))`;
 const QUOTED_VALUE_BRANCHES = `"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|"(?:\\\\.|[^"\\\\\\r\\n])*|'(?:\\\\.|[^'\\\\\\r\\n])*`;
 
 function optionallyQuotedKeySource(
@@ -79,11 +83,25 @@ function optionallyQuotedKeySource(
   return `(?:(?<![${boundaryCharClass}])["']?|(?<=[${boundaryCharClass}])["'])(?:${keyAlternatives})["']?`;
 }
 
+function buildNamedSensitiveTextKeySource({
+  keyClause,
+  unquotedValuePattern,
+  prefixGroup = 'prefix',
+  valueGroup = 'value',
+}: {
+  keyClause: string;
+  unquotedValuePattern: string;
+  prefixGroup?: string;
+  valueGroup?: string;
+}): string {
+  return `(?<${prefixGroup}>${keyClause}${KEY_SEPARATOR_SOURCE})(?<${valueGroup}>${QUOTED_VALUE_BRANCHES}|${unquotedValuePattern})`;
+}
+
 function buildSensitiveTextKeySource(
   keyClause: string,
   unquotedValuePattern: string,
 ): string {
-  return `(?<prefix>${keyClause}${KEY_SEPARATOR_SOURCE})(?<value>${QUOTED_VALUE_BRANCHES}|${unquotedValuePattern})`;
+  return buildNamedSensitiveTextKeySource({keyClause, unquotedValuePattern});
 }
 
 // Match `auth_response_uri` / `authResponseUri` before `SENSITIVE_TEXT_KEY_SOURCE`
@@ -97,6 +115,28 @@ const AUTH_RESPONSE_URI_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
   `[^${PY_SPACE_CHARS},;}"']+`,
 );
 
+const INTERNAL_OR_TEMP_KEY_CLAUSE = `(?:${QUOTED_INTERNAL_OR_TEMP_KEY_SOURCE}|${optionallyQuotedKeySource(
+  `${TEMP_STATE_TEXT_KEY_SOURCE}|${INTERNAL_STATE_TEXT_KEY_SOURCE}`,
+  UNQUOTED_STATE_KEY_CHAR_CLASS,
+)})`;
+const REGULAR_SENSITIVE_KEY_CLAUSE = optionallyQuotedKeySource(
+  `(?:(?:app|user):)?(?:${SENSITIVE_TEXT_KEY_ALTERNATION})`,
+  'A-Za-z0-9_-',
+);
+const DEFAULT_UNQUOTED_VALUE_PATTERN = `${UNQUOTED_KEY_VALUE_CHARS}+`;
+const URL_REGULAR_BOUNDARY_LOOKAHEAD = `(?!${REGULAR_SENSITIVE_KEY_CLAUSE}${DELIMITED_KEY_SEPARATOR_SOURCE})`;
+const URL_BOUNDARY_KEY_LOOKAHEAD = `(?!${INTERNAL_OR_TEMP_KEY_CLAUSE}${DELIMITED_KEY_SEPARATOR_SOURCE}|${REGULAR_SENSITIVE_KEY_CLAUSE}${DELIMITED_KEY_SEPARATOR_SOURCE})`;
+// After confirming a `:` does not open a delimited `temp:`/`__adk_internal_`
+// key, advance across multi-colon segments up to the last two segments in one
+// step so repeated `:temp:a` chains stay O(n) while trailing boundaries remain checked.
+const URL_COLON_STATE_KEY_SKIP = `(?:(?:temp:|(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX})[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+(?::[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+)*(?=:[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+:[${UNQUOTED_STATE_KEY_CHAR_CLASS}]+))?`;
+const URL_SPAN_BRANCHES = `(?:[A-Za-z0-9_-]|[./]${URL_REGULAR_BOUNDARY_LOOKAHEAD}|:${URL_BOUNDARY_KEY_LOOKAHEAD}${URL_COLON_STATE_KEY_SKIP}|,(?=[^${PY_SPACE_CHARS},;}"'\\]])${URL_BOUNDARY_KEY_LOOKAHEAD}|(?:[^${PY_SPACE_CHARS},;}"'\\\\A-Za-z0-9_./:-]|\\\\["'](?!${PY_SPACE}*[,}\\]:])|\\\\\\\\|\\\\(?!["'\\\\]))${URL_BOUNDARY_KEY_LOOKAHEAD})`;
+// Unquoted `https?://` values under `temp:`/`__adk_internal_` keys span `&`
+// query parameters (and non-whitespace `,` sub-delims) in the same single pass,
+// stopping before a subsequent delimited key at any key boundary (and at raw
+// quotes to preserve outer JSON string boundaries).
+const INTERNAL_OR_TEMP_UNQUOTED_VALUE_PATTERN = `(?:https?://(?:${URL_REGULAR_BOUNDARY_LOOKAHEAD}(?:${URL_SPAN_BRANCHES})+)?|${DEFAULT_UNQUOTED_VALUE_PATTERN})`;
+
 // Unlike adk-python's pattern: a quote may open the key right after a word
 // character (`-H'x-api-key: v'`, `b'api_key=v'`); a separator directly followed
 // by a closing quote is a JSON label (`"Token: ", ...`), not a key; a quoted
@@ -104,24 +144,59 @@ const AUTH_RESPONSE_URI_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
 // value stops at quotes, so it never eats a JSON string's closing quote.
 // Unquoted internal/temp keys align their negative lookbehind with the full
 // allowed key character class (`A-Za-z0-9_./-`) to avoid quadratic backtracking.
-const SENSITIVE_TEXT_KEY_SOURCE = buildSensitiveTextKeySource(
-  `(?:${QUOTED_INTERNAL_OR_TEMP_KEY_SOURCE}|${optionallyQuotedKeySource(
-    `${TEMP_STATE_TEXT_KEY_SOURCE}|${INTERNAL_STATE_TEXT_KEY_SOURCE}`,
-    UNQUOTED_STATE_KEY_CHAR_CLASS,
-  )}|${optionallyQuotedKeySource(
-    `(?:(?:app|user):)?(?:${SENSITIVE_TEXT_KEY_ALTERNATION})`,
-    'A-Za-z0-9_-',
-  )})`,
-  `[^${PY_SPACE_CHARS},;&}"']+`,
-);
+const SENSITIVE_TEXT_KEY_SOURCE = `(?:${buildNamedSensitiveTextKeySource({
+  keyClause: INTERNAL_OR_TEMP_KEY_CLAUSE,
+  unquotedValuePattern: INTERNAL_OR_TEMP_UNQUOTED_VALUE_PATTERN,
+  prefixGroup: 'internalPrefix',
+  valueGroup: 'internalValue',
+})}|${buildNamedSensitiveTextKeySource({
+  keyClause: REGULAR_SENSITIVE_KEY_CLAUSE,
+  unquotedValuePattern: DEFAULT_UNQUOTED_VALUE_PATTERN,
+  prefixGroup: 'sensitivePrefix',
+  valueGroup: 'sensitiveValue',
+})})`;
 
 const AUTH_HEADER_SOURCE = String.raw`(?<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key)[ \t]*:[ \t]*)[^\r\n]*`;
 const BEARER_TOKEN_SOURCE = String.raw`(?<prefix>\bbearer${PY_SPACE}+)(?!of(?:${PY_SPACE}|$))[^${PY_SPACE_CHARS},;"'}]+`;
 const BASIC_TOKEN_SOURCE = String.raw`(?<prefix>\bbasic${PY_SPACE}+)(?<value>[A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])`;
 
+const AUTH_HEADER_PATTERN = new RegExp(AUTH_HEADER_SOURCE, 'gim');
+const BEARER_TOKEN_PATTERN = new RegExp(BEARER_TOKEN_SOURCE, 'gi');
+const BASIC_TOKEN_PATTERN = new RegExp(BASIC_TOKEN_SOURCE, 'gi');
+const AUTH_RESPONSE_URI_PATTERN = new RegExp(
+  AUTH_RESPONSE_URI_TEXT_KEY_SOURCE,
+  'gi',
+);
+const SENSITIVE_TEXT_KEY_PATTERN = new RegExp(SENSITIVE_TEXT_KEY_SOURCE, 'gi');
+const QUOTED_TAIL_PATTERN = new RegExp(QUOTED_VALUE_BRANCHES, 'y');
+const SENSITIVE_KEYWORD_HINT_PATTERN = new RegExp(
+  `(?:temp:|${ESCAPED_INTERNAL_STATE_PREFIX}|bearer|basic|${SENSITIVE_TEXT_KEY_ALTERNATION})`,
+  'i',
+);
+const INTERNAL_OR_TEMP_KEY_PREFIX_STICKY = new RegExp(
+  `(?:temp:|(?:(?:app|user|temp):)?${ESCAPED_INTERNAL_STATE_PREFIX})`,
+  'iy',
+);
+const MAX_REGULAR_TRAILING_KEY_CHARS =
+  Math.max(...[...SENSITIVE_KEYS].map((key) => key.length)) + 6;
+const TRAILING_REGULAR_OR_AUTH_KEY_PATTERN = new RegExp(
+  `(?:(?<![A-Za-z0-9_-])(?:(?:app|user):)?(?:${SENSITIVE_TEXT_KEY_ALTERNATION})|\\b(?:bearer|basic))$`,
+  'i',
+);
+const TRAILING_URL_AUTH_SCHEME_PATTERN = /\b(?:bearer|basic)$/i;
+const SEPARATOR_TOKEN_PATTERN = new RegExp(`^[:=][${PY_SPACE_CHARS}]*$`);
+const POTENTIAL_TAIL_EXTENSION_PATTERN =
+  /(?:[{["']|\b(?:authorization|proxy-authorization|x-api-key|api-key)[ \t]*:|\b(?:bearer|basic)\b)/i;
+
 const MAX_BASIC_AUTH_TOKEN_CHARS = 16 * 1024;
+const MAX_BRIDGE_TOKEN_CHARS = 16 * 1024;
+const MAX_QUOTED_TAIL_CHARS = 256;
+const MAX_BRIDGE_WHITESPACE_CHARS = 64 * 1024;
+const MAX_TAIL_INSPECT_CHARS = 320 * 1024;
+const MAX_ESCAPE_NEST_BUFFER = 64;
 const MIN_CONTAINER_LOOKAHEAD_CHARS = 4096;
 const ASCII_HEX = /^[0-9a-fA-F]+$/;
+const ESCAPE_CONTINUATION_CHARS = /^[\\uUxX%0-9a-fA-F]$/;
 
 // Bounds that keep one sanitizer call from pinning the event loop or recursing
 // without end; see the adk-python constants of the same names.
@@ -291,61 +366,107 @@ function isHexDigits(chars: ReadonlyArray<string>): boolean {
   return ASCII_HEX.test(chars.join(''));
 }
 
+interface EscapeSpan {
+  start: number;
+  end: number;
+}
+
+const ESCAPE_INCOMPLETE = -1;
+const ESCAPE_REJECTED = -2;
+
+function popDecodedEscape(output: Array<string>): number {
+  const length = output.length;
+  let escapeStart = -1;
+  let digits: ReadonlyArray<string> = [];
+  let percent = false;
+  if (
+    length >= 6 &&
+    output[length - 6] === '\\' &&
+    (output[length - 5] === 'u' || output[length - 5] === 'U') &&
+    isHexDigits(output.slice(-4))
+  ) {
+    escapeStart = length - 6;
+    digits = output.slice(-4);
+  } else if (
+    length >= 4 &&
+    output[length - 4] === '\\' &&
+    (output[length - 3] === 'x' || output[length - 3] === 'X') &&
+    isHexDigits(output.slice(-2))
+  ) {
+    escapeStart = length - 4;
+    digits = output.slice(-2);
+  } else if (
+    length >= 3 &&
+    output[length - 3] === '%' &&
+    isHexDigits(output.slice(-2))
+  ) {
+    escapeStart = length - 3;
+    digits = output.slice(-2);
+    percent = true;
+  }
+  if (escapeStart < 0) {
+    return ESCAPE_INCOMPLETE;
+  }
+  const decoded = Number.parseInt(digits.join(''), 16);
+  // Unicode whitespace such as U+00A0 can stand in for the spaces around a
+  // key's `:` or `=`; a percent escape above 0x7f is a UTF-8 byte instead.
+  if (
+    decoded > 0x7f &&
+    (percent || !isPythonSpaceOrBom(String.fromCharCode(decoded)))
+  ) {
+    return ESCAPE_REJECTED;
+  }
+  output.length = escapeStart;
+  output.push(String.fromCharCode(decoded));
+  return escapeStart;
+}
+
+function decodeCommonAsciiEscapes(
+  text: string,
+  trackSpans: boolean,
+): {text: string; spans: Array<EscapeSpan>} {
+  const output: Array<string> = [];
+  const spans: Array<EscapeSpan> = [];
+  let utf16Index = 0;
+  for (const char of text) {
+    output.push(char);
+    if (trackSpans) {
+      spans.push({start: utf16Index, end: utf16Index + char.length});
+      utf16Index += char.length;
+    }
+    for (;;) {
+      const escapeStart = popDecodedEscape(output);
+      if (escapeStart < 0) {
+        break;
+      }
+      if (trackSpans) {
+        const spanStart = spans[escapeStart]?.start ?? 0;
+        const spanEnd = spans.at(-1)?.end ?? 0;
+        spans.length = escapeStart;
+        spans.push({start: spanStart, end: spanEnd});
+      }
+    }
+  }
+  if (!trackSpans) {
+    return {text: output.join(''), spans: []};
+  }
+  const utf16Spans: Array<EscapeSpan> = [];
+  for (let i = 0; i < output.length; i += 1) {
+    const piece = output[i] ?? '';
+    const span = spans[i] ?? {start: 0, end: 0};
+    for (let offset = 0; offset < piece.length; offset += 1) {
+      utf16Spans.push(span);
+    }
+  }
+  return {text: output.join(''), spans: utf16Spans};
+}
+
 /**
  * Decodes nested ASCII (and Unicode whitespace) `\u`, `\x` and percent escapes
  * in O(n), for credential detection only.
  */
 export function canonicalizeCommonAsciiEscapes(text: string): string {
-  const output: Array<string> = [];
-  for (const char of text) {
-    output.push(char);
-    for (;;) {
-      const length = output.length;
-      let escapeStart = -1;
-      let digits: ReadonlyArray<string> = [];
-      let percent = false;
-      if (
-        length >= 6 &&
-        output[length - 6] === '\\' &&
-        (output[length - 5] === 'u' || output[length - 5] === 'U') &&
-        isHexDigits(output.slice(-4))
-      ) {
-        escapeStart = length - 6;
-        digits = output.slice(-4);
-      } else if (
-        length >= 4 &&
-        output[length - 4] === '\\' &&
-        (output[length - 3] === 'x' || output[length - 3] === 'X') &&
-        isHexDigits(output.slice(-2))
-      ) {
-        escapeStart = length - 4;
-        digits = output.slice(-2);
-      } else if (
-        length >= 3 &&
-        output[length - 3] === '%' &&
-        isHexDigits(output.slice(-2))
-      ) {
-        escapeStart = length - 3;
-        digits = output.slice(-2);
-        percent = true;
-      }
-      if (escapeStart < 0) {
-        break;
-      }
-      const decoded = Number.parseInt(digits.join(''), 16);
-      // Unicode whitespace such as U+00A0 can stand in for the spaces around a
-      // key's `:` or `=`; a percent escape above 0x7f is a UTF-8 byte instead.
-      if (
-        decoded > 0x7f &&
-        (percent || !isPythonSpaceOrBom(String.fromCharCode(decoded)))
-      ) {
-        break;
-      }
-      output.length = escapeStart;
-      output.push(String.fromCharCode(decoded));
-    }
-  }
-  return output.join('');
+  return decodeCommonAsciiEscapes(text, false).text;
 }
 
 interface RedactionGroups {
@@ -384,13 +505,15 @@ function strictBase64Decode(encoded: string): Buffer {
 interface PatternRedaction {
   text: string;
   changed: boolean;
+  failClosed: boolean;
 }
 
 /**
  * Finds the end index of a balanced `{...}` or `[...]` container value
  * starting at `start`, failing closed to end-of-line (or end-of-text when an
- * incomplete multi-line container crosses a line break, a quoted string
- * contains a raw line break, or `budget` runs out) if unbalanced.
+ * incomplete multi-line container crosses a line break, continues on a
+ * leading-comma line, contains a raw line break inside quotes, or exhausts
+ * `budget`) if unbalanced.
  */
 function scanBalancedContainerEnd(
   text: string,
@@ -446,7 +569,11 @@ function scanBalancedContainerEnd(
   if (firstNewline === -1) {
     return text.length;
   }
-  const firstLineTail = text.slice(start + 1, firstNewline).trimEnd();
+  const rawFirstLineTail = text.slice(start + 1, firstNewline);
+  const firstLineTail = rawFirstLineTail.slice(
+    0,
+    trimRightPythonSpaceEnd(rawFirstLineTail),
+  );
   if (
     firstLineTail === '' ||
     firstLineTail.endsWith('{') ||
@@ -456,128 +583,1302 @@ function scanBalancedContainerEnd(
   ) {
     return text.length;
   }
-  return firstNewline;
+  let nextIndex = firstNewline + 1;
+  while (
+    nextIndex < text.length &&
+    isPythonSpaceOrBom(text.charAt(nextIndex))
+  ) {
+    nextIndex += 1;
+  }
+  return text.charAt(nextIndex) === ',' ? text.length : firstNewline;
 }
 
-function redactKeyValueMatches(text: string, source: string): string {
-  const pattern = new RegExp(source, 'gi');
-  const lookaheadBudget: Budget = {
-    remaining: Math.max(MIN_CONTAINER_LOOKAHEAD_CHARS, text.length * 2),
-  };
-  let result = '';
-  let lastIndex = 0;
-  let match = pattern.exec(text);
-  while (match !== null) {
-    const groups = match.groups;
-    const prefix =
-      groups !== undefined && typeof groups['prefix'] === 'string'
-        ? groups['prefix']
-        : '';
-    const value =
-      groups !== undefined && typeof groups['value'] === 'string'
-        ? groups['value']
-        : '';
-    const valueStart = match.index + prefix.length;
-    const firstChar = text.charAt(valueStart);
-    if (
-      (firstChar === '{' || firstChar === '[') &&
-      !text.startsWith(REDACTED, valueStart)
-    ) {
-      const containerEnd = scanBalancedContainerEnd(
-        text,
-        valueStart,
-        lookaheadBudget,
-      );
-      result += text.slice(lastIndex, valueStart) + REDACTED;
-      lastIndex = containerEnd;
-      pattern.lastIndex = containerEnd;
-      match = pattern.exec(text);
+interface TextEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+interface TrackedRedactionState {
+  text: string;
+  origins: Array<number>;
+  redacted: Array<boolean>;
+}
+
+function skipPythonSpaces(
+  text: string,
+  from: number,
+): {next: number; hint: string} {
+  let index = from;
+  let sawLineBreak = false;
+  while (index < text.length && isPythonSpaceOrBom(text.charAt(index))) {
+    const ch = text.charAt(index);
+    if (ch === '\r' || ch === '\n') {
+      sawLineBreak = true;
+    }
+    index += 1;
+  }
+  if (index === from) {
+    return {next: index, hint: ''};
+  }
+  return {next: index, hint: sawLineBreak ? '\n' : ' '};
+}
+
+function readClosingQuoteProbe(
+  text: string,
+  quoteStart: number,
+): string | null {
+  const {next: probe, hint} = skipPythonSpaces(text, quoteStart + 1);
+  if (probe < text.length && ',}]'.includes(text.charAt(probe))) {
+    return text.charAt(quoteStart) + hint + text.charAt(probe);
+  }
+  return null;
+}
+
+function readQuotedTail(text: string, quoteStart: number): string {
+  const closingProbe = readClosingQuoteProbe(text, quoteStart);
+  if (closingProbe !== null) {
+    return closingProbe;
+  }
+  const quote = text.charAt(quoteStart);
+  const limit = Math.min(text.length, quoteStart + MAX_QUOTED_TAIL_CHARS);
+  let cursor = quoteStart + 1;
+  let escaped = false;
+  while (cursor < limit) {
+    const ch = text.charAt(cursor);
+    cursor += 1;
+    if (ch === '\r' || ch === '\n') {
+      break;
+    }
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === quote) {
+      break;
+    }
+  }
+  return text.slice(quoteStart, cursor);
+}
+
+function canFormEscapePrefix(output: ReadonlyArray<string>): boolean {
+  const last = output.at(-1) ?? '';
+  if (!ESCAPE_CONTINUATION_CHARS.test(last)) {
+    return false;
+  }
+  if (
+    (last === 'u' || last === 'U' || last === 'x' || last === 'X') &&
+    output.at(-2) !== '\\'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function skipPythonSpacesOrEscapes({
+  text,
+  from,
+  budget,
+}: {
+  text: string;
+  from: number;
+  budget: Budget;
+}): {next: number; hint: string; truncated: boolean; hadEscape: boolean} {
+  let index = from;
+  let lastValidEnd = from;
+  let sawLineBreak = false;
+  let hadEscape = false;
+  let scanned = 0;
+  const output: Array<string> = [];
+
+  while (index < text.length) {
+    if (scanned >= MAX_BRIDGE_WHITESPACE_CHARS || budget.remaining <= 0) {
+      return {
+        next: lastValidEnd,
+        hint: lastValidEnd === from ? '' : sawLineBreak ? '\n' : ' ',
+        truncated: true,
+        hadEscape,
+      };
+    }
+    const ch = text.charAt(index);
+    index += 1;
+    scanned += 1;
+    budget.remaining -= 1;
+
+    if (output.length === 0 && isPythonSpaceOrBom(ch)) {
+      if (ch === '\r' || ch === '\n') {
+        sawLineBreak = true;
+      }
+      lastValidEnd = index;
       continue;
     }
-    if (text.startsWith(REDACTED, valueStart)) {
-      const afterRedacted = valueStart + REDACTED.length;
-      const trailingChar = text.charAt(afterRedacted);
-      if (trailingChar === '{' || trailingChar === '[') {
+
+    output.push(ch);
+    let rejected = false;
+    for (;;) {
+      const escapeStart = popDecodedEscape(output);
+      if (escapeStart === ESCAPE_REJECTED) {
+        rejected = true;
+        break;
+      }
+      if (escapeStart === ESCAPE_INCOMPLETE) {
+        break;
+      }
+    }
+    if (rejected) {
+      break;
+    }
+    if (output.length === 1) {
+      const decoded = output[0] ?? '';
+      if (isPythonSpaceOrBom(decoded)) {
+        if (decoded === '\r' || decoded === '\n') {
+          sawLineBreak = true;
+        }
+        hadEscape = true;
+        lastValidEnd = index;
+        output.length = 0;
+        continue;
+      }
+      if (decoded !== '\\' && decoded !== '%') {
+        break;
+      }
+    }
+    if (!canFormEscapePrefix(output)) {
+      break;
+    }
+    if (output.length >= MAX_ESCAPE_NEST_BUFFER) {
+      return {
+        next: lastValidEnd,
+        hint: lastValidEnd === from ? '' : sawLineBreak ? '\n' : ' ',
+        truncated: true,
+        hadEscape,
+      };
+    }
+  }
+
+  return {
+    next: lastValidEnd,
+    hint: lastValidEnd === from ? '' : sawLineBreak ? '\n' : ' ',
+    truncated: false,
+    hadEscape,
+  };
+}
+
+function isUnquotedStateKeyChar(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x2e ||
+    code === 0x2f ||
+    code === 0x2d
+  );
+}
+
+function trimRightPythonSpaceEnd(text: string): number {
+  let end = text.length;
+  while (end > 0 && isPythonSpaceOrBom(text.charAt(end - 1))) {
+    end -= 1;
+  }
+  return end;
+}
+
+function hasQuotedInternalOrTempKeyFrom({
+  text,
+  quote,
+  searchFrom,
+  limit,
+}: {
+  text: string;
+  quote: '"' | "'";
+  searchFrom: number;
+  limit: number;
+}): boolean {
+  for (let i = searchFrom; i >= 0; i -= 1) {
+    const ch = text.charAt(i);
+    if (ch === '\\' || ch === '\r' || ch === '\n') {
+      return false;
+    }
+    if (ch === quote) {
+      INTERNAL_OR_TEMP_KEY_PREFIX_STICKY.lastIndex = i + 1;
+      const match = INTERNAL_OR_TEMP_KEY_PREFIX_STICKY.exec(text);
+      return match !== null && i + 1 + match[0].length <= limit;
+    }
+  }
+  return false;
+}
+
+function hasTrailingQuotedInternalOrTempKey(
+  text: string,
+  end: number,
+): boolean {
+  if (end < 2) {
+    return false;
+  }
+  const quote = text.charAt(end - 1);
+  if (quote !== '"' && quote !== "'") {
+    return false;
+  }
+  return hasQuotedInternalOrTempKeyFrom({
+    text,
+    quote,
+    searchFrom: end - 2,
+    limit: end - 1,
+  });
+}
+
+function hasTrailingUnquotedInternalOrTempKey(
+  text: string,
+  end: number,
+): boolean {
+  if (end === 0 || !isUnquotedStateKeyChar(text.charAt(end - 1))) {
+    return false;
+  }
+  let runStart = end - 1;
+  while (runStart > 0) {
+    const prev = text.charAt(runStart - 1);
+    if (prev === ':') {
+      if (text.charAt(runStart) === ':') {
+        break;
+      }
+      runStart -= 1;
+      continue;
+    }
+    if (!isUnquotedStateKeyChar(prev)) {
+      break;
+    }
+    runStart -= 1;
+  }
+  while (runStart < end && text.charAt(runStart) === ':') {
+    runStart += 1;
+  }
+  let pos = runStart;
+  while (pos < end) {
+    INTERNAL_OR_TEMP_KEY_PREFIX_STICKY.lastIndex = pos;
+    const match = INTERNAL_OR_TEMP_KEY_PREFIX_STICKY.exec(text);
+    if (match !== null) {
+      const afterPrefix = pos + match[0].length;
+      if (afterPrefix < end && text.charAt(afterPrefix) !== ':') {
+        return true;
+      }
+    }
+    const nextColon = text.indexOf(':', pos);
+    if (nextColon === -1 || nextColon >= end) {
+      break;
+    }
+    pos = nextColon + 1;
+  }
+  return false;
+}
+
+function hasTrailingRegularOrAuthKey(text: string, end: number): boolean {
+  const windowStart = Math.max(0, end - (MAX_REGULAR_TRAILING_KEY_CHARS + 16));
+  return TRAILING_REGULAR_OR_AUTH_KEY_PATTERN.test(
+    text.slice(windowStart, end),
+  );
+}
+
+function hasTrailingUrlKey(
+  text: string,
+  allowTrailingQuoteAndSpace: boolean,
+): boolean {
+  let end = allowTrailingQuoteAndSpace
+    ? trimRightPythonSpaceEnd(text)
+    : text.length;
+  if (allowTrailingQuoteAndSpace) {
+    if (hasTrailingQuotedInternalOrTempKey(text, end)) {
+      return true;
+    }
+    if (
+      end > 0 &&
+      (text.charAt(end - 1) === '"' || text.charAt(end - 1) === "'")
+    ) {
+      end -= 1;
+    }
+  }
+  return (
+    hasTrailingUnquotedInternalOrTempKey(text, end) ||
+    hasTrailingRegularOrAuthKey(text, end)
+  );
+}
+
+function endsWithKeySeparator(text: string): boolean {
+  const end = trimRightPythonSpaceEnd(text);
+  if (end === 0) {
+    return false;
+  }
+  const last = text.charAt(end - 1);
+  return last === ':' || last === '=';
+}
+
+function hasPotentialTailExtensionHint(canonicalValue: string): boolean {
+  return (
+    endsWithKeySeparator(canonicalValue) ||
+    POTENTIAL_TAIL_EXTENSION_PATTERN.test(canonicalValue)
+  );
+}
+
+function findUnclosedQuotedInternalOrTempKeyQuotes(
+  text: string,
+): Array<'"' | "'"> {
+  return (['"', "'"] as const).filter((quote) =>
+    hasQuotedInternalOrTempKeyFrom({
+      text,
+      quote,
+      searchFrom: text.length - 1,
+      limit: text.length,
+    }),
+  );
+}
+
+function pruneIncompleteEscapePrefix(
+  output: Array<string>,
+  lastChar: string,
+): void {
+  if (output.length === 0) {
+    return;
+  }
+  if (output.length === 1) {
+    const single = output[0] ?? '';
+    if (single !== '\\' && single !== '%') {
+      output.length = 0;
+    }
+    return;
+  }
+  const prev = output.at(-2) ?? '';
+  const last = output.at(-1) ?? '';
+  if (prev === '\\' && !'uUxX\\%'.includes(last)) {
+    output.length = 0;
+    if (lastChar === '\\' || lastChar === '%') {
+      output.push(lastChar);
+    }
+    return;
+  }
+  const first = output[0] ?? '';
+  if ((first === '\\' || first === '%') && canFormEscapePrefix(output)) {
+    return;
+  }
+  output.length = 0;
+  if (lastChar === '\\' || lastChar === '%') {
+    output.push(lastChar);
+  }
+}
+
+function scanUnclosedQuotedKeyTail({
+  text,
+  from,
+  quoteChar,
+  budget,
+}: {
+  text: string;
+  from: number;
+  quoteChar: '"' | "'";
+  budget: Budget;
+}): {
+  matched: boolean;
+  rawSegment: string;
+  nextCursor: number;
+  hadEscape: boolean;
+  truncated: boolean;
+} {
+  const limit = Math.min(text.length, from + MAX_QUOTED_TAIL_CHARS);
+  let index = from;
+  let hadEscape = false;
+  const output: Array<string> = [];
+
+  while (index < limit) {
+    if (budget.remaining <= 0) {
+      return {
+        matched: false,
+        rawSegment: '',
+        nextCursor: from,
+        hadEscape,
+        truncated: true,
+      };
+    }
+    const ch = text.charAt(index);
+    index += 1;
+    budget.remaining -= 1;
+
+    if (ch === '\r' || ch === '\n') {
+      return {
+        matched: false,
+        rawSegment: '',
+        nextCursor: from,
+        hadEscape,
+        truncated: false,
+      };
+    }
+    if (ch === '\\' || ch === '%') {
+      hadEscape = true;
+    }
+
+    output.push(ch);
+    for (;;) {
+      const escapeStart = popDecodedEscape(output);
+      if (escapeStart === ESCAPE_REJECTED) {
+        output.length = 0;
+        break;
+      }
+      if (escapeStart === ESCAPE_INCOMPLETE) {
+        break;
+      }
+      hadEscape = true;
+    }
+    const decodedLast = output.at(-1) ?? '';
+    if (decodedLast === quoteChar) {
+      return {
+        matched: true,
+        rawSegment: text.slice(from, index),
+        nextCursor: index,
+        hadEscape,
+        truncated: false,
+      };
+    }
+    if (decodedLast === '\r' || decodedLast === '\n') {
+      return {
+        matched: false,
+        rawSegment: '',
+        nextCursor: from,
+        hadEscape,
+        truncated: false,
+      };
+    }
+    pruneIncompleteEscapePrefix(output, ch);
+    if (output.length >= MAX_ESCAPE_NEST_BUFFER) {
+      return {
+        matched: false,
+        rawSegment: '',
+        nextCursor: from,
+        hadEscape,
+        truncated: true,
+      };
+    }
+  }
+
+  return {
+    matched: false,
+    rawSegment: '',
+    nextCursor: from,
+    hadEscape,
+    truncated: index < text.length,
+  };
+}
+
+function hasPotentialTailExtension(canonicalValue: string): boolean {
+  return (
+    hasTrailingUrlKey(canonicalValue, true) ||
+    hasPotentialTailExtensionHint(canonicalValue)
+  );
+}
+
+function canExtendAcrossWhitespace(canonicalValue: string): boolean {
+  if (
+    hasTrailingUrlKey(canonicalValue, true) ||
+    findUnclosedQuotedInternalOrTempKeyQuotes(canonicalValue).length > 0
+  ) {
+    return true;
+  }
+  if (!hasPotentialTailExtensionHint(canonicalValue)) {
+    return false;
+  }
+  if (redactTailTracking(canonicalValue, ' _PROBE_').some(Boolean)) {
+    return true;
+  }
+  return (
+    (canonicalValue.includes('{') || canonicalValue.includes('[')) &&
+    redactTailTracking(canonicalValue, ' ,').some(Boolean)
+  );
+}
+
+/*
+ * Escaped-URL tail inspection (`bridgeKeyClosingQuote`,
+ * `sliceTrailingUrlContext`, `hidesEscapedSensitiveMarker`):
+ *
+ * `sliceTrailingUrlContext` extracts a bounded raw slice immediately after a
+ * `temp:` or `__adk_internal_` `https?://` match, covering:
+ * - leading whitespace (or escaped whitespace up to
+ *   `MAX_BRIDGE_WHITESPACE_CHARS`),
+ * - an optional unclosed quoted `temp:`/`__adk_internal_` key continuation up
+ *   to its closing quote (`MAX_QUOTED_TAIL_CHARS`, 256 chars) plus trailing
+ *   whitespace, or at most one optional closing quote before a separator,
+ * - at most one separator token (`:` or `=`) with trailing whitespace, and
+ * - one value token (up to `MAX_BRIDGE_TOKEN_CHARS`) or quoted value tail (up
+ *   to `MAX_QUOTED_TAIL_CHARS`, 256 chars).
+ *
+ * This bounded window covers any decoded key whose separator and value start
+ * immediately past the raw URL match so `hidesEscapedSensitiveMarker` can
+ * compare raw vs. decoded redaction across UTF-16 decode spans; exhausting any
+ * budget (`tailBudget`, `whitespaceBudget`, or `lookaheadBudget` inside
+ * `redactTailTracking`) or scan cap fails closed to `[REDACTED_SENSITIVE_TEXT]`.
+ */
+
+function bridgeKeyClosingQuote({
+  text,
+  cursor,
+  valueHasEscape,
+  hadEscape,
+  canonicalValue,
+  budget,
+  whitespaceBudget,
+}: {
+  text: string;
+  cursor: number;
+  valueHasEscape: boolean;
+  hadEscape: boolean;
+  canonicalValue: string;
+  budget: Budget;
+  whitespaceBudget: Budget;
+}): {
+  matched: boolean;
+  prefix: string;
+  nextCursor: number;
+  hadEscape: boolean;
+  truncated: boolean;
+} {
+  const quoteChar = text.charAt(cursor);
+  if (
+    (quoteChar !== '"' && quoteChar !== "'") ||
+    !hasTrailingUrlKey(canonicalValue + quoteChar, true)
+  ) {
+    return {
+      matched: false,
+      prefix: '',
+      nextCursor: cursor,
+      hadEscape,
+      truncated: false,
+    };
+  }
+  const wsAfterQuote = skipPythonSpacesOrEscapes({
+    text,
+    from: cursor + 1,
+    budget: whitespaceBudget,
+  });
+  const updatedEscape = hadEscape || wsAfterQuote.hadEscape;
+  if (wsAfterQuote.truncated) {
+    return {
+      matched: false,
+      prefix: '',
+      nextCursor: cursor,
+      hadEscape: updatedEscape,
+      truncated: true,
+    };
+  }
+  const afterQuote = text.charAt(wsAfterQuote.next);
+  if (
+    afterQuote !== ':' &&
+    afterQuote !== '=' &&
+    afterQuote !== '\\' &&
+    afterQuote !== '%'
+  ) {
+    return {
+      matched: false,
+      prefix: '',
+      nextCursor: cursor,
+      hadEscape: updatedEscape,
+      truncated: false,
+    };
+  }
+  if (valueHasEscape || updatedEscape) {
+    budget.remaining -= 1;
+    if (budget.remaining < 0) {
+      return {
+        matched: false,
+        prefix: '',
+        nextCursor: cursor,
+        hadEscape: updatedEscape,
+        truncated: true,
+      };
+    }
+  }
+  return {
+    matched: true,
+    prefix: quoteChar + wsAfterQuote.hint,
+    nextCursor: wsAfterQuote.next,
+    hadEscape: updatedEscape,
+    truncated: false,
+  };
+}
+
+function sliceTrailingUrlContext({
+  text,
+  value,
+  valueEnd,
+  valueHasEscape,
+  canonicalValue,
+  unclosedQuote,
+  budget,
+  whitespaceBudget,
+}: {
+  text: string;
+  value: string;
+  valueEnd: number;
+  valueHasEscape: boolean;
+  canonicalValue: string;
+  unclosedQuote?: '"' | "'";
+  budget: Budget;
+  whitespaceBudget: Budget;
+}): {tail: string; truncated: boolean; hadEscape: boolean} {
+  const initialSpace = skipPythonSpacesOrEscapes({
+    text,
+    from: valueEnd,
+    budget: whitespaceBudget,
+  });
+  if (initialSpace.truncated) {
+    return {
+      tail: '',
+      truncated: canExtendAcrossWhitespace(canonicalValue),
+      hadEscape: initialSpace.hadEscape,
+    };
+  }
+  let cursor = initialSpace.next;
+  if (cursor >= text.length) {
+    return {tail: '', truncated: false, hadEscape: initialSpace.hadEscape};
+  }
+
+  let out = initialSpace.hint;
+  let hadEscape = initialSpace.hadEscape;
+  let truncated = false;
+  let canBridgeKeySeparator = hasTrailingUrlKey(canonicalValue, true);
+  let keyClosed = false;
+
+  if (unclosedQuote !== undefined && !initialSpace.hint.includes('\n')) {
+    const closedKeyTail = scanUnclosedQuotedKeyTail({
+      text,
+      from: cursor,
+      quoteChar: unclosedQuote,
+      budget,
+    });
+    hadEscape ||= closedKeyTail.hadEscape;
+    if (closedKeyTail.truncated) {
+      return {tail: '', truncated: true, hadEscape};
+    }
+    if (closedKeyTail.matched) {
+      const wsAfterKey = skipPythonSpacesOrEscapes({
+        text,
+        from: closedKeyTail.nextCursor,
+        budget: whitespaceBudget,
+      });
+      hadEscape ||= wsAfterKey.hadEscape;
+      if (wsAfterKey.truncated) {
+        return {tail: '', truncated: true, hadEscape};
+      }
+      out += closedKeyTail.rawSegment + wsAfterKey.hint;
+      cursor = wsAfterKey.next;
+      canBridgeKeySeparator = true;
+      keyClosed = true;
+    }
+  }
+
+  if (!keyClosed) {
+    if (',;}]'.includes(text.charAt(cursor))) {
+      return {
+        tail: initialSpace.hint + text.charAt(cursor),
+        truncated: false,
+        hadEscape: initialSpace.hadEscape,
+      };
+    }
+    if (!valueHasEscape && !initialSpace.hadEscape) {
+      const leadChar = text.charAt(cursor);
+      if (TRAILING_URL_AUTH_SCHEME_PATTERN.test(value)) {
+        if (cursor === valueEnd && leadChar !== '\\' && leadChar !== '%') {
+          return {tail: '', truncated: false, hadEscape: false};
+        }
+      } else if (
+        leadChar !== ':' &&
+        leadChar !== '=' &&
+        leadChar !== '\\' &&
+        leadChar !== '%' &&
+        !(cursor === valueEnd && (leadChar === '"' || leadChar === "'"))
+      ) {
+        return {tail: '', truncated: false, hadEscape: false};
+      }
+    }
+    if (cursor === valueEnd) {
+      const closingQuote = bridgeKeyClosingQuote({
+        text,
+        cursor,
+        valueHasEscape,
+        hadEscape,
+        canonicalValue,
+        budget,
+        whitespaceBudget,
+      });
+      hadEscape = closingQuote.hadEscape;
+      if (closingQuote.truncated) {
+        return {tail: '', truncated: true, hadEscape};
+      }
+      if (closingQuote.matched) {
+        out += closingQuote.prefix;
+        cursor = closingQuote.nextCursor;
+        canBridgeKeySeparator = true;
+      }
+    }
+  }
+  for (let step = 0; step <= 1; step += 1) {
+    if (cursor >= text.length) {
+      break;
+    }
+    const ch = text.charAt(cursor);
+    if (',;}]'.includes(ch)) {
+      out += ch;
+      break;
+    }
+    if (ch === '"' || ch === "'") {
+      const quoted = readQuotedTail(text, cursor);
+      if (
+        valueHasEscape ||
+        hadEscape ||
+        quoted.includes('\\') ||
+        quoted.includes('%')
+      ) {
+        budget.remaining -= quoted.length;
+        if (budget.remaining < 0) {
+          truncated = true;
+          break;
+        }
+      }
+      out += quoted;
+      break;
+    }
+    const tokenLimit = Math.min(
+      text.length,
+      cursor + MAX_BRIDGE_TOKEN_CHARS + 1,
+    );
+    let tokenEnd = cursor;
+    while (tokenEnd < tokenLimit) {
+      const c = text.charAt(tokenEnd);
+      if (isPythonSpaceOrBom(c) || ',;}"\']'.includes(c)) {
+        break;
+      }
+      tokenEnd += 1;
+    }
+    if (tokenEnd === cursor) {
+      break;
+    }
+    const token = text.slice(cursor, tokenEnd);
+    const tokenHasEscape = token.includes('\\') || token.includes('%');
+    if (valueHasEscape || hadEscape || tokenHasEscape || step > 0) {
+      budget.remaining -= token.length;
+      if (budget.remaining < 0) {
+        truncated = true;
+        break;
+      }
+    }
+    const hitTokenCap = tokenEnd === tokenLimit && tokenLimit < text.length;
+    out += token;
+    cursor = tokenEnd;
+
+    const nextChar = text.charAt(cursor);
+    const canonicalToken = tokenHasEscape
+      ? canonicalizeCommonAsciiEscapes(token)
+      : token;
+    const shouldContinue =
+      step === 0 &&
+      canBridgeKeySeparator &&
+      !/https?:\/\//i.test(token) &&
+      SEPARATOR_TOKEN_PATTERN.test(canonicalToken);
+    if (hitTokenCap && (shouldContinue || step > 0 || tokenHasEscape)) {
+      truncated = true;
+      break;
+    }
+    if (!shouldContinue) {
+      break;
+    }
+    if (nextChar === '"' || nextChar === "'") {
+      continue;
+    }
+    const ws = skipPythonSpacesOrEscapes({
+      text,
+      from: cursor,
+      budget: whitespaceBudget,
+    });
+    hadEscape ||= ws.hadEscape;
+    if (ws.truncated) {
+      truncated = true;
+      break;
+    }
+    if (ws.next === cursor) {
+      break;
+    }
+    cursor = ws.next;
+    out += ws.hint;
+  }
+  return {tail: out, truncated, hadEscape};
+}
+
+function shouldRedactBasicToken(encoded: string): boolean {
+  if (encoded.length > MAX_BASIC_AUTH_TOKEN_CHARS) {
+    return true;
+  }
+  let decoded: Buffer;
+  try {
+    decoded = strictBase64Decode(encoded);
+  } catch {
+    return false;
+  }
+  return encoded.includes('=') || decoded.includes(0x3a);
+}
+
+function hasClosingQuote(value: string, quote: string): boolean {
+  if (value.length < 2 || !value.endsWith(quote)) {
+    return false;
+  }
+  let backslashes = 0;
+  for (let i = value.length - 2; i >= 1 && value.charAt(i) === '\\'; i -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 0;
+}
+
+function applyTrackedEdits(
+  state: TrackedRedactionState,
+  edits: ReadonlyArray<TextEdit>,
+): void {
+  if (edits.length === 0) {
+    return;
+  }
+  let nextText = '';
+  const nextOrigins: Array<number> = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    if (edit.start > cursor) {
+      nextText += state.text.slice(cursor, edit.start);
+      for (let i = cursor; i < edit.start; i += 1) {
+        nextOrigins.push(state.origins[i] ?? -1);
+      }
+    }
+    for (let i = edit.start; i < edit.end; i += 1) {
+      const origin = state.origins[i] ?? -1;
+      if (origin >= 0) {
+        state.redacted[origin] = true;
+      }
+    }
+    nextText += edit.replacement;
+    for (let i = 0; i < edit.replacement.length; i += 1) {
+      nextOrigins.push(-1);
+    }
+    cursor = edit.end;
+  }
+  if (cursor < state.text.length) {
+    nextText += state.text.slice(cursor);
+    for (let i = cursor; i < state.text.length; i += 1) {
+      nextOrigins.push(state.origins[i] ?? -1);
+    }
+  }
+  state.text = nextText;
+  state.origins = nextOrigins;
+}
+
+function runTrackedPrefixPass({
+  state,
+  pattern,
+  shouldRedactValue,
+}: {
+  state: TrackedRedactionState;
+  pattern: RegExp;
+  shouldRedactValue?: (value: string) => boolean;
+}): void {
+  const edits: Array<TextEdit> = [];
+  const savedLastIndex = pattern.lastIndex;
+  pattern.lastIndex = 0;
+  try {
+    let match = pattern.exec(state.text);
+    while (match !== null) {
+      const prefix = match.groups?.['prefix'] ?? '';
+      const value = match.groups?.['value'] ?? '';
+      if (shouldRedactValue === undefined || shouldRedactValue(value)) {
+        edits.push({
+          start: match.index + prefix.length,
+          end: match.index + match[0].length,
+          replacement: REDACTED,
+        });
+      }
+      if (match[0].length === 0) {
+        pattern.lastIndex += 1;
+      }
+      match = pattern.exec(state.text);
+    }
+  } finally {
+    pattern.lastIndex = savedLastIndex;
+  }
+  applyTrackedEdits(state, edits);
+}
+
+function redactTailTracking(head: string, tail: string): Array<boolean> {
+  const origins = new Array<number>(head.length).fill(-1);
+  for (let i = 0; i < tail.length; i += 1) {
+    origins.push(i);
+  }
+  const state: TrackedRedactionState = {
+    text: head + tail,
+    origins,
+    redacted: new Array<boolean>(tail.length).fill(false),
+  };
+  runTrackedPrefixPass({state, pattern: AUTH_HEADER_PATTERN});
+  runTrackedPrefixPass({state, pattern: BEARER_TOKEN_PATTERN});
+  runTrackedPrefixPass({
+    state,
+    pattern: BASIC_TOKEN_PATTERN,
+    shouldRedactValue: shouldRedactBasicToken,
+  });
+  for (const pattern of [
+    AUTH_RESPONSE_URI_PATTERN,
+    SENSITIVE_TEXT_KEY_PATTERN,
+  ]) {
+    const edits: Array<TextEdit> = [];
+    redactKeyValueMatches({text: state.text, pattern, edits});
+    applyTrackedEdits(state, edits);
+  }
+  return state.redacted;
+}
+
+function urlTailHidesSecret({
+  text,
+  value,
+  valueEnd,
+  valueHasEscape,
+  canonicalValue,
+  unclosedQuote,
+  budget,
+  whitespaceBudget,
+  valueCostState,
+}: {
+  text: string;
+  value: string;
+  valueEnd: number;
+  valueHasEscape: boolean;
+  canonicalValue: string;
+  unclosedQuote?: '"' | "'";
+  budget: Budget;
+  whitespaceBudget: Budget;
+  valueCostState: {charged: boolean};
+}): boolean {
+  const {
+    tail: rawTail,
+    truncated,
+    hadEscape: skippedEscape,
+  } = sliceTrailingUrlContext({
+    text,
+    value,
+    valueEnd,
+    valueHasEscape,
+    canonicalValue,
+    unclosedQuote,
+    budget,
+    whitespaceBudget,
+  });
+  if (truncated) {
+    return true;
+  }
+  if (rawTail === '') {
+    return false;
+  }
+  const tailHasEscape =
+    skippedEscape || rawTail.includes('\\') || rawTail.includes('%');
+  if (canonicalValue === value && !tailHasEscape) {
+    return false;
+  }
+  const {text: canonicalTail, spans: tailSpans} =
+    rawTail.includes('\\') || rawTail.includes('%')
+      ? decodeCommonAsciiEscapes(rawTail, true)
+      : {
+          text: rawTail,
+          spans: Array.from({length: rawTail.length}, (_, i) => ({
+            start: i,
+            end: i + 1,
+          })),
+        };
+  if (canonicalValue === value && !skippedEscape && canonicalTail === rawTail) {
+    return false;
+  }
+  if (!valueCostState.charged) {
+    valueCostState.charged = true;
+    budget.remaining -= value.length;
+    if (budget.remaining < 0) {
+      return true;
+    }
+  }
+  const rawRedacted = redactTailTracking(REDACTED, rawTail);
+  const decodedRedacted = redactTailTracking(canonicalValue, canonicalTail);
+  for (let i = 0; i < canonicalTail.length; i += 1) {
+    if (!decodedRedacted[i]) {
+      continue;
+    }
+    const span = tailSpans[i];
+    if (span === undefined) {
+      continue;
+    }
+    for (let r = span.start; r < span.end; r += 1) {
+      if (!rawRedacted[r]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hidesEscapedSensitiveMarker({
+  text,
+  value,
+  valueEnd,
+  budget,
+  whitespaceBudget,
+}: {
+  text: string;
+  value: string;
+  valueEnd: number;
+  budget: Budget;
+  whitespaceBudget: Budget;
+}): boolean {
+  if (!/^https?:\/\//i.test(value)) {
+    return false;
+  }
+  const valueHasEscape = value.includes('\\') || value.includes('%');
+  const canonicalValue = valueHasEscape
+    ? canonicalizeCommonAsciiEscapes(value)
+    : value;
+  const schemeEnd = value.indexOf('://') + 3;
+  if (!SENSITIVE_KEYWORD_HINT_PATTERN.test(canonicalValue.slice(schemeEnd))) {
+    return false;
+  }
+  if (!valueHasEscape && !hasTrailingUrlKey(value, false)) {
+    return false;
+  }
+  if (!hasPotentialTailExtension(canonicalValue)) {
+    return false;
+  }
+  if (budget.remaining <= 0) {
+    return true;
+  }
+  const valueCostState = {charged: false};
+  const unclosedQuotes =
+    findUnclosedQuotedInternalOrTempKeyQuotes(canonicalValue);
+  if (unclosedQuotes.length <= 1) {
+    return urlTailHidesSecret({
+      text,
+      value,
+      valueEnd,
+      valueHasEscape,
+      canonicalValue,
+      unclosedQuote: unclosedQuotes[0],
+      budget,
+      whitespaceBudget,
+      valueCostState,
+    });
+  }
+  return unclosedQuotes.some((unclosedQuote) =>
+    urlTailHidesSecret({
+      text,
+      value,
+      valueEnd,
+      valueHasEscape,
+      canonicalValue,
+      unclosedQuote,
+      budget,
+      whitespaceBudget,
+      valueCostState,
+    }),
+  );
+}
+
+function redactKeyValueMatches({
+  text,
+  pattern,
+  checkUrlEscapes = false,
+  edits,
+}: {
+  text: string;
+  pattern: RegExp;
+  checkUrlEscapes?: boolean;
+  edits?: Array<TextEdit>;
+}): {text: string; failClosed: boolean} {
+  const savedLastIndex = pattern.lastIndex;
+  pattern.lastIndex = 0;
+  try {
+    const lookaheadBudget: Budget = {
+      remaining: Math.max(MIN_CONTAINER_LOOKAHEAD_CHARS, text.length * 2),
+    };
+    const whitespaceBudget: Budget = {
+      remaining: Math.max(MIN_CONTAINER_LOOKAHEAD_CHARS, text.length * 2),
+    };
+    const tailBudget: Budget = {
+      remaining: Math.min(
+        MAX_TAIL_INSPECT_CHARS,
+        Math.max(MIN_CONTAINER_LOOKAHEAD_CHARS, text.length * 2),
+      ),
+    };
+    let result = '';
+    let lastIndex = 0;
+    let match = pattern.exec(text);
+    while (match !== null) {
+      const groups = match.groups;
+      const prefix =
+        groups?.['prefix'] ??
+        groups?.['internalPrefix'] ??
+        groups?.['sensitivePrefix'] ??
+        '';
+      const value =
+        groups?.['value'] ??
+        groups?.['internalValue'] ??
+        groups?.['sensitiveValue'] ??
+        '';
+      const valueStart = match.index + prefix.length;
+      const firstChar = text.charAt(valueStart);
+      if (
+        (firstChar === '{' || firstChar === '[') &&
+        !text.startsWith(REDACTED, valueStart)
+      ) {
         const containerEnd = scanBalancedContainerEnd(
           text,
-          afterRedacted,
+          valueStart,
           lookaheadBudget,
         );
-        result += text.slice(lastIndex, valueStart) + REDACTED;
-        lastIndex = containerEnd;
+        edits?.push({
+          start: valueStart,
+          end: containerEnd,
+          replacement: REDACTED,
+        });
+        if (edits === undefined) {
+          result += text.slice(lastIndex, valueStart) + REDACTED;
+          lastIndex = containerEnd;
+        }
         pattern.lastIndex = containerEnd;
         match = pattern.exec(text);
         continue;
       }
-      if (trailingChar === '"' || trailingChar === "'") {
-        const charAfterQuote = text.charAt(afterRedacted + 1);
-        if (
-          charAfterQuote !== '' &&
-          !isPythonSpaceOrBom(charAfterQuote) &&
-          !'},];:)'.includes(charAfterQuote)
-        ) {
-          const quotedTail = new RegExp(QUOTED_VALUE_BRANCHES, 'y');
-          quotedTail.lastIndex = afterRedacted;
-          const quotedMatch = quotedTail.exec(text);
-          if (quotedMatch !== null) {
-            const tailEnd = afterRedacted + quotedMatch[0].length;
+      if (text.startsWith(REDACTED, valueStart)) {
+        const afterRedacted = valueStart + REDACTED.length;
+        const trailingChar = text.charAt(afterRedacted);
+        if (trailingChar === '{' || trailingChar === '[') {
+          const containerEnd = scanBalancedContainerEnd(
+            text,
+            afterRedacted,
+            lookaheadBudget,
+          );
+          edits?.push({
+            start: valueStart,
+            end: containerEnd,
+            replacement: REDACTED,
+          });
+          if (edits === undefined) {
             result += text.slice(lastIndex, valueStart) + REDACTED;
-            lastIndex = tailEnd;
-            pattern.lastIndex = tailEnd;
-            match = pattern.exec(text);
-            continue;
+            lastIndex = containerEnd;
+          }
+          pattern.lastIndex = containerEnd;
+          match = pattern.exec(text);
+          continue;
+        }
+        if (trailingChar === '"' || trailingChar === "'") {
+          const charAfterQuote = text.charAt(afterRedacted + 1);
+          if (
+            charAfterQuote !== '' &&
+            !isPythonSpaceOrBom(charAfterQuote) &&
+            !'},];:)'.includes(charAfterQuote)
+          ) {
+            QUOTED_TAIL_PATTERN.lastIndex = afterRedacted;
+            const quotedMatch = QUOTED_TAIL_PATTERN.exec(text);
+            if (quotedMatch !== null) {
+              const tailEnd = afterRedacted + quotedMatch[0].length;
+              edits?.push({
+                start: valueStart,
+                end: tailEnd,
+                replacement: REDACTED,
+              });
+              if (edits === undefined) {
+                result += text.slice(lastIndex, valueStart) + REDACTED;
+                lastIndex = tailEnd;
+              }
+              pattern.lastIndex = tailEnd;
+              match = pattern.exec(text);
+              continue;
+            }
           }
         }
+        if (value === REDACTED) {
+          match = pattern.exec(text);
+          continue;
+        }
       }
-      if (value === REDACTED) {
-        match = pattern.exec(text);
-        continue;
+      const matchEnd = match.index + match[0].length;
+      if (
+        checkUrlEscapes &&
+        groups?.['internalValue'] !== undefined &&
+        hidesEscapedSensitiveMarker({
+          text,
+          value,
+          valueEnd: matchEnd,
+          budget: tailBudget,
+          whitespaceBudget,
+        })
+      ) {
+        return {text: REDACTED_SENSITIVE_TEXT, failClosed: true};
       }
+      const quote =
+        value.startsWith('"') || value.startsWith("'") ? value.charAt(0) : '';
+      if (edits !== undefined) {
+        if (quote === '') {
+          edits.push({start: valueStart, end: matchEnd, replacement: REDACTED});
+        } else if (value !== `${quote}${REDACTED}${quote}`) {
+          const closed = hasClosingQuote(value, quote);
+          edits.push({
+            start: closed ? valueStart + 1 : valueStart,
+            end: closed ? matchEnd - 1 : matchEnd,
+            replacement: REDACTED,
+          });
+        }
+      } else {
+        result +=
+          text.slice(lastIndex, valueStart) + `${quote}${REDACTED}${quote}`;
+        lastIndex = matchEnd;
+      }
+      match = pattern.exec(text);
     }
-    const quote =
-      value.startsWith('"') || value.startsWith("'") ? value.charAt(0) : '';
-    result += text.slice(lastIndex, valueStart) + `${quote}${REDACTED}${quote}`;
-    lastIndex = match.index + match[0].length;
-    match = pattern.exec(text);
+    return {
+      text: lastIndex === 0 ? text : result + text.slice(lastIndex),
+      failClosed: false,
+    };
+  } finally {
+    pattern.lastIndex = savedLastIndex;
   }
-  return lastIndex === 0 ? text : result + text.slice(lastIndex);
 }
 
 function redactSensitivePatterns(text: string): PatternRedaction {
-  let sanitized = text
+  const sanitized = text
     .replaceAll(
-      new RegExp(AUTH_HEADER_SOURCE, 'gim'),
+      AUTH_HEADER_PATTERN,
       (...args: Array<unknown>) => `${groupsOf(args).prefix}${REDACTED}`,
     )
     .replaceAll(
-      new RegExp(BEARER_TOKEN_SOURCE, 'gi'),
+      BEARER_TOKEN_PATTERN,
       (...args: Array<unknown>) => `${groupsOf(args).prefix}${REDACTED}`,
     )
     .replaceAll(
-      new RegExp(BASIC_TOKEN_SOURCE, 'gi'),
+      BASIC_TOKEN_PATTERN,
       (match: string, ...args: Array<unknown>) => {
         const {prefix, value: encoded} = groupsOf(args);
-        if (encoded.length > MAX_BASIC_AUTH_TOKEN_CHARS) {
-          return `${prefix}${REDACTED}`;
-        }
-        let decoded: Buffer;
-        try {
-          decoded = strictBase64Decode(encoded);
-        } catch {
-          return match;
-        }
-        if (!encoded.includes('=') && !decoded.includes(0x3a)) {
-          return match;
-        }
-        return `${prefix}${REDACTED}`;
+        return shouldRedactBasicToken(encoded) ? `${prefix}${REDACTED}` : match;
       },
     );
-  sanitized = redactKeyValueMatches(
-    sanitized,
-    AUTH_RESPONSE_URI_TEXT_KEY_SOURCE,
-  );
-  sanitized = redactKeyValueMatches(sanitized, SENSITIVE_TEXT_KEY_SOURCE);
-  return {text: sanitized, changed: sanitized !== text};
+  const authUriRedaction = redactKeyValueMatches({
+    text: sanitized,
+    pattern: AUTH_RESPONSE_URI_PATTERN,
+  });
+  const sensitiveKeyRedaction = redactKeyValueMatches({
+    text: authUriRedaction.text,
+    pattern: SENSITIVE_TEXT_KEY_PATTERN,
+    checkUrlEscapes: true,
+  });
+  if (sensitiveKeyRedaction.failClosed) {
+    return {text: REDACTED_SENSITIVE_TEXT, changed: true, failClosed: true};
+  }
+  return {
+    text: sensitiveKeyRedaction.text,
+    changed: sensitiveKeyRedaction.text !== text,
+    failClosed: false,
+  };
 }
 
 export function containsSensitiveTextMarker(text: string): boolean {
@@ -641,6 +1942,9 @@ export function sanitizeSensitiveText({
 
   let changed = sanitized !== source;
   const patterns = redactSensitivePatterns(sanitized);
+  if (patterns.failClosed) {
+    return {text: REDACTED_SENSITIVE_TEXT, isTruncated: true};
+  }
   sanitized = patterns.text;
   changed ||= patterns.changed;
 
