@@ -11,7 +11,7 @@ The `tools` subsystem provides core abstractions, ecosystem adapters, built-in m
 - `AgentTool`, `GoogleSearchAgentTool`, and `createGoogleSearchAgent` - Wraps any `BaseAgent` as a callable tool, validating arguments and outputs against `inputSchema` and `outputSchema` when wrapping an `LlmAgent`, forwarding session state and artifacts, and optionally propagating `GroundingMetadata` to temporary session state.
 - `ToolContext` and `Context` - Provide tool callbacks with access to session `state`, `EventActions` mutations, `saveArtifact` and `loadArtifact`, `searchMemory`, credential exchange, and tool confirmation.
 - `ToolboxToolset` - Adapt Google GenAI Toolbox toolsets into ADK tools.
-- `GoogleSearchTool`, `GoogleMapsGroundingTool`, `EnterpriseWebSearchTool`, `UrlContextTool`, `VertexAiSearchTool`, `DiscoveryEngineSearchTool`, `ExitLoopTool`, `ExampleTool`, `LoadArtifactsTool`, `LoadMemoryTool`, `PreloadMemoryTool`, `loadWebPage`, and `getUserChoiceTool` - Built-in and utility tools for grounding, Google Maps grounding, URL context retrieval, Discovery Engine chunk search, loop control, few-shot prompting, artifact and memory injection, web page text extraction, and interactive user choice.
+- `GoogleSearchTool`, `isGoogleSearchTool`, `GoogleMapsGroundingTool`, `EnterpriseWebSearchTool`, `UrlContextTool`, `VertexAiSearchTool`, `isVertexAiSearchTool`, `DiscoveryEngineSearchTool`, `ExitLoopTool`, `ExampleTool`, `LoadArtifactsTool`, `LoadMemoryTool`, `PreloadMemoryTool`, `loadWebPage`, and `getUserChoiceTool` - Built-in and utility tools for grounding, Google Maps grounding, URL context retrieval, Discovery Engine chunk search, loop control, few-shot prompting, artifact and memory injection, web page text extraction, and interactive user choice.
 - [BaseRetrievalTool](retrieval/base_retrieval_tool/index.md) - Abstract base for client-side retrieval tools that return a single highest-scoring text chunk.
 - [LlamaIndexRetrieval](retrieval/llama_index_retrieval/index.md) - Client-side retrieval tool backed by any object implementing `retrieve(query)`.
 - [FilesRetrieval](retrieval/files_retrieval/index.md) - Client-side retrieval tool that indexes a local directory of documents.
@@ -177,33 +177,45 @@ The `ToolboxToolsetOptions` interface configures `new ToolboxToolset(options)`.
 
 `ToolboxToolset` extends `BaseToolset`, loads tools asynchronously via `getTools(context)` while forwarding `authTokenGetters` and `boundParams`, wraps functions and tool descriptors into `BaseTool` instances, and releases client resources via `close()`. Its `toolFilter` option accepts an array of tool names or a `ToolPredicate` function (`(tool, readonlyContext?) => boolean`).
 
+### `GoogleSearchToolParams`
+
+The `GoogleSearchToolParams` interface configures `new GoogleSearchTool(params)` (`GOOGLE_SEARCH` uses default options, and `isGoogleSearchTool` identifies instances across bundles).
+
+| Option                  | Type      | Default | Description                                                                                                                   |
+| :---------------------- | :-------- | :------ | :---------------------------------------------------------------------------------------------------------------------------- |
+| `bypassMultiToolsLimit` | `boolean` | `false` | Allows Gemini 1.x multi-tool requests and instructs `LlmAgent` to wrap the tool in `GoogleSearchAgentTool` when mixed tools or transfer targets are configured. |
+
 ### `VertexAiSearchToolParams`
 
-The `VertexAiSearchToolParams` union of `DataStoreParams` and `SearchEngineParams` configures `new VertexAiSearchTool(params)`.
+The `VertexAiSearchToolParams` union of `DataStoreParams` and `SearchEngineParams` configures `new VertexAiSearchTool(params)` (`isVertexAiSearchTool` identifies instances across bundles).
 
-| Option                  | Type                            | Default     | Description                                                                                     |
-| :---------------------- | :------------------------------ | :---------- | :---------------------------------------------------------------------------------------------- |
-| `dataStoreId`           | `string`                        | `undefined` | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.            |
-| `searchEngineId`        | `string`                        | `undefined` | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                   |
-| `dataStoreSpecs`        | `VertexAISearchDataStoreSpec[]` | `undefined` | Optional data store specifications; requires `searchEngineId` to be set.                        |
-| `filter`                | `string`                        | `undefined` | Filter expression applied to Vertex AI Search queries.                                          |
-| `maxResults`            | `number`                        | `undefined` | Maximum number of search results returned per query.                                            |
-| `bypassMultiToolsLimit` | `boolean`                       | `false`     | Allows combining `VertexAiSearchTool` with other tools on Gemini 1.x models when set to `true`. |
+| Option                  | Type                            | Default              | Description                                                                                                                                        |
+| :---------------------- | :------------------------------ | :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dataStoreId`           | `string`                        | `undefined`          | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                                                                |
+| `searchEngineId`        | `string`                        | `undefined`          | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                                                       |
+| `dataStoreSpecs`        | `VertexAISearchDataStoreSpec[]` | `undefined`          | Optional data store specifications; requires `searchEngineId` to be set.                                                                           |
+| `filter`                | `string`                        | `undefined`          | Filter expression applied to Vertex AI Search queries.                                                                                             |
+| `maxResults`            | `number`                        | `undefined`          | Maximum number of search results returned per query.                                                                                              |
+| `bypassMultiToolsLimit` | `boolean`                       | `false`              | Allows Gemini 1.x multi-tool requests and causes `LlmAgent` to substitute `DiscoveryEngineSearchTool` when mixed tools or transfer targets are configured. |
+| `name`                  | `string`                        | `'vertex_ai_search'` | Optional tool name override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                            |
+| `description`           | `string`                        | `'vertex_ai_search'` | Optional tool description override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                     |
 
-Exactly one of `dataStoreId` or `searchEngineId` must be supplied. Passing `dataStoreSpecs` without `searchEngineId` throws an error at construction time. Each `VertexAISearchDataStoreSpec` accepts `dataStore` and an optional AIP-160 `filter`.
+Exactly one of `dataStoreId` or `searchEngineId` must be supplied. Passing `dataStoreSpecs` without `searchEngineId` throws an error at construction time. Each `VertexAISearchDataStoreSpec` accepts `dataStore` and an optional AIP-160 `filter`. When `LlmAgent` substitutes `VertexAiSearchTool` with `DiscoveryEngineSearchTool`, it uses the constructor registered by the Node.js `@google/adk` entry point (with a dynamic import fallback for unbundled Node runs), so Node bundlers resolve it without relative external imports while browser bundles stay free of `google-auth-library`.
 
 ### `DiscoveryEngineSearchToolOptions`
 
 The `DiscoveryEngineSearchToolOptions` interface configures `new DiscoveryEngineSearchTool(options)` (Node-only; imported from `@google/adk`).
 
-| Option           | Type                                     | Default     | Description                                                                                                     |
-| :--------------- | :--------------------------------------- | :---------- | :-------------------------------------------------------------------------------------------------------------- |
-| `dataStoreId`    | `string`                                 | `undefined` | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                            |
-| `searchEngineId` | `string`                                 | `undefined` | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                   |
-| `dataStoreSpecs` | `readonly VertexAISearchDataStoreSpec[]` | `undefined` | Optional data store specifications (with per-store `filter`); requires `searchEngineId` to be set.              |
-| `filter`         | `string`                                 | `undefined` | Optional AIP-160 filter expression applied to Discovery Engine search requests.                                 |
-| `maxResults`     | `number`                                 | `undefined` | Maximum number of results (`pageSize`) to return; must be a positive integer.                                   |
-| `searchClient`   | `DiscoveryEngineSearchClient`            | `undefined` | Optional custom client used instead of the default `GoogleAuth` + `fetch` client against the `v1beta` REST API. |
+| Option           | Type                                     | Default                                                            | Description                                                                                                     |
+| :--------------- | :--------------------------------------- | :----------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------- |
+| `dataStoreId`    | `string`                                 | `undefined`                                                        | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                            |
+| `searchEngineId` | `string`                                 | `undefined`                                                        | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                   |
+| `dataStoreSpecs` | `readonly VertexAISearchDataStoreSpec[]` | `undefined`                                                        | Optional data store specifications (with per-store `filter`); requires `searchEngineId` to be set.              |
+| `filter`         | `string`                                 | `undefined`                                                        | Optional AIP-160 filter expression applied to Discovery Engine search requests.                                 |
+| `maxResults`     | `number`                                 | `undefined`                                                        | Maximum number of results (`pageSize`) to return; must be a positive integer.                                   |
+| `searchClient`   | `DiscoveryEngineSearchClient`            | `undefined`                                                        | Optional custom client used instead of the default `GoogleAuth` + `fetch` client against the `v1beta` REST API. |
+| `name`           | `string`                                 | `'discovery_engine_search'`                                        | Optional override for the function tool name advertised to the model.                                           |
+| `description`    | `string`                                 | `"Search through Vertex AI Search's discovery engine search API."` | Optional override for the function tool description advertised to the model.                                    |
 
 `DiscoveryEngineSearchTool` validates resource paths with `validateGcpResourcePath`, validates any `/locations/<location>/` segment, routes regional locations to `https://<location>-discoveryengine.googleapis.com` (keeping `https://discoveryengine.googleapis.com` for `global` or omitted locations), and exposes `{query}` to the model as a `FunctionTool` named `discovery_engine_search`. Built-in model-facing tool payloads keep `snake_case` keys (`artifact_names`, `error_code`, `error_message`), while TypeScript options and methods remain `camelCase`.
 
@@ -309,7 +321,7 @@ export const asyncToolboxToolset = new ToolboxToolset({
 ## Limitations
 
 - **Runtime reflection of plain TypeScript function types**: TypeScript erases type annotations at compile time. Pass a Zod object schema or `@google/genai` `Schema` to `FunctionTool` `parameters` and `response`, or pass a parameter schema map to `buildFunctionDeclarationUtil`, so the generated `FunctionDeclaration` carries typed properties.
-- **Model and single-tool constraints on built-in grounding and URL tools**: `GoogleSearchTool`, `EnterpriseWebSearchTool`, and `VertexAiSearchTool` throw an error if combined with other tools on a Gemini 1.x model (including `projects/.../models/gemini-1.*` paths) unless `bypassMultiToolsLimit: true` is configured on `VertexAiSearchTool` or a Gemini 2+ model is used. `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`) rejects Gemini 1.x models, and rejects non-Gemini models unless `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled. `UrlContextTool` requires a Gemini 2+ model and throws on Gemini 1.x or non-Gemini models.
+- **Model and single-tool constraints on built-in grounding and URL tools**: `GoogleSearchTool` and `VertexAiSearchTool` throw an error if combined with other tools on a Gemini 1.x model (including `projects/.../models/gemini-1.*` paths) unless `bypassMultiToolsLimit: true` is configured or a Gemini 2+ model is used, while `EnterpriseWebSearchTool` always throws when combined with other tools on a Gemini 1.x model. When `bypassMultiToolsLimit: true` is set inside an `LlmAgent` with multiple tools or reachable transfer targets, `LlmAgent` wraps `GoogleSearchTool` in `GoogleSearchAgentTool` and replaces `VertexAiSearchTool` with the registered Node-only `DiscoveryEngineSearchTool`. `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`) rejects Gemini 1.x models, and rejects non-Gemini models unless `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is enabled. `UrlContextTool` requires a Gemini 2+ model and throws on Gemini 1.x or non-Gemini models.
 - **DNS rebinding window in `loadWebPage`**: `loadWebPage` validates URL schemes, rejects localhost hostnames, resolves DNS addresses up front to block private, loopback, link-local, and reserved IPs, and disables HTTP redirects with `redirect: 'manual'`. Because global `fetch` performs its own DNS lookup when opening the socket, a time-of-check/time-of-use window remains between pre-flight resolution and connection establishment.
 
 ## Related samples

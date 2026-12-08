@@ -12,7 +12,7 @@ import {
   isGeminiModel,
   isGeminiModelIdCheckDisabled,
 } from '../utils/model_name.js';
-import {ToolProcessLlmRequest} from './base_tool.js';
+import type {BaseTool, ToolProcessLlmRequest} from './base_tool.js';
 import {BuiltInTool} from './built_in_tool.js';
 
 /**
@@ -33,10 +33,88 @@ export interface VertexAISearchConfig {
   maxResults?: number;
 }
 
+const VERTEX_AI_SEARCH_TOOL_SIGNATURE_SYMBOL = Symbol.for(
+  'google.adk.vertexAiSearchTool',
+);
+
+const DISCOVERY_ENGINE_SEARCH_TOOL_CLASS_SYMBOL = Symbol.for(
+  'google.adk.discoveryEngineSearchToolClass',
+);
+
+/**
+ * Constructor signature for the Node-only `DiscoveryEngineSearchTool` used when
+ * substituting {@link VertexAiSearchTool} under `bypassMultiToolsLimit: true`.
+ */
+export interface DiscoveryEngineSearchToolConstructor {
+  new (options: {
+    dataStoreId?: string;
+    dataStoreSpecs?: readonly VertexAISearchDataStoreSpec[];
+    searchEngineId?: string;
+    filter?: string;
+    maxResults?: number;
+    name?: string;
+    description?: string;
+  }): BaseTool;
+}
+
+function isDiscoveryEngineSearchToolConstructor(
+  value: unknown,
+): value is DiscoveryEngineSearchToolConstructor {
+  return typeof value === 'function';
+}
+
+/**
+ * Registers the Node-only `DiscoveryEngineSearchTool` constructor in a
+ * process-global slot so bundled runtimes resolve it without a dynamic import.
+ * Passing `undefined` clears the slot.
+ */
+export function registerDiscoveryEngineSearchTool(
+  toolClass: DiscoveryEngineSearchToolConstructor | undefined,
+): void {
+  if (toolClass === undefined) {
+    Reflect.deleteProperty(
+      globalThis,
+      DISCOVERY_ENGINE_SEARCH_TOOL_CLASS_SYMBOL,
+    );
+    return;
+  }
+  Reflect.set(globalThis, DISCOVERY_ENGINE_SEARCH_TOOL_CLASS_SYMBOL, toolClass);
+}
+
+/**
+ * Returns the registered `DiscoveryEngineSearchTool` constructor, if any.
+ */
+export function getRegisteredDiscoveryEngineSearchTool():
+  DiscoveryEngineSearchToolConstructor | undefined {
+  const registered: unknown = Reflect.get(
+    globalThis,
+    DISCOVERY_ENGINE_SEARCH_TOOL_CLASS_SYMBOL,
+  );
+  return isDiscoveryEngineSearchToolConstructor(registered)
+    ? registered
+    : undefined;
+}
+
+/**
+ * Type guard checking whether an object is a {@link VertexAiSearchTool} instance.
+ */
+export function isVertexAiSearchTool(obj: unknown): obj is VertexAiSearchTool {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    VERTEX_AI_SEARCH_TOOL_SIGNATURE_SYMBOL in obj &&
+    obj[VERTEX_AI_SEARCH_TOOL_SIGNATURE_SYMBOL] === true
+  );
+}
+
 export interface BaseVertexAiSearchToolParams {
   filter?: string;
   maxResults?: number;
   bypassMultiToolsLimit?: boolean;
+  /** Optional tool name forwarded when substituting DiscoveryEngineSearchTool. */
+  name?: string;
+  /** Optional tool description forwarded when substituting DiscoveryEngineSearchTool. */
+  description?: string;
 }
 
 export interface DataStoreParams extends BaseVertexAiSearchToolParams {
@@ -57,16 +135,27 @@ export type VertexAiSearchToolParams = DataStoreParams | SearchEngineParams;
  * A built-in tool using Vertex AI Search.
  */
 export class VertexAiSearchTool extends BuiltInTool {
+  /** A unique symbol identifying {@link VertexAiSearchTool} instances. */
+  readonly [VERTEX_AI_SEARCH_TOOL_SIGNATURE_SYMBOL] = true;
+
   readonly dataStoreId?: string;
   readonly dataStoreSpecs?: VertexAISearchDataStoreSpec[];
   readonly searchEngineId?: string;
   readonly filter?: string;
   readonly maxResults?: number;
   readonly bypassMultiToolsLimit: boolean;
+  readonly customName?: string;
+  readonly customDescription?: string;
 
   constructor(params: VertexAiSearchToolParams) {
-    // Name and description are not used because this is a model built-in tool.
-    super({name: 'vertex_ai_search', description: 'vertex_ai_search'});
+    // Name and description are not used by the built-in tool declaration,
+    // but are preserved for substitution with DiscoveryEngineSearchTool.
+    super({
+      name: params.name || 'vertex_ai_search',
+      description: params.description || 'vertex_ai_search',
+    });
+    this.customName = params.name || undefined;
+    this.customDescription = params.description || undefined;
 
     const {
       dataStoreId,

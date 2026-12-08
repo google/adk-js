@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {isVertexAiSearchTool as isVertexAiSearchToolPublic} from '@google/adk';
 import {GenerateContentConfig} from '@google/genai';
 import {afterEach, describe, expect, it} from 'vitest';
 import {Context} from '../../src/agents/context.js';
 import {LlmRequest} from '../../src/models/llm_request.js';
 import {
+  isVertexAiSearchTool,
   VertexAiSearchTool,
   VertexAiSearchToolParams,
 } from '../../src/tools/vertex_ai_search_tool.js';
@@ -304,5 +306,30 @@ describe('VertexAiSearchTool', () => {
         vertexAiSearch: expect.objectContaining({dataStoreSpecs}),
       },
     });
+  });
+
+  it('preserves optional custom name and description and matches isVertexAiSearchTool', () => {
+    const defaultTool = new VertexAiSearchTool({dataStoreId: 'ds'});
+    expect(defaultTool.name).toBe('vertex_ai_search');
+    expect(defaultTool.description).toBe('vertex_ai_search');
+    expect(defaultTool.customName).toBeUndefined();
+    expect(defaultTool.customDescription).toBeUndefined();
+    expect(isVertexAiSearchTool(defaultTool)).toBe(true);
+    expect(isVertexAiSearchToolPublic(defaultTool)).toBe(true);
+    expect(isVertexAiSearchTool({name: 'vertex_ai_search'})).toBe(false);
+
+    const customTool = new VertexAiSearchTool({
+      dataStoreId: 'ds',
+      bypassMultiToolsLimit: true,
+      name: 'productSearch',
+      description: 'Searches product documentation.',
+    });
+    expect(customTool.name).toBe('productSearch');
+    expect(customTool.description).toBe('Searches product documentation.');
+    expect(customTool.customName).toBe('productSearch');
+    expect(customTool.customDescription).toBe(
+      'Searches product documentation.',
+    );
+    expect(customTool.bypassMultiToolsLimit).toBe(true);
   });
 });

@@ -1873,6 +1873,102 @@ describe('findMatchingFunctionCall', () => {
 
     expect(findMatchingFunctionCall([callA, callB, bothResponses])).toBe(callB);
   });
+
+  it('matches an explicit functionResponseEvent against earlier calls when later events exist', () => {
+    const call1 = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent1',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-1', name: 'tool1', args: {}}}],
+      },
+    });
+    const targetResponse = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-1',
+              name: 'tool1',
+              response: {result: 'first'},
+            },
+          },
+        ],
+      },
+    });
+    const call2 = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent2',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-2', name: 'tool2', args: {}}}],
+      },
+    });
+    const trailingResponse = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-2',
+              name: 'tool2',
+              response: {result: 'second'},
+            },
+          },
+        ],
+      },
+    });
+
+    const events = [call1, targetResponse, call2, trailingResponse];
+    expect(findMatchingFunctionCall(events, targetResponse)).toBe(call1);
+    expect(
+      findMatchingFunctionCall([targetResponse, call1], targetResponse),
+    ).toBeUndefined();
+  });
+
+  it('searches the whole events array when the target functionResponseEvent is not in events and returns undefined when it has no responses', () => {
+    const callEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent1',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-external', name: 'extTool', args: {}}}],
+      },
+    });
+    const externalResponse = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-external',
+              name: 'extTool',
+              response: {result: 'ok'},
+            },
+          },
+        ],
+      },
+    });
+    const plainTextEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'plain follow-up'}]},
+    });
+
+    expect(findMatchingFunctionCall([callEvent], externalResponse)).toBe(
+      callEvent,
+    );
+    expect(
+      findMatchingFunctionCall([callEvent, externalResponse], plainTextEvent),
+    ).toBeUndefined();
+  });
 });
 
 describe('getConflictingFunctionResponseAuthors', () => {

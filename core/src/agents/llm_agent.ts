@@ -12,10 +12,20 @@ import {
 } from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
 import {
+  getRegisteredGoogleSearchAgentToolFactory,
+  isGoogleSearchTool,
+  type GoogleSearchAgentToolFactory,
+} from '../tools/google_search_tool.js';
+import {
   isSetModelResponseTool,
   SET_MODEL_RESPONSE_TOOL_NAME,
   SetModelResponseTool,
 } from '../tools/set_model_response_tool.js';
+import {
+  getRegisteredDiscoveryEngineSearchTool,
+  isVertexAiSearchTool,
+  type DiscoveryEngineSearchToolConstructor,
+} from '../tools/vertex_ai_search_tool.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {isBaseNode, type BaseNode} from '../workflow/base_node.js';
@@ -83,6 +93,7 @@ import {
 } from './processors/base_llm_processor.js';
 
 import {
+  findMatchingFunctionCall,
   generateAuthEvent,
   generateRequestConfirmationEvent,
   getLongRunningFunctionCalls,
@@ -98,7 +109,10 @@ import {
   requireAgent,
 } from './invocation_context.js';
 import {LiveRequest, LiveRequestQueue} from './live_request_queue.js';
-import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from './processors/agent_transfer_llm_request_processor.js';
+import {
+  AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+  getTransferTargets,
+} from './processors/agent_transfer_llm_request_processor.js';
 import {
   BASIC_LLM_REQUEST_PROCESSOR,
   hasFunctionTools,
@@ -578,10 +592,145 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   planner?: BasePlanner;
 }
 
-async function convertToolUnionToTools(
-  toolUnion: ToolUnion,
-  context?: ReadonlyContext,
-): Promise<BaseTool[]> {
+const GOOGLE_SEARCH_AGENT_TOOL_JS_MODULE =
+  '../tools/google_search_agent_tool.js';
+const GOOGLE_SEARCH_AGENT_TOOL_TS_MODULE =
+  '../tools/google_search_agent_tool.ts';
+
+interface GoogleSearchAgentToolModule {
+  createGoogleSearchAgent: (model: string | BaseLlm) => LlmAgent;
+  GoogleSearchAgentTool: new (config: {agent: LlmAgent}) => BaseTool;
+}
+
+const DISCOVERY_ENGINE_TOOL_JS_MODULE =
+  '../tools/discovery_engine_search_tool.js';
+// Fallback for unbuilt TypeScript runs (such as Vitest and tsx) where compiled
+// .js siblings are absent.
+const DISCOVERY_ENGINE_TOOL_TS_MODULE =
+  '../tools/discovery_engine_search_tool.ts';
+
+interface DiscoveryEngineSearchToolModule {
+  DiscoveryEngineSearchTool: DiscoveryEngineSearchToolConstructor;
+}
+
+function isModuleNotFoundError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return false;
+  }
+  return (
+    error.code === 'ERR_MODULE_NOT_FOUND' || error.code === 'MODULE_NOT_FOUND'
+  );
+}
+
+async function loadGoogleSearchAgentToolFactory(): Promise<GoogleSearchAgentToolFactory> {
+  const registered = getRegisteredGoogleSearchAgentToolFactory();
+  if (registered) {
+    return registered;
+  }
+
+  try {
+    const mod = (await import(
+      GOOGLE_SEARCH_AGENT_TOOL_JS_MODULE
+    )) as GoogleSearchAgentToolModule;
+    return (model) =>
+      new mod.GoogleSearchAgentTool({
+        agent: mod.createGoogleSearchAgent(model),
+      });
+  } catch (error) {
+    if (isModuleNotFoundError(error)) {
+      try {
+        const mod = (await import(
+          GOOGLE_SEARCH_AGENT_TOOL_TS_MODULE
+        )) as GoogleSearchAgentToolModule;
+        return (model) =>
+          new mod.GoogleSearchAgentTool({
+            agent: mod.createGoogleSearchAgent(model),
+          });
+      } catch {
+        // Keep the primary `.js` import error as the cause.
+      }
+    }
+    throw new Error(
+      'GoogleSearchTool with bypassMultiToolsLimit requires ' +
+        'GoogleSearchAgentTool, which could not be resolved — import from ' +
+        '@google/adk or ensure the runtime can resolve ' +
+        'tools/google_search_agent_tool.',
+      {cause: error},
+    );
+  }
+}
+
+async function loadDiscoveryEngineSearchToolClass(): Promise<DiscoveryEngineSearchToolConstructor> {
+  const registered = getRegisteredDiscoveryEngineSearchTool();
+  if (registered) {
+    return registered;
+  }
+
+  try {
+    const mod = (await import(
+      DISCOVERY_ENGINE_TOOL_JS_MODULE
+    )) as DiscoveryEngineSearchToolModule;
+    return mod.DiscoveryEngineSearchTool;
+  } catch (error) {
+    if (isModuleNotFoundError(error)) {
+      try {
+        const mod = (await import(
+          DISCOVERY_ENGINE_TOOL_TS_MODULE
+        )) as DiscoveryEngineSearchToolModule;
+        return mod.DiscoveryEngineSearchTool;
+      } catch {
+        // Keep the primary `.js` import error as the cause.
+      }
+    }
+    throw new Error(
+      'VertexAiSearchTool with bypassMultiToolsLimit requires ' +
+        'DiscoveryEngineSearchTool (available in Node.js environments), ' +
+        'which could not be resolved — import from the Node.js @google/adk ' +
+        'entry point or ensure the runtime can resolve ' +
+        'tools/discovery_engine_search_tool.',
+      {cause: error},
+    );
+  }
+}
+
+async function convertToolUnionToTools({
+  toolUnion,
+  context,
+  getModel,
+  multipleTools = false,
+}: {
+  toolUnion: ToolUnion;
+  context?: ReadonlyContext;
+  getModel: () => string | BaseLlm;
+  multipleTools?: boolean;
+}): Promise<BaseTool[]> {
+  if (
+    multipleTools &&
+    isGoogleSearchTool(toolUnion) &&
+    toolUnion.bypassMultiToolsLimit
+  ) {
+    const createTool = await loadGoogleSearchAgentToolFactory();
+    return [createTool(getModel())];
+  }
+  if (
+    multipleTools &&
+    isVertexAiSearchTool(toolUnion) &&
+    toolUnion.bypassMultiToolsLimit
+  ) {
+    const DiscoveryEngineSearchTool =
+      await loadDiscoveryEngineSearchToolClass();
+    return [
+      new DiscoveryEngineSearchTool({
+        dataStoreId: toolUnion.dataStoreId,
+        dataStoreSpecs: toolUnion.dataStoreSpecs,
+        searchEngineId: toolUnion.searchEngineId,
+        filter: toolUnion.filter,
+        maxResults: toolUnion.maxResults,
+        name: toolUnion.customName,
+        description: toolUnion.customDescription,
+      }),
+    ];
+  }
   if (isBaseTool(toolUnion)) {
     return [toolUnion];
   }
@@ -593,6 +742,35 @@ async function convertToolUnionToTools(
   return typeof toolUnion.getToolsWithPrefix === 'function'
     ? await toolUnion.getToolsWithPrefix(context)
     : await toolUnion.getTools(context);
+}
+
+function isToolAllowed({
+  tool,
+  toolUnion,
+  allowedTools,
+  multipleTools,
+}: {
+  tool: BaseTool;
+  toolUnion: ToolUnion;
+  allowedTools: string[] | undefined;
+  multipleTools: boolean;
+}): boolean {
+  if (!allowedTools) {
+    return true;
+  }
+  if (allowedTools.includes(tool.name)) {
+    return true;
+  }
+  // When a bypassed search tool is wrapped after request processors ran (e.g.
+  // due to SetModelResponseTool or pre-registered toolsDict entries), honor
+  // an allowlist entry matching its unwrapped name too.
+  return (
+    multipleTools &&
+    isBaseTool(toolUnion) &&
+    ((isGoogleSearchTool(toolUnion) && toolUnion.bypassMultiToolsLimit) ||
+      (isVertexAiSearchTool(toolUnion) && toolUnion.bypassMultiToolsLimit)) &&
+    allowedTools.includes(toolUnion.name)
+  );
 }
 
 function isEmptyMetadataEvent(event: Event, agentName: string): boolean {
@@ -748,6 +926,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   readonly outputSchemaSource?: SchemaLike;
   outputKey?: string;
   private _finishTaskTool?: FinishTaskTool;
+  private hasWarnedGlobalInstruction = false;
   beforeModelCallback?: BeforeModelCallback;
   afterModelCallback?: AfterModelCallback;
   beforeToolCallback?: BeforeToolCallback;
@@ -955,6 +1134,14 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   async canonicalGlobalInstruction(
     context: ReadonlyContext,
   ): Promise<{instruction: string; requireStateInjection: boolean}> {
+    if (this.globalInstruction && !this.hasWarnedGlobalInstruction) {
+      this.hasWarnedGlobalInstruction = true;
+      logger.warn(
+        'globalInstruction field is deprecated and will be removed in a ' +
+          'future version. Use GlobalInstructionPlugin instead for the same ' +
+          'functionality at the App level.',
+      );
+    }
     if (typeof this.globalInstruction === 'string') {
       return {
         instruction: this.globalInstruction,
@@ -973,9 +1160,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
    * This method is only for use by Agent Development Kit.
    */
   async canonicalTools(context?: ReadonlyContext): Promise<BaseTool[]> {
+    const multipleTools =
+      this.tools.length > 1 ||
+      (this.mode === 'task' && this.tools.length > 0) ||
+      getTransferTargets(this).length > 0;
+    const getModel = () => this.canonicalModel;
     const resolvedTools: BaseTool[] = [];
     for (const toolUnion of this.tools) {
-      const tools = await convertToolUnionToTools(toolUnion, context);
+      const tools = await convertToolUnionToTools({
+        toolUnion,
+        context,
+        getModel,
+        multipleTools,
+      });
       resolvedTools.push(...tools);
     }
     return resolvedTools;
@@ -1183,6 +1380,70 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
+    if (context.abortSignal?.aborted) {
+      return;
+    }
+
+    const agentState = this.loadAgentState(context);
+    if (agentState !== undefined) {
+      const agentToTransfer = this.getSubagentToResume(context);
+      if (agentToTransfer) {
+        const resumePauseTracker = new PauseTracker();
+        let completedDelegation = false;
+        // Clear this parent's active state while delegating so a transfer
+        // back from the sub-agent runs the parent's flow instead of
+        // re-entering this delegation branch.
+        context.setAgentState(this.name);
+        try {
+          for await (const event of new Aclosing(
+            agentToTransfer.runAsync(context),
+          )) {
+            if (context.abortSignal?.aborted) {
+              return;
+            }
+
+            resumePauseTracker.observe(context, event);
+            yield event;
+
+            if (context.abortSignal?.aborted) {
+              return;
+            }
+          }
+          completedDelegation = true;
+        } finally {
+          const stillActive =
+            (!completedDelegation ||
+              resumePauseTracker.shouldPause ||
+              context.abortSignal?.aborted) &&
+            !Object.hasOwn(context.agentStates, this.name) &&
+            !(
+              Object.hasOwn(context.endOfAgents, this.name) &&
+              Boolean(context.endOfAgents[this.name])
+            );
+          if (stillActive) {
+            context.setAgentState(this.name, {agentState});
+          }
+        }
+
+        if (resumePauseTracker.shouldPause || context.abortSignal?.aborted) {
+          return;
+        }
+
+        if (
+          context.isResumable &&
+          !(
+            Object.hasOwn(context.endOfAgents, this.name) &&
+            Boolean(context.endOfAgents[this.name])
+          )
+        ) {
+          context.setAgentState(this.name, {endOfAgent: true});
+          yield this.createAgentStateEvent(context);
+        }
+        return;
+      }
+    }
+
+    let paused = false;
     while (true) {
       if (context.abortSignal?.aborted) {
         return;
@@ -1216,6 +1477,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         yield event;
       }
 
+      if (pauseTracker.shouldPause) {
+        paused = true;
+      }
+
       if (!lastEvent || context.endInvocation || pauseTracker.shouldPause) {
         break;
       }
@@ -1231,6 +1496,21 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         logger.warn('The last event is partial, which is not expected.');
         break;
       }
+    }
+
+    if (paused || context.abortSignal?.aborted) {
+      return;
+    }
+
+    if (context.isResumable) {
+      const recentEvents = context
+        .getEvents({currentInvocation: true, currentBranch: true})
+        .slice(-2);
+      if (recentEvents.some((e) => context.shouldPauseInvocation(e))) {
+        return;
+      }
+      context.setAgentState(this.name, {endOfAgent: true});
+      yield this.createAgentStateEvent(context);
     }
   }
 
@@ -1503,6 +1783,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         return;
       }
     }
+    const multipleTools =
+      this.tools.length > 1 ||
+      Object.keys(llmRequest.toolsDict).length > 0 ||
+      getTransferTargets(this).length > 0;
+    const getModel = () => this.canonicalModel;
     for (const toolUnion of this.tools) {
       const toolContext = new Context({invocationContext});
       if (isBaseToolset(toolUnion)) {
@@ -1512,14 +1797,19 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
       }
       const tools = (
-        await convertToolUnionToTools(
+        await convertToolUnionToTools({
           toolUnion,
-          new ReadonlyContext(invocationContext),
-        )
-      ).filter(
-        (tool) =>
-          !llmRequest.allowedTools ||
-          llmRequest.allowedTools.includes(tool.name),
+          context: new ReadonlyContext(invocationContext),
+          getModel,
+          multipleTools,
+        })
+      ).filter((tool) =>
+        isToolAllowed({
+          tool,
+          toolUnion,
+          allowedTools: llmRequest.allowedTools,
+          multipleTools,
+        }),
       );
       for (const tool of tools) {
         await tool.processLlmRequest({toolContext, llmRequest});
@@ -2034,6 +2324,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       author: this.name,
       branch: invocationContext.branch,
     });
+    const multipleTools =
+      allTools.length > 1 ||
+      Object.keys(llmRequest.toolsDict).length > 0 ||
+      getTransferTargets(this).length > 0;
+    const getModel = () => this.canonicalModel;
     for (const toolUnion of allTools) {
       const toolContext = new Context({
         invocationContext,
@@ -2050,18 +2345,23 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
       // process all tools from this tool union
       const tools = (
-        await convertToolUnionToTools(
+        await convertToolUnionToTools({
           toolUnion,
-          new ReadonlyContext(invocationContext),
-        )
+          context: new ReadonlyContext(invocationContext),
+          getModel,
+          multipleTools,
+        })
       ).filter((tool) => {
         // If allowedTools is not set, allow all tools. Otherwise, only allow
         // tools that are in the allowedTools set.
         // The allowedTools set is populated by request processors.
         return (
-          !llmRequest.allowedTools ||
-          llmRequest.allowedTools.includes(tool.name) ||
-          tool.name === SET_MODEL_RESPONSE_TOOL_NAME
+          isToolAllowed({
+            tool,
+            toolUnion,
+            allowedTools: llmRequest.allowedTools,
+            multipleTools,
+          }) || tool.name === SET_MODEL_RESPONSE_TOOL_NAME
         );
       });
 
@@ -2346,12 +2646,81 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
   }
 
+  private getSubagentToResume(
+    context: InvocationContext,
+  ): BaseAgent | undefined {
+    const events = context.getEvents({
+      currentInvocation: true,
+      currentBranch: true,
+    });
+    if (events.length === 0) {
+      return undefined;
+    }
+
+    const lastEvent = events[events.length - 1];
+    if (lastEvent.author === this.name) {
+      return this.getTransferToAgentOrNone(context, lastEvent, this.name);
+    }
+
+    if (lastEvent.author === 'user') {
+      const functionCallEvent = findMatchingFunctionCall(
+        context.getEvents({currentInvocation: true}),
+        lastEvent,
+      );
+      if (!functionCallEvent) {
+        throw new Error(
+          `No agent to transfer to for resuming agent from function response ${this.name}`,
+        );
+      }
+      if (functionCallEvent.author === this.name) {
+        return undefined;
+      }
+    }
+
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.actions.transferToAgent === this.name) {
+        return undefined;
+      }
+      const agent = this.getTransferToAgentOrNone(context, event, this.name);
+      if (agent) {
+        return agent;
+      }
+    }
+
+    return undefined;
+  }
+
+  private getTransferToAgentOrNone(
+    context: InvocationContext,
+    event: Event,
+    fromAgent: string,
+  ): BaseAgent | undefined {
+    const functionResponses = getFunctionResponses(event);
+    if (functionResponses.length === 0) {
+      return undefined;
+    }
+    const targetAgent = event.actions.transferToAgent;
+    if (
+      targetAgent === undefined ||
+      event.author !== fromAgent ||
+      targetAgent === fromAgent
+    ) {
+      return undefined;
+    }
+    for (const functionResponse of functionResponses) {
+      if (functionResponse.name === 'transfer_to_agent') {
+        return this.getAgentByName(context, targetAgent);
+      }
+    }
+    return undefined;
+  }
+
   /**
    * Retrieves an agent from the agent tree by its name.
    *
-   * Performing a depth-first search to locate the agent with the given name.
-   * - Starts searching from the root agent of the current invocation context.
-   * - Traverses down the agent tree to find the specified agent.
+   * Prefers declared transfer targets of this agent before falling back to
+   * a depth-first search from the root agent.
    *
    * @param invocationContext The current invocation context.
    * @param agentName The name of the agent to retrieve.
@@ -2362,6 +2731,12 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     invocationContext: InvocationContext,
     agentName: string,
   ): BaseAgent {
+    for (const target of getTransferTargets(this)) {
+      if (target.name === agentName) {
+        return target;
+      }
+    }
+
     const rootAgent = requireAgent(invocationContext).rootAgent;
     const agentToRun = rootAgent.findAgent(agentName);
     if (!agentToRun) {

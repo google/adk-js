@@ -8,7 +8,10 @@ import {LlmAgent} from '../agents/llm_agent.js';
 import {BaseLlm} from '../models/base_llm.js';
 
 import {AgentTool, AgentToolConfig} from './agent_tool.js';
-import {GOOGLE_SEARCH} from './google_search_tool.js';
+import {
+  GOOGLE_SEARCH,
+  registerGoogleSearchAgentToolFactory,
+} from './google_search_tool.js';
 
 const GOOGLE_SEARCH_AGENT_TOOL_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.googleSearchAgentTool',
@@ -70,3 +73,10 @@ export class GoogleSearchAgentTool extends AgentTool {
     super({...config, propagateGroundingMetadata: true});
   }
 }
+
+registerGoogleSearchAgentToolFactory(
+  (model) =>
+    new GoogleSearchAgentTool({
+      agent: createGoogleSearchAgent(model),
+    }),
+);

@@ -1270,26 +1270,54 @@ export function findEventByFunctionCallId(
   return undefined;
 }
 
+function findResponseEventIndex(
+  events: Event[],
+  targetResponseEvent: Event,
+): number {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const candidate = events[i];
+    if (
+      candidate === targetResponseEvent ||
+      (targetResponseEvent.id !== undefined &&
+        targetResponseEvent.id !== '' &&
+        candidate.id === targetResponseEvent.id)
+    ) {
+      return i;
+    }
+  }
+  return events.length;
+}
+
 /**
- * Walks the last event's function responses once, matching each to its
- * function call event. Returns the last-resolved match by iteration
- * order (the loop overwrites its result on every match) alongside the
- * first pair of distinct authors encountered, if any. Shared by {@link
- * findMatchingFunctionCall} and `getConflictingFunctionResponseAuthors`
- * so the walk and its matching rules live in exactly one place.
+ * Walks the target response event's function responses once (defaulting to the
+ * last event in `events`), matching each to its function call event. Returns the
+ * last-resolved match by iteration order (the loop overwrites its result on
+ * every match) alongside the first pair of distinct authors encountered, if
+ * any. Shared by {@link findMatchingFunctionCall} and
+ * `getConflictingFunctionResponseAuthors` so the walk and its matching rules
+ * live in exactly one place.
  */
-function resolveFunctionResponseMatch(events: Event[]): {
+function resolveFunctionResponseMatch(
+  events: Event[],
+  functionResponseEvent?: Event,
+): {
   resolved: Event | undefined;
   conflictingAuthors: [string, string] | undefined;
 } {
   if (!events.length) {
     return {resolved: undefined, conflictingAuthors: undefined};
   }
-  const lastEvent = events[events.length - 1];
-  const functionResponses = getFunctionResponses(lastEvent);
+  const targetResponseEvent =
+    functionResponseEvent ?? events[events.length - 1];
+  const functionResponses = getFunctionResponses(targetResponseEvent);
   if (!functionResponses.length) {
     return {resolved: undefined, conflictingAuthors: undefined};
   }
+
+  const endIndex =
+    functionResponseEvent === undefined
+      ? events.length - 1
+      : findResponseEventIndex(events, targetResponseEvent);
 
   let resolved: Event | undefined;
   let conflictingAuthors: [string, string] | undefined;
@@ -1300,7 +1328,7 @@ function resolveFunctionResponseMatch(events: Event[]): {
     const match = findEventByFunctionCallId(
       events,
       functionResponse.id,
-      events.length - 1,
+      endIndex,
     );
     if (!match) {
       continue;
@@ -1314,11 +1342,12 @@ function resolveFunctionResponseMatch(events: Event[]): {
 }
 
 /**
- * Returns the event containing the function call that the last event's
- * function response(s) answer, by matching functionCall.id to
- * functionResponse.id.
+ * Returns the event containing the function call that the target response
+ * event's function response(s) answer, by matching `functionCall.id` to
+ * `functionResponse.id`. Defaults to the last event in `events` when
+ * `functionResponseEvent` is omitted.
  *
- * Every function response in the last event is checked, not just the
+ * Every function response in the target event is checked, not just the
  * first one. A single event can carry responses answering calls from
  * different agents at once -- for example two long-running operations
  * from sibling sub-agents completing together and being resumed in one
@@ -1335,8 +1364,11 @@ function resolveFunctionResponseMatch(events: Event[]): {
  * not throw; it returns the match for the response checked last. Callers that
  * must reject that case use `getConflictingFunctionResponseAuthors`.
  */
-export function findMatchingFunctionCall(events: Event[]): Event | undefined {
-  return resolveFunctionResponseMatch(events).resolved;
+export function findMatchingFunctionCall(
+  events: Event[],
+  functionResponseEvent?: Event,
+): Event | undefined {
+  return resolveFunctionResponseMatch(events, functionResponseEvent).resolved;
 }
 
 /**

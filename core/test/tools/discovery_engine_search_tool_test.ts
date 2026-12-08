@@ -393,4 +393,28 @@ describe('DiscoveryEngineSearchTool', () => {
       }),
     ).rejects.toBe(inFlightReason);
   });
+
+  it('supports optional custom name and description overrides in metadata and declaration', () => {
+    const defaultTool = new DiscoveryEngineSearchTool({
+      dataStoreId: 'test-data-store',
+    });
+    expect(defaultTool.name).toBe('discovery_engine_search');
+    expect(defaultTool.description).toBe(
+      "Search through Vertex AI Search's discovery engine search API.",
+    );
+
+    const customTool = new DiscoveryEngineSearchTool({
+      dataStoreId: 'test-data-store',
+      name: 'enterpriseDocs',
+      description: 'Search internal engineering docs.',
+    });
+    expect(customTool.name).toBe('enterpriseDocs');
+    expect(customTool.description).toBe('Search internal engineering docs.');
+    expect(customTool._getDeclaration()).toEqual(
+      expect.objectContaining({
+        name: 'enterpriseDocs',
+        description: 'Search internal engineering docs.',
+      }),
+    );
+  });
 });

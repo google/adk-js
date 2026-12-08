@@ -12,7 +12,10 @@ import {InputValidationError} from '../errors/input_validation_error.js';
 import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {validateGcpResourcePath} from '../utils/resource_name_validation.js';
 import {FunctionTool} from './function_tool.js';
-import type {VertexAISearchDataStoreSpec} from './vertex_ai_search_tool.js';
+import {
+  registerDiscoveryEngineSearchTool,
+  type VertexAISearchDataStoreSpec,
+} from './vertex_ai_search_tool.js';
 
 const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const DISCOVERY_ENGINE_ENDPOINT = 'discoveryengine.googleapis.com';
@@ -129,6 +132,10 @@ export interface DiscoveryEngineSearchToolOptions {
   maxResults?: number;
   /** Optional search client used instead of the default REST implementation. */
   searchClient?: DiscoveryEngineSearchClient;
+  /** Optional override for the tool name advertised to the model. */
+  name?: string;
+  /** Optional override for the tool description advertised to the model. */
+  description?: string;
 }
 
 /**
@@ -288,8 +295,9 @@ export class DiscoveryEngineSearchTool extends FunctionTool<
 
   constructor(options: DiscoveryEngineSearchToolOptions) {
     super({
-      name: 'discovery_engine_search',
+      name: options?.name || 'discovery_engine_search',
       description:
+        options?.description ||
         "Search through Vertex AI Search's discovery engine search API.",
       parameters: DISCOVERY_ENGINE_SEARCH_PARAMETERS,
       execute: ({query}, toolContext) =>
@@ -390,3 +398,5 @@ export class DiscoveryEngineSearchTool extends FunctionTool<
     }
   }
 }
+
+registerDiscoveryEngineSearchTool(DiscoveryEngineSearchTool);
