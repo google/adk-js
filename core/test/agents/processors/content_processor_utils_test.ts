@@ -2410,6 +2410,26 @@ describe('getContents', () => {
     expect(scraperContents[1].parts?.[1].text).toContain('research data');
     expect(scraperContents[2].parts?.[0].text).toBe('scraped output');
   });
+
+  it('returns empty contents without throwing for a single orphaned functionResponse event', () => {
+    const orphanedResponseEvent = createEvent({
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'orphan-fc-1',
+              name: 'lookupTool',
+              response: {result: 'ok'},
+            },
+          },
+        ],
+      },
+    });
+
+    expect(getContents([orphanedResponseEvent], 'myAgent')).toEqual([]);
+  });
 });
 
 describe('removeClientFunctionCallId', () => {

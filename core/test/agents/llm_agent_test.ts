@@ -6,6 +6,7 @@
 
 import {
   ActiveStreamingTool,
+  AgentTool,
   AsyncQueue,
   AUTH_PREPROCESSOR,
   BaseAgent,
@@ -35,6 +36,7 @@ import {
   getFunctionResponses,
   GOOGLE_SEARCH,
   GoogleSearchTool,
+  InMemoryRunner,
   InMemorySessionService,
   InputValidationError,
   INTERACTIONS_REQUEST_PROCESSOR,
@@ -80,6 +82,7 @@ import {
   Part,
   Schema,
   Type,
+  type GroundingMetadata,
 } from '@google/genai';
 import {
   afterEach,
@@ -9489,6 +9492,416 @@ describe('LlmAgent search tool multi-tool bypass wrapping', () => {
       expect(isGoogleSearchAgentTool(fallbackResolved[1])).toBe(true);
     } finally {
       registerGoogleSearchAgentToolFactory(previous);
+    }
+  });
+});
+
+describe('LlmAgent grounding metadata propagation', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const sampleGroundingMetadata: GroundingMetadata = {
+    webSearchQueries: ['adk grounding query'],
+  };
+
+  interface GroundingCase {
+    readonly name: string;
+    readonly buildTools: () => Array<BaseTool | BaseToolset>;
+    readonly stateMetadata: unknown;
+    readonly expectMetadata: boolean;
+  }
+
+  function createHelperTool(): FunctionTool {
+    return new FunctionTool({
+      name: 'helperTool',
+      description: 'Helper function tool.',
+      execute: async () => ({ok: true}),
+    });
+  }
+
+  function createPropagatingAgentTool(): AgentTool {
+    return new AgentTool({
+      agent: new LlmAgent({
+        name: 'groundedSubAgent',
+        model: new MockLlm({
+          content: {role: 'model', parts: [{text: 'sub answer'}]},
+        }),
+      }),
+      propagateGroundingMetadata: true,
+    });
+  }
+
+  const groundingCases: readonly GroundingCase[] = [
+    {
+      name: 'with no tools and no grounding metadata',
+      buildTools: () => [],
+      stateMetadata: undefined,
+      expectMetadata: false,
+    },
+    {
+      name: 'with wrapped GoogleSearchTool and valid grounding metadata',
+      buildTools: () => [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+      stateMetadata: sampleGroundingMetadata,
+      expectMetadata: true,
+    },
+    {
+      name: 'with non-propagating tool and valid grounding metadata',
+      buildTools: () => [createHelperTool()],
+      stateMetadata: sampleGroundingMetadata,
+      expectMetadata: false,
+    },
+    {
+      name: 'with wrapped GoogleSearchTool and missing grounding metadata',
+      buildTools: () => [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+      stateMetadata: undefined,
+      expectMetadata: false,
+    },
+    {
+      name: 'with wrapped GoogleSearchTool and empty grounding metadata',
+      buildTools: () => [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+      stateMetadata: {},
+      expectMetadata: false,
+    },
+    {
+      name: 'with propagating AgentTool and valid grounding metadata',
+      buildTools: () => [createPropagatingAgentTool()],
+      stateMetadata: sampleGroundingMetadata,
+      expectMetadata: true,
+    },
+    {
+      name: 'with propagating AgentTool and empty grounding metadata',
+      buildTools: () => [createPropagatingAgentTool()],
+      stateMetadata: {},
+      expectMetadata: false,
+    },
+  ];
+
+  async function runSingleTurn(options: {
+    agent: LlmAgent;
+    stateMetadata: unknown;
+    plugins?: BasePlugin[];
+  }): Promise<Event[]> {
+    const state: Record<string, unknown> = {};
+    if (options.stateMetadata !== undefined) {
+      state['temp:_adk_grounding_metadata'] = options.stateMetadata;
+    }
+    const session = createSession({
+      id: 'sess-grounding',
+      appName: 'grounding-app',
+      userId: 'user-1',
+      state,
+      events: [
+        createEvent({
+          invocationId: 'inv-grounding',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'answer with sources'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-grounding',
+      agent: options.agent,
+      session,
+      pluginManager: new PluginManager(options.plugins ?? []),
+    });
+    const events: Event[] = [];
+    for await (const event of options.agent.runAsync(ctx)) {
+      events.push(event);
+    }
+    return events;
+  }
+
+  it.each(groundingCases)(
+    'propagates grounding metadata without afterModelCallback $name',
+    async ({buildTools, stateMetadata, expectMetadata}) => {
+      const modelResponse: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'model answer'}]},
+      };
+      const agent = new LlmAgent({
+        name: 'groundingAgent',
+        model: new MockLlm(modelResponse),
+        tools: buildTools(),
+      });
+
+      const events = await runSingleTurn({agent, stateMetadata});
+      expect(events).toHaveLength(1);
+      expect(events[0]?.content?.parts?.[0]?.text).toBe('model answer');
+      expect(events[0]?.groundingMetadata).toEqual(
+        expectMetadata ? sampleGroundingMetadata : undefined,
+      );
+      expect(modelResponse.groundingMetadata).toBeUndefined();
+    },
+  );
+
+  it.each(groundingCases)(
+    'propagates grounding metadata with agent afterModelCallback override $name',
+    async ({buildTools, stateMetadata, expectMetadata}) => {
+      const modelResponse: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'original answer'}]},
+        usageMetadata: {promptTokenCount: 12, candidatesTokenCount: 4},
+        modelVersion: 'gemini-flash-latest',
+      };
+      const callbackOverride: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'callback override'}]},
+      };
+      const afterModelSpy = vi.fn(() => callbackOverride);
+      const agent = new LlmAgent({
+        name: 'groundingCallbackAgent',
+        model: new MockLlm(modelResponse),
+        tools: buildTools(),
+        afterModelCallback: afterModelSpy,
+      });
+
+      const events = await runSingleTurn({agent, stateMetadata});
+      expect(afterModelSpy).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.content?.parts?.[0]?.text).toBe('callback override');
+      expect(events[0]?.usageMetadata).toEqual(modelResponse.usageMetadata);
+      expect(events[0]?.modelVersion).toBe('gemini-flash-latest');
+      expect(events[0]?.groundingMetadata).toEqual(
+        expectMetadata ? sampleGroundingMetadata : undefined,
+      );
+      expect(callbackOverride.groundingMetadata).toBeUndefined();
+    },
+  );
+
+  it.each(groundingCases)(
+    'propagates grounding metadata with plugin afterModelCallback override $name',
+    async ({buildTools, stateMetadata, expectMetadata}) => {
+      const modelResponse: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'original answer'}]},
+        usageMetadata: {promptTokenCount: 15, candidatesTokenCount: 5},
+        modelVersion: 'gemini-flash-latest',
+      };
+      const pluginOverride: LlmResponse = {
+        content: {role: 'model', parts: [{text: 'plugin override'}]},
+      };
+      const plugin = new MockPlugin('groundingPlugin');
+      plugin.afterModelResponse = pluginOverride;
+      const pluginSpy = vi.spyOn(plugin, 'afterModelCallback');
+      const agent = new LlmAgent({
+        name: 'groundingPluginAgent',
+        model: new MockLlm(modelResponse),
+        tools: buildTools(),
+      });
+
+      const events = await runSingleTurn({
+        agent,
+        stateMetadata,
+        plugins: [plugin],
+      });
+      expect(pluginSpy).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+      expect(events[0]?.content?.parts?.[0]?.text).toBe('plugin override');
+      expect(events[0]?.usageMetadata).toEqual(modelResponse.usageMetadata);
+      expect(events[0]?.modelVersion).toBe('gemini-flash-latest');
+      expect(events[0]?.groundingMetadata).toEqual(
+        expectMetadata ? sampleGroundingMetadata : undefined,
+      );
+      expect(pluginOverride.groundingMetadata).toBeUndefined();
+    },
+  );
+
+  it('attaches sub-agent groundingMetadata onto the parent final response via InMemoryRunner without persisting temp state', async () => {
+    class GroundingMockLlm extends BaseLlm {
+      callCount = 0;
+
+      constructor(private readonly turns: readonly LlmResponse[][]) {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        _request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        yield* this.turns[this.callCount++] ?? [];
+      }
+
+      override async connect(
+        _llmRequest: LlmRequest,
+      ): Promise<BaseLlmConnection> {
+        return new MockLlmConnection();
+      }
+    }
+
+    const sharedModel = new GroundingMockLlm([
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-search-1',
+                  name: 'google_search_agent',
+                  args: {request: 'latest release notes'},
+                },
+              },
+            ],
+          },
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'search sub-agent summary'}],
+          },
+          groundingMetadata: sampleGroundingMetadata,
+        },
+      ],
+      [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'parent grounded final answer'}],
+          },
+        },
+      ],
+    ]);
+
+    const parentAgent = new LlmAgent({
+      name: 'parentSearchAgent',
+      model: sharedModel,
+      tools: [
+        new GoogleSearchTool({bypassMultiToolsLimit: true}),
+        createHelperTool(),
+      ],
+    });
+    const runner = new InMemoryRunner({
+      agent: parentAgent,
+      appName: 'grounding-e2e-app',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'grounding-e2e-app',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'find latest release notes'}]},
+    })) {
+      events.push(event);
+    }
+
+    const finalEvent = events[events.length - 1];
+    expect(finalEvent?.content?.parts?.[0]?.text).toBe(
+      'parent grounded final answer',
+    );
+    expect(finalEvent?.groundingMetadata).toEqual(sampleGroundingMetadata);
+
+    for (const event of events) {
+      expect(
+        Object.hasOwn(
+          event.actions.stateDelta ?? {},
+          'temp:_adk_grounding_metadata',
+        ),
+      ).toBe(false);
+    }
+
+    const persistedSession = await runner.sessionService.getSession({
+      appName: 'grounding-e2e-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(
+      Object.hasOwn(
+        persistedSession?.state ?? {},
+        'temp:_adk_grounding_metadata',
+      ),
+    ).toBe(false);
+  });
+
+  it('caches canonicalTools fallback across SSE streaming chunks when temp grounding metadata is present', async () => {
+    const getToolsSpy = vi.fn(async () => [createHelperTool()]);
+
+    class CountingToolset extends BaseToolset {
+      constructor() {
+        super([]);
+      }
+
+      override async getTools(_context?: ReadonlyContext): Promise<BaseTool[]> {
+        return getToolsSpy();
+      }
+
+      override async close(): Promise<void> {}
+    }
+
+    let getToolsCallsBeforeStream = 0;
+
+    class ObservingStreamingLlm extends StreamingMockLlm {
+      override async *generateContentAsync(
+        request: LlmRequest,
+        stream?: boolean,
+        abortSignal?: AbortSignal,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        getToolsCallsBeforeStream = getToolsSpy.mock.calls.length;
+        yield* super.generateContentAsync(request, stream, abortSignal);
+      }
+    }
+
+    const streamingLlm = new ObservingStreamingLlm([
+      {
+        content: {role: 'model', parts: [{text: 'chunk 1'}]},
+        partial: true,
+      },
+      {
+        content: {role: 'model', parts: [{text: 'chunk 2'}]},
+        partial: true,
+      },
+      {
+        content: {role: 'model', parts: [{text: 'chunk 1chunk 2'}]},
+        partial: false,
+        turnComplete: true,
+      },
+    ]);
+
+    const agent = new LlmAgent({
+      name: 'streamingGroundingAgent',
+      model: streamingLlm,
+      tools: [new CountingToolset()],
+    });
+    const session = createSession({
+      id: 'sess-sse-grounding',
+      appName: 'sse-app',
+      userId: 'user-1',
+      state: {'temp:_adk_grounding_metadata': sampleGroundingMetadata},
+      events: [
+        createEvent({
+          invocationId: 'inv-sse-grounding',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'stream answer'}]},
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-sse-grounding',
+      agent,
+      session,
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    for await (const event of agent.runAsync(ctx)) {
+      events.push(event);
+    }
+
+    expect(events).toHaveLength(3);
+    expect(getToolsSpy.mock.calls.length - getToolsCallsBeforeStream).toBe(1);
+    for (const event of events) {
+      expect(event.groundingMetadata).toBeUndefined();
     }
   });
 });

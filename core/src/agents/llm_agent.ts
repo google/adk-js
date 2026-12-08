@@ -9,6 +9,9 @@ import {
   Modality,
   Schema,
   type ContentUnion,
+  type FunctionCall,
+  type GroundingMetadata,
+  type Part,
 } from '@google/genai';
 import {FinishTaskTool} from '../tools/finish_task_tool.js';
 import {
@@ -30,7 +33,7 @@ import {AsyncQueue} from '../utils/async_queue.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {isBaseNode, type BaseNode} from '../workflow/base_node.js';
 import {NodeContext} from '../workflow/node_context.js';
-import {NodeTool} from '../workflow/nodes/node_tool.js';
+import {isNodeTool, NodeTool} from '../workflow/nodes/node_tool.js';
 import {runLlmAgentAsNode} from '../workflow/run_llm_agent_as_node.js';
 
 import {z as z3} from 'zod/v3';
@@ -104,7 +107,10 @@ import {
 import {AUTH_PREPROCESSOR} from '../auth/auth_preprocessor.js';
 import {BaseContextCompactor} from '../context/base_context_compactor.js';
 import {
+  getTrailingCallPauseState,
+  hasPausedTrailingEvent,
   InvocationContext,
+  isLastBranchEventPaused,
   PauseTracker,
   requireAgent,
 } from './invocation_context.js';
@@ -202,6 +208,195 @@ async function* closeableStream<T>(
   for await (const item of new Aclosing(generator)) {
     yield item;
   }
+}
+
+const TEMP_GROUNDING_METADATA_KEY = 'temp:_adk_grounding_metadata';
+
+const RESUME_REQUEST_PROCESSORS = new Set<BaseLlmRequestProcessor>([
+  AUTH_PREPROCESSOR,
+  REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR,
+  REQUEST_INPUT_LLM_REQUEST_PROCESSOR,
+]);
+
+function propagatesGroundingMetadata(tool: BaseTool): boolean {
+  return (
+    'propagateGroundingMetadata' in tool &&
+    tool.propagateGroundingMetadata === true
+  );
+}
+
+function isGroundingMetadata(value: unknown): value is GroundingMetadata {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return (
+    (proto === null || proto === Object.prototype) &&
+    Object.keys(value).length > 0
+  );
+}
+
+function readTempGroundingMetadata(
+  state: Record<string, unknown> | undefined,
+): GroundingMetadata | undefined {
+  if (state == null || !Object.hasOwn(state, TEMP_GROUNDING_METADATA_KEY)) {
+    return undefined;
+  }
+  const value = state[TEMP_GROUNDING_METADATA_KEY];
+  return isGroundingMetadata(value) ? value : undefined;
+}
+
+function isCallAnsweredByLaterEvents({
+  fc,
+  answeredCallsById,
+  answeredNameCounts,
+}: {
+  fc: FunctionCall;
+  answeredCallsById: ReadonlyMap<string, ReadonlySet<string | undefined>>;
+  answeredNameCounts: Map<string, number>;
+}): boolean {
+  if (fc.id !== undefined) {
+    const names = answeredCallsById.get(fc.id);
+    if (!names) {
+      return false;
+    }
+    return fc.name === undefined || names.has(fc.name) || names.has(undefined);
+  }
+  if (fc.name !== undefined) {
+    const count = answeredNameCounts.get(fc.name) ?? 0;
+    if (count > 0) {
+      answeredNameCounts.set(fc.name, count - 1);
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the unexecuted non-long-running calls from the current turn's
+ * latest non-partial `functionCall` event authored by `agentName` when
+ * resumability is enabled and the agent has not yet emitted a subsequent
+ * content event on this branch (for example, a trailing call event or a mixed
+ * `[fast, lro]` turn recovering from a crash after the `lro` response arrives).
+ */
+function getUnexecutedAgentFunctionCallEvent(
+  invocationContext: InvocationContext,
+  agentName: string,
+): {sourceEvent: Event; replayEvent: Event} | undefined {
+  if (!invocationContext.isResumable) {
+    return undefined;
+  }
+  const branchEvents = invocationContext.getEvents({
+    currentInvocation: true,
+    currentBranch: true,
+  });
+  if (
+    branchEvents.length === 0 ||
+    branchEvents[branchEvents.length - 1].partial
+  ) {
+    return undefined;
+  }
+
+  const answeredCallsById = new Map<string, Set<string | undefined>>();
+  const answeredNameCounts = new Map<string, number>();
+
+  for (let i = branchEvents.length - 1; i >= 0; i--) {
+    const event = branchEvents[i];
+    if (event.partial) {
+      continue;
+    }
+
+    if (event.author === 'user') {
+      const responses = getFunctionResponses(event);
+      if (responses.length === 0) {
+        return undefined;
+      }
+      for (const fr of responses) {
+        if (fr.id !== undefined) {
+          let names = answeredCallsById.get(fr.id);
+          if (!names) {
+            names = new Set<string | undefined>();
+            answeredCallsById.set(fr.id, names);
+          }
+          names.add(fr.name);
+        } else if (fr.name !== undefined) {
+          answeredNameCounts.set(
+            fr.name,
+            (answeredNameCounts.get(fr.name) ?? 0) + 1,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (getFunctionCalls(event).length > 0) {
+      if (event.author !== agentName) {
+        return undefined;
+      }
+      const lroIds = new Set(event.longRunningToolIds ?? []);
+      const originalParts = event.content?.parts ?? [];
+      const remainingParts: Part[] = [];
+      let hasUnexecutedCall = false;
+      for (const part of originalParts) {
+        const fc = part.functionCall;
+        if (!fc) {
+          remainingParts.push(part);
+          continue;
+        }
+        if (
+          (fc.id !== undefined && lroIds.has(fc.id)) ||
+          isCallAnsweredByLaterEvents({
+            fc,
+            answeredCallsById,
+            answeredNameCounts,
+          })
+        ) {
+          continue;
+        }
+        remainingParts.push(part);
+        hasUnexecutedCall = true;
+      }
+      if (!hasUnexecutedCall) {
+        return undefined;
+      }
+      if (remainingParts.length === originalParts.length) {
+        return {sourceEvent: event, replayEvent: event};
+      }
+      const remainingCallIds = new Set(
+        remainingParts
+          .map((p) => p.functionCall?.id)
+          .filter((id): id is string => id !== undefined),
+      );
+      const filteredLongRunningToolIds = event.longRunningToolIds?.filter(
+        (id) => remainingCallIds.has(id),
+      );
+      const replayEvent = createEvent({
+        ...event,
+        content: {
+          ...event.content,
+          parts: remainingParts,
+        },
+        longRunningToolIds: filteredLongRunningToolIds ?? [],
+      });
+      return {sourceEvent: event, replayEvent};
+    }
+
+    if (getFunctionResponses(event).length > 0) {
+      if (
+        event.author === agentName &&
+        event.branch === invocationContext.branch &&
+        event.content != null
+      ) {
+        return undefined;
+      }
+      continue;
+    }
+
+    if ((event.content?.parts?.length ?? 0) > 0) {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -1069,6 +1264,22 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   }
 
   /**
+   * Returns whether this agent configures a `NodeTool` or auto-wrapped node
+   * with the given tool name.
+   *
+   * @internal
+   */
+  override isNodeToolName(toolName: string): boolean {
+    return this.tools.some(
+      (toolUnion) =>
+        (isNodeTool(toolUnion) && toolUnion.name === toolName) ||
+        (isBaseNode(toolUnion) &&
+          toolUnion.inputSchema !== undefined &&
+          toolUnion.name === toolName),
+    );
+  }
+
+  /**
    * The resolved BaseLlm instance.
    *
    * When not set, the agent will inherit the model from its ancestor.
@@ -1390,6 +1601,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       if (agentToTransfer) {
         const resumePauseTracker = new PauseTracker();
         let completedDelegation = false;
+        let pausedDelegation = false;
         // Clear this parent's active state while delegating so a transfer
         // back from the sub-agent runs the parent's flow instead of
         // re-entering this delegation branch.
@@ -1411,9 +1623,15 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           }
           completedDelegation = true;
         } finally {
+          const delegationEnded =
+            Object.hasOwn(context.endOfAgents, agentToTransfer.name) &&
+            Boolean(context.endOfAgents[agentToTransfer.name]);
+          pausedDelegation =
+            resumePauseTracker.shouldPause ||
+            (!delegationEnded && isLastBranchEventPaused(context));
           const stillActive =
             (!completedDelegation ||
-              resumePauseTracker.shouldPause ||
+              pausedDelegation ||
               context.abortSignal?.aborted) &&
             !Object.hasOwn(context.agentStates, this.name) &&
             !(
@@ -1425,7 +1643,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           }
         }
 
-        if (resumePauseTracker.shouldPause || context.abortSignal?.aborted) {
+        if (pausedDelegation || context.abortSignal?.aborted) {
           return;
         }
 
@@ -1444,6 +1662,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     let paused = false;
+    const replayedCallEvents = new Set<Event>();
     while (true) {
       if (context.abortSignal?.aborted) {
         return;
@@ -1453,7 +1672,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       let lastMeaningfulEvent: Event | undefined = undefined;
       let stepTransferred = false;
       const pauseTracker = new PauseTracker();
-      for await (const event of new Aclosing(this.runOneStepAsync(context))) {
+      for await (const event of new Aclosing(
+        this.runOneStepAsync(context, replayedCallEvents),
+      )) {
         if (context.abortSignal?.aborted) {
           return;
         }
@@ -1477,11 +1698,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         yield event;
       }
 
-      if (pauseTracker.shouldPause) {
+      const trailingPaused = hasPausedTrailingEvent(context);
+      if (pauseTracker.shouldPause || trailingPaused) {
         paused = true;
       }
 
-      if (!lastEvent || context.endInvocation || pauseTracker.shouldPause) {
+      if (
+        !lastEvent ||
+        context.endInvocation ||
+        pauseTracker.shouldPause ||
+        trailingPaused
+      ) {
         break;
       }
 
@@ -1503,10 +1730,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     if (context.isResumable) {
-      const recentEvents = context
-        .getEvents({currentInvocation: true, currentBranch: true})
-        .slice(-2);
-      if (recentEvents.some((e) => context.shouldPauseInvocation(e))) {
+      if (hasPausedTrailingEvent(context)) {
         return;
       }
       context.setAgentState(this.name, {endOfAgent: true});
@@ -2211,7 +2435,28 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
   private async *runOneStepAsync(
     invocationContext: InvocationContext,
+    replayedCallEvents: Set<Event>,
   ): AsyncGenerator<Event, void, void> {
+    // Short-circuit immediately when resuming on an unresolved long-running
+    // function call with no subsequent user event, avoiding wasted request or
+    // toolset processing. When a user event follows (for example, plain-text
+    // confirmation, NodeTool input, or a partial multi-LRO reply), run through
+    // the resume preprocessors first and re-check before compaction, content
+    // assembly, caching, and toolset resolution.
+    const trailingPause = getTrailingCallPauseState(invocationContext);
+    let lastResumeProcessorIndex = -1;
+    for (let i = 0; i < this.requestProcessors.length; i++) {
+      if (RESUME_REQUEST_PROCESSORS.has(this.requestProcessors[i])) {
+        lastResumeProcessorIndex = i;
+      }
+    }
+    if (
+      trailingPause.isPaused &&
+      (!trailingPause.hasUserEventAfterCall || lastResumeProcessorIndex === -1)
+    ) {
+      return;
+    }
+
     const llmRequest: LlmRequest = {
       contents: [],
       toolsDict: Object.create(null),
@@ -2223,7 +2468,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Runs request processors.
     let preprocessYieldedFinalResponse = false;
-    for (const processor of this.requestProcessors) {
+    for (let i = 0; i < this.requestProcessors.length; i++) {
+      const processor = this.requestProcessors[i];
       for await (const event of new Aclosing(
         processor.runAsync(invocationContext, llmRequest),
       )) {
@@ -2272,6 +2518,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         preprocessYieldedFinalResponse ||
         invocationContext.endInvocation ||
         invocationContext.abortSignal?.aborted
+      ) {
+        return;
+      }
+
+      if (
+        i === lastResumeProcessorIndex &&
+        hasPausedTrailingEvent(invocationContext)
       ) {
         return;
       }
@@ -2381,6 +2634,41 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext.endInvocation ||
       invocationContext.abortSignal?.aborted
     ) {
+      return;
+    }
+
+    // Resume the LLM agent based on the trailing turn window: user content
+    // continues the normal flow, whereas unexecuted non-long-running calls on a
+    // non-partial functionCall event authored by this agent (with no subsequent
+    // agent content response on this branch) are dispatched directly without
+    // issuing a duplicate LLM call. Limiting replay to non-partial events
+    // authored by this agent prevents replaying streamed partial chunks or
+    // foreign/user-supplied calls; omitting answered and long-running calls
+    // lets mixed `[fast, lro]` turns recover fast calls once the LRO is
+    // answered without re-running paused or answered calls; tracking
+    // `replayedCallEvents` prevents replaying the same source event twice if a
+    // caller iterates `runAsync` without persisting yielded events.
+    const unexecutedCall = getUnexecutedAgentFunctionCallEvent(
+      invocationContext,
+      this.name,
+    );
+    if (unexecutedCall && !replayedCallEvents.has(unexecutedCall.sourceEvent)) {
+      if (invocationContext.shouldPauseInvocation(unexecutedCall.replayEvent)) {
+        return;
+      }
+      replayedCallEvents.add(unexecutedCall.sourceEvent);
+      for await (const event of new Aclosing(
+        this.handleFunctionCallsPostprocess({
+          invocationContext,
+          functionCallEvent: unexecutedCall.replayEvent,
+          llmRequest,
+        }),
+      )) {
+        if (invocationContext.abortSignal?.aborted) {
+          return;
+        }
+        yield event;
+      }
       return;
     }
 
@@ -2528,6 +2816,30 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       return;
     }
 
+    for await (const event of new Aclosing(
+      this.handleFunctionCallsPostprocess({
+        invocationContext,
+        functionCallEvent: mergedEvent,
+        llmRequest,
+      }),
+    )) {
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+
+      yield event;
+    }
+  }
+
+  private async *handleFunctionCallsPostprocess({
+    invocationContext,
+    functionCallEvent,
+    llmRequest,
+  }: {
+    invocationContext: InvocationContext;
+    functionCallEvent: Event;
+    llmRequest: LlmRequest;
+  }): AsyncGenerator<Event, void, void> {
     if (invocationContext.runConfig?.pauseOnToolCalls) {
       invocationContext.endInvocation = true;
       return;
@@ -2550,7 +2862,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       try {
         const event = await handleFunctionCallsAsync({
           invocationContext: invocationContext,
-          functionCallEvent: mergedEvent,
+          functionCallEvent,
           toolsDict: llmRequest.toolsDict,
           beforeToolCallbacks: this.canonicalBeforeToolCallbacks,
           afterToolCallbacks: this.canonicalAfterToolCallbacks,
@@ -2588,7 +2900,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // Yields a tool confirmation event if any.
     const toolConfirmationEvent = generateRequestConfirmationEvent({
       invocationContext: invocationContext,
-      functionCallEvent: mergedEvent,
+      functionCallEvent,
       functionResponseEvent: functionResponseEvent,
     });
     if (toolConfirmationEvent) {
@@ -2777,6 +3089,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
 
     const llm = this.canonicalModel;
     invocationContext.incrementLlmCallCount();
+    const groundingToolCheckCache: {hasPropagatingTool?: boolean} = {};
     if (invocationContext.runConfig?.supportCfc) {
       invocationContext.liveRequestQueue ??= new LiveRequestQueue();
       const liveRequestQueue = invocationContext.liveRequestQueue;
@@ -2787,11 +3100,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           if (invocationContext.abortSignal?.aborted) {
             return;
           }
-          const alteredLlmResponse = await this.handleAfterModelCallback(
+          const alteredLlmResponse = await this.handleAfterModelCallback({
             invocationContext,
             llmResponse,
             modelResponseEvent,
-          );
+            llmRequest,
+            groundingToolCheckCache,
+          });
           if (invocationContext.abortSignal?.aborted) {
             return;
           }
@@ -2832,11 +3147,13 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         }
 
         // Runs after_model_callback if it exists.
-        const alteredLlmResponse = await this.handleAfterModelCallback(
+        const alteredLlmResponse = await this.handleAfterModelCallback({
           invocationContext,
           llmResponse,
           modelResponseEvent,
-        );
+          llmRequest,
+          groundingToolCheckCache,
+        });
 
         if (invocationContext.abortSignal?.aborted) {
           return;
@@ -2891,11 +3208,69 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     return undefined;
   }
 
-  private async handleAfterModelCallback(
-    invocationContext: InvocationContext,
-    llmResponse: LlmResponse,
-    modelResponseEvent: Event,
-  ): Promise<LlmResponse | undefined> {
+  private async maybeAddGroundingMetadata({
+    invocationContext,
+    llmResponse,
+    llmRequest,
+    response,
+    groundingToolCheckCache,
+  }: {
+    invocationContext: InvocationContext;
+    llmResponse: LlmResponse;
+    llmRequest: LlmRequest;
+    response?: LlmResponse;
+    groundingToolCheckCache?: {hasPropagatingTool?: boolean};
+  }): Promise<LlmResponse | undefined> {
+    const groundingMetadata = readTempGroundingMetadata(
+      invocationContext.session?.state,
+    );
+    if (!groundingMetadata) {
+      return response;
+    }
+
+    let hasPropagatingTool = Object.values(llmRequest.toolsDict).some(
+      propagatesGroundingMetadata,
+    );
+    if (!hasPropagatingTool) {
+      if (groundingToolCheckCache?.hasPropagatingTool !== undefined) {
+        hasPropagatingTool = groundingToolCheckCache.hasPropagatingTool;
+      } else {
+        const tools = await this.canonicalTools(
+          new ReadonlyContext(invocationContext),
+        );
+        if (invocationContext.abortSignal?.aborted) {
+          return undefined;
+        }
+        hasPropagatingTool = tools.some(propagatesGroundingMetadata);
+        if (groundingToolCheckCache) {
+          groundingToolCheckCache.hasPropagatingTool = hasPropagatingTool;
+        }
+      }
+    }
+
+    if (!hasPropagatingTool) {
+      return response;
+    }
+
+    return {
+      ...(response ?? llmResponse),
+      groundingMetadata,
+    };
+  }
+
+  private async handleAfterModelCallback({
+    invocationContext,
+    llmResponse,
+    modelResponseEvent,
+    llmRequest,
+    groundingToolCheckCache,
+  }: {
+    invocationContext: InvocationContext;
+    llmResponse: LlmResponse;
+    modelResponseEvent: Event;
+    llmRequest: LlmRequest;
+    groundingToolCheckCache?: {hasPropagatingTool?: boolean};
+  }): Promise<LlmResponse | undefined> {
     const callbackContext = new Context({
       invocationContext,
       eventActions: modelResponseEvent.actions,
@@ -2912,7 +3287,20 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     }
 
     if (afterModelCallbackResponse) {
-      return inheritUnsetModelFields(llmResponse, afterModelCallbackResponse);
+      const responseWithGrounding = await this.maybeAddGroundingMetadata({
+        invocationContext,
+        llmResponse,
+        llmRequest,
+        response: afterModelCallbackResponse,
+        groundingToolCheckCache,
+      });
+      if (invocationContext.abortSignal?.aborted) {
+        return undefined;
+      }
+      return inheritUnsetModelFields(
+        llmResponse,
+        responseWithGrounding ?? afterModelCallbackResponse,
+      );
     }
 
     // If no override was returned from the plugins, run the canonical callbacks
@@ -2923,14 +3311,33 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       });
 
       if (invocationContext.abortSignal?.aborted) {
-        return;
+        return undefined;
       }
 
       if (callbackResponse) {
-        return inheritUnsetModelFields(llmResponse, callbackResponse);
+        const responseWithGrounding = await this.maybeAddGroundingMetadata({
+          invocationContext,
+          llmResponse,
+          llmRequest,
+          response: callbackResponse,
+          groundingToolCheckCache,
+        });
+        if (invocationContext.abortSignal?.aborted) {
+          return undefined;
+        }
+        return inheritUnsetModelFields(
+          llmResponse,
+          responseWithGrounding ?? callbackResponse,
+        );
       }
     }
-    return undefined;
+
+    return this.maybeAddGroundingMetadata({
+      invocationContext,
+      llmResponse,
+      llmRequest,
+      groundingToolCheckCache,
+    });
   }
 
   protected async *runAndHandleError<T extends LlmResponse | Event>(

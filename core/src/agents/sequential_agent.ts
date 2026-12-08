@@ -12,6 +12,7 @@ import {BaseAgent} from './base_agent.js';
 import {
   type BaseAgentState,
   InvocationContext,
+  isLastBranchEventPaused,
   PauseTracker,
 } from './invocation_context.js';
 import {isLlmAgent} from './llm_agent.js';
@@ -136,7 +137,13 @@ export class SequentialAgent extends BaseAgent {
         }
       }
 
-      if (pauseTracker.shouldPause) {
+      const subAgentEnded =
+        Object.hasOwn(context.endOfAgents, subAgent.name) &&
+        Boolean(context.endOfAgents[subAgent.name]);
+      if (
+        pauseTracker.shouldPause ||
+        (!subAgentEnded && isLastBranchEventPaused(context))
+      ) {
         return;
       }
 
