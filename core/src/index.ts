@@ -124,6 +124,21 @@ export {
   IntegrationConnectorTool,
   type IntegrationConnectorToolOptions,
 } from './tools/application_integration_tool/integration_connector_tool.js';
+export {
+  DiscoveryEngineSearchTool,
+  isDiscoveryEngineSearchTool,
+} from './tools/discovery_engine_search_tool.js';
+export type {
+  DiscoveryEngineSearchChunkItem,
+  DiscoveryEngineSearchClient,
+  DiscoveryEngineSearchDocumentMetadata,
+  DiscoveryEngineSearchRequest,
+  DiscoveryEngineSearchResponse,
+  DiscoveryEngineSearchResultEntry,
+  DiscoveryEngineSearchResultItem,
+  DiscoveryEngineSearchToolOptions,
+  DiscoveryEngineToolResult,
+} from './tools/discovery_engine_search_tool.js';
 export {LOAD_WEB_PAGE, loadWebPage} from './tools/load_web_page.js';
 export type {LoadWebPageOptions} from './tools/load_web_page.js';
 export {

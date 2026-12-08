@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Content, FunctionDeclaration, Type} from '@google/genai';
+import {
+  Content,
+  FunctionDeclaration,
+  GroundingMetadata,
+  Type,
+} from '@google/genai';
 import {isEqual} from 'lodash-es';
 
 import {BaseAgent} from '../agents/base_agent.js';
@@ -130,6 +135,14 @@ export interface AgentToolConfig {
    * `VertexAiSessionService` or symbol-marked services.
    */
   isolateChildSessions?: boolean;
+
+  /**
+   * Whether to forward `GroundingMetadata` from the last child response event
+   * with content into `toolContext.state` at `temp:_adk_grounding_metadata`
+   * when present (leaving any prior value unchanged if omitted). Defaults to
+   * `false`.
+   */
+  propagateGroundingMetadata?: boolean;
 }
 
 /**
@@ -360,6 +373,16 @@ export function deriveChildAppName(
   return `${safePrefix}__agent_tool_${digest}`;
 }
 
+function propagateGroundingMetadataIfPresent(
+  state: State,
+  shouldPropagate: boolean,
+  groundingMetadata: GroundingMetadata | undefined,
+): void {
+  if (shouldPropagate && groundingMetadata) {
+    state.set('temp:_adk_grounding_metadata', groundingMetadata);
+  }
+}
+
 /**
  * A tool that wraps an agent.
  *
@@ -391,6 +414,13 @@ export class AgentTool extends BaseTool {
 
   private readonly isolateChildSessions: boolean;
 
+  /**
+   * Whether `GroundingMetadata` from the last child response event with
+   * content is forwarded to `toolContext.state` at
+   * `temp:_adk_grounding_metadata`.
+   */
+  readonly propagateGroundingMetadata: boolean;
+
   constructor(config: AgentToolConfig) {
     super({
       name: config.agent.name,
@@ -400,6 +430,8 @@ export class AgentTool extends BaseTool {
     this.skipSummarization = config.skipSummarization || false;
     this.includePlugins = config.includePlugins ?? true;
     this.isolateChildSessions = config.isolateChildSessions ?? false;
+    this.propagateGroundingMetadata =
+      config.propagateGroundingMetadata ?? false;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -531,6 +563,7 @@ export class AgentTool extends BaseTool {
     }
 
     let lastContent: Content | undefined;
+    let lastGroundingMetadata: GroundingMetadata | undefined;
     for await (const event of new Aclosing(
       runner.runAsync({
         userId: session.userId,
@@ -559,6 +592,7 @@ export class AgentTool extends BaseTool {
 
       if (event.content?.parts?.length) {
         lastContent = event.content;
+        lastGroundingMetadata = event.groundingMetadata;
       }
     }
 
@@ -575,11 +609,23 @@ export class AgentTool extends BaseTool {
       .join('\n');
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
-      return validateAndStripAgentOutput(this.agent, mergedText);
+      const toolResult = validateAndStripAgentOutput(this.agent, mergedText);
+      propagateGroundingMetadataIfPresent(
+        toolContext.state,
+        this.propagateGroundingMetadata,
+        lastGroundingMetadata,
+      );
+      return toolResult;
     }
 
     // TODO - b/425992518: In case of output schema, the output should be
     // validated against that schema before being returned.
-    return hasOutputSchema ? JSON.parse(mergedText) : mergedText;
+    const toolResult = hasOutputSchema ? JSON.parse(mergedText) : mergedText;
+    propagateGroundingMetadataIfPresent(
+      toolContext.state,
+      this.propagateGroundingMetadata,
+      lastGroundingMetadata,
+    );
+    return toolResult;
   }
 }

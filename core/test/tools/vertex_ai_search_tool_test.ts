@@ -280,4 +280,29 @@ describe('VertexAiSearchTool', () => {
       expect(llmRequest.config?.tools).toHaveLength(1);
     });
   });
+
+  it('preserves filter on dataStoreSpecs entries', async () => {
+    const dataStoreSpecs = [
+      {
+        dataStore:
+          'projects/my-project/locations/global/collections/default_collection/dataStores/ds-1',
+        filter: 'lang = "en"',
+      },
+    ];
+    const tool = new VertexAiSearchTool({
+      searchEngineId:
+        'projects/my-project/locations/global/collections/default_collection/engines/se-1',
+      dataStoreSpecs,
+    });
+    const llmRequest = makeLlmRequest('gemini-2.5-flash');
+    const toolContext = {} as Context;
+
+    await tool.processLlmRequest({toolContext, llmRequest});
+
+    expect(llmRequest.config?.tools?.[0]).toEqual({
+      retrieval: {
+        vertexAiSearch: expect.objectContaining({dataStoreSpecs}),
+      },
+    });
+  });
 });
