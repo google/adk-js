@@ -16,9 +16,6 @@ import {
   assertSafeSegment,
   getSessionArtifactsDir,
   getUserRoot,
-  normalizeRelativeSymlinkTarget,
-  resolveWithNearestExistingAncestor,
-  stripWin32NamespacePrefix,
 } from '../../src/artifacts/file_artifact_service.js';
 import {InputValidationError} from '../../src/errors/input_validation_error.js';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
@@ -336,6 +333,85 @@ describe('FileArtifactService', () => {
           assertInsideRoot('/tmp/root/users/alice', '/tmp/root', 'test'),
         ).not.toThrow();
       });
+      it('throws InputValidationError on traversal and sibling-prefix paths', () => {
+        for (const candidate of [
+          '/tmp/root/../outside',
+          '/tmp/root-evil/file',
+        ]) {
+          expect(() =>
+            assertInsideRoot(candidate, '/tmp/root', 'test'),
+          ).toThrow(InputValidationError);
+        }
+      });
+    });
+
+    it.each([
+      '../../secret.txt',
+      'sub/../secret.txt',
+      'sub\\..\\secret.txt',
+      '/etc/passwd',
+      'C:secret.txt',
+      'user:../secret.txt',
+      'bad\x00name.txt',
+    ])(
+      'rejects traversal or absolute filename %j with InputValidationError across all operations',
+      async (filename) => {
+        const service = new FileArtifactService(rootDir);
+        const req = {
+          appName: 'app',
+          userId: 'alice',
+          sessionId: 'sess-1',
+          filename,
+        };
+        await expect(
+          service.saveArtifact({...req, artifact: {text: 'bad'}}),
+        ).rejects.toThrow(InputValidationError);
+        await expect(service.loadArtifact(req)).rejects.toThrow(
+          InputValidationError,
+        );
+        await expect(service.deleteArtifact(req)).rejects.toThrow(
+          InputValidationError,
+        );
+        await expect(service.listVersions(req)).rejects.toThrow(
+          InputValidationError,
+        );
+        await expect(service.listArtifactVersions(req)).rejects.toThrow(
+          InputValidationError,
+        );
+        await expect(service.getArtifactVersion(req)).rejects.toThrow(
+          InputValidationError,
+        );
+      },
+    );
+
+    it('rejects non-string filenames with InputValidationError instead of swallowing', async () => {
+      const service = new FileArtifactService(rootDir);
+      // Intentional cast to verify runtime type validation on a typed parameter.
+      const badFilename = 123 as unknown as string;
+      const req = {
+        appName: 'app',
+        userId: 'alice',
+        sessionId: 'sess-1',
+        filename: badFilename,
+      };
+      await expect(
+        service.saveArtifact({...req, artifact: {text: 'bad'}}),
+      ).rejects.toThrow(InputValidationError);
+      await expect(service.loadArtifact(req)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(service.deleteArtifact(req)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(service.listVersions(req)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(service.listArtifactVersions(req)).rejects.toThrow(
+        InputValidationError,
+      );
+      await expect(service.getArtifactVersion(req)).rejects.toThrow(
+        InputValidationError,
+      );
     });
 
     describe('realpath symlink containment and canonicalUri validation', () => {
@@ -514,41 +590,25 @@ describe('FileArtifactService', () => {
             await fs.rm(path.join(plantedDir, 'n.txt'));
           }
 
-          // Relative target with `sd/..` escaping on POSIX, while Windows NT
-          // `IopGraftName` collapses `..` inside relative symlink targets
-          // lexically so writes stay inside `artifactsDir`.
+          // Relative target with `sd/..` escaping must reject on every platform
+          // without creating files outside or inside `artifactsDir`.
           await fs.symlink(
             ['..', 'sd', '..', 'pwned-rel'].join(path.sep),
             path.join(plantedDir, 'n.txt'),
           );
-          const outsideEntriesBeforeRel = (await fs.readdir(outside)).sort();
-          if (process.platform === 'win32') {
-            await expect(
-              service.saveArtifact({
-                ...key,
-                filename: 'n.txt',
-                artifact: {text: 'ESCAPED'},
-              }),
-            ).resolves.toBe(1);
-            expect(
-              await fs.readFile(path.join(artifactsDir, 'pwned-rel'), 'utf-8'),
-            ).toBe('ESCAPED');
-            expect((await fs.readdir(outside)).sort()).toEqual(
-              outsideEntriesBeforeRel,
-            );
-            expect(await fs.readdir(outsideSub)).toEqual([]);
-          } else {
-            await expect(
-              service.saveArtifact({
-                ...key,
-                filename: 'n.txt',
-                artifact: {text: 'ESCAPED'},
-              }),
-            ).rejects.toThrow(InputValidationError);
-            await expect(
-              fs.access(path.join(outside, 'pwned-rel')),
-            ).rejects.toThrow();
-          }
+          await expect(
+            service.saveArtifact({
+              ...key,
+              filename: 'n.txt',
+              artifact: {text: 'ESCAPED'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            fs.access(path.join(outside, 'pwned-rel')),
+          ).rejects.toThrow();
+          await expect(
+            fs.access(path.join(artifactsDir, 'pwned-rel')),
+          ).rejects.toThrow();
 
           // Relative target escaping through an intermediate symlinked directory
           // without a trailing `..` must reject on every platform (including Windows).
@@ -580,40 +640,6 @@ describe('FileArtifactService', () => {
         } finally {
           await fs.rm(base, {recursive: true, force: true});
         }
-      });
-
-      it('normalizes Win32 namespace prefixes and relative link .. folding deterministically', () => {
-        expect(
-          stripWin32NamespacePrefix(
-            '\\\\?\\C:\\Users\\runneradmin\\artifacts\\planted',
-            '\\',
-          ),
-        ).toBe('C:\\Users\\runneradmin\\artifacts\\planted');
-        expect(
-          stripWin32NamespacePrefix(
-            '\\??\\C:\\Users\\runneradmin\\artifacts\\planted',
-            '\\',
-          ),
-        ).toBe('C:\\Users\\runneradmin\\artifacts\\planted');
-        expect(
-          stripWin32NamespacePrefix('\\\\?\\UNC\\srv\\share\\dir', '\\'),
-        ).toBe('\\\\srv\\share\\dir');
-        expect(
-          stripWin32NamespacePrefix('\\??\\UNC\\srv\\share\\dir', '\\'),
-        ).toBe('\\\\srv\\share\\dir');
-        expect(stripWin32NamespacePrefix('\\\\?\\C:\\tmp', '/')).toBe(
-          '\\\\?\\C:\\tmp',
-        );
-
-        expect(
-          normalizeRelativeSymlinkTarget('..\\sd\\..\\pwned-rel', path.win32),
-        ).toBe('..\\pwned-rel');
-        expect(
-          normalizeRelativeSymlinkTarget('..\\sd\\pwned-escape', path.win32),
-        ).toBe('..\\sd\\pwned-escape');
-        expect(
-          normalizeRelativeSymlinkTarget('../sd/../pwned-rel', path.posix),
-        ).toBe('../sd/../pwned-rel');
       });
 
       it('ignores out-of-root or cross-artifact metadata.canonicalUri and falls back to in-root content across tampering and relocation', async () => {
@@ -1022,78 +1048,455 @@ describe('FileArtifactService', () => {
         }
       });
 
-      it('resolves Windows namespace prefixes, drive-relative paths, and relative .. symlink folding via injected pathImpl', async () => {
-        const enoent = () =>
-          Object.assign(new Error('ENOENT'), {code: 'ENOENT'});
-        const symlinks = new Map<string, string>([
-          ['C:\\root\\sd', '\\??\\C:\\outside\\sub'],
-          ['C:\\root\\planted\\n.txt', '..\\sd\\..\\pwned-rel'],
-          ['C:\\root\\planted\\escape.txt', '..\\sd\\pwned-escape'],
-        ]);
-        const existingDirs = new Set<string>([
-          'C:\\',
-          'C:\\root',
-          'C:\\root\\planted',
-          'C:\\outside',
-          'C:\\outside\\sub',
-        ]);
-        const realpaths = new Map<string, string>([
-          ['C:\\root', '\\\\?\\C:\\root'],
-          ['C:\\root\\planted', '\\\\?\\C:\\root\\planted'],
-          ['C:\\outside', '\\\\?\\C:\\outside'],
-          ['C:\\outside\\sub', '\\\\?\\C:\\outside\\sub'],
-        ]);
+      it.each([
+        {
+          name: 'metadata.json with payload present',
+          target: 'selfMetadata' as const,
+          removePayload: false,
+        },
+        {
+          name: 'metadata.json with payload absent',
+          target: 'selfMetadata' as const,
+          removePayload: true,
+        },
+        {
+          name: 'file:///etc/passwd with payload present',
+          target: 'etcPasswd' as const,
+          removePayload: false,
+        },
+        {
+          name: 'file:///etc/passwd with payload absent',
+          target: 'etcPasswd' as const,
+          removePayload: true,
+        },
+      ])(
+        'never reads or returns tampered canonicalUri ($name)',
+        async ({target, removePayload}) => {
+          const {base, root, artifactsDir} = await createSandboxDirs();
+          try {
+            const service = new FileArtifactService(root);
+            await service.saveArtifact({
+              ...key,
+              filename: 'doc.txt',
+              artifact: {text: 'safe-content'},
+            });
+            const versionDir = path.join(
+              artifactsDir,
+              'doc.txt',
+              'versions',
+              '0',
+            );
+            const contentPath = path.join(versionDir, 'doc.txt');
+            const metadataPath = path.join(versionDir, 'metadata.json');
+            const expectedUri = pathToFileURL(contentPath).toString();
+            const tamperedUri =
+              target === 'selfMetadata'
+                ? pathToFileURL(metadataPath).toString()
+                : 'file:///etc/passwd';
 
-        const fakeFs = {
-          realpath: async (p: string): Promise<string> => {
-            const real = realpaths.get(p);
-            if (!real) {
-              throw enoent();
+            const tampered: {canonicalUri?: string} = JSON.parse(
+              await fs.readFile(metadataPath, 'utf-8'),
+            );
+            tampered.canonicalUri = tamperedUri;
+            await fs.writeFile(metadataPath, JSON.stringify(tampered), 'utf-8');
+            if (removePayload) {
+              await fs.rm(contentPath);
             }
-            return real;
-          },
-          lstat: async (
-            p: string,
-          ): Promise<{isSymbolicLink: () => boolean}> => {
-            if (symlinks.has(p)) {
-              return {isSymbolicLink: () => true};
-            }
-            if (existingDirs.has(p)) {
-              return {isSymbolicLink: () => false};
-            }
-            throw enoent();
-          },
-          readlink: async (p: string): Promise<string> => {
-            const target = symlinks.get(p);
-            if (!target) {
-              throw enoent();
-            }
-            return target;
-          },
-        } as unknown as Parameters<
-          typeof resolveWithNearestExistingAncestor
-        >[0]['fsImpl'];
 
-        await expect(
-          resolveWithNearestExistingAncestor({
-            targetPath: '\\root\\planted\\n.txt',
-            label: 'winRel',
-            pathImpl: path.win32,
-            fsImpl: fakeFs,
-            cwd: 'C:\\work',
-          }),
-        ).resolves.toBe('C:\\root\\pwned-rel');
+            const loaded = await service.loadArtifact({
+              ...key,
+              filename: 'doc.txt',
+            });
+            expect(loaded).toEqual(
+              removePayload ? undefined : {text: 'safe-content'},
+            );
 
-        await expect(
-          resolveWithNearestExistingAncestor({
-            targetPath: '\\\\?\\C:\\root\\planted\\escape.txt',
-            label: 'winEscape',
-            pathImpl: path.win32,
-            fsImpl: fakeFs,
-            cwd: 'C:\\work',
-          }),
-        ).resolves.toBe('C:\\outside\\sub\\pwned-escape');
+            const versionMeta = await service.getArtifactVersion({
+              ...key,
+              filename: 'doc.txt',
+            });
+            expect(versionMeta?.canonicalUri).toBe(expectedUri);
+
+            const listedMeta = await service.listArtifactVersions({
+              ...key,
+              filename: 'doc.txt',
+            });
+            expect(listedMeta).toHaveLength(1);
+            expect(listedMeta[0].canonicalUri).toBe(expectedUri);
+          } finally {
+            await fs.rm(base, {recursive: true, force: true});
+          }
+        },
+      );
+
+      it('overwrites tampered canonicalUri on fileData artifacts while preserving legacy fileUri-only metadata', async () => {
+        const {base, root, artifactsDir} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+          await service.saveArtifact({
+            ...key,
+            filename: 'pointer.pdf',
+            artifact: {
+              fileData: {
+                fileUri: 'gs://bucket/pointer.pdf',
+                mimeType: 'application/pdf',
+              },
+            },
+          });
+          const versionDir = path.join(
+            artifactsDir,
+            'pointer.pdf',
+            'versions',
+            '0',
+          );
+          const metadataPath = path.join(versionDir, 'metadata.json');
+          const expectedUri = pathToFileURL(
+            path.join(versionDir, 'pointer.pdf'),
+          ).toString();
+
+          const tampered: {canonicalUri?: string} = JSON.parse(
+            await fs.readFile(metadataPath, 'utf-8'),
+          );
+          tampered.canonicalUri = 'file:///etc/passwd';
+          await fs.writeFile(metadataPath, JSON.stringify(tampered), 'utf-8');
+
+          expect(
+            await service.loadArtifact({...key, filename: 'pointer.pdf'}),
+          ).toEqual({
+            fileData: {
+              fileUri: 'gs://bucket/pointer.pdf',
+              mimeType: 'application/pdf',
+            },
+          });
+          const versionMeta = await service.getArtifactVersion({
+            ...key,
+            filename: 'pointer.pdf',
+          });
+          expect(versionMeta?.canonicalUri).toBe(expectedUri);
+          const versionsMeta = await service.listArtifactVersions({
+            ...key,
+            filename: 'pointer.pdf',
+          });
+          expect(versionsMeta[0]?.canonicalUri).toBe(expectedUri);
+
+          // Legacy fileUri-only metadata without canonicalUri must not fabricate one.
+          const legacyDir = path.join(
+            artifactsDir,
+            'legacy.pdf',
+            'versions',
+            '0',
+          );
+          await fs.mkdir(legacyDir, {recursive: true});
+          const legacyMeta = {
+            fileName: 'legacy.pdf',
+            version: 0,
+            fileUri: 'gs://bucket/legacy.pdf',
+          };
+          await fs.writeFile(
+            path.join(legacyDir, 'metadata.json'),
+            JSON.stringify(legacyMeta),
+            'utf-8',
+          );
+          expect(
+            await service.getArtifactVersion({...key, filename: 'legacy.pdf'}),
+          ).toEqual(legacyMeta);
+          expect(
+            await service.listArtifactVersions({
+              ...key,
+              filename: 'legacy.pdf',
+            }),
+          ).toEqual([legacyMeta]);
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
       });
+
+      it('rejects intra-scope symlinks at contentPath and metadataPath including same-version metadata links', async () => {
+        const {base, root, artifactsDir} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+          await service.saveArtifact({
+            ...key,
+            filename: 'target.txt',
+            artifact: {text: 'sibling-content'},
+          });
+          await service.saveArtifact({
+            ...key,
+            filename: 'victim.txt',
+            artifact: {text: 'victim-content'},
+          });
+
+          const targetVersionDir = path.join(
+            artifactsDir,
+            'target.txt',
+            'versions',
+            '0',
+          );
+          const victimVersionDir = path.join(
+            artifactsDir,
+            'victim.txt',
+            'versions',
+            '0',
+          );
+          const victimContent = path.join(victimVersionDir, 'victim.txt');
+          const victimMeta = path.join(victimVersionDir, 'metadata.json');
+
+          // Sibling artifact content symlink inside the same scopeRoot.
+          await fs.rm(victimContent);
+          await fs.symlink(
+            path.join(targetVersionDir, 'target.txt'),
+            victimContent,
+          );
+          await expect(
+            service.loadArtifact({...key, filename: 'victim.txt'}),
+          ).rejects.toThrow(InputValidationError);
+
+          // Same-version content symlink pointing directly to metadata.json.
+          await fs.rm(victimContent);
+          await fs.symlink(victimMeta, victimContent);
+          await expect(
+            service.loadArtifact({...key, filename: 'victim.txt'}),
+          ).rejects.toThrow(InputValidationError);
+
+          // Restore normal content file and plant intra-scope metadata symlink.
+          await fs.rm(victimContent);
+          await fs.writeFile(victimContent, 'victim-content', 'utf-8');
+          await fs.rm(victimMeta);
+          await fs.symlink(
+            path.join(targetVersionDir, 'metadata.json'),
+            victimMeta,
+          );
+
+          await expect(
+            service.loadArtifact({...key, filename: 'victim.txt'}),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.getArtifactVersion({...key, filename: 'victim.txt'}),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            service.listArtifactVersions({...key, filename: 'victim.txt'}),
+          ).rejects.toThrow(InputValidationError);
+          await expect(service.listArtifactKeys(key)).rejects.toThrow(
+            InputValidationError,
+          );
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it('rejects intra-scope directory symlinks at artifactDir, versionsDir, and versions/N', async () => {
+        const {base, root, artifactsDir} = await createSandboxDirs();
+        try {
+          const service = new FileArtifactService(root);
+          await service.saveArtifact({
+            ...key,
+            filename: 'target.txt',
+            artifact: {text: 'target-content'},
+            customMetadata: {owner: 'target'},
+          });
+          const targetArtifactDir = path.join(artifactsDir, 'target.txt');
+          const targetVersionsDir = path.join(targetArtifactDir, 'versions');
+          const targetVersionDir = path.join(targetVersionsDir, '0');
+
+          // 1. Symlinked versions/N must not let saveArtifact overwrite target's version dir.
+          const victimVerVersionsDir = path.join(
+            artifactsDir,
+            'victim-ver.txt',
+            'versions',
+          );
+          await fs.mkdir(victimVerVersionsDir, {recursive: true});
+          await fs.symlink(
+            targetVersionDir,
+            path.join(victimVerVersionsDir, '0'),
+          );
+          await expect(
+            service.saveArtifact({
+              ...key,
+              filename: 'victim-ver.txt',
+              artifact: {text: 'tampered'},
+              customMetadata: {owner: 'victim'},
+            }),
+          ).rejects.toThrow(InputValidationError);
+          await expect(
+            fs.access(path.join(targetVersionDir, 'victim-ver.txt')),
+          ).rejects.toThrow();
+
+          // 2. Symlinked versionsDir must reject across read and write operations.
+          await fs.mkdir(path.join(artifactsDir, 'victim-versions.txt'), {
+            recursive: true,
+          });
+          await fs.symlink(
+            targetVersionsDir,
+            path.join(artifactsDir, 'victim-versions.txt', 'versions'),
+          );
+          for (const op of [
+            () =>
+              service.saveArtifact({
+                ...key,
+                filename: 'victim-versions.txt',
+                artifact: {text: 'tampered'},
+              }),
+            () =>
+              service.loadArtifact({...key, filename: 'victim-versions.txt'}),
+            () =>
+              service.listVersions({...key, filename: 'victim-versions.txt'}),
+            () =>
+              service.listArtifactVersions({
+                ...key,
+                filename: 'victim-versions.txt',
+              }),
+            () =>
+              service.getArtifactVersion({
+                ...key,
+                filename: 'victim-versions.txt',
+              }),
+          ]) {
+            await expect(op()).rejects.toThrow(InputValidationError);
+          }
+
+          // 3. Symlinked artifactDir and intermediate directory must reject.
+          await fs.symlink(
+            targetArtifactDir,
+            path.join(artifactsDir, 'victim-artifact.txt'),
+          );
+          await fs.symlink(
+            targetArtifactDir,
+            path.join(artifactsDir, 'victim-sub'),
+          );
+          for (const victimName of [
+            'victim-artifact.txt',
+            'victim-sub/nested.txt',
+          ]) {
+            await expect(
+              service.saveArtifact({
+                ...key,
+                filename: victimName,
+                artifact: {text: 'tampered'},
+              }),
+            ).rejects.toThrow(InputValidationError);
+            await expect(
+              service.loadArtifact({...key, filename: victimName}),
+            ).rejects.toThrow(InputValidationError);
+            await expect(
+              service.deleteArtifact({...key, filename: victimName}),
+            ).rejects.toThrow(InputValidationError);
+          }
+
+          expect(
+            await service.loadArtifact({...key, filename: 'target.txt'}),
+          ).toEqual({text: 'target-content'});
+          expect(
+            (await service.getArtifactVersion({...key, filename: 'target.txt'}))
+              ?.customMetadata,
+          ).toEqual({owner: 'target'});
+          expect(
+            await service.listVersions({...key, filename: 'target.txt'}),
+          ).toEqual([0]);
+        } finally {
+          await fs.rm(base, {recursive: true, force: true});
+        }
+      });
+
+      it.each(['outside', 'inside'] as const)(
+        'rejects dangling leaf symlinks (%s target) at artifactDir, contentPath, and metadataPath',
+        async (targetScope) => {
+          const {base, root, outside, artifactsDir} = await createSandboxDirs();
+          try {
+            const service = new FileArtifactService(root);
+            const danglingLeafTarget =
+              targetScope === 'outside'
+                ? path.join(outside, 'missing-leaf')
+                : path.join(artifactsDir, 'missing-leaf');
+            await fs.symlink(
+              danglingLeafTarget,
+              path.join(artifactsDir, 'dangling-leaf'),
+            );
+
+            for (const op of [
+              () =>
+                service.saveArtifact({
+                  ...key,
+                  filename: 'dangling-leaf',
+                  artifact: {text: 'bad'},
+                }),
+              () =>
+                service.loadArtifact({
+                  ...key,
+                  filename: 'dangling-leaf',
+                }),
+              () =>
+                service.deleteArtifact({
+                  ...key,
+                  filename: 'dangling-leaf',
+                }),
+              () =>
+                service.listVersions({
+                  ...key,
+                  filename: 'dangling-leaf',
+                }),
+              () =>
+                service.listArtifactVersions({
+                  ...key,
+                  filename: 'dangling-leaf',
+                }),
+              () =>
+                service.getArtifactVersion({
+                  ...key,
+                  filename: 'dangling-leaf',
+                }),
+            ]) {
+              await expect(op()).rejects.toThrow(InputValidationError);
+            }
+
+            await service.saveArtifact({
+              ...key,
+              filename: 'leaf.txt',
+              artifact: {text: 'ok'},
+            });
+            const versionDir = path.join(
+              artifactsDir,
+              'leaf.txt',
+              'versions',
+              '0',
+            );
+            const contentPath = path.join(versionDir, 'leaf.txt');
+            const metadataPath = path.join(versionDir, 'metadata.json');
+            const missingContentTarget =
+              targetScope === 'outside'
+                ? path.join(outside, 'missing-content')
+                : path.join(versionDir, 'nope');
+            const missingMetaTarget =
+              targetScope === 'outside'
+                ? path.join(outside, 'missing-meta')
+                : path.join(versionDir, 'nope-meta');
+
+            await fs.rm(contentPath);
+            await fs.symlink(missingContentTarget, contentPath);
+            await expect(
+              service.loadArtifact({...key, filename: 'leaf.txt'}),
+            ).rejects.toThrow(InputValidationError);
+
+            await fs.rm(contentPath);
+            await fs.writeFile(contentPath, 'ok', 'utf-8');
+            await fs.rm(metadataPath);
+            await fs.symlink(missingMetaTarget, metadataPath);
+            await expect(
+              service.loadArtifact({...key, filename: 'leaf.txt'}),
+            ).rejects.toThrow(InputValidationError);
+            await expect(
+              service.getArtifactVersion({...key, filename: 'leaf.txt'}),
+            ).rejects.toThrow(InputValidationError);
+            await expect(
+              service.listArtifactVersions({...key, filename: 'leaf.txt'}),
+            ).rejects.toThrow(InputValidationError);
+            await expect(service.listArtifactKeys(key)).rejects.toThrow(
+              InputValidationError,
+            );
+          } finally {
+            await fs.rm(base, {recursive: true, force: true});
+          }
+        },
+      );
     });
   });
 
