@@ -229,6 +229,26 @@ describe('AdkWebServerClient', () => {
         }),
       );
 
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify(expectedSession), {status: 200}),
+      );
+      await authedClient.updateSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'testSession',
+        stateDelta: {step: 1},
+      });
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        'http://127.0.0.1:8000/apps/testApp/users/testUser/sessions/testSession',
+        expect.objectContaining({
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Bearer client-secret-token',
+          },
+        }),
+      );
+
       const {stream} = createSseStream([]);
       fetchMock.mockResolvedValueOnce(new Response(stream, {status: 200}));
       await authedClient
@@ -390,6 +410,88 @@ describe('AdkWebServerClient', () => {
       expect(isCancelled()).toBe(true);
     });
 
+    it('updates session state via PATCH and returns the updated session', async () => {
+      const client = new AdkWebServerClient();
+      const updatedSession = createSession({
+        id: 'testSession',
+        appName: 'testApp',
+        userId: 'testUser',
+        state: {existingKey: 'kept', newKey: 'newValue', counter: 2},
+      });
+      fetchMock.mockResolvedValue(
+        new Response(JSON.stringify(updatedSession), {
+          status: 200,
+          headers: {'Content-Type': 'application/json'},
+        }),
+      );
+
+      const session = await client.updateSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'testSession',
+        stateDelta: {newKey: 'newValue', counter: 2},
+      });
+
+      expect(session.id).toBe('testSession');
+      expect(session.state).toEqual({
+        existingKey: 'kept',
+        newKey: 'newValue',
+        counter: 2,
+      });
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8000/apps/testApp/users/testUser/sessions/testSession',
+        expect.objectContaining({
+          method: 'PATCH',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({stateDelta: {newKey: 'newValue', counter: 2}}),
+          signal: expect.any(AbortSignal),
+        }),
+      );
+    });
+
+    it('rejects invalid path segments on updateSession before calling fetch', async () => {
+      const client = new AdkWebServerClient();
+
+      await expect(
+        client.updateSession({
+          appName: '../evil',
+          userId: 'testUser',
+          sessionId: 'testSession',
+          stateDelta: {key: 'val'},
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        client.updateSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: '..',
+          stateDelta: {key: 'val'},
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('throws descriptive errors when updateSession receives a non-OK response', async () => {
+      const client = new AdkWebServerClient();
+      fetchMock.mockResolvedValue(
+        new Response(JSON.stringify({error: 'Session not found: missing'}), {
+          status: 404,
+          headers: {'Content-Type': 'application/json'},
+        }),
+      );
+
+      await expect(
+        client.updateSession({
+          appName: 'testApp',
+          userId: 'testUser',
+          sessionId: 'missing',
+          stateDelta: {key: 'val'},
+        }),
+      ).rejects.toThrow(
+        'Request failed with status 404: Session not found: missing',
+      );
+    });
+
     it('rejects invalid path segments before calling fetch and encodes safe segments', async () => {
       const client = new AdkWebServerClient();
 
@@ -537,6 +639,75 @@ describe('AdkWebServerClient', () => {
             streaming: true,
             stateDelta: {step: 1},
             newMessage: {role: 'user', parts: [{text: 'Hello text'}]},
+          }),
+        }),
+      );
+    });
+
+    it('forwards invocationId and omits newMessage when resuming a paused invocation', async () => {
+      const client = new AdkWebServerClient();
+      const resumedEvent = createEvent({
+        author: 'testAgent',
+        invocationId: 'inv-resume-1',
+        content: {role: 'model', parts: [{text: 'Resumed reply'}]},
+      });
+      const {stream} = createSseStream([
+        `data: ${JSON.stringify(resumedEvent)}\n\n`,
+      ]);
+      fetchMock.mockResolvedValue(new Response(stream, {status: 200}));
+
+      const events: Event[] = [];
+      for await (const event of client.runAgent({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'testSession',
+        invocationId: 'inv-resume-1',
+      })) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(1);
+      expect(events[0]?.invocationId).toBe('inv-resume-1');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8000/run_sse',
+        expect.objectContaining({
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'testSession',
+            invocationId: 'inv-resume-1',
+          }),
+        }),
+      );
+    });
+
+    it('forwards invocationId alongside newMessage when both are supplied', async () => {
+      const client = new AdkWebServerClient();
+      const {stream} = createSseStream([]);
+      fetchMock.mockResolvedValue(new Response(stream, {status: 200}));
+
+      const iterator = client.runAgent({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'testSession',
+        invocationId: 'inv-resume-2',
+        newMessage: 'Continue work',
+      });
+      expect(await iterator.next()).toEqual({value: undefined, done: true});
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8000/run_sse',
+        expect.objectContaining({
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            appName: 'testApp',
+            userId: 'testUser',
+            sessionId: 'testSession',
+            invocationId: 'inv-resume-2',
+            newMessage: {role: 'user', parts: [{text: 'Continue work'}]},
           }),
         }),
       );

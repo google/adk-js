@@ -34,6 +34,7 @@ import {
   createProgram,
   getMemoryServiceFromOptions,
   getSessionServiceFromOptions,
+  webOptions,
 } from '../../src/cli/cli.js';
 import {createAgent} from '../../src/cli/cli_create.js';
 import {runAgent} from '../../src/cli/cli_run.js';
@@ -512,6 +513,41 @@ describe('CLI Entrypoint', () => {
         './local_plugin.mjs#CustomPlugin',
         './third_plugin.mjs',
       ]);
+    });
+
+    it('forwards kebab-case --logo-text and --logo-image-url to AdkApiServer', async () => {
+      await parse([
+        'web',
+        '--logo-text',
+        'Custom ADK',
+        '--logo-image-url',
+        'https://example.com/logo.png',
+      ]);
+
+      const args = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+      expect(args).toMatchObject({
+        serveDebugUI: true,
+        logoText: 'Custom ADK',
+        logoImageUrl: 'https://example.com/logo.png',
+      });
+    });
+
+    it('attaches logo options via webOptions helper without exposing them on api_server', () => {
+      const customCmd = new Command('custom-web');
+      webOptions(customCmd);
+      expect(customCmd.options.map((opt) => opt.attributeName())).toEqual([
+        'logo_text',
+        'logo_image_url',
+      ]);
+
+      const apiServerCommand = program.commands.find(
+        (c) => c.name() === 'api_server',
+      );
+      const apiServerAttrs = apiServerCommand?.options.map((opt) =>
+        opt.attributeName(),
+      );
+      expect(apiServerAttrs).not.toContain('logo_text');
+      expect(apiServerAttrs).not.toContain('logo_image_url');
     });
   });
 
@@ -1822,6 +1858,91 @@ describe('CLI Entrypoint', () => {
         expect(storedResult.evalSetId).toBe('sample_set');
         expect(storedResult.evalCaseResults).toHaveLength(2);
         expect(storedResult.evalCaseResults[0].sessionDetails).toBeDefined();
+      } finally {
+        stdoutSpy.mockRestore();
+        fs.rmSync(tempDir, {recursive: true, force: true});
+      }
+    });
+
+    it('prints detailed per-invocation results after Eval Run Summary when --print_detailed_results is passed', async () => {
+      const tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-cli-eval-detailed-'),
+      );
+      const agentDir = path.join(tempDir, 'detailedEvalApp');
+      fs.mkdirSync(agentDir, {recursive: true});
+
+      const agentFile = path.join(agentDir, 'agent.js');
+      fs.writeFileSync(
+        agentFile,
+        [
+          `import {BaseAgent, createEvent} from '@google/adk';`,
+          `class DetailedEvalAgent extends BaseAgent {`,
+          `  constructor() { super({name: 'detailedEvalAgent'}); }`,
+          `  async *runAsyncImpl(ctx) {`,
+          `    const text = ctx.userContent?.parts?.[0]?.text ?? '';`,
+          `    yield createEvent({invocationId: ctx.invocationId, author: this.name, content: {role: 'model', parts: [{text: 'Echo: ' + text}]}});`,
+          `  }`,
+          `  async *runLiveImpl(ctx) { yield* this.runAsyncImpl(ctx); }`,
+          `}`,
+          `export const rootAgent = new DetailedEvalAgent();`,
+        ].join('\n'),
+        'utf-8',
+      );
+
+      const evalSetFile = path.join(tempDir, 'detailedSet.evalset.json');
+      fs.writeFileSync(
+        evalSetFile,
+        JSON.stringify([
+          {
+            name: 'detailedCase',
+            data: [
+              {
+                query: 'ping',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'Echo: ping',
+              },
+            ],
+          },
+        ]),
+        'utf-8',
+      );
+
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        await parse([
+          'eval',
+          agentDir,
+          evalSetFile,
+          '--print_detailed_results',
+        ]);
+
+        const output = stdoutChunks.join('');
+        const summaryIndex = output.indexOf('Eval Run Summary');
+        const separatorIndex = output.indexOf(
+          '********************************************************************\n',
+          summaryIndex,
+        );
+        const evalIdIndex = output.indexOf('Eval Id: detailedCase');
+        expect(summaryIndex).toBeGreaterThan(-1);
+        expect(separatorIndex).toBeGreaterThan(summaryIndex);
+        expect(evalIdIndex).toBeGreaterThan(separatorIndex);
+        expect(output).toContain('Overall Eval Status: PASSED');
+        expect(output).toContain('Invocation Details:');
+        expect(output).toContain('prompt:');
+        expect(output).toContain('actual_response:');
+        expect(output).toContain('Echo: ping');
       } finally {
         stdoutSpy.mockRestore();
         fs.rmSync(tempDir, {recursive: true, force: true});
@@ -3921,6 +4042,8 @@ describe('CLI Entrypoint', () => {
         'file_type',
         'host',
         'log_level',
+        'logo_image_url',
+        'logo_text',
         'memory_service_uri',
         'otel_to_cloud',
         'port',
@@ -3984,6 +4107,10 @@ describe('CLI Entrypoint', () => {
         'web-auth-token',
         '--allow_unauthenticated_api',
         '--reload_agents',
+        '--logo_text',
+        'ACME',
+        '--logo_image_url',
+        'https://example.com/logo.png',
       ]);
 
       expect(setupAdkLogger).toHaveBeenCalledWith(LogLevel.WARN);
@@ -4016,6 +4143,8 @@ describe('CLI Entrypoint', () => {
         allowUnauthenticated: true,
         reloadAgents: true,
         extraPlugins: ['@google/adk#LoggingPlugin'],
+        logoText: 'ACME',
+        logoImageUrl: 'https://example.com/logo.png',
       });
     });
 

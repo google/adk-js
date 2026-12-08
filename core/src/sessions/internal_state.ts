@@ -281,7 +281,7 @@ export function isCallerAllowedStateKey(key: string): boolean {
 export function assertCallerAllowedStateKeys(
   state: unknown,
   fieldName: string,
-): void {
+): asserts state is Record<string, unknown> {
   if (!isPlainObject(state)) {
     throw new InputValidationError(`${fieldName} must be a plain object.`);
   }

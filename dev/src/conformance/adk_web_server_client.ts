@@ -443,6 +443,28 @@ export class AdkWebServerClient implements AsyncDisposable {
   }
 
   /**
+   * Updates session state without running the agent.
+   */
+  async updateSession(params: {
+    appName: string;
+    userId: string;
+    sessionId: string;
+    stateDelta: Record<string, unknown>;
+  }): Promise<Session> {
+    const appName = encodePathSegment(params.appName, 'appName');
+    const userId = encodePathSegment(params.userId, 'userId');
+    const sessionId = encodePathSegment(params.sessionId, 'sessionId');
+    return this.requestJson<Session>(
+      `/apps/${appName}/users/${userId}/sessions/${sessionId}`,
+      {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({stateDelta: params.stateDelta}),
+      },
+    );
+  }
+
+  /**
    * Runs an agent over `POST /run_sse` and yields streamed {@link Event}
    * payloads.
    */
@@ -487,10 +509,17 @@ export class AdkWebServerClient implements AsyncDisposable {
               ? {streaming: request.streaming}
               : {}),
             ...(stateDelta !== undefined ? {stateDelta} : {}),
-            newMessage:
-              typeof request.newMessage === 'string'
-                ? createUserContent(request.newMessage)
-                : request.newMessage,
+            ...(request.invocationId !== undefined
+              ? {invocationId: request.invocationId}
+              : {}),
+            ...(request.newMessage !== undefined
+              ? {
+                  newMessage:
+                    typeof request.newMessage === 'string'
+                      ? createUserContent(request.newMessage)
+                      : request.newMessage,
+                }
+              : {}),
           }),
         },
         signal,

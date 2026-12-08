@@ -16,7 +16,7 @@ import {
   withoutInternalState,
 } from '@google/adk';
 import {runInNewContext} from 'node:vm';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, expectTypeOf, it, vi} from 'vitest';
 import {isDangerousPrototypeKey} from '../../src/sessions/internal_state.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -735,6 +735,13 @@ describe('internal_state', () => {
           'state',
         ),
       ).toThrow(InputValidationError);
+    });
+
+    it('narrows unknown state values to Record<string, unknown> on success', () => {
+      const candidate: unknown = {theme: 'dark'};
+      assertCallerAllowedStateKeys(candidate, 'stateDelta');
+      expectTypeOf(candidate).toEqualTypeOf<Record<string, unknown>>();
+      expect(candidate['theme']).toBe('dark');
     });
   });
 });

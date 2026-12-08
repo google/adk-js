@@ -27,7 +27,7 @@ import {
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 
 import {AdkApiServer} from '../../src/server/adk_api_server.js';
 import {
@@ -255,7 +255,7 @@ describe('AdkApiServer state boundary security', () => {
 
       const sendRaw = async (
         route: string,
-        method: 'POST' | 'PUT',
+        method: 'POST' | 'PUT' | 'PATCH',
         rawBody: string,
         contentType = 'application/json',
       ): Promise<globalThis.Response> =>
@@ -270,7 +270,7 @@ describe('AdkApiServer state boundary security', () => {
       for (const {label, rawJson} of DISALLOWED_RAW_JSON_FRAGMENTS) {
         const requests: Array<{
           endpoint: string;
-          method: 'POST' | 'PUT';
+          method: 'POST' | 'PUT' | 'PATCH';
           body: string;
           contentType?: string;
         }> = [
@@ -283,6 +283,16 @@ describe('AdkApiServer state boundary security', () => {
             endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-named',
             method: 'POST',
             body: `{"state":${rawJson}}`,
+          },
+          {
+            endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
+            method: 'PATCH',
+            body: `{"stateDelta":${rawJson}}`,
+          },
+          {
+            endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
+            method: 'PATCH',
+            body: `{"state_delta":${rawJson}}`,
           },
           {
             endpoint: '/run',
@@ -365,13 +375,23 @@ describe('AdkApiServer state boundary security', () => {
       // Non-plain-object state / stateDelta values must also return HTTP 400.
       const nonObjectRequests: Array<{
         endpoint: string;
-        method: 'POST' | 'PUT';
+        method: 'POST' | 'PUT' | 'PATCH';
         body: string;
       }> = [
         {
           endpoint: '/apps/tenantApp/users/tenantA/sessions',
           method: 'POST',
           body: '{"state":["bad"]}',
+        },
+        {
+          endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
+          method: 'PATCH',
+          body: '{"stateDelta":"bad"}',
+        },
+        {
+          endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
+          method: 'PATCH',
+          body: '{"state_delta":["bad"]}',
         },
         {
           endpoint: '/run',
@@ -487,6 +507,27 @@ describe('AdkApiServer state boundary security', () => {
       const sseBody = (await sseRes.json()) as {error: string};
       expect(sseBody.error).toContain('stateDelta');
       expect(fakeLlm.calls).toBe(0);
+
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+      try {
+        const patchRes = await fetch(
+          `${server.url}/apps/lookupApp/users/u1/sessions/nonexistent-session`,
+          {
+            method: 'PATCH',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({stateDelta: {'app:poison': 'pwn'}}),
+          },
+        );
+        expect(patchRes.status).toBe(400);
+        expect(patchRes.headers.get('content-type')).toContain(
+          'application/json',
+        );
+        const patchBody = (await patchRes.json()) as {error: string};
+        expect(patchBody.error).toContain('stateDelta');
+        expect(getSessionSpy).not.toHaveBeenCalled();
+      } finally {
+        getSessionSpy.mockRestore();
+      }
     });
 
     it('filters scoped, internal, and prototype-named keys in POST .../add_session', async () => {

@@ -250,6 +250,7 @@ export {
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
   normalizeEvalCase,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
   RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
   runEvals,

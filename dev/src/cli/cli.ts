@@ -34,6 +34,7 @@ import {
   LogLevel,
   logToTmpFolder,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
   runEvals,
   setLogLevel as setAdkCoreLogLevel,
   setupAdkLogger,
@@ -579,6 +580,11 @@ interface ServerCommandOptions {
   extra_plugins?: string[];
 }
 
+interface WebCommandOptions extends ServerCommandOptions {
+  logo_text?: string;
+  logo_image_url?: string;
+}
+
 /**
  * Splits the comma-separated --allowed_hosts value into a list, dropping
  * empty/whitespace-only entries. An unset or empty option yields undefined
@@ -806,6 +812,23 @@ export function adkServicesOptions(cmd: Command): Command {
     .addOption(ARTIFACT_SERVICE_URI_OPTION)
     .addOption(MEMORY_SERVICE_URI_OPTION);
 }
+const LOGO_TEXT_OPTION = new Option(
+  '--logo-text, --logo_text <string>',
+  'Optional. The text to display in the logo of the web UI.',
+);
+const LOGO_IMAGE_URL_OPTION = new Option(
+  '--logo-image-url, --logo_image_url <string>',
+  'Optional. The URL of the image to display in the logo of the web UI.',
+);
+
+/**
+ * Adds web UI options (`--logo-text`, `--logo-image-url`) to a command.
+ * @param cmd The command to configure.
+ * @returns The configured command.
+ */
+export function webOptions(cmd: Command): Command {
+  return cmd.addOption(LOGO_TEXT_OPTION).addOption(LOGO_IMAGE_URL_OPTION);
+}
 const EVAL_STORAGE_URI_OPTION = new Option(
   '--eval-storage-uri, --eval_storage_uri <string>',
   'Optional. The evals storage URI to store agent evals, supported URIs: gs://<bucket name>.',
@@ -965,6 +988,7 @@ export function createProgram(): Command {
     .addOption(ALLOWED_HOSTS_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
+  webOptions(webCommand);
   adkServicesOptions(webCommand)
     .addOption(EVAL_STORAGE_URI_OPTION)
     .addOption(OTEL_TO_CLOUD_OPTION)
@@ -980,7 +1004,7 @@ export function createProgram(): Command {
     .action(
       async (
         agentsDir: string,
-        options: ServerCommandOptions,
+        options: WebCommandOptions,
         command: Command,
       ) => {
         const logLevel = getLogLevelFromOptions(options, command);
@@ -1017,6 +1041,12 @@ export function createProgram(): Command {
             reloadAgents: getBoolean(options.reload_agents),
             ...(options.extra_plugins !== undefined
               ? {extraPlugins: options.extra_plugins}
+              : {}),
+            ...(options.logo_text !== undefined
+              ? {logoText: options.logo_text}
+              : {}),
+            ...(options.logo_image_url !== undefined
+              ? {logoImageUrl: options.logo_image_url}
               : {}),
           });
 
@@ -1358,6 +1388,14 @@ export function createProgram(): Command {
             process.stdout.write(
               `${evalSetFile}:\n  Tests passed: ${passFailCount[0]}\n  Tests failed: ${passFailCount[1]}\n`,
             );
+          }
+          if (getBoolean(options['print_detailed_results'])) {
+            for (const evalResult of evalResults) {
+              process.stdout.write(
+                '********************************************************************\n',
+              );
+              prettyPrintEvalResult(evalResult);
+            }
           }
         } catch (error) {
           logger.error('Error evaluating agent:', (error as Error).message);

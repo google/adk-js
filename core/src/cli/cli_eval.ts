@@ -36,6 +36,7 @@ import {
   EvalInvocation,
   EvalSessionInput,
   EvalSet,
+  EvalStatus,
   EvaluationItem,
   IntermediateAgentResponseItem,
   ToolUseItem,
@@ -44,6 +45,8 @@ import {
   isStrictlyInside,
   validatePathSegment,
 } from './utils/path_validation.js';
+export {prettyPrintEvalResult} from './utils/eval_pretty_print.js';
+export {EvalStatus};
 
 /**
  * Error message when evaluation dependencies are missing.
@@ -81,15 +84,6 @@ export const DEFAULT_CRITERIA: Record<string, number> = {
   [TOOL_TRAJECTORY_SCORE_KEY]: 1.0,
   [RESPONSE_MATCH_SCORE_KEY]: 0.8,
 };
-
-/**
- * Outcome status of an evaluation metric or case.
- */
-export enum EvalStatus {
-  PASSED = 1,
-  FAILED = 2,
-  NOT_EVALUATED = 3,
-}
 
 /**
  * An evaluation metric definition and its pass threshold.

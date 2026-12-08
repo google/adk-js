@@ -60,6 +60,7 @@ import {
   type SharedValueOptions,
   toA2aUserBuilder,
   type ToolRecording,
+  type UpdateSessionRequest,
   version,
 } from '@google/adk-devtools';
 import {readFileSync} from 'node:fs';
@@ -134,12 +135,22 @@ describe('@google/adk-devtools entry point', () => {
     const cachingSample: CachingAgentLoader | undefined = undefined;
     const handlerOptsSample: AgentChangeEventHandlerOptions | undefined =
       undefined;
-    const serverOptsSample: ServerOptions = {port: 0};
+    const serverOptsSample: ServerOptions = {
+      port: 0,
+      logoText: 'ADK',
+      logoImageUrl: 'https://example.com/logo.png',
+    };
+    const updateSessionSample: UpdateSessionRequest = {
+      stateDelta: {theme: 'dark'},
+    };
     expect(failureSample).toBeUndefined();
     expect(handleSample).toBeUndefined();
     expect(cachingSample).toBeUndefined();
     expect(handlerOptsSample).toBeUndefined();
     expect(serverOptsSample.port).toBe(0);
+    expect(serverOptsSample.logoText).toBe('ADK');
+    expect(serverOptsSample.logoImageUrl).toBe('https://example.com/logo.png');
+    expect(updateSessionSample.stateDelta).toEqual({theme: 'dark'});
   });
 
   it('re-exports server auth constants, helpers, and client/auth types', () => {
@@ -179,11 +190,16 @@ describe('@google/adk-devtools entry point', () => {
       backendUrl: 'http://localhost:8000',
       authToken: 'secret-token',
     };
-    const runReq: RunAgentRequest | undefined = undefined;
+    const runReq: RunAgentRequest = {
+      appName: 'demoApp',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      invocationId: 'inv-1',
+    };
     expect(idTokenOpts).toBeUndefined();
     expect(iapOpts).toBeUndefined();
     expect(clientConfig.authToken).toBe('secret-token');
-    expect(runReq).toBeUndefined();
+    expect(runReq.invocationId).toBe('inv-1');
   });
 
   it('exports AdkWebServerClient, AdkWebServerClientOptions, and ApiCreateSessionRequest without colliding with @google/adk', async () => {
