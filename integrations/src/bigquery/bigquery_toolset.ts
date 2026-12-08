@@ -34,6 +34,9 @@ import {
   listTableIdsParameters,
 } from './metadata_tool.js';
 import {
+  ANALYZE_CONTRIBUTION_DESCRIPTION,
+  analyzeContribution,
+  analyzeContributionParameters,
   executeSqlParameters,
   forecast,
   FORECAST_DESCRIPTION,
@@ -156,6 +159,14 @@ function createBigQueryTools(
       toolSettings,
     }),
     new BigQueryTool({
+      name: 'analyze_contribution',
+      description: ANALYZE_CONTRIBUTION_DESCRIPTION,
+      parameters: analyzeContributionParameters,
+      execute: analyzeContribution,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
       name: 'ask_data_insights',
       description: ASK_DATA_INSIGHTS_DESCRIPTION,
       parameters: askDataInsightsParameters,
@@ -168,15 +179,15 @@ function createBigQueryTools(
 
 /**
  * Toolset providing first-party BigQuery metadata, SQL execution, time-series
- * forecasting, and data insights tools: `get_dataset_info`, `get_table_info`,
- * `list_dataset_ids`, `list_table_ids`, `execute_sql`, `forecast`, and
- * `ask_data_insights`.
+ * forecasting, contribution analysis, and data insights tools:
+ * `get_dataset_info`, `get_table_info`, `list_dataset_ids`, `list_table_ids`,
+ * `execute_sql`, `forecast`, `analyze_contribution`, and `ask_data_insights`.
  *
  * In default read-only mode, `execute_sql` verifies that queries are SELECT
- * statements before running. Configure `toolConfig` with
- * `writeMode: WriteMode.PROTECTED` to allow session-scoped anonymous dataset
- * writes, or `writeMode: WriteMode.ALLOWED` to permit all DDL and DML write
- * queries.
+ * statements before running and `analyze_contribution` is disabled. Configure
+ * `toolConfig` with `writeMode: WriteMode.PROTECTED` to allow session-scoped
+ * anonymous dataset writes (and enable `analyze_contribution`), or
+ * `writeMode: WriteMode.ALLOWED` to permit all DDL and DML write queries.
  */
 export class BigQueryToolset extends BaseToolset {
   readonly [BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] = true;

@@ -238,6 +238,11 @@ export interface BigQueryDryRunResult {
     datasetId?: string;
     tableId?: string;
   };
+
+  /**
+   * Raw BigQuery job API representation returned by the dry-run job.
+   */
+  apiResponse?: Record<string, unknown>;
 }
 
 /**
@@ -256,7 +261,13 @@ export interface BigQuerySdkJob {
   id?: string;
   metadata?: {
     configuration?: {
+      dryRun?: boolean;
+      jobType?: string;
       query?: {
+        query?: string;
+        priority?: string;
+        useLegacySql?: boolean;
+        writeDisposition?: string;
         destinationTable?: {
           projectId?: string;
           datasetId?: string;
@@ -264,12 +275,20 @@ export interface BigQuerySdkJob {
         };
       };
     };
+    jobReference?: {
+      projectId?: string;
+      jobId?: string;
+      location?: string;
+    };
     statistics?: {
+      totalBytesProcessed?: string;
       sessionInfo?: {
         sessionId?: string;
       };
       query?: {
         statementType?: string;
+        totalBytesProcessed?: string;
+        totalBytesBilled?: string;
         ddlTargetTable?: {
           projectId?: string;
           datasetId?: string;
@@ -612,7 +631,7 @@ export class BigQueryClient {
 
   /**
    * Performs a dry run of a query to determine its statement type, session info,
-   * and destination table.
+   * destination table, and raw job API representation.
    */
   async dryRun(options: BigQueryQueryOptions): Promise<BigQueryDryRunResult> {
     const effectiveProjectId = resolveValidatedProjectId(
@@ -640,6 +659,7 @@ export class BigQueryClient {
     }
     const response = await sdk.createQueryJob(jobOptions);
     const job = response[0];
+    const apiResponse = response[1];
     const result: BigQueryDryRunResult = {
       statementType: job?.metadata?.statistics?.query?.statementType,
     };
@@ -652,6 +672,11 @@ export class BigQueryClient {
       job?.metadata?.statistics?.query?.ddlTargetTable;
     if (destinationTable !== undefined) {
       result.destinationTable = destinationTable;
+    }
+    const rawApiResponse =
+      apiResponse ?? (job?.metadata ? {...job.metadata} : undefined);
+    if (rawApiResponse !== undefined) {
+      result.apiResponse = rawApiResponse;
     }
     return result;
   }

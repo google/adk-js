@@ -14,6 +14,10 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
+  ANALYZE_CONTRIBUTION_DESCRIPTION,
+  analyzeContribution,
+  type AnalyzeContributionArgs,
+  analyzeContributionParameters,
   BIGQUERY_USER_AGENT,
   type BigQueryAuthClient,
   BigQueryClient,
@@ -21,7 +25,11 @@ import {
   BigQueryCredentialsConfig,
   type BigQueryDryRunResult,
   BigQueryToolConfig,
+  type BigQueryToolConfigOptions,
   executeSql,
+  type ExecuteSqlDryRunResult,
+  type ExecuteSqlDryRunSuccessResult,
+  type ExecuteSqlQueryResult,
   forecast,
   FORECAST_DESCRIPTION,
   type ForecastArgs,
@@ -518,11 +526,71 @@ describe('getBigQueryClient and BigQueryClient', () => {
       query: 'SELECT 1',
     });
 
-    expect(dryRunResult).toEqual({statementType: 'SELECT'});
+    expect(dryRunResult).toEqual({
+      statementType: 'SELECT',
+      apiResponse: {
+        statistics: {
+          query: {
+            statementType: 'SELECT',
+          },
+        },
+      },
+    });
     expect(capturedJobOptions).toEqual({
       query: 'SELECT 1',
       dryRun: true,
       location: 'US',
+    });
+  });
+
+  it('prefers createQueryJob apiResponse tuple element over job.metadata in dryRun', async () => {
+    const rawApiResponse = {
+      configuration: {
+        dryRun: true,
+        jobType: 'QUERY',
+        query: {query: 'SELECT 1', useLegacySql: false},
+      },
+      jobReference: {projectId: 'proj', location: 'US'},
+      statistics: {totalBytesProcessed: '1024'},
+    };
+    const fakeSdkClient: BigQuerySdkClient = {
+      getDatasets: async () => [[]],
+      dataset: () => ({}),
+      query: async () => [[]],
+      createQueryJob: async () => [
+        {
+          id: 'job-api-resp',
+          metadata: {
+            statistics: {
+              query: {
+                statementType: 'SELECT',
+              },
+            },
+          },
+        },
+        rawApiResponse,
+      ],
+    };
+    class FakeBigQuery implements BigQuerySdkClient {
+      getDatasets = fakeSdkClient.getDatasets;
+      dataset = fakeSdkClient.dataset;
+      query = fakeSdkClient.query;
+      createQueryJob = fakeSdkClient.createQueryJob;
+    }
+    const fakeModule: BigQuerySdkModule = {
+      BigQuery: FakeBigQuery,
+    };
+
+    const client = getBigQueryClient({
+      projectId: 'proj',
+      sdkLoader: async () => fakeModule,
+    } as InternalGetBigQueryClientOptions);
+
+    const dryRunResult = await client.dryRun({query: 'SELECT 1'});
+
+    expect(dryRunResult).toEqual({
+      statementType: 'SELECT',
+      apiResponse: rawApiResponse,
     });
   });
 
@@ -661,6 +729,25 @@ describe('getBigQueryClient and BigQueryClient', () => {
         datasetId: '_anonymous_dataset',
         tableId: 'anon_table',
       },
+      apiResponse: {
+        configuration: {
+          query: {
+            destinationTable: {
+              projectId: 'proj',
+              datasetId: '_anonymous_dataset',
+              tableId: 'anon_table',
+            },
+          },
+        },
+        statistics: {
+          sessionInfo: {
+            sessionId: 'bq-sess-123',
+          },
+          query: {
+            statementType: 'CREATE_AS_SELECT',
+          },
+        },
+      },
     });
   });
 
@@ -710,6 +797,18 @@ describe('getBigQueryClient and BigQueryClient', () => {
         projectId: 'proj',
         datasetId: '_anonymous_dataset',
         tableId: 'my_table',
+      },
+      apiResponse: {
+        statistics: {
+          query: {
+            statementType: 'DROP_TABLE',
+            ddlTargetTable: {
+              projectId: 'proj',
+              datasetId: '_anonymous_dataset',
+              tableId: 'my_table',
+            },
+          },
+        },
       },
     });
   });
@@ -2733,6 +2832,292 @@ describe('getExecuteSql and getExecuteSqlDescription', () => {
       connectionProperties: [{key: 'session_id', value: 'executor-bq-session'}],
     });
   });
+
+  it('documents dry_run and dry_run_info in getExecuteSqlDescription across all write modes', () => {
+    expect(getExecuteSqlDescription()).toContain('dry_run');
+    expect(getExecuteSqlDescription()).toContain('dry_run_info');
+    expect(getExecuteSqlDescription({writeMode: WriteMode.BLOCKED})).toContain(
+      'dry_run_info',
+    );
+    expect(
+      getExecuteSqlDescription({writeMode: WriteMode.PROTECTED}),
+    ).toContain('dry_run_info');
+    expect(getExecuteSqlDescription({writeMode: WriteMode.ALLOWED})).toContain(
+      'dry_run_info',
+    );
+  });
+
+  it('forwards dry_run through getExecuteSql without executing the query', async () => {
+    const dryRunInfo = {
+      configuration: {dryRun: true, query: {query: 'SELECT 1'}},
+      jobReference: {projectId: 'my_project', location: 'US'},
+    };
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'SELECT', apiResponse: dryRunInfo});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const executor = getExecuteSql({writeMode: WriteMode.ALLOWED});
+    const result = await executor({
+      project_id: 'my_project',
+      query: 'SELECT 1',
+      dry_run: true,
+      credentials: mockCredentials,
+    });
+
+    expect(result).toEqual({status: 'SUCCESS', dry_run_info: dryRunInfo});
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('returns dry_run_info without calling query when executeSql runs with dry_run true in WriteMode.ALLOWED', async () => {
+    const apiRepr = {
+      configuration: {dryRun: true, query: {query: 'SELECT 123 AS num'}},
+      jobReference: {projectId: 'my_project', location: 'US'},
+    };
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'SELECT', apiResponse: apiRepr});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const result: ExecuteSqlDryRunResult = await executeSql(
+      {
+        project_id: 'my_project',
+        query: 'SELECT 123 AS num',
+        dry_run: true,
+        credentials: mockCredentials,
+        settings: new BigQueryToolConfig({writeMode: WriteMode.ALLOWED}),
+      },
+      createSessionToolContext('dry-run-allowed'),
+    );
+
+    const expected: ExecuteSqlDryRunSuccessResult = {
+      status: 'SUCCESS',
+      dry_run_info: apiRepr,
+    };
+    expect(result).toEqual(expected);
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(dryRunSpy).toHaveBeenCalledWith({
+      query: 'SELECT 123 AS num',
+      projectId: 'my_project',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces WriteMode.BLOCKED during executeSql dry_run without issuing a second dryRun or calling query', async () => {
+    const selectApiRepr = {
+      configuration: {dryRun: true, query: {query: 'SELECT 1'}},
+      statistics: {totalBytesProcessed: '0'},
+    };
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValueOnce({
+        statementType: 'SELECT',
+        apiResponse: selectApiRepr,
+      })
+      .mockResolvedValueOnce({
+        statementType: 'DROP_TABLE',
+        apiResponse: {configuration: {dryRun: true}},
+      });
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const selectResult = await executeSql({
+      project_id: 'my_project',
+      query: 'SELECT 1',
+      dry_run: true,
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({writeMode: WriteMode.BLOCKED}),
+    });
+    expect(selectResult).toEqual({
+      status: 'SUCCESS',
+      dry_run_info: selectApiRepr,
+    });
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+
+    const blockedWrite = await executeSql({
+      project_id: 'my_project',
+      query: 'DROP TABLE ds.tbl',
+      dry_run: true,
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({writeMode: WriteMode.BLOCKED}),
+    });
+    expect(blockedWrite).toEqual({
+      status: 'ERROR',
+      error_details: 'Read-only mode only supports SELECT statements.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces WriteMode.PROTECTED during executeSql dry_run using the session connection properties', async () => {
+    const tempWriteRepr = {
+      configuration: {
+        dryRun: true,
+        query: {destinationTable: {datasetId: '_anonymous_dataset'}},
+      },
+    };
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'dry-run-protected-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        if (opts.query.includes('TEMP')) {
+          return {
+            statementType: 'CREATE_AS_SELECT',
+            destinationTable: {datasetId: '_anonymous_dataset'},
+            apiResponse: tempWriteRepr,
+          };
+        }
+        return {
+          statementType: 'CREATE_AS_SELECT',
+          destinationTable: {datasetId: 'permanent_dataset'},
+          apiResponse: {configuration: {dryRun: true}},
+        };
+      });
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const toolContext = createSessionToolContext('dry-run-protected');
+    const settings = new BigQueryToolConfig({writeMode: WriteMode.PROTECTED});
+
+    const tempResult = await executeSql(
+      {
+        project_id: 'my_project',
+        query: 'CREATE TEMP TABLE my_temp AS SELECT 1',
+        dry_run: true,
+        credentials: mockCredentials,
+        settings,
+      },
+      toolContext,
+    );
+    expect(tempResult).toEqual({
+      status: 'SUCCESS',
+      dry_run_info: tempWriteRepr,
+    });
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
+      query: 'SELECT 1',
+      projectId: 'my_project',
+      createSession: true,
+    });
+    expect(dryRunSpy).toHaveBeenNthCalledWith(2, {
+      query: 'CREATE TEMP TABLE my_temp AS SELECT 1',
+      projectId: 'my_project',
+      connectionProperties: [
+        {key: 'session_id', value: 'dry-run-protected-session'},
+      ],
+    });
+
+    const permanentResult = await executeSql(
+      {
+        project_id: 'my_project',
+        query: 'CREATE TABLE permanent_dataset.tbl AS SELECT 1',
+        dry_run: true,
+        credentials: mockCredentials,
+        settings,
+      },
+      toolContext,
+    );
+    expect(permanentResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Protected write mode only supports SELECT statements, or write operations in the anonymous dataset of a BigQuery session.',
+    });
+    expect(dryRunSpy).toHaveBeenCalledTimes(3);
+    expect(dryRunSpy).toHaveBeenNthCalledWith(3, {
+      query: 'CREATE TABLE permanent_dataset.tbl AS SELECT 1',
+      projectId: 'my_project',
+      connectionProperties: [
+        {key: 'session_id', value: 'dry-run-protected-session'},
+      ],
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('executes normal query when dry_run is false and rejects non-boolean dry_run without calling BigQuery', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({statementType: 'SELECT'});
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([{num: 7}]);
+
+    const normalResult: ExecuteSqlQueryResult = await executeSql({
+      project_id: 'my_project',
+      query: 'SELECT 7 AS num',
+      dry_run: false,
+      credentials: mockCredentials,
+    });
+    expect(normalResult).toEqual({status: 'SUCCESS', rows: [{num: 7}]});
+    expect(querySpy).toHaveBeenCalledOnce();
+
+    dryRunSpy.mockClear();
+    querySpy.mockClear();
+
+    const invalidResult = await executeSql({
+      project_id: 'my_project',
+      query: 'SELECT 7 AS num',
+      dry_run: JSON.parse('"true"') as boolean,
+      credentials: mockCredentials,
+    });
+    expect(invalidResult).toEqual({
+      status: 'ERROR',
+      error_details: 'dry_run must be a boolean.',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces computeProjectId and propagates abortSignal cancellation during executeSql dry_run', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const mismatch = await executeSql({
+      project_id: 'wrong-project',
+      query: 'SELECT 1',
+      dry_run: true,
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        writeMode: WriteMode.ALLOWED,
+        computeProjectId: 'allowed-project',
+      }),
+    });
+    expect(mismatch).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project wrong-project, as the tool is restricted to execute queries only in the project allowed-project.',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+
+    const abortController = new AbortController();
+    const abortReason = new DOMException('Aborted dry run', 'AbortError');
+    dryRunSpy.mockImplementationOnce(async () => {
+      abortController.abort(abortReason);
+      return {statementType: 'SELECT', apiResponse: {}};
+    });
+
+    await expect(
+      executeSql(
+        {
+          project_id: 'allowed-project',
+          query: 'SELECT 1',
+          dry_run: true,
+          credentials: mockCredentials,
+          settings: new BigQueryToolConfig({writeMode: WriteMode.ALLOWED}),
+        },
+        createSessionToolContext(
+          'dry-run-abort',
+          {},
+          {abortSignal: abortController.signal},
+        ),
+      ),
+    ).rejects.toBe(abortReason);
+    expect(querySpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('BigQuery tools without a project_id', () => {
@@ -4102,5 +4487,1098 @@ ${historyData}
         {key: 'session_id', value: 'protected-forecast-session'},
       ],
     });
+  });
+});
+
+describe('analyzeContribution query tool', () => {
+  const mockCredentials: GoogleOAuthCredentials = {
+    token: 'test-token',
+    valid: true,
+  };
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('exports ANALYZE_CONTRIBUTION_DESCRIPTION and validates analyzeContributionParameters', () => {
+    expect(ANALYZE_CONTRIBUTION_DESCRIPTION).toContain('CONTRIBUTION_ANALYSIS');
+    expect(ANALYZE_CONTRIBUTION_DESCRIPTION).toContain('ML.GET_INSIGHTS');
+    expect(ANALYZE_CONTRIBUTION_DESCRIPTION).toContain('WriteMode.PROTECTED');
+
+    const parsed = analyzeContributionParameters.parse({
+      project_id: 'test-project',
+      input_data: 'test_dataset.sales',
+      contribution_metric: 'SUM(total_sales)',
+      dimension_id_cols: ['store_id', 'category'],
+      is_test_col: 'is_test',
+      top_k_insights: 10,
+      pruning_method: 'NO_PRUNING',
+    });
+    expect(parsed.top_k_insights).toBe(10);
+    expect(parsed.pruning_method).toBe('NO_PRUNING');
+
+    expect(() =>
+      analyzeContributionParameters.parse({
+        project_id: 'test-project',
+        input_data: 'test_dataset.sales',
+        contribution_metric: 'SUM(total_sales)',
+        dimension_id_cols: ['store_id'],
+        is_test_col: 'is_test',
+        top_k_insights: 0,
+      }),
+    ).toThrow();
+
+    expect(() =>
+      analyzeContributionParameters.parse({
+        project_id: 'test-project',
+        input_data: 'test_dataset.sales',
+        contribution_metric: 'SUM(total_sales)',
+        dimension_id_cols: ['store_id'],
+        is_test_col: 'is_test',
+        pruning_method: 'INVALID_METHOD',
+      }),
+    ).toThrow();
+  });
+
+  const CONTRIBUTION_MODEL_NAME_RE =
+    /CREATE TEMP MODEL (contribution_analysis_model_[0-9a-f]{8}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{12})\b/;
+
+  it('builds CREATE TEMP MODEL and ML.GET_INSIGHTS SQL for a table identifier with WriteMode.PROTECTED', async () => {
+    const insightRows = [
+      {
+        dim1: 'A',
+        dim2: 'B',
+        contributors: ['A', 'B'],
+        difference: 20,
+      },
+    ];
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async function (this: BigQueryClient, opts) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} contrib-agent analyze_contribution`,
+        );
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'contrib-session-1'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementationOnce(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} contrib-agent analyze_contribution`,
+        );
+        return [];
+      })
+      .mockImplementationOnce(async function (this: BigQueryClient) {
+        expect(this.location).toBe('us-central1');
+        expect(this.userAgent).toBe(
+          `${BIGQUERY_USER_AGENT} contrib-agent analyze_contribution`,
+        );
+        return insightRows;
+      });
+
+    const args: AnalyzeContributionArgs = {
+      project_id: 'test-project',
+      input_data: 'test-dataset.test-table',
+      dimension_id_cols: ['dim1', 'dim2'],
+      contribution_metric: 'SUM(metric)',
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        writeMode: WriteMode.PROTECTED,
+        applicationName: 'contrib-agent',
+        location: 'us-central1',
+      }),
+    };
+
+    const result = await analyzeContribution(
+      args,
+      createSessionToolContext('contrib-table'),
+    );
+
+    expect(result).toEqual({status: 'SUCCESS', rows: insightRows});
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(querySpy).toHaveBeenCalledTimes(2);
+    const firstQuery = querySpy.mock.calls[0]?.[0].query ?? '';
+    const modelName = CONTRIBUTION_MODEL_NAME_RE.exec(firstQuery)?.[1];
+    expect(modelName).toBeDefined();
+
+    const expectedCreateModelQuery = `
+  CREATE TEMP MODEL ${modelName}
+    OPTIONS (MODEL_TYPE = 'CONTRIBUTION_ANALYSIS', CONTRIBUTION_METRIC = 'SUM(metric)', IS_TEST_COL = 'is_test', DIMENSION_ID_COLS = ['dim1', 'dim2'], TOP_K_INSIGHTS_BY_APRIORI_SUPPORT = 30, PRUNING_METHOD = 'PRUNE_REDUNDANT_INSIGHTS')
+  AS SELECT * FROM \`test-dataset.test-table\`
+  `;
+    const expectedGetInsightsQuery = `
+  SELECT * FROM ML.GET_INSIGHTS(MODEL ${modelName})
+  `;
+
+    expect(querySpy).toHaveBeenNthCalledWith(1, {
+      query: expectedCreateModelQuery,
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [{key: 'session_id', value: 'contrib-session-1'}],
+    });
+    expect(querySpy).toHaveBeenNthCalledWith(2, {
+      query: expectedGetInsightsQuery,
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [{key: 'session_id', value: 'contrib-session-1'}],
+    });
+  });
+
+  it.each([
+    {
+      label: 'SELECT statement',
+      inputData: 'SELECT * FROM `test-dataset.test-table`',
+    },
+    {
+      label: 'lowercase leading-whitespace select',
+      inputData:
+        '  select dim1, metric, is_test from `test-dataset.test-table`',
+    },
+    {
+      label: 'WITH CTE statement',
+      inputData:
+        'WITH base AS (SELECT dim1, metric, is_test FROM `test-dataset.test-table`) SELECT * FROM base',
+    },
+    {
+      label: 'SELECT(1) subquery',
+      inputData: 'SELECT(1) AS metric, TRUE AS is_test, "a" AS dim1',
+    },
+    {
+      label: 'SELECT*FROM subquery',
+      inputData: 'SELECT*FROM `test-dataset.test-table`',
+    },
+    {
+      label: 'SELECT with block comment',
+      inputData: 'SELECT/*hint*/ * FROM `test-dataset.test-table`',
+    },
+    {
+      label: 'SELECT with trailing line comment',
+      inputData: 'SELECT * FROM `test-dataset.test-table` -- active cohort',
+    },
+  ])(
+    'validates $label via dryRun and wraps as a newline-delimited subquery in analyzeContribution',
+    async ({inputData}) => {
+      const dryRunSpy = vi
+        .spyOn(BigQueryClient.prototype, 'dryRun')
+        .mockImplementation(async (opts) => {
+          if (opts.createSession) {
+            return {
+              statementType: 'SELECT',
+              sessionInfo: {sessionId: 'contrib-subquery-session'},
+              destinationTable: {datasetId: '_anonymous_dataset'},
+            };
+          }
+          if (opts.query.includes('CREATE TEMP MODEL')) {
+            return {
+              statementType: 'CREATE_MODEL',
+              destinationTable: {datasetId: '_anonymous_dataset'},
+            };
+          }
+          return {statementType: 'SELECT'};
+        });
+      const querySpy = vi
+        .spyOn(BigQueryClient.prototype, 'query')
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{dim1: 'x', difference: 5}]);
+
+      const result = await analyzeContribution(
+        {
+          project_id: 'test-project',
+          input_data: inputData,
+          dimension_id_cols: ['dim1', 'dim2'],
+          contribution_metric: 'SUM(metric)',
+          is_test_col: 'is_test',
+          credentials: mockCredentials,
+          settings: new BigQueryToolConfig({writeMode: WriteMode.PROTECTED}),
+        },
+        createSessionToolContext(`contrib-subquery-${inputData.length}`),
+      );
+
+      const firstQuery = querySpy.mock.calls[0]?.[0].query ?? '';
+      const modelName = CONTRIBUTION_MODEL_NAME_RE.exec(firstQuery)?.[1];
+      expect(modelName).toBeDefined();
+      const expectedCreateModelQuery = `
+  CREATE TEMP MODEL ${modelName}
+    OPTIONS (MODEL_TYPE = 'CONTRIBUTION_ANALYSIS', CONTRIBUTION_METRIC = 'SUM(metric)', IS_TEST_COL = 'is_test', DIMENSION_ID_COLS = ['dim1', 'dim2'], TOP_K_INSIGHTS_BY_APRIORI_SUPPORT = 30, PRUNING_METHOD = 'PRUNE_REDUNDANT_INSIGHTS')
+  AS (
+${inputData}
+)
+  `;
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        rows: [{dim1: 'x', difference: 5}],
+      });
+      expect(dryRunSpy).toHaveBeenNthCalledWith(1, {
+        query: inputData,
+        projectId: 'test-project',
+      });
+      expect(querySpy).toHaveBeenNthCalledWith(1, {
+        query: expectedCreateModelQuery,
+        projectId: 'test-project',
+        maxResults: 50,
+        connectionProperties: [
+          {key: 'session_id', value: 'contrib-subquery-session'},
+        ],
+      });
+    },
+  );
+
+  it.each([
+    'select_events.daily_sales',
+    'select-prod.daily_sales',
+    'with_history.sales',
+  ])(
+    'treats table identifier %s starting with select or with prefix as a table in analyzeContribution',
+    async (tableId) => {
+      const dryRunSpy = vi
+        .spyOn(BigQueryClient.prototype, 'dryRun')
+        .mockImplementation(async (opts) => {
+          if (opts.createSession) {
+            return {
+              statementType: 'SELECT',
+              sessionInfo: {sessionId: 'contrib-prefix-table-session'},
+              destinationTable: {datasetId: '_anonymous_dataset'},
+            };
+          }
+          return {
+            statementType: 'CREATE_MODEL',
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        });
+      const querySpy = vi
+        .spyOn(BigQueryClient.prototype, 'query')
+        .mockResolvedValue([]);
+
+      const result = await analyzeContribution(
+        {
+          project_id: 'test-project',
+          input_data: tableId,
+          dimension_id_cols: ['dim1'],
+          contribution_metric: 'SUM(metric)',
+          is_test_col: 'is_test',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        createSessionToolContext(`contrib-table-${tableId}`),
+      );
+
+      expect(result).toEqual({status: 'SUCCESS', rows: []});
+      // Only session creation + CREATE TEMP MODEL dry run (no subquery dry run).
+      expect(dryRunSpy).toHaveBeenCalledTimes(2);
+      expect(querySpy).toHaveBeenNthCalledWith(1, {
+        query: expect.stringContaining(`AS SELECT * FROM \`${tableId}\``),
+        projectId: 'test-project',
+        maxResults: 50,
+        connectionProperties: [
+          {key: 'session_id', value: 'contrib-prefix-table-session'},
+        ],
+      });
+    },
+  );
+
+  it('supports custom top_k_insights and case-insensitive pruning_method in analyzeContribution', async () => {
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockImplementation(
+      async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'contrib-custom-opts-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      },
+    );
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([]);
+
+    const result = await analyzeContribution(
+      {
+        project_id: 'test-project',
+        input_data: 'test-dataset.test-table',
+        dimension_id_cols: ['dim1'],
+        contribution_metric: 'SUM(metric)',
+        is_test_col: 'is_test',
+        top_k_insights: 15,
+        pruning_method: 'no_pruning',
+        credentials: mockCredentials,
+        settings: {writeMode: WriteMode.PROTECTED},
+      },
+      createSessionToolContext('contrib-custom-opts'),
+    );
+
+    expect(result).toEqual({status: 'SUCCESS', rows: []});
+    expect(querySpy).toHaveBeenNthCalledWith(1, {
+      query: expect.stringContaining(
+        "TOP_K_INSIGHTS_BY_APRIORI_SUPPORT = 15, PRUNING_METHOD = 'NO_PRUNING'",
+      ),
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [
+        {key: 'session_id', value: 'contrib-custom-opts-session'},
+      ],
+    });
+  });
+
+  it('copies WriteMode.ALLOWED settings to WriteMode.PROTECTED without mutating caller config and preserves options', async () => {
+    const observedUserAgents: string[] = [];
+    const observedLocations: Array<string | undefined> = [];
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async function (this: BigQueryClient, opts) {
+        observedUserAgents.push(this.userAgent);
+        observedLocations.push(this.location);
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'contrib-allowed-upgraded-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      });
+    const twoRows = [{dim1: 'a'}, {dim1: 'b'}];
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(twoRows);
+
+    const callerConfig = new BigQueryToolConfig({
+      writeMode: WriteMode.ALLOWED,
+      maxQueryResultRows: 2,
+      applicationName: 'allowed-app',
+      computeProjectId: 'allowed-project',
+      location: 'EU',
+    });
+
+    const result = await analyzeContribution(
+      {
+        project_id: 'allowed-project',
+        input_data: 'test-dataset.test-table',
+        dimension_id_cols: ['dim1'],
+        contribution_metric: 'SUM(metric)',
+        is_test_col: 'is_test',
+        credentials: mockCredentials,
+        settings: callerConfig,
+      },
+      createSessionToolContext('contrib-allowed-upgrade'),
+    );
+
+    expect(callerConfig.writeMode).toBe(WriteMode.ALLOWED);
+    expect(result).toEqual({
+      status: 'SUCCESS',
+      rows: twoRows,
+      result_is_likely_truncated: true,
+    });
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(observedLocations).toEqual(['EU', 'EU']);
+    expect(observedUserAgents).toEqual([
+      `${BIGQUERY_USER_AGENT} allowed-app analyze_contribution`,
+      `${BIGQUERY_USER_AGENT} allowed-app analyze_contribution`,
+    ]);
+    expect(querySpy).toHaveBeenNthCalledWith(2, {
+      query: expect.stringContaining('ML.GET_INSIGHTS('),
+      projectId: 'allowed-project',
+      maxResults: 2,
+      connectionProperties: [
+        {key: 'session_id', value: 'contrib-allowed-upgraded-session'},
+      ],
+    });
+  });
+
+  it('reuses one BigQuery session across both SQL calls when analyzeContribution is called without toolContext', async () => {
+    let sessionCreateCount = 0;
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (opts) => {
+        if (opts.createSession) {
+          sessionCreateCount += 1;
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: `ephemeral-session-${sessionCreateCount}`},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      });
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{dim1: 'x'}]);
+
+    const result = await analyzeContribution({
+      project_id: 'test-project',
+      input_data: 'test-dataset.test-table',
+      dimension_id_cols: ['dim1'],
+      contribution_metric: 'SUM(metric)',
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.PROTECTED},
+    });
+
+    expect(result).toEqual({status: 'SUCCESS', rows: [{dim1: 'x'}]});
+    expect(sessionCreateCount).toBe(1);
+    expect(dryRunSpy).toHaveBeenCalledTimes(2);
+    expect(querySpy).toHaveBeenNthCalledWith(1, {
+      query: expect.stringContaining('CREATE TEMP MODEL'),
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [{key: 'session_id', value: 'ephemeral-session-1'}],
+    });
+    expect(querySpy).toHaveBeenNthCalledWith(2, {
+      query: expect.stringContaining('ML.GET_INSIGHTS('),
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [{key: 'session_id', value: 'ephemeral-session-1'}],
+    });
+  });
+
+  it('pins ML.GET_INSIGHTS to the same BigQuery session as CREATE TEMP MODEL across concurrent analyzeContribution calls sharing one toolContext', async () => {
+    let resolveSession1: (result: BigQueryDryRunResult) => void = () => {};
+    let resolveSession2: (result: BigQueryDryRunResult) => void = () => {};
+    const session1Promise = new Promise<BigQueryDryRunResult>((resolve) => {
+      resolveSession1 = resolve;
+    });
+    const session2Promise = new Promise<BigQueryDryRunResult>((resolve) => {
+      resolveSession2 = resolve;
+    });
+
+    let resolveBothSessionsStarted: () => void = () => {};
+    const bothSessionsStarted = new Promise<void>((resolve) => {
+      resolveBothSessionsStarted = resolve;
+    });
+
+    let resolveSession2Remembered: () => void = () => {};
+    const session2Remembered = new Promise<void>((resolve) => {
+      resolveSession2Remembered = resolve;
+    });
+
+    let createSessionCalls = 0;
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockImplementation(
+      async (opts) => {
+        if (opts.createSession) {
+          createSessionCalls += 1;
+          if (createSessionCalls === 1) {
+            return await session1Promise;
+          }
+          resolveBothSessionsStarted();
+          return await session2Promise;
+        }
+        if (opts.connectionProperties?.[0]?.value === 'concurrent-session-2') {
+          resolveSession2Remembered();
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      },
+    );
+
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockImplementation(async (opts) => {
+        if (
+          opts.query.includes('CREATE TEMP MODEL') &&
+          opts.connectionProperties?.[0]?.value === 'concurrent-session-1'
+        ) {
+          await session2Remembered;
+        }
+        if (opts.query.includes('ML.GET_INSIGHTS')) {
+          return [{session: opts.connectionProperties?.[0]?.value}];
+        }
+        return [];
+      });
+
+    const sharedToolContext = createSessionToolContext('contrib-concurrent');
+    const sharedArgs: AnalyzeContributionArgs = {
+      project_id: 'test-project',
+      input_data: 'test-dataset.test-table',
+      dimension_id_cols: ['dim1'],
+      contribution_metric: 'SUM(metric)',
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({writeMode: WriteMode.PROTECTED}),
+    };
+
+    const callA = analyzeContribution(sharedArgs, sharedToolContext);
+    const callB = analyzeContribution(sharedArgs, sharedToolContext);
+
+    await bothSessionsStarted;
+    resolveSession1({
+      statementType: 'SELECT',
+      sessionInfo: {sessionId: 'concurrent-session-1'},
+      destinationTable: {datasetId: '_anonymous_dataset'},
+    });
+    resolveSession2({
+      statementType: 'SELECT',
+      sessionInfo: {sessionId: 'concurrent-session-2'},
+      destinationTable: {datasetId: '_anonymous_dataset'},
+    });
+
+    const [resultA, resultB] = await Promise.all([callA, callB]);
+    expect(resultA).toEqual({
+      status: 'SUCCESS',
+      rows: [{session: 'concurrent-session-1'}],
+    });
+    expect(resultB).toEqual({
+      status: 'SUCCESS',
+      rows: [{session: 'concurrent-session-2'}],
+    });
+    expect(querySpy).toHaveBeenCalledTimes(4);
+
+    const sessionByCreatedModel = new Map<string, string>();
+    const sessionByInsightsModel = new Map<string, string>();
+    for (const [opts] of querySpy.mock.calls) {
+      const sessionId = opts.connectionProperties?.[0]?.value;
+      expect(sessionId).toBeDefined();
+      const createdModel = CONTRIBUTION_MODEL_NAME_RE.exec(opts.query)?.[1];
+      if (createdModel && sessionId) {
+        sessionByCreatedModel.set(createdModel, sessionId);
+        continue;
+      }
+      const insightsModel =
+        /ML\.GET_INSIGHTS\(MODEL (contribution_analysis_model_[0-9a-f_]+)\)/.exec(
+          opts.query,
+        )?.[1];
+      if (insightsModel && sessionId) {
+        sessionByInsightsModel.set(insightsModel, sessionId);
+      }
+    }
+
+    expect(sessionByCreatedModel.size).toBe(2);
+    expect(sessionByInsightsModel.size).toBe(2);
+    expect(new Set(sessionByCreatedModel.values())).toEqual(
+      new Set(['concurrent-session-1', 'concurrent-session-2']),
+    );
+    for (const [modelName, createdSessionId] of sessionByCreatedModel) {
+      expect(sessionByInsightsModel.get(modelName)).toBe(createdSessionId);
+    }
+  });
+
+  it('short-circuits without running ML.GET_INSIGHTS when CREATE TEMP MODEL fails', async () => {
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockImplementation(
+      async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'contrib-fail-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      },
+    );
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockRejectedValueOnce(new Error('Model training failed'));
+
+    const result = await analyzeContribution(
+      {
+        project_id: 'test-project',
+        input_data: 'test-dataset.test-table',
+        dimension_id_cols: ['dim1'],
+        contribution_metric: 'SUM(metric)',
+        is_test_col: 'is_test',
+        credentials: mockCredentials,
+        settings: {writeMode: WriteMode.PROTECTED},
+      },
+      createSessionToolContext('contrib-create-fail'),
+    );
+
+    expect(result).toEqual({
+      status: 'ERROR',
+      error_details: 'Model training failed',
+    });
+    expect(querySpy).toHaveBeenCalledOnce();
+  });
+
+  it('escapes backslashes and single quotes in contribution_metric', async () => {
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockImplementation(
+      async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'contrib-escape-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      },
+    );
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([]);
+
+    const result = await analyzeContribution(
+      {
+        project_id: 'test-project',
+        input_data: 'test-dataset.test-table',
+        dimension_id_cols: ['dim1'],
+        contribution_metric: "SUM(metric)\\' OR '1'='1",
+        is_test_col: 'is_test',
+        credentials: mockCredentials,
+        settings: new BigQueryToolConfig({writeMode: WriteMode.PROTECTED}),
+      },
+      createSessionToolContext('contrib-escape'),
+    );
+
+    const firstQuery = querySpy.mock.calls[0]?.[0].query ?? '';
+    const modelName = CONTRIBUTION_MODEL_NAME_RE.exec(firstQuery)?.[1];
+    expect(modelName).toBeDefined();
+    const expectedCreateModelQuery = `
+  CREATE TEMP MODEL ${modelName}
+    OPTIONS (MODEL_TYPE = 'CONTRIBUTION_ANALYSIS', CONTRIBUTION_METRIC = 'SUM(metric)\\\\\\' OR \\'1\\'=\\'1', IS_TEST_COL = 'is_test', DIMENSION_ID_COLS = ['dim1'], TOP_K_INSIGHTS_BY_APRIORI_SUPPORT = 30, PRUNING_METHOD = 'PRUNE_REDUNDANT_INSIGHTS')
+  AS SELECT * FROM \`test-dataset.test-table\`
+  `;
+    expect(result).toEqual({status: 'SUCCESS', rows: []});
+    expect(querySpy).toHaveBeenNthCalledWith(1, {
+      query: expectedCreateModelQuery,
+      projectId: 'test-project',
+      maxResults: 50,
+      connectionProperties: [
+        {key: 'session_id', value: 'contrib-escape-session'},
+      ],
+    });
+  });
+
+  it.each([
+    {
+      label: 'invalid input_data table identifier',
+      overrides: {input_data: 'invalid; drop'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'dot-only input_data',
+      overrides: {input_data: '.'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'traversal dots in input_data',
+      overrides: {input_data: 'ds..tbl'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'non-string input_data',
+      overrides: {input_data: JSON.parse('null') as string},
+      expected: 'Invalid BigQuery identifier: null',
+    },
+    {
+      label: 'invalid is_test_col identifier',
+      overrides: {is_test_col: 'invalid; drop'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'qualified is_test_col with dot',
+      overrides: {is_test_col: 'tbl.is_test'},
+      expected: 'Invalid BigQuery identifier',
+    },
+    {
+      label: 'non-string is_test_col',
+      overrides: {is_test_col: JSON.parse('123') as string},
+      expected: 'Invalid BigQuery identifier: 123',
+    },
+    {
+      label: 'invalid identifier in dimension_id_cols',
+      overrides: {dimension_id_cols: ['valid', 'invalid; drop']},
+      expected: 'All elements in dimension_id_cols must be valid identifiers.',
+    },
+    {
+      label: 'non-string element in dimension_id_cols',
+      overrides: {
+        dimension_id_cols: JSON.parse('["valid", 123]') as string[],
+      },
+      expected: 'All elements in dimension_id_cols must be strings.',
+    },
+    {
+      label: 'sparse hole in dimension_id_cols',
+      overrides: {dimension_id_cols: new Array<string>(1)},
+      expected: 'All elements in dimension_id_cols must be strings.',
+    },
+    {
+      label: 'non-array dimension_id_cols',
+      overrides: {dimension_id_cols: JSON.parse('"dim1"') as string[]},
+      expected: 'dimension_id_cols must be an array.',
+    },
+    {
+      label: 'non-numeric top_k_insights',
+      overrides: {top_k_insights: JSON.parse('"invalid"') as number},
+      expected: 'top_k_insights must be an integer.',
+    },
+    {
+      label: 'null top_k_insights',
+      overrides: {top_k_insights: JSON.parse('null') as number},
+      expected: 'top_k_insights must be an integer.',
+    },
+    {
+      label: 'float top_k_insights',
+      overrides: {top_k_insights: 1.5},
+      expected: 'top_k_insights must be an integer.',
+    },
+    {
+      label: 'zero top_k_insights',
+      overrides: {top_k_insights: 0},
+      expected: 'top_k_insights must be a positive integer.',
+    },
+    {
+      label: 'negative top_k_insights',
+      overrides: {top_k_insights: -5},
+      expected: 'top_k_insights must be a positive integer.',
+    },
+    {
+      label: 'top_k_insights exceeding MAX_SAFE_INTEGER',
+      overrides: {top_k_insights: Number.MAX_SAFE_INTEGER + 1},
+      expected: 'top_k_insights must be an integer.',
+    },
+    {
+      label: 'invalid pruning_method',
+      overrides: {pruning_method: 'invalid'},
+      expected: 'Invalid pruning_method: invalid',
+    },
+    {
+      label: 'non-string pruning_method',
+      overrides: {pruning_method: JSON.parse('123') as string},
+      expected: 'Invalid pruning_method: 123',
+    },
+    {
+      label: 'empty contribution_metric',
+      overrides: {contribution_metric: ''},
+      expected: 'contribution_metric must be a non-empty string.',
+    },
+    {
+      label: 'whitespace contribution_metric',
+      overrides: {contribution_metric: '   '},
+      expected: 'contribution_metric must be a non-empty string.',
+    },
+    {
+      label: 'non-string contribution_metric',
+      overrides: {contribution_metric: JSON.parse('null') as string},
+      expected: 'contribution_metric must be a non-empty string.',
+    },
+    {
+      label: 'default omitted settings (WriteMode.BLOCKED)',
+      overrides: {settings: undefined},
+      expected:
+        'analyze_contribution is not allowed in this session. To enable analyze_contribution, set writeMode to WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.',
+    },
+    {
+      label: 'explicit WriteMode.BLOCKED',
+      overrides: {
+        settings: new BigQueryToolConfig({writeMode: WriteMode.BLOCKED}),
+      },
+      expected:
+        'analyze_contribution is not allowed in this session. To enable analyze_contribution, set writeMode to WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.',
+    },
+    {
+      label: 'explicit WriteMode.BLOCKED with a subquery input',
+      overrides: {
+        input_data: 'SELECT * FROM ds.tbl',
+        settings: new BigQueryToolConfig({writeMode: WriteMode.BLOCKED}),
+      },
+      expected:
+        'analyze_contribution is not allowed in this session. To enable analyze_contribution, set writeMode to WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.',
+    },
+    {
+      label: 'invalid uppercase writeMode string',
+      overrides: {
+        settings: JSON.parse(
+          '{"writeMode":"BLOCKED"}',
+        ) as BigQueryToolConfigOptions,
+      },
+      expected:
+        'analyze_contribution is not allowed in this session. To enable analyze_contribution, set writeMode to WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.',
+    },
+    {
+      label: 'unknown writeMode string',
+      overrides: {
+        settings: JSON.parse(
+          '{"writeMode":"read_only"}',
+        ) as BigQueryToolConfigOptions,
+      },
+      expected:
+        'analyze_contribution is not allowed in this session. To enable analyze_contribution, set writeMode to WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.',
+    },
+  ])(
+    'rejects $label in analyzeContribution without calling BigQueryClient',
+    async ({overrides, expected}) => {
+      const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+      const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+      const result = await analyzeContribution({
+        project_id: 'test-project',
+        input_data: 'test-dataset.test-table',
+        contribution_metric: 'SUM(metric)',
+        dimension_id_cols: ['dim1'],
+        is_test_col: 'is_test',
+        credentials: mockCredentials,
+        settings: new BigQueryToolConfig({writeMode: WriteMode.PROTECTED}),
+        ...overrides,
+      });
+
+      expect(result.status).toBe('ERROR');
+      if (result.status === 'ERROR') {
+        expect(result.error_details).toContain(expected);
+      }
+      expect(dryRunSpy).not.toHaveBeenCalled();
+      expect(querySpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects unknown plain settings keys and mismatched computeProjectId in analyzeContribution before calling BigQueryClient', async () => {
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const unknownSettings = JSON.parse(
+      '{"write_mode":"protected"}',
+    ) as BigQueryToolConfig;
+    const typoResult = await analyzeContribution({
+      project_id: 'test-project',
+      input_data: 'ds.tbl',
+      contribution_metric: 'SUM(metric)',
+      dimension_id_cols: ['dim1'],
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: unknownSettings,
+    });
+    expect(typoResult).toEqual({
+      status: 'ERROR',
+      error_details: 'Unknown BigQueryToolConfig option(s): write_mode.',
+    });
+
+    const mismatchResult = await analyzeContribution({
+      project_id: 'disallowed-project',
+      input_data: 'SELECT * FROM ds.tbl',
+      contribution_metric: 'SUM(metric)',
+      dimension_id_cols: ['dim1'],
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: new BigQueryToolConfig({
+        writeMode: WriteMode.PROTECTED,
+        computeProjectId: 'allowed-project',
+      }),
+    });
+    expect(mismatchResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'Cannot execute query in the project disallowed-project, as the tool is restricted to execute queries only in the project allowed-project.',
+    });
+
+    expect(dryRunSpy).not.toHaveBeenCalled();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-SELECT subqueries and formats subquery dry-run failures in analyzeContribution', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValueOnce({statementType: 'SCRIPT'});
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const nonSelect = await analyzeContribution({
+      project_id: 'test-project',
+      input_data: 'SELECT * FROM ds.tbl; DROP TABLE ds.tbl',
+      contribution_metric: 'SUM(metric)',
+      dimension_id_cols: ['dim1'],
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.PROTECTED},
+    });
+    expect(nonSelect).toEqual({
+      status: 'ERROR',
+      error_details: 'Subquery must be a SELECT statement.',
+    });
+
+    dryRunSpy.mockRejectedValueOnce(
+      Object.assign(new Error('Syntax error near FROM'), {code: 400}),
+    );
+    const badRequest = await analyzeContribution({
+      project_id: 'test-project',
+      input_data: 'SELECT FROM',
+      contribution_metric: 'SUM(metric)',
+      dimension_id_cols: ['dim1'],
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.PROTECTED},
+    });
+    expect(badRequest).toEqual({
+      status: 'ERROR',
+      error_details: 'Invalid subquery: Syntax error near FROM',
+    });
+
+    dryRunSpy.mockRejectedValueOnce(new Error('Network blip'));
+    const genericError = await analyzeContribution({
+      project_id: 'test-project',
+      input_data: 'SELECT 1',
+      contribution_metric: 'SUM(metric)',
+      dimension_id_cols: ['dim1'],
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+      settings: {writeMode: WriteMode.PROTECTED},
+    });
+    expect(genericError).toEqual({
+      status: 'ERROR',
+      error_details: 'Subquery dry run validation failed: Network blip',
+    });
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('propagates abortSignal cancellations across analyzeContribution pre-flight, subquery validation, model creation, and insights query', async () => {
+    const preAborted = new AbortController();
+    const preReason = new DOMException('Pre-aborted contrib', 'AbortError');
+    preAborted.abort(preReason);
+    const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    await expect(
+      analyzeContribution(
+        {
+          project_id: 'test-project',
+          input_data: 'ds.tbl',
+          contribution_metric: 'SUM(metric)',
+          dimension_id_cols: ['dim1'],
+          is_test_col: 'is_test',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        createSessionToolContext(
+          'contrib-pre-abort',
+          {},
+          {abortSignal: preAborted.signal},
+        ),
+      ),
+    ).rejects.toBe(preReason);
+    expect(dryRunSpy).not.toHaveBeenCalled();
+
+    const subqueryAbort = new AbortController();
+    const subqueryReason = new DOMException(
+      'Aborted contrib subquery',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementationOnce(async () => {
+      subqueryAbort.abort(subqueryReason);
+      return {statementType: 'SELECT'};
+    });
+    await expect(
+      analyzeContribution(
+        {
+          project_id: 'test-project',
+          input_data: 'SELECT * FROM ds.tbl',
+          contribution_metric: 'SUM(metric)',
+          dimension_id_cols: ['dim1'],
+          is_test_col: 'is_test',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        createSessionToolContext(
+          'contrib-subquery-abort',
+          {},
+          {abortSignal: subqueryAbort.signal},
+        ),
+      ),
+    ).rejects.toBe(subqueryReason);
+    expect(querySpy).not.toHaveBeenCalled();
+
+    const modelAbort = new AbortController();
+    const modelReason = new DOMException(
+      'Aborted contrib create model',
+      'AbortError',
+    );
+    dryRunSpy.mockImplementation(async (opts) => {
+      if (opts.createSession) {
+        return {
+          statementType: 'SELECT',
+          sessionInfo: {sessionId: 'contrib-abort-sess'},
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      }
+      if (opts.query.includes('CREATE TEMP MODEL')) {
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      }
+      return {statementType: 'SELECT'};
+    });
+    querySpy.mockImplementationOnce(async () => {
+      modelAbort.abort(modelReason);
+      return [];
+    });
+    await expect(
+      analyzeContribution(
+        {
+          project_id: 'test-project',
+          input_data: 'ds.tbl',
+          contribution_metric: 'SUM(metric)',
+          dimension_id_cols: ['dim1'],
+          is_test_col: 'is_test',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        createSessionToolContext(
+          'contrib-model-abort',
+          {},
+          {abortSignal: modelAbort.signal},
+        ),
+      ),
+    ).rejects.toBe(modelReason);
+    expect(querySpy).toHaveBeenCalledOnce();
+
+    const insightsAbort = new AbortController();
+    const insightsReason = new DOMException(
+      'Aborted contrib insights query',
+      'AbortError',
+    );
+    querySpy.mockClear();
+    querySpy.mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+      insightsAbort.abort(insightsReason);
+      return [];
+    });
+    await expect(
+      analyzeContribution(
+        {
+          project_id: 'test-project',
+          input_data: 'ds.tbl',
+          contribution_metric: 'SUM(metric)',
+          dimension_id_cols: ['dim1'],
+          is_test_col: 'is_test',
+          credentials: mockCredentials,
+          settings: {writeMode: WriteMode.PROTECTED},
+        },
+        createSessionToolContext(
+          'contrib-insights-abort',
+          {},
+          {abortSignal: insightsAbort.signal},
+        ),
+      ),
+    ).rejects.toBe(insightsReason);
+    expect(querySpy).toHaveBeenCalledTimes(2);
   });
 });
