@@ -23,6 +23,7 @@ import {
   InMemoryCredentialService,
   InvocationContext,
   OAuth2DiscoveryManager,
+  type OpenIdConnectWithConfig,
   createSession,
   tempInternalStateKey,
 } from '@google/adk';
@@ -1787,6 +1788,116 @@ describe('CredentialManager', () => {
       );
       expect(authScheme.flows.authorizationCode?.authorizationUrl).toBe('');
       expect(authScheme.flows.authorizationCode?.tokenUrl).toBe('');
+    });
+  });
+
+  describe('client-credentials vs authorization-code dispatch', () => {
+    it('exchanges raw client credentials when no stored credential or auth response exists for OAuth2 or OIDC client-credentials schemes', async () => {
+      const fetchMock = vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              access_token: 'cc-access-token',
+              expires_in: 3600,
+            }),
+            {status: 200},
+          ),
+        ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      const oidcClientCredentialsScheme: OpenIdConnectWithConfig = {
+        type: 'openIdConnect',
+        openIdConnectUrl:
+          'https://auth.example.com/.well-known/openid-configuration',
+        authorizationEndpoint: 'https://auth.example.com/authorize',
+        tokenEndpoint: 'https://auth.example.com/token',
+        grantTypesSupported: ['authorization_code', 'client_credentials'],
+      };
+
+      for (const [authScheme, authType] of [
+        [CLIENT_CREDENTIALS_SCHEME, AuthCredentialTypes.OAUTH2],
+        [oidcClientCredentialsScheme, AuthCredentialTypes.OPEN_ID_CONNECT],
+      ] as const) {
+        const rawAuthCredential: AuthCredential = {
+          authType,
+          oauth2: {
+            clientId: 'cc-client-id',
+            clientSecret: 'cc-client-secret',
+          },
+        };
+        const authConfig: AuthConfig = {
+          credentialKey: 'cc-dispatch-cred',
+          authScheme,
+          rawAuthCredential,
+        };
+        const credentialService = new InMemoryCredentialService();
+        const context = createToolContext({credentialService});
+
+        const result = await new CredentialManager(
+          authConfig,
+        ).getAuthCredential(context);
+
+        expect(result?.oauth2?.accessToken).toBe('cc-access-token');
+        expect(rawAuthCredential.oauth2?.accessToken).toBeUndefined();
+        expect(
+          (await credentialService.loadCredential(authConfig, context))?.oauth2
+            ?.accessToken,
+        ).toBe('cc-access-token');
+      }
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns undefined without exchanging when no stored credential or auth response exists for OIDC authorization code or non-OAuth schemes', async () => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+
+      const oidcWithoutGrantTypes: OpenIdConnectWithConfig = {
+        type: 'openIdConnect',
+        openIdConnectUrl:
+          'https://auth.example.com/.well-known/openid-configuration',
+        authorizationEndpoint: 'https://auth.example.com/authorize',
+        tokenEndpoint: 'https://auth.example.com/token',
+      };
+
+      const configs: AuthConfig[] = [
+        {
+          credentialKey: 'oidc-auth-code-cred',
+          authScheme: OPEN_ID_CONNECT_SCHEME,
+          rawAuthCredential: {
+            authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+            oauth2: {
+              clientId: 'oidc-client-id',
+              clientSecret: 'oidc-client-secret',
+            },
+          },
+        },
+        {
+          credentialKey: 'oidc-default-auth-code-cred',
+          authScheme: oidcWithoutGrantTypes,
+          rawAuthCredential: {
+            authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+            oauth2: {
+              clientId: 'oidc-client-id',
+              clientSecret: 'oidc-client-secret',
+            },
+          },
+        },
+        {
+          credentialKey: 'http-no-raw-cred',
+          authScheme: HTTP_BEARER_SCHEME,
+        },
+      ];
+
+      for (const authConfig of configs) {
+        const result = await new CredentialManager(
+          authConfig,
+        ).getAuthCredential(createToolContext());
+        expect(result).toBeUndefined();
+      }
+
+      expect(fetchMock).not.toHaveBeenCalled();
     });
   });
 });

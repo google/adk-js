@@ -721,25 +721,33 @@ export class FileArtifactService implements BaseArtifactService {
     });
 
     // Session artifacts
-    const sessionRoot = getSessionArtifactsDir(userRoot, sessionId);
-    await assertScopeRootInsideRoot({
-      scopeRoot: sessionRoot,
-      rootDir: this.rootDir,
-      structuralSegments: ['users', userId, 'sessions', sessionId, 'artifacts'],
-      label: 'sessionRoot',
-    });
-    for await (const artifactDir of iterateArtifactDirs(sessionRoot)) {
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: sessionRoot,
-        label: 'artifactDir',
+    if (sessionId !== undefined) {
+      const sessionRoot = getSessionArtifactsDir(userRoot, sessionId);
+      await assertScopeRootInsideRoot({
+        scopeRoot: sessionRoot,
+        rootDir: this.rootDir,
+        structuralSegments: [
+          'users',
+          userId,
+          'sessions',
+          sessionId,
+          'artifacts',
+        ],
+        label: 'sessionRoot',
       });
-      const metadata = await getLatestMetadata(artifactDir, sessionRoot);
-      if (metadata?.fileName) {
-        filenames.add(metadata.fileName);
-      } else {
-        const rel = path.relative(sessionRoot, artifactDir);
-        filenames.add(asPosixPath(rel));
+      for await (const artifactDir of iterateArtifactDirs(sessionRoot)) {
+        await assertRealPathInsideRoot({
+          targetPath: artifactDir,
+          rootDir: sessionRoot,
+          label: 'artifactDir',
+        });
+        const metadata = await getLatestMetadata(artifactDir, sessionRoot);
+        if (metadata?.fileName) {
+          filenames.add(metadata.fileName);
+        } else {
+          const rel = path.relative(sessionRoot, artifactDir);
+          filenames.add(asPosixPath(rel));
+        }
       }
     }
 
@@ -1011,13 +1019,6 @@ export function getUserRoot(rootDir: string, userId: string): string {
   return result;
 }
 
-function isUserScoped(
-  sessionId: string | undefined,
-  filename: string,
-): boolean {
-  return !sessionId || filename.startsWith(USER_NAMESPACE_PREFIX);
-}
-
 function getUserArtifactsDir(userRoot: string): string {
   return path.join(userRoot, 'artifacts');
 }
@@ -1044,7 +1045,7 @@ function resolveArtifactLocation({
 }: {
   rootDir: string;
   userId: string;
-  sessionId: string;
+  sessionId: string | undefined;
   filename: string;
 }): {
   artifactDir: string;
@@ -1055,15 +1056,10 @@ function resolveArtifactLocation({
   let scopeRoot: string;
   let structuralSegments: readonly string[];
 
-  if (isUserScoped(sessionId, filename)) {
+  if (sessionId === undefined || filename.startsWith(USER_NAMESPACE_PREFIX)) {
     scopeRoot = getUserArtifactsDir(userRoot);
     structuralSegments = ['users', userId, 'artifacts'];
   } else {
-    if (!sessionId) {
-      throw new Error(
-        'Session ID must be provided for session-scoped artifacts.',
-      );
-    }
     scopeRoot = getSessionArtifactsDir(userRoot, sessionId);
     structuralSegments = ['users', userId, 'sessions', sessionId, 'artifacts'];
   }
@@ -1141,7 +1137,7 @@ async function getArtifactVersionsFromDir(
 async function getCanonicalUri(
   rootDir: string,
   userId: string,
-  sessionId: string,
+  sessionId: string | undefined,
   filename: string,
   version: number,
 ): Promise<string> {

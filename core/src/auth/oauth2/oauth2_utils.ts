@@ -7,6 +7,7 @@
 import {createHash, randomBytes} from 'node:crypto';
 
 import {InputValidationError} from '../../errors/input_validation_error.js';
+import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {redactUriPassword} from '../../utils/redact_uri.js';
 import {
@@ -15,7 +16,7 @@ import {
 } from '../../utils/resource_name_validation.js';
 import {OAuth2Auth} from '../auth_credential.js';
 
-import {AuthScheme, OpenIdConnectWithConfig} from '../auth_schemes.js';
+import {AuthScheme, AuthSchemeType} from '../auth_schemes.js';
 
 /**
  * Bytes of entropy behind a generated PKCE code verifier. 36 bytes is a whole
@@ -39,28 +40,46 @@ export function createS256CodeChallenge(codeVerifier: string): string {
   return createHash('sha256').update(codeVerifier).digest('base64url');
 }
 
+function readOwnNonEmptyString(obj: unknown, key: string): string | undefined {
+  if (!isJsonObject(obj) || !Object.hasOwn(obj, key)) {
+    return undefined;
+  }
+  const value = obj[key];
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  return value.trim() || undefined;
+}
+
 /**
  * Returns the token endpoint for the given auth scheme.
  */
 export function getTokenEndpoint(authScheme: AuthScheme): string | undefined {
-  if (
-    authScheme.type === 'openIdConnect' &&
-    (authScheme as OpenIdConnectWithConfig).tokenEndpoint
-  ) {
-    return (authScheme as OpenIdConnectWithConfig).tokenEndpoint;
+  if (!isJsonObject(authScheme) || !Object.hasOwn(authScheme, 'type')) {
+    return undefined;
   }
 
-  if (authScheme.type === 'oauth2' && authScheme.flows) {
-    const flows = authScheme.flows;
-    const flow =
-      flows.authorizationCode ||
-      flows.clientCredentials ||
-      flows.password ||
-      flows.implicit;
+  if (authScheme.type === AuthSchemeType.OPEN_ID_CONNECT) {
+    return readOwnNonEmptyString(authScheme, 'tokenEndpoint');
+  }
 
-    if (flow && 'tokenUrl' in flow) {
-      return flow.tokenUrl;
-    }
+  if (
+    authScheme.type === AuthSchemeType.OAUTH2 &&
+    Object.hasOwn(authScheme, 'flows') &&
+    isJsonObject(authScheme.flows)
+  ) {
+    const {flows} = authScheme;
+    return (
+      (Object.hasOwn(flows, 'authorizationCode')
+        ? readOwnNonEmptyString(flows.authorizationCode, 'tokenUrl')
+        : undefined) ??
+      (Object.hasOwn(flows, 'clientCredentials')
+        ? readOwnNonEmptyString(flows.clientCredentials, 'tokenUrl')
+        : undefined) ??
+      (Object.hasOwn(flows, 'password')
+        ? readOwnNonEmptyString(flows.password, 'tokenUrl')
+        : undefined)
+    );
   }
 
   return undefined;

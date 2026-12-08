@@ -1096,4 +1096,111 @@ describe('FileArtifactService', () => {
       });
     });
   });
+
+  describe('optional sessionId handling', () => {
+    it('stores bare filenames in user scope when sessionId is omitted and lists them without sessionId', async () => {
+      const service = new FileArtifactService(rootDir);
+      const appName = 'test-app';
+      const userId = 'alice';
+
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId: 'sess-1',
+        filename: 'session-only.txt',
+        artifact: {text: 'session-data'},
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        filename: 'user-bare.txt',
+        artifact: {text: 'user-data'},
+      });
+
+      expect(
+        (
+          await service.loadArtifact({
+            appName,
+            userId,
+            filename: 'user-bare.txt',
+          })
+        )?.text,
+      ).toBe('user-data');
+      expect(await service.listArtifactKeys({appName, userId})).toEqual([
+        'user-bare.txt',
+      ]);
+      expect(
+        await service.listArtifactKeys({appName, userId, sessionId: 'sess-1'}),
+      ).toEqual(['session-only.txt', 'user-bare.txt']);
+
+      const versionMeta = await service.getArtifactVersion({
+        appName,
+        userId,
+        filename: 'user-bare.txt',
+      });
+      expect(versionMeta?.canonicalUri).toContain(
+        '/users/alice/artifacts/user-bare.txt/versions/0/',
+      );
+      expect(
+        await service.listVersions({
+          appName,
+          userId,
+          filename: 'user-bare.txt',
+        }),
+      ).toEqual([0]);
+      expect(
+        await service.listArtifactVersions({
+          appName,
+          userId,
+          filename: 'user-bare.txt',
+        }),
+      ).toHaveLength(1);
+
+      await service.deleteArtifact({
+        appName,
+        userId,
+        filename: 'user-bare.txt',
+      });
+      expect(await service.listArtifactKeys({appName, userId})).toEqual([]);
+    });
+
+    it('rejects explicit empty sessionId with InputValidationError across operations and listArtifactKeys', async () => {
+      const service = new FileArtifactService(rootDir);
+      const emptySessionRequest = {
+        appName: 'test-app',
+        userId: 'alice',
+        sessionId: '',
+        filename: 'note.txt',
+      };
+
+      await expect(
+        service.saveArtifact({
+          ...emptySessionRequest,
+          artifact: {text: 'payload'},
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.loadArtifact(emptySessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.deleteArtifact(emptySessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listVersions(emptySessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listArtifactVersions(emptySessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.getArtifactVersion(emptySessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listArtifactKeys({
+          appName: 'test-app',
+          userId: 'alice',
+          sessionId: '',
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+    });
+  });
 });
