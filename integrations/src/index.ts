@@ -292,4 +292,10 @@ export {
 } from './spanner/spanner_toolset.js';
 export type {SpannerToolsetOptions} from './spanner/spanner_toolset.js';
 export type {SpannerToolErrorResult} from './spanner/tool_error.js';
+export {executeSpannerQuery} from './spanner/utils.js';
+export type {
+  ExecuteSpannerQueryArgs,
+  ExecuteSpannerQueryResult,
+  ExecuteSpannerQuerySuccessResult,
+} from './spanner/utils.js';
 export {version} from './version.js';

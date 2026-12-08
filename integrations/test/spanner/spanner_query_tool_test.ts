@@ -516,4 +516,30 @@ describe('executeSpannerSql and getExecuteSpannerSqlDescription', () => {
       error_details: 'cyclic non-cancel error',
     });
   });
+
+  it('does not forward params, types, or paramTypes attached to args at runtime', async () => {
+    const {capturedRequests} = setupFakeQuerySdk({rows: [[1]]});
+    const forgedArgs = Object.assign(
+      {
+        ...baseIds,
+        query: 'SELECT 1',
+        credentials: mockCredentials,
+      },
+      {
+        params: {locationName: 'Seattle'},
+        types: {locationName: 'string'},
+        paramTypes: {locationName: {code: 'STRING'}},
+      },
+    );
+
+    const result = await executeSpannerSql(forgedArgs);
+
+    expect(result).toEqual({status: 'SUCCESS', rows: [[1]]});
+    expect(capturedRequests).toEqual([{sql: 'SELECT 1'}]);
+    const request = capturedRequests[0];
+    expect(request).toBeDefined();
+    expect(Object.hasOwn(request ?? {}, 'params')).toBe(false);
+    expect(Object.hasOwn(request ?? {}, 'types')).toBe(false);
+    expect(Object.hasOwn(request ?? {}, 'paramTypes')).toBe(false);
+  });
 });

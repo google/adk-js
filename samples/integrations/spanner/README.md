@@ -1,6 +1,6 @@
-# Spanner Toolset Sample (`SpannerToolset`)
+# Spanner Toolset Sample (`SpannerToolset` and `executeSpannerQuery`)
 
-This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, and `SpannerCapabilities` from `@google/adk-integrations`.
+This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, and custom `GoogleTool` queries powered by `executeSpannerQuery` from `@google/adk-integrations`.
 
 ## Overview
 
@@ -9,6 +9,9 @@ This sample demonstrates how to equip an `LlmAgent` with `SpannerToolset`, `Span
 1. `SpannerCredentialsConfig` for OAuth2 client credentials and default `SPANNER_DEFAULT_SCOPE` (`https://www.googleapis.com/auth/spanner.admin` and `https://www.googleapis.com/auth/spanner.data`), caching credentials under `SPANNER_TOKEN_CACHE_KEY` (`'__adk_internal_spanner_token_cache'`).
 2. `SpannerToolSettings` enabling `SpannerCapabilities.DATA_READ` and capping query results at `50` rows (`maxExecutedQueryResultRows`).
 3. `SpannerToolset` exposing `list_table_names`, `list_table_indexes`, `list_table_index_columns`, `list_named_schemas`, `get_table_schema`, `execute_sql`, and `similarity_search` (prefixed with `spanner_` when attached to an `LlmAgent` via `getToolsWithPrefix()`).
+4. Two custom `GoogleTool` instances using `executeSpannerQuery`:
+   - `countRowsInTable`: runs a template SQL query (`SELECT COUNT(*)`) after checking `tableName` against an explicit allowlist (`Singers`, `Albums`, `Hotels`).
+   - `searchHotels`: runs a parameterized SQL query binding `locationName` via `params` and `types`.
 
 ## Prerequisites
 
@@ -18,10 +21,12 @@ Install the optional `@google-cloud/spanner` peer dependency:
 npm install @google-cloud/spanner
 ```
 
-Configure your Google Cloud project and OAuth2 client credentials:
+Configure your Google Cloud project, Spanner target (used by the custom `GoogleTool` examples), and OAuth2 client credentials:
 
 ```bash
 export GOOGLE_CLOUD_PROJECT="your-gcp-project-id"
+export SPANNER_INSTANCE_ID="your-spanner-instance-id"
+export SPANNER_DATABASE_ID="your-spanner-database-id"
 export GOOGLE_OAUTH_CLIENT_ID="your-oauth-client-id"
 export GOOGLE_OAUTH_CLIENT_SECRET="your-oauth-client-secret"
 ```
@@ -38,6 +43,8 @@ export GOOGLE_CLOUD_LOCATION="us-central1"
 - `List the tables in Spanner instance my-instance and database my-database.`
 - `Show the schema and indexes for table Singers in my-instance / my-database.`
 - `Run SELECT SingerId, FirstName, LastName FROM Singers LIMIT 10.`
+- `Count the rows in table Singers.`
+- `Search for hotels in Seattle.`
 - `Search table Products in my-instance / my-database for items matching "cleaning robot" using embedding column description_embedding and vertex_ai_embedding_model_name "text-embedding-005", returning product_name and price_in_cents.`
 
 ## Running the Sample
@@ -70,5 +77,5 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [Spanner toolset](../../../docs/guides/integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, and `getSpannerClient`.
+- [Spanner toolset](../../../docs/guides/integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `executeSpannerQuery`, and `getSpannerClient`.
 - [Tools](../../../docs/guides/tools/index.md) - `BaseTool`, `FunctionTool`, `GoogleTool`, and `BaseToolset`.
