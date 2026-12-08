@@ -1149,7 +1149,6 @@ describe('AgentTool state', () => {
       sessionId: session.id,
       newMessage: {role: 'user', parts: [{text: 'turn 2'}]},
       stateDelta: {'app:theme': 'dark'},
-      allowAppStateDelta: true,
     })) {
       // drain
     }

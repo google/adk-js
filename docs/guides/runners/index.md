@@ -178,8 +178,8 @@ Each method answers a different question about where the conversation lives.
 | `close()`                                                   | You want to explicitly close all toolsets reachable from the runner's root.        |
 | `[Symbol.asyncDispose]()`                                   | You manage runner lifetime with `await using runner = new Runner(...)`.            |
 
-`runAsync` also takes optional `invocationId`, `stateDelta`,
-`allowAppStateDelta`, `runConfig`, `abortSignal`, and `customMetadata`.
+`runAsync` also takes optional `invocationId`, `stateDelta`, `runConfig`,
+`abortSignal`, and `customMetadata`.
 `newMessage` is optional on `runAsync` when resuming a paused resumable
 invocation with `invocationId`. `runEphemeral` requires `newMessage` and takes
 the same options except `sessionId`, `invocationId`, and `abortSignal`. It

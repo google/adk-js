@@ -396,9 +396,9 @@ function propagateGroundingMetadataIfPresent(
  * defines {@link ISOLATE_CHILD_SESSIONS_SYMBOL}
  * (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) as `true`, or sets
  * `isolateChildSessions: true` in `AgentToolConfig`), propagate non-internal
- * `app:` updates across turns via `allowAppStateDelta: true`, strip `_adk*`
- * keys from parent-to-child state propagation, and isolate ADK-internal
- * (`__adk_internal_*`) and `temp:` keys in both directions.
+ * `app:` updates across turns, strip `_adk*` keys from parent-to-child state
+ * propagation, and isolate ADK-internal (`__adk_internal_*`) and `temp:` keys
+ * in both directions.
  *
  * @param config The configuration of the agent tool.
  */
@@ -570,7 +570,6 @@ export class AgentTool extends BaseTool {
         sessionId: session.id,
         newMessage: content,
         stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
-        allowAppStateDelta: true,
         abortSignal: toolContext.abortSignal,
       }),
     )) {
