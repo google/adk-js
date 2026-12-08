@@ -6,7 +6,7 @@ This sample demonstrates how a plugin that extends `BasePlugin` observes every a
 
 `hello_world` is an `LlmAgent` with one tool, also named `hello_world`, that takes a `query` string. `CountInvocationPlugin` extends `BasePlugin` with the name `count_invocation`. It overrides `beforeAgentCallback`, `beforeModelCallback` and `beforeToolCallback`, counts each call, and prints the count. Each callback returns `undefined`, so the plugin does not stop the run.
 
-The sample also registers two built-in plugins from `@google/adk`: `ContextFilterPlugin` (retaining the 5 most recent user-started invocations) and `SaveFilesAsArtifactsPlugin` (saving uploaded `inlineData` attachments as session artifacts and emitting `actions.artifactDelta`).
+The sample also registers four built-in plugins from `@google/adk`: `GlobalInstructionPlugin` (prepending an application-wide system instruction before each model request), `ReflectAndRetryToolPlugin` (guiding the model to reflect on tool failures and retry up to 2 times), `ContextFilterPlugin` (retaining the 5 most recent user-started invocations), and `SaveFilesAsArtifactsPlugin` (saving uploaded `inlineData` attachments as session artifacts and emitting `actions.artifactDelta`).
 
 The sample registers the plugins in two ways. `main()` passes them in the `plugins` option of `InMemoryRunner`. The exported `app` carries them in `App.plugins`, and the ADK CLI loads an exported `app` in preference to `rootAgent`, so the CLI applies them too.
 
