@@ -7,8 +7,8 @@ This sample demonstrates how to equip an `LlmAgent` with `BigQueryToolset`, `Big
 `bigqueryDataAssistant` is an `LlmAgent` configured with:
 
 1. `BigQueryCredentialsConfig` (extending `BaseGoogleCredentialsConfig`) for OAuth2 client credentials and default `BIGQUERY_SCOPES` (BigQuery and Dataplex read-write; `@google/adk-integrations` also exports `BIGQUERY_DEFAULT_SCOPE`, `['https://www.googleapis.com/auth/bigquery']`, for BigQuery-only access).
-2. `BigQueryToolConfig` specifying the write permissions, maximum returned rows (`maxQueryResultRows`, defaulting to `50`), `applicationName`, optional `computeProjectId` guardrail, and optional `location` for BigQuery tools. By default, or with `WriteMode.BLOCKED`, `execute_sql` enforces read-only mode via a dry-run check before query execution, rejecting statements that are not `SELECT`. Set `writeMode: WriteMode.PROTECTED` to allow temporary table and model writes inside the anonymous dataset of a BigQuery session while rejecting writes to permanent datasets, or `writeMode: WriteMode.ALLOWED` to allow all DML and DDL writes.
-3. `BigQueryToolset` exposing `list_dataset_ids`, `get_dataset_info`, `list_table_ids`, `get_table_info`, `execute_sql`, `forecast`, and `ask_data_insights` (and supporting `toolNamePrefix` via `BaseToolset.getToolsWithPrefix()`).
+2. `BigQueryToolConfig` specifying the write permissions (`WriteMode.PROTECTED` in this sample so session-scoped temporary tables, temporary models, and `analyze_contribution` work while permanent writes are rejected), maximum returned rows (`maxQueryResultRows`, defaulting to `50`), `applicationName`, optional `computeProjectId` guardrail, and optional `location` for BigQuery tools. By default, or with `WriteMode.BLOCKED`, `execute_sql` enforces read-only mode via a dry-run check before query execution, rejecting statements that are not `SELECT`, and supports `dry_run: true` to return BigQuery dry-run job metadata (`dry_run_info`) without executing the query. Set `writeMode: WriteMode.ALLOWED` to allow all DML and DDL writes.
+3. `BigQueryToolset` exposing `list_dataset_ids`, `get_dataset_info`, `list_table_ids`, `get_table_info`, `execute_sql`, `forecast`, `analyze_contribution`, and `ask_data_insights` (and supporting `toolNamePrefix` via `BaseToolset.getToolsWithPrefix()`).
 4. A custom `GoogleTool` (`summarizeBigQueryTarget`) configured with `toolSettings` that receives resolved `credentials` and `settings` while stripping internal parameters from the model's `FunctionDeclaration`.
 
 ## Prerequisites
@@ -56,7 +56,9 @@ const readOnlyCredentialsConfig = new BigQueryCredentialsConfig({
 
 - `List the datasets in bigquery-public-data.`
 - `Show the schema for bigquery-public-data.ml_datasets.penguins.`
+- `Dry-run a query counting rows in bigquery-public-data.ml_datasets.penguins using execute_sql with dry_run enabled.`
 - `Forecast the next 7 days of daily trips using forecast on my-project.my_dataset.daily_trips.`
+- `Analyze which dimensions contributed most to total sales changes using analyze_contribution.`
 
 ## Running the Sample
 
