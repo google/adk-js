@@ -254,11 +254,6 @@ export interface ServerOptions {
    */
   authToken?: string;
   /**
-   * @deprecated Unauthenticated non-loopback binds now log a warning and start
-   * without throwing; accepted for compatibility and ignored.
-   */
-  allowUnauthenticated?: boolean;
-  /**
    * Comma-separated list of origins allowed to send cross-origin requests.
    * More than a CORS header: an entry both allows that origin at the request
    * gate and adds its host to the DNS-rebinding allowlist. Each entry must be

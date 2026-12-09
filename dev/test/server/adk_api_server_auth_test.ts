@@ -534,25 +534,6 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       expect(warnings[0]).toContain('0.0.0.0');
     });
 
-    it.each([true, false])(
-      'accepts deprecated allowUnauthenticated: %s on 0.0.0.0 and logs one SECURITY WARNING',
-      (allowUnauthenticated) => {
-        const warnSpy = vi
-          .spyOn(AdkLogger.prototype, 'warn')
-          .mockImplementation(() => {});
-
-        const server = new AdkApiServer({
-          host: '0.0.0.0',
-          allowUnauthenticated,
-          agentLoader: createLoader(),
-        });
-        expect(server).toBeDefined();
-        const warnings = getSecurityWarnings(warnSpy);
-        expect(warnings).toHaveLength(1);
-        expect(warnings[0]).toContain('0.0.0.0');
-      },
-    );
-
     it('constructs on non-loopback host without SECURITY WARNING when authToken, ADK_AUTH_TOKEN, or authentication is configured', () => {
       const warnSpy = vi
         .spyOn(AdkLogger.prototype, 'warn')
