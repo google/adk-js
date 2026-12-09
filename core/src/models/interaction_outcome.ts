@@ -18,6 +18,7 @@ export function interactionOutcome(
   switch (status) {
     case 'in_progress':
     case 'queued':
+    case undefined:
       return undefined;
     case 'completed':
     case 'requires_action':

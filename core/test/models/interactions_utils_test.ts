@@ -991,6 +991,13 @@ describe('interactions_utils', () => {
         expect(response.finishReason).toBeUndefined();
       },
     );
+
+    it('should not end the turn when status is missing', () => {
+      const interaction = {id: 'int-123'};
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response.turnComplete).toBe(false);
+      expect(response.finishReason).toBeUndefined();
+    });
   });
 
   describe('convertInteractionEventToLlmResponse', () => {
