@@ -51,3 +51,10 @@ export function emptyOutcome(outcome: InteractionOutcome): InteractionOutcome {
     errorMessage: 'The interaction ended before producing any content.',
   };
 }
+
+export function canContinueInteraction(outcome: InteractionOutcome): boolean {
+  return (
+    !outcome.errorCode &&
+    (outcome.finishReason ?? FinishReason.STOP) === FinishReason.STOP
+  );
+}

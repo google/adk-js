@@ -6,6 +6,7 @@
 
 import {Event} from '../../events/event.js';
 import {isGemini} from '../../models/google_llm.js';
+import {canContinueInteraction} from '../../models/interaction_outcome.js';
 import {LlmRequest} from '../../models/llm_request.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
@@ -31,13 +32,14 @@ export class InteractionsRequestProcessor implements BaseLlmRequestProcessor {
       const events = invocationContext.session.events;
       for (let i = events.length - 1; i >= 0; i--) {
         const event = events[i];
-        // Skip events not belonging to the current branch or author
         if (
           event.branch === invocationContext.branch &&
           event.author === agent.name &&
           event.interactionId
         ) {
-          llmRequest.previousInteractionId = event.interactionId;
+          if (canContinueInteraction(event)) {
+            llmRequest.previousInteractionId = event.interactionId;
+          }
           break;
         }
       }
