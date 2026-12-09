@@ -13,12 +13,14 @@ import {
   NodeTool,
   PluginManager,
   PolicyOutcome,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
   SecurityPlugin,
+  ToolConfirmation,
   createEvent,
   createEventActions,
   createSession,
-  internalStateKey,
+  getFunctionResponses,
   node,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
@@ -256,48 +258,82 @@ describe('RequestInputLlmRequestProcessor resume inputs', () => {
 
   it('leaves a confirmation gate closed on the resumed call', async () => {
     const {tool, runs} = makeNodeTool();
+    const [callEvent, interruptEvent] = pausedNodeToolEvents(AGENT_NAME);
+    const policyHint =
+      'Policy engine requires confirmation calling tool: research. Reason: Operator approval required';
     const events = [
-      ...pausedNodeToolEvents(AGENT_NAME),
+      callEvent,
+      // An armed gate: the policy engine ruled CONFIRM on this call and no
+      // approval has answered it yet. The interrupt stays unbranched and
+      // unapproved so Step B does not bypass confirmation; if
+      // RequestInputLlmRequestProcessor fabricated a ToolConfirmation, Step A
+      // would reject with an error and no requestedToolConfirmations instead of
+      // re-raising the confirmation prompt asserted below.
+      createEvent({
+        invocationId: 'inv-1',
+        author: AGENT_NAME,
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionCall: {
+                id: 'gate-1',
+                name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                args: {
+                  originalFunctionCall: {
+                    id: 'node-call-1',
+                    name: 'research',
+                    args: {topic: 'kelp'},
+                  },
+                  toolConfirmation: {hint: policyHint, confirmed: false},
+                },
+              },
+            },
+          ],
+        },
+        actions: createEventActions({
+          requestedToolConfirmations: {
+            'node-call-1': new ToolConfirmation({
+              hint: policyHint,
+              confirmed: false,
+            }),
+          },
+        }),
+        longRunningToolIds: ['gate-1'],
+      }),
+      interruptEvent,
       structuredAnswerEvent(),
     ];
     const policyEngine = {
-      evaluate: async () => ({outcome: PolicyOutcome.CONFIRM}),
+      evaluate: async () => ({
+        outcome: PolicyOutcome.CONFIRM,
+        reason: 'Operator approval required',
+      }),
     };
-    const digest = await globalThis.crypto.subtle.digest(
-      'SHA-256',
-      new TextEncoder().encode('{"topic":"kelp"}'),
-    );
-    const argsHash = Array.from(new Uint8Array(digest), (b) =>
-      b.toString(16).padStart(2, '0'),
-    ).join('');
 
-    await run(tool, events, {
+    const out = await run(tool, events, {
       plugins: [new SecurityPlugin({policyEngine})],
-      // An armed gate: the policy engine ruled CONFIRM on this call and no
-      // approval has answered it yet.
-      //
-      // Seeded rather than played out, because SecurityPlugin's own state
-      // machine cannot currently reach this combination — a node tool it
-      // blocks never runs, so it never pauses for input, and once a real
-      // approval releases it the recorded state is the ToolConfirmation
-      // rather than 'CONFIRM'. That is the coincidence #773 is about: the
-      // fabrication is harmless only for as long as no gate is armed on a
-      // resumable call. This pins the behavior for when one is.
-      state: {
-        [internalStateKey('orcas_tool_call_security_check_states')]: {
-          'fc:node-call-1': {
-            toolName: 'research',
-            argsHash,
-            state: PolicyOutcome.CONFIRM,
-            callToken: 'inv:1:inv-1',
-          },
-        },
-      },
     });
 
     // Answering the node's question is not approving the action: the gate holds
     // and the node does not run.
     expect(runs).toEqual([]);
+    expect(out.flatMap(getFunctionResponses)).toEqual([
+      {
+        id: 'node-call-1',
+        name: 'research',
+        response: {
+          partial:
+            'This tool call needs external confirmation before completion.',
+        },
+      },
+    ]);
+    expect(
+      Object.hasOwn(
+        out[0]?.actions.requestedToolConfirmations ?? {},
+        'node-call-1',
+      ),
+    ).toBe(true);
   });
 
   it.each([
