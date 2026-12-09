@@ -96,7 +96,7 @@ node dev/dist/esm/cli_entrypoint.js api_server samples/cli/agent.ts \
   --a2a_auth_token <a2a-token>
 ```
 
-When serving `api_server` on a non-loopback interface such as `--host 0.0.0.0`, the server fails closed unless `--auth_token` / `ADK_AUTH_TOKEN` is set or `--allow_unauthenticated_api` is explicitly passed. Add `--enable_dev_routes` to `api_server` if you need debug trace, agent graph, or evaluation routes without running the dev UI. Note that `adk web`'s bundled dev UI does not send bearer tokens, so `adk web --auth_token` is meant for API clients only; to test the dev UI alongside an authenticated A2A surface locally, pass `--a2a_auth_token` on `adk web`:
+When serving `api_server` on a non-loopback interface such as `--host 0.0.0.0` without `--auth_token` / `ADK_AUTH_TOKEN`, the server logs a startup `SECURITY WARNING`. Add `--enable_dev_routes` to `api_server` if you need debug trace, agent graph, or evaluation routes without running the dev UI. Note that `adk web`'s bundled dev UI does not send bearer tokens, so `adk web --auth_token` is meant for API clients only; to test the dev UI alongside an authenticated A2A surface locally, pass `--a2a_auth_token` on `adk web`:
 
 ```bash
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --a2a --a2a_auth_token <token>
@@ -122,4 +122,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.
+- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.
