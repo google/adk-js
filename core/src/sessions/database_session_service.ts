@@ -13,6 +13,7 @@ import type {
 import type {MikroORMOptions as MikroDBOptions} from './db/operations.js';
 
 import {Event} from '../events/event.js';
+import {formatError} from '../utils/error_utils.js';
 import {newId} from '../utils/id_provider.js';
 import {logger} from '../utils/logger.js';
 import {
@@ -24,7 +25,6 @@ import {
   ListSessionsRequest,
   ListSessionsResponse,
   mergeStates,
-  trimTempDeltaState,
   upsertSessionEvent,
 } from './base_session_service.js';
 import {defineStateProperty, withoutInternalState} from './internal_state.js';
@@ -32,13 +32,11 @@ import {createSession, Session} from './session.js';
 import {StaleSessionError} from './stale_session_error.js';
 import {State} from './state.js';
 import {
-  allocateStateWriteStamp,
-  carryDeltaStamps,
-  carryStateWriteStamp,
-  deleteStateWriteStamp,
+  carryDeltaStamp,
   getDeltaWriteStamp,
+  getStateWriteClock,
   getStateWriteStamp,
-  setStateWriteStamp,
+  shouldApplyDeltaWrite,
 } from './state_write_order.js';
 
 type SchemaModule = typeof import('./db/schema.js');
@@ -133,10 +131,6 @@ function getStorageRevisionMarker(
   return (session as {[STORAGE_UPDATE_MARKER_SYMBOL]?: StorageRevisionRecord})[
     STORAGE_UPDATE_MARKER_SYMBOL
   ];
-}
-
-function clearStorageRevisionMarker(session: Session): void {
-  Reflect.deleteProperty(session, STORAGE_UPDATE_MARKER_SYMBOL);
 }
 
 /**
@@ -238,8 +232,12 @@ function createEmptyStateMap(): Record<string, unknown> {
   return Object.create(null);
 }
 
+function isStateRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isPlainStateRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+  if (!isStateRecord(value)) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
@@ -300,7 +298,7 @@ function extractStateDeltas(state: unknown): ExtractedStateDeltas {
   const userDelta = createEmptyStateMap();
   const sessionDelta = createEmptyStateMap();
 
-  if (!isPlainStateRecord(state)) {
+  if (!isStateRecord(state)) {
     return {appDelta, userDelta, sessionDelta};
   }
 
@@ -343,99 +341,123 @@ function mergeStateMaps(
   return merged;
 }
 
-function stripUnsafeStorageDelta(event: Event): Event {
+function isPropertyWritable(target: object, key: string): boolean {
+  let current: object | null = target;
+  while (current !== null) {
+    const desc = Object.getOwnPropertyDescriptor(current, key);
+    if (desc) {
+      if ('writable' in desc) {
+        return (
+          Boolean(desc.writable) &&
+          (current === target || Object.isExtensible(target))
+        );
+      }
+      return desc.set !== undefined;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return Object.isExtensible(target);
+}
+
+/**
+ * Returns a shallow event copy with `temp:` and prototype-polluting delta keys
+ * stripped so `event.actions.stateDelta` is not mutated before commit succeeds.
+ * Returns `event` unchanged when no keys need stripping.
+ */
+function prepareEventForStorage(event: Event): Event {
   const stateDelta = event.actions?.stateDelta;
-  if (!isPlainStateRecord(stateDelta)) {
+  if (!isStateRecord(stateDelta)) {
     return event;
   }
-  if (!Object.keys(stateDelta).some(isUnsafeStorageKey)) {
+  if (
+    !Object.keys(stateDelta).some(
+      (key) => key.startsWith(State.TEMP_PREFIX) || isUnsafeStorageKey(key),
+    )
+  ) {
     return event;
   }
   const cleanedDelta = createEmptyStateMap();
   for (const [key, value] of Object.entries(stateDelta)) {
-    if (!isUnsafeStorageKey(key)) {
+    if (!key.startsWith(State.TEMP_PREFIX) && !isUnsafeStorageKey(key)) {
       cleanedDelta[key] = value;
+      carryDeltaStamp(stateDelta, cleanedDelta, key);
     }
   }
-  carryDeltaStamps(stateDelta, cleanedDelta);
-  event.actions.stateDelta = cleanedDelta;
-  return event;
+  return {
+    ...event,
+    actions: {
+      ...event.actions,
+      stateDelta: cleanedDelta,
+    },
+  };
 }
 
 /**
- * Tracks the newest write-order stamp already committed to storage per
- * `(state, key)` so concurrent DB reloads can update committed keys while
- * preserving newer uncommitted in-memory writes.
+ * Tracks the newest write-order stamp already applied by `appendEvent`
+ * (committed storage keys and applied `temp:` keys) per `(state, key)` so
+ * stale-session reloads (`staleSession: 'reload'`) and queued appends can
+ * distinguish committed/applied writes from newer uncommitted `State.set`
+ * writes.
  */
 const committedStateStamps = new WeakMap<object, Map<string, number>>();
 
-interface LiveStateJournalEntry {
-  key: string;
-  hadKey: boolean;
-  prevValue: unknown;
-  prevStamp: number | undefined;
-  newStamp: number | undefined;
-  propertyWritten: boolean;
+/**
+ * Tracks the highest `writeClock` value observed at `appendEvent` entry when
+ * an unstamped commit preserved a newer concurrent `State.set` write on
+ * `(state, key)`. Any stamped write with `written <= bound` predated that
+ * committed unstamped write and is rejected by `filterScopedDelta`, while the
+ * concurrent write (`written > bound`) remains uncommitted and eligible to
+ * commit.
+ */
+const supersededStateStamps = new WeakMap<object, Map<string, number>>();
+
+const sessionAppendLocks = new WeakMap<Session, Promise<void>>();
+
+/**
+ * Serializes in-process `appendEvent` calls on the same `Session` handle so
+ * revision markers and committed state stamps publish before the next append
+ * reads storage.
+ */
+async function withSessionAppendLock<T>(
+  session: Session,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = sessionAppendLocks.get(session);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  sessionAppendLocks.set(session, gate);
+
+  if (previous) {
+    await previous;
+  }
+  try {
+    return await fn();
+  } finally {
+    if (sessionAppendLocks.get(session) === gate) {
+      sessionAppendLocks.delete(session);
+    }
+    release();
+  }
 }
 
-interface CommittedStampJournalEntry {
-  key: string;
-  prevStamp: number | undefined;
-  newStamp: number;
-}
-
-function getCommittedStateStamp(
-  state: object,
-  key: string,
-): number | undefined {
-  return committedStateStamps.get(state)?.get(key);
-}
-
-function setCommittedStateStamp(
+function recordMaxStateStamp(
+  registry: WeakMap<object, Map<string, number>>,
   state: object,
   key: string,
   stamp: number,
 ): void {
-  let map = committedStateStamps.get(state);
-  if (!map) {
-    map = new Map();
-    committedStateStamps.set(state, map);
-  }
-  map.set(key, stamp);
-}
-
-function deleteCommittedStateStamp(state: object, key: string): void {
-  const map = committedStateStamps.get(state);
-  if (!map) {
+  let map = registry.get(state);
+  const prevStamp = map?.get(key);
+  if (prevStamp !== undefined && stamp <= prevStamp) {
     return;
   }
-  map.delete(key);
-  if (map.size === 0) {
-    committedStateStamps.delete(state);
+  if (!map) {
+    map = new Map();
+    registry.set(state, map);
   }
-}
-
-function recordCommittedStateStamps(
-  state: object,
-  stamps: ReadonlyMap<string, number>,
-): CommittedStampJournalEntry[] {
-  const journal: CommittedStampJournalEntry[] = [];
-  if (stamps.size === 0) {
-    return journal;
-  }
-  let map = committedStateStamps.get(state);
-  for (const [key, stamp] of stamps) {
-    const prevStamp = map?.get(key);
-    if (prevStamp === undefined || stamp > prevStamp) {
-      if (!map) {
-        map = new Map();
-        committedStateStamps.set(state, map);
-      }
-      map.set(key, stamp);
-      journal.push({key, prevStamp, newStamp: stamp});
-    }
-  }
-  return journal;
+  map.set(key, stamp);
 }
 
 function hasUncommittedStateWrite(state: object, key: string): boolean {
@@ -443,257 +465,214 @@ function hasUncommittedStateWrite(state: object, key: string): boolean {
   if (liveStamp === undefined) {
     return false;
   }
-  const committedStamp = getCommittedStateStamp(state, key);
-  return committedStamp === undefined || liveStamp > committedStamp;
+  const committedStamp = committedStateStamps.get(state)?.get(key);
+  if (committedStamp !== undefined && liveStamp <= committedStamp) {
+    return false;
+  }
+  const supersededStamp = supersededStateStamps.get(state)?.get(key);
+  return supersededStamp === undefined || liveStamp > supersededStamp;
 }
 
-function writeLiveStateProperty(
-  target: Record<string, unknown>,
+function hasConcurrentUncommittedWrite(
+  liveState: object,
   key: string,
-  value: unknown,
+  entryWriteClock: number,
 ): boolean {
-  const desc = Object.getOwnPropertyDescriptor(target, key);
-  if (!desc || desc.configurable) {
-    defineStateProperty(target, key, value);
-    return true;
-  }
-  if (desc.writable) {
-    Object.defineProperty(target, key, {value});
-    return true;
-  }
-  return false;
+  const currentStamp = getStateWriteStamp(liveState, key);
+  return (
+    currentStamp !== undefined &&
+    currentStamp > entryWriteClock &&
+    hasUncommittedStateWrite(liveState, key)
+  );
 }
 
-interface ApplyExtensibleLiveStateParams {
-  liveState: Record<string, unknown>;
-  newMergedState: Record<string, unknown>;
-  appliedLiveKeyStamps: ReadonlyMap<string, number>;
-}
-
-function applyExtensibleLiveStateUpdates({
-  liveState,
-  newMergedState,
-  appliedLiveKeyStamps,
-}: ApplyExtensibleLiveStateParams): LiveStateJournalEntry[] {
-  const journal: LiveStateJournalEntry[] = [];
-  for (const key of Object.keys(liveState)) {
-    if (
-      !Object.hasOwn(newMergedState, key) &&
-      !hasUncommittedStateWrite(liveState, key)
-    ) {
-      const desc = Object.getOwnPropertyDescriptor(liveState, key);
-      if (desc?.configurable) {
-        const prevStamp = getStateWriteStamp(liveState, key);
-        journal.push({
-          key,
-          hadKey: true,
-          prevValue: 'value' in desc ? desc.value : liveState[key],
-          prevStamp,
-          newStamp: prevStamp,
-          propertyWritten: true,
-        });
-        delete liveState[key];
-      }
-    }
+function extractTempDelta(
+  rawStateDelta: unknown,
+): Record<string, unknown> | undefined {
+  if (!isStateRecord(rawStateDelta)) {
+    return undefined;
   }
-  for (const [key, value] of Object.entries(newMergedState)) {
-    const hasAppliedStamp = appliedLiveKeyStamps.has(key);
-    // Keep uncommitted live writes that this event did not apply so
-    // unrelated or out-of-order commits cannot roll back pending local
-    // writes, while allowing already-committed keys to reload newer
-    // stored values.
-    if (
-      !hasAppliedStamp &&
-      Object.hasOwn(liveState, key) &&
-      hasUncommittedStateWrite(liveState, key)
-    ) {
+  let tempDelta: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(rawStateDelta)) {
+    if (!key.startsWith(State.TEMP_PREFIX)) {
       continue;
     }
-    const desc = Object.getOwnPropertyDescriptor(liveState, key);
-    const hadKey = desc !== undefined;
-    const prevValue = desc
-      ? 'value' in desc
-        ? desc.value
-        : liveState[key]
-      : undefined;
-    const prevStamp = getStateWriteStamp(liveState, key);
-    const nextStamp = hasAppliedStamp
-      ? appliedLiveKeyStamps.get(key)
-      : prevStamp;
-    const propertyWritten = writeLiveStateProperty(liveState, key, value);
-    if (hasAppliedStamp && nextStamp !== undefined) {
-      setStateWriteStamp(liveState, key, nextStamp);
-    }
-    if (propertyWritten || (hasAppliedStamp && nextStamp !== prevStamp)) {
-      journal.push({
-        key,
-        hadKey,
-        prevValue,
-        prevStamp,
-        newStamp: nextStamp,
-        propertyWritten,
-      });
-    }
+    tempDelta ??= createEmptyStateMap();
+    tempDelta[key] = value;
+    carryDeltaStamp(rawStateDelta, tempDelta, key);
   }
-  for (const [key, nextStamp] of appliedLiveKeyStamps) {
-    if (Object.hasOwn(newMergedState, key)) {
-      continue;
-    }
-    const prevStamp = getStateWriteStamp(liveState, key);
-    setStateWriteStamp(liveState, key, nextStamp);
-    if (nextStamp !== prevStamp) {
-      journal.push({
-        key,
-        hadKey: Object.hasOwn(liveState, key),
-        prevValue: undefined,
-        prevStamp,
-        newStamp: nextStamp,
-        propertyWritten: false,
-      });
-    }
-  }
-  return journal;
+  return tempDelta;
 }
 
-type StateRollbackTarget =
-  | {
-      kind: 'extensible';
-      liveState: Record<string, unknown>;
-      liveStateJournal: readonly LiveStateJournalEntry[];
-      committedStampJournal: readonly CommittedStampJournalEntry[];
-    }
-  | {
-      kind: 'replaced';
-      previousSessionState: Record<string, unknown>;
-      replacedState: object;
-    };
-
-interface SessionRollbackSnapshot {
-  session: Session;
-  previousEvents: readonly Event[];
-  previousLastUpdateTime: number;
-  previousRev: StorageRevisionRecord | undefined;
-  stateTarget: StateRollbackTarget;
-}
-
-function restoreSessionSnapshot(snapshot: SessionRollbackSnapshot): void {
-  const {
-    session,
-    previousEvents,
-    previousLastUpdateTime,
-    previousRev,
-    stateTarget,
-  } = snapshot;
-  session.events.splice(0, session.events.length, ...previousEvents);
-  session.lastUpdateTime = previousLastUpdateTime;
-  if (previousRev) {
-    setStorageRevisionMarker(session, previousRev);
-  } else {
-    clearStorageRevisionMarker(session);
+function filterScopedDelta(
+  scopedDelta: Record<string, unknown>,
+  prefix: string,
+  liveState: Record<string, unknown> | undefined,
+  sourceDelta: Record<string, unknown>,
+  rejectedStorageKeys: Set<string>,
+): void {
+  if (!liveState) {
+    return;
   }
-  switch (stateTarget.kind) {
-    case 'extensible': {
-      for (let i = stateTarget.liveStateJournal.length - 1; i >= 0; i--) {
-        const change = stateTarget.liveStateJournal[i];
-        if (
-          getStateWriteStamp(stateTarget.liveState, change.key) !==
-          change.newStamp
-        ) {
-          continue;
-        }
-        if (change.propertyWritten) {
-          if (change.hadKey) {
-            writeLiveStateProperty(
-              stateTarget.liveState,
-              change.key,
-              change.prevValue,
-            );
-          } else {
-            const desc = Object.getOwnPropertyDescriptor(
-              stateTarget.liveState,
-              change.key,
-            );
-            if (desc?.configurable) {
-              delete stateTarget.liveState[change.key];
-            }
-          }
-        }
-        if (change.prevStamp === undefined) {
-          deleteStateWriteStamp(stateTarget.liveState, change.key);
-        } else {
-          setStateWriteStamp(
-            stateTarget.liveState,
-            change.key,
-            change.prevStamp,
-          );
-        }
-      }
-      for (let i = stateTarget.committedStampJournal.length - 1; i >= 0; i--) {
-        const change = stateTarget.committedStampJournal[i];
-        if (
-          getCommittedStateStamp(stateTarget.liveState, change.key) !==
-          change.newStamp
-        ) {
-          continue;
-        }
-        if (change.prevStamp === undefined) {
-          deleteCommittedStateStamp(stateTarget.liveState, change.key);
-        } else {
-          setCommittedStateStamp(
-            stateTarget.liveState,
-            change.key,
-            change.prevStamp,
-          );
-        }
-      }
-      return;
-    }
-    case 'replaced': {
-      session.state = stateTarget.previousSessionState;
-      committedStateStamps.delete(stateTarget.replacedState);
-      return;
-    }
-    default: {
-      const exhaustive: never = stateTarget;
-      throw new Error(`Unknown rollback target: ${JSON.stringify(exhaustive)}`);
-    }
-  }
-}
-
-interface FilterScopedDeltaParams {
-  scopedDelta: Record<string, unknown>;
-  prefix: string;
-  liveState: Record<string, unknown> | undefined;
-  sourceDelta: Record<string, unknown>;
-  appliedStorageStamps: Map<string, number>;
-  rejectedStorageKeys: Set<string>;
-}
-
-function filterScopedDelta({
-  scopedDelta,
-  prefix,
-  liveState,
-  sourceDelta,
-  appliedStorageStamps,
-  rejectedStorageKeys,
-}: FilterScopedDeltaParams): void {
   for (const key of Object.keys(scopedDelta)) {
     const fullKey = prefix + key;
     const written = getDeltaWriteStamp(sourceDelta, fullKey);
-    const committedStamp = liveState
-      ? getCommittedStateStamp(liveState, fullKey)
-      : undefined;
+    if (written === undefined) {
+      continue;
+    }
+    const committedStamp = committedStateStamps.get(liveState)?.get(fullKey);
+    const supersededStamp = supersededStateStamps.get(liveState)?.get(fullKey);
     if (
-      written !== undefined &&
-      committedStamp !== undefined &&
-      committedStamp > written
+      (committedStamp !== undefined && committedStamp > written) ||
+      (supersededStamp !== undefined && supersededStamp >= written)
     ) {
       delete scopedDelta[key];
       rejectedStorageKeys.add(fullKey);
-      continue;
     }
-    appliedStorageStamps.set(fullKey, written ?? allocateStateWriteStamp());
   }
+}
+
+function applyPostCommitDeltaEntry(
+  liveState: Record<string, unknown>,
+  delta: Record<string, unknown>,
+  key: string,
+  value: unknown,
+  entryWriteClock: number,
+  isStorageKey: boolean,
+): void {
+  const written = getDeltaWriteStamp(delta, key);
+  if (written !== undefined) {
+    if (shouldApplyDeltaWrite(liveState, delta, key)) {
+      defineStateProperty(liveState, key, value);
+    }
+    recordMaxStateStamp(committedStateStamps, liveState, key, written);
+    return;
+  }
+  // Do not let an unstamped commit overwrite a concurrent State.set write or
+  // advance committedStateStamps past it while its own event is still pending.
+  // Record the entry clock bound so any stamped delta written before entry
+  // cannot roll storage back before the concurrent write commits.
+  if (hasConcurrentUncommittedWrite(liveState, key, entryWriteClock)) {
+    if (isStorageKey && entryWriteClock > 0) {
+      recordMaxStateStamp(
+        supersededStateStamps,
+        liveState,
+        key,
+        entryWriteClock,
+      );
+    }
+    return;
+  }
+  if (shouldApplyDeltaWrite(liveState, delta, key)) {
+    defineStateProperty(liveState, key, value);
+    const appliedStamp = getStateWriteStamp(liveState, key);
+    if (appliedStamp !== undefined) {
+      recordMaxStateStamp(committedStateStamps, liveState, key, appliedStamp);
+    }
+  }
+}
+
+function applyPostCommitStateUpdates(
+  session: Session,
+  tempDelta: Record<string, unknown> | undefined,
+  trimmedDelta: Record<string, unknown> | undefined,
+  entryWriteClock: number,
+  rejectedStorageKeys: ReadonlySet<string>,
+  reloadedStorageState: Record<string, unknown> | undefined,
+): void {
+  if (!isStateRecord(session.state)) {
+    return;
+  }
+  const liveState = session.state;
+
+  if (tempDelta) {
+    for (const [key, value] of Object.entries(tempDelta)) {
+      applyPostCommitDeltaEntry(
+        liveState,
+        tempDelta,
+        key,
+        value,
+        entryWriteClock,
+        false,
+      );
+    }
+  }
+  const appliedDeltaKeys = new Set<string>();
+  if (trimmedDelta) {
+    for (const [key, value] of Object.entries(trimmedDelta)) {
+      if (rejectedStorageKeys.has(key)) {
+        continue;
+      }
+      appliedDeltaKeys.add(key);
+      const nextValue =
+        reloadedStorageState && Object.hasOwn(reloadedStorageState, key)
+          ? reloadedStorageState[key]
+          : value;
+      applyPostCommitDeltaEntry(
+        liveState,
+        trimmedDelta,
+        key,
+        nextValue,
+        entryWriteClock,
+        true,
+      );
+    }
+  }
+  if (reloadedStorageState) {
+    for (const [key, value] of Object.entries(reloadedStorageState)) {
+      if (
+        !appliedDeltaKeys.has(key) &&
+        !hasUncommittedStateWrite(liveState, key)
+      ) {
+        defineStateProperty(liveState, key, value);
+      }
+    }
+  }
+}
+
+async function reloadStaleSessionEvents(
+  em: EntityManager,
+  session: Session,
+  event: Event,
+): Promise<void> {
+  try {
+    const storageEvents = await em.find(
+      StorageEvent,
+      {
+        appName: session.appName,
+        userId: session.userId,
+        sessionId: session.id,
+      },
+      {orderBy: {timestamp: 'ASC'}},
+    );
+    session.events = storageEvents.map((se) => se.eventData);
+    upsertSessionEvent(session, event);
+    const lastRev = getStorageRevisionMarker(session);
+    if (lastRev) {
+      setStorageRevisionMarker(session, {
+        ...lastRev,
+        eventsComplete: true,
+        totalEventCount: session.events.length,
+      });
+    }
+  } catch (e: unknown) {
+    logger.warn(
+      `Failed to reload events for stale session ${session.id} after ` +
+        `appendEvent; the event was persisted but session.events may be ` +
+        `missing concurrent appends: ${formatError(e)}`,
+    );
+  }
+}
+
+interface AppendTransactionResult {
+  committedUpdateTime: number;
+  committedUpdateMarker: string;
+  isNewEvent: boolean;
+  sessionWasStale: boolean;
+  callerMutatedLastUpdateTime: boolean;
+  rev: StorageRevisionRecord | undefined;
+  rejectedStorageKeys: Set<string>;
+  reloadedStorageState: Record<string, unknown> | undefined;
 }
 
 /**
@@ -704,7 +683,7 @@ export interface DatabaseSessionServiceOptions extends MikroDBOptions {
    * How to handle stale sessions in {@link DatabaseSessionService.appendEvent}.
    *
    * - `'reject'` (default): throws a {@link StaleSessionError} without persisting changes.
-   * - `'reload'`: reloads stored events and state into the session object after writing.
+   * - `'reload'`: reloads stored events and merges stored state keys in place into the session object after writing without deleting live keys absent from storage.
    *
    * @deprecated 'reload' is deprecated and will be removed in a future release. Use 'reject' (the default) and re-read the session with `getSession` to retry.
    */
@@ -1225,403 +1204,300 @@ export class DatabaseSessionService extends BaseSessionService {
     });
   }
 
+  /**
+   * Appends an event to a session and persists state deltas transactionally.
+   *
+   * On a non-stale append, only the event's own `stateDelta` entries are
+   * applied in place to `session.state` after commit (remote `app:`/`user:`
+   * changes are not reloaded; call {@link DatabaseSessionService.getSession}
+   * to refresh them). When `staleSession` is `'reload'`, stored state keys are
+   * merged in place without deleting live keys absent from storage.
+   *
+   * `session.state` must be extensible and properties written by state deltas
+   * must be configurable, consistent with {@link State.set} and
+   * {@link BaseSessionService.appendEvent}.
+   *
+   * @param request The request to append an event.
+   * @return A promise that resolves to the event that was appended.
+   */
   override async appendEvent({
     session,
     event,
   }: AppendEventRequest): Promise<Event> {
-    await this.init();
-    const em = this.orm!.em.fork();
-
     if (event.partial) {
       return event;
     }
 
-    const stateDelta = event.actions?.stateDelta;
-    const trimmedEvent = stripUnsafeStorageDelta(trimTempDeltaState(event));
-    let sessionWasStale = false;
-    let rollbackSnapshot: SessionRollbackSnapshot | undefined;
+    // Snapshot the write clock and extract temp: keys before any await or
+    // commit so temp: state applies only after commit, failed appends leave
+    // event.actions.stateDelta intact, and concurrent State.set writes during
+    // async work are preserved.
+    const entryWriteClock = getStateWriteClock();
+    const tempDelta = extractTempDelta(event.actions?.stateDelta);
+    const eventForStorage = prepareEventForStorage(event);
+    const trimmedDelta = isStateRecord(eventForStorage.actions?.stateDelta)
+      ? eventForStorage.actions.stateDelta
+      : undefined;
 
-    try {
-      await em.transactional(async (txEm) => {
-        const storageSession = await txEm.findOne(
-          StorageSession,
-          {
-            appName: session.appName,
-            userId: session.userId,
-            id: session.id,
-          },
-          {lockMode: LockMode.PESSIMISTIC_WRITE},
-        );
+    return withSessionAppendLock(session, async () => {
+      await this.init();
+      const orm = this.orm;
+      if (!orm) {
+        throw new Error('Database ORM is not initialized.');
+      }
+      const em = orm.em.fork();
 
-        if (!storageSession) {
-          throw new Error(`Session ${session.id} not found for appendEvent`);
-        }
+      const txResult: AppendTransactionResult = await em.transactional(
+        async (txEm) => {
+          const storageSession = await txEm.findOne(
+            StorageSession,
+            {
+              appName: session.appName,
+              userId: session.userId,
+              id: session.id,
+            },
+            {lockMode: LockMode.PESSIMISTIC_WRITE},
+          );
 
-        // Capture liveState after acquiring PESSIMISTIC_WRITE so concurrent
-        // appendEvent calls on a replaced non-extensible session.state observe
-        // the preceding transaction's committed state and stamps. Delay building
-        // `rollbackSnapshot` until after `await txEm.flush()` so staleness and
-        // DB write errors never touch `session.state` or `stateStamps`.
-        const liveState = isPlainStateRecord(session.state)
-          ? session.state
-          : undefined;
-
-        const storageUpdateTime = storageSession.updateTime.getTime();
-        const storageUpdateMarker = storageSession.updateTime.toISOString();
-        const rev = getStorageRevisionMarker(session);
-        const callerMutatedLastUpdateTime =
-          rev !== undefined &&
-          rev.recordedLastUpdateTime !== session.lastUpdateTime;
-        let effectiveLastUpdateTime = session.lastUpdateTime;
-        let isStale = false;
-
-        if (rev !== undefined && !callerMutatedLastUpdateTime) {
-          if (rev.marker === storageUpdateMarker) {
-            effectiveLastUpdateTime = storageUpdateTime;
-          } else if (
-            rev.unverifiedWrite &&
-            storageUpdateTime % 1000 === 0 &&
-            Math.abs(storageUpdateTime - rev.recordedLastUpdateTime) < 1000 &&
-            (await sessionMatchesStorageRevision(
-              txEm,
-              session,
-              rev.eventsComplete,
-              rev.totalEventCount,
-            ))
-          ) {
-            effectiveLastUpdateTime = storageUpdateTime;
-          } else {
-            isStale = true;
+          if (!storageSession) {
+            throw new Error(`Session ${session.id} not found for appendEvent`);
           }
-        } else if (rev !== undefined) {
-          isStale = storageUpdateTime > effectiveLastUpdateTime;
-        } else if (storageUpdateTime > effectiveLastUpdateTime) {
-          if (await sessionMatchesStorageRevision(txEm, session, false)) {
-            effectiveLastUpdateTime = storageUpdateTime;
-          } else {
-            isStale = true;
-          }
-        }
 
-        if (isStale) {
-          if (this.staleSession === 'reject') {
-            const message =
-              storageUpdateTime > effectiveLastUpdateTime
-                ? `The last_update_time provided in the session object ${formatDateTime(effectiveLastUpdateTime)} is earlier than the update_time in the storage_session ${formatDateTime(storageSession.updateTime)}. Please check if it is a stale session.`
-                : `The session object with last_update_time ${formatDateTime(effectiveLastUpdateTime)} does not match the storage_session revision with update_time ${formatDateTime(storageSession.updateTime)}. Please check if it is a stale session.`;
-            throw new StaleSessionError(message);
-          }
-          sessionWasStale = true;
-        }
+          const liveState = isStateRecord(session.state)
+            ? session.state
+            : undefined;
 
-        let appStateModel = await txEm.findOne(StorageAppState, {
-          appName: session.appName,
-        });
-        if (!appStateModel) {
-          appStateModel = txEm.create(StorageAppState, {
-            appName: session.appName,
-            state: createEmptyStateMap(),
-            updateTime: new Date(),
-          });
-          txEm.persist(appStateModel);
-        }
+          const storageUpdateTime = storageSession.updateTime.getTime();
+          const storageUpdateMarker = storageSession.updateTime.toISOString();
+          const rev = getStorageRevisionMarker(session);
+          const callerMutatedLastUpdateTime =
+            rev !== undefined &&
+            rev.recordedLastUpdateTime !== session.lastUpdateTime;
+          let effectiveLastUpdateTime = session.lastUpdateTime;
+          let isStale = false;
 
-        let userStateModel = await txEm.findOne(StorageUserState, {
-          appName: session.appName,
-          userId: session.userId,
-        });
-        if (!userStateModel) {
-          userStateModel = txEm.create(StorageUserState, {
-            appName: session.appName,
-            userId: session.userId,
-            state: createEmptyStateMap(),
-          });
-          txEm.persist(userStateModel);
-        }
-
-        const appliedStorageStamps = new Map<string, number>();
-        const rejectedStorageKeys = new Set<string>();
-        const trimmedDelta = trimmedEvent.actions?.stateDelta;
-
-        if (trimmedDelta) {
-          const {appDelta, userDelta, sessionDelta} =
-            extractStateDeltas(trimmedDelta);
-
-          filterScopedDelta({
-            scopedDelta: appDelta,
-            prefix: State.APP_PREFIX,
-            liveState,
-            sourceDelta: trimmedDelta,
-            appliedStorageStamps,
-            rejectedStorageKeys,
-          });
-          filterScopedDelta({
-            scopedDelta: userDelta,
-            prefix: State.USER_PREFIX,
-            liveState,
-            sourceDelta: trimmedDelta,
-            appliedStorageStamps,
-            rejectedStorageKeys,
-          });
-          filterScopedDelta({
-            scopedDelta: sessionDelta,
-            prefix: '',
-            liveState,
-            sourceDelta: trimmedDelta,
-            appliedStorageStamps,
-            rejectedStorageKeys,
-          });
-
-          if (Object.keys(appDelta).length > 0) {
-            appStateModel.state = mergeStateMaps(appStateModel.state, appDelta);
-          }
-          if (Object.keys(userDelta).length > 0) {
-            userStateModel.state = mergeStateMaps(
-              userStateModel.state,
-              userDelta,
-            );
-          }
-          if (Object.keys(sessionDelta).length > 0) {
-            storageSession.state = mergeStateMaps(
-              storageSession.state,
-              sessionDelta,
-            );
-          }
-        }
-
-        const eventWhere = {
-          id: trimmedEvent.id,
-          appName: session.appName,
-          userId: session.userId,
-          sessionId: session.id,
-        };
-        const existingEventCount = await txEm.count(StorageEvent, eventWhere);
-
-        if (existingEventCount > 0) {
-          // Update via scalar WHERE columns rather than mutating a managed
-          // StorageEvent in the UnitOfWork: on MsSqlDriver, flushing an entity
-          // whose composite primary key includes a m:1 relation emits an unbound
-          // `[s0].*` table alias in the UPDATE WHERE clause.
-          await txEm.nativeUpdate(StorageEvent, eventWhere, {
-            eventData: omitUndefinedFields(trimmedEvent),
-            timestamp: new Date(trimmedEvent.timestamp),
-          });
-        } else {
-          const newStorageEvent = txEm.create(StorageEvent, {
-            id: trimmedEvent.id,
-            session: storageSession,
-            invocationId: trimmedEvent.invocationId,
-            timestamp: new Date(trimmedEvent.timestamp),
-            eventData: trimmedEvent,
-          });
-          txEm.persist(newStorageEvent);
-        }
-
-        storageSession.updateTime = new Date(event.timestamp);
-
-        // `em.transactional` owns the single commit for this block, so every
-        // mutation has to be staged before the callback returns. MikroORM v7 no
-        // longer picks up scalar and JSON mutations on its own either, so the
-        // three models edited above are persisted explicitly. Flush before
-        // updating the in-memory `session` and stamp WeakMaps so flush failures
-        // never leave dirty in-memory state, and rely on `rollbackSnapshot` to
-        // restore values, stamps, and metadata if COMMIT fails after return.
-        // Recording committed stamps inside the transaction keeps them visible
-        // as soon as the transaction lock releases.
-        txEm.persist([appStateModel, userStateModel, storageSession]);
-        await txEm.flush();
-
-        const newMergedState = mergeStates(
-          asPlainStateRecord(appStateModel.state),
-          asPlainStateRecord(userStateModel.state),
-          asPlainStateRecord(storageSession.state),
-        );
-        const appliedLiveKeyStamps = new Map<string, number>();
-        if (isPlainStateRecord(trimmedDelta)) {
-          for (const key of Object.keys(trimmedDelta)) {
-            if (rejectedStorageKeys.has(key)) {
-              continue;
-            }
-            const written = getDeltaWriteStamp(trimmedDelta, key);
-            if (written === undefined) {
-              const storageStamp = appliedStorageStamps.get(key);
-              if (storageStamp !== undefined) {
-                const currentStamp = liveState
-                  ? getStateWriteStamp(liveState, key)
-                  : undefined;
-                const nextStamp =
-                  currentStamp !== undefined && currentStamp > storageStamp
-                    ? allocateStateWriteStamp()
-                    : storageStamp;
-                appliedStorageStamps.set(key, nextStamp);
-                appliedLiveKeyStamps.set(key, nextStamp);
-              }
-            } else {
-              const currentStamp = liveState
-                ? getStateWriteStamp(liveState, key)
-                : undefined;
-              if (currentStamp === undefined || written >= currentStamp) {
-                appliedLiveKeyStamps.set(key, written);
-              }
-            }
-          }
-        }
-        // temp: keys are never stored, but stay in the in-memory session for the
-        // rest of the invocation: carry over earlier ones, then this event's
-        if (liveState) {
-          for (const [key, value] of Object.entries(liveState)) {
-            if (key.startsWith(State.TEMP_PREFIX)) {
-              defineStateProperty(newMergedState, key, value);
-            }
-          }
-        }
-        if (isPlainStateRecord(stateDelta)) {
-          for (const [key, value] of Object.entries(stateDelta)) {
-            if (!key.startsWith(State.TEMP_PREFIX)) {
-              continue;
-            }
-            const written = getDeltaWriteStamp(stateDelta, key);
-            const currentStamp = liveState
-              ? getStateWriteStamp(liveState, key)
-              : undefined;
-            if (
-              written === undefined ||
-              currentStamp === undefined ||
-              written >= currentStamp
+          if (rev !== undefined && !callerMutatedLastUpdateTime) {
+            if (rev.marker === storageUpdateMarker) {
+              effectiveLastUpdateTime = storageUpdateTime;
+            } else if (
+              rev.unverifiedWrite &&
+              storageUpdateTime % 1000 === 0 &&
+              Math.abs(storageUpdateTime - rev.recordedLastUpdateTime) < 1000 &&
+              (await sessionMatchesStorageRevision(
+                txEm,
+                session,
+                rev.eventsComplete,
+                rev.totalEventCount,
+              ))
             ) {
-              defineStateProperty(newMergedState, key, value);
-              appliedLiveKeyStamps.set(
-                key,
-                written ?? allocateStateWriteStamp(),
+              effectiveLastUpdateTime = storageUpdateTime;
+            } else {
+              isStale = true;
+            }
+          } else if (rev !== undefined) {
+            isStale = storageUpdateTime > effectiveLastUpdateTime;
+          } else if (storageUpdateTime > effectiveLastUpdateTime) {
+            if (await sessionMatchesStorageRevision(txEm, session, false)) {
+              effectiveLastUpdateTime = storageUpdateTime;
+            } else {
+              isStale = true;
+            }
+          }
+
+          let sessionWasStale = false;
+          if (isStale) {
+            if (this.staleSession === 'reject') {
+              const message =
+                storageUpdateTime > effectiveLastUpdateTime
+                  ? `The last_update_time provided in the session object ${formatDateTime(effectiveLastUpdateTime)} is earlier than the update_time in the storage_session ${formatDateTime(storageSession.updateTime)}. Please check if it is a stale session.`
+                  : `The session object with last_update_time ${formatDateTime(effectiveLastUpdateTime)} does not match the storage_session revision with update_time ${formatDateTime(storageSession.updateTime)}. Please check if it is a stale session.`;
+              throw new StaleSessionError(message);
+            }
+            sessionWasStale = true;
+          }
+
+          let appStateModel = await txEm.findOne(StorageAppState, {
+            appName: session.appName,
+          });
+          if (!appStateModel) {
+            appStateModel = txEm.create(StorageAppState, {
+              appName: session.appName,
+              state: createEmptyStateMap(),
+              updateTime: new Date(),
+            });
+            txEm.persist(appStateModel);
+          }
+
+          let userStateModel = await txEm.findOne(StorageUserState, {
+            appName: session.appName,
+            userId: session.userId,
+          });
+          if (!userStateModel) {
+            userStateModel = txEm.create(StorageUserState, {
+              appName: session.appName,
+              userId: session.userId,
+              state: createEmptyStateMap(),
+            });
+            txEm.persist(userStateModel);
+          }
+
+          const rejectedStorageKeys = new Set<string>();
+          if (trimmedDelta) {
+            const {appDelta, userDelta, sessionDelta} =
+              extractStateDeltas(trimmedDelta);
+
+            filterScopedDelta(
+              appDelta,
+              State.APP_PREFIX,
+              liveState,
+              trimmedDelta,
+              rejectedStorageKeys,
+            );
+            filterScopedDelta(
+              userDelta,
+              State.USER_PREFIX,
+              liveState,
+              trimmedDelta,
+              rejectedStorageKeys,
+            );
+            filterScopedDelta(
+              sessionDelta,
+              '',
+              liveState,
+              trimmedDelta,
+              rejectedStorageKeys,
+            );
+
+            if (Object.keys(appDelta).length > 0) {
+              appStateModel.state = mergeStateMaps(
+                appStateModel.state,
+                appDelta,
+              );
+            }
+            if (Object.keys(userDelta).length > 0) {
+              userStateModel.state = mergeStateMaps(
+                userStateModel.state,
+                userDelta,
+              );
+            }
+            if (Object.keys(sessionDelta).length > 0) {
+              storageSession.state = mergeStateMaps(
+                storageSession.state,
+                sessionDelta,
               );
             }
           }
-        }
 
-        const previousEvents = [...session.events];
-        const previousLastUpdateTime = session.lastUpdateTime;
-        if (liveState && Object.isExtensible(liveState)) {
-          const liveStateJournal = applyExtensibleLiveStateUpdates({
-            liveState,
-            newMergedState,
-            appliedLiveKeyStamps,
-          });
-          const committedStampJournal = recordCommittedStateStamps(
-            liveState,
-            appliedStorageStamps,
-          );
-          rollbackSnapshot = {
-            session,
-            previousEvents,
-            previousLastUpdateTime,
-            previousRev: rev,
-            stateTarget: {
-              kind: 'extensible',
-              liveState,
-              liveStateJournal,
-              committedStampJournal,
-            },
-          };
-        } else {
-          rollbackSnapshot = {
-            session,
-            previousEvents,
-            previousLastUpdateTime,
-            previousRev: rev,
-            stateTarget: {
-              kind: 'replaced',
-              previousSessionState: session.state,
-              replacedState: newMergedState,
-            },
-          };
-          for (const [key, stamp] of appliedLiveKeyStamps) {
-            setStateWriteStamp(newMergedState, key, stamp);
-          }
-          if (liveState) {
-            for (const [key, value] of Object.entries(liveState)) {
-              if (appliedLiveKeyStamps.has(key)) {
-                continue;
-              }
-              if (hasUncommittedStateWrite(liveState, key)) {
-                defineStateProperty(newMergedState, key, value);
-                carryStateWriteStamp(liveState, newMergedState, key);
-              } else if (Object.hasOwn(newMergedState, key)) {
-                carryStateWriteStamp(liveState, newMergedState, key);
-              }
-            }
-          }
-          const existingCommittedStamps = liveState
-            ? committedStateStamps.get(liveState)
-            : undefined;
-          if (existingCommittedStamps) {
-            recordCommittedStateStamps(newMergedState, existingCommittedStamps);
-          }
-          recordCommittedStateStamps(newMergedState, appliedStorageStamps);
-          session.state = newMergedState;
-        }
-
-        const isNewEvent = existingEventCount === 0;
-        upsertSessionEvent(session, event);
-        session.lastUpdateTime = storageSession.updateTime.getTime();
-
-        let nextTotalEventCount: number | undefined;
-        if (!callerMutatedLastUpdateTime && !isStale) {
-          if (rev?.totalEventCount !== undefined) {
-            nextTotalEventCount = rev.totalEventCount + (isNewEvent ? 1 : 0);
-          } else if (rev?.eventsComplete === true) {
-            nextTotalEventCount = session.events.length;
-          }
-        }
-
-        setStorageRevisionMarker(session, {
-          marker: storageSession.updateTime.toISOString(),
-          recordedLastUpdateTime: session.lastUpdateTime,
-          unverifiedWrite: true,
-          eventsComplete:
-            !callerMutatedLastUpdateTime &&
-            rev?.eventsComplete === true &&
-            !isStale,
-          totalEventCount: nextTotalEventCount,
-        });
-      });
-    } catch (e: unknown) {
-      if (rollbackSnapshot) {
-        restoreSessionSnapshot(rollbackSnapshot);
-      }
-      throw e;
-    }
-
-    if (sessionWasStale) {
-      try {
-        const storageEvents = await em.find(
-          StorageEvent,
-          {
+          const eventWhere = {
+            id: eventForStorage.id,
             appName: session.appName,
             userId: session.userId,
             sessionId: session.id,
-          },
-          {orderBy: {timestamp: 'ASC'}},
-        );
-        session.events = storageEvents.map((se) => se.eventData);
-        upsertSessionEvent(session, event);
-        const lastRev = getStorageRevisionMarker(session);
-        if (lastRev) {
-          setStorageRevisionMarker(session, {
-            ...lastRev,
-            eventsComplete: true,
-            totalEventCount: session.events.length,
-          });
-        }
-      } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        logger.warn(
-          `Failed to reload events for stale session ${session.id} after ` +
-            `appendEvent; the event was persisted but session.events may be ` +
-            `missing concurrent appends: ${message}`,
-        );
-      }
-    }
+          };
+          const existingEventCount = await txEm.count(StorageEvent, eventWhere);
 
-    return event;
+          if (existingEventCount > 0) {
+            // Update via scalar WHERE columns rather than mutating a managed
+            // StorageEvent in the UnitOfWork: on MsSqlDriver, flushing an entity
+            // whose composite primary key includes a m:1 relation emits an unbound
+            // `[s0].*` table alias in the UPDATE WHERE clause.
+            await txEm.nativeUpdate(StorageEvent, eventWhere, {
+              eventData: omitUndefinedFields(eventForStorage),
+              timestamp: new Date(eventForStorage.timestamp),
+            });
+          } else {
+            const newStorageEvent = txEm.create(StorageEvent, {
+              id: eventForStorage.id,
+              session: storageSession,
+              invocationId: eventForStorage.invocationId,
+              timestamp: new Date(eventForStorage.timestamp),
+              eventData: eventForStorage,
+            });
+            txEm.persist(newStorageEvent);
+          }
+
+          storageSession.updateTime = new Date(eventForStorage.timestamp);
+
+          // MikroORM v7 does not automatically track JSON mutations, so persist
+          // all three state-bearing models explicitly before returning.
+          txEm.persist([appStateModel, userStateModel, storageSession]);
+          await txEm.flush();
+
+          const reloadedStorageState = sessionWasStale
+            ? mergeStates(
+                asPlainStateRecord(appStateModel.state),
+                asPlainStateRecord(userStateModel.state),
+                asPlainStateRecord(storageSession.state),
+              )
+            : undefined;
+
+          return {
+            committedUpdateTime: storageSession.updateTime.getTime(),
+            committedUpdateMarker: storageSession.updateTime.toISOString(),
+            isNewEvent: existingEventCount === 0,
+            sessionWasStale,
+            callerMutatedLastUpdateTime,
+            rev,
+            rejectedStorageKeys,
+            reloadedStorageState,
+          };
+        },
+      );
+
+      const canMutateEventDelta =
+        event.actions !== undefined &&
+        eventForStorage !== event &&
+        isPropertyWritable(event.actions, 'stateDelta');
+      const committedEvent =
+        eventForStorage !== event && !canMutateEventDelta
+          ? eventForStorage
+          : event;
+
+      // Publish session revision metadata before updating session.state so a
+      // TypeError on non-extensible or non-configurable state properties never
+      // leaves session.events, lastUpdateTime, or the revision marker behind DB.
+      upsertSessionEvent(session, committedEvent);
+      session.lastUpdateTime = txResult.committedUpdateTime;
+
+      let nextTotalEventCount: number | undefined;
+      if (!txResult.callerMutatedLastUpdateTime && !txResult.sessionWasStale) {
+        if (txResult.rev?.totalEventCount !== undefined) {
+          nextTotalEventCount =
+            txResult.rev.totalEventCount + (txResult.isNewEvent ? 1 : 0);
+        } else if (txResult.rev?.eventsComplete === true) {
+          nextTotalEventCount = session.events.length;
+        }
+      }
+
+      setStorageRevisionMarker(session, {
+        marker: txResult.committedUpdateMarker,
+        recordedLastUpdateTime: session.lastUpdateTime,
+        unverifiedWrite: true,
+        eventsComplete:
+          !txResult.callerMutatedLastUpdateTime &&
+          txResult.rev?.eventsComplete === true &&
+          !txResult.sessionWasStale,
+        totalEventCount: nextTotalEventCount,
+      });
+
+      if (txResult.sessionWasStale) {
+        await reloadStaleSessionEvents(em, session, committedEvent);
+      }
+
+      if (canMutateEventDelta && event.actions) {
+        event.actions.stateDelta = eventForStorage.actions.stateDelta;
+      }
+
+      applyPostCommitStateUpdates(
+        session,
+        tempDelta,
+        trimmedDelta,
+        entryWriteClock,
+        txResult.rejectedStorageKeys,
+        txResult.reloadedStorageState,
+      );
+
+      return committedEvent;
+    });
   }
 }
