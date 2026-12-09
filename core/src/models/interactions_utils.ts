@@ -18,6 +18,7 @@ import {
 } from '@google/genai';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {logger} from '../utils/logger.js';
+import {InteractionOutcome, interactionOutcome} from './interaction_outcome.js';
 import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
 
@@ -75,6 +76,7 @@ export interface ExtendedInteractionSSEEvent extends Omit<
   interactionId?: string;
   interaction?: {
     id: string;
+    status?: string;
   };
   id?: string;
 }
@@ -614,19 +616,12 @@ export function getLatestModelParts(steps: Interactions.Step[]): Part[] {
 export function convertInteractionToLlmResponse(
   interaction: ExtendedInteraction,
 ): LlmResponse {
-  if (interaction.status === 'failed') {
-    let errorMsg = 'Unknown error';
-    let errorCode = 'UNKNOWN_ERROR';
-    const firstError = interaction.errors?.[0] ?? interaction.error;
-    if (firstError) {
-      errorMsg = firstError.message || errorMsg;
-      errorCode = firstError.code || errorCode;
-    }
-    return {
-      errorCode: errorCode,
-      errorMessage: errorMsg,
-      interactionId: interaction.id,
-    };
+  const outcome = interactionOutcome(
+    interaction.status,
+    interaction.errors?.[0] ?? interaction.error,
+  );
+  if (outcome?.errorCode) {
+    return {...outcome, interactionId: interaction.id};
   }
 
   const parts = getLatestModelParts(interaction.steps || []);
@@ -647,22 +642,35 @@ export function convertInteractionToLlmResponse(
     };
   }
 
-  let finishReason: FinishReason | undefined = undefined;
-  if (
-    interaction.status === 'completed' ||
-    interaction.status === 'requires_action'
-  ) {
-    finishReason = FinishReason.STOP;
-  }
-
   return {
     content: content,
     usageMetadata: usageMetadata,
-    finishReason: finishReason,
-    turnComplete:
-      interaction.status === 'completed' ||
-      interaction.status === 'requires_action',
+    finishReason: outcome?.finishReason,
+    turnComplete: outcome !== undefined,
     interactionId: interaction.id,
+  };
+}
+
+function finalStreamResponse(
+  outcome: InteractionOutcome | undefined,
+  aggregatedParts: Part[],
+  interactionId?: string,
+): LlmResponse | null {
+  if (!outcome) {
+    return null;
+  }
+  if (outcome.errorCode) {
+    return {...outcome, turnComplete: true, interactionId: interactionId};
+  }
+  return {
+    content:
+      aggregatedParts.length > 0
+        ? {role: 'model', parts: [...aggregatedParts]}
+        : undefined,
+    partial: false,
+    turnComplete: true,
+    finishReason: outcome.finishReason,
+    interactionId: interactionId,
   };
 }
 
@@ -812,39 +820,18 @@ export function convertInteractionEventToLlmResponse(
       }
     }
   } else if (eventType === 'interaction.completed') {
-    return {
-      content:
-        aggregatedParts.length > 0
-          ? {role: 'model', parts: [...aggregatedParts]}
-          : undefined,
-      partial: false,
-      turnComplete: true,
-      finishReason: FinishReason.STOP,
-      interactionId: interactionId,
-    };
+    return finalStreamResponse(
+      interactionOutcome(event.interaction?.status ?? 'completed'),
+      aggregatedParts,
+      interactionId,
+    );
   } else if (eventType === 'interaction.status_update') {
     const statusUpdate = event as unknown as ExtendedInteractionStatusUpdate;
-    const status = statusUpdate.status;
-    if (status === 'completed' || status === 'requires_action') {
-      return {
-        content:
-          aggregatedParts.length > 0
-            ? {role: 'model', parts: [...aggregatedParts]}
-            : undefined,
-        partial: false,
-        turnComplete: true,
-        finishReason: FinishReason.STOP,
-        interactionId: interactionId,
-      };
-    } else if (status === 'failed') {
-      const error = statusUpdate.error;
-      return {
-        errorCode: error ? error.code : 'UNKNOWN_ERROR',
-        errorMessage: error ? error.message : 'Unknown error',
-        turnComplete: true,
-        interactionId: interactionId,
-      };
-    }
+    return finalStreamResponse(
+      interactionOutcome(statusUpdate.status, statusUpdate.error),
+      aggregatedParts,
+      interactionId,
+    );
   } else if (eventType === 'error') {
     return {
       errorCode: event.error?.code || event.code || 'UNKNOWN_ERROR',
@@ -993,6 +980,7 @@ export async function* generateContentViaInteractions(
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
     const aggregatedParts: Part[] = [];
+    let finalResponse: LlmResponse | undefined;
     for await (const event of toClosableAsyncIterable(responses)) {
       const interactionId = extractStreamInteractionId(event);
       if (interactionId) {
@@ -1003,17 +991,20 @@ export async function* generateContentViaInteractions(
         aggregatedParts,
         currentInteractionId,
       );
+      if (llmResponse?.turnComplete) {
+        finalResponse = llmResponse;
+      }
       if (llmResponse) {
         yield llmResponse;
       }
     }
 
-    if (aggregatedParts.length > 0) {
+    if (aggregatedParts.length > 0 && !finalResponse?.errorCode) {
       yield {
         content: {role: 'model', parts: aggregatedParts},
         partial: false,
         turnComplete: true,
-        finishReason: FinishReason.STOP,
+        finishReason: finalResponse?.finishReason ?? FinishReason.STOP,
         interactionId: currentInteractionId,
       };
     }
