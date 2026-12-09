@@ -6,6 +6,7 @@
 
 import {AuthConfig} from '../../auth/auth_tool.js';
 import {createEvent, Event, isEvent} from '../../events/event.js';
+import {defineStateProperty} from '../../sessions/internal_state.js';
 import {carryDeltaStamp} from '../../sessions/state_write_order.js';
 import {BaseNode, BaseNodeConfig, isContent, toContent} from '../base_node.js';
 import {NodeContext} from '../node_context.js';
@@ -172,10 +173,10 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
       shadow = new Map<string, unknown>();
       this.attachedStateByCtx.set(ctx, shadow);
     }
-    const delta: Record<string, unknown> = Object.create(null);
+    const delta: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(ctx.actions.stateDelta)) {
       if (!shadow.has(key) || shadow.get(key) !== value) {
-        delta[key] = value;
+        defineStateProperty(delta, key, value);
         shadow.set(key, value);
         // Carry the write order onto the drained copy, reading the stamp as it
         // stands now — this is the write that this event reports.
@@ -229,8 +230,15 @@ export class FunctionNode<TInput = unknown, TOutput = unknown> extends BaseNode<
         // The handler's own writes on the event it yielded win over the
         // node's accumulated context state.
         const eventDelta = event.actions.stateDelta;
-        const merged: Record<string, unknown> = Object.create(null);
-        Object.assign(merged, stateDelta, eventDelta);
+        const merged: Record<string, unknown> = {};
+        for (const source of [
+          stateDelta,
+          ...(eventDelta ? [eventDelta] : []),
+        ]) {
+          for (const [key, value] of Object.entries(source)) {
+            defineStateProperty(merged, key, value);
+          }
+        }
         for (const key of Object.keys(merged)) {
           carryDeltaStamp(
             eventDelta && Object.hasOwn(eventDelta, key)

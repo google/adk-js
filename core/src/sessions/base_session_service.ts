@@ -8,6 +8,7 @@ import {cloneDeep} from 'lodash-es';
 
 import {Event} from '../events/event.js';
 
+import {defineStateProperty} from './internal_state.js';
 import {CompositeSessionKey, Session} from './session.js';
 import {State} from './state.js';
 import {carryDeltaStamps, shouldApplyDeltaWrite} from './state_write_order.js';
@@ -225,17 +226,10 @@ export abstract class BaseSessionService {
       ) {
         continue;
       }
-      // `session.state` is not always a null-prototype map — a caller can hand
-      // us a session whose state is a plain object literal — and on a plain
-      // object `state['__proto__'] = value` reaches the inherited `__proto__`
-      // setter, which replaces the object's prototype instead of storing the
-      // entry. `defineProperty` always creates an own property.
-      Object.defineProperty(session.state, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      // On a plain object, `state['__proto__'] = value` invokes the inherited
+      // `__proto__` setter instead of storing an own entry.
+      // `defineStateProperty` always defines an own data property.
+      defineStateProperty(session.state, key, value);
     }
   }
 }
@@ -262,13 +256,10 @@ export function trimTempDeltaState(event: Event): Event {
   }
 
   const stateDelta = event.actions.stateDelta;
-  // Null-prototype: the caller controls these keys, and copying a `__proto__`
-  // key into a plain object literal invokes the inherited `__proto__` setter,
-  // which drops the entry and re-parents the map. See `trimTempState`.
-  const filteredStateDelta: Record<string, unknown> = Object.create(null);
+  const filteredStateDelta: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(stateDelta)) {
     if (!key.startsWith(State.TEMP_PREFIX)) {
-      filteredStateDelta[key] = value;
+      defineStateProperty(filteredStateDelta, key, value);
     }
   }
 
@@ -282,46 +273,44 @@ export function trimTempDeltaState(event: Event): Event {
 /**
  * Removes temporary state keys from the state.
  *
- * The result is a null-prototype map. `state` comes straight off the request
- * body on a dev server (`POST /apps/:appName/users/:userId/sessions/:sessionId`),
- * and `JSON.parse` makes `__proto__` an own key, so copying it into a plain
- * object literal would invoke the inherited `__proto__` setter: the entry is
- * dropped and the new state object is re-parented onto the attacker's object.
+ * Populates a plain object with `Object.defineProperty` so an own
+ * `__proto__` key remains an own data property without mutating
+ * `Object.prototype` or re-parenting the returned object.
  */
 export function trimTempState(
   state: Record<string, unknown>,
 ): Record<string, unknown> {
-  const filteredState: Record<string, unknown> = Object.create(null);
+  const filteredState: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(state)) {
     if (!key.startsWith(State.TEMP_PREFIX)) {
-      filteredState[key] = value;
+      defineStateProperty(filteredState, key, value);
     }
   }
   return filteredState;
 }
 
 /**
- * Merges app state, user state, and session state into a null-prototype map.
+ * Merges app state, user state, and session state into a plain object.
  *
  * @param appState The application state.
  * @param userState The user state.
  * @param sessionState The session state.
- * @return The merged null-prototype state map.
+ * @return The merged state object.
  */
 export function mergeStates(
   appState: Record<string, unknown> = {},
   userState: Record<string, unknown> = {},
   sessionState: Record<string, unknown> = {},
-) {
-  const merged: Record<string, unknown> = Object.create(null);
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(sessionState)) {
-    merged[k] = cloneDeep(v);
+    defineStateProperty(merged, k, cloneDeep(v));
   }
   for (const [k, v] of Object.entries(appState)) {
-    merged[State.APP_PREFIX + k] = cloneDeep(v);
+    defineStateProperty(merged, State.APP_PREFIX + k, cloneDeep(v));
   }
   for (const [k, v] of Object.entries(userState)) {
-    merged[State.USER_PREFIX + k] = cloneDeep(v);
+    defineStateProperty(merged, State.USER_PREFIX + k, cloneDeep(v));
   }
   return merged;
 }
