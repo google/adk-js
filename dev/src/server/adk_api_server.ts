@@ -15,11 +15,14 @@ import {
   BaseArtifactService,
   BaseCredentialService,
   BaseMemoryService,
+  BasePlugin,
   BaseSessionService,
   bearerTokenAuthenticator,
   closeRunners,
   convertSessionToEvalInvocations,
   createEmptyState,
+  createEvent,
+  createEventActions,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -62,6 +65,7 @@ import {
   Runner,
   runWithAgentEngineContext,
   type Session,
+  SessionNotFoundError,
   StreamingMode,
   toA2a,
   toA2aUserBuilder,
@@ -72,6 +76,7 @@ import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';
 import cors from 'cors';
 import express, {Request, Response} from 'express';
+import {randomUUID} from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
@@ -83,8 +88,10 @@ export type {AddSessionToEvalSetRequest, RunEvalRequest, RunEvalResult};
 import {AgentChangeEventHandler} from '../utils/agent_change_handler.js';
 import {AgentFileOptions, AgentLoader} from '../utils/agent_loader.js';
 import type {BaseAgentLoader} from '../utils/base_agent_loader.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {formatHeaderForLog} from '../utils/log_utils.js';
 import {AdkLogger} from '../utils/logger.js';
+import {loadExtraPlugins} from '../utils/plugin_loader.js';
 import {SharedValue} from '../utils/shared_value.js';
 import {
   ApiServerSpanExporter,
@@ -112,7 +119,9 @@ import {
   parseAllowedOrigins,
 } from './origin_check.js';
 import {
+  hasControlChar,
   validateArtifactNameSegment,
+  validateLogoConfig,
   validateRequestPathSegment,
 } from './path_validation_utils.js';
 import {
@@ -173,6 +182,24 @@ export interface ApiCreateSessionRequest {
   state?: Record<string, unknown>;
   /** Events to initialize the session with. */
   events?: Event[];
+}
+
+/**
+ * Request body for `PATCH /apps/:appName/users/:userId/memory` to ingest a
+ * session into memory.
+ */
+export interface UpdateMemoryRequest {
+  /** The ID of the session to add to memory. */
+  sessionId: string;
+}
+
+/**
+ * Request body for `PATCH /apps/:appName/users/:userId/sessions/:sessionId`
+ * to update session state without running an agent.
+ */
+export interface UpdateSessionRequest {
+  /** The state changes to apply to the session. */
+  stateDelta: Record<string, unknown>;
 }
 
 /**
@@ -256,31 +283,36 @@ export interface ServerOptions {
    */
   a2aAuthToken?: string;
   reloadAgents?: boolean;
+  /**
+   * Extra plugins to attach to every agent {@link Runner} created by this
+   * server. Accepts pre-instantiated {@link BasePlugin} objects or module
+   * specifiers (`<moduleSpecifier>#<exportName>` or `<moduleSpecifier>`).
+   */
+  extraPlugins?: ReadonlyArray<string | BasePlugin>;
   registerProcessors?: (tracerProvider: TracerProvider) => void;
+  /**
+   * Text to display in the logo of the Web UI. Must be a non-empty trimmed
+   * string without control characters and paired with `logoImageUrl` when
+   * `serveDebugUI` is `true`.
+   */
+  logoText?: string;
+  /**
+   * URL of an image to display in the logo of the Web UI. Must be a non-empty
+   * trimmed `http:` / `https:` URL (without embedded credentials or
+   * backslashes) or safe relative path (without `//`, `\\`, or traversal
+   * segments) without control characters, and paired with `logoText` when
+   * `serveDebugUI` is `true`.
+   */
+  logoImageUrl?: string;
 }
 
-/**
- * Returns a readable message for a thrown value. Reads a string `message`
- * property when present, so plain error objects do not print as
- * "[object Object]".
- */
-function getErrorMessage(e: unknown): string {
-  if (
-    typeof e === 'object' &&
-    e !== null &&
-    'message' in e &&
-    typeof e.message === 'string'
-  ) {
-    return e.message;
+function resolveDirectoryBase(dir?: string): string {
+  const target = dir ?? process.cwd();
+  const resolved = path.resolve(target);
+  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    return path.dirname(resolved);
   }
-  if (typeof e === 'string') {
-    return e;
-  }
-  try {
-    return JSON.stringify(e) ?? String(e);
-  } catch {
-    return String(e);
-  }
+  return resolved;
 }
 
 /**
@@ -338,6 +370,7 @@ export class AdkApiServer {
    * aliases `Object.prototype` on write.
    */
   private readonly runnerCache: Record<string, Runner> = Object.create(null);
+  private readonly runnerLocks = new Map<string, Promise<void>>();
   private readonly retiredRunners = new Set<Runner>();
   private readonly activeRunCounts = new Map<Runner, number>();
   private readonly closingRetiredRunners = new Set<Promise<void>>();
@@ -371,6 +404,9 @@ export class AdkApiServer {
   private memoryExporter: InMemoryExporter;
   private readonly logger: Logger;
   private readonly a2a: boolean;
+  private readonly extraPlugins: Array<string | BasePlugin>;
+  private readonly logoText?: string;
+  private readonly logoImageUrl?: string;
   private requestHooks?: AgentRuntimeRequestHooks;
 
   constructor(options: ServerOptions) {
@@ -384,12 +420,7 @@ export class AdkApiServer {
       options.artifactService ?? new InMemoryArtifactService();
     this.credentialService =
       options.credentialService ?? new InMemoryCredentialService();
-    const configuredAgentsDir = options.agentsDir ?? process.cwd();
-    const evalBaseDir =
-      fs.existsSync(configuredAgentsDir) &&
-      fs.statSync(configuredAgentsDir).isFile()
-        ? path.dirname(path.resolve(configuredAgentsDir))
-        : path.resolve(configuredAgentsDir);
+    const evalBaseDir = resolveDirectoryBase(options.agentsDir);
     this.evalSetsManager =
       options.evalSetsManager ?? new LocalEvalSetsManager(evalBaseDir);
     this.evalSetResultsManager =
@@ -397,6 +428,20 @@ export class AdkApiServer {
       new LocalEvalSetResultsManager(evalBaseDir);
     this.ownsAgentLoader = options.agentLoader === undefined;
     this.reloadAgents = options.reloadAgents ?? false;
+    this.extraPlugins = options.extraPlugins ? [...options.extraPlugins] : [];
+    this.serveDebugUI = options.serveDebugUI ?? false;
+    this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
+    if (
+      this.serveDebugUI &&
+      (options.logoText !== undefined || options.logoImageUrl !== undefined)
+    ) {
+      const validatedLogo = validateLogoConfig(
+        options.logoText,
+        options.logoImageUrl,
+      );
+      this.logoText = validatedLogo.logoText;
+      this.logoImageUrl = validatedLogo.logoImageUrl;
+    }
     this.agentLoader =
       options.agentLoader ??
       new AgentLoader(
@@ -404,8 +449,6 @@ export class AdkApiServer {
         options.agentFileLoadOptions,
         this.reloadAgents,
       );
-    this.serveDebugUI = options.serveDebugUI ?? false;
-    this.enableDevRoutes = options.enableDevRoutes ?? this.serveDebugUI;
     this.allowUnauthenticated = options.allowUnauthenticated === true;
     // A browser sends one Origin per request, so a comma-separated
     // `--allow_origins` must become a list: `cors` never matches the joined
@@ -789,6 +832,29 @@ export class AdkApiServer {
     if (this.serveDebugUI) {
       app.get('/', (req: Request, res: Response) => {
         res.redirect('/dev-ui/');
+      });
+      // Registered before the static mount below so dynamic runtime config
+      // always takes precedence over any bundled runtime-config.json on disk.
+      app.get(
+        '/dev-ui/assets/config/runtime-config.json',
+        (_req: Request, res: Response) => {
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            backendUrl: '',
+            ...(this.logoText && this.logoImageUrl
+              ? {logo: {text: this.logoText, imageUrl: this.logoImageUrl}}
+              : {}),
+          });
+        },
+      );
+      // Intentionally returns camelCase keys to match AdkApiServer's JSON
+      // wire format rather than adk-python's snake_case (`logo_text` /
+      // `logo_image_url`); the bundled Web UI reads runtime-config.json.
+      app.get('/dev-ui/config', (_req: Request, res: Response) => {
+        res.json({
+          logoText: this.logoText ?? null,
+          logoImageUrl: this.logoImageUrl ?? null,
+        });
       });
       app.use(
         '/dev-ui',
@@ -1409,6 +1475,51 @@ export class AdkApiServer {
       },
     );
 
+    app.patch(
+      '/apps/:appName/users/:userId/sessions/:sessionId',
+      async (req: Request, res: Response) => {
+        try {
+          const appName = req.params['appName'];
+          const userId = req.params['userId'];
+          const sessionId = req.params['sessionId'];
+          const {stateDelta} = parseUpdateSessionRequest(req.body);
+
+          const session = await this.sessionService.getSession({
+            appName,
+            userId,
+            sessionId,
+          });
+
+          if (!session) {
+            res.status(404).json({error: `Session not found: ${sessionId}`});
+            return;
+          }
+
+          const stateUpdateEvent = createEvent({
+            invocationId: `p-${randomUUID()}`,
+            author: 'user',
+            actions: createEventActions({stateDelta}),
+          });
+
+          await this.sessionService.appendEvent({
+            session,
+            event: stateUpdateEvent,
+          });
+
+          res.json(publicSession(session));
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          const error = `Failed to update session: ${getErrorMessage(e)}`;
+
+          res.status(500).json({error});
+          this.logger.error(error);
+        }
+      },
+    );
+
     // ----------------------- Artifact related endpoints ----------------------
     app.get(
       '/apps/:appName/users/:userId/sessions/:sessionId/artifacts/:artifactName',
@@ -1576,6 +1687,40 @@ export class AdkApiServer {
             return;
           }
           const error = `Failed to delete artifact: ${e}`;
+
+          res.status(500).json({error});
+          this.logger.error(error);
+        }
+      },
+    );
+
+    // ------------------------ Memory related endpoints -----------------------
+    app.patch(
+      '/apps/:appName/users/:userId/memory',
+      async (req: Request, res: Response) => {
+        try {
+          const appName = req.params['appName'];
+          const userId = req.params['userId'];
+          const {sessionId} = parseUpdateMemoryRequest(req.body);
+
+          const session = await this.sessionService.getSession({
+            appName,
+            userId,
+            sessionId,
+          });
+          if (!session) {
+            res.status(404).json({error: `Session not found: ${sessionId}`});
+            return;
+          }
+
+          await this.memoryService.addSessionToMemory(session);
+          res.status(200).json({});
+        } catch (e: unknown) {
+          if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          const error = `Failed to add session to memory: ${getErrorMessage(e)}`;
 
           res.status(500).json({error});
           this.logger.error(error);
@@ -2090,27 +2235,25 @@ export class AdkApiServer {
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
+      let parsed: ParsedRunAgentRequest;
+      try {
+        parsed = parseRunAgentRequest(req.body);
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        throw e;
+      }
       const {
         appName,
         userId,
         sessionId,
         newMessage,
+        invocationId,
         stateDelta,
         customMetadata,
-      } = req.body ?? {};
-      const validationError =
-        getAppNameError(appName) ??
-        getPathSegmentError(userId, 'userId') ??
-        getPathSegmentError(sessionId, 'sessionId') ??
-        getCallerStateError(stateDelta, 'stateDelta');
-      if (validationError) {
-        res.status(400).json({error: validationError});
-        return;
-      }
-      if (typeof userId !== 'string') {
-        res.status(400).json({error: 'userId must be a string.'});
-        return;
-      }
+      } = parsed;
       if (!this.authorizeTargetUser(req, res, userId)) {
         return;
       }
@@ -2157,6 +2300,7 @@ export class AdkApiServer {
             userId,
             sessionId,
             newMessage,
+            invocationId,
             stateDelta,
             customMetadata,
             abortSignal: abortController.signal,
@@ -2168,6 +2312,11 @@ export class AdkApiServer {
         responseCompleted = true;
         res.json(events);
       } catch (e: unknown) {
+        if (events.length === 0 && e instanceof SessionNotFoundError) {
+          responseCompleted = true;
+          res.status(404).json({error: getErrorMessage(e)});
+          return;
+        }
         const error = `Failed to run agent: ${e}`;
 
         res.status(500).json({error, events});
@@ -2568,7 +2717,7 @@ export class AdkApiServer {
             sessionId: effectiveSessionId,
             // `Runner.runAsync` accepts a run with no new message, which this
             // route has always allowed.
-            newMessage: request.newMessage as Content,
+            newMessage: request.newMessage,
             stateDelta: request.stateDelta,
             customMetadata: request.customMetadata,
             runConfig: request.runConfig,
@@ -2581,6 +2730,10 @@ export class AdkApiServer {
       } catch (e: unknown) {
         if (!runStarted && e instanceof InputValidationError) {
           res.status(400).json({error: e.message});
+          return;
+        }
+        if (events.length === 0 && e instanceof SessionNotFoundError) {
+          res.status(404).json({error: getErrorMessage(e)});
           return;
         }
         const error = `Failed to run agent via Reasoning Engine API: ${e}`;
@@ -2646,7 +2799,7 @@ export class AdkApiServer {
               userId,
               sessionId: session.id,
               // `Runner.runAsync` accepts a run with no new message.
-              newMessage: request.newMessage as Content,
+              newMessage: request.newMessage,
               stateDelta: request.stateDelta,
               customMetadata: request.customMetadata,
               runConfig: request.runConfig,
@@ -2663,6 +2816,10 @@ export class AdkApiServer {
             res.status(400).json({error: e.message});
             return;
           }
+          if (!streaming && e instanceof SessionNotFoundError) {
+            res.status(404).json({error: getErrorMessage(e)});
+            return;
+          }
           const error = `Failed to run agent via Reasoning Engine API: ${e}`;
           this.logger.error(error);
           if (!streaming) {
@@ -2675,28 +2832,26 @@ export class AdkApiServer {
     );
 
     app.post('/run_sse', async (req: Request, res: Response) => {
+      let parsed: ParsedRunAgentRequest;
+      try {
+        parsed = parseRunAgentRequest(req.body);
+      } catch (e: unknown) {
+        if (e instanceof InputValidationError) {
+          res.status(400).json({error: e.message});
+          return;
+        }
+        throw e;
+      }
       const {
         appName,
         userId,
         sessionId,
         newMessage,
+        invocationId,
         streaming,
         stateDelta,
         customMetadata,
-      } = req.body ?? {};
-      const validationError =
-        getAppNameError(appName) ??
-        getPathSegmentError(userId, 'userId') ??
-        getPathSegmentError(sessionId, 'sessionId') ??
-        getCallerStateError(stateDelta, 'stateDelta');
-      if (validationError) {
-        res.status(400).json({error: validationError});
-        return;
-      }
-      if (typeof userId !== 'string') {
-        res.status(400).json({error: 'userId must be a string.'});
-        return;
-      }
+      } = parsed;
       if (!this.authorizeTargetUser(req, res, userId)) {
         return;
       }
@@ -2751,6 +2906,7 @@ export class AdkApiServer {
             userId,
             sessionId,
             newMessage,
+            invocationId,
             stateDelta,
             customMetadata,
             runConfig: {
@@ -2776,6 +2932,10 @@ export class AdkApiServer {
             }
           }
         } else {
+          if (e instanceof SessionNotFoundError) {
+            res.status(404).json({error: getErrorMessage(e)});
+            return;
+          }
           const error = `Failed to run agent: ${e}`;
 
           res.status(500).json({error});
@@ -3324,6 +3484,9 @@ export class AdkApiServer {
   async stop(): Promise<void> {
     this.agentChangeWatcher?.close();
     this.agentChangeWatcher = undefined;
+    if (this.runnerLocks.size > 0) {
+      await Promise.allSettled([...this.runnerLocks.values()]);
+    }
     const runners = [
       ...Object.values(this.runnerCache),
       ...this.retiredRunners,
@@ -3439,30 +3602,76 @@ export class AdkApiServer {
     await closePromise;
   }
 
+  private resolvePluginBaseDir(): string {
+    return resolveDirectoryBase(this.agentsDir);
+  }
+
+  private async withRunnerLock<T>(
+    appName: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.runnerLocks.get(appName) ?? Promise.resolve();
+    let release: () => void = () => {};
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.runnerLocks.set(appName, current);
+    try {
+      await previous;
+      return await fn();
+    } finally {
+      if (this.runnerLocks.get(appName) === current) {
+        this.runnerLocks.delete(appName);
+      }
+      release();
+    }
+  }
+
   private async getRunner(
     agentOrApp: RunnableRoot | App,
     appName: string,
   ): Promise<Runner> {
-    const isAppInstance = isApp(agentOrApp);
-    const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
-    const shouldClean = this.runnersToClean.delete(appName);
-    const previousRunner = this.runnerCache[appName];
-    if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
-      this.runnerCache[appName] = new Runner({
-        app: isAppInstance ? agentOrApp : undefined,
-        appName,
-        agent,
-        memoryService: this.memoryService,
-        sessionService: this.sessionService,
-        artifactService: this.artifactService,
-        credentialService: this.credentialService,
-      });
-      if (previousRunner) {
-        await this.retireRunner(previousRunner);
+    let retirePromise: Promise<void> | undefined;
+    const runner = await this.withRunnerLock(appName, async () => {
+      const isAppInstance = isApp(agentOrApp);
+      const agent = isAppInstance ? agentOrApp.rootAgent : agentOrApp;
+      const shouldClean = this.runnersToClean.delete(appName);
+      const previousRunner = this.runnerCache[appName];
+      if (shouldClean || !previousRunner || previousRunner.agent !== agent) {
+        const appPlugins = isAppInstance ? (agentOrApp.plugins ?? []) : [];
+        const extraPluginInstances =
+          this.extraPlugins.length > 0
+            ? await loadExtraPlugins(this.extraPlugins, {
+                baseDir: this.resolvePluginBaseDir(),
+                logger: this.logger,
+                existingPluginNames: appPlugins.map((plugin) => plugin.name),
+              })
+            : [];
+        this.runnerCache[appName] = new Runner({
+          app: isAppInstance ? agentOrApp : undefined,
+          appName,
+          agent,
+          ...(extraPluginInstances.length > 0
+            ? {plugins: extraPluginInstances}
+            : {}),
+          memoryService: this.memoryService,
+          sessionService: this.sessionService,
+          artifactService: this.artifactService,
+          credentialService: this.credentialService,
+        });
+        if (previousRunner) {
+          // Start retiring before releasing the lock so stop() tracks it, then
+          // await outside so concurrent cache hits do not wait on cleanup.
+          retirePromise = this.retireRunner(previousRunner);
+        }
       }
-    }
 
-    return this.runnerCache[appName];
+      return this.runnerCache[appName];
+    });
+    if (retirePromise) {
+      await retirePromise;
+    }
+    return runner;
   }
 
   private async listEvalSetIds(appName: string): Promise<string[]> {
@@ -3581,7 +3790,8 @@ export class AdkApiServer {
     appName: string;
     userId: string;
     sessionId: string;
-    newMessage: Content;
+    newMessage?: Content;
+    invocationId?: string;
     stateDelta?: Record<string, unknown>;
     customMetadata?: Record<string, unknown>;
     runConfig?: RunConfig;
@@ -3605,6 +3815,7 @@ export class AdkApiServer {
           userId: options.userId,
           sessionId: options.sessionId,
           newMessage: options.newMessage,
+          invocationId: options.invocationId,
           runConfig: options.runConfig,
           stateDelta: options.stateDelta,
           customMetadata: options.customMetadata,
@@ -3645,6 +3856,172 @@ function parseEvalSetIdFromCreateBody(rawBody: unknown): string {
   }
   const rawEvalSetId = rawEvalSet['evalSetId'] ?? rawEvalSet['eval_set_id'];
   return assertPathSegmentParam(rawEvalSetId, 'evalSetId');
+}
+
+/**
+ * Validates and normalizes an incoming `PATCH .../memory` request body into
+ * an {@link UpdateMemoryRequest}, accepting `sessionId` or `session_id` at the
+ * JSON wire boundary.
+ */
+function parseUpdateMemoryRequest(rawBody: unknown): UpdateMemoryRequest {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError('Update memory request is invalid.');
+  }
+  const rawSessionId =
+    Object.hasOwn(rawBody, 'sessionId') && rawBody['sessionId'] !== undefined
+      ? rawBody['sessionId']
+      : Object.hasOwn(rawBody, 'session_id')
+        ? rawBody['session_id']
+        : undefined;
+  if (rawSessionId === undefined || rawSessionId === null) {
+    throw new InputValidationError('Update memory request is invalid.');
+  }
+  return {
+    sessionId: assertPathSegmentParam(rawSessionId, 'sessionId'),
+  };
+}
+
+/**
+ * Validates and normalizes an incoming `PATCH .../sessions/:sessionId`
+ * request body into an {@link UpdateSessionRequest}, accepting `stateDelta` or
+ * `state_delta` at the JSON wire boundary and rejecting conflicting aliases or
+ * disallowed state keys.
+ */
+function parseUpdateSessionRequest(rawBody: unknown): UpdateSessionRequest {
+  if (!isJsonRecord(rawBody)) {
+    throw new InputValidationError('Update session request is invalid.');
+  }
+  const hasCamel =
+    Object.hasOwn(rawBody, 'stateDelta') && rawBody['stateDelta'] !== undefined;
+  const hasSnake =
+    Object.hasOwn(rawBody, 'state_delta') &&
+    rawBody['state_delta'] !== undefined;
+  if (hasCamel && hasSnake) {
+    throw new InputValidationError(
+      'Update session request cannot specify both stateDelta and state_delta.',
+    );
+  }
+  const rawStateDelta = hasCamel
+    ? rawBody['stateDelta']
+    : hasSnake
+      ? rawBody['state_delta']
+      : undefined;
+  if (rawStateDelta === undefined || rawStateDelta === null) {
+    throw new InputValidationError('Update session request is invalid.');
+  }
+  assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta');
+  return {stateDelta: rawStateDelta};
+}
+
+interface ParsedRunAgentRequest {
+  appName: string;
+  userId: string;
+  sessionId: string;
+  newMessage?: Content;
+  streaming: boolean;
+  stateDelta?: Record<string, unknown>;
+  customMetadata?: Record<string, unknown>;
+  invocationId?: string;
+}
+
+/**
+ * Validates an optional invocation ID that may be omitted (`undefined` or
+ * `null`), requiring a safe single path segment without control characters or
+ * leading/trailing whitespace.
+ */
+function parseOptionalInvocationId(
+  value: unknown,
+  fieldName: string,
+): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const validated = assertPathSegmentParam(value, fieldName);
+  if (hasControlChar(validated)) {
+    throw new InputValidationError(
+      `${fieldName} must not contain control characters.`,
+    );
+  }
+  if (validated !== validated.trim()) {
+    throw new InputValidationError(
+      `${fieldName} must not have leading or trailing whitespace.`,
+    );
+  }
+  return validated;
+}
+
+/**
+ * Validates and normalizes the JSON body for `POST /run` and `POST /run_sse`,
+ * ensuring safe path segments, caller-allowed `stateDelta` keys, valid
+ * optional `invocationId`, and at least one of `newMessage` or `invocationId`.
+ */
+function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
+  const body = rawBody === undefined ? {} : rawBody;
+  if (!isJsonRecord(body)) {
+    throw new InputValidationError(
+      'Invalid run request: expected a JSON object.',
+    );
+  }
+  const appName = assertPathSegmentParam(body['appName'], 'appName');
+  const userId = assertPathSegmentParam(body['userId'], 'userId');
+  const sessionId = assertPathSegmentParam(body['sessionId'], 'sessionId');
+
+  const rawStateDelta = body['stateDelta'];
+  let stateDelta: Record<string, unknown> | undefined;
+  if (rawStateDelta !== undefined && rawStateDelta !== null) {
+    assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta');
+    stateDelta = rawStateDelta;
+  }
+
+  const camelInvocationId = parseOptionalInvocationId(
+    body['invocationId'],
+    'invocationId',
+  );
+  const snakeInvocationId = parseOptionalInvocationId(
+    body['invocation_id'],
+    'invocationId',
+  );
+  if (
+    camelInvocationId !== undefined &&
+    snakeInvocationId !== undefined &&
+    camelInvocationId !== snakeInvocationId
+  ) {
+    throw new InputValidationError(
+      'Run request cannot specify conflicting invocationId and invocation_id.',
+    );
+  }
+  const invocationId = camelInvocationId ?? snakeInvocationId;
+
+  const rawNewMessage = body['newMessage'];
+  let newMessage: Content | undefined;
+  if (rawNewMessage !== undefined && rawNewMessage !== null) {
+    if (!isJsonRecord(rawNewMessage)) {
+      throw new InputValidationError('newMessage must be an object.');
+    }
+    // Validated above as a plain JSON object at the HTTP wire boundary.
+    newMessage = rawNewMessage as Content;
+  }
+
+  if (newMessage === undefined && invocationId === undefined) {
+    throw new InputValidationError(
+      'Either newMessage or invocationId is required.',
+    );
+  }
+
+  const customMetadata = isJsonRecord(body['customMetadata'])
+    ? body['customMetadata']
+    : undefined;
+
+  return {
+    appName,
+    userId,
+    sessionId,
+    ...(newMessage !== undefined ? {newMessage} : {}),
+    streaming: Boolean(body['streaming']),
+    ...(stateDelta !== undefined ? {stateDelta} : {}),
+    ...(customMetadata !== undefined ? {customMetadata} : {}),
+    ...(invocationId !== undefined ? {invocationId} : {}),
+  };
 }
 
 /**

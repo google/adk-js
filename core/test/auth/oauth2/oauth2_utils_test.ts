@@ -87,6 +87,133 @@ describe('oauth2_utils', () => {
       } as AuthScheme;
       expect(getTokenEndpoint(scheme)).toBeUndefined();
     });
+
+    it('falls back to flows.clientCredentials when authorizationCode.tokenUrl is empty', () => {
+      const scheme: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: 'https://example.com/token-cc',
+            scopes: {},
+          },
+        },
+      };
+      expect(getTokenEndpoint(scheme)).toBe('https://example.com/token-cc');
+    });
+
+    it('falls back past whitespace-only tokenUrl values across OAuth2 flows', () => {
+      const fallbackToClientCredentials: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '   ',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: 'https://example.com/token-cc',
+            scopes: {},
+          },
+        },
+      };
+      const fallbackToPassword: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: ' \t\n ',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: '   ',
+            scopes: {},
+          },
+          password: {
+            tokenUrl: 'https://example.com/token-pw',
+            scopes: {},
+          },
+        },
+      };
+      const allWhitespace: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '   ',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: '  ',
+            scopes: {},
+          },
+        },
+      };
+
+      expect(getTokenEndpoint(fallbackToClientCredentials)).toBe(
+        'https://example.com/token-cc',
+      );
+      expect(getTokenEndpoint(fallbackToPassword)).toBe(
+        'https://example.com/token-pw',
+      );
+      expect(getTokenEndpoint(allWhitespace)).toBeUndefined();
+    });
+
+    it('trims surrounding whitespace on tokenEndpoint and tokenUrl and returns undefined for whitespace-only OIDC tokenEndpoint', () => {
+      const whitespaceOidc = {
+        type: 'openIdConnect',
+        tokenEndpoint: '   ',
+      } as AuthScheme;
+      const paddedOidc = {
+        type: 'openIdConnect',
+        tokenEndpoint: '  https://example.com/token-oidc  ',
+      } as AuthScheme;
+      const paddedOauth2: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '  https://example.com/token-auth  ',
+            scopes: {},
+          },
+        },
+      };
+
+      expect(getTokenEndpoint(whitespaceOidc)).toBeUndefined();
+      expect(getTokenEndpoint(paddedOidc)).toBe(
+        'https://example.com/token-oidc',
+      );
+      expect(getTokenEndpoint(paddedOauth2)).toBe(
+        'https://example.com/token-auth',
+      );
+    });
+
+    it('ignores prototype-inherited type, tokenEndpoint, and flows properties', () => {
+      const oidcInherited: unknown = Object.create({
+        type: 'openIdConnect',
+        tokenEndpoint: 'https://example.com/token',
+      });
+      const oauth2InheritedFlows: unknown = Object.assign(
+        Object.create({
+          flows: {
+            clientCredentials: {
+              tokenUrl: 'https://example.com/token-cc',
+              scopes: {},
+            },
+          },
+        }),
+        {type: 'oauth2'},
+      );
+
+      expect(getTokenEndpoint(oidcInherited as AuthScheme)).toBeUndefined();
+      expect(
+        getTokenEndpoint(oauth2InheritedFlows as AuthScheme),
+      ).toBeUndefined();
+    });
   });
 
   describe('fetchOAuth2Tokens', () => {

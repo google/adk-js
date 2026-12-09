@@ -4,6 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {DiscoveryEngineSearchTool} from './tools/discovery_engine_search_tool.js';
+import {
+  createGoogleSearchAgent,
+  GoogleSearchAgentTool,
+} from './tools/google_search_agent_tool.js';
+import {registerGoogleSearchAgentToolFactory} from './tools/google_search_tool.js';
+import {registerDiscoveryEngineSearchTool} from './tools/vertex_ai_search_tool.js';
 import {installNodeLogger} from './utils/logger_node.js';
 
 // The Node entry point installs the winston-backed logger. `utils/logger.ts`
@@ -13,6 +20,16 @@ import {installNodeLogger} from './utils/logger_node.js';
 // must log through the `logger` facade instead of holding the result of
 // `getLogger()`.
 installNodeLogger();
+// Register search wrapper factories so bundled runtimes resolve them without
+// dynamic imports (keeping `index_web.ts` free of `google-auth-library` and
+// avoiding a static `LlmAgent` <-> `AgentTool` cycle).
+registerDiscoveryEngineSearchTool(DiscoveryEngineSearchTool);
+registerGoogleSearchAgentToolFactory(
+  (model) =>
+    new GoogleSearchAgentTool({
+      agent: createGoogleSearchAgent(model),
+    }),
+);
 
 // Also available as `@google/adk/a2a`, which does not evaluate the rest of
 // this barrel.
@@ -124,6 +141,21 @@ export {
   IntegrationConnectorTool,
   type IntegrationConnectorToolOptions,
 } from './tools/application_integration_tool/integration_connector_tool.js';
+export {
+  DiscoveryEngineSearchTool,
+  isDiscoveryEngineSearchTool,
+} from './tools/discovery_engine_search_tool.js';
+export type {
+  DiscoveryEngineSearchChunkItem,
+  DiscoveryEngineSearchClient,
+  DiscoveryEngineSearchDocumentMetadata,
+  DiscoveryEngineSearchRequest,
+  DiscoveryEngineSearchResponse,
+  DiscoveryEngineSearchResultEntry,
+  DiscoveryEngineSearchResultItem,
+  DiscoveryEngineSearchToolOptions,
+  DiscoveryEngineToolResult,
+} from './tools/discovery_engine_search_tool.js';
 export {LOAD_WEB_PAGE, loadWebPage} from './tools/load_web_page.js';
 export type {LoadWebPageOptions} from './tools/load_web_page.js';
 export {
@@ -218,6 +250,7 @@ export {
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
   normalizeEvalCase,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
   RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
   runEvals,

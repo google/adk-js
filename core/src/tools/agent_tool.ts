@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Content, FunctionDeclaration, Type} from '@google/genai';
+import {
+  Content,
+  FunctionDeclaration,
+  GroundingMetadata,
+  Type,
+} from '@google/genai';
 import {isEqual} from 'lodash-es';
 
 import {BaseAgent} from '../agents/base_agent.js';
@@ -130,6 +135,14 @@ export interface AgentToolConfig {
    * `VertexAiSessionService` or symbol-marked services.
    */
   isolateChildSessions?: boolean;
+
+  /**
+   * Whether to forward `GroundingMetadata` from the last child response event
+   * with content into `toolContext.state` at `temp:_adk_grounding_metadata`
+   * when present (leaving any prior value unchanged if omitted). Defaults to
+   * `false`.
+   */
+  propagateGroundingMetadata?: boolean;
 }
 
 /**
@@ -151,6 +164,9 @@ export function isAgentTool(obj: unknown): obj is AgentTool {
     obj[AGENT_TOOL_SIGNATURE_SYMBOL] === true
   );
 }
+
+/** Prefix for framework-managed state keys omitted from child sessions. */
+const ADK_STATE_PREFIX = '_adk';
 
 /** Maximum readable prefix length kept in derived child `appName`s. */
 const MAX_CHILD_APP_PREFIX_LENGTH = 48;
@@ -357,6 +373,16 @@ export function deriveChildAppName(
   return `${safePrefix}__agent_tool_${digest}`;
 }
 
+function propagateGroundingMetadataIfPresent(
+  state: State,
+  shouldPropagate: boolean,
+  groundingMetadata: GroundingMetadata | undefined,
+): void {
+  if (shouldPropagate && groundingMetadata) {
+    state.set('temp:_adk_grounding_metadata', groundingMetadata);
+  }
+}
+
 /**
  * A tool that wraps an agent.
  *
@@ -370,8 +396,9 @@ export function deriveChildAppName(
  * defines {@link ISOLATE_CHILD_SESSIONS_SYMBOL}
  * (`Symbol.for('google.adk.agentTool.isolateChildSessions')`) as `true`, or sets
  * `isolateChildSessions: true` in `AgentToolConfig`), propagate non-internal
- * `app:` updates across turns via `allowAppStateDelta: true`, and isolate
- * ADK-internal (`__adk_internal_*`) and `temp:` keys in both directions.
+ * `app:` updates across turns, strip `_adk*` keys from parent-to-child state
+ * propagation, and isolate ADK-internal (`__adk_internal_*`) and `temp:` keys
+ * in both directions.
  *
  * @param config The configuration of the agent tool.
  */
@@ -387,6 +414,13 @@ export class AgentTool extends BaseTool {
 
   private readonly isolateChildSessions: boolean;
 
+  /**
+   * Whether `GroundingMetadata` from the last child response event with
+   * content is forwarded to `toolContext.state` at
+   * `temp:_adk_grounding_metadata`.
+   */
+  readonly propagateGroundingMetadata: boolean;
+
   constructor(config: AgentToolConfig) {
     super({
       name: config.agent.name,
@@ -396,6 +430,8 @@ export class AgentTool extends BaseTool {
     this.skipSummarization = config.skipSummarization || false;
     this.includePlugins = config.includePlugins ?? true;
     this.isolateChildSessions = config.isolateChildSessions ?? false;
+    this.propagateGroundingMetadata =
+      config.propagateGroundingMetadata ?? false;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -491,12 +527,14 @@ export class AgentTool extends BaseTool {
       ),
     });
 
-    // Strip ADK-internal and temp: keys so internal control-plane state stays
-    // isolated to its owning session while non-internal app:/user:/session keys
-    // propagate across turns.
+    // Strip ADK-internal, _adk*, and temp: keys so internal and framework
+    // control-plane state stays isolated to its owning session while
+    // non-internal app:/user:/session keys propagate across turns.
     const parentState = Object.fromEntries(
       Object.entries(publicState(toolContext.state.toRecord())).filter(
-        ([key]) => !key.startsWith(State.TEMP_PREFIX),
+        ([key]) =>
+          !key.startsWith(State.TEMP_PREFIX) &&
+          !key.startsWith(ADK_STATE_PREFIX),
       ),
     );
     const session = await runner.sessionService.getOrCreateSession({
@@ -526,13 +564,13 @@ export class AgentTool extends BaseTool {
 
     let lastContent: Content | undefined;
     let lastErrorMessage: string | undefined;
+    let lastGroundingMetadata: GroundingMetadata | undefined;
     for await (const event of new Aclosing(
       runner.runAsync({
         userId: session.userId,
         sessionId: session.id,
         newMessage: content,
         stateDelta: Object.keys(stateDelta).length > 0 ? stateDelta : undefined,
-        allowAppStateDelta: true,
         abortSignal: toolContext.abortSignal,
       }),
     )) {
@@ -557,6 +595,7 @@ export class AgentTool extends BaseTool {
       }
       if (event.content?.parts?.length) {
         lastContent = event.content;
+        lastGroundingMetadata = event.groundingMetadata;
       }
     }
 
@@ -573,15 +612,32 @@ export class AgentTool extends BaseTool {
       .join('\n');
 
     if (!mergedText && lastErrorMessage) {
+      propagateGroundingMetadataIfPresent(
+        toolContext.state,
+        this.propagateGroundingMetadata,
+        lastGroundingMetadata,
+      );
       return lastErrorMessage;
     }
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
-      return validateAndStripAgentOutput(this.agent, mergedText);
+      const toolResult = validateAndStripAgentOutput(this.agent, mergedText);
+      propagateGroundingMetadataIfPresent(
+        toolContext.state,
+        this.propagateGroundingMetadata,
+        lastGroundingMetadata,
+      );
+      return toolResult;
     }
 
     // TODO - b/425992518: In case of output schema, the output should be
     // validated against that schema before being returned.
-    return hasOutputSchema ? JSON.parse(mergedText) : mergedText;
+    const toolResult = hasOutputSchema ? JSON.parse(mergedText) : mergedText;
+    propagateGroundingMetadataIfPresent(
+      toolContext.state,
+      this.propagateGroundingMetadata,
+      lastGroundingMetadata,
+    );
+    return toolResult;
   }
 }

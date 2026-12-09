@@ -25,6 +25,7 @@ import {
   version,
 } from '@google/adk';
 import {
+  type CallableTool,
   Environment,
   FinishReason,
   FunctionCallingConfigMode,
@@ -33,9 +34,13 @@ import {
   HttpOptions,
   Modality,
   Part,
+  type Tool,
+  Type,
 } from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {generateCacheFingerprint} from '../../src/models/gemini_context_cache_manager.js';
+import {buildRequestLog} from '../../src/models/google_llm.js';
+import {logger} from '../../src/utils/logger.js';
 import {GeminiStreamingResponseAggregator} from '../../src/utils/streaming_utils.js';
 
 vi.mock('@google/genai', async (importOriginal) => {
@@ -3126,4 +3131,379 @@ describe('Gemini context caching integration', () => {
       ).toBeUndefined();
     },
   );
+});
+
+describe('buildRequestLog', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('includes config with multiple tool types while excluding functionDeclarations and systemInstruction', () => {
+    const tool: Tool = {
+      functionDeclarations: [
+        {
+          name: 'testFunction',
+          description: 'A test function',
+          parameters: {type: Type.OBJECT, properties: {}},
+        },
+      ],
+      googleSearch: {},
+      codeExecution: {},
+    };
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.7,
+        maxOutputTokens: 500,
+        systemInstruction: 'You are a helpful assistant',
+        tools: [tool],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput).toContain('Config:');
+    expect(logOutput).toContain('"temperature":0.7');
+    expect(logOutput).toContain('"maxOutputTokens":500');
+    expect(logOutput).toContain('"googleSearch"');
+    expect(logOutput).toContain('"codeExecution"');
+
+    const configSection = logOutput.split('Config:')[1]?.split('Contents:')[0];
+    expect(configSection).toBeDefined();
+    expect(configSection).not.toContain('"functionDeclarations"');
+    expect(configSection).not.toContain('"systemInstruction"');
+
+    const functionsSection = logOutput.split('Functions:')[1];
+    expect(functionsSection).toContain('testFunction');
+  });
+
+  it('extracts functionDeclarations from a non-first tool entry', () => {
+    const tool1: Tool = {googleSearch: {}};
+    const tool2: Tool = {
+      functionDeclarations: [
+        {
+          name: 'myFunction',
+          description: 'A test function',
+          parametersJsonSchema: {type: 'object', properties: {}},
+        },
+      ],
+      codeExecution: {},
+    };
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.5,
+        systemInstruction: 'You are a helpful assistant',
+        tools: [tool1, tool2],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput.split('Functions:')[1]).toContain('myFunction');
+
+    const configSection = logOutput.split('Config:')[1]?.split('---')[0];
+    expect(configSection).toContain('"googleSearch"');
+    expect(configSection).toContain('"codeExecution"');
+    expect(configSection).not.toContain('"functionDeclarations"');
+  });
+
+  it('handles CallableTool, omitted config, omitted content parts, inlineData bytes, BigInt, and cycles safely', () => {
+    const callableTool: CallableTool = {
+      tool: async () => ({}),
+      callTool: async () => [],
+    };
+    const circular: Record<string, unknown> = {label: 'loop'};
+    circular['cycle'] = circular;
+
+    const requestWithMocks: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user'},
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                data: 'secret-inline-bytes',
+                mimeType: 'image/png',
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.2,
+        responseJsonSchema: {
+          count: BigInt(42),
+          circular,
+        },
+        tools: [
+          callableTool,
+          {
+            functionDeclarations: [
+              {
+                name: 'inspectItem',
+                description: 'Inspect an item.',
+                responseJsonSchema: {type: 'object'},
+              },
+            ],
+          },
+        ],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(requestWithMocks);
+    expect(logOutput).toContain('[CallableTool]');
+    expect(logOutput).toContain('"mimeType":"image/png"');
+    expect(logOutput).not.toContain('secret-inline-bytes');
+    expect(logOutput).toContain('"42"');
+    expect(logOutput).toContain('[Circular]');
+    expect(logOutput).toContain('inspectItem');
+
+    const noConfigLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+      config: undefined,
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+    expect(noConfigLog).toContain('Config:\n{}\n');
+
+    const toolsWithoutDeclsLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+      config: {temperature: 0.4, tools: [{googleSearch: {}}]},
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+    const toolsConfigSection = toolsWithoutDeclsLog
+      .split('Config:')[1]
+      ?.split('---')[0];
+    expect(toolsConfigSection).toContain('"temperature":0.4');
+    expect(toolsConfigSection).not.toContain('"tools"');
+  });
+
+  it('omits all httpOptions fields and abortSignal from the log', () => {
+    const controller = new AbortController();
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.7,
+        abortSignal: controller.signal,
+        httpOptions: {
+          headers: {Authorization: 'Bearer secret-token'},
+          extraBody: {secretKey: 'some-secret'},
+          baseUrl: 'https://signed.example.com/api?sig=url-secret',
+          apiVersion: 'v1beta',
+          timeout: 1234,
+          retryOptions: {attempts: 3},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput).toContain('"temperature":0.7');
+    expect(logOutput).not.toContain('httpOptions');
+    expect(logOutput).not.toContain('abortSignal');
+    expect(logOutput).not.toContain('secret-token');
+    expect(logOutput).not.toContain('some-secret');
+    expect(logOutput).not.toContain('signed.example.com');
+    expect(logOutput).not.toContain('url-secret');
+    expect(logOutput).not.toContain('1234');
+    expect(logOutput).not.toContain('apiVersion');
+    expect(logOutput).not.toContain('retryOptions');
+  });
+
+  it('returns <error building config log> when config access or JSON.stringify throws', () => {
+    const throwingConfig: Record<string, unknown> = {
+      httpOptions: {headers: {Authorization: 'Bearer never-leak'}},
+    };
+    Object.defineProperty(throwingConfig, 'temperature', {
+      enumerable: true,
+      get() {
+        throw new Error('getter failed');
+      },
+    });
+
+    const getterErrorLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: throwingConfig,
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+
+    expect(getterErrorLog).toContain('<error building config log>');
+    expect(getterErrorLog).not.toContain('never-leak');
+
+    const originalStringify = JSON.stringify;
+    let calls = 0;
+    vi.spyOn(JSON, 'stringify').mockImplementation((...args) => {
+      calls += 1;
+      if (calls === 2) {
+        throw new Error('stringify failed');
+      }
+      return originalStringify(...args);
+    });
+
+    const stringifyErrorLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.7,
+        httpOptions: {headers: {Authorization: 'Bearer never-leak'}},
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+
+    expect(stringifyErrorLog).toContain('<error building config log>');
+    expect(stringifyErrorLog).not.toContain('never-leak');
+  });
+
+  it('logs sanitized request via logger.debug in Gemini.generateContentAsync', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.1,
+        httpOptions: {
+          headers: {Authorization: 'Bearer sentinel-request-credential'},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    for await (const _ of gemini.generateContentAsync(request, false)) {
+      // consume response
+    }
+
+    expect(debugSpy).toHaveBeenCalledTimes(1);
+    const loggedMessage = String(debugSpy.mock.calls[0]?.[0] ?? '');
+    expect(loggedMessage).toContain('LLM Request:');
+    expect(loggedMessage).toContain('"temperature":0.1');
+    expect(loggedMessage).not.toContain('sentinel-request-credential');
+  });
+
+  it('handles malformed contents, parts, and functionDeclarations entries without throwing', () => {
+    const malformedContent: Record<string, unknown> = {role: 'user'};
+    Reflect.set(malformedContent, 'parts', 'not-an-array');
+
+    const throwingPartsContent: Record<string, unknown> = {role: 'user'};
+    Object.defineProperty(throwingPartsContent, 'parts', {
+      enumerable: true,
+      get() {
+        throw new Error('parts getter failed');
+      },
+    });
+
+    const throwingDecl: Record<string, unknown> = {name: 'brokenTool'};
+    Object.defineProperty(throwingDecl, 'parameters', {
+      enumerable: true,
+      get() {
+        throw new Error('parameters getter failed');
+      },
+    });
+
+    const contentsWithUndefined: unknown[] = [
+      undefined,
+      malformedContent,
+      throwingPartsContent,
+      {role: 'user', parts: [undefined, {text: 'ok'}]},
+    ];
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [],
+      config: {
+        tools: [{functionDeclarations: []}],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    Reflect.set(request, 'contents', contentsWithUndefined);
+    Reflect.set(request.config?.tools?.[0] ?? {}, 'functionDeclarations', [
+      undefined,
+      throwingDecl,
+    ]);
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput).toContain('LLM Request:');
+    expect(logOutput).toContain('<error building content log>');
+    expect(logOutput).toContain('<error building function declaration log>');
+    expect(logOutput).toContain('"text":"ok"');
+
+    const throwingConfigRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    Object.defineProperty(throwingConfigRequest, 'config', {
+      enumerable: true,
+      get() {
+        throw new Error('config getter failed');
+      },
+    });
+
+    expect(buildRequestLog(throwingConfigRequest)).toContain(
+      '<error building config log>',
+    );
+  });
+
+  it('does not fail Gemini.generateContentAsync when debug logging throws', async () => {
+    vi.spyOn(logger, 'debug').mockImplementation(() => {
+      throw new Error('debug logger unavailable');
+    });
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      },
+      false,
+    )) {
+      responses.push(response);
+    }
+
+    expect(responses).toHaveLength(1);
+    expect(responses[0]?.content?.parts?.[0]?.text).toBe('ok');
+  });
 });

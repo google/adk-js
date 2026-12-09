@@ -77,7 +77,10 @@ export type {
   ListTableIdsArgs,
 } from './bigquery/metadata_tool.js';
 export {
+  ANALYZE_CONTRIBUTION_DESCRIPTION,
   FORECAST_DESCRIPTION,
+  analyzeContribution,
+  analyzeContributionParameters,
   executeSql,
   executeSqlParameters,
   forecast,
@@ -86,7 +89,11 @@ export {
   getExecuteSqlDescription,
 } from './bigquery/query_tool.js';
 export type {
+  AnalyzeContributionArgs,
   ExecuteSqlArgs,
+  ExecuteSqlDryRunResult,
+  ExecuteSqlDryRunSuccessResult,
+  ExecuteSqlQueryResult,
   ExecuteSqlResult,
   ExecuteSqlSuccessResult,
   ForecastArgs,
@@ -292,4 +299,10 @@ export {
 } from './spanner/spanner_toolset.js';
 export type {SpannerToolsetOptions} from './spanner/spanner_toolset.js';
 export type {SpannerToolErrorResult} from './spanner/tool_error.js';
+export {executeSpannerQuery} from './spanner/utils.js';
+export type {
+  ExecuteSpannerQueryArgs,
+  ExecuteSpannerQueryResult,
+  ExecuteSpannerQuerySuccessResult,
+} from './spanner/utils.js';
 export {version} from './version.js';

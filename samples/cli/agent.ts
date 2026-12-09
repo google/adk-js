@@ -29,6 +29,8 @@
 import {
   Aclosing,
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
   closeRunners,
   convertSessionToEvalInvocations,
   createEmptyState,
@@ -37,11 +39,14 @@ import {
   EvalResult,
   EvalStatus,
   Event,
+  FunctionTool,
   getRegisteredEvalMetrics,
   InMemoryRunner,
   InvocationContext,
   type ListMetricsInfoResponse,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
   LocalEvalSetResultsManager,
   LocalEvalSetsManager,
   parseAndGetEvalsToRun,
@@ -50,6 +55,12 @@ import {
   stringifyContent,
   Workflow,
 } from '@google/adk';
+import {
+  isRecordingsPlugin,
+  isReplayPlugin,
+  RecordingsPlugin,
+  ReplayPlugin,
+} from '@google/adk-devtools';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -139,6 +150,51 @@ class OrderSupportAgent extends BaseAgent {
     ctx: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
     yield* this.runAsyncImpl(ctx);
+  }
+}
+
+class SampleScriptedLlm extends BaseLlm {
+  constructor(private readonly failIfCalled = false) {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    request: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    if (this.failIfCalled) {
+      throw new Error('Live model should not be invoked during replay.');
+    }
+    const last = request.contents[request.contents.length - 1];
+    const hasToolResponse = last?.parts?.some((p) => p.functionResponse);
+    if (hasToolResponse) {
+      yield {
+        content: {
+          role: 'model',
+          parts: [{text: 'Recorded order lookup completed.'}],
+        },
+        partial: false,
+      };
+      return;
+    }
+    yield {
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-sample-1',
+              name: 'checkInventory',
+              args: {sku: 'SKU-42'},
+            },
+          },
+        ],
+      },
+      partial: false,
+    };
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connect is not used in this sample.');
   }
 }
 
@@ -252,6 +308,8 @@ async function main() {
   const tempAgentsDir = fs.mkdtempSync(
     path.join(os.tmpdir(), 'adk-cli-sample-'),
   );
+  let recordRunner: InMemoryRunner | undefined;
+  let replayRunner: InMemoryRunner | undefined;
   try {
     const setsManager = new LocalEvalSetsManager(tempAgentsDir);
     setsManager.createEvalSet(appName, 'support');
@@ -283,9 +341,93 @@ async function main() {
     process.stdout.write(
       `Saved eval set result: ${loadedSetResult.evalSetResultName} (total stored: ${listedIds.length})\n`,
     );
+
+    const recordingsDir = path.join(tempAgentsDir, 'conformance-recordings');
+    const makeInventoryAgent = (failIfCalled: boolean) =>
+      new LlmAgent({
+        name: 'inventoryAgent',
+        model: new SampleScriptedLlm(failIfCalled),
+        tools: [
+          new FunctionTool({
+            name: 'checkInventory',
+            description: 'Checks stock availability for a SKU.',
+            execute: async () => ({inStock: true}),
+          }),
+        ],
+      });
+
+    const recordingsPlugin = new RecordingsPlugin();
+    const replayPlugin = new ReplayPlugin();
+    process.stdout.write(
+      `Plugins initialized: recordings=${isRecordingsPlugin(recordingsPlugin)}, replay=${isReplayPlugin(replayPlugin)}\n`,
+    );
+
+    recordRunner = new InMemoryRunner({
+      agent: makeInventoryAgent(false),
+      appName: 'conformanceSampleApp',
+      plugins: [recordingsPlugin],
+    });
+    const recordSession = await recordRunner.sessionService.createSession({
+      appName: 'conformanceSampleApp',
+      userId,
+      state: {
+        _adk_recordings_config: {
+          dir: recordingsDir,
+          user_message_index: 0,
+        },
+      },
+    });
+    for await (const _event of new Aclosing(
+      recordRunner.runAsync({
+        userId,
+        sessionId: recordSession.id,
+        newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
+      }),
+    )) {
+      // Drain recorded events.
+    }
+
+    replayRunner = new InMemoryRunner({
+      agent: makeInventoryAgent(true),
+      appName: 'conformanceSampleApp',
+      plugins: [replayPlugin],
+    });
+    const replaySession = await replayRunner.sessionService.createSession({
+      appName: 'conformanceSampleApp',
+      userId,
+      state: {
+        _adk_replay_config: {
+          dir: recordingsDir,
+          user_message_index: 0,
+        },
+      },
+    });
+    const replayOutputs: string[] = [];
+    for await (const event of new Aclosing(
+      replayRunner.runAsync({
+        userId,
+        sessionId: replaySession.id,
+        newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
+      }),
+    )) {
+      const text = stringifyContent(event);
+      if (text) {
+        replayOutputs.push(text);
+      }
+    }
+    process.stdout.write(
+      `Replayed conformance response: ${replayOutputs.join(' ')}\n`,
+    );
   } finally {
     fs.rmSync(tempAgentsDir, {recursive: true, force: true});
-    await closeRunners([runner]);
+    const runnersToClose = [runner];
+    if (recordRunner) {
+      runnersToClose.push(recordRunner);
+    }
+    if (replayRunner) {
+      runnersToClose.push(replayRunner);
+    }
+    await closeRunners(runnersToClose);
   }
 }
 

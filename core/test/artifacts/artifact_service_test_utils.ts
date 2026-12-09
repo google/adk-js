@@ -268,6 +268,46 @@ export function runArtifactServiceTests(
       });
       expect(keys).toEqual(['doc', 'doc/nested', 'doc/nested/deep']);
     });
+
+    it('lists only user-scoped artifacts with user: prefix when sessionId is omitted and includes them with sessionId', async () => {
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'session-only.txt',
+        artifact: {text: 'session-data'},
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        filename: 'user:document.pdf',
+        artifact: {text: 'user-doc'},
+      });
+      await service.saveArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename: 'user:image.png',
+        artifact: {text: 'user-img'},
+      });
+
+      const userOnlyKeys = await service.listArtifactKeys({
+        appName,
+        userId,
+      });
+      expect(userOnlyKeys).toEqual(['user:document.pdf', 'user:image.png']);
+
+      const sessionAndUserKeys = await service.listArtifactKeys({
+        appName,
+        userId,
+        sessionId,
+      });
+      expect(sessionAndUserKeys).toEqual([
+        'session-only.txt',
+        'user:document.pdf',
+        'user:image.png',
+      ]);
+    });
   });
 
   describe('deleteArtifact', () => {
@@ -671,6 +711,95 @@ export function runArtifactServiceTests(
       });
       const keysAfterDelete = await service.listArtifactKeys(sessionKey);
       expect(keysAfterDelete).not.toContain(filename);
+    });
+  });
+
+  describe('optional sessionId for user-scoped artifacts', () => {
+    it('supports save, load, listVersions, listArtifactVersions, getArtifactVersion, and delete without sessionId', async () => {
+      const filename = 'user:shared-prefs.json';
+
+      const v0 = await service.saveArtifact({
+        appName,
+        userId,
+        filename,
+        artifact: {text: '{"theme":"light"}'},
+        customMetadata: {step: 'first'},
+      });
+      const v1 = await service.saveArtifact({
+        appName,
+        userId,
+        filename,
+        artifact: {text: '{"theme":"dark"}'},
+        customMetadata: {step: 'second'},
+      });
+      expect(v0).toBe(0);
+      expect(v1).toBe(1);
+
+      const loadedLatest = await service.loadArtifact({
+        appName,
+        userId,
+        filename,
+      });
+      expect(loadedLatest?.text).toBe('{"theme":"dark"}');
+
+      const loadedV0 = await service.loadArtifact({
+        appName,
+        userId,
+        filename,
+        version: 0,
+      });
+      expect(loadedV0?.text).toBe('{"theme":"light"}');
+
+      expect(await service.listVersions({appName, userId, filename})).toEqual([
+        0, 1,
+      ]);
+
+      const artifactVersions = await service.listArtifactVersions({
+        appName,
+        userId,
+        filename,
+      });
+      expect(artifactVersions).toHaveLength(2);
+      expect(artifactVersions[0].version).toBe(0);
+      expect(artifactVersions[0].customMetadata).toMatchObject(
+        expectMeta({step: 'first'}),
+      );
+      expect(artifactVersions[1].version).toBe(1);
+      expect(artifactVersions[1].customMetadata).toMatchObject(
+        expectMeta({step: 'second'}),
+      );
+
+      const v0Meta = await service.getArtifactVersion({
+        appName,
+        userId,
+        filename,
+        version: 0,
+      });
+      expect(v0Meta?.version).toBe(0);
+      expect(v0Meta?.customMetadata).toMatchObject(expectMeta({step: 'first'}));
+
+      const latestMeta = await service.getArtifactVersion({
+        appName,
+        userId,
+        filename,
+      });
+      expect(latestMeta?.version).toBe(1);
+
+      const loadedFromSession = await service.loadArtifact({
+        appName,
+        userId,
+        sessionId,
+        filename,
+      });
+      expect(loadedFromSession?.text).toBe('{"theme":"dark"}');
+
+      await service.deleteArtifact({appName, userId, filename});
+      expect(
+        await service.loadArtifact({appName, userId, filename}),
+      ).toBeUndefined();
+      expect(await service.listVersions({appName, userId, filename})).toEqual(
+        [],
+      );
     });
   });
 }

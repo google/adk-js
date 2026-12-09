@@ -1,6 +1,6 @@
-# CLI and Evaluation Utilities Sample (`createEmptyState`, `convertSessionToEvalInvocations`, and `runEvals`)
+# CLI and Evaluation Utilities Sample (`createEmptyState`, `convertSessionToEvalInvocations`, `runEvals`, `RecordingsPlugin`, and `ReplayPlugin`)
 
-This sample demonstrates how the CLI evaluation utilities prepare state placeholders from an agent tree, convert a recorded `Session` into an evaluation dataset, and run trajectory and response-match evaluations offline.
+This sample demonstrates how the CLI evaluation utilities prepare state placeholders from an agent tree, convert a recorded `Session` into an evaluation dataset, run trajectory and response-match evaluations offline, and record and replay LLM and tool interactions with `RecordingsPlugin` and `ReplayPlugin`.
 
 ## Overview
 
@@ -9,7 +9,7 @@ This sample demonstrates how the CLI evaluation utilities prepare state placehol
 - A query containing `'order'` emits a `lookup_order` `functionCall` event, its `functionResponse` event, and the final text `'Order ORD-100 has shipped.'`.
 - Any other query replies with the active `locale` from `ctx.session.state`.
 
-The `main()` driver calls `createEmptyState(rootAgent, {locale: 'en-GB'})` to populate `{department: '', locale: 'en-GB'}`, also inspects a `Workflow` graph via `createEmptyState(triageWorkflow, {priorityLevel: 'high'})` to populate `{ticketId: '', priorityLevel: 'high'}`, lists supported evaluation metric descriptors with `getRegisteredEvalMetrics()`, runs two turns through `InMemoryRunner` wrapped in `Aclosing`, converts the stored session into `EvalInvocation` records with `convertSessionToEvalInvocations`, wraps them in an `EvalCase`, parses evalset file path and ID selectors with `parseAndGetEvalsToRun`, scores the agent against that `EvalCase` through `Aclosing(runEvals(...))`, exercises `LocalEvalSetsManager` case CRUD (`createEvalSet`, `addEvalCase`, `getEvalCase`, `updateEvalCase`, `deleteEvalCase`), persists and reloads the `EvalSetResult` with `LocalEvalSetResultsManager`, and cleans up the runner with `closeRunners`.
+The `main()` driver calls `createEmptyState(rootAgent, {locale: 'en-GB'})` to populate `{department: '', locale: 'en-GB'}`, also inspects a `Workflow` graph via `createEmptyState(triageWorkflow, {priorityLevel: 'high'})` to populate `{ticketId: '', priorityLevel: 'high'}`, lists supported evaluation metric descriptors with `getRegisteredEvalMetrics()`, runs two turns through `InMemoryRunner` wrapped in `Aclosing`, converts the stored session into `EvalInvocation` records with `convertSessionToEvalInvocations`, wraps them in an `EvalCase`, parses evalset file path and ID selectors with `parseAndGetEvalsToRun`, scores the agent against that `EvalCase` through `Aclosing(runEvals(...))`, exercises `LocalEvalSetsManager` case CRUD (`createEvalSet`, `addEvalCase`, `getEvalCase`, `updateEvalCase`, `deleteEvalCase`), persists and reloads the `EvalSetResult` with `LocalEvalSetResultsManager`, records one scripted LLM + tool turn to `generated-recordings.yaml` with `RecordingsPlugin` (`_adk_recordings_config`) and replays it offline without invoking the live model via `ReplayPlugin` (`_adk_replay_config`), and cleans up all runners with `closeRunners`.
 
 ## Sample Inputs
 
@@ -48,6 +48,39 @@ Add `--reload_agents` to pick up edits to `agent.ts` without a server restart. T
 
 ```bash
 node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --reload_agents
+```
+
+Attach extra plugins globally across every `Runner` created by `adk web` or `adk api_server` using `--extra_plugins` (comma-separated or repeated; relative paths resolve against `agents_dir`, or its parent directory for a single agent file):
+
+```bash
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts --extra_plugins @google/adk#LoggingPlugin
+```
+
+Once a session exists, you can patch its state directly without running the agent via `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, resume a paused resumable invocation via `invocationId`, or ingest its events into the server's memory service via `PATCH /apps/:appName/users/:userId/memory`:
+
+```bash
+curl -X PATCH http://localhost:8000/apps/agent/users/user-1/sessions/<session-id> \
+  -H 'Content-Type: application/json' \
+  -d '{"stateDelta":{"locale":"fr-FR"}}'
+
+curl -X POST http://localhost:8000/run_sse \
+  -H 'Content-Type: application/json' \
+  -d '{"appName":"agent","userId":"user-1","sessionId":"<session-id>","invocationId":"<invocation-id>"}'
+
+curl -X PATCH http://localhost:8000/apps/agent/users/user-1/memory \
+  -H 'Content-Type: application/json' \
+  -d '{"sessionId":"<session-id>"}'
+```
+
+You can also customize the `adk web` header logo (both flags are required together) and print detailed evaluation invocation tables with `adk eval --print_detailed_results`:
+
+```bash
+node dev/dist/esm/cli_entrypoint.js web samples/cli/agent.ts \
+  --logo-text "Support Bot" \
+  --logo-image-url "https://example.com/logo.png"
+
+node dev/dist/esm/cli_entrypoint.js eval samples/cli/agent.ts <evalset-file> \
+  --print_detailed_results
 ```
 
 Add `--a2a` to also serve the agent over the Agent2Agent (A2A) protocol below `/a2a/agent` (JSON-RPC at `/a2a/agent/jsonrpc` and REST at `/a2a/agent/rest`). Use `api_server` with `--auth_token` (or the `ADK_AUTH_TOKEN` environment variable) to protect both the HTTP API and `/a2a/*` endpoints with a shared bearer token, or add `--a2a_auth_token` (`ADK_A2A_AUTH_TOKEN`) to set a separate A2A-specific bearer token:
@@ -89,4 +122,4 @@ npm run ts:check:samples
 
 ## Related Guides
 
-- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), `--enable_dev_routes`, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, and Cloud Run / GKE / Agent Engine deployments.
+- [CLI and Evaluation Utilities](../../docs/guides/cli/index.md) - Server authentication (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), `--enable_dev_routes`, custom Web UI logo (`--logo-text`, `--logo-image-url`), session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), `invocationId` resume, WebSocket `/run_live` security, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `runEvals`, `prettyPrintEvalResult`, `RecordingsPlugin`, `ReplayPlugin`, and Cloud Run / GKE / Agent Engine deployments.

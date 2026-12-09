@@ -7,8 +7,14 @@
 import {Event} from '../events/event.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {deprecated} from '../utils/deprecated.js';
+import {logger} from '../utils/logger.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
-import {InvocationContext, PauseTracker} from './invocation_context.js';
+import {
+  type BaseAgentState,
+  InvocationContext,
+  isLastBranchEventPaused,
+  PauseTracker,
+} from './invocation_context.js';
 
 /**
  * Serialized checkpoint state for {@link LoopAgent}.
@@ -34,6 +40,20 @@ export function createLoopAgentState(
     timesLooped: 0,
     ...params,
   };
+}
+
+function parseLoopAgentState(raw: BaseAgentState): LoopAgentState {
+  const timesLooped =
+    typeof raw['timesLooped'] === 'number' &&
+    Number.isFinite(raw['timesLooped']) &&
+    raw['timesLooped'] >= 0
+      ? Math.trunc(raw['timesLooped'])
+      : 0;
+  return createLoopAgentState({
+    currentSubAgent:
+      typeof raw['currentSubAgent'] === 'string' ? raw['currentSubAgent'] : '',
+    timesLooped,
+  });
 }
 
 /**
@@ -99,24 +119,48 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
   protected async *runAsyncImpl(
     context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    if (this.subAgents.length === 0) {
+    if (context.abortSignal?.aborted || this.subAgents.length === 0) {
       return;
     }
 
-    let iteration = 0;
+    const agentState = this.loadAgentState(context, parseLoopAgentState);
+    let isResumingAtCurrentAgent = agentState !== undefined;
+    let {timesLooped, startIndex} = this.getStartState(agentState);
 
-    while (iteration < this.maxIterations) {
+    let shouldExit = false;
+    let shouldPause = false;
+    const pauseTracker = new PauseTracker();
+
+    while (timesLooped < this.maxIterations && !shouldExit && !shouldPause) {
       if (context.abortSignal?.aborted) {
         return;
       }
 
-      for (const subAgent of this.subAgents) {
+      for (let i = startIndex; i < this.subAgents.length; i++) {
         if (context.abortSignal?.aborted) {
           return;
         }
 
-        let shouldExit = false;
-        const pauseTracker = new PauseTracker();
+        const subAgent = this.subAgents[i];
+        if (!isResumingAtCurrentAgent) {
+          if (context.isResumable) {
+            context.setAgentState(this.name, {
+              agentState: createLoopAgentState({
+                currentSubAgent: subAgent.name,
+                timesLooped,
+              }),
+            });
+            yield this.createAgentStateEvent(context);
+            if (context.abortSignal?.aborted) {
+              return;
+            }
+          }
+          context.setAgentState(subAgent.name);
+          context.resetSubAgentStates(subAgent.name);
+        }
+
+        isResumingAtCurrentAgent = false;
+
         for await (const event of new Aclosing(subAgent.runAsync(context))) {
           if (context.abortSignal?.aborted) {
             return;
@@ -134,15 +178,57 @@ export class LoopAgent extends BaseAgent<LoopAgentConfig> {
           }
         }
 
-        if (shouldExit || pauseTracker.shouldPause) {
-          return;
+        const subAgentEnded =
+          Object.hasOwn(context.endOfAgents, subAgent.name) &&
+          Boolean(context.endOfAgents[subAgent.name]);
+        shouldPause =
+          pauseTracker.shouldPause ||
+          (!subAgentEnded && isLastBranchEventPaused(context));
+        if (shouldExit || shouldPause) {
+          break;
         }
       }
 
-      iteration++;
+      if (!shouldPause && !context.abortSignal?.aborted) {
+        startIndex = 0;
+        timesLooped++;
+        context.resetSubAgentStates(this.name);
+      }
     }
 
-    return;
+    if (shouldPause || context.abortSignal?.aborted) {
+      return;
+    }
+
+    if (context.isResumable) {
+      context.setAgentState(this.name, {endOfAgent: true});
+      yield this.createAgentStateEvent(context);
+    }
+  }
+
+  private getStartState(agentState?: LoopAgentState): {
+    timesLooped: number;
+    startIndex: number;
+  } {
+    if (!agentState) {
+      return {timesLooped: 0, startIndex: 0};
+    }
+
+    const timesLooped = agentState.timesLooped;
+    let startIndex = 0;
+    if (agentState.currentSubAgent) {
+      const index = this.subAgents.findIndex(
+        (subAgent) => subAgent.name === agentState.currentSubAgent,
+      );
+      if (index === -1) {
+        logger.warn(
+          `Sub-agent ${agentState.currentSubAgent} was not found. Restarting from the beginning.`,
+        );
+      } else {
+        startIndex = index;
+      }
+    }
+    return {timesLooped, startIndex};
   }
 
   protected async *runLiveImpl(

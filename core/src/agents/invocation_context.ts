@@ -6,6 +6,10 @@
 
 import type {Blob, Content} from '@google/genai';
 
+import {
+  createEventsCompactionConfig,
+  type EventsCompactionConfig,
+} from '../apps/events_compaction_config.js';
 import type {ResumabilityConfig} from '../apps/resumability_config.js';
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
@@ -13,13 +17,16 @@ import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
+  isContentlessUserEvent,
 } from '../events/event.js';
 import {BaseMemoryService} from '../memory/base_memory_service.js';
 import {PluginManager} from '../plugins/plugin_manager.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
 import {AsyncQueue} from '../utils/async_queue.js';
+import {isSegmentPrefix} from '../utils/branch_trie.js';
 import {newId} from '../utils/id_provider.js';
+import {isJsonObject} from '../utils/json_utils.js';
 import {branchPathFromString} from '../workflow/branch_path.js';
 
 import {ActiveStreamingTool} from './active_streaming_tool.js';
@@ -29,6 +36,11 @@ import {
   createContextCacheConfig,
   type ResolvedContextCacheConfig,
 } from './context_cache_config.js';
+import {
+  extractConfirmationResponseFields,
+  NEGATIVE_CONFIRMATION_WORDS,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+} from './framework_function_calls.js';
 import {LiveRequestQueue} from './live_request_queue.js';
 import {RunConfig} from './run_config.js';
 import {TranscriptionEntry} from './transcription_entry.js';
@@ -160,6 +172,11 @@ export interface InvocationContextParams {
    * Resumability configuration applied to all agents under this invocation.
    */
   resumabilityConfig?: ResumabilityConfig;
+  /**
+   * Sliding-window event compaction configuration applied after this
+   * invocation completes.
+   */
+  eventsCompactionConfig?: EventsCompactionConfig;
 }
 
 /**
@@ -450,6 +467,12 @@ export class InvocationContext {
   readonly resumabilityConfig?: ResumabilityConfig;
 
   /**
+   * Sliding-window event compaction configuration applied after this
+   * invocation completes. Plugins may override this in `beforeRunCallback`.
+   */
+  eventsCompactionConfig?: EventsCompactionConfig;
+
+  /**
    * @param params The parameters for creating an invocation context.
    */
   constructor(params: InvocationContextParams) {
@@ -487,6 +510,10 @@ export class InvocationContext {
     this.agentStates = params.agentStates ?? {};
     this.endOfAgents = params.endOfAgents ?? {};
     this.resumabilityConfig = params.resumabilityConfig;
+    this.eventsCompactionConfig =
+      params.eventsCompactionConfig !== undefined
+        ? createEventsCompactionConfig(params.eventsCompactionConfig)
+        : undefined;
     // Inherit the parent invocation's cost manager when one is available.
 
     // Child contexts created for sub-agents, agent transfers and loop
@@ -866,6 +893,426 @@ export class PauseTracker {
       }
     }
   }
+}
+
+/**
+ * Result of inspecting non-partial `functionCall`-bearing events in the current
+ * invocation and branch turn window.
+ *
+ * @internal
+ */
+export interface TrailingCallPauseState {
+  readonly isPaused: boolean;
+  readonly hasUserEventAfterCall: boolean;
+}
+
+function recordAuthorFunctionResponses({
+  author,
+  event,
+  answeredByAuthor,
+}: {
+  author: string;
+  event: Event;
+  answeredByAuthor: Map<string, Set<string>>;
+}): void {
+  const responses = getFunctionResponses(event);
+  if (responses.length === 0) {
+    return;
+  }
+  let ids = answeredByAuthor.get(author);
+  for (const fr of responses) {
+    if (!fr.id) {
+      continue;
+    }
+    if (!ids) {
+      ids = new Set<string>();
+      answeredByAuthor.set(author, ids);
+    }
+    ids.add(fr.id);
+  }
+}
+
+function collectDescendantBranchRunIds(
+  invocationEvents: readonly Event[],
+  currentBranch: string | undefined,
+): Set<string> {
+  const runIds = new Set<string>();
+  const currentBranchPath = branchPathFromString(currentBranch);
+  for (const event of invocationEvents) {
+    if (
+      event.branch &&
+      branchPathFromString(event.branch).isDescendantOf(currentBranchPath)
+    ) {
+      for (const runId of branchPathFromString(event.branch).getRunIds()) {
+        runIds.add(runId);
+      }
+    }
+  }
+  return runIds;
+}
+
+function getPinnedOriginalCallId(
+  callEvent: Event,
+  confirmationCallId: string,
+): string | undefined {
+  for (const fc of getFunctionCalls(callEvent)) {
+    if (
+      fc.id !== confirmationCallId ||
+      fc.name !== REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+    ) {
+      continue;
+    }
+    const args = fc.args;
+    if (!args || !Object.hasOwn(args, 'originalFunctionCall')) {
+      return undefined;
+    }
+    const original = args['originalFunctionCall'];
+    if (
+      isJsonObject(original) &&
+      Object.hasOwn(original, 'id') &&
+      typeof original['id'] === 'string' &&
+      original['id'].length > 0
+    ) {
+      return original['id'];
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function isPlainTextNegativeEvent(event: Event | undefined): boolean {
+  if (!event || event.author !== 'user') {
+    return false;
+  }
+  const parts = event.content?.parts ?? [];
+  if (parts.length === 0 || !parts.every((p) => typeof p.text === 'string')) {
+    return false;
+  }
+  const normalized = parts
+    .map((p) => p.text)
+    .join('')
+    .trim()
+    .toLowerCase();
+  return NEGATIVE_CONFIRMATION_WORDS.has(normalized);
+}
+
+function isConfirmationCallApproved(
+  response: Record<string, unknown>,
+): boolean {
+  const fields = extractConfirmationResponseFields(response, {
+    ignoreInvalidJson: true,
+  });
+  return Object.hasOwn(fields, 'confirmed') && fields['confirmed'] === true;
+}
+
+function resolveCallAuthorAgent(
+  context: InvocationContext,
+  author: string | undefined,
+): BaseAgent | undefined {
+  if (!context.agent) {
+    return undefined;
+  }
+  if (!author) {
+    return context.agent;
+  }
+  return (
+    context.agent.findAgent(author) ?? context.agent.rootAgent.findAgent(author)
+  );
+}
+
+function isCallEventPaused({
+  context,
+  callEvent,
+  unresolvedIds,
+  answeredByUser,
+  answeredByAuthor,
+  deniedPinnedCallsByAuthor,
+  descendantBranchRunIds,
+}: {
+  context: InvocationContext;
+  callEvent: Event;
+  unresolvedIds: readonly string[];
+  answeredByUser: ReadonlySet<string>;
+  answeredByAuthor: ReadonlyMap<string, ReadonlySet<string>>;
+  deniedPinnedCallsByAuthor: ReadonlyMap<string, ReadonlySet<string>>;
+  descendantBranchRunIds: ReadonlySet<string>;
+}): boolean {
+  const answeredByCallAuthor = callEvent.author
+    ? answeredByAuthor.get(callEvent.author)
+    : undefined;
+  const deniedPinnedByCallAuthor = callEvent.author
+    ? deniedPinnedCallsByAuthor.get(callEvent.author)
+    : undefined;
+  const callAuthorAgent = resolveCallAuthorAgent(context, callEvent.author);
+  const callNameById = new Map<string, string>();
+  for (const fc of getFunctionCalls(callEvent)) {
+    if (fc.id && fc.name) {
+      callNameById.set(fc.id, fc.name);
+    }
+  }
+  return unresolvedIds.some((id) => {
+    const pinnedCallId = getPinnedOriginalCallId(callEvent, id);
+    if (pinnedCallId !== undefined) {
+      return !(
+        answeredByCallAuthor?.has(pinnedCallId) ||
+        answeredByUser.has(pinnedCallId)
+      );
+    }
+    if (deniedPinnedByCallAuthor?.has(id) && answeredByCallAuthor?.has(id)) {
+      return false;
+    }
+    const toolName = callNameById.get(id);
+    if (
+      answeredByCallAuthor?.has(id) &&
+      (descendantBranchRunIds.has(id) ||
+        (toolName !== undefined &&
+          Boolean(callAuthorAgent?.isNodeToolName(toolName))))
+    ) {
+      return false;
+    }
+    return !answeredByUser.has(id);
+  });
+}
+
+/**
+ * Inspects non-partial `functionCall`-bearing events in the current invocation
+ * and branch turn window (stopping if an earlier non-partial, non-`functionCall`
+ * model/agent turn response precedes older calls) and reports whether any
+ * unresolved long-running call ID remains unanswered by later `user`
+ * `functionResponse` events (or by a `user` or agent `functionResponse`
+ * answering the call pinned by an `adk_request_confirmation` gate, a denied
+ * pinned confirmation response, or an agent `functionResponse` for a
+ * `NodeTool`), and whether any `user` event follows a paused (or otherwise
+ * checked) call event.
+ *
+ * @internal
+ */
+export function getTrailingCallPauseState(
+  context: InvocationContext,
+): TrailingCallPauseState {
+  if (!context.isResumable) {
+    return {isPaused: false, hasUserEventAfterCall: false};
+  }
+  const branchEvents = context.getEvents({
+    currentInvocation: true,
+    currentBranch: true,
+  });
+  const invocationEvents = context.getEvents({currentInvocation: true});
+  const descendantBranchRunIds = collectDescendantBranchRunIds(
+    invocationEvents,
+    context.branch,
+  );
+
+  const answeredByUser = new Set<string>();
+  const answeredByAuthor = new Map<string, Set<string>>();
+  const structuredGateConfirmations = new Map<string, boolean>();
+  const deniedPinnedCallsByAuthor = new Map<string, Set<string>>();
+  let nearestUserEvent: Event | undefined;
+  let hasUserEventLater = false;
+  let isPaused = false;
+  let hasUserEventAfterPausedCall = false;
+  let hasUserEventAfterAnyUnresolvedCall = false;
+
+  for (let i = branchEvents.length - 1; i >= 0; i--) {
+    const event = branchEvents[i];
+    if (event.partial) {
+      continue;
+    }
+    if (event.author === 'user') {
+      if (isContentlessUserEvent(event)) {
+        continue;
+      }
+      hasUserEventLater = true;
+      nearestUserEvent = event;
+      for (const fr of getFunctionResponses(event)) {
+        if (!fr.id) {
+          continue;
+        }
+        answeredByUser.add(fr.id);
+        if (
+          fr.name === REQUEST_CONFIRMATION_FUNCTION_CALL_NAME &&
+          fr.response &&
+          !structuredGateConfirmations.has(fr.id)
+        ) {
+          structuredGateConfirmations.set(
+            fr.id,
+            isConfirmationCallApproved(fr.response),
+          );
+        }
+      }
+      continue;
+    }
+
+    if (getFunctionCalls(event).length > 0) {
+      const unresolvedIds = context.getUnresolvedLongRunningCallIds(event);
+      if (unresolvedIds.length > 0) {
+        if (hasUserEventLater) {
+          hasUserEventAfterAnyUnresolvedCall = true;
+        }
+        if (
+          isCallEventPaused({
+            context,
+            callEvent: event,
+            unresolvedIds,
+            answeredByUser,
+            answeredByAuthor,
+            deniedPinnedCallsByAuthor,
+            descendantBranchRunIds,
+          })
+        ) {
+          isPaused = true;
+          if (hasUserEventLater) {
+            hasUserEventAfterPausedCall = true;
+          }
+        }
+
+        if (event.author) {
+          const answeredByGateAuthor = answeredByAuthor.get(event.author);
+          for (const id of unresolvedIds) {
+            const pinnedCallId = getPinnedOriginalCallId(event, id);
+            if (
+              pinnedCallId === undefined ||
+              !answeredByGateAuthor?.has(pinnedCallId)
+            ) {
+              continue;
+            }
+            const structuredDecision = structuredGateConfirmations.get(id);
+            const gateDenied =
+              structuredDecision === false ||
+              (structuredDecision === undefined &&
+                isPlainTextNegativeEvent(nearestUserEvent));
+            if (gateDenied) {
+              let deniedIds = deniedPinnedCallsByAuthor.get(event.author);
+              if (!deniedIds) {
+                deniedIds = new Set<string>();
+                deniedPinnedCallsByAuthor.set(event.author, deniedIds);
+              }
+              deniedIds.add(pinnedCallId);
+            }
+          }
+        }
+      }
+      if (event.author) {
+        recordAuthorFunctionResponses({
+          author: event.author,
+          event,
+          answeredByAuthor,
+        });
+      }
+      continue;
+    }
+
+    if (getFunctionResponses(event).length > 0) {
+      if (event.author) {
+        recordAuthorFunctionResponses({
+          author: event.author,
+          event,
+          answeredByAuthor,
+        });
+      }
+      continue;
+    }
+
+    if ((event.content?.parts?.length ?? 0) > 0) {
+      break;
+    }
+  }
+
+  return {
+    isPaused,
+    hasUserEventAfterCall: isPaused
+      ? hasUserEventAfterPausedCall
+      : hasUserEventAfterAnyUnresolvedCall,
+  };
+}
+
+/**
+ * Returns whether the current invocation and branch still has an unresolved
+ * long-running tool call in its trailing call window.
+ *
+ * @internal
+ */
+export function hasPausedTrailingEvent(context: InvocationContext): boolean {
+  return getTrailingCallPauseState(context).isPaused;
+}
+
+function hasCompletedFunctionResponse({
+  invocationEvents,
+  descendantBranch,
+  runId,
+}: {
+  invocationEvents: readonly Event[];
+  descendantBranch: string;
+  runId: string;
+}): boolean {
+  for (const event of invocationEvents) {
+    if (event.partial) {
+      continue;
+    }
+    const matchesScope =
+      event.branch == null ||
+      (event.branch !== descendantBranch &&
+        isSegmentPrefix(descendantBranch, event.branch));
+    if (!matchesScope) {
+      continue;
+    }
+    for (const fr of getFunctionResponses(event)) {
+      if (fr.id === runId) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns whether the current branch or any descendant branch in the current
+ * invocation still ends on an unresolved long-running tool call.
+ *
+ * @internal
+ */
+export function isLastBranchEventPaused(context: InvocationContext): boolean {
+  if (!context.isResumable) {
+    return false;
+  }
+  if (hasPausedTrailingEvent(context)) {
+    return true;
+  }
+  const currentBranchPath = branchPathFromString(context.branch);
+  const invocationEvents = context.getEvents({currentInvocation: true});
+  const descendantBranches = new Set<string>();
+  for (const event of invocationEvents) {
+    if (
+      event.branch &&
+      branchPathFromString(event.branch).isDescendantOf(currentBranchPath)
+    ) {
+      descendantBranches.add(event.branch);
+    }
+  }
+  for (const descendantBranch of descendantBranches) {
+    const branchRunIds = branchPathFromString(descendantBranch).getRunIds();
+    let nodeToolCompleted = false;
+    for (const runId of branchRunIds) {
+      if (
+        context.isCompletedNodeToolCall(runId) ||
+        hasCompletedFunctionResponse({
+          invocationEvents,
+          descendantBranch,
+          runId,
+        })
+      ) {
+        nodeToolCompleted = true;
+        break;
+      }
+    }
+    if (nodeToolCompleted) {
+      continue;
+    }
+    if (hasPausedTrailingEvent(context.clone({branch: descendantBranch}))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

@@ -29,12 +29,13 @@ import {BigQueryClient} from '../../src/bigquery/client.js';
 
 function createRealContext(
   options: {
+    sessionId?: string;
     state?: Record<string, unknown>;
     abortSignal?: AbortSignal;
   } = {},
 ): Context {
   const session = createSession({
-    id: 'bq-toolset-session',
+    id: options.sessionId ?? 'bq-toolset-session',
     appName: 'bq-toolset-app',
     userId: 'bq-toolset-user',
     state: options.state,
@@ -63,6 +64,7 @@ const ALL_TOOL_NAMES = [
   'get_table_info',
   'execute_sql',
   'forecast',
+  'analyze_contribution',
   'ask_data_insights',
 ];
 
@@ -91,13 +93,13 @@ describe('BigQueryToolset', () => {
     expect(toolset.toolConfig.writeMode).toBe(WriteMode.BLOCKED);
   });
 
-  it('exposes all seven BigQuery tools by default', async () => {
+  it('exposes all eight BigQuery tools by default', async () => {
     const toolset = new BigQueryToolset({
       credentialsConfig: createCredentialsConfig(),
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     expect(
       tools.every(
         (tool) =>
@@ -124,7 +126,7 @@ describe('BigQueryToolset', () => {
     });
 
     const tools = await toolset.getTools();
-    expect(tools).toHaveLength(7);
+    expect(tools).toHaveLength(8);
     for (const tool of tools) {
       expect(isGoogleTool(tool)).toBe(true);
       expect(isBigQueryTool(tool)).toBe(true);
@@ -140,6 +142,7 @@ describe('BigQueryToolset', () => {
     {selectedTools: ['list_table_ids', 'get_table_info']},
     {selectedTools: ['execute_sql']},
     {selectedTools: ['forecast']},
+    {selectedTools: ['analyze_contribution']},
     {selectedTools: ['ask_data_insights']},
   ])(
     'exposes only the tools named in toolFilter $selectedTools',
@@ -749,5 +752,167 @@ describe('BigQueryToolset', () => {
     });
     expect(dryRunSpy).toHaveBeenCalledOnce();
     expect(querySpy).toHaveBeenCalledOnce();
+  });
+
+  it('declares optional boolean dry_run on execute_sql and executes dry_run through BigQueryToolset', async () => {
+    const dryRunInfo = {
+      configuration: {
+        dryRun: true,
+        query: {query: 'SELECT 123 AS num'},
+      },
+      jobReference: {projectId: 'my-project', location: 'US'},
+    };
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockResolvedValue({
+        statementType: 'SELECT',
+        apiResponse: dryRunInfo,
+      });
+    const querySpy = vi.spyOn(BigQueryClient.prototype, 'query');
+
+    const toolset = new BigQueryToolset({
+      toolFilter: ['execute_sql'],
+      toolConfig: {writeMode: WriteMode.ALLOWED},
+    });
+    const [executeSqlTool] = await toolset.getTools();
+    if (!executeSqlTool) {
+      throw new Error('Expected execute_sql tool.');
+    }
+
+    const declaration = executeSqlTool._getDeclaration();
+    expect(declaration?.parameters?.required).toEqual(['project_id', 'query']);
+    expect(declaration?.parameters?.properties?.['dry_run']?.type).toBe(
+      Type.BOOLEAN,
+    );
+    expect(declaration?.description).toContain('dry_run');
+    expect(declaration?.description).toContain('dry_run_info');
+
+    const result = await executeSqlTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        query: 'SELECT 123 AS num',
+        dry_run: true,
+      },
+      toolContext: createRealContext(),
+    });
+
+    expect(result).toEqual({status: 'SUCCESS', dry_run_info: dryRunInfo});
+    expect(dryRunSpy).toHaveBeenCalledOnce();
+    expect(querySpy).not.toHaveBeenCalled();
+  });
+
+  it('declares analyze_contribution parameters and executes analyze_contribution through BigQueryToolset', async () => {
+    const dryRunSpy = vi
+      .spyOn(BigQueryClient.prototype, 'dryRun')
+      .mockImplementation(async (opts) => {
+        if (opts.createSession) {
+          return {
+            statementType: 'SELECT',
+            sessionInfo: {sessionId: 'toolset-contrib-session'},
+            destinationTable: {datasetId: '_anonymous_dataset'},
+          };
+        }
+        return {
+          statementType: 'CREATE_MODEL',
+          destinationTable: {datasetId: '_anonymous_dataset'},
+        };
+      });
+    const insightRows = [{store_id: 'S1', difference: 20}];
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(insightRows);
+
+    const blockedToolset = new BigQueryToolset({
+      toolFilter: ['analyze_contribution'],
+    });
+    const [blockedTool] = await blockedToolset.getTools();
+    if (!blockedTool) {
+      throw new Error('Expected analyze_contribution tool.');
+    }
+
+    const declaration = blockedTool._getDeclaration();
+    expect(declaration?.name).toBe('analyze_contribution');
+    expect(declaration?.parameters?.required).toEqual([
+      'project_id',
+      'input_data',
+      'contribution_metric',
+      'dimension_id_cols',
+      'is_test_col',
+    ]);
+    const properties = declaration?.parameters?.properties ?? {};
+    expect(properties['top_k_insights']?.type).toBe(Type.INTEGER);
+    expect(properties['top_k_insights']?.minimum).toBe(1);
+    expect(properties['pruning_method']?.type).toBe(Type.STRING);
+    expect(properties['pruning_method']?.enum).toEqual([
+      'NO_PRUNING',
+      'PRUNE_REDUNDANT_INSIGHTS',
+    ]);
+    expect(properties['credentials']).toBeUndefined();
+    expect(properties['config']).toBeUndefined();
+    expect(properties['settings']).toBeUndefined();
+
+    const blockedResult = await blockedTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        input_data: 'my_dataset.my_sales',
+        contribution_metric: 'SUM(total_sales)',
+        dimension_id_cols: ['store_id'],
+        is_test_col: 'is_test',
+      },
+      toolContext: createRealContext(),
+    });
+    expect(blockedResult).toEqual({
+      status: 'ERROR',
+      error_details:
+        'analyze_contribution is not allowed in this session. To enable analyze_contribution, set writeMode to WriteMode.PROTECTED or WriteMode.ALLOWED in BigQueryToolConfig.',
+    });
+    expect(dryRunSpy).not.toHaveBeenCalled();
+
+    const protectedToolset = new BigQueryToolset({
+      toolFilter: ['analyze_contribution'],
+      toolConfig: {writeMode: WriteMode.PROTECTED},
+    });
+    const [protectedTool] = await protectedToolset.getTools();
+    if (!protectedTool) {
+      throw new Error('Expected analyze_contribution tool.');
+    }
+
+    const result = await protectedTool.runAsync({
+      args: {
+        project_id: 'my-project',
+        input_data: 'my_dataset.my_sales',
+        contribution_metric: 'SUM(total_sales)',
+        dimension_id_cols: ['store_id'],
+        is_test_col: 'is_test',
+      },
+      toolContext: createRealContext({sessionId: 'bq-toolset-contrib-session'}),
+    });
+    expect(result).toEqual({status: 'SUCCESS', rows: insightRows});
+    expect(querySpy).toHaveBeenCalledTimes(2);
+    const firstQuery = querySpy.mock.calls[0]?.[0].query ?? '';
+    const modelName =
+      /CREATE TEMP MODEL (contribution_analysis_model_[0-9a-f]{8}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{4}_[0-9a-f]{12})\b/.exec(
+        firstQuery,
+      )?.[1];
+    expect(modelName).toBeDefined();
+    expect(querySpy).toHaveBeenNthCalledWith(1, {
+      query: expect.stringContaining(`CREATE TEMP MODEL ${modelName}`),
+      projectId: 'my-project',
+      maxResults: 50,
+      connectionProperties: [
+        {key: 'session_id', value: 'toolset-contrib-session'},
+      ],
+    });
+    expect(querySpy).toHaveBeenNthCalledWith(2, {
+      query: expect.stringContaining(
+        `SELECT * FROM ML.GET_INSIGHTS(MODEL ${modelName})`,
+      ),
+      projectId: 'my-project',
+      maxResults: 50,
+      connectionProperties: [
+        {key: 'session_id', value: 'toolset-contrib-session'},
+      ],
+    });
   });
 });

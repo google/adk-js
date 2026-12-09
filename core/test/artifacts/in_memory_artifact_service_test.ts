@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {InMemoryArtifactService} from '@google/adk';
+import {InMemoryArtifactService, InputValidationError} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
@@ -214,5 +214,49 @@ describe('InMemoryArtifactService', () => {
     });
 
     expect(keys).toEqual([]);
+  });
+
+  it('rejects with InputValidationError when sessionId is omitted or empty for session-scoped artifacts', async () => {
+    const service = new InMemoryArtifactService();
+
+    for (const badSessionId of [undefined, ''] as const) {
+      const baseRequest = {
+        appName: 'app',
+        userId: 'user',
+        sessionId: badSessionId,
+        filename: 'report.txt',
+      };
+
+      await expect(
+        service.saveArtifact({...baseRequest, artifact: {text: 'payload'}}),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(service.loadArtifact(baseRequest)).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(service.deleteArtifact(baseRequest)).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(service.listVersions(baseRequest)).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(
+        service.listArtifactVersions(baseRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.getArtifactVersion(baseRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+    }
+  });
+
+  it('rejects with InputValidationError when sessionId is empty in listArtifactKeys', async () => {
+    const service = new InMemoryArtifactService();
+
+    await expect(
+      service.listArtifactKeys({
+        appName: 'app',
+        userId: 'user',
+        sessionId: '',
+      }),
+    ).rejects.toBeInstanceOf(InputValidationError);
   });
 });

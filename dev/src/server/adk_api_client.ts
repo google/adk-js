@@ -145,14 +145,16 @@ export interface RunAgentRequest {
   userId: string;
   sessionId: string;
   /**
-   * New turn content. Required: the server runs the agent only when a new
-   * message is present, so a request without one returns an empty stream.
+   * New turn content. Optional when resuming a paused invocation by
+   * `invocationId`.
    */
-  newMessage: Content | string;
+  newMessage?: Content | string;
   /** Whether to stream partial events. Defaults to non-streaming server-side. */
   streaming?: boolean;
   /** State delta to apply before the run. Omit to apply none. */
   stateDelta?: Record<string, unknown>;
+  /** Optional invocation ID for resuming long-running function calls. */
+  invocationId?: string;
 }
 
 /**
@@ -294,10 +296,17 @@ export class AdkApiClient {
         sessionId: params.sessionId,
         streaming: params.streaming,
         stateDelta: params.stateDelta,
-        newMessage:
-          typeof params.newMessage === 'string'
-            ? createUserContent(params.newMessage)
-            : params.newMessage,
+        ...(params.invocationId !== undefined
+          ? {invocationId: params.invocationId}
+          : {}),
+        ...(params.newMessage !== undefined
+          ? {
+              newMessage:
+                typeof params.newMessage === 'string'
+                  ? createUserContent(params.newMessage)
+                  : params.newMessage,
+            }
+          : {}),
       }),
     });
 

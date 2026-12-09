@@ -812,5 +812,81 @@ describe('GcsArtifactService', () => {
         }),
       ).toEqual([nestedFilename, userFilename]);
     });
+
+    it('rejects omitted sessionId for session-scoped operations before contacting GCS', async () => {
+      const omittedSessionRequest = {
+        appName: validRequest.appName,
+        userId: validRequest.userId,
+        filename: validRequest.filename,
+      };
+
+      await expect(
+        service.saveArtifact({
+          ...omittedSessionRequest,
+          artifact: {text: 'payload'},
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.loadArtifact(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.deleteArtifact(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listVersions(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listArtifactVersions(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.getArtifactVersion(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects empty sessionId in listArtifactKeys before contacting GCS', async () => {
+      await expect(
+        service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+          sessionId: '',
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('queries only the user prefix in listArtifactKeys when sessionId is omitted', async () => {
+      await service.saveArtifact({
+        ...validRequest,
+        filename: 'session-only.txt',
+        artifact: {text: 'session'},
+      });
+      await service.saveArtifact({
+        appName: validRequest.appName,
+        userId: validRequest.userId,
+        filename: 'user:prefs.json',
+        artifact: {text: '{}'},
+      });
+
+      const bucket = storageMock.bucket(bucketName);
+      const getFilesSpy = vi.spyOn(bucket, 'getFiles');
+
+      try {
+        const keys = await service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+        });
+
+        expect(keys).toEqual(['user:prefs.json']);
+        expect(getFilesSpy).toHaveBeenCalledTimes(1);
+        expect(getFilesSpy).toHaveBeenCalledWith({
+          prefix: `${validRequest.appName}/${validRequest.userId}/user/`,
+        });
+      } finally {
+        getFilesSpy.mockRestore();
+      }
+    });
   });
 });

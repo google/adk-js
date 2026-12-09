@@ -5,7 +5,7 @@
  */
 
 /**
- * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `SetModelResponseTool`, `LongRunningFunctionTool`, `AgentTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
+ * Tools (`FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseToolset`, `SetModelResponseTool`, `LongRunningFunctionTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GoogleMapsGroundingTool`, `ExitLoopTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, and `ToolContext`)
  * ../../docs/guides/tools/index.md
  *
  * A deterministic `BaseAgent` that exercises the `tools` subsystem end-to-end:
@@ -21,6 +21,11 @@
  * - `LongRunningFunctionTool` with `isLongRunning: true`
  * - `AgentTool` wrapping a child `LlmAgent` configured with `inputSchema` and
  *   `outputSchema` (removing nullish fields on both input and output)
+ * - `createGoogleSearchAgent` and `GoogleSearchAgentTool` wrapping a search
+ *   sub-agent and forwarding `GroundingMetadata` to temporary session state
+ * - `DiscoveryEngineSearchTool` using an injectable offline `searchClient`
+ * - `GoogleMapsGroundingTool` (`GOOGLE_MAPS_GROUNDING`) attaching the
+ *   `{googleMaps: {}}` grounding config to a Gemini `LlmRequest`
  * - `ExitLoopTool` (`EXIT_LOOP`) setting `escalate` and `skipSummarization`
  * - `CrewaiTool`, `LangchainTool`, and `ToolboxToolset` ecosystem adapters
  * - `ToolContext` state updates and session-bound `ctx.artifactService`
@@ -53,11 +58,15 @@ import {
   Context,
   createEvent,
   createEventActions,
+  createGoogleSearchAgent,
+  DiscoveryEngineSearchTool,
   Event,
   EXIT_LOOP,
   FunctionTool,
   getFunctionCalls,
   getFunctionResponses,
+  GOOGLE_MAPS_GROUNDING,
+  GoogleSearchAgentTool,
   GoogleTool,
   InMemoryRunner,
   InvocationContext,
@@ -116,6 +125,35 @@ class OfflineQuoteLlm extends BaseLlm {
 
   override async connect(): Promise<BaseLlmConnection> {
     throw new Error('Live connection is not used in OfflineQuoteLlm.');
+  }
+}
+
+class OfflineSearchLlm extends BaseLlm {
+  constructor() {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void> {
+    const queryText =
+      llmRequest.contents
+        .flatMap((content) => content.parts ?? [])
+        .map((part) => part.text ?? '')
+        .join(' ') || 'ADK tools';
+    yield {
+      content: {
+        role: 'model',
+        parts: [{text: `Grounded summary for ${queryText}`}],
+      },
+      groundingMetadata: {
+        webSearchQueries: [queryText],
+      },
+    };
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connection is not used in OfflineSearchLlm.');
   }
 }
 
@@ -275,6 +313,36 @@ const quoteAgentTool = new AgentTool({
   agent: quoteSpecialistAgent,
 });
 
+const googleSearchSubAgent = createGoogleSearchAgent(new OfflineSearchLlm());
+const googleSearchAgentTool = new GoogleSearchAgentTool({
+  agent: googleSearchSubAgent,
+});
+
+const discoveryEngineSearchTool = new DiscoveryEngineSearchTool({
+  dataStoreId:
+    'projects/adk-sample-project/locations/global/collections/default_collection/dataStores/docs-store',
+  filter: 'category: "tools"',
+  maxResults: 3,
+  searchClient: {
+    search: async ({query, endpoint, servingConfig}) => ({
+      results: [
+        {
+          chunk: {
+            documentMetadata: {
+              title: 'ADK Tools Overview',
+              uri: 'https://google.github.io/adk-docs/tools/',
+              structData: {
+                uri: 'https://google.github.io/adk-docs/tools/#discovery',
+              },
+            },
+            content: `Matched chunk for "${query}" at ${endpoint} (${servingConfig}).`,
+          },
+        },
+      ],
+    }),
+  },
+});
+
 const crewInventoryTool = new CrewaiTool(
   {
     name: 'crew_inventory_lookup',
@@ -418,7 +486,7 @@ class ToolsShowcaseAgent extends BaseAgent {
     super({
       name: 'tools_showcase_agent',
       description:
-        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, SetModelResponseTool, LongRunningFunctionTool, AgentTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
+        'Demonstrates FunctionTool, AuthenticatedFunctionTool, BaseAuthenticatedTool, GoogleTool, BaseToolset, SetModelResponseTool, LongRunningFunctionTool, AgentTool, GoogleSearchAgentTool, createGoogleSearchAgent, DiscoveryEngineSearchTool, GoogleMapsGroundingTool, ExitLoopTool, CrewaiTool, LangchainTool, ToolboxToolset, and ToolContext.',
     });
   }
 
@@ -455,6 +523,19 @@ class ToolsShowcaseAgent extends BaseAgent {
       args: {sku, quantity, coupon: null},
       toolContext,
     })) as {sku: string; totalUsd: number; appliedCoupon?: string};
+
+    const searchAgentResult = await googleSearchAgentTool.runAsync({
+      args: {request: 'ADK TypeScript tools'},
+      toolContext,
+    });
+    const propagatedGroundingMetadata = toolContext.state.get(
+      'temp:_adk_grounding_metadata',
+    );
+
+    const discoverySearchResult = await discoveryEngineSearchTool.runAsync({
+      args: {query: 'discovery engine search'},
+      toolContext,
+    });
 
     const conversionResult = (await convertCurrencyTool.runAsync({
       args: {amountUsd: quoteResult.totalUsd},
@@ -538,6 +619,18 @@ class ToolsShowcaseAgent extends BaseAgent {
       toolContext,
     });
 
+    const mapsRequest: LlmRequest = {
+      model: 'gemini-flash-latest',
+      contents: [],
+      config: {tools: []},
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+    await GOOGLE_MAPS_GROUNDING.processLlmRequest({
+      toolContext,
+      llmRequest: mapsRequest,
+    });
+
     const exitLoopContext = new Context({
       invocationContext: ctx,
       functionCallId: 'call-exit-loop',
@@ -552,6 +645,9 @@ class ToolsShowcaseAgent extends BaseAgent {
       toolCustomMetadata: convertCurrencyTool.customMetadata,
       isLongRunningTicket: approvalTicketTool.isLongRunning,
       quoteResult,
+      searchAgentResult,
+      propagatedGroundingMetadata,
+      discoverySearchResult,
       conversionResult,
       streamedSnapshots,
       approvalResult,
@@ -566,6 +662,7 @@ class ToolsShowcaseAgent extends BaseAgent {
       billingResult,
       structuredResult,
       capturedSetModelResponse: toolContext.actions.setModelResponse,
+      googleMapsGroundingTools: mapsRequest.config?.tools ?? [],
       exitLoopActions: {
         escalate: exitLoopContext.actions.escalate,
         skipSummarization: exitLoopContext.actions.skipSummarization,

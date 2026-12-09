@@ -1,13 +1,13 @@
 # CLI and Evaluation Utilities
 
-The CLI utilities in `@google/adk` prepare an agent's environment, state, logging, runner lifecycle, and evaluation datasets when running from the command line, the development server, or an automated test harness. This guide covers `.env` discovery (`walkToRootUntilFound`, `loadDotenvForAgent`), session-to-eval conversion and state initialization (`convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `createEmptyState`), CLI log routing (`setupAdkLogger`, `logToTmpFolder`), runner cleanup (`closeRunners`), container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation (`runEvals`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `convertEvalSetToSchema`, `loadEvalSetFromFile`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`).
+The CLI utilities in `@google/adk` prepare an agent's environment, state, logging, runner lifecycle, and evaluation datasets when running from the command line, the development server, or an automated test harness. This guide covers `.env` discovery (`walkToRootUntilFound`, `loadDotenvForAgent`), session-to-eval conversion and state initialization (`convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `createEmptyState`), CLI log routing (`setupAdkLogger`, `logToTmpFolder`), runner cleanup (`closeRunners`), container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation (`runEvals`, `prettyPrintEvalResult`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `convertEvalSetToSchema`, `loadEvalSetFromFile`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`).
 
 - `walkToRootUntilFound` and `loadDotenvForAgent` - Locate a `.env` file by walking up from an agent directory to the filesystem root and load its variables into `process.env`.
 - `createEmptyState`, `convertSessionToEvalInvocations`, and `convertSessionToEvalFormat` - Initialize `{var}` placeholders referenced across agent trees, `Workflow` graphs, and `ParallelWorker` nodes, and convert recorded `Session` events into structured `EvalInvocation` or `EvaluationItem` turns.
 - `setupAdkLogger` and `logToTmpFolder` - Route the global ADK logger to `stderr` or to a timestamped log file in the system temporary folder with a `.latest.log` symlink.
 - `closeRunners` - Close multiple `Runner` instances concurrently with a 30-second timeout (`RUNNER_CLEANUP_TIMEOUT_MS`).
-- `runEvals`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `convertEvalSetToSchema`, `loadEvalSetFromFile`, `getEvaluationCriteriaOrDefault`, and `parseAndGetEvalsToRun` - Manage local `.evalset.json` datasets (`EvalSet` and `EvalCase`), inspect registered `MetricInfo` descriptors, run multi-turn evaluation cases against an agent, score tool trajectory accuracy and ROUGE-1 response match, and persist `EvalSetResult` records on disk.
-- `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `AdkApiClient` (`AdkApiClientConfig.authToken`), `AdkWebServerClient` (`AdkWebServerClientOptions`), `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `BaseAgentLoader`, `AgentLoader`, `AgentChangeEventHandler`, `SharedValue`, and re-exported server authenticators (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `toA2aUserBuilder`) in `@google/adk-devtools` - Configure server authentication, caller authorization, dev/eval route gating, typed session creation, conformance HTTP/SSE testing (`AdkWebServerClient`), custom agent loaders, active-app tracking with `SharedValue`, and cached-runner invalidation on file reload.
+- `runEvals`, `prettyPrintEvalResult`, `getRegisteredEvalMetrics`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `convertEvalSetToSchema`, `loadEvalSetFromFile`, `getEvaluationCriteriaOrDefault`, and `parseAndGetEvalsToRun` - Manage local `.evalset.json` datasets (`EvalSet` and `EvalCase`), inspect registered `MetricInfo` descriptors, run multi-turn evaluation cases against an agent, score tool trajectory accuracy and ROUGE-1 response match, format vertical plain-text case results, and persist `EvalSetResult` records on disk.
+- `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `UpdateMemoryRequest`, `UpdateSessionRequest`, `AdkApiClient` (`AdkApiClientConfig.authToken`, `RunAgentRequest`), `AdkWebServerClient` (`AdkWebServerClientOptions`, `RunAgentConformanceOptions`, `ConformanceRunMode`), `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `BaseAgentLoader`, `AgentLoader`, `AgentChangeEventHandler`, `SharedValue`, `RecordingsPlugin` (`RecordingsPluginOptions`, `isRecordingsPlugin`), `ReplayPlugin` (`ReplayPluginOptions`, `isReplayPlugin`, `ReplayConfigError`, `isReplayConfigError`, `ReplayVerificationError`, `isReplayVerificationError`), recording schema types (`Recordings`, `Recording`, `LlmRecording`, `ToolRecording`), and re-exported server authenticators (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `toA2aUserBuilder`) in `@google/adk-devtools` - Configure server authentication, caller authorization, dev/eval route gating, typed session creation, session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`), session-to-memory ingestion (`PATCH /apps/:appName/users/:userId/memory`), invocation resumption (`invocationId`), custom Web UI logos (`--logo-text`, `--logo-image-url`, `ServerOptions.logoText`, `ServerOptions.logoImageUrl`), `--extra_plugins` loading (`ServerOptions.extraPlugins` with `isBasePlugin`), OpenTelemetry export (`--otel_to_cloud` and `OTEL_EXPORTER_OTLP_*`), `adk conformance` commands, conformance HTTP/SSE testing (`AdkWebServerClient`), conformance interaction recording and replay plugins, custom agent loaders, active-app tracking with `SharedValue`, and cached-runner invalidation on file reload.
 
 ## Introduction
 
@@ -163,7 +163,7 @@ In TypeScript, `ServerOptions` accepts:
 - `a2aAuthToken?: string`: Shared bearer token for `/a2a/*` only (falls back to `ADK_A2A_AUTH_TOKEN`, then to `authentication` / `authToken` / `ADK_AUTH_TOKEN`). Passing an explicit empty or whitespace-only string throws, whereas an empty `ADK_A2A_AUTH_TOKEN` counts as unset.
 - `allowUnauthenticated?: boolean` (default `false`): Escape hatch for non-loopback binds without authentication.
 
-On the client side, `AdkApiClient` (`new AdkApiClient({backendUrl, authToken})`) attaches `Authorization: Bearer <token>` on all HTTP and SSE requests when `AdkApiClientConfig.authToken` is set. `AdkApiClient.createSession` accepts `ApiCreateSessionRequest` (`{sessionId?, state?, events?}`) alongside `appName` and `userId` and sends them in the JSON body of `POST /apps/:appName/users/:userId/sessions` (`POST /apps/:appName/users/:userId/sessions/:sessionId` on `AdkApiServer` is deprecated). For conformance testing, `AdkWebServerClient` (`new AdkWebServerClient({baseUrl, timeoutMs, authToken}: AdkWebServerClientOptions)` implementing `AsyncDisposable`) provides `getSession`, `createSession`, `deleteSession`, streaming `runAgent(request: RunAgentRequest)` over `POST /run_sse`, and `close()`, applying `timeoutMs` per HTTP request and per header/chunk read phase in `runAgent`.
+On the client side, `AdkApiClient` (`new AdkApiClient({backendUrl, authToken})`) attaches `Authorization: Bearer <token>` on all HTTP and SSE requests when `AdkApiClientConfig.authToken` is set, and `AdkApiClient.runAsync` forwards optional `invocationId` (making `newMessage` optional when resuming a paused invocation). `AdkApiClient.createSession` accepts `ApiCreateSessionRequest` (`{sessionId?, state?, events?}`) alongside `appName` and `userId` and sends them in the JSON body of `POST /apps/:appName/users/:userId/sessions` (`POST /apps/:appName/users/:userId/sessions/:sessionId` on `AdkApiServer` is deprecated). For conformance testing, `AdkWebServerClient` (`new AdkWebServerClient({baseUrl, timeoutMs, authToken}: AdkWebServerClientOptions)` implementing `AsyncDisposable`) provides `getSession`, `createSession`, `updateSession`, `deleteSession`, streaming `runAgent(request: RunAgentRequest, options?: RunAgentConformanceOptions)` over `POST /run_sse` (forwarding `invocationId` and omitting `newMessage` when undefined), and `close()`, applying `timeoutMs` per HTTP request and per header/chunk read phase in `runAgent`. `updateSession({appName, userId, sessionId, stateDelta})` sends `PATCH /apps/:appName/users/:userId/sessions/:sessionId` with `{stateDelta}` and returns the updated `Session`. When `options.mode` is `'record'` or `'replay'`, `runAgent` requires both `testCaseDir` and a non-negative safe integer `userMessageIndex` and attaches `_adk_recordings_config` or `_adk_replay_config` (`{dir, user_message_index, streaming_mode}`) to a shallow copy of `request.stateDelta` without mutating `request`.
 
 #### Loopback compatibility, fail-closed non-loopback binds, and public routes
 
@@ -180,7 +180,7 @@ ADK distinguishes two caller kinds on `AuthenticatedCaller` (`kind: 'service'` v
   - `googleIdTokenAuthenticator(options)` verifies Google OIDC ID tokens from `Authorization: Bearer <id_token>` using `google-auth-library`. `audience` is required; `allowedIssuers` defaults to `['https://accounts.google.com', 'accounts.google.com']`; `userIdClaim` is `'sub' | 'email'` (default `'sub'`). Optional `allowedEmails` and `allowedDomains` restrict principals (when `hd` is absent, `allowedDomains` falls back to the `email` domain only for `<project>.iam.gserviceaccount.com`, `gmail.com`, and `googlemail.com`). `requireVerifiedEmail` defaults to `true` when `userIdClaim === 'email'`, `allowedEmails`, or `allowedDomains` is configured (otherwise `false`).
   - `googleIapAuthenticator(options)` verifies signed Google Cloud Identity-Aware Proxy (IAP) JWT assertions from `X-Goog-IAP-JWT-Assertion`, caching IAP public keys per authenticator instance according to `Cache-Control` `max-age` with rate-limited refresh on unknown `kid`. `audience` is required; `allowedIssuers` defaults to `['https://cloud.google.com/iap']`; `userIdClaim` defaults to `'sub'`. Unsigned `X-Goog-Authenticated-User-Email` and `X-Goog-Authenticated-User-Id` headers are never trusted. Because standard IAP JWTs omit `hd`, restrict IAP IAM to your organization or use `allowedEmails` when setting `allowedDomains`.
   - Custom `AdkRequestAuthenticator` functions accept an `AuthRequestLike` (`{headers, method?, url?}`) and return an `AuthenticatedCaller` (`{authenticated: true, kind: 'user' | 'service', userId, claims?}`) or `null`/`undefined`.
-- **Caller-to-`userId` authorization (`403 Forbidden`):** `AdkApiServer` checks `isUserAuthorizedForTarget(caller, targetUserId)` on every user-scoped route: `/apps/:appName/users/:userId/...` (sessions, artifacts, and event graph), `POST /run`, `POST /run_sse`, `POST /api/reasoning_engine`, `POST /api/stream_reasoning_engine`, and WebSocket `GET /run_live`. A `kind: 'service'` caller is authorized for any `targetUserId`; a `kind: 'user'` caller must match `caller.userId === targetUserId` or receives HTTP `403 Forbidden`. On `/api/reasoning_engine` and `/api/stream_reasoning_engine`, omitting `userId` / `user_id` defaults to `caller.userId` for `kind: 'user'` callers (instead of `'default-user'`).
+- **Caller-to-`userId` authorization (`403 Forbidden`):** `AdkApiServer` checks `isUserAuthorizedForTarget(caller, targetUserId)` on every user-scoped route: `/apps/:appName/users/:userId/...` (sessions, memory, artifacts, and event graph), `POST /run`, `POST /run_sse`, `POST /api/reasoning_engine`, `POST /api/stream_reasoning_engine`, and WebSocket `GET /run_live`. A `kind: 'service'` caller is authorized for any `targetUserId`; a `kind: 'user'` caller must match `caller.userId === targetUserId` or receives HTTP `403 Forbidden`. On `/api/reasoning_engine` and `/api/stream_reasoning_engine`, omitting `userId` / `user_id` defaults to `caller.userId` for `kind: 'user'` callers (instead of `'default-user'`).
 
 ```ts
 import {AdkApiServer, googleIdTokenAuthenticator} from '@google/adk-devtools';
@@ -216,6 +216,170 @@ When `enableDevRoutes` is `false`, none of the following route groups are mounte
 - Evaluation routes: `/apps/:appName/eval-sets*` and `/apps/:appName/eval_sets*` (including `/add-session`, `/add_session`, `/eval-cases/:evalCaseId`, `/evals`, `/evals/:evalCaseId`, `/run`, and `/run_eval`), `/apps/:appName/eval-results*` and `/apps/:appName/eval_results*`, `/apps/:appName/eval_metrics`, `/apps/:appName/metrics-info`, and their `/dev/apps/:appName/*` aliases (including `GET /dev/apps/:appName/metrics-info`).
 
 When authentication is active and `enableDevRoutes` is `true`, all debug trace, structure-graph, and evaluation routes (including `POST /apps/:appName/eval-sets/:evalSetId/add-session`, `POST /apps/:appName/eval_sets/:evalSetId/add_session`, and their `/dev/...` aliases) require a `kind: 'service'` caller and return `403 Forbidden` to `kind: 'user'` callers. Among the `enableDevRoutes`-gated endpoints, only the user-scoped event graph route (`GET /apps/:appName/users/:userId/sessions/:sessionId/events/:eventId/graph`) allows `kind: 'user'` callers, enforcing `isUserAuthorizedForTarget(caller, userId)`.
+
+### Memory ingestion (`PATCH /apps/:appName/users/:userId/memory`)
+
+`AdkApiServer` exposes `PATCH /apps/:appName/users/:userId/memory` on both `adk web` and `adk api_server` (regardless of `enableDevRoutes`).
+
+- **Request body (`UpdateMemoryRequest`):** Accepts `{sessionId: string}` (or `{session_id: string}` at the JSON wire boundary). Missing, non-object, null, or invalid `sessionId` values return HTTP `400`.
+- **Authorization and lookup:** Validates `appName` and `userId` as safe single path segments (`400` on invalid input), enforces authentication (`401`) and `isUserAuthorizedForTarget(caller, userId)` (`403` before session lookup), returns HTTP `404` without calling `memoryService.addSessionToMemory` when the session is missing, and returns HTTP `200` with `{}` after ingesting the session into `AdkApiServer`'s configured `memoryService` (which defaults to `InMemoryMemoryService`).
+
+### Session state patching (`PATCH /apps/:appName/users/:userId/sessions/:sessionId`)
+
+`AdkApiServer` exposes `PATCH /apps/:appName/users/:userId/sessions/:sessionId` on both `adk web` and `adk api_server` (regardless of `enableDevRoutes`) to update session state without running an agent.
+
+- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed `app:*`, `user:*`, `temp:*`, internal, or `__proto__` keys (checked via `assertCallerAllowedStateKeys`), return HTTP `400` before session lookup.
+- **Authorization, persistence, and response:** Enforces authentication (`401`) and `isUserAuthorizedForTarget(caller, userId)` (`403` before lookup), returns HTTP `404` (`{error: 'Session not found: <sessionId>'}`) when missing, appends a `p-<uuid>` user event with `actions.stateDelta`, and returns `publicSession(session)`.
+
+### Resuming invocations over HTTP (`POST /run`, `POST /run_sse`)
+
+`POST /run` and `POST /run_sse` accept optional `invocationId` (`invocationId` or `invocation_id`) alongside optional `newMessage`, forwarding `invocationId` to `Runner.runAsync` so clients (`AdkApiClient.runAsync` and `AdkWebServerClient.runAgent` via `RunAgentRequest`) can resume paused resumable invocations with or without a `newMessage`.
+
+- **Validation before execution:** Both endpoints reject non-string or blank `invocationId` values, path separators/traversal, control characters, leading/trailing whitespace, conflicting `invocationId` / `invocation_id` aliases, or requests omitting both `newMessage` and `invocationId` with HTTP `400` before session lookup, `Runner` invocation, or SSE header flush. On `POST /run`, a `SessionNotFoundError` thrown before any events are produced maps to HTTP `404`. Resuming without `newMessage` requires an `App` configured with `resumabilityConfig: {isResumable: true}`.
+
+### Custom Web UI logo (`--logo-text`, `--logo-image-url`, and `/dev-ui` config)
+
+`adk web` accepts `--logo-text, --logo_text <string>` and `--logo-image-url, --logo_image_url <string>` (registered via `webOptions` on `adk web` only, forwarded to `ServerOptions.logoText` and `ServerOptions.logoImageUrl`).
+
+- **Validation:** Both `logoText` and `logoImageUrl` must be provided together as non-empty trimmed strings without control characters when `serveDebugUI` is `true`. `logoImageUrl` allows only `http:` / `https:` URLs (without embedded credentials or backslashes) or safe relative paths (without `//`, `\\`, or traversal segments), rejecting schemes such as `javascript:`, `data:`, `vbscript:`, and `file:`. Constructing `AdkApiServer` with `serveDebugUI: true` and invalid or half-specified logo options throws synchronously.
+- **In-memory config endpoints:** When `serveDebugUI` is `true`, `AdkApiServer` registers `GET /dev-ui/assets/config/runtime-config.json` (with `Cache-Control: no-store`, returning `{backendUrl: ''}` plus `logo: {text, imageUrl}` when configured) and `GET /dev-ui/config` (returning `{logoText, logoImageUrl}` with `null` when unset, using `camelCase` keys consistent with `AdkApiServer`'s other JSON responses) before mounting static browser assets so runtime config overrides bundled static files without writing to disk. When `serveDebugUI` is `false`, neither route is mounted.
+
+### Extra plugins (`--extra_plugins` and `ServerOptions.extraPlugins`)
+
+`adk web` and `adk api_server` accept `--extra-plugins, --extra_plugins <string>` (repeatable and comma-separated), and `ServerOptions.extraPlugins` accepts `ReadonlyArray<string | BasePlugin>`.
+
+- **Specifier resolution:** String entries accept `<moduleSpecifier>#<exportName>` or a bare `<moduleSpecifier>` (resolving `default` or a unique `BasePlugin` export). Specifiers split on the last `#`, so a filesystem path containing `#` requires an explicit `#<exportName>` suffix (otherwise the trailing segment after `#` is treated as the export name). Relative and absolute file paths resolve against `agentsDir` (or `process.cwd()` when unset, and the parent directory when `agentsDir` points to a single agent file); bare package specifiers fall back to `node_modules` resolution from that base directory (preferring ESM `exports` over CommonJS) when not resolvable from `@google/adk-devtools`. Class exports are instantiated by trying `new Plugin()` first so optional defaults apply, falling back to `new Plugin(specifier)` and then `new Plugin({name: specifier})` if an earlier attempt throws or does not yield a `BasePlugin` with a non-empty `name`.
+- **Cross-bundle detection:** Uses `isBasePlugin` from `@google/adk` (backed by `Symbol.for('google.adk.basePlugin')` on `BasePlugin.prototype`) to recognize both plugin instances and subclass prototypes across bundle copies without `instanceof`.
+- **Runner registration and fault isolation:** Extra plugins are attached to each created `Runner` alongside `App.plugins` without mutating `App.plugins`. Any specifier that fails to resolve or instantiate logs an error and is skipped, and any extra plugin whose `name` collides with `App.plugins` or an earlier extra plugin logs a warning and is skipped so remaining plugins and the server keep running.
+
+### OpenTelemetry export (`--otel_to_cloud` and `OTEL_EXPORTER_OTLP_*`)
+
+`adk web`, `adk api_server`, `adk run`, and the `adk deploy` commands accept `--otel-to-cloud, --otel_to_cloud [boolean]` (or `ServerOptions.otelToCloud` / `ADK_TRACE_TO_CLOUD`) to export OpenTelemetry spans, logs, and metrics to Google Cloud Observability (Cloud Trace, Cloud Logging, and Cloud Monitoring).
+
+When `otelToCloud` is `false` and one or more standard OTLP endpoint environment variables (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`) are set, `AdkApiServer` initializes OTel providers via `maybeSetOtelProviders` with any dev-route internal span processors and OTLP exporters configured from those environment variables.
+
+### Conformance CLI (`adk conformance`)
+
+The top-level `adk conformance` command group remains hidden (`{hidden: true}`) while `AdkApiServer` does not mount conformance plugins automatically by default (pass `--extra_plugins @google/adk-devtools#RecordingsPlugin` or `@google/adk-devtools#ReplayPlugin` on `adk web` or `adk api_server` in trusted local or CI test environments), alongside the existing `adk integration conformance` in-process YAML runner:
+
+- `adk conformance record [paths...] <streaming-mode>`: Validates explicit test directories (defaulting to `./tests` when omitted) and a trailing case-insensitive streaming mode (`none`, `sse`, or `bidi`), forwarding `{paths, streamingMode}` to `runConformanceRecord` in `dev/src/conformance/cli_record.ts`. `runConformanceRecord` supports `StreamingMode.NONE` and `StreamingMode.SSE` (rejecting `StreamingMode.BIDI`), discovers `spec.yaml` files recursively, clears prior generated YAML files for the selected mode, creates a session with `initialState`, executes each `UserMessage` (resolving pending `functionResponse.id` values from non-partial `functionCall` events), and writes `generated-session.yaml` or `generated-session-sse.yaml` without `_adk_recordings_config`.
+- `adk conformance test [paths...]`: Validates explicit test directories (defaulting to `./tests`) and accepts `--mode <replay|live>` (default `replay`), `--generate-report, --generate_report` (boolean flag, default `false`), `--report-dir, --report_dir <string>`, and `--streaming-mode, --streaming_mode <string>`, forwarding them to `runConformanceTest` in `dev/src/conformance/cli_test.ts`. `ConformanceTestRunner` and `runConformanceTest` support `StreamingMode.NONE` and `StreamingMode.SSE` (skipping cases without `generated-recordings.yaml` or `generated-recordings-sse.yaml` in `replay` mode), compare final events and session state via `compareEvents` and `compareSession`, clean up created sessions on both pass and fail paths, and throw an error if any test fails, a requested mode finds zero tests, or no mode runs any tests.
+
+Remaining limitations: `AdkApiServer` does not mount `RecordingsPlugin` or `ReplayPlugin` by default (attach them explicitly via `--extra_plugins @google/adk-devtools#RecordingsPlugin` / `--extra_plugins @google/adk-devtools#ReplayPlugin` or `ServerOptions.extraPlugins` in trusted local or CI test environments only), `--mode live` fails with an unimplemented test result, `--generate_report` throws a not-yet-implemented error, and multi-response SSE replay turns still require model-level streaming replay (`ReplayPlugin.beforeModelCallback` throws `ReplayConfigError` on multiple substantive non-partial `llmResponses`). Use `adk integration conformance` to run the existing in-process YAML conformance tests today.
+
+### Conformance recording and replay (`RecordingsPlugin` and `ReplayPlugin`)
+
+`@google/adk-devtools` exports `RecordingsPlugin` (`isRecordingsPlugin`), `ReplayPlugin` (`isReplayPlugin`), `ReplayConfigError` (`isReplayConfigError`), `ReplayVerificationError` (`isReplayVerificationError`), and the schema interfaces (`Recordings`, `Recording`, `LlmRecording`, and `ToolRecording`) for capturing and replaying agent LLM and tool interactions in YAML files.
+
+- **Per-invocation activation:** Both plugins remain inert unless session state contains `_adk_recordings_config` (for `RecordingsPlugin`) or `_adk_replay_config` (for `ReplayPlugin`) with a non-empty `dir` string and a non-negative integer `user_message_index` (or `userMessageIndex`). Conflicting non-`undefined` camelCase and `snake_case` aliases or ASCII control characters in `dir` are rejected, and per-invocation state is isolated by `invocationId` and cleaned up on both `afterRunCallback` and `onRunErrorCallback`.
+- **Output filenames and streaming modes:** `streaming_mode` (or `streamingMode`) defaults to `'none'` (`generated-recordings.yaml`) when omitted and selects `generated-recordings-sse.yaml` when `'sse'`. Unsupported modes such as `'bidi'`, `null`, or `''` throw (`ReplayConfigError` in `ReplayPlugin`).
+- **Snapshotting and redaction:** `RecordingsPlugin` snapshots `LlmRequest`, `LlmResponse`, and tool arguments/results at callback time without mutating live objects, omits `toolsDict`, `httpOptions`/`abortSignal` on `config` and `liveConnectConfig`, and `cacheConfig.createHttpOptions` (plus `cacheConfig.httpOptions`/`abortSignal` and empty `config`/`cacheConfig` objects), retains pending LLM recordings across partial and non-partial chunks within a model call until the next `beforeModelCallback` or run end, wraps non-plain-object tool results (`{result}` for scalars/`null`, `{results}` for arrays, plain object conversion for `Map`/class instances/`toJSON`), normalizes legacy `llmResponse` entries to `llm_responses` on write, preserves user-defined maps and raw JSON schemas verbatim, and writes atomically via a unique sibling temporary file and `rename`.
+- **`ReplayPlugin` verification and tool execution:** `new ReplayPlugin(options?)` attaches loaded recordings at `_adk_replay_config._adk_replay_recordings`, verifies `LlmRequest` snapshots (ignoring `liveConnectConfig`, `toolsDict`, `config.httpOptions`, `config.labels`, `config.abortSignal`, `cacheConfig.createHttpOptions`, `cacheConfig.httpOptions`/`abortSignal`, empty `config`/`cacheConfig` objects, and nullish SDK fields) and strict per-agent tool call names/args/counts, skips `AgentTool` execution while invoking non-`AgentTool` tools for side effects (allowing throws only when the recorded `toolResponse.response` carries `'error'` and the throw is not an abort/cancellation), and returns deep-cloned tool responses so downstream `afterToolCallback` mutations do not alter cached recordings. Passing `(recordings, context)` directly to `new ReplayPlugin(recordings, context)` remains supported as a `@deprecated` legacy overload for `TestRunner`.
+- **Inner `AgentTool` runner isolation:** `AgentTool` strips `_adk*` state keys when initializing child sessions, so nested `AgentTool` runners do not inherit `_adk_recordings_config` or `_adk_replay_config`.
+- **Server usage with `--extra_plugins`:** `AdkApiServer` does not register `RecordingsPlugin` or `ReplayPlugin` by default. For local or CI `adk conformance` server runs, pass `--extra_plugins @google/adk-devtools#RecordingsPlugin` or `--extra_plugins @google/adk-devtools#ReplayPlugin` (or `ServerOptions.extraPlugins`).
+- **Trust-boundary guidance:** `_adk_recordings_config` and `_adk_replay_config` read filesystem paths (`dir`) from caller-writable session state, which is not blocked by `isCallerAllowedStateKey` or `assertCallerAllowedStateKeys`. Register `RecordingsPlugin` and `ReplayPlugin` (including via `--extra_plugins`) only in local or CI conformance test runners, never on shared or untrusted multi-tenant servers.
+
+```bash
+# Attach RecordingsPlugin or ReplayPlugin to a local/CI conformance test server
+adk api_server path/to/agents --extra_plugins @google/adk-devtools#RecordingsPlugin
+adk api_server path/to/agents --extra_plugins @google/adk-devtools#ReplayPlugin
+```
+
+The programmatic example below uses a deterministic `BaseLlm` stub so it runs offline without credentials. If your agent uses a string model name such as `'gemini-flash-latest'`, `Gemini` still checks `GOOGLE_GENAI_API_KEY`, `GOOGLE_API_KEY`, or `GEMINI_API_KEY` (or Vertex AI environment configuration) at model resolution time even though `ReplayPlugin` short-circuits outbound model calls.
+
+```ts
+import {
+  Aclosing,
+  BaseLlm,
+  type BaseLlmConnection,
+  closeRunners,
+  InMemoryRunner,
+  LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
+} from '@google/adk';
+import {RecordingsPlugin, ReplayPlugin} from '@google/adk-devtools';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+class DemoLlm extends BaseLlm {
+  constructor(private readonly failIfCalled = false) {
+    super({model: 'gemini-flash-latest'});
+  }
+
+  override async *generateContentAsync(
+    _request: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    if (this.failIfCalled) {
+      throw new Error('Live model should not be invoked during replay.');
+    }
+    yield {
+      content: {role: 'model', parts: [{text: 'Recorded reply'}]},
+      partial: false,
+    };
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connect is not used.');
+  }
+}
+
+const recordingsDir = await fs.mkdtemp(
+  path.join(os.tmpdir(), 'adk-conformance-'),
+);
+const runnersToClose: InMemoryRunner[] = [];
+try {
+  const recordRunner = new InMemoryRunner({
+    agent: new LlmAgent({name: 'demoAgent', model: new DemoLlm(false)}),
+    appName: 'conformanceDemo',
+    plugins: [new RecordingsPlugin()],
+  });
+  runnersToClose.push(recordRunner);
+  const recordSession = await recordRunner.sessionService.createSession({
+    appName: 'conformanceDemo',
+    userId: 'user-1',
+    state: {
+      _adk_recordings_config: {dir: recordingsDir, user_message_index: 0},
+    },
+  });
+  for await (const _event of new Aclosing(
+    recordRunner.runAsync({
+      userId: 'user-1',
+      sessionId: recordSession.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    }),
+  )) {
+    // Drain recorded events.
+  }
+
+  const replayRunner = new InMemoryRunner({
+    agent: new LlmAgent({name: 'demoAgent', model: new DemoLlm(true)}),
+    appName: 'conformanceDemo',
+    plugins: [new ReplayPlugin()],
+  });
+  runnersToClose.push(replayRunner);
+  const replaySession = await replayRunner.sessionService.createSession({
+    appName: 'conformanceDemo',
+    userId: 'user-1',
+    state: {
+      _adk_replay_config: {dir: recordingsDir, user_message_index: 0},
+    },
+  });
+  for await (const _event of new Aclosing(
+    replayRunner.runAsync({
+      userId: 'user-1',
+      sessionId: replaySession.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    }),
+  )) {
+    // Drain replayed events.
+  }
+} finally {
+  await closeRunners(runnersToClose);
+  await fs.rm(recordingsDir, {recursive: true, force: true});
+}
+```
 
 ### WebSocket `/run_live` security
 
@@ -400,6 +564,8 @@ On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `
    - `RESPONSE_MATCH_SCORE_KEY` (`'response_match_score'`) and `RESPONSE_EVALUATION_SCORE_KEY` (`'response_evaluation_score'`): unigram ROUGE-1 F1 score in `[0, 1]` between the expected `reference` and the actual `reference`.
 5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also wrap its generator in `Aclosing` for deterministic stream cleanup.
 
+`prettyPrintEvalResult(evalResult)` formats an `EvalCaseResult` (`EvalResult`) as wrapped vertical plain-text sections on `process.stdout` with case status, overall metric lines (`Metric: ..., Status: ..., Score: ..., Threshold: ...`), and per-invocation prompt, expected/actual responses, formatted tool calls, and metric statuses (using `(none)` for empty strings and `'N/A'` when `score` is `undefined`). Passing `--print_detailed_results` (`--print-detailed-results`) to `adk eval` prints the `Eval Run Summary` followed by `prettyPrintEvalResult` output for each case.
+
 `getRegisteredEvalMetrics()` returns fresh `MetricInfo[]` descriptors (`{metricName, description, metricValueInfo: {interval: {minValue: 0, openAtMin: false, maxValue: 1, openAtMax: false}}, requiresThreshold: true}`) for the three supported metrics (`MetricInfo`, `MetricValueInfo`, `MetricInterval`, and `ListMetricsInfoResponse` are exported from `@google/adk`). On `AdkApiServer` when `enableDevRoutes` is enabled, `GET /apps/:appName/eval_metrics` returns `MetricInfo[]`, and both `GET /apps/:appName/metrics-info` and `GET /dev/apps/:appName/metrics-info` return `ListMetricsInfoResponse` (`{metricsInfo: MetricInfo[]}`), validating `appName` as a single path segment (HTTP 400 on invalid input) and requiring a `kind: 'service'` caller when authentication is active.
 
 `@google/adk` also exports `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest` (with `evalCaseIds?: string[]` and required `@deprecated evalIds: string[]`), `RunEvalResponse`, and `ListEvalResultsResponse`. When `enableDevRoutes` is enabled, `AdkApiServer` mounts the hyphenated evaluation routes under both `/apps/:appName/...` and `/dev/apps/:appName/...` alongside the legacy underscore routes (all requiring a `kind: 'service'` caller when authentication is active):
@@ -436,7 +602,7 @@ adk web --eval_storage_uri gs://my-bucket path/to/agents
 adk eval path/to/agents/my_app my_eval_set:case_1,case_2 --eval_storage_uri gs://my-bucket
 ```
 
-`adk eval` loads the target file or directory entry (`app`, `agent`, or `index` across `.js`, `.ts`, `.mjs`, `.cjs`, `.mts`, and `.cts`) through `AgentFile` — honoring `--compile [boolean]`, `--bundle [boolean]`, and `--file-type, --file_type <cjs|esm>` — and reads any exported `resetData` hook via `agentFile.getResetFunc()`. It accepts either existing eval set file paths or eval set IDs (mixing file paths and IDs in one invocation is rejected). Existing regular files take precedence over eval set IDs with the same name in the working directory; otherwise each eval set ID is read from the local agents directory (or from the bucket when `--eval_storage_uri` is set) and the command fails when an ID is not there. It saves the results to the configured eval results manager in both cases.
+`adk eval` loads the target file or directory entry (`app`, `agent`, or `index` across `.js`, `.ts`, `.mjs`, `.cjs`, `.mts`, and `.cts`) through `AgentFile` — honoring `--compile [boolean]`, `--bundle [boolean]`, and `--file-type, --file_type <cjs|esm>` — and reads any exported `resetData` hook via `agentFile.getResetFunc()`. It accepts either existing eval set file paths or eval set IDs (mixing file paths and IDs in one invocation is rejected). Existing regular files take precedence over eval set IDs with the same name in the working directory; otherwise each eval set ID is read from the local agents directory (or from the bucket when `--eval_storage_uri` is set) and the command fails when an ID is not there. It saves the results to the configured eval results manager in both cases, and `--print_detailed_results` (`--print-detailed-results`) writes per-case details with `prettyPrintEvalResult` after the `Eval Run Summary`.
 
 The bucket uses this layout:
 
@@ -491,6 +657,22 @@ The GCS managers implement the same interfaces as the local managers, with async
 | `sessionService`       | `BaseSessionService`                                       | `InMemorySessionService`  | Session service used to store the `___eval___session___` runs.                                                                   |
 | `artifactService`      | `BaseArtifactService`                                      | `InMemoryArtifactService` | Artifact service passed to the evaluation `Runner`.                                                                              |
 
+### `RecordingsPluginOptions` and `ReplayPluginOptions`
+
+| Option          | Type     | Default            | Description                                                                                                          |
+| :-------------- | :------- | :----------------- | :------------------------------------------------------------------------------------------------------------------- |
+| `name` (record) | `string` | `'adk_recordings'` | Plugin instance name registered on the `Runner`.                                                                     |
+| `name` (replay) | `string` | `'adk_replay'`     | Plugin instance name in config-driven mode (the `@deprecated` legacy positional constructor uses `'replay-plugin'`). |
+
+### `_adk_recordings_config` and `_adk_replay_config` session state
+
+| Key                                       | Type              | Default  | Description                                                                                                     |
+| :---------------------------------------- | :---------------- | :------- | :-------------------------------------------------------------------------------------------------------------- |
+| `dir`                                     | `string`          | required | Directory holding `generated-recordings.yaml` or `generated-recordings-sse.yaml`. Must not carry control chars. |
+| `user_message_index` (`userMessageIndex`) | `number`          | required | Zero-based non-negative integer index of the user turn to record or replay.                                     |
+| `streaming_mode` (`streamingMode`)        | `'none' \| 'sse'` | `'none'` | Selects `generated-recordings.yaml` (`'none'`) or `generated-recordings-sse.yaml` (`'sse'`).                    |
+| `_adk_replay_recordings`                  | `Recordings`      | output   | Attached onto `_adk_replay_config` in session state by `ReplayPlugin.beforeRunCallback`.                        |
+
 ## Advanced applications
 
 ### Filtering eval cases from CLI arguments
@@ -519,10 +701,12 @@ const mapping = parseAndGetEvalsToRun([
 - `createEmptyState` only inspects `LlmAgent` instances whose `instruction` is a static `string`. Placeholders inside an `InstructionProvider` function are not extracted statically.
 - `loadDotenvForAgent`, `logToTmpFolder`, `setupAdkLogger`, `runEvals`, the GCS eval managers, and the server authentication primitives (`bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`) use Node.js modules (`node:crypto`, `node:fs`, `node:http`, `node:os`, `node:path`) and are exported from the Node `@google/adk` entrypoint (and `@google/adk/a2a` / `@google/adk-devtools` for server auth), not the browser bundle.
 - `getAgentGraph(rootAgent, highlightsPairs, true)` requires the Graphviz `dot` binary to be installed on `PATH` when rendering a PNG buffer.
+- `ReplayPlugin.beforeModelCallback` supports single substantive non-partial `llmResponses` entries (merging unset `usageMetadata`, `cacheMetadata`, `groundingMetadata`, `citationMetadata`, `avgLogprobs`, `logprobsResult`, and `finishReason` from trailing content-less non-partial chunks, including trailing non-`STOP` stream-close chunks emitted after a content chunk) and throws `ReplayConfigError` when `llmResponses` contains multiple substantive non-partial responses, which require model-level streaming replay.
+- `PluginManager` wraps exceptions thrown by plugin callbacks in `Error(..., {cause})`. When running through `Runner` and `LlmAgent`, errors from `beforeRunCallback` and `PluginManager`/request-processor `beforeToolCallback` calls propagate wrapped with `{cause}`, whereas errors thrown during `LlmAgent`'s model/postprocess turn (such as `beforeModelCallback` or turn-time `beforeToolCallback` mismatches) are caught by `LlmAgent.runAndHandleError` and emitted as an event with `errorCode: 'UNKNOWN_ERROR'` (unless recovered by `onModelErrorCallback`).
 
 ## Related samples
 
-- [samples/cli/](../../../samples/cli/README.md) - Demonstrates `createEmptyState`, `convertSessionToEvalInvocations`, `parseAndGetEvalsToRun`, `runEvals`, and `LocalEvalSetsManager` offline with a deterministic agent.
+- [samples/cli/](../../../samples/cli/README.md) - Demonstrates `createEmptyState`, `convertSessionToEvalInvocations`, `parseAndGetEvalsToRun`, `runEvals`, `LocalEvalSetsManager`, `RecordingsPlugin`, and `ReplayPlugin` offline with a deterministic agent.
 
 ## Related guides
 

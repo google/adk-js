@@ -6,6 +6,8 @@
 
 import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
+  type AuthConfig,
+  AuthSchemeType,
   createCacheMetadata,
   createEvent,
   createSession,
@@ -481,6 +483,37 @@ describe('VertexAiSessionService', () => {
       );
       expect(mockClient.createInternal).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['only temp: keys', {[`${State.TEMP_PREFIX}scratch`]: 'ephemeral'}],
+      ['only __adk_internal_* keys', {__adk_internal_checkpoint: 'hidden'}],
+      [
+        'mixed temp: and __adk_internal_* keys',
+        {
+          [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          'app:__adk_internal_flag': true,
+        },
+      ],
+      ['an empty state object', {}],
+    ])(
+      'omits sessionState from create config when state contains %s',
+      async (_label, initialState) => {
+        await service.createSession({
+          appName: '12345',
+          userId: 'testUser',
+          state: initialState,
+        });
+
+        expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+        const sent = mockClient.createInternal.mock.calls[0]?.[0];
+        expect(sent).toEqual({
+          name: 'reasoningEngines/12345',
+          userId: 'testUser',
+          config: {},
+        });
+        expect('sessionState' in sent.config).toBe(false);
+      },
+    );
   });
 
   describe('getSession', () => {
@@ -919,6 +952,157 @@ describe('VertexAiSessionService', () => {
       ).rejects.toThrow('Permission Denied');
       expect(loggerSpy).toHaveBeenCalled();
     });
+
+    it('applies afterTimestamp filter when afterTimestamp is 0', async () => {
+      await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+        config: {afterTimestamp: 0},
+      });
+
+      expect(mockClient.events.listInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345/sessions/my-session-id',
+        config: {filter: 'timestamp>="1970-01-01T00:00:00.000Z"'},
+      });
+    });
+
+    it('falls back to top-level actions, content, and eventMetadata when rawEvent is empty', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/p/locations/l/sessions/s/events/evt-fallback',
+            invocationId: 'inv-fallback',
+            author: 'model',
+            timestamp: '2026-04-09T13:00:00Z',
+            content: {role: 'model', parts: [{text: 'structured content'}]},
+            actions: {
+              stateDelta: {structuredKey: 'structuredValue'},
+              transferAgent: 'specialistAgent',
+              skipSummarization: true,
+              requestedAuthConfigs: {
+                authCall: {
+                  authScheme: {type: AuthSchemeType.API_KEY},
+                  credentialKey: 'cred-fallback',
+                },
+              },
+            },
+            eventMetadata: {
+              partial: false,
+              turnComplete: true,
+              interrupted: false,
+              branch: 'fallbackBranch',
+              longRunningToolIds: ['tool-1'],
+              customMetadata: {source: 'structured'},
+            },
+            errorCode: 'ERR-1',
+            errorMessage: 'structured error',
+            rawEvent: {},
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session?.events).toHaveLength(1);
+      const restored = session?.events[0];
+      expect(restored?.id).toBe('evt-fallback');
+      expect(restored?.content).toEqual({
+        role: 'model',
+        parts: [{text: 'structured content'}],
+      });
+      expect(restored?.actions.stateDelta).toEqual({
+        structuredKey: 'structuredValue',
+      });
+      expect(restored?.actions.transferToAgent).toBe('specialistAgent');
+      expect(restored?.actions.skipSummarization).toBe(true);
+      expect(restored?.actions.requestedAuthConfigs).toEqual({
+        authCall: {
+          authScheme: {type: AuthSchemeType.API_KEY},
+          credentialKey: 'cred-fallback',
+        },
+      });
+      expect(restored?.branch).toBe('fallbackBranch');
+      expect(restored?.longRunningToolIds).toEqual(['tool-1']);
+      expect(restored?.customMetadata).toEqual({source: 'structured'});
+      expect(restored?.errorCode).toBe('ERR-1');
+      expect(restored?.errorMessage).toBe('structured error');
+    });
+
+    it('preserves non-empty rawEvent.id and falls back to resource name suffix when rawEvent.id is missing', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/p/locations/l/sessions/s/events/server-id-1',
+            invocationId: 'inv-1',
+            author: 'model',
+            timestamp: '2026-04-09T13:00:00Z',
+            rawEvent: {
+              id: 'client-id-1',
+              invocationId: 'inv-1',
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'with client id'}]},
+              actions: {
+                stateDelta: {},
+                artifactDelta: {},
+                requestedAuthConfigs: {},
+                requestedToolConfirmations: {},
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/server-id-2',
+            invocationId: 'inv-2',
+            author: 'model',
+            timestamp: '2026-04-09T13:01:00Z',
+            rawEvent: {
+              invocationId: 'inv-2',
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'without client id'}]},
+              actions: {
+                stateDelta: {},
+                artifactDelta: {},
+                requestedAuthConfigs: {},
+                requestedToolConfirmations: {},
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/server-id-3',
+            invocationId: 'inv-3',
+            author: 'model',
+            timestamp: '2026-04-09T13:02:00Z',
+            rawEvent: {
+              id: '',
+              invocationId: 'inv-3',
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'with empty client id'}]},
+              actions: {
+                stateDelta: {},
+                artifactDelta: {},
+                requestedAuthConfigs: {},
+                requestedToolConfirmations: {},
+              },
+            },
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session?.events).toHaveLength(3);
+      expect(session?.events[0]?.id).toBe('client-id-1');
+      expect(session?.events[1]?.id).toBe('server-id-2');
+      expect(session?.events[2]?.id).toBe('server-id-3');
+    });
   });
 
   describe('listSessions', () => {
@@ -1293,6 +1477,20 @@ describe('VertexAiSessionService', () => {
       });
 
       expect(result.sessions.map((s) => s.id)).toEqual(['s2', 's3']);
+    });
+
+    it('sends an empty user_id filter when userId is an empty string', async () => {
+      mockClient.listInternal.mockResolvedValue({sessions: []});
+
+      await service.listSessions({
+        appName: '12345',
+        userId: '',
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id=""'},
+      });
     });
   });
 
@@ -1774,6 +1972,301 @@ describe('VertexAiSessionService', () => {
         expect(mockClient.events.append).toHaveBeenCalledTimes(1);
       });
     });
+
+    it('skips partial events without updating lastUpdateTime, state, events, or calling the API', async () => {
+      const session = createSession({
+        id: 'partial-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {existing: 'value'},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const partialEvent = createEvent({
+        invocationId: 'inv-partial',
+        author: 'model',
+        timestamp: 2000,
+        partial: true,
+        content: {role: 'model', parts: [{text: 'streaming chunk'}]},
+        actions: {
+          stateDelta: {
+            newKey: 'newValue',
+            [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          },
+        },
+      });
+
+      const returned = await service.appendEvent({
+        session,
+        event: partialEvent,
+      });
+
+      expect(returned).toBe(partialEvent);
+      expect(mockClient.events.append).not.toHaveBeenCalled();
+      expect(session.lastUpdateTime).toBe(1000);
+      expect(session.events).toEqual([]);
+      expect(session.state).toEqual({existing: 'value'});
+      expect(Object.hasOwn(session.state, `${State.TEMP_PREFIX}scratch`)).toBe(
+        false,
+      );
+    });
+
+    it('retains temp state while leaving persisted state, events, and lastUpdateTime unchanged on remote failure, then commits once on retry', async () => {
+      const session = createSession({
+        id: 'retry-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {existing: 'value'},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const event = createEvent({
+        id: 'evt-retry-1',
+        invocationId: 'inv-retry',
+        author: 'model',
+        timestamp: 2000,
+        actions: {
+          stateDelta: {
+            normalKey: 'persisted',
+            [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          },
+        },
+      });
+      mockClient.events.append
+        .mockRejectedValueOnce(new Error('network failure'))
+        .mockResolvedValueOnce({});
+
+      await expect(service.appendEvent({session, event})).rejects.toThrow(
+        'network failure',
+      );
+
+      expect(session.state).toEqual({
+        existing: 'value',
+        [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+      });
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(1000);
+      expect(event.actions.stateDelta).toEqual({normalKey: 'persisted'});
+
+      await service.appendEvent({session, event});
+
+      expect(mockClient.events.append).toHaveBeenCalledTimes(2);
+      expect(session.state).toEqual({
+        existing: 'value',
+        [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+        normalKey: 'persisted',
+      });
+      expect(session.events).toEqual([event]);
+      expect(session.lastUpdateTime).toBe(2000);
+    });
+
+    it('preserves write-order stamps across temp application, trimming, and post-RPC commit', async () => {
+      const session = createSession({
+        id: 'stamp-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set(`${State.TEMP_PREFIX}scratch`, 'oldTemp');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('attempts', 2);
+      newerState.set(`${State.TEMP_PREFIX}scratch`, 'newTemp');
+
+      const olderEvent = createEvent({
+        id: 'evt-older-stamp',
+        invocationId: 'inv-stamp',
+        author: 'model',
+        timestamp: 2000,
+        actions: {stateDelta: olderDelta},
+      });
+      await service.appendEvent({session, event: olderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state[`${State.TEMP_PREFIX}scratch`]).toBe('newTemp');
+    });
+
+    it('handles events whose actions omit requestedAuthConfigs at runtime', async () => {
+      const session = createSession({
+        id: 'missing-auth-configs-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const event = createEvent({
+        id: 'evt-no-auth-prop',
+        invocationId: 'inv-no-auth-prop',
+        author: 'model',
+        timestamp: 2000,
+      });
+      Reflect.deleteProperty(event.actions, 'requestedAuthConfigs');
+
+      await service.appendEvent({session, event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent?.config.actions).toBeDefined();
+      expect('requestedAuthConfigs' in (sent?.config.actions ?? {})).toBe(
+        false,
+      );
+    });
+
+    it.each([
+      ['via rawEvent', false],
+      ['via 400 fallback without rawEvent', true],
+    ])(
+      'round-trips full event fields and normalizes requestedAuthConfigs %s',
+      async (_label, simulate400Fallback) => {
+        const loggerSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+          if (simulate400Fallback) {
+            mockClient.events.append
+              .mockRejectedValueOnce(
+                new ApiError({message: 'Unknown name rawEvent', status: 400}),
+              )
+              .mockResolvedValueOnce({});
+          }
+
+          const session = createSession({
+            id: 'roundtrip-session',
+            appName: '12345',
+            userId: 'testUser',
+            events: [],
+            lastUpdateTime: 1000,
+          });
+          const authConfig: AuthConfig = {
+            authScheme: {
+              type: AuthSchemeType.OAUTH2,
+              flows: {
+                implicit: {
+                  authorizationUrl: 'https://example.com/auth',
+                  scopes: {},
+                },
+              },
+            },
+            rawAuthCredential: undefined,
+            credentialKey: 'cred-test-auth',
+          };
+          const eventToAppend = createEvent({
+            id: 'evt-roundtrip-1',
+            invocationId: 'newInvocation',
+            author: 'model',
+            timestamp: 1734005533000,
+            content: {role: 'model', parts: [{text: 'new content'}]},
+            actions: {
+              transferToAgent: 'anotherAgent',
+              stateDelta: {newKey: 'newValue'},
+              skipSummarization: true,
+              requestedAuthConfigs: {
+                testAuth: authConfig,
+              },
+            },
+            errorCode: '1',
+            errorMessage: 'test error',
+            branch: 'testBranch',
+            customMetadata: {custom: 'data'},
+            longRunningToolIds: ['tool-2'],
+          });
+
+          await service.appendEvent({session, event: eventToAppend});
+
+          expect(mockClient.events.append).toHaveBeenCalledTimes(
+            simulate400Fallback ? 2 : 1,
+          );
+          const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+          if (simulate400Fallback) {
+            expect(sent?.config.rawEvent).toBeUndefined();
+          } else {
+            expect(sent?.config.rawEvent).toBeDefined();
+          }
+          const sentAuthConfig =
+            sent?.config.actions.requestedAuthConfigs['testAuth'];
+          expect(sentAuthConfig).toEqual({
+            authScheme: {
+              type: AuthSchemeType.OAUTH2,
+              flows: {
+                implicit: {
+                  authorizationUrl: 'https://example.com/auth',
+                  scopes: {},
+                },
+              },
+            },
+            credentialKey: 'cred-test-auth',
+          });
+          expect(Object.hasOwn(sentAuthConfig, 'rawAuthCredential')).toBe(
+            false,
+          );
+          expect(Object.hasOwn(authConfig, 'rawAuthCredential')).toBe(true);
+
+          const storedApiEvent: unknown = JSON.parse(
+            JSON.stringify({
+              name: 'projects/p/locations/l/reasoningEngines/12345/sessions/roundtrip-session/events/server-1000',
+              author: sent?.author,
+              invocationId: sent?.invocationId,
+              timestamp: sent?.timestamp,
+              content: sent?.config.content,
+              actions: sent?.config.actions,
+              eventMetadata: sent?.config.eventMetadata,
+              errorCode: sent?.config.errorCode,
+              errorMessage: sent?.config.errorMessage,
+              ...(simulate400Fallback ? {} : {rawEvent: sent?.config.rawEvent}),
+            }),
+          );
+          mockClient.events.listInternal.mockResolvedValue({
+            sessionEvents: [storedApiEvent],
+          });
+
+          const retrievedSession = await service.getSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: 'roundtrip-session',
+          });
+
+          expect(retrievedSession?.events).toHaveLength(1);
+          const restored = retrievedSession?.events[0];
+          expect(restored?.id).toBe(
+            simulate400Fallback ? 'server-1000' : 'evt-roundtrip-1',
+          );
+          expect(restored?.invocationId).toBe('newInvocation');
+          expect(restored?.author).toBe('model');
+          expect(restored?.timestamp).toBe(1734005533000);
+          expect(restored?.content).toEqual({
+            role: 'model',
+            parts: [{text: 'new content'}],
+          });
+          expect(restored?.actions.transferToAgent).toBe('anotherAgent');
+          expect(restored?.actions.stateDelta).toEqual({newKey: 'newValue'});
+          expect(restored?.actions.skipSummarization).toBe(true);
+          expect(restored?.actions.requestedAuthConfigs).toEqual({
+            testAuth: {
+              authScheme: {
+                type: AuthSchemeType.OAUTH2,
+                flows: {
+                  implicit: {
+                    authorizationUrl: 'https://example.com/auth',
+                    scopes: {},
+                  },
+                },
+              },
+              credentialKey: 'cred-test-auth',
+            },
+          });
+          expect(restored?.errorCode).toBe('1');
+          expect(restored?.errorMessage).toBe('test error');
+          expect(restored?.branch).toBe('testBranch');
+          expect(restored?.customMetadata).toEqual({custom: 'data'});
+          expect(restored?.longRunningToolIds).toEqual(['tool-2']);
+        } finally {
+          loggerSpy.mockRestore();
+        }
+      },
+    );
   });
 
   describe('workflow event fields', () => {

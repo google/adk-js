@@ -142,6 +142,17 @@ export type {
   UserInputKind,
   UserInputRequest,
 } from './agents/user_input_request.js';
+export {
+  BaseEventsSummarizer,
+  isBaseEventsSummarizer,
+} from './apps/base_events_summarizer.js';
+export {createEventsCompactionConfig} from './apps/events_compaction_config.js';
+export type {EventsCompactionConfig} from './apps/events_compaction_config.js';
+export {
+  LlmEventSummarizer,
+  isLlmEventSummarizer,
+} from './apps/llm_event_summarizer.js';
+export type {LlmEventSummarizerOptions} from './apps/llm_event_summarizer.js';
 export {createResumabilityConfig} from './apps/resumability_config.js';
 export type {ResumabilityConfig} from './apps/resumability_config.js';
 export type {
@@ -176,6 +187,7 @@ export {
   AuthSchemeType,
   OAuthGrantType,
   getOAuthGrantTypeFromFlow,
+  isOpenIdConnectWithConfig,
 } from './auth/auth_schemes.js';
 export type {
   AuthScheme,
@@ -406,6 +418,8 @@ export {
   isGeminiContextCacheManager,
 } from './models/gemini_context_cache_manager.js';
 export type {GeminiContextCacheManagerOptions} from './models/gemini_context_cache_manager.js';
+export {Gemma, isGemma} from './models/gemma_llm.js';
+export type {GemmaFunctionCallModel, GemmaParams} from './models/gemma_llm.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
 export {appendInstructions} from './models/llm_request.js';
@@ -434,7 +448,11 @@ export {
   type PerItemFailuresCounter,
   type ToolFailureResponse,
 } from './plugins/_reflect_retry_utils.js';
-export {BasePlugin, ContextCompactionTrigger} from './plugins/base_plugin.js';
+export {
+  BasePlugin,
+  ContextCompactionTrigger,
+  isBasePlugin,
+} from './plugins/base_plugin.js';
 export {ContextFilterPlugin} from './plugins/context_filter_plugin.js';
 export type {ContextFilterPluginOptions} from './plugins/context_filter_plugin.js';
 export type {
@@ -455,7 +473,10 @@ export {
 } from './plugins/reflect_retry_model_plugin.js';
 export {
   ReflectAndRetryToolPlugin,
+  type PerToolFailuresCounter,
   type ReflectAndRetryToolPluginOptions,
+  type ToolReflectionContext,
+  type ToolReflectionGuidanceProvider,
 } from './plugins/reflect_retry_tool_plugin.js';
 export {SaveFilesAsArtifactsPlugin} from './plugins/save_files_as_artifacts_plugin.js';
 export type {SaveFilesAsArtifactsPluginOptions} from './plugins/save_files_as_artifacts_plugin.js';
@@ -620,7 +641,18 @@ export {
   GOOGLE_MAPS_GROUNDING,
   GoogleMapsGroundingTool,
 } from './tools/google_maps_grounding_tool.js';
-export {GOOGLE_SEARCH, GoogleSearchTool} from './tools/google_search_tool.js';
+export {
+  GoogleSearchAgentTool,
+  createGoogleSearchAgent,
+  isGoogleSearchAgentTool,
+} from './tools/google_search_agent_tool.js';
+export type {GoogleSearchAgentToolConfig} from './tools/google_search_agent_tool.js';
+export {
+  GOOGLE_SEARCH,
+  GoogleSearchTool,
+  isGoogleSearchTool,
+} from './tools/google_search_tool.js';
+export type {GoogleSearchToolParams} from './tools/google_search_tool.js';
 export {GoogleTool, isGoogleTool} from './tools/google_tool.js';
 export type {
   GoogleToolExecuteFunction,
@@ -661,8 +693,12 @@ export {
 export type {IntentMismatchReason} from './tools/tool_confirmation.js';
 export {CallbackContext, ToolContext} from './tools/tool_context.js';
 export {URL_CONTEXT, UrlContextTool} from './tools/url_context_tool.js';
-export {VertexAiSearchTool} from './tools/vertex_ai_search_tool.js';
+export {
+  VertexAiSearchTool,
+  isVertexAiSearchTool,
+} from './tools/vertex_ai_search_tool.js';
 export type {
+  BaseVertexAiSearchToolParams,
   DataStoreParams,
   SearchEngineParams,
   VertexAISearchConfig,

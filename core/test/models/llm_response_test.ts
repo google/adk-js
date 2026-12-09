@@ -60,6 +60,23 @@ describe('createLlmResponse', () => {
       expect(result.citationMetadata).toBe(citationMetadata);
     });
 
+    it('leaves citationMetadata undefined when explicitly undefined with content', () => {
+      const response = makeResponse({
+        candidates: [
+          {
+            content: {parts: [{text: 'Response text'}], role: 'model'},
+            finishReason: FinishReason.STOP,
+            citationMetadata: undefined,
+          },
+        ],
+      });
+
+      const result = createLlmResponse(response);
+
+      expect(result.citationMetadata).toBeUndefined();
+      expect(result.content?.parts?.[0]?.text).toBe('Response text');
+    });
+
     it('includes usageMetadata when present', () => {
       const usageMetadata = {totalTokenCount: 42};
       const response = makeResponse({
@@ -164,6 +181,36 @@ describe('createLlmResponse', () => {
 
       expect(withoutContent.finishReason).toBe(FinishReason.SAFETY);
       expect(withEmptyParts.finishReason).toBe(FinishReason.MAX_TOKENS);
+    });
+
+    it('preserves citationMetadata on candidate error responses without content', () => {
+      const citationMetadata = {
+        citations: [
+          {
+            startIndex: 0,
+            endIndex: 10,
+            uri: 'https://example.com',
+          },
+        ],
+      };
+      const response = makeResponse({
+        candidates: [
+          {
+            content: undefined,
+            finishReason: FinishReason.RECITATION,
+            finishMessage: 'Response blocked due to recitation triggered',
+            citationMetadata,
+          },
+        ],
+      });
+
+      const result = createLlmResponse(response);
+
+      expect(result.citationMetadata).toEqual(citationMetadata);
+      expect(result.errorCode).toBe(FinishReason.RECITATION);
+      expect(result.errorMessage).toBe(
+        'Response blocked due to recitation triggered',
+      );
     });
   });
 

@@ -14,6 +14,10 @@ import {
   asRunnableRoot,
   RunnableRoot,
 } from '../workflow/run_node_as_invocation.js';
+import {
+  createEventsCompactionConfig,
+  type EventsCompactionConfig,
+} from './events_compaction_config.js';
 import {ResumabilityConfig} from './resumability_config.js';
 
 const VALID_APP_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
@@ -67,6 +71,8 @@ export interface AppOptions {
   resumabilityConfig?: ResumabilityConfig;
   /** Context cache configuration that applies to all LLM agents in the app. */
   contextCacheConfig?: ContextCacheConfig;
+  /** Sliding-window event compaction configuration for the app. */
+  eventsCompactionConfig?: EventsCompactionConfig;
 }
 
 /**
@@ -88,6 +94,7 @@ export class App {
   readonly plugins: BasePlugin[];
   readonly resumabilityConfig?: ResumabilityConfig;
   readonly contextCacheConfig?: ResolvedContextCacheConfig;
+  readonly eventsCompactionConfig?: EventsCompactionConfig;
 
   constructor(options: AppOptions) {
     validateAppName(options.name);
@@ -105,6 +112,10 @@ export class App {
     this.contextCacheConfig =
       options.contextCacheConfig !== undefined
         ? createContextCacheConfig(options.contextCacheConfig)
+        : undefined;
+    this.eventsCompactionConfig =
+      options.eventsCompactionConfig !== undefined
+        ? createEventsCompactionConfig(options.eventsCompactionConfig)
         : undefined;
   }
 }

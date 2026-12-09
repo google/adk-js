@@ -14,6 +14,7 @@ import {
   createEvent,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {createCompactedEvent} from '../../../src/events/compacted_event.js';
 
 class MockLlm extends BaseLlm {
   constructor(private responses: LlmResponse[]) {
@@ -186,5 +187,39 @@ describe('LlmSummarizer', () => {
     expect('__proto__' in capturedRequest.toolsDict).toBe(false);
     expect('constructor' in capturedRequest.toolsDict).toBe(false);
     expect('toString' in capturedRequest.toolsDict).toBe(false);
+  });
+
+  it('preserves startTime and endTime from leading and trailing CompactedEvents', async () => {
+    const mockLlm = new MockLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'Rolled-up summary.'}],
+        },
+      },
+    ]);
+    const summarizer = new LlmSummarizer({llm: mockLlm});
+    const priorCompacted = createCompactedEvent({
+      author: 'system',
+      timestamp: 5000,
+      startTime: 1000,
+      endTime: 3000,
+      compactedContent: 'Earlier summary.',
+      content: {role: 'model', parts: [{text: 'Earlier summary.'}]},
+    });
+    const nextEvent = createEvent({
+      author: 'user',
+      timestamp: 6000,
+      content: {role: 'user', parts: [{text: 'Follow-up question'}]},
+    });
+
+    const rolled = await summarizer.summarize([priorCompacted, nextEvent]);
+
+    expect(rolled.startTime).toBe(1000);
+    expect(rolled.endTime).toBe(6000);
+
+    const singleCompacted = await summarizer.summarize([priorCompacted]);
+    expect(singleCompacted.startTime).toBe(1000);
+    expect(singleCompacted.endTime).toBe(3000);
   });
 });

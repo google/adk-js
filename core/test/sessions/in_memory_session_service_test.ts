@@ -1263,17 +1263,48 @@ describe('InMemorySessionService', () => {
       });
     });
 
-    it('does not re-parent session state via __proto__ in the initial state', async () => {
+    it('strips bare and scoped __proto__ keys from initial state while preserving constructor, prototype, and safe keys', async () => {
       const session = await service.createSession({
         appName: 'app1',
         userId: 'u1',
         sessionId: 's1',
-        state: parseBody('{"__proto__": {"isAdmin": true}}'),
+        state: parseBody(
+          '{"__proto__":{"isAdmin":true},"app:__proto__":{"isAdmin":true},"user:__proto__":{"isAdmin":true},"temp:__proto__":{"isAdmin":true},"constructor":"ctorVal","prototype":"protoVal","app:constructor":"appCtor","user:prototype":"userProto","safe":"ok"}',
+        ),
       });
 
-      // The `__proto__` entry stays an own key instead of re-parenting state.
+      expect(Object.getPrototypeOf(session.state)).toBeNull();
       expect(new State(session.state).get('isAdmin')).toBeUndefined();
-      expect(session.state['__proto__']).toEqual({isAdmin: true});
+      expect(session.state).toEqual({
+        constructor: 'ctorVal',
+        prototype: 'protoVal',
+        'app:constructor': 'appCtor',
+        'user:prototype': 'userProto',
+        safe: 'ok',
+      });
+      for (const key of [
+        '__proto__',
+        'app:__proto__',
+        'user:__proto__',
+        'temp:__proto__',
+      ]) {
+        expect(Object.hasOwn(session.state, key)).toBe(false);
+      }
+
+      const next = await service.createSession({
+        appName: 'app1',
+        userId: 'u1',
+        sessionId: 's2',
+      });
+      expect(Object.getPrototypeOf(next.state)).toBeNull();
+      expect(next.state).toEqual({
+        'app:constructor': 'appCtor',
+        'user:prototype': 'userProto',
+      });
+      expect(Object.hasOwn(next.state, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(next.state, 'user:__proto__')).toBe(false);
+      expect(({} as Record<string, unknown>)['isAdmin']).toBeUndefined();
+      expect(Object.prototype.constructor).toBe(Object);
     });
 
     it('does not re-parent session state via __proto__ in a state delta', async () => {

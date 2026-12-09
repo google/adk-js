@@ -42,6 +42,7 @@ import {
   logger,
   PluginManager,
   Runner,
+  SequentialAgent,
   type Session,
   State,
   VertexAiSessionService,
@@ -1148,7 +1149,6 @@ describe('AgentTool state', () => {
       sessionId: session.id,
       newMessage: {role: 'user', parts: [{text: 'turn 2'}]},
       stateDelta: {'app:theme': 'dark'},
-      allowAppStateDelta: true,
     })) {
       // drain
     }
@@ -1481,6 +1481,217 @@ describe('AgentTool state', () => {
         sessionId: 'probe-filler-1',
       }),
     ).toBeDefined();
+  });
+
+  it('filters _adk-prefixed parent state keys from the child session across initial and reused turns', async () => {
+    const childObserved: Array<{
+      parentPublic: unknown;
+      recordingsConfig: unknown;
+      replayConfig: unknown;
+      customAdk: unknown;
+      tempAdk: unknown;
+    }> = [];
+
+    class ChildProbeLlm extends BaseLlm {
+      constructor() {
+        super({model: 'child-adk-filter-llm'});
+      }
+
+      override async *generateContentAsync(
+        request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        const last = request.contents[request.contents.length - 1];
+        if (last.parts?.some((p) => p.functionResponse)) {
+          yield {content: {role: 'model', parts: [{text: 'child done'}]}};
+          return;
+        }
+        yield {
+          content: {
+            role: 'model',
+            parts: [{functionCall: {name: 'childProbe', args: {}}}],
+          },
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('connect is not used in this test.');
+      }
+    }
+
+    const childProbe = new FunctionTool({
+      name: 'childProbe',
+      description: 'Captures parent state visibility inside the child session.',
+      execute: (_args, toolContext?: Context) => {
+        childObserved.push({
+          parentPublic: toolContext?.state.get('parentPublic'),
+          recordingsConfig: toolContext?.state.get('_adk_recordings_config'),
+          replayConfig: toolContext?.state.get('_adk_replay_config'),
+          customAdk: toolContext?.state.get('_adkCustom'),
+          tempAdk: toolContext?.state.get(`${State.TEMP_PREFIX}_adkTemp`),
+        });
+        return {ok: true};
+      },
+    });
+
+    const child = new LlmAgent({
+      name: 'child',
+      model: new ChildProbeLlm(),
+      tools: [childProbe],
+    });
+    const parent = new LlmAgent({
+      name: 'parent',
+      model: new ParentLlm(),
+      tools: [new AgentTool({agent: child})],
+      beforeAgentCallback: async (callbackContext) => {
+        callbackContext.state.set(
+          `${State.TEMP_PREFIX}_adkTemp`,
+          'temp-adk-value',
+        );
+        return undefined;
+      },
+    });
+
+    const runner = new InMemoryRunner({agent: parent, appName: 'parentApp'});
+    const session = await runner.sessionService.createSession({
+      appName: 'parentApp',
+      userId: 'user-1',
+      state: {
+        parentPublic: 'visible',
+        _adk_recordings_config: {mode: 'record-v1'},
+        _adk_replay_config: {mode: 'replay-v1'},
+        _adkCustom: 'framework-only',
+        [`${State.TEMP_PREFIX}_adkTemp`]: 'seed-temp-adk',
+      },
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'turn one'}]},
+    })) {
+      // drain
+    }
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'turn two'}]},
+      stateDelta: {
+        parentPublic: 'updated',
+        _adk_recordings_config: {mode: 'record-v2'},
+      },
+    })) {
+      // drain
+    }
+
+    expect(childObserved).toEqual([
+      {
+        parentPublic: 'visible',
+        recordingsConfig: undefined,
+        replayConfig: undefined,
+        customAdk: undefined,
+        tempAdk: undefined,
+      },
+      {
+        parentPublic: 'updated',
+        recordingsConfig: undefined,
+        replayConfig: undefined,
+        customAdk: undefined,
+        tempAdk: undefined,
+      },
+    ]);
+
+    const childSession = await runner.sessionService.getSession({
+      appName: deriveChildAppName('parentApp', 'child'),
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(childSession?.state['parentPublic']).toBe('updated');
+    expect(childSession?.state['_adk_recordings_config']).toBeUndefined();
+    expect(childSession?.state['_adk_replay_config']).toBeUndefined();
+    expect(childSession?.state['_adkCustom']).toBeUndefined();
+    expect(childSession?.state[`${State.TEMP_PREFIX}_adkTemp`]).toBeUndefined();
+
+    const finalParent = await runner.sessionService.getSession({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(finalParent?.state['parentPublic']).toBe('updated');
+    expect(finalParent?.state['_adk_recordings_config']).toEqual({
+      mode: 'record-v2',
+    });
+    expect(finalParent?.state['_adk_replay_config']).toEqual({
+      mode: 'replay-v1',
+    });
+    expect(finalParent?.state['_adkCustom']).toBe('framework-only');
+  });
+
+  it('allows a wrapped child agent to read parent artifacts and save artifacts back to the parent session', async () => {
+    const child = new SequentialAgent({
+      name: 'child',
+      beforeAgentCallback: async (callbackContext) => {
+        const artifact1 = await callbackContext.loadArtifact('artifact1');
+        await callbackContext.saveArtifact('artifact2', {
+          text: `${artifact1?.text ?? ''} 2`,
+        });
+        return undefined;
+      },
+    });
+
+    const parent = new LlmAgent({
+      name: 'parent',
+      model: new ParentLlm(),
+      beforeAgentCallback: async (callbackContext) => {
+        await callbackContext.saveArtifact('artifact1', {text: 'test'});
+        return undefined;
+      },
+      afterAgentCallback: async (callbackContext) => {
+        const artifact2 = await callbackContext.loadArtifact('artifact2');
+        await callbackContext.saveArtifact('artifact3', {
+          text: `${artifact2?.text ?? ''} 3`,
+        });
+        return undefined;
+      },
+      tools: [new AgentTool({agent: child})],
+    });
+
+    const runner = new InMemoryRunner({agent: parent, appName: 'parentApp'});
+    const session = await runner.sessionService.createSession({
+      appName: 'parentApp',
+      userId: 'user-1',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'run artifacts'}]},
+    })) {
+      // drain
+    }
+
+    const loaded1 = await runner.artifactService?.loadArtifact({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact1',
+    });
+    const loaded2 = await runner.artifactService?.loadArtifact({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact2',
+    });
+    const loaded3 = await runner.artifactService?.loadArtifact({
+      appName: 'parentApp',
+      userId: 'user-1',
+      sessionId: session.id,
+      filename: 'artifact3',
+    });
+
+    expect(loaded1).toEqual({text: 'test'});
+    expect(loaded2).toEqual({text: 'test 2'});
+    expect(loaded3).toEqual({text: 'test 2 3'});
   });
 
   describe('plugin propagation', () => {

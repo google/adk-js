@@ -10,9 +10,10 @@
  *
  * Demonstrates the `agents` subsystem in `@google/adk` without requiring an API
  * key:
- * 1. `LlmAgent` with a dynamic `InstructionProvider` (`ReadonlyContext`),
- *    `outputKey`, `beforeAgentCallback`, and `afterAgentCallback`
- *    (`CallbackContext`, including `saveArtifact` and `listArtifacts`).
+ * 1. `LlmAgent` with a dynamic `InstructionProvider` (`ReadonlyContext`,
+ *    including `ctx.session`), `outputKey`, `beforeAgentCallback`, and
+ *    `afterAgentCallback` (`CallbackContext`, including `saveArtifact` and
+ *    `listArtifacts`).
  * 2. `ParallelAgent`, `LoopAgent`, and `SequentialAgent` orchestrating a custom
  *    `BaseAgent` subclass (`QualityCheckAgent`) that saves a session artifact
  *    via `ctx.artifactService.saveArtifact` and escalates on completion.
@@ -212,7 +213,7 @@ function createShowcasePipeline(model: string | BaseLlm): SequentialAgent {
     description: 'Summarizes the user topic into session state.',
     model,
     instruction: (ctx) =>
-      `Summarize the user request as agent "${ctx.agentName}" in session "${ctx.sessionId}".`,
+      `Summarize the user request as agent "${ctx.agentName}" in session "${ctx.session.id}" (app "${ctx.session.appName}").`,
     outputKey: 'topic_summary',
     beforeAgentCallback: (ctx) => {
       ctx.state.set('summarizer_started', true);

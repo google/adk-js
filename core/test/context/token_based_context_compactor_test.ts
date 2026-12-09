@@ -13,8 +13,18 @@ import {
   PluginManager,
   Session,
   TokenBasedContextCompactor,
+  createEvent,
+  stringifyContent,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {
+  applyCompactionRanges,
+  markRangeCompactedEvent,
+} from '../../src/context/compaction_utils.js';
+import {
+  createCompactedEvent,
+  isCompactedEvent,
+} from '../../src/events/compacted_event.js';
 
 class MockSummarizer implements BaseSummarizer {
   async summarize(events: Event[]): Promise<CompactedEvent> {
@@ -321,5 +331,229 @@ describe('TokenBasedContextCompactor', () => {
     ]);
 
     expect(await compactor.shouldCompact(context)).toBe(false);
+  });
+
+  it('ignores summarizer usageMetadata on a CompactedEvent and falls back to estimating active events', async () => {
+    const compactor = new TokenBasedContextCompactor({
+      tokenThreshold: 100,
+      eventRetentionSize: 1,
+      summarizer: new MockSummarizer(),
+    });
+
+    const summaryEvent: CompactedEvent = {
+      id: 'summary-1',
+      invocationId: 'inv-summary',
+      author: 'user',
+      actions: {
+        stateDelta: {},
+        artifactDelta: {},
+        requestedAuthConfigs: {},
+        requestedToolConfirmations: {},
+      },
+      timestamp: 10,
+      isCompacted: true,
+      startTime: 1,
+      endTime: 5,
+      compactedContent: 'Short summary',
+      content: {role: 'model', parts: [{text: 'Short summary'}]},
+      usageMetadata: {promptTokenCount: 50000},
+    };
+    const e1 = createMockEvent('e1', undefined, false, false, 'hi');
+    e1.timestamp = 20;
+    const e2 = createMockEvent('e2', undefined, false, false, 'ok');
+    e2.timestamp = 30;
+
+    const context = createMockInvocationContext([summaryEvent, e1, e2]);
+
+    expect(await compactor.shouldCompact(context)).toBe(false);
+  });
+
+  it('preserves earlier range summaries and intermediate raw events across token-based compaction', async () => {
+    const summarizedBatches: Event[][] = [];
+    const summarizer: BaseSummarizer = {
+      async summarize(events: Event[]): Promise<CompactedEvent> {
+        summarizedBatches.push([...events]);
+        const firstEvent = events[0];
+        const lastEvent = events[events.length - 1];
+        const summaryText = events
+          .map((event) =>
+            isCompactedEvent(event)
+              ? event.compactedContent
+              : stringifyContent(event),
+          )
+          .join(' | ');
+        return createCompactedEvent({
+          id: 'token-summary',
+          author: 'system',
+          timestamp: 100,
+          startTime: isCompactedEvent(firstEvent)
+            ? firstEvent.startTime
+            : firstEvent.timestamp,
+          endTime: isCompactedEvent(lastEvent)
+            ? lastEvent.endTime
+            : lastEvent.timestamp,
+          compactedContent: summaryText,
+          content: {role: 'model', parts: [{text: summaryText}]},
+        });
+      },
+    };
+
+    const earlierRaw = createEvent({
+      id: 'raw-1',
+      invocationId: 'inv-1',
+      author: 'user',
+      timestamp: 10,
+      content: {role: 'user', parts: [{text: 'compacted earlier turn'}]},
+    });
+    const firstRangeSummary = markRangeCompactedEvent(
+      createCompactedEvent({
+        id: 'range-1',
+        invocationId: 'inv-range-1',
+        author: 'user',
+        timestamp: 21,
+        startTime: 10,
+        endTime: 20,
+        compactedContent: 'earlier range context',
+        content: {role: 'model', parts: [{text: 'earlier range context'}]},
+      }),
+    );
+    const intermediateRaw = createEvent({
+      id: 'raw-mid',
+      invocationId: 'inv-mid',
+      author: 'user',
+      timestamp: 25,
+      content: {role: 'user', parts: [{text: 'intermediate raw context'}]},
+    });
+    const secondWindowRaw = createEvent({
+      id: 'raw-2',
+      invocationId: 'inv-2',
+      author: 'user',
+      timestamp: 30,
+      content: {role: 'user', parts: [{text: 'compacted later turn'}]},
+    });
+    const secondRangeSummary = markRangeCompactedEvent(
+      createCompactedEvent({
+        id: 'range-2',
+        invocationId: 'inv-range-2',
+        author: 'user',
+        timestamp: 41,
+        startTime: 30,
+        endTime: 40,
+        compactedContent: 'later range context',
+        content: {role: 'model', parts: [{text: 'later range context'}]},
+      }),
+    );
+    const trailingRaw1 = createEvent({
+      id: 'raw-tail-1',
+      invocationId: 'inv-3',
+      author: 'user',
+      timestamp: 50,
+      content: {role: 'user', parts: [{text: 'trailing turn 1'}]},
+    });
+    const trailingRaw2 = createEvent({
+      id: 'raw-tail-2',
+      invocationId: 'inv-4',
+      author: 'model',
+      timestamp: 60,
+      content: {role: 'model', parts: [{text: 'trailing turn 2'}]},
+      usageMetadata: {promptTokenCount: 500},
+    });
+
+    const context = createMockInvocationContext([
+      earlierRaw,
+      firstRangeSummary,
+      intermediateRaw,
+      secondWindowRaw,
+      secondRangeSummary,
+      trailingRaw1,
+      trailingRaw2,
+    ]);
+    const compactor = new TokenBasedContextCompactor({
+      tokenThreshold: 100,
+      eventRetentionSize: 1,
+      summarizer,
+    });
+
+    expect(await compactor.shouldCompact(context)).toBe(true);
+    await compactor.compact(context);
+
+    expect(summarizedBatches).toHaveLength(1);
+    expect(summarizedBatches[0].map((event) => event.id)).toEqual([
+      'range-1',
+      'raw-mid',
+      'range-2',
+      'raw-tail-1',
+    ]);
+
+    const activeAfterCompaction = applyCompactionRanges(context.session.events);
+    expect(activeAfterCompaction.map((event) => event.id)).toEqual([
+      'token-summary',
+      'raw-tail-2',
+    ]);
+    const newSummary = activeAfterCompaction[0];
+    expect(isCompactedEvent(newSummary)).toBe(true);
+    if (isCompactedEvent(newSummary)) {
+      expect(newSummary.startTime).toBe(10);
+      expect(newSummary.endTime).toBe(50);
+      expect(newSummary.compactedContent).toContain('earlier range context');
+      expect(newSummary.compactedContent).toContain('intermediate raw context');
+      expect(newSummary.compactedContent).toContain('later range context');
+      expect(newSummary.compactedContent).toContain('trailing turn 1');
+    }
+  });
+
+  it('includes earlier range summaries when estimating prompt tokens without usageMetadata', async () => {
+    const firstRangeSummary = markRangeCompactedEvent(
+      createCompactedEvent({
+        id: 'range-1',
+        invocationId: 'inv-range-1',
+        author: 'user',
+        timestamp: 21,
+        startTime: 10,
+        endTime: 20,
+        compactedContent: 'x'.repeat(200),
+        content: {role: 'model', parts: [{text: 'x'.repeat(200)}]},
+      }),
+    );
+    const secondRangeSummary = markRangeCompactedEvent(
+      createCompactedEvent({
+        id: 'range-2',
+        invocationId: 'inv-range-2',
+        author: 'user',
+        timestamp: 41,
+        startTime: 30,
+        endTime: 40,
+        compactedContent: 'ok',
+        content: {role: 'model', parts: [{text: 'ok'}]},
+      }),
+    );
+    const raw1 = createEvent({
+      id: 'raw-1',
+      invocationId: 'inv-3',
+      author: 'user',
+      timestamp: 50,
+      content: {role: 'user', parts: [{text: 'hi'}]},
+    });
+    const raw2 = createEvent({
+      id: 'raw-2',
+      invocationId: 'inv-4',
+      author: 'model',
+      timestamp: 60,
+      content: {role: 'model', parts: [{text: 'hi'}]},
+    });
+
+    const context = createMockInvocationContext([
+      firstRangeSummary,
+      secondRangeSummary,
+      raw1,
+      raw2,
+    ]);
+    const compactor = new TokenBasedContextCompactor({
+      tokenThreshold: 20,
+      eventRetentionSize: 1,
+      summarizer: new MockSummarizer(),
+    });
+
+    expect(await compactor.shouldCompact(context)).toBe(true);
   });
 });

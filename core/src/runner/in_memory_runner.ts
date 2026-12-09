@@ -6,6 +6,7 @@
 
 import {type ContextCacheConfig} from '../agents/context_cache_config.js';
 import {App} from '../apps/app.js';
+import {type EventsCompactionConfig} from '../apps/events_compaction_config.js';
 import {ResumabilityConfig} from '../apps/resumability_config.js';
 import {InMemoryArtifactService} from '../artifacts/in_memory_artifact_service.js';
 import {InMemoryMemoryService} from '../memory/in_memory_memory_service.js';
@@ -46,6 +47,8 @@ export class InMemoryRunner extends Runner {
    * @param params.plugins An optional list of plugins.
    * @param params.resumabilityConfig An optional resumability configuration.
    * @param params.contextCacheConfig An optional context cache configuration.
+   * @param params.eventsCompactionConfig An optional sliding-window event
+   *     compaction configuration.
    */
   constructor(params: {
     app?: App;
@@ -54,6 +57,7 @@ export class InMemoryRunner extends Runner {
     plugins?: BasePlugin[];
     resumabilityConfig?: ResumabilityConfig;
     contextCacheConfig?: ContextCacheConfig;
+    eventsCompactionConfig?: EventsCompactionConfig;
   }) {
     const {
       agent,
@@ -62,6 +66,7 @@ export class InMemoryRunner extends Runner {
       app,
       resumabilityConfig,
       contextCacheConfig,
+      eventsCompactionConfig,
     } = params;
 
     super({
@@ -74,6 +79,8 @@ export class InMemoryRunner extends Runner {
       memoryService: new InMemoryMemoryService(),
       resumabilityConfig: app?.resumabilityConfig ?? resumabilityConfig,
       contextCacheConfig: app?.contextCacheConfig ?? contextCacheConfig,
+      eventsCompactionConfig:
+        app?.eventsCompactionConfig ?? eventsCompactionConfig,
     });
   }
 }

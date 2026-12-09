@@ -34,21 +34,29 @@ import {
   LogLevel,
   logToTmpFolder,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
   runEvals,
   setLogLevel as setAdkCoreLogLevel,
   setupAdkLogger,
+  StreamingMode,
   VertexAiMemoryBankService,
   VertexAiRagMemoryService,
   VertexAiSessionService,
   walkToRootUntilFound,
 } from '@google/adk';
-import {Argument, Command, Option} from 'commander';
+import {Argument, Command, InvalidArgumentError, Option} from 'commander';
 import dotenv from 'dotenv';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import {runConformanceRecord} from '../conformance/cli_record.js';
+import {
+  type ConformanceTestMode,
+  runConformanceTest,
+} from '../conformance/cli_test.js';
 import {runIntegrationTests} from '../integration/run_integration_tests.js';
 import {AdkApiServer} from '../server/adk_api_server.js';
 import {AgentFile, FileModuleType} from '../utils/agent_loader.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {getAbsolutePath} from '../utils/file_utils.js';
 import {AdkLogger} from '../utils/logger.js';
 import {redactUriPassword} from '../utils/redact_uri.js';
@@ -446,6 +454,138 @@ function getBoolean(option?: string | boolean): boolean {
 }
 
 /**
+ * Splits a comma-separated --extra_plugins argument and appends trimmed,
+ * non-empty entries across repeated flags.
+ */
+function parseExtraPluginsOption(
+  value: string,
+  previous: string[] = [],
+): string[] {
+  const parsed = value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  return [...previous, ...parsed];
+}
+
+const STREAMING_MODE_VALUES: readonly StreamingMode[] = [
+  StreamingMode.NONE,
+  StreamingMode.SSE,
+  StreamingMode.BIDI,
+];
+
+function parseStreamingMode(value: string): StreamingMode {
+  const normalized = value.toLowerCase();
+  const matched = STREAMING_MODE_VALUES.find(
+    (mode) => mode.toLowerCase() === normalized,
+  );
+  if (!matched) {
+    throw new InvalidArgumentError(
+      `Unknown streaming mode '${value}'. Expected one of: ${STREAMING_MODE_VALUES.join(', ')}.`,
+    );
+  }
+  return matched;
+}
+
+function parseConformanceTestMode(value: string): ConformanceTestMode {
+  const normalized = value.toLowerCase();
+  if (normalized === 'replay' || normalized === 'live') {
+    return normalized;
+  }
+  throw new InvalidArgumentError(
+    `Invalid conformance test mode '${value}'. Expected 'replay' or 'live'.`,
+  );
+}
+
+function getErrnoCode(error: unknown): string | undefined {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+  ) {
+    return error.code;
+  }
+  return undefined;
+}
+
+function resolveConformanceDirectoryPaths(
+  rawPaths: readonly string[],
+): string[] {
+  if (rawPaths.length === 0) {
+    return [path.resolve('tests')];
+  }
+
+  const resolvedPaths: string[] = [];
+  for (const rawPath of rawPaths) {
+    const resolved = path.resolve(rawPath);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved);
+    } catch (error: unknown) {
+      const code = getErrnoCode(error);
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        throw new InputValidationError(
+          `Conformance path does not exist: ${resolved}`,
+        );
+      }
+      throw error;
+    }
+    if (!stat.isDirectory()) {
+      throw new InputValidationError(
+        `Conformance path is not a directory: ${resolved}`,
+      );
+    }
+    resolvedPaths.push(resolved);
+  }
+  return resolvedPaths;
+}
+
+function resolveReportDir(reportDir: string): string {
+  if (reportDir.trim().length === 0) {
+    throw new InputValidationError(
+      'reportDir must be a non-empty directory path.',
+    );
+  }
+  const resolved = path.resolve(reportDir);
+  if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+    throw new InputValidationError(
+      `Report directory path is not a directory: ${resolved}`,
+    );
+  }
+  return resolved;
+}
+
+interface ServerCommandOptions {
+  host?: string;
+  port?: string;
+  allow_origins?: string;
+  allowed_hosts?: string;
+  verbose?: boolean | string;
+  log_level?: string;
+  session_service_uri?: string;
+  artifact_service_uri?: string;
+  memory_service_uri?: string;
+  eval_storage_uri?: string;
+  otel_to_cloud?: string | boolean;
+  compile?: boolean;
+  bundle?: boolean;
+  file_type?: string;
+  a2a?: string | boolean;
+  a2a_auth_token?: string;
+  auth_token?: string;
+  allow_unauthenticated_api?: string | boolean;
+  enable_dev_routes?: string | boolean;
+  reload_agents?: string | boolean;
+  extra_plugins?: string[];
+}
+
+interface WebCommandOptions extends ServerCommandOptions {
+  logo_text?: string;
+  logo_image_url?: string;
+}
+
+/**
  * Splits the comma-separated --allowed_hosts value into a list, dropping
  * empty/whitespace-only entries. An unset or empty option yields undefined
  * rather than [], so it composes with ServerOptions.allowedHosts?: string[]
@@ -672,14 +812,35 @@ export function adkServicesOptions(cmd: Command): Command {
     .addOption(ARTIFACT_SERVICE_URI_OPTION)
     .addOption(MEMORY_SERVICE_URI_OPTION);
 }
+const LOGO_TEXT_OPTION = new Option(
+  '--logo-text, --logo_text <string>',
+  'Optional. The text to display in the logo of the web UI.',
+);
+const LOGO_IMAGE_URL_OPTION = new Option(
+  '--logo-image-url, --logo_image_url <string>',
+  'Optional. The URL of the image to display in the logo of the web UI.',
+);
+
+/**
+ * Adds web UI options (`--logo-text`, `--logo-image-url`) to a command.
+ * @param cmd The command to configure.
+ * @returns The configured command.
+ */
+export function webOptions(cmd: Command): Command {
+  return cmd.addOption(LOGO_TEXT_OPTION).addOption(LOGO_IMAGE_URL_OPTION);
+}
 const EVAL_STORAGE_URI_OPTION = new Option(
   '--eval-storage-uri, --eval_storage_uri <string>',
   'Optional. The evals storage URI to store agent evals, supported URIs: gs://<bucket name>.',
 );
 const OTEL_TO_CLOUD_OPTION = new Option(
   '--otel-to-cloud, --otel_to_cloud [boolean]',
-  'Optional. Whether to send otel traces to cloud.',
+  'Optional. Whether to write OpenTelemetry data to Google Cloud Observability services (Cloud Trace, Cloud Logging, and Cloud Monitoring).',
 ).default(false);
+const EXTRA_PLUGINS_OPTION = new Option(
+  '--extra-plugins, --extra_plugins <string>',
+  'Optional. Comma-separated list of extra plugin classes or instances to enable (e.g., @google/adk#LoggingPlugin or ./my_plugin.js#MyPlugin; relative paths resolve against agents_dir, or its parent directory for a single agent file).',
+).argParser(parseExtraPluginsOption);
 const COMPILE_AGENT_FILE = new Option(
   '--compile [boolean]',
   'Optional. Whether to compile ts agent file to js before execution',
@@ -827,6 +988,7 @@ export function createProgram(): Command {
     .addOption(ALLOWED_HOSTS_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
+  webOptions(webCommand);
   adkServicesOptions(webCommand)
     .addOption(EVAL_STORAGE_URI_OPTION)
     .addOption(OTEL_TO_CLOUD_OPTION)
@@ -838,10 +1000,11 @@ export function createProgram(): Command {
     .addOption(AUTH_TOKEN_OPTION)
     .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
+    .addOption(EXTRA_PLUGINS_OPTION)
     .action(
       async (
         agentsDir: string,
-        options: Record<string, string>,
+        options: WebCommandOptions,
         command: Command,
       ) => {
         const logLevel = getLogLevelFromOptions(options, command);
@@ -854,35 +1017,42 @@ export function createProgram(): Command {
           const server = new AdkApiServer({
             logLevel,
             agentsDir: absAgentsDir,
-            host: options['host'],
-            port: parseInt(options['port'], 10),
+            host: options.host,
+            port: parseInt(options.port ?? '8000', 10),
             serveDebugUI: true,
-            allowOrigins: options['allow_origins'],
-            allowedHosts: getAllowedHosts(options['allowed_hosts']),
+            allowOrigins: options.allow_origins,
+            allowedHosts: getAllowedHosts(options.allowed_hosts),
             sessionService: getSessionServiceFromOptions(
-              {sessionServiceUri: options['session_service_uri']},
+              {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
             ),
             artifactService: getArtifactServiceFromOptions(options),
             memoryService: getMemoryServiceFromOptions(
-              {memoryServiceUri: options['memory_service_uri']},
+              {memoryServiceUri: options.memory_service_uri},
               absAgentsDir,
             ),
             ...(await getEvalManagersFromOptions(options)),
-            otelToCloud: getBoolean(options['otel_to_cloud']),
+            otelToCloud: getBoolean(options.otel_to_cloud),
             agentFileLoadOptions: getAgentFileOptions(options),
-            a2a: getBoolean(options['a2a']),
-            a2aAuthToken: options['a2a_auth_token'],
-            authToken: options['auth_token'],
-            allowUnauthenticated: getBoolean(
-              options['allow_unauthenticated_api'],
-            ),
-            reloadAgents: getBoolean(options['reload_agents']),
+            a2a: getBoolean(options.a2a),
+            a2aAuthToken: options.a2a_auth_token,
+            authToken: options.auth_token,
+            allowUnauthenticated: getBoolean(options.allow_unauthenticated_api),
+            reloadAgents: getBoolean(options.reload_agents),
+            ...(options.extra_plugins !== undefined
+              ? {extraPlugins: options.extra_plugins}
+              : {}),
+            ...(options.logo_text !== undefined
+              ? {logoText: options.logo_text}
+              : {}),
+            ...(options.logo_image_url !== undefined
+              ? {logoImageUrl: options.logo_image_url}
+              : {}),
           });
 
           await server.start();
         } catch (error) {
-          logger.error('Error starting web server:', (error as Error).message);
+          logger.error('Error starting web server:', getErrorMessage(error));
           process.exit(1);
         }
       },
@@ -911,10 +1081,11 @@ export function createProgram(): Command {
     .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .addOption(ENABLE_DEV_ROUTES_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
+    .addOption(EXTRA_PLUGINS_OPTION)
     .action(
       async (
         agentsDir: string,
-        options: Record<string, string>,
+        options: ServerCommandOptions,
         command: Command,
       ) => {
         const logLevel = getLogLevelFromOptions(options, command);
@@ -927,35 +1098,36 @@ export function createProgram(): Command {
           const server = new AdkApiServer({
             logLevel,
             agentsDir: absAgentsDir,
-            host: options['host'],
-            port: parseInt(options['port'], 10),
+            host: options.host,
+            port: parseInt(options.port ?? '8000', 10),
             serveDebugUI: false,
-            allowOrigins: options['allow_origins'],
-            allowedHosts: getAllowedHosts(options['allowed_hosts']),
+            allowOrigins: options.allow_origins,
+            allowedHosts: getAllowedHosts(options.allowed_hosts),
             sessionService: getSessionServiceFromOptions(
-              {sessionServiceUri: options['session_service_uri']},
+              {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
             ),
             artifactService: getArtifactServiceFromOptions(options),
             memoryService: getMemoryServiceFromOptions(
-              {memoryServiceUri: options['memory_service_uri']},
+              {memoryServiceUri: options.memory_service_uri},
               absAgentsDir,
             ),
             ...(await getEvalManagersFromOptions(options)),
-            otelToCloud: getBoolean(options['otel_to_cloud']),
+            otelToCloud: getBoolean(options.otel_to_cloud),
             agentFileLoadOptions: getAgentFileOptions(options),
-            a2a: getBoolean(options['a2a']),
-            a2aAuthToken: options['a2a_auth_token'],
-            authToken: options['auth_token'],
-            allowUnauthenticated: getBoolean(
-              options['allow_unauthenticated_api'],
-            ),
-            enableDevRoutes: getBoolean(options['enable_dev_routes']),
-            reloadAgents: getBoolean(options['reload_agents']),
+            a2a: getBoolean(options.a2a),
+            a2aAuthToken: options.a2a_auth_token,
+            authToken: options.auth_token,
+            allowUnauthenticated: getBoolean(options.allow_unauthenticated_api),
+            enableDevRoutes: getBoolean(options.enable_dev_routes),
+            reloadAgents: getBoolean(options.reload_agents),
+            ...(options.extra_plugins !== undefined
+              ? {extraPlugins: options.extra_plugins}
+              : {}),
           });
           await server.start();
         } catch (error) {
-          logger.error('Error starting API server:', (error as Error).message);
+          logger.error('Error starting API server:', getErrorMessage(error));
           process.exit(1);
         }
       },
@@ -1216,6 +1388,14 @@ export function createProgram(): Command {
             process.stdout.write(
               `${evalSetFile}:\n  Tests passed: ${passFailCount[0]}\n  Tests failed: ${passFailCount[1]}\n`,
             );
+          }
+          if (getBoolean(options['print_detailed_results'])) {
+            for (const evalResult of evalResults) {
+              process.stdout.write(
+                '********************************************************************\n',
+              );
+              prettyPrintEvalResult(evalResult);
+            }
           }
         } catch (error) {
           logger.error('Error evaluating agent:', (error as Error).message);
@@ -1511,6 +1691,101 @@ export function createProgram(): Command {
           });
         } catch (error) {
           logger.error('Error deploying agent:', (error as Error).message);
+          process.exitCode = 1;
+        }
+      },
+    );
+
+  const conformanceCommand = program
+    .command('conformance', {hidden: true})
+    .description(
+      'Work in progress (start adk web/api_server with --extra_plugins @google/adk-devtools#RecordingsPlugin or @google/adk-devtools#ReplayPlugin, or use `adk integration conformance`): Conformance testing tools for ADK.',
+    );
+
+  conformanceCommand
+    .command('record')
+    .description(
+      'Work in progress (requires --extra_plugins @google/adk-devtools#RecordingsPlugin on the server, or use `adk integration conformance`): Generate ADK conformance test recordings from spec.yaml files.',
+    )
+    .argument(
+      '<paths_and_streaming_mode...>',
+      "Optional test directories (defaults to 'tests/') followed by the required streaming mode (none, sse, or bidi).",
+    )
+    .action(async (args: string[]) => {
+      try {
+        const rawStreamingMode = args[args.length - 1];
+        const rawPaths = args.slice(0, -1);
+        const streamingMode = parseStreamingMode(rawStreamingMode);
+        const paths = resolveConformanceDirectoryPaths(rawPaths);
+
+        await runConformanceRecord({paths, streamingMode});
+      } catch (error: unknown) {
+        logger.error(
+          'Error recording conformance tests:',
+          getErrorMessage(error),
+        );
+        process.exitCode = 1;
+      }
+    });
+
+  conformanceCommand
+    .command('test')
+    .description(
+      'Work in progress (requires --extra_plugins @google/adk-devtools#ReplayPlugin on the server, or use `adk integration conformance`): Run conformance tests to verify agent behavior consistency.',
+    )
+    .argument(
+      '[paths...]',
+      "Directories containing conformance test specifications. Defaults to 'tests/'.",
+    )
+    .option(
+      '--mode <mode>',
+      "Test mode: 'replay' verifies against recorded interactions, 'live' runs evaluation-based verification.",
+      parseConformanceTestMode,
+      'replay',
+    )
+    .option(
+      '--generate-report, --generate_report',
+      'Optional. Whether to generate a Markdown report of the test results.',
+      false,
+    )
+    .option(
+      '--report-dir, --report_dir <string>',
+      'Optional. Directory to store the generated report. Defaults to current directory.',
+    )
+    .option(
+      '--streaming-mode, --streaming_mode <string>',
+      'Optional. Filter conformance tests to a specific streaming mode (none, sse, or bidi).',
+      parseStreamingMode,
+    )
+    .action(
+      async (
+        rawPaths: string[],
+        options: {
+          mode: ConformanceTestMode;
+          generate_report?: boolean;
+          report_dir?: string;
+          streaming_mode?: StreamingMode;
+        },
+      ) => {
+        try {
+          const testPaths = resolveConformanceDirectoryPaths(rawPaths);
+          const reportDir =
+            options.report_dir !== undefined
+              ? resolveReportDir(options.report_dir)
+              : undefined;
+
+          await runConformanceTest({
+            testPaths,
+            mode: options.mode,
+            generateReport: Boolean(options.generate_report),
+            reportDir,
+            streamingMode: options.streaming_mode,
+          });
+        } catch (error: unknown) {
+          logger.error(
+            'Error running conformance tests:',
+            getErrorMessage(error),
+          );
           process.exitCode = 1;
         }
       },

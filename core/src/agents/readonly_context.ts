@@ -6,6 +6,7 @@
 
 import {Content} from '@google/genai';
 
+import type {Session} from '../sessions/session.js';
 import {State} from '../sessions/state.js';
 
 import {InvocationContext, requireAgent} from './invocation_context.js';
@@ -66,5 +67,12 @@ export class ReadonlyContext {
    */
   get a2aMetadata(): Record<string, unknown> | undefined {
     return this.invocationContext.a2aMetadata;
+  }
+
+  /**
+   * The session for this invocation.
+   */
+  get session(): Session {
+    return this.invocationContext.session;
   }
 }

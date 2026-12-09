@@ -9,11 +9,13 @@ import {inspect} from 'node:util';
 
 import {
   AuthCredential,
+  AuthCredentialTypes,
   AuthScheme,
   CredentialExchangeError,
   InputValidationError,
   OAuth2CredentialExchanger,
   OAuthGrantType,
+  type OpenIdConnectWithConfig,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
@@ -133,6 +135,78 @@ describe('OAuth2CredentialExchanger', () => {
       expect(result.wasExchanged).toBe(true);
       expect(result.credential.oauth2?.accessToken).toBe('new-token');
     });
+
+    it('exchanges a client-credentials OAuth2 scheme with grant_type client_credentials', async () => {
+      const exchanger = new OAuth2CredentialExchanger();
+      const authCredential: AuthCredential = {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {
+          clientId: 'test-client-id',
+          clientSecret: 'test-client-secret',
+        },
+      };
+      const authScheme: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          clientCredentials: {
+            tokenUrl: 'https://example.com/token',
+            scopes: {read: 'Read access', write: 'Write access'},
+          },
+        },
+      };
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+      vi.mocked(oauth2Utils.createOAuth2TokenRequestBody).mockReturnValue(
+        new URLSearchParams({grant_type: 'client_credentials'}),
+      );
+      vi.mocked(oauth2Utils.fetchOAuth2Tokens).mockResolvedValue({
+        accessToken: 'client-access-token',
+        expiresIn: 3600,
+      });
+
+      const result = await exchanger.exchange({authCredential, authScheme});
+
+      expect(oauth2Utils.createOAuth2TokenRequestBody).toHaveBeenCalledWith({
+        grantType: 'client_credentials',
+        clientId: 'test-client-id',
+        clientSecret: 'test-client-secret',
+      });
+      expect(result.wasExchanged).toBe(true);
+      expect(result.credential.oauth2?.accessToken).toBe('client-access-token');
+    });
+
+    it('throws CredentialExchangeError when client-credentials token fetch fails', async () => {
+      const exchanger = new OAuth2CredentialExchanger();
+      const authCredential: AuthCredential = {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {
+          clientId: 'test-client-id',
+          clientSecret: 'test-client-secret',
+        },
+      };
+      const authScheme: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          clientCredentials: {
+            tokenUrl: 'https://example.com/token',
+            scopes: {read: 'Read access'},
+          },
+        },
+      };
+
+      vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
+        'https://example.com/token',
+      );
+      vi.mocked(oauth2Utils.fetchOAuth2Tokens).mockRejectedValue(
+        new Error('Client credentials fetch failed'),
+      );
+
+      await expect(
+        exchanger.exchange({authCredential, authScheme}),
+      ).rejects.toThrow(CredentialExchangeError);
+    });
   });
 
   describe('determineGrantType', () => {
@@ -184,6 +258,58 @@ describe('OAuth2CredentialExchanger', () => {
       const authScheme = {} as AuthScheme;
 
       expect(determineGrantType(authScheme)).toBeUndefined();
+    });
+
+    it('defaults to AUTHORIZATION_CODE for OpenIdConnectWithConfig when grantTypesSupported is omitted', () => {
+      const authScheme: OpenIdConnectWithConfig = {
+        type: 'openIdConnect',
+        openIdConnectUrl:
+          'https://example.com/.well-known/openid-configuration',
+        authorizationEndpoint: 'https://example.com/auth',
+        tokenEndpoint: 'https://example.com/token',
+        scopes: ['openid'],
+      };
+
+      expect(determineGrantType(authScheme)).toBe(
+        OAuthGrantType.AUTHORIZATION_CODE,
+      );
+    });
+
+    it('returns CLIENT_CREDENTIALS for OpenIdConnectWithConfig when grantTypesSupported includes client_credentials', () => {
+      const authScheme: OpenIdConnectWithConfig = {
+        type: 'openIdConnect',
+        openIdConnectUrl:
+          'https://example.com/.well-known/openid-configuration',
+        authorizationEndpoint: 'https://example.com/auth',
+        tokenEndpoint: 'https://example.com/token',
+        grantTypesSupported: ['authorization_code', 'client_credentials'],
+      };
+
+      expect(determineGrantType(authScheme)).toBe(
+        OAuthGrantType.CLIENT_CREDENTIALS,
+      );
+    });
+
+    it('returns undefined for plain openIdConnect scheme without endpoints or grantTypesSupported', () => {
+      const authScheme: AuthScheme = {
+        type: 'openIdConnect',
+        openIdConnectUrl:
+          'https://example.com/.well-known/openid-configuration',
+      };
+
+      expect(determineGrantType(authScheme)).toBeUndefined();
+    });
+
+    it('ignores prototype-inherited flows and grantTypesSupported', () => {
+      const inheritedFlows: unknown = Object.create({
+        flows: {clientCredentials: {}},
+      });
+      const inheritedGrants: unknown = Object.create({
+        grantTypesSupported: ['client_credentials'],
+      });
+
+      expect(determineGrantType(inheritedFlows as AuthScheme)).toBeUndefined();
+      expect(determineGrantType(inheritedGrants as AuthScheme)).toBeUndefined();
     });
   });
 

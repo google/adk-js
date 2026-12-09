@@ -524,6 +524,16 @@ export abstract class BaseAgent<
   }
 
   /**
+   * Returns whether this agent exposes a `NodeTool` (or auto-wrapped node)
+   * with the given tool name.
+   *
+   * @internal
+   */
+  isNodeToolName(_toolName: string): boolean {
+    return false;
+  }
+
+  /**
    * Creates an invocation context for this agent.
    *
    * @param parentContext The invocation context of the parent agent.

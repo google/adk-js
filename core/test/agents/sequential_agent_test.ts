@@ -7,10 +7,14 @@
 import {
   BaseAgent,
   BaseAgentConfig,
+  BaseLlm,
+  BaseLlmConnection,
   BaseTool,
   BaseToolset,
   Context,
+  createBaseAgentState,
   createEvent,
+  createEventActions,
   createResumabilityConfig,
   createSequentialAgentState,
   createSession,
@@ -20,6 +24,9 @@ import {
   isSequentialAgent,
   LlmAgent,
   LlmAgentConfig,
+  LlmResponse,
+  logger,
+  ParallelAgent,
   PluginManager,
   ReadonlyContext,
   SequentialAgent,
@@ -735,9 +742,451 @@ describe('SequentialAgent', () => {
         events.push(event);
       }
 
-      expect(events).toHaveLength(2);
-      expect(events.map((e) => e.author)).toEqual(['sub1', 'sub1']);
+      expect(events).toHaveLength(3);
+      expect(events.map((e) => e.author)).toEqual([
+        'resumableSeq',
+        'sub1',
+        'sub1',
+      ]);
+      expect(events[0]?.actions.agentState).toEqual({currentSubAgent: 'sub1'});
+      expect(events[0]?.actions.endOfAgent).toBeUndefined();
+      expect(events.some((e) => e.actions.endOfAgent)).toBe(false);
+      expect(ctx.agentStates['resumableSeq']).toEqual({
+        currentSubAgent: 'sub1',
+      });
       expect(sub2RunSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])(
+      'runs sub-agents sequentially with checkpoints=%s',
+      async (resumable) => {
+        const sub1 = new MockSubAgent({name: 'step1'}, [
+          createEvent({
+            author: 'step1',
+            content: {role: 'model', parts: [{text: 'one'}]},
+          }),
+        ]);
+        const sub2 = new MockSubAgent({name: 'step2'}, [
+          createEvent({
+            author: 'step2',
+            content: {role: 'model', parts: [{text: 'two'}]},
+          }),
+        ]);
+        const seq = new SequentialAgent({
+          name: 'seqCheckpoints',
+          subAgents: [sub1, sub2],
+        });
+        const ctx = new InvocationContext({
+          invocationId: 'inv-seq-ckpt',
+          agent: seq,
+          session: createSession({id: 'sess-seq-ckpt', appName: 'seq-app'}),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({
+            isResumable: resumable,
+          }),
+        });
+
+        const events: Event[] = [];
+        for await (const event of seq.runAsync(ctx)) {
+          events.push(event);
+        }
+
+        if (resumable) {
+          expect(events).toHaveLength(5);
+          expect(events[0]?.author).toBe('seqCheckpoints');
+          expect(events[0]?.actions.agentState).toEqual({
+            currentSubAgent: 'step1',
+          });
+          expect(events[0]?.actions.endOfAgent).toBeUndefined();
+          expect(events[1]?.author).toBe('step1');
+          expect(events[2]?.author).toBe('seqCheckpoints');
+          expect(events[2]?.actions.agentState).toEqual({
+            currentSubAgent: 'step2',
+          });
+          expect(events[2]?.actions.endOfAgent).toBeUndefined();
+          expect(events[3]?.author).toBe('step2');
+          expect(events[4]?.author).toBe('seqCheckpoints');
+          expect(events[4]?.actions.endOfAgent).toBe(true);
+        } else {
+          expect(events.map((e) => e.author)).toEqual(['step1', 'step2']);
+        }
+      },
+    );
+
+    it('resumes from saved currentSubAgent, preserves child state, and finishes with endOfAgent', async () => {
+      const sub1 = new MockSubAgent({name: 'step1'}, [
+        createEvent({
+          author: 'step1',
+          content: {role: 'model', parts: [{text: 'one'}]},
+        }),
+      ]);
+      class StateInspectingSubAgent extends BaseAgent {
+        seenOwnState: unknown;
+
+        protected async *runAsyncImpl(
+          context: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          this.seenOwnState = context.agentStates[this.name];
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {role: 'model', parts: [{text: 'resumed step2'}]},
+          });
+        }
+
+        protected async *runLiveImpl(): AsyncGenerator<Event, void, void> {}
+      }
+      const sub2 = new StateInspectingSubAgent({name: 'step2'});
+      const sub3 = new MockSubAgent({name: 'step3'}, [
+        createEvent({
+          author: 'step3',
+          content: {role: 'model', parts: [{text: 'three'}]},
+        }),
+      ]);
+      const sub1Spy = vi.spyOn(sub1, 'runAsync');
+
+      const seq = new SequentialAgent({
+        name: 'resumeSeq',
+        subAgents: [sub1, sub2, sub3],
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-seq-resume',
+        agent: seq,
+        session: createSession({id: 'sess-seq-resume', appName: 'seq-app'}),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+      ctx.setAgentState(seq.name, {
+        agentState: createSequentialAgentState({
+          currentSubAgent: 'step2',
+        }),
+      });
+      ctx.agentStates['step2'] = {preserved: 'child-value'};
+      ctx.agentStates['step3'] = {stale: 'should-clear'};
+
+      const events: Event[] = [];
+      for await (const event of seq.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(sub1Spy).not.toHaveBeenCalled();
+      expect(sub2.seenOwnState).toEqual({preserved: 'child-value'});
+      expect(ctx.agentStates['step3']).toBeUndefined();
+      expect(events).toHaveLength(4);
+      expect(events[0]?.author).toBe('step2');
+      expect(events[1]?.author).toBe('resumeSeq');
+      expect(events[1]?.actions.agentState).toEqual({currentSubAgent: 'step3'});
+      expect(events[2]?.author).toBe('step3');
+      expect(events[3]?.author).toBe('resumeSeq');
+      expect(events[3]?.actions.endOfAgent).toBe(true);
+    });
+
+    it('warns and restarts from index 0 when saved currentSubAgent is missing, and finishes when currentSubAgent is empty', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const sub1 = new MockSubAgent({name: 'step1'}, [
+          createEvent({
+            author: 'step1',
+            content: {role: 'model', parts: [{text: 'restarted'}]},
+          }),
+        ]);
+        const sub1Spy = vi.spyOn(sub1, 'runAsync');
+        const seq = new SequentialAgent({
+          name: 'missingChildSeq',
+          subAgents: [sub1],
+        });
+
+        const missingCtx = new InvocationContext({
+          invocationId: 'inv-seq-missing',
+          agent: seq,
+          session: createSession({id: 'sess-seq-missing', appName: 'seq-app'}),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        });
+        missingCtx.agentStates[seq.name] = {currentSubAgent: 'removedStep'};
+
+        const restartedEvents: Event[] = [];
+        for await (const event of seq.runAsync(missingCtx)) {
+          restartedEvents.push(event);
+        }
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Sub-agent removedStep was removed'),
+        );
+        expect(sub1Spy).toHaveBeenCalledTimes(1);
+        expect(restartedEvents.map((e) => e.author)).toEqual([
+          'step1',
+          'missingChildSeq',
+        ]);
+        expect(restartedEvents[1]?.actions.endOfAgent).toBe(true);
+
+        const finishedCtx = new InvocationContext({
+          invocationId: 'inv-seq-empty-current',
+          agent: seq,
+          session: createSession({
+            id: 'sess-seq-empty-current',
+            appName: 'seq-app',
+          }),
+          pluginManager: new PluginManager(),
+          resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        });
+        finishedCtx.setAgentState(seq.name, {
+          agentState: createSequentialAgentState({
+            currentSubAgent: '',
+          }),
+        });
+
+        const emptyEvents: Event[] = [];
+        for await (const event of seq.runAsync(finishedCtx)) {
+          emptyEvents.push(event);
+        }
+        expect(emptyEvents).toHaveLength(1);
+        expect(emptyEvents[0]?.author).toBe('missingChildSeq');
+        expect(emptyEvents[0]?.actions.endOfAgent).toBe(true);
+        expect(sub1Spy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('stays paused without advancing when a resumed child LlmAgent or ParallelAgent yields zero events', async () => {
+      class SingleTextLlm extends BaseLlm {
+        constructor(private readonly replyText: string) {
+          super({model: 'single-text-llm'});
+        }
+
+        override async *generateContentAsync(): AsyncGenerator<
+          LlmResponse,
+          void,
+          void
+        > {
+          yield {
+            content: {role: 'model', parts: [{text: this.replyText}]},
+          };
+        }
+
+        override async connect(): Promise<BaseLlmConnection> {
+          throw new Error('Live connection is not supported.');
+        }
+      }
+
+      // Case 1: Active child LlmAgent silently pauses on a pending-response LRO.
+      const step1 = new LlmAgent({
+        name: 'step1',
+        model: new SingleTextLlm('step1 finished'),
+      });
+      const step2 = new MockSubAgent({name: 'step2'}, [
+        createEvent({
+          author: 'step2',
+          content: {role: 'model', parts: [{text: 'step2 finished'}]},
+        }),
+      ]);
+      const step2Spy = vi.spyOn(step2, 'runAsync');
+      const seqWithLlm = new SequentialAgent({
+        name: 'seqSilentLlm',
+        subAgents: [step1, step2],
+      });
+      const llmSession = createSession({
+        id: 'sess-seq-silent-llm',
+        appName: 'seq-app',
+        events: [
+          createEvent({
+            invocationId: 'inv-seq-silent-llm',
+            author: 'step1',
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'lro-step1', name: 'asyncJob', args: {}}},
+              ],
+            },
+            longRunningToolIds: ['lro-step1'],
+          }),
+          createEvent({
+            invocationId: 'inv-seq-silent-llm',
+            author: 'step1',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'lro-step1',
+                    name: 'asyncJob',
+                    response: {status: 'pending'},
+                  },
+                },
+              ],
+            },
+          }),
+        ],
+      });
+      const llmCtx = new InvocationContext({
+        invocationId: 'inv-seq-silent-llm',
+        agent: seqWithLlm,
+        session: llmSession,
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+      llmCtx.setAgentState(seqWithLlm.name, {
+        agentState: createSequentialAgentState({currentSubAgent: 'step1'}),
+      });
+      llmCtx.agentStates[step1.name] = createBaseAgentState();
+
+      const pausedLlmEvents: Event[] = [];
+      for await (const event of seqWithLlm.runAsync(llmCtx)) {
+        llmSession.events.push(event);
+        pausedLlmEvents.push(event);
+      }
+
+      expect(pausedLlmEvents).toEqual([]);
+      expect(step2Spy).not.toHaveBeenCalled();
+      expect(llmCtx.agentStates[seqWithLlm.name]).toEqual({
+        currentSubAgent: 'step1',
+      });
+      expect(llmCtx.endOfAgents[seqWithLlm.name]).toBeFalsy();
+
+      llmSession.events.push(
+        createEvent({
+          invocationId: 'inv-seq-silent-llm',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'lro-step1',
+                  name: 'asyncJob',
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const resumedLlmEvents: Event[] = [];
+      for await (const event of seqWithLlm.runAsync(llmCtx)) {
+        llmSession.events.push(event);
+        resumedLlmEvents.push(event);
+      }
+
+      expect(step2Spy).toHaveBeenCalledTimes(1);
+      expect(resumedLlmEvents.map((e) => e.author)).toEqual([
+        'step1',
+        'step1',
+        'seqSilentLlm',
+        'step2',
+        'seqSilentLlm',
+      ]);
+      expect(resumedLlmEvents.at(-1)?.actions.endOfAgent).toBe(true);
+
+      // Case 2: Active child ParallelAgent silently pauses on a descendant branch.
+      const workerA = new LlmAgent({
+        name: 'workerA',
+        model: new SingleTextLlm('workerA finished'),
+      });
+      const workerB = new LlmAgent({
+        name: 'workerB',
+        model: new SingleTextLlm('workerB unused'),
+      });
+      const parStage = new ParallelAgent({
+        name: 'parStage',
+        subAgents: [workerA, workerB],
+      });
+      const afterPar = new MockSubAgent({name: 'afterPar'}, [
+        createEvent({
+          author: 'afterPar',
+          content: {role: 'model', parts: [{text: 'after parallel'}]},
+        }),
+      ]);
+      const afterParSpy = vi.spyOn(afterPar, 'runAsync');
+      const seqWithPar = new SequentialAgent({
+        name: 'seqSilentPar',
+        subAgents: [parStage, afterPar],
+      });
+      const parSession = createSession({
+        id: 'sess-seq-silent-par',
+        appName: 'seq-app',
+        events: [
+          createEvent({
+            invocationId: 'inv-seq-silent-par',
+            author: 'workerA',
+            branch: 'parStage.workerA',
+            content: {
+              role: 'model',
+              parts: [
+                {functionCall: {id: 'lro-par-1', name: 'asyncJob', args: {}}},
+              ],
+            },
+            longRunningToolIds: ['lro-par-1'],
+          }),
+          createEvent({
+            invocationId: 'inv-seq-silent-par',
+            author: 'workerB',
+            branch: 'parStage.workerB',
+            actions: createEventActions({endOfAgent: true}),
+          }),
+        ],
+      });
+      const parCtx = new InvocationContext({
+        invocationId: 'inv-seq-silent-par',
+        agent: seqWithPar,
+        session: parSession,
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: true}),
+      });
+      parCtx.setAgentState(seqWithPar.name, {
+        agentState: createSequentialAgentState({currentSubAgent: 'parStage'}),
+      });
+      parCtx.agentStates[parStage.name] = createBaseAgentState();
+      parCtx.agentStates[workerA.name] = createBaseAgentState();
+      parCtx.endOfAgents[workerB.name] = true;
+
+      const pausedParEvents: Event[] = [];
+      for await (const event of seqWithPar.runAsync(parCtx)) {
+        parSession.events.push(event);
+        pausedParEvents.push(event);
+      }
+
+      expect(pausedParEvents).toEqual([]);
+      expect(afterParSpy).not.toHaveBeenCalled();
+      expect(parCtx.endOfAgents[seqWithPar.name]).toBeFalsy();
+
+      parSession.events.push(
+        createEvent({
+          invocationId: 'inv-seq-silent-par',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'lro-par-1',
+                  name: 'asyncJob',
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        }),
+      );
+
+      const resumedParEvents: Event[] = [];
+      for await (const event of seqWithPar.runAsync(parCtx)) {
+        parSession.events.push(event);
+        resumedParEvents.push(event);
+      }
+
+      expect(afterParSpy).toHaveBeenCalledTimes(1);
+      expect(resumedParEvents.map((e) => e.author)).toEqual([
+        'workerA',
+        'workerA',
+        'parStage',
+        'seqSilentPar',
+        'afterPar',
+        'seqSilentPar',
+      ]);
+      expect(resumedParEvents.at(-1)?.actions.endOfAgent).toBe(true);
     });
   });
 });

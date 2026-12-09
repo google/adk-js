@@ -16,8 +16,11 @@ import {
   withoutInternalState,
 } from '@google/adk';
 import {runInNewContext} from 'node:vm';
-import {afterEach, describe, expect, it, vi} from 'vitest';
-import {isDangerousPrototypeKey} from '../../src/sessions/internal_state.js';
+import {afterEach, describe, expect, expectTypeOf, it, vi} from 'vitest';
+import {
+  isDangerousPrototypeKey,
+  isProtoStateKey,
+} from '../../src/sessions/internal_state.js';
 import {logger} from '../../src/utils/logger.js';
 
 function parseJson(raw: string): Record<string, unknown> {
@@ -82,6 +85,30 @@ describe('internal_state', () => {
       'app:user:__proto__',
     ])('returns false for %s', (key) => {
       expect(isDangerousPrototypeKey(key)).toBe(false);
+    });
+  });
+
+  describe('isProtoStateKey', () => {
+    it.each(['__proto__', 'app:__proto__', 'user:__proto__', 'temp:__proto__'])(
+      'returns true for %s',
+      (key) => {
+        expect(isProtoStateKey(key)).toBe(true);
+      },
+    );
+
+    it.each([
+      '',
+      'normalKey',
+      'app:normalKey',
+      'constructor',
+      'prototype',
+      'app:constructor',
+      'user:prototype',
+      'temp:constructor',
+      'other:__proto__',
+      'app:user:__proto__',
+    ])('returns false for %s', (key) => {
+      expect(isProtoStateKey(key)).toBe(false);
     });
   });
 
@@ -160,9 +187,10 @@ describe('internal_state', () => {
       expect(message).not.toContain('__adk_internal_k24');
     });
 
-    it('keeps own __proto__ safely without polluting Object.prototype', () => {
+    it('strips bare and scoped __proto__ keys alongside internal keys without mutating input or polluting Object.prototype', () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
       const input = parseJson(
-        '{"__proto__":{"polluted":true},"__adk_internal_x":1,"ok":2}',
+        '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true},"user:__proto__":{"polluted":true},"temp:__proto__":{"polluted":true},"__adk_internal_x":1,"ok":2}',
       );
 
       const cleaned = withoutInternalState(input);
@@ -172,11 +200,51 @@ describe('internal_state', () => {
         throw new Error('Expected withoutInternalState to return an object');
       }
       expect(Object.getPrototypeOf(cleaned)).toBeNull();
-      expect(Object.hasOwn(cleaned, '__proto__')).toBe(true);
-      expect(cleaned['__proto__']).toEqual({polluted: true});
-      expect(cleaned['ok']).toBe(2);
-      expect(Object.hasOwn(cleaned, '__adk_internal_x')).toBe(false);
+      expect(cleaned).toEqual({ok: 2});
+      for (const droppedKey of [
+        '__proto__',
+        'app:__proto__',
+        'user:__proto__',
+        'temp:__proto__',
+        '__adk_internal_x',
+      ]) {
+        expect(Object.hasOwn(cleaned, droppedKey)).toBe(false);
+        expect(Object.hasOwn(input, droppedKey)).toBe(true);
+      }
       expect('polluted' in {}).toBe(false);
+      expect(debugSpy).toHaveBeenCalledOnce();
+      const message = String(debugSpy.mock.calls[0]?.[0]);
+      for (const droppedKey of [
+        '__proto__',
+        'app:__proto__',
+        'user:__proto__',
+        'temp:__proto__',
+        '__adk_internal_x',
+      ]) {
+        expect(message).toContain(JSON.stringify(droppedKey));
+      }
+      expect(message).not.toContain('ok');
+    });
+
+    it('preserves bare and scoped constructor and prototype keys without logging', () => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const input: Record<string, unknown> = {
+        constructor: 'sessionCtor',
+        prototype: 'sessionProto',
+        'app:constructor': 'appCtor',
+        'user:prototype': 'userProto',
+        'temp:constructor': 'tempCtor',
+      };
+
+      const cleaned = withoutInternalState(input);
+
+      expect(cleaned).toBeDefined();
+      if (!cleaned) {
+        throw new Error('Expected withoutInternalState to return an object');
+      }
+      expect(Object.getPrototypeOf(cleaned)).toBeNull();
+      expect(cleaned).toEqual(input);
+      expect(debugSpy).not.toHaveBeenCalled();
     });
   });
 
@@ -735,6 +803,13 @@ describe('internal_state', () => {
           'state',
         ),
       ).toThrow(InputValidationError);
+    });
+
+    it('narrows unknown state values to Record<string, unknown> on success', () => {
+      const candidate: unknown = {theme: 'dark'};
+      assertCallerAllowedStateKeys(candidate, 'stateDelta');
+      expectTypeOf(candidate).toEqualTypeOf<Record<string, unknown>>();
+      expect(candidate['theme']).toBe('dark');
     });
   });
 });
