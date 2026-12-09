@@ -410,6 +410,40 @@ describe('oauth2_utils', () => {
       ).rejects.toThrow('SSRF protection');
       expect(fetch).not.toHaveBeenCalled();
     });
+
+    it.each(['https://service.local/token', 'https://intranet.internal/token'])(
+      'rejects .local and .internal token endpoint %j with SSRF protection',
+      async (endpoint) => {
+        await expect(
+          fetchOAuth2Tokens(endpoint, new URLSearchParams()),
+        ).rejects.toThrow('SSRF protection');
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows hostname-based HTTPS token fetch in non-Node browsers without Node DNS', async () => {
+      lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+      vi.mocked(fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({access_token: 'browser-acc'}),
+      } as Response);
+
+      const originalProcess = globalThis.process;
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', {env: {}});
+      let result;
+      try {
+        result = await fetchOAuth2Tokens(
+          'https://auth.example.com/token',
+          new URLSearchParams(),
+        );
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+      }
+
+      expect(result.accessToken).toBe('browser-acc');
+      expect(lookupMock).not.toHaveBeenCalled();
+    });
   });
 
   describe('parseAuthorizationCode', () => {

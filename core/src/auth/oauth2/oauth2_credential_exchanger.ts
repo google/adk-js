@@ -128,6 +128,7 @@ export async function exchangeClientCredentials({
   try {
     const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
       requireHttps: true,
+      allowUnresolvedInBrowser: true,
     });
 
     const body = createOAuth2TokenRequestBody({
@@ -222,6 +223,7 @@ export async function exchangeAuthorizationCode({
   try {
     const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
       requireHttps: true,
+      allowUnresolvedInBrowser: true,
     });
 
     const body = createOAuth2TokenRequestBody({

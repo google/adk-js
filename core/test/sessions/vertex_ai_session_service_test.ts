@@ -11,10 +11,8 @@ import {
   createCacheMetadata,
   createEvent,
   createSession,
-  InMemorySessionService,
   InputValidationError,
   isCompactedEvent,
-  isVertexAiSessionService,
   State,
   VertexAiSessionService,
 } from '@google/adk';
@@ -58,34 +56,6 @@ import {
   quoteFilterLiteral,
 } from '@google/adk/sessions/vertex_ai_session_service.js';
 import {logger} from '@google/adk/utils/logger.js';
-
-describe('isVertexAiSessionService', () => {
-  it('returns true for VertexAiSessionService instances and symbol-branded copies', () => {
-    const vertexService = new VertexAiSessionService({
-      projectId: 'test-project',
-      location: 'us-central1',
-    });
-    const crossCopy = {
-      [Symbol.for('google.adk.vertexAiSessionService')]: true,
-    };
-
-    expect(isVertexAiSessionService(vertexService)).toBe(true);
-    expect(isVertexAiSessionService(crossCopy)).toBe(true);
-  });
-
-  it('returns false for other session services, non-matching symbols, and non-objects', () => {
-    expect(isVertexAiSessionService(new InMemorySessionService())).toBe(false);
-    expect(
-      isVertexAiSessionService({
-        [Symbol.for('google.adk.vertexAiSessionService')]: false,
-      }),
-    ).toBe(false);
-    expect(isVertexAiSessionService({})).toBe(false);
-    expect(isVertexAiSessionService(null)).toBe(false);
-    expect(isVertexAiSessionService(undefined)).toBe(false);
-    expect(isVertexAiSessionService('vertexai')).toBe(false);
-  });
-});
 
 describe('isVertexAiConnectionString', () => {
   it('returns true for vertexai://', () => {
@@ -3390,7 +3360,16 @@ describe('VertexAiSessionService', () => {
       expect(mockClient.createInternal).not.toHaveBeenCalled();
     });
 
-    it.each(['../other', 'foo?bar', 'foo#bar', 'foo:bar', '..', '.', ''])(
+    it.each([
+      '../other',
+      'foo?bar',
+      'foo#bar',
+      'foo:bar',
+      '..',
+      '.',
+      '',
+      's'.repeat(257),
+    ])(
       'rejects invalid sessionId %j in getSession, deleteSession, and appendEvent without API calls or state mutation',
       async (badSessionId) => {
         const loggerSpy = vi
@@ -3548,7 +3527,16 @@ describe('VertexAiSessionService', () => {
       ).rejects.toThrow(InputValidationError);
     });
 
-    it.each(['../other', 'foo?bar', 'foo#bar', 'foo:bar', '..', '.', ''])(
+    it.each([
+      '../other',
+      'foo?bar',
+      'foo#bar',
+      'foo:bar',
+      '..',
+      '.',
+      '',
+      's'.repeat(257),
+    ])(
       'rejects invalid caller-supplied sessionId %j in createSession without calling createInternal',
       async (badSessionId) => {
         await expect(
@@ -3562,6 +3550,58 @@ describe('VertexAiSessionService', () => {
       },
     );
 
+    it('accepts 256-character sessionId across createSession, getSession, deleteSession, and appendEvent', async () => {
+      const longSessionId = 's'.repeat(256);
+      mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+        done: true,
+        response: {
+          name: `projects/p/locations/l/sessions/${longSessionId}`,
+          sessionState: {},
+        },
+      });
+      const created = await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(created.id).toBe(longSessionId);
+
+      const fetched = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(fetched?.id).toBe(longSessionId);
+
+      await service.deleteSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(mockClient.delete).toHaveBeenCalledWith({
+        name: `reasoningEngines/12345/sessions/${longSessionId}`,
+      });
+
+      const session = createSession({
+        id: longSessionId,
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-long-session',
+          author: 'user',
+        }),
+      });
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: `reasoningEngines/12345/sessions/${longSessionId}`,
+        }),
+      );
+    });
+
     it('rejects createSession LRO error, missing response name, and invalid response session id', async () => {
       mockClient.createInternal.mockResolvedValueOnce({
         name: 'operations/err-op',
@@ -3571,6 +3611,15 @@ describe('VertexAiSessionService', () => {
       await expect(
         service.createSession({appName: '12345', userId: 'testUser'}),
       ).rejects.toThrow('session quota exceeded');
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/err-op-json',
+        done: true,
+        error: {code: 7, reason: 'QUOTA_EXCEEDED'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow('{"code":7,"reason":"QUOTA_EXCEEDED"}');
 
       mockClient.createInternal.mockResolvedValueOnce({
         name: 'operations/missing-name',
@@ -3585,6 +3634,17 @@ describe('VertexAiSessionService', () => {
         name: 'operations/bad-response-name',
         done: true,
         response: {name: 'projects/p/locations/l/sessions/bad?x=1'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/too-long-response-name',
+        done: true,
+        response: {
+          name: `projects/p/locations/l/sessions/${'s'.repeat(257)}`,
+        },
       });
       await expect(
         service.createSession({appName: '12345', userId: 'testUser'}),

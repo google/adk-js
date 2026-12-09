@@ -2204,54 +2204,42 @@ describe('GoogleLlm', () => {
   });
 
   describe('supportedModels', () => {
-    it('defines regex patterns matching supported Gemini model names and Vertex endpoints', () => {
-      expect(Gemini.supportedModels).toEqual(
-        expect.arrayContaining([
-          /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
-          /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
-          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
-          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
-        ]),
+    const matchesSupportedModel = (model: string) =>
+      Gemini.supportedModels.some((pattern) =>
+        typeof pattern === 'string' ? pattern === model : pattern.test(model),
       );
 
-      const isSupported = (model: string) =>
-        Gemini.supportedModels.some((pattern) =>
-          typeof pattern === 'string' ? pattern === model : pattern.test(model),
-        );
-
-      expect(isSupported('gemini-1.5-flash')).toBe(true);
-      expect(isSupported('gemini-1.5-pro')).toBe(true);
-      expect(isSupported('model-optimizer-exp-04-09')).toBe(true);
-      expect(isSupported('custom-model-optimizer-foo')).toBe(false);
-      expect(LLMRegistry.resolve('model-optimizer-exp-04-09')).toBe(Gemini);
-      expect(isSupported('projects/p/locations/l/endpoints/e')).toBe(true);
-      expect(
-        isSupported(
-          'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
-        ),
-      ).toBe(true);
-      expect(isSupported('unsupported-model')).toBe(false);
-    });
-
-    it('accepts valid Gemini, model-optimizer, and Vertex model names and rejects traversal or delimiter injection across all supportedModels patterns', () => {
-      const matchesSupportedModel = (model: string) =>
-        Gemini.supportedModels.some((pattern) =>
-          typeof pattern === 'string' ? pattern === model : pattern.test(model),
-        );
-
+    it('matches Gemini, model-optimizer, dotted/domain-scoped Vertex projects, and @-pinned publisher models', () => {
       const validModels = [
         'gemini-1.5-flash',
+        'gemini-1.5-pro',
         'gemini-2.5-flash',
         'model-optimizer-exp-04-09',
+        'projects/p/locations/l/endpoints/e',
         'projects/my-project_1/locations/us-central1/endpoints/123456',
+        'projects/my.project/locations/us-central1/endpoints/123456',
+        'projects/google.com:my-proj/locations/us-central1/endpoints/123456',
+        'projects/my-sub.example.com:my-proj/locations/us-central1/endpoints/123456',
+        'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
         'projects/my-project_1/locations/us-central1/publishers/google/models/gemini-1.5-pro',
         'projects/my-project_1/locations/global/publishers/google/models/gemini-2.5-flash',
+        'projects/my.project/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/google.com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@v1.0',
+        'projects/google.com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash@001',
       ];
       for (const model of validModels) {
         expect(matchesSupportedModel(model)).toBe(true);
         expect(LLMRegistry.resolve(model)).toBe(Gemini);
       }
 
+      expect(matchesSupportedModel('custom-model-optimizer-foo')).toBe(false);
+      expect(matchesSupportedModel('unsupported-model')).toBe(false);
+      expect(() => LLMRegistry.resolve('unsupported-model')).toThrow();
+    });
+
+    it('rejects traversal, malformed @-pins, non-domain colons, and delimiter injection across all supportedModels patterns', () => {
       const invalidModels = [
         'prefix/gemini-2.5-flash',
         'gemini-2.5-flash/../../endpoints/123?q=1#frag:predict',
@@ -2268,19 +2256,41 @@ describe('GoogleLlm', () => {
         'prefix/projects/p/locations/l/endpoints/e',
         'projects/p/locations/l/endpoints/e/extra',
         'projects/../locations/l/endpoints/e',
+        'projects/p..q/locations/l/endpoints/e',
+        'projects/google..com:my-proj/locations/us-central1/endpoints/e',
+        'projects/-.-:p/locations/l/endpoints/e',
+        'projects/-example.com:my-proj/locations/us-central1/endpoints/e',
+        'projects/example-.com:my-proj/locations/us-central1/endpoints/e',
+        'projects/my-proj:action/locations/us-central1/endpoints/e',
+        'projects/C:evil/locations/us-central1/endpoints/e',
+        'projects/-bad/locations/us-central1/endpoints/e',
+        'projects/_bad/locations/us-central1/endpoints/e',
+        'projects/google.com:-bad/locations/us-central1/endpoints/e',
+        'projects/google.com:_bad/locations/us-central1/publishers/google/models/gemini-2.0-flash',
         'projects/p/locations/../endpoints/e',
         'projects/p/locations/l/endpoints/e?foo=1',
         'projects/p/locations/l/endpoints/e#frag',
+        'projects/p/locations/l/endpoints/e%20',
         'projects/p/locations/l/endpoints/e:predict',
+        'projects/p/locations/l/endpoints/e with space',
+        'projects/p/locations/l/endpoints/e\n',
+        'projects/p\\evil/locations/l/endpoints/e',
         'prefix/projects/p/locations/l/publishers/google/models/gemini-2.5-flash',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash/extra',
+        'projects/my-proj:action/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/google..com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/example.com-:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
         'projects/p/locations/../publishers/google/models/gemini-2.5-flash',
         'projects/p/locations/../publishers/google/models/gemini-2.5-flash?q=1',
         'projects/p/locations/l/publishers/google/models/gemini-1..5',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash.',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash?q=1',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash#frag',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash%20',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash:generateContent',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001..2',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001:predict',
       ];
       for (const model of invalidModels) {
         expect(matchesSupportedModel(model)).toBe(false);

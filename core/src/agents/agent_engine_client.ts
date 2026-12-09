@@ -15,6 +15,7 @@ import {
   isCloudMetadataHostname,
 } from '../utils/resource_name_validation.js';
 import {
+  isInternalDomainHostname,
   isIpAddress,
   isLocalhostHostname,
   isNonGlobalAddress,
@@ -48,7 +49,8 @@ function assertSafeApiEndpoint(value: unknown): string {
   const normalizedHost = stripTrailingDots(parsedHostname.toLowerCase());
   if (
     isLocalhostHostname(normalizedHost) ||
-    isCloudMetadataHostname(normalizedHost)
+    isCloudMetadataHostname(normalizedHost) ||
+    isInternalDomainHostname(normalizedHost)
   ) {
     throw new InputValidationError(
       `Invalid apiEndpoint: host '${normalizedHost}' is not allowed.`,

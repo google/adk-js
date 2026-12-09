@@ -31,7 +31,11 @@ import {
   type CacheMetadata,
 } from '../models/cache_metadata.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
-import {describeValueType, formatError} from '../utils/error_utils.js';
+import {
+  formatError,
+  formatOperationError,
+  formatUntrustedValueForError,
+} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   assertSafeGcpLocation,
@@ -65,56 +69,11 @@ import {createSession, Session} from './session.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
 const MAX_NUMERIC_REASONING_ENGINE_ID_LENGTH = 128;
-const MAX_APP_NAME_ERROR_PREVIEW_LENGTH = 64;
-const UNSAFE_ERROR_CHAR_PATTERN = /[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu;
+const MAX_SESSION_ID_LENGTH = 256;
 const NUMERIC_ID_RE = /^\d+$/;
 const GRPC_NOT_FOUND = 5;
 const HTTP_NOT_FOUND = 404;
 const HTTP_BAD_REQUEST = 400;
-
-function escapeCodePointForJson(ch: string): string {
-  let out = '';
-  for (let i = 0; i < ch.length; i++) {
-    out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
-  }
-  return out;
-}
-
-function safeDescribeValueType(value: unknown): string {
-  try {
-    return describeValueType(value);
-  } catch {
-    return 'object';
-  }
-}
-
-/**
- * Formats an untrusted `appName` into a truncated, control-character-escaped
- * preview safe for error messages without throwing on hostile objects.
- */
-function formatAppNameForError(value: unknown): string {
-  const raw =
-    typeof value === 'string' ? value : `<${safeDescribeValueType(value)}>`;
-  const truncated =
-    raw.length > MAX_APP_NAME_ERROR_PREVIEW_LENGTH
-      ? `${raw.slice(0, MAX_APP_NAME_ERROR_PREVIEW_LENGTH)}...`
-      : raw;
-  return JSON.stringify(truncated)
-    .slice(1, -1)
-    .replace(UNSAFE_ERROR_CHAR_PATTERN, escapeCodePointForJson);
-}
-
-function formatOperationError(error: Record<string, unknown>): string {
-  const formatted = formatError(error);
-  if (formatted !== '[object Object]' && formatted !== 'Unknown error') {
-    return formatted;
-  }
-  try {
-    return JSON.stringify(error);
-  } catch {
-    return formatted;
-  }
-}
 
 /**
  * `eventMetadata.customMetadata` key carrying the workflow fields of an
@@ -204,20 +163,6 @@ type EventsPage = {
 const VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.vertexAiSessionService',
 );
-
-/**
- * Type guard to check if an object is an instance of {@link VertexAiSessionService}.
- */
-export function isVertexAiSessionService(
-  obj: unknown,
-): obj is VertexAiSessionService {
-  return (
-    typeof obj === 'object' &&
-    obj !== null &&
-    VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL in obj &&
-    obj[VERTEX_AI_SESSION_SERVICE_SIGNATURE_SYMBOL] === true
-  );
-}
 
 /**
  * A session service implementation that integrates with Vertex AI Agent Engine Sessions.
@@ -312,7 +257,7 @@ export class VertexAiSessionService extends BaseSessionService {
       parsed = parseReasoningEngineResourceName(appName);
     } catch (err: unknown) {
       throw new InputValidationError(
-        `App name ${formatAppNameForError(appName)} is not valid. It should either be the full ReasoningEngine resource name, or the reasoning engine id.`,
+        `App name ${formatUntrustedValueForError(appName, {quoted: false})} is not valid. It should either be the full ReasoningEngine resource name, or the reasoning engine id.`,
         {cause: err},
       );
     }
@@ -355,7 +300,9 @@ export class VertexAiSessionService extends BaseSessionService {
     const reasoningEngineId = this.getReasoningEngineId(appName);
     const safeSessionId =
       sessionId !== undefined
-        ? assertSafeGcpResourceId(sessionId, 'sessionId')
+        ? assertSafeGcpResourceId(sessionId, 'sessionId', {
+            maxLength: MAX_SESSION_ID_LENGTH,
+          })
         : undefined;
     const cleanedState = withoutInternalState(state);
     const filteredState = cleanedState
@@ -421,6 +368,7 @@ export class VertexAiSessionService extends BaseSessionService {
     const id = assertSafeGcpResourceId(
       sessionName.split('/').pop(),
       'sessionId',
+      {maxLength: MAX_SESSION_ID_LENGTH},
     );
 
     return createSession({
@@ -442,7 +390,9 @@ export class VertexAiSessionService extends BaseSessionService {
     config,
   }: GetSessionRequest): Promise<Session | undefined> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId');
+    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId', {
+      maxLength: MAX_SESSION_ID_LENGTH,
+    });
     const sessionResourceName = `reasoningEngines/${reasoningEngineId}/sessions/${safeSessionId}`;
 
     try {
@@ -633,7 +583,9 @@ export class VertexAiSessionService extends BaseSessionService {
     sessionId,
   }: DeleteSessionRequest): Promise<void> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId');
+    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId', {
+      maxLength: MAX_SESSION_ID_LENGTH,
+    });
 
     // A session may only be deleted by the user it belongs to. getSession
     // already enforces this and throws when the stored session's userId does
@@ -671,7 +623,9 @@ export class VertexAiSessionService extends BaseSessionService {
     }
 
     const reasoningEngineId = this.getReasoningEngineId(session.appName);
-    const safeSessionId = assertSafeGcpResourceId(session.id, 'sessionId');
+    const safeSessionId = assertSafeGcpResourceId(session.id, 'sessionId', {
+      maxLength: MAX_SESSION_ID_LENGTH,
+    });
 
     this.applyTempState({session, event});
     event = trimTempDeltaState(event);
