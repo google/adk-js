@@ -17,6 +17,7 @@ import {InputValidationError} from '../errors/input_validation_error.js';
 import {isBrowser} from './env_aware_utils.js';
 import {
   isHttpUrl,
+  isInternalDomainHostname,
   isIpAddress,
   isLocalhostHostname,
   isNonGlobalAddress,
@@ -27,6 +28,7 @@ import {
 
 const DEFAULT_MAX_URL_SEGMENT_LENGTH = 256;
 const DEFAULT_MAX_GCP_RESOURCE_ID_LENGTH = 128;
+const MAX_GCP_PROJECT_ID_LENGTH = 128;
 const MAX_RESOURCE_NAME_LENGTH = 256;
 const MAX_GCP_RESOURCE_PATH_LENGTH = 2048;
 /** Maximum allowed hostname length per RFC 1035. */
@@ -36,6 +38,15 @@ const USER_NAMESPACE_PREFIX = 'user:';
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 const WHITESPACE_RE = /\s/;
 const GCP_PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const GCP_DOMAIN_LABEL_PATTERN = '[A-Za-z0-9]+(?:-+[A-Za-z0-9]+)*';
+/**
+ * Regex source for a legacy GCP domain prefix (`example.com`) composed of two
+ * or more dot-separated, alphanumeric-bounded labels.
+ */
+export const GCP_DOMAIN_PREFIX_PATTERN = `${GCP_DOMAIN_LABEL_PATTERN}(?:\\.${GCP_DOMAIN_LABEL_PATTERN})+`;
+const GCP_DOMAIN_SCOPED_PROJECT_ID_RE = new RegExp(
+  `^${GCP_DOMAIN_PREFIX_PATTERN}:[A-Za-z0-9][A-Za-z0-9._-]*$`,
+);
 const GCP_LOCATION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const GCP_RESOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const GCP_RESOURCE_ID_ALLOW_DOT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -137,6 +148,11 @@ export interface AssertSafeOutboundUrlOptions {
    * brackets and trailing dots stripped). SSRF checks still apply.
    */
   allowedHosts?: ReadonlySet<string>;
+  /**
+   * Whether to allow non-IP hostnames without DNS resolution when running in
+   * a non-Node browser runtime. Defaults to `false`.
+   */
+  allowUnresolvedInBrowser?: boolean;
 }
 
 /** Returns whether `value` contains any ASCII control character (`0x00-0x1f`, `0x7f`). */
@@ -322,8 +338,19 @@ export function assertSafeUrlSegment(
   return value;
 }
 
+function isSafeGcpProjectId(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= MAX_GCP_PROJECT_ID_LENGTH &&
+    !value.includes('..') &&
+    (GCP_PROJECT_ID_RE.test(value) ||
+      GCP_DOMAIN_SCOPED_PROJECT_ID_RE.test(value))
+  );
+}
+
 /**
- * Validates a Google Cloud project ID or numeric project number.
+ * Validates a Google Cloud project ID, legacy domain-scoped project ID, or
+ * numeric project number.
  *
  * @throws {InputValidationError} If `value` is not a valid GCP project ID.
  */
@@ -334,13 +361,9 @@ export function assertSafeGcpProjectId(
   if (typeof value !== 'string' || value.length === 0) {
     throw new InputValidationError(`${label} must be a non-empty string.`);
   }
-  if (
-    value.includes('..') ||
-    value.includes(':') ||
-    !GCP_PROJECT_ID_RE.test(value)
-  ) {
+  if (!isSafeGcpProjectId(value)) {
     throw new InputValidationError(
-      `Invalid ${label}: must be 1 to 128 characters matching ${GCP_PROJECT_ID_RE.source} without '..' or ':'.`,
+      `Invalid ${label}: must be 1 to ${MAX_GCP_PROJECT_ID_LENGTH} characters matching ${GCP_PROJECT_ID_RE.source} or a domain-scoped project ID without '..'.`,
     );
   }
   return value;
@@ -536,6 +559,13 @@ export function buildGcpResourceName(
  * Validates a relative Google Cloud resource path for length, strict segment
  * characters, traversal, injection, and disallowed delimiter characters.
  *
+ * When the path starts with `projects/`, the second segment may use a legacy
+ * domain-scoped project ID (`{domain}:{project}`, e.g.
+ * `projects/google.com:my-proj`). In two-segment `projects/<segment>` paths,
+ * any `<segment>` matching a valid domain-scoped project ID (such as
+ * `projects/my.proj:cancel`) is accepted as a project ID before trailing-action
+ * parsing, even when `allowedTrailingAction` is `false`.
+ *
  * @throws {InputValidationError} If `path` fails validation.
  */
 export function validateGcpResourcePath(
@@ -583,6 +613,13 @@ export function validateGcpResourcePath(
     }
     const colonIndex = segment.indexOf(':');
     if (colonIndex !== -1) {
+      if (
+        i === 1 &&
+        segments[0] === 'projects' &&
+        isSafeGcpProjectId(segment)
+      ) {
+        continue;
+      }
       if (i !== segments.length - 1 || !allowTrailingAction) {
         throw new InputValidationError("Resource path must not contain ':'.");
       }
@@ -795,18 +832,21 @@ export function buildGcsArtifactKey(params: BuildGcsArtifactKeyParams): string {
 /**
  * Validates that an outbound URL uses an allowed HTTP(S) scheme, has no
  * embedded credentials or backslash in its authority, satisfies any
- * `allowedHosts` restriction, and resolves exclusively to globally routable
- * IP addresses.
+ * `allowedHosts` restriction, does not target blocked internal or metadata
+ * hostnames, and resolves exclusively to globally routable IP addresses.
  *
- * This check performs pre-flight DNS resolution in Node.js and is not a
- * sandbox. Browsers cannot resolve hostnames via `node:dns/promises`, so in
- * browser environments hostname checks are limited to lexical validation,
- * `allowedHosts`, blocked hostnames, and IP literals. Because `fetch()`
- * resolves DNS again at connect time, callers remain exposed to DNS-rebinding
- * TOCTOU unless they pin the resolved IP on the transport. Callers must also
- * pass `redirect: 'error'` or `redirect: 'manual'` and re-validate each
- * redirect target so a validated host cannot redirect to a private or metadata
- * address.
+ * This check performs pre-flight DNS resolution in Node.js (including Node SSR
+ * and jsdom environments where `window` is defined alongside
+ * `process.versions.node`) and is not a sandbox. True non-Node browsers cannot
+ * resolve hostnames via `node:dns/promises`, so when
+ * `allowUnresolvedInBrowser` is `true` in a non-Node browser runtime, non-IP
+ * hostname checks are limited to lexical validation, `allowedHosts`, blocked
+ * hostnames (`localhost`, cloud metadata, `*.local`, `*.internal`), and IP
+ * literals. Because `fetch()` resolves DNS again at connect time, callers
+ * remain exposed to DNS-rebinding TOCTOU unless they pin the resolved IP on
+ * the transport. Callers must also pass `redirect: 'error'` or
+ * `redirect: 'manual'` and re-validate each redirect target so a validated
+ * host cannot redirect to a private or metadata address.
  *
  * @throws {InputValidationError} If the URL is malformed, carries embedded
  *     credentials, uses a disallowed scheme or host, or resolves to a
@@ -871,7 +911,11 @@ export async function assertSafeOutboundUrl(
     );
   }
 
-  if (isLocalhostHostname(host) || isCloudMetadataHostname(host)) {
+  if (
+    isLocalhostHostname(host) ||
+    isCloudMetadataHostname(host) ||
+    isInternalDomainHostname(host)
+  ) {
     throw new InputValidationError(`Blocked outbound URL host '${host}'.`);
   }
 
@@ -881,7 +925,14 @@ export async function assertSafeOutboundUrl(
     );
   }
 
-  if (isBrowser() && !isIpAddress(rawHost)) {
+  if (
+    options?.allowUnresolvedInBrowser &&
+    isBrowser() &&
+    (typeof process === 'undefined' ||
+      process === null ||
+      typeof process.versions?.node !== 'string') &&
+    !isIpAddress(host)
+  ) {
     return url;
   }
 

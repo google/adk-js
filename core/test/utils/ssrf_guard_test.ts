@@ -9,6 +9,7 @@ import {describe, expect, it} from 'vitest';
 import {stripTrailingDots as reexportedStripTrailingDots} from '../../src/utils/resource_name_validation.js';
 import {
   isHttpUrl,
+  isInternalDomainHostname,
   isIpAddress,
   isLinkLocalAddress,
   isLocalhostHostname,
@@ -202,9 +203,31 @@ describe('isLocalhostHostname', () => {
     ['example.com', false],
     ['notlocalhost', false],
     ['localhost.example.com', false],
+    ['service.local', false],
+    ['instance.internal', false],
+    ['metadata.google.internal', false],
     [`a${'.'.repeat(60000)}`, false],
   ])('classifies %s as localhost: %s', (hostname, expected) => {
     expect(isLocalhostHostname(hostname)).toBe(expected);
+  });
+});
+
+describe('isInternalDomainHostname', () => {
+  it.each([
+    ['service.local', true],
+    ['SUB.LOCAL.', true],
+    ['instance.internal', true],
+    ['metadata.google.internal', true],
+    ['metadata.google.internal...', true],
+    ['example.com', false],
+    ['local.example.com', false],
+    ['internal.example.com', false],
+    ['notlocal', false],
+    ['notinternal', false],
+    ['local', false],
+    ['internal', false],
+  ])('classifies %s as internal domain: %s', (hostname, expected) => {
+    expect(isInternalDomainHostname(hostname)).toBe(expected);
   });
 });
 

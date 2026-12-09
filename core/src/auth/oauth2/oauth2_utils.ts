@@ -136,6 +136,7 @@ export async function fetchOAuth2Tokens(
   try {
     validatedEndpoint = await assertSafeOutboundUrl(endpoint, {
       requireHttps: true,
+      allowUnresolvedInBrowser: true,
     });
   } catch (error: unknown) {
     if (error instanceof InputValidationError) {

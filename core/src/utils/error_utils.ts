@@ -23,6 +23,17 @@ const TRUNCATION_MARKER = '... [truncated]';
 /** Returned by {@link formatError} when the input carries no usable message. */
 const UNKNOWN_ERROR = 'Unknown error';
 
+const DEFAULT_UNTRUSTED_VALUE_PREVIEW_LENGTH = 64;
+const UNSAFE_ERROR_CHAR_PATTERN = /[\u007f-\u009f\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/** Options for {@link formatUntrustedValueForError}. */
+export interface FormatUntrustedValueOptions {
+  /** Maximum characters kept before appending `'...'`. Defaults to `64`. */
+  maxLength?: number;
+  /** Whether to keep surrounding JSON double quotes. Defaults to `true`. */
+  quoted?: boolean;
+}
+
 /** Lowest and highest values treated as an HTTP status code. */
 const MIN_HTTP_STATUS = 100;
 const MAX_HTTP_STATUS = 599;
@@ -220,4 +231,83 @@ export function describeValueType(value: unknown): string {
     );
   }
   return typeof value;
+}
+
+function escapeCodePointForJson(ch: string): string {
+  let out = '';
+  for (let i = 0; i < ch.length; i++) {
+    out += `\\u${ch.charCodeAt(i).toString(16).padStart(4, '0')}`;
+  }
+  return out;
+}
+
+function safeDescribeValueType(value: unknown): string {
+  try {
+    const typeName = describeValueType(value);
+    return typeof typeName === 'string' && typeName.length > 0
+      ? typeName
+      : 'object';
+  } catch {
+    return 'object';
+  }
+}
+
+/**
+ * Formats an untrusted value into a truncated, control-character-escaped
+ * preview safe for error messages without throwing on symbols, BigInt,
+ * circular objects, null-prototype objects, or throwing getters.
+ *
+ * @throws {RangeError} If `options.maxLength` is not a positive integer.
+ */
+export function formatUntrustedValueForError(
+  value: unknown,
+  options?: FormatUntrustedValueOptions,
+): string {
+  const maxLength =
+    options?.maxLength ?? DEFAULT_UNTRUSTED_VALUE_PREVIEW_LENGTH;
+  if (
+    typeof maxLength !== 'number' ||
+    !Number.isInteger(maxLength) ||
+    maxLength <= 0
+  ) {
+    throw new RangeError('maxLength must be a positive integer.');
+  }
+
+  const raw =
+    typeof value === 'string' ? value : `<${safeDescribeValueType(value)}>`;
+  const truncated =
+    raw.length > maxLength ? `${raw.slice(0, maxLength)}...` : raw;
+  const jsonEncoded = JSON.stringify(truncated);
+  const preview =
+    options?.quoted === false ? jsonEncoded.slice(1, -1) : jsonEncoded;
+  return preview.replace(UNSAFE_ERROR_CHAR_PATTERN, escapeCodePointForJson);
+}
+
+/**
+ * Formats an operation error payload for error messages, falling back to
+ * truncated JSON serialization when {@link formatError} returns a generic
+ * placeholder (`'[object Object]'` or `'Unknown error'`).
+ */
+export function formatOperationError(error: unknown): string {
+  let formatted: string;
+  try {
+    formatted = formatError(error);
+  } catch {
+    formatted = UNKNOWN_ERROR;
+  }
+  if (
+    (formatted !== '[object Object]' && formatted !== UNKNOWN_ERROR) ||
+    asRecord(error) === undefined
+  ) {
+    return formatted;
+  }
+  try {
+    const serialized = JSON.stringify(error);
+    if (serialized && serialized !== '{}' && serialized !== '[]') {
+      return truncateBody(serialized);
+    }
+  } catch {
+    // Keep `formatted` when JSON serialization fails (cycles or throwing getters).
+  }
+  return formatted;
 }
