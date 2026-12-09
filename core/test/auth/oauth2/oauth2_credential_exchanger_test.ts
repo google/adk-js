@@ -760,6 +760,8 @@ describe('OAuth2CredentialExchanger', () => {
       'http://169.254.169.254/computeMetadata/v1/',
       'https://localhost/token',
       'http://localhost/token',
+      'https://service.local/token',
+      'https://intranet.internal/token',
       'https://10.0.0.1/token',
       'https://127.0.0.1/token',
     ];
@@ -876,8 +878,7 @@ describe('OAuth2CredentialExchanger', () => {
       expect(oauth2Utils.fetchOAuth2Tokens).not.toHaveBeenCalled();
     });
 
-    it('allows hostname-based HTTPS token exchange in browser environments without Node DNS', async () => {
-      vi.stubGlobal('window', {});
+    it('allows hostname-based HTTPS token exchange in non-Node browsers without Node DNS', async () => {
       lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
       vi.mocked(oauth2Utils.getTokenEndpoint).mockReturnValue(
         'https://auth.example.com/token',
@@ -886,15 +887,34 @@ describe('OAuth2CredentialExchanger', () => {
         accessToken: 'browser-token',
       });
 
-      const result = await exchangeClientCredentials({
-        authCredential: {
-          oauth2: {clientId: 'id', clientSecret: 'secret'},
-        } as AuthCredential,
-        authScheme: {} as AuthScheme,
-      });
+      const originalProcess = globalThis.process;
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', {env: {}});
+      let clientResult;
+      let authCodeResult;
+      try {
+        clientResult = await exchangeClientCredentials({
+          authCredential: {
+            oauth2: {clientId: 'id', clientSecret: 'secret'},
+          } as AuthCredential,
+          authScheme: {} as AuthScheme,
+        });
+        authCodeResult = await exchangeAuthorizationCode({
+          authCredential: {
+            oauth2: {clientId: 'id', clientSecret: 'secret', authCode: 'code'},
+          } as AuthCredential,
+          authScheme: {} as AuthScheme,
+        });
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+      }
 
-      expect(result.wasExchanged).toBe(true);
-      expect(result.credential.oauth2?.accessToken).toBe('browser-token');
+      expect(clientResult.wasExchanged).toBe(true);
+      expect(clientResult.credential.oauth2?.accessToken).toBe('browser-token');
+      expect(authCodeResult.wasExchanged).toBe(true);
+      expect(authCodeResult.credential.oauth2?.accessToken).toBe(
+        'browser-token',
+      );
       expect(lookupMock).not.toHaveBeenCalled();
     });
   });

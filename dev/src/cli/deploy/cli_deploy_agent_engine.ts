@@ -483,14 +483,6 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
   if (a2aAuthTokenEntry && a2aAuthTokenEntry.value !== '') {
     assertValidDeployAuthToken(a2aAuthTokenEntry.value, A2A_AUTH_TOKEN_ENV_VAR);
   }
-
-  const hasConfiguredAuthToken =
-    authTokenEntry !== undefined && authTokenEntry.value !== '';
-  if (hasConfiguredAuthToken && options.allowUnauthenticated === true) {
-    throw new Error(
-      `Cannot combine --allow_unauthenticated_api with ${AUTH_TOKEN_ENV_VAR}.`,
-    );
-  }
   const validatedTempFolder =
     options.tempFolder !== undefined
       ? await assertSafeTempFolder({
@@ -541,8 +533,6 @@ export async function deployToAgentEngine(options: DeployToAgentEngineOptions) {
       a2a: options.a2a,
       agentFileLoadOptions: options.agentFileLoadOptions,
       adkVersion: options.adkVersion,
-      allowUnauthenticated:
-        !hasConfiguredAuthToken && (options.allowUnauthenticated ?? true),
       enableDevRoutes: options.enableDevRoutes,
     });
 

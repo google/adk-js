@@ -82,21 +82,6 @@ const LOG_LEVEL_MAP: Record<string, LogLevel> = {
   'critical': LogLevel.ERROR,
 };
 
-const UNSUPPORTED_AGENT_ENGINE_AUTH_FLAGS = new Set([
-  '--auth-token',
-  '--auth_token',
-  '--a2a-auth-token',
-  '--a2a_auth_token',
-  '--auth-token-secret',
-  '--auth_token_secret',
-  '--auth-token-secret-name',
-  '--auth_token_secret_name',
-  '--allow-unauthenticated-api',
-  '--allow_unauthenticated_api',
-  '--no-allow-unauthenticated-api',
-  '--no-allow_unauthenticated_api',
-]);
-
 function resolveLogLevelName(
   options: {verbose?: boolean | string; log_level?: string},
   command?: Command,
@@ -574,7 +559,6 @@ interface ServerCommandOptions {
   a2a?: string | boolean;
   a2a_auth_token?: string;
   auth_token?: string;
-  allow_unauthenticated_api?: string | boolean;
   enable_dev_routes?: string | boolean;
   reload_agents?: string | boolean;
   extra_plugins?: string[];
@@ -583,6 +567,33 @@ interface ServerCommandOptions {
 interface WebCommandOptions extends ServerCommandOptions {
   logo_text?: string;
   logo_image_url?: string;
+}
+
+interface AgentEngineCommandOptions {
+  project?: string;
+  region?: string;
+  display_name?: string;
+  description?: string;
+  repository?: string;
+  staging_bucket?: string;
+  temp_folder?: string;
+  adk_version?: string;
+  with_ui?: string | boolean;
+  allow_origins?: string;
+  verbose?: boolean | string;
+  log_level?: string;
+  session_service_uri?: string;
+  artifact_service_uri?: string;
+  memory_service_uri?: string;
+  otel_to_cloud?: string | boolean;
+  compile?: boolean;
+  bundle?: boolean;
+  file_type?: string;
+  a2a?: string | boolean;
+  agent_engine_id?: string;
+  min_instances?: number;
+  max_instances?: number;
+  agent_engine_config_file?: string;
 }
 
 /**
@@ -602,157 +613,81 @@ function getAllowedHosts(option?: string): string[] | undefined {
   return hosts.length > 0 ? hosts : undefined;
 }
 
-interface CommandWithRawArgs extends Command {
-  rawArgs?: readonly string[];
-}
-
-function getRootRawArgs(command: Command): readonly string[] {
-  let current: Command = command;
-  while (current.parent) {
-    current = current.parent;
-  }
-  const rootWithRawArgs: CommandWithRawArgs = current;
-  return Array.isArray(rootWithRawArgs.rawArgs) ? rootWithRawArgs.rawArgs : [];
-}
-
-function consumesNextToken(
-  command: Command,
-  token: string,
-  nextToken: string | undefined,
-): boolean {
-  if (!token.startsWith('-') || token.length <= 1 || token.includes('=')) {
-    return false;
-  }
-  let matched: Option | undefined;
-  if (token.startsWith('--') || token.length === 2) {
-    matched = command.options.find(
-      (opt) => opt.long === token || opt.short === token,
-    );
-  } else {
-    for (let idx = 1; idx < token.length; idx++) {
-      const candidate = command.options.find(
-        (opt) => opt.short === `-${token[idx]}`,
-      );
-      if (!candidate) {
-        return false;
-      }
-      if (candidate.required || candidate.optional) {
-        if (idx < token.length - 1) {
-          return false;
-        }
-        matched = candidate;
-        break;
-      }
-    }
-  }
-  if (!matched) {
-    return false;
-  }
-  if (matched.required) {
-    return true;
-  }
-  return Boolean(
-    matched.optional &&
-    nextToken !== undefined &&
-    (!nextToken.startsWith('-') || nextToken.length === 1),
-  );
-}
-
-function parseStrictOptionalNumber(value: unknown): number | undefined {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (typeof value !== 'string') {
-    return Number.NaN;
-  }
+function parseNonNegativeInteger(value: string): number {
   const trimmed = value.trim();
-  return /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new InvalidArgumentError(
+      `Expected a non-negative integer, got '${value}'.`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new InvalidArgumentError(
+      `Integer value '${value}' exceeds safe integer range.`,
+    );
+  }
+  return parsed;
 }
 
-function findSeparatorIndexInCommandRawArgs(
-  command: Command,
-  rawArgs: readonly string[],
-): number | undefined {
-  if (rawArgs.length === 0) {
-    return undefined;
-  }
-  const cmdNames = new Set([command.name(), ...command.aliases()]);
-  const deployIdx = rawArgs.indexOf('deploy');
-  const cmdStartIndex = rawArgs.findIndex(
-    (arg, idx) => idx > deployIdx && cmdNames.has(arg),
+function redactUnknownOptionValue(message: string): string {
+  return message.replace(
+    /^(error: unknown option ')(--[^'=\r\n\0]+)=[\s\S]*('(?:\n\(Did you mean [^\n]+\))?\r?\n?)$/,
+    '$1$2=<value>$3',
   );
-  if (cmdStartIndex === -1) {
-    return undefined;
-  }
-  for (let i = cmdStartIndex + 1; i < rawArgs.length; i++) {
-    const arg = rawArgs[i];
+}
+
+function findLiteralSeparatorIndex(
+  command: Command,
+  argv: readonly string[],
+): number {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
     if (arg === '--') {
       return i;
     }
-    if (consumesNextToken(command, arg, rawArgs[i + 1])) {
+    if (!arg.startsWith('-') || arg.length <= 1 || arg.includes('=')) {
+      continue;
+    }
+    let matched: Option | undefined;
+    if (arg.startsWith('--') || arg.length === 2) {
+      matched = command.options.find(
+        (opt) => opt.long === arg || opt.short === arg,
+      );
+    } else {
+      for (let idx = 1; idx < arg.length; idx++) {
+        const candidate = command.options.find(
+          (opt) => opt.short === `-${arg[idx]}`,
+        );
+        if (!candidate) {
+          break;
+        }
+        if (candidate.required || candidate.optional) {
+          if (idx === arg.length - 1) {
+            matched = candidate;
+          }
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      continue;
+    }
+    if (matched.required) {
+      i++;
+      continue;
+    }
+    const nextArg = argv[i + 1];
+    if (
+      matched.optional &&
+      nextArg !== undefined &&
+      (!nextArg.startsWith('-') ||
+        nextArg.length === 1 ||
+        /^-\d+$/.test(nextArg))
+    ) {
       i++;
     }
   }
   return -1;
-}
-
-function resolveCloudRunCommandArgs(command: Command): {
-  agentPath: string;
-  extraGcloudArgs: string[];
-} {
-  const rawArgs = getRootRawArgs(command);
-  const rawSepIndex = findSeparatorIndexInCommandRawArgs(command, rawArgs);
-  let beforeSep: string[];
-  let afterSep: string[];
-
-  if (rawSepIndex !== undefined) {
-    if (rawSepIndex !== -1) {
-      const afterCount = rawArgs.length - rawSepIndex - 1;
-      const splitIndex = Math.max(0, command.args.length - afterCount);
-      const beforeEnd =
-        splitIndex > 0 && command.args[splitIndex - 1] === '--'
-          ? splitIndex - 1
-          : splitIndex;
-      beforeSep = command.args.slice(0, beforeEnd);
-      afterSep = command.args.slice(splitIndex);
-    } else {
-      beforeSep = [...command.args];
-      afterSep = [];
-    }
-  } else {
-    const cmdSepIndex = command.args.indexOf('--');
-    if (cmdSepIndex !== -1) {
-      beforeSep = command.args.slice(0, cmdSepIndex);
-      afterSep = command.args.slice(cmdSepIndex + 1);
-    } else {
-      beforeSep = [...command.args];
-      afterSep = [];
-    }
-  }
-
-  const positionalArgs: string[] = [];
-  const beforeFlags: string[] = [];
-  for (const arg of beforeSep) {
-    if (arg.startsWith('-')) {
-      beforeFlags.push(arg);
-    } else {
-      positionalArgs.push(arg);
-    }
-  }
-
-  if (positionalArgs.length > 1) {
-    throw new InputValidationError(
-      'Unexpected positional arguments before "--". Provide at most one [agents_dir] and pass extra gcloud flag values with "=" or after "--".',
-    );
-  }
-
-  return {
-    agentPath:
-      positionalArgs.length === 1
-        ? getAbsolutePath(positionalArgs[0])
-        : process.cwd(),
-    extraGcloudArgs: [...beforeFlags, ...afterSep],
-  };
 }
 
 const AGENT_DIR_ARGUMENT = new Argument(
@@ -863,10 +798,6 @@ const AUTH_TOKEN_OPTION = new Option(
   '--auth-token, --auth_token <string>',
   'Optional. Shared bearer token used to authenticate incoming HTTP API requests (and A2A requests when --a2a_auth_token is unset). Callers must send "Authorization: Bearer <token>". Can also be set via the ADK_AUTH_TOKEN environment variable. Note: the bundled dev UI does not send bearer tokens, so adk web --auth_token is meant for API clients only.',
 );
-const ALLOW_UNAUTHENTICATED_API_OPTION = new Option(
-  '--allow-unauthenticated-api, --allow_unauthenticated_api',
-  'Optional. Explicit escape hatch allowing the server to bind to a non-loopback host without authentication configured. Default: false',
-).default(false);
 const ENABLE_DEV_ROUTES_OPTION = new Option(
   '--enable-dev-routes, --enable_dev_routes',
   'Optional. Expose development, debug trace, graph, and evaluation routes on the API server. Default: false',
@@ -916,7 +847,7 @@ export const REGION_AGENT_ENGINE_DEPLOY_OPTION = new Option(
 );
 export const ADK_VERSION_OPTION = new Option(
   '--adk-version, --adk_version [string]',
-  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image. Must support the server flags emitted by this CLI (such as --allow_unauthenticated_api, injected by default on agent_engine without ADK_AUTH_TOKEN).',
+  'Optional. Version or dist-tag of @google/adk-devtools to install in the deployed image. Must support the server flags emitted by this CLI.',
 ).default(version, `${version}, this CLI's version`);
 export const WITH_UI_OPTION = new Option(
   '--with-ui, --with_ui [boolean]',
@@ -943,13 +874,13 @@ export const AGENT_ENGINE_ID_OPTION = new Option(
   'Optional. ID of the Agent Engine instance to update if it exists (default: undefined, which means a new instance will be created). If project and region are set, this should be the resource ID or the full resource name (projects/.../locations/.../reasoningEngines/...).',
 );
 export const MIN_INSTANCES_OPTION = new Option(
-  '--min-instances, --min_instances [number]',
+  '--min-instances, --min_instances <number>',
   'Optional. The minimum number of application instances that will be kept running at all times. Default: 1.',
-);
+).argParser(parseNonNegativeInteger);
 export const MAX_INSTANCES_OPTION = new Option(
-  '--max-instances, --max_instances [number]',
+  '--max-instances, --max_instances <number>',
   'Optional. The maximum number of application instances that can be launched to handle increased traffic. Default: 10.',
-);
+).argParser(parseNonNegativeInteger);
 export const AGENT_ENGINE_CONFIG_FILE_OPTION = new Option(
   '--agent-engine-config-file, --agent_engine_config_file <string>',
   'Optional. The filepath to the `.agent_engine_config.json` file to use. The values in this file will be overridden by the values set by other flags. (default: the `.agent_engine_config.json` file in the `agent` directory, if any.)',
@@ -971,6 +902,11 @@ export function createProgram(): Command {
   // created, so it has to be set before the commands below are registered.
   program.showHelpAfterError();
   program.enablePositionalOptions();
+  program.configureOutput({
+    outputError: (str, write) => {
+      write(redactUnknownOptionValue(str));
+    },
+  });
 
   program
     .addOption(new Option('-v, --version', 'Get ADK CLI version'))
@@ -998,7 +934,6 @@ export function createProgram(): Command {
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
     .addOption(AUTH_TOKEN_OPTION)
-    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .addOption(EXTRA_PLUGINS_OPTION)
     .action(
@@ -1037,7 +972,6 @@ export function createProgram(): Command {
             a2a: getBoolean(options.a2a),
             a2aAuthToken: options.a2a_auth_token,
             authToken: options.auth_token,
-            allowUnauthenticated: getBoolean(options.allow_unauthenticated_api),
             reloadAgents: getBoolean(options.reload_agents),
             ...(options.extra_plugins !== undefined
               ? {extraPlugins: options.extra_plugins}
@@ -1078,7 +1012,6 @@ export function createProgram(): Command {
     .addOption(A2A_OPTION)
     .addOption(A2A_AUTH_TOKEN_OPTION)
     .addOption(AUTH_TOKEN_OPTION)
-    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .addOption(ENABLE_DEV_ROUTES_OPTION)
     .addOption(RELOAD_AGENTS_OPTION)
     .addOption(EXTRA_PLUGINS_OPTION)
@@ -1118,7 +1051,6 @@ export function createProgram(): Command {
             a2a: getBoolean(options.a2a),
             a2aAuthToken: options.a2a_auth_token,
             authToken: options.auth_token,
-            allowUnauthenticated: getBoolean(options.allow_unauthenticated_api),
             enableDevRoutes: getBoolean(options.enable_dev_routes),
             reloadAgents: getBoolean(options.reload_agents),
             ...(options.extra_plugins !== undefined
@@ -1404,11 +1336,7 @@ export function createProgram(): Command {
       },
     );
 
-  const DEPLOY_COMMAND = program
-    .command('deploy')
-    .description('Deploy agent')
-    .allowUnknownOption()
-    .allowExcessArguments();
+  const DEPLOY_COMMAND = program.command('deploy').description('Deploy agent');
 
   const deployCloudRunCommand = DEPLOY_COMMAND.command('cloud_run')
     .alias('cloud-run')
@@ -1416,7 +1344,6 @@ export function createProgram(): Command {
       'Deploys an agent to Google Cloud Run. Pass extra gcloud arguments after "--".',
     )
     .addArgument(AGENT_DIR_ARGUMENT)
-    .allowUnknownOption()
     .allowExcessArguments()
     .addOption(PORT_OPTION)
     .addOption(PROJECT_DEPLOY_OPTION)
@@ -1440,6 +1367,19 @@ export function createProgram(): Command {
     .addOption(ORIGINS_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
+  let cloudRunExtraGcloudArgs: string[] = [];
+  const originalCloudRunParseOptions = deployCloudRunCommand.parseOptions.bind(
+    deployCloudRunCommand,
+  );
+  deployCloudRunCommand.parseOptions = (argv: string[]) => {
+    const separatorIndex = findLiteralSeparatorIndex(
+      deployCloudRunCommand,
+      argv,
+    );
+    cloudRunExtraGcloudArgs =
+      separatorIndex === -1 ? [] : argv.slice(separatorIndex + 1);
+    return originalCloudRunParseOptions(argv);
+  };
   adkServicesOptions(deployCloudRunCommand)
     .addOption(OTEL_TO_CLOUD_OPTION)
     .option(
@@ -1454,7 +1394,6 @@ export function createProgram(): Command {
     .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
     .addOption(AUTH_TOKEN_DEPLOY_OPTION)
     .addOption(AUTH_TOKEN_SECRET_DEPLOY_OPTION)
-    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
         _agentPath: string,
@@ -1466,8 +1405,21 @@ export function createProgram(): Command {
           getBoolean(options['with_cloud_trace']);
 
         try {
-          const {agentPath: resolvedAgentPath, extraGcloudArgs} =
-            resolveCloudRunCommandArgs(command);
+          const extraGcloudArgs = cloudRunExtraGcloudArgs;
+          const beforeSeparatorCount = Math.max(
+            0,
+            command.args.length - extraGcloudArgs.length,
+          );
+          const positionalArgs = command.args.slice(0, beforeSeparatorCount);
+          if (positionalArgs.length > 1) {
+            throw new InputValidationError(
+              'Unexpected positional arguments before "--". Provide at most one [agents_dir] and pass extra gcloud arguments after "--".',
+            );
+          }
+          const resolvedAgentPath =
+            positionalArgs.length === 1
+              ? getAbsolutePath(positionalArgs[0])
+              : process.cwd();
 
           await deployToCloudRun({
             agentPath: resolvedAgentPath,
@@ -1493,9 +1445,6 @@ export function createProgram(): Command {
             a2aAuthToken: options['a2a_auth_token'],
             authToken: options['auth_token'],
             authTokenSecret: options['auth_token_secret'],
-            allowUnauthenticated: getBoolean(
-              options['allow_unauthenticated_api'],
-            ),
             extraGcloudArgs,
           });
         } catch (error) {
@@ -1508,8 +1457,6 @@ export function createProgram(): Command {
   const registerAgentEngineCommand = (cmd: Command) => {
     cmd
       .addArgument(AGENT_DIR_ARGUMENT)
-      .allowUnknownOption()
-      .allowExcessArguments()
       .addOption(PROJECT_AGENT_ENGINE_DEPLOY_OPTION)
       .addOption(REGION_AGENT_ENGINE_DEPLOY_OPTION)
       .addOption(DISPLAY_NAME_OPTION)
@@ -1535,49 +1482,49 @@ export function createProgram(): Command {
       .addOption(MIN_INSTANCES_OPTION)
       .addOption(MAX_INSTANCES_OPTION)
       .addOption(AGENT_ENGINE_CONFIG_FILE_OPTION)
+      .addHelpText(
+        'after',
+        '\nAuthentication:\n' +
+          '  Agent Engine enforces GCP IAM at the Vertex AI frontend. To enable\n' +
+          '  ADK bearer-token authentication inside the container, set ADK_AUTH_TOKEN\n' +
+          '  (or ADK_A2A_AUTH_TOKEN) in the agent directory .env file or in\n' +
+          '  .agent_engine_config.json.',
+      )
       .action(
         async (
           agentPath: string,
-          options: Record<string, string>,
+          options: AgentEngineCommandOptions,
           command: Command,
         ) => {
-          const otelToCloud = getBoolean(options['otel_to_cloud']);
+          const otelToCloud = getBoolean(options.otel_to_cloud);
           try {
-            const unsupportedAuthFlag = command.args
-              .map((arg) => arg.split('=')[0])
-              .find((flag) => UNSUPPORTED_AGENT_ENGINE_AUTH_FLAGS.has(flag));
-            if (unsupportedAuthFlag !== undefined) {
-              throw new Error(
-                `Unsupported option ${unsupportedAuthFlag} for "adk deploy agent_engine". Agent Engine enforces GCP IAM at the Vertex AI frontend; to enable ADK bearer authentication inside the container, set ADK_AUTH_TOKEN (or ADK_A2A_AUTH_TOKEN) in the agent directory's .env file.`,
-              );
-            }
             await deployToAgentEngine({
               agentPath: getAbsolutePath(agentPath),
-              project: options['project'],
-              region: options['region'],
-              displayName: options['display_name'],
-              description: options['description'],
-              repository: options['repository'],
-              stagingBucket: options['staging_bucket'],
-              tempFolder: options['temp_folder'],
+              project: options.project,
+              region: options.region,
+              displayName: options.display_name,
+              description: options.description,
+              repository: options.repository,
+              stagingBucket: options.staging_bucket,
+              tempFolder: options.temp_folder,
               port: 8080, // Agent Engine requires fixed port of 8080
-              withUi: getBoolean(options['with_ui']),
+              withUi: getBoolean(options.with_ui),
               logLevel: resolveLogLevelName(options, command),
-              adkVersion: options['adk_version'],
-              allowOrigins: options['allow_origins'],
-              sessionServiceUri: options['session_service_uri'],
-              artifactServiceUri: options['artifact_service_uri'],
-              memoryServiceUri: options['memory_service_uri'],
+              adkVersion: options.adk_version,
+              allowOrigins: options.allow_origins,
+              sessionServiceUri: options.session_service_uri,
+              artifactServiceUri: options.artifact_service_uri,
+              memoryServiceUri: options.memory_service_uri,
               ...(otelToCloud ? {otelToCloud: true} : {}),
               agentFileLoadOptions: getAgentFileOptions({
                 ...options,
                 minify: true,
               }),
-              a2a: getBoolean(options['a2a']),
-              agentEngineId: options['agent_engine_id'],
-              minInstances: parseStrictOptionalNumber(options['min_instances']),
-              maxInstances: parseStrictOptionalNumber(options['max_instances']),
-              agentEngineConfigFile: options['agent_engine_config_file'],
+              a2a: getBoolean(options.a2a),
+              agentEngineId: options.agent_engine_id,
+              minInstances: options.min_instances,
+              maxInstances: options.max_instances,
+              agentEngineConfigFile: options.agent_engine_config_file,
             });
           } catch (error) {
             logger.error('Error deploying agent:', (error as Error).message);
@@ -1648,7 +1595,6 @@ export function createProgram(): Command {
     .addOption(A2A_AUTH_TOKEN_DEPLOY_OPTION)
     .addOption(AUTH_TOKEN_DEPLOY_OPTION)
     .addOption(AUTH_TOKEN_SECRET_NAME_DEPLOY_OPTION)
-    .addOption(ALLOW_UNAUTHENTICATED_API_OPTION)
     .action(
       async (
         agentPath: string,
@@ -1685,9 +1631,6 @@ export function createProgram(): Command {
             a2aAuthToken: options['a2a_auth_token'],
             authToken: options['auth_token'],
             authTokenSecretName: options['auth_token_secret_name'],
-            allowUnauthenticated: getBoolean(
-              options['allow_unauthenticated_api'],
-            ),
           });
         } catch (error) {
           logger.error('Error deploying agent:', (error as Error).message);

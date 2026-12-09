@@ -493,47 +493,52 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
     vi.restoreAllMocks();
   });
 
-  describe('non-loopback fail-closed defaults and constructor validation', () => {
+  describe('non-loopback warning behavior and constructor validation', () => {
+    function getSecurityWarnings(warnSpy: {
+      mock: {calls: unknown[][]};
+    }): string[] {
+      return warnSpy.mock.calls
+        .map((args) => args.map(String).join(' '))
+        .filter((msg) => msg.includes('SECURITY WARNING'));
+    }
+
     it.each(['0.0.0.0', '192.168.1.50', 'api.example.com'])(
-      'refuses to construct on non-loopback host %s without authentication',
+      'constructs on non-loopback host %s without authentication and logs one SECURITY WARNING',
       (host) => {
-        expect(
-          () => new AdkApiServer({host, agentLoader: createLoader()}),
-        ).toThrow(/refusing to bind to non-loopback host/);
+        const warnSpy = vi
+          .spyOn(AdkLogger.prototype, 'warn')
+          .mockImplementation(() => {});
+
+        const server = new AdkApiServer({host, agentLoader: createLoader()});
+        expect(server).toBeDefined();
+        const warnings = getSecurityWarnings(warnSpy);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain(host);
       },
     );
 
-    it('fails closed on non-loopback when a2a is true and only a2aAuthToken is set', () => {
-      expect(
-        () =>
-          new AdkApiServer({
-            host: '0.0.0.0',
-            a2a: true,
-            a2aAuthToken: 'a2a-only-secret',
-            agentLoader: createLoader(),
-          }),
-      ).toThrow(/refusing to bind to non-loopback host/);
-    });
-
-    it('allows non-loopback host with allowUnauthenticated: true and logs a SECURITY WARNING', () => {
+    it('warns on non-loopback when a2a is true and only a2aAuthToken is set', () => {
       const warnSpy = vi
         .spyOn(AdkLogger.prototype, 'warn')
         .mockImplementation(() => {});
 
       const server = new AdkApiServer({
         host: '0.0.0.0',
-        allowUnauthenticated: true,
+        a2a: true,
+        a2aAuthToken: 'a2a-only-secret',
         agentLoader: createLoader(),
       });
       expect(server).toBeDefined();
-      expect(
-        warnSpy.mock.calls.some((args) =>
-          args.map(String).join(' ').includes('SECURITY WARNING'),
-        ),
-      ).toBe(true);
+      const warnings = getSecurityWarnings(warnSpy);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('0.0.0.0');
     });
 
-    it('allows non-loopback host when authToken, ADK_AUTH_TOKEN, or authentication is configured', () => {
+    it('constructs on non-loopback host without SECURITY WARNING when authToken, ADK_AUTH_TOKEN, or authentication is configured', () => {
+      const warnSpy = vi
+        .spyOn(AdkLogger.prototype, 'warn')
+        .mockImplementation(() => {});
+
       expect(
         () =>
           new AdkApiServer({
@@ -564,14 +569,20 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
             agentLoader: createLoader(),
           }),
       ).not.toThrow();
+      expect(getSecurityWarnings(warnSpy)).toHaveLength(0);
     });
 
     it.each(['localhost', '127.0.0.1', '::1'])(
-      'constructs on loopback host %s without authentication',
+      'constructs on loopback host %s without authentication or SECURITY WARNING',
       (host) => {
+        const warnSpy = vi
+          .spyOn(AdkLogger.prototype, 'warn')
+          .mockImplementation(() => {});
+
         expect(
           () => new AdkApiServer({host, agentLoader: createLoader()}),
         ).not.toThrow();
+        expect(getSecurityWarnings(warnSpy)).toHaveLength(0);
       },
     );
 
@@ -616,12 +627,89 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
 
       // Exported-but-empty ADK_AUTH_TOKEN is treated as unset.
       vi.stubEnv(AUTH_TOKEN_ENV_VAR, '');
+      const warnSpy = vi
+        .spyOn(AdkLogger.prototype, 'warn')
+        .mockImplementation(() => {});
       expect(
         () => new AdkApiServer({agentLoader: createLoader()}),
       ).not.toThrow();
+      expect(getSecurityWarnings(warnSpy)).toHaveLength(0);
+
       expect(
         () => new AdkApiServer({host: '0.0.0.0', agentLoader: createLoader()}),
-      ).toThrow(/refusing to bind to non-loopback host/);
+      ).not.toThrow();
+      const nonLoopbackWarnings = getSecurityWarnings(warnSpy);
+      expect(nonLoopbackWarnings).toHaveLength(1);
+      expect(nonLoopbackWarnings[0]).toContain('0.0.0.0');
+    });
+
+    it('starts live on 0.0.0.0 with a2a: true across unauthenticated, a2aAuthToken-only, and authToken modes', async () => {
+      const warnSpy = vi
+        .spyOn(AdkLogger.prototype, 'warn')
+        .mockImplementation(() => {});
+
+      const {server: unauthServer} = await startServer({
+        host: '0.0.0.0',
+        a2a: true,
+      });
+      const unauthBase = `http://127.0.0.1:${new URL(unauthServer.url).port}`;
+      expect(getSecurityWarnings(warnSpy)).toHaveLength(1);
+      expect((await fetch(`${unauthBase}/version`)).status).toBe(200);
+      expect(
+        (await fetch(`${unauthBase}/a2a/testApp/${AGENT_CARD_PATH}`)).status,
+      ).toBe(200);
+      expect(
+        (await sendA2aJsonRpc(unauthBase, '/a2a/testApp/jsonrpc')).status,
+      ).toBe(200);
+
+      warnSpy.mockClear();
+
+      const {server: a2aOnlyServer} = await startServer({
+        host: '0.0.0.0',
+        a2a: true,
+        a2aAuthToken: 'a2a-live-secret',
+      });
+      const a2aOnlyBase = `http://127.0.0.1:${new URL(a2aOnlyServer.url).port}`;
+      expect(getSecurityWarnings(warnSpy)).toHaveLength(1);
+      expect((await fetch(`${a2aOnlyBase}/version`)).status).toBe(200);
+      expect(
+        (await sendA2aJsonRpc(a2aOnlyBase, '/a2a/testApp/jsonrpc')).status,
+      ).toBe(401);
+      expect(
+        (
+          await sendA2aJsonRpc(a2aOnlyBase, '/a2a/testApp/jsonrpc', {
+            Authorization: 'Bearer a2a-live-secret',
+          })
+        ).status,
+      ).toBe(200);
+
+      warnSpy.mockClear();
+
+      const {server: authedServer} = await startServer({
+        host: '0.0.0.0',
+        a2a: true,
+        authToken: 'http-live-secret',
+      });
+      const authedBase = `http://127.0.0.1:${new URL(authedServer.url).port}`;
+      expect(getSecurityWarnings(warnSpy)).toHaveLength(0);
+      expect((await fetch(`${authedBase}/version`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${authedBase}/version`, {
+            headers: {Authorization: 'Bearer http-live-secret'},
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (await sendA2aJsonRpc(authedBase, '/a2a/testApp/jsonrpc')).status,
+      ).toBe(401);
+      expect(
+        (
+          await sendA2aJsonRpc(authedBase, '/a2a/testApp/jsonrpc', {
+            Authorization: 'Bearer http-live-secret',
+          })
+        ).status,
+      ).toBe(200);
     });
 
     it('applies precedence authentication > explicit authToken > ADK_AUTH_TOKEN', async () => {

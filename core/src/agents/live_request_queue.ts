@@ -22,34 +22,191 @@ export interface LiveRequest {
   close?: boolean;
 }
 
+/** Options for configuring bounded capacity and backpressure on {@link LiveRequestQueue}. */
+export interface LiveRequestQueueOptions {
+  /** Maximum number of buffered requests accepted by {@link LiveRequestQueue.trySend}. */
+  readonly maxSize?: number;
+  /** Maximum total serialized bytes of buffered requests accepted by {@link LiveRequestQueue.trySend}. */
+  readonly maxBytes?: number;
+  /** Buffered request count at or above which `onPause` is invoked. */
+  readonly highWaterMark?: number;
+  /** Buffered request count at or below which `onResume` is invoked; defaults to half of `highWaterMark`. */
+  readonly lowWaterMark?: number;
+  /** Buffered byte count at or above which `onPause` is invoked. */
+  readonly highWaterBytes?: number;
+  /** Buffered byte count at or below which `onResume` is invoked; defaults to half of `highWaterBytes`. */
+  readonly lowWaterBytes?: number;
+  /** Callback invoked when buffered requests reach a configured high-water threshold. */
+  readonly onPause?: () => void;
+  /** Callback invoked when buffered requests drain to or below configured low-water thresholds. */
+  readonly onResume?: () => void;
+}
+
 /** Function type for resolving a Promise with a LiveRequest. */
 type PromiseResolveFn = (req: LiveRequest) => void;
+
+interface QueuedLiveRequestEntry {
+  readonly request: LiveRequest;
+  readonly bytes: number;
+}
+
+interface ResolvedBounds {
+  readonly max?: number;
+  readonly high?: number;
+  readonly low?: number;
+}
+
+const TEXT_ENCODER = new TextEncoder();
+
+function assertSafeInt(options: {
+  readonly value: number;
+  readonly name: string;
+  readonly min: 0 | 1;
+}): number {
+  if (!Number.isSafeInteger(options.value) || options.value < options.min) {
+    const requirement =
+      options.min === 1 ? 'a positive integer' : 'a non-negative integer';
+    throw new RangeError(`${options.name} must be ${requirement}.`);
+  }
+  return options.value;
+}
+
+function resolveBounds(options: {
+  readonly max?: number;
+  readonly high?: number;
+  readonly low?: number;
+  readonly names: readonly [string, string, string];
+}): ResolvedBounds {
+  const [maxName, highName, lowName] = options.names;
+  const max =
+    options.max !== undefined
+      ? assertSafeInt({value: options.max, name: maxName, min: 1})
+      : undefined;
+  const high =
+    options.high !== undefined
+      ? assertSafeInt({value: options.high, name: highName, min: 1})
+      : undefined;
+  if (high !== undefined && max !== undefined && high > max) {
+    throw new RangeError(`${highName} must not exceed ${maxName}.`);
+  }
+  if (options.low !== undefined && high === undefined) {
+    throw new RangeError(`${lowName} requires ${highName} to be configured.`);
+  }
+  if (high === undefined) {
+    return {max};
+  }
+  const low =
+    options.low !== undefined
+      ? assertSafeInt({value: options.low, name: lowName, min: 0})
+      : Math.floor(high / 2);
+  if (low > high) {
+    throw new RangeError(`${lowName} must not exceed ${highName}.`);
+  }
+  return {max, high, low};
+}
 
 /**
  * Queue used to send LiveRequest in a live (bidirectional streaming) way.
  */
 export class LiveRequestQueue {
-  // Keeps track of the data that are waiting to be sent.
-  private readonly queue: LiveRequest[] = [];
-  // Keeps track of the promises that are waiting for data.
-  private readonly resolveFnFifoQueue: PromiseResolveFn[] = [];
+  private readonly countBounds: ResolvedBounds;
+  private readonly byteBounds: ResolvedBounds;
+  private readonly onPause?: () => void;
+  private readonly onResume?: () => void;
+
+  private entries: Array<QueuedLiveRequestEntry | undefined> = [];
+  private headIndex = 0;
+  private queuedCount = 0;
+  private queuedBytes = 0;
+  private readonly waiters: PromiseResolveFn[] = [];
   private isClosed = false;
+  private paused = false;
+
+  /**
+   * Creates a live request queue with optional capacity and backpressure bounds.
+   * @param options Optional capacity and backpressure settings.
+   * @throws {RangeError} When any configured limit or watermark is invalid or inconsistent.
+   */
+  constructor(options: LiveRequestQueueOptions = {}) {
+    this.countBounds = resolveBounds({
+      max: options.maxSize,
+      high: options.highWaterMark,
+      low: options.lowWaterMark,
+      names: ['maxSize', 'highWaterMark', 'lowWaterMark'],
+    });
+    this.byteBounds = resolveBounds({
+      max: options.maxBytes,
+      high: options.highWaterBytes,
+      low: options.lowWaterBytes,
+      names: ['maxBytes', 'highWaterBytes', 'lowWaterBytes'],
+    });
+    this.onPause = options.onPause;
+    this.onResume = options.onResume;
+  }
+
+  /** Whether {@link close} has been called on this queue. */
+  get closed(): boolean {
+    return this.isClosed;
+  }
+
+  /**
+   * Attempts to enqueue a request, returning `false` when the queue is closed
+   * or a configured capacity bound would be exceeded.
+   * @param req The request to send.
+   * @param byteLength Optional precomputed UTF-8 byte length of the request.
+   * @throws {RangeError} When `byteLength` is provided and is not a non-negative safe integer.
+   * @throws {TypeError} When byte bounds are configured, `byteLength` is omitted, and `req` cannot be serialized with `JSON.stringify`.
+   */
+  trySend(req: LiveRequest, byteLength?: number): boolean {
+    if (byteLength !== undefined) {
+      assertSafeInt({value: byteLength, name: 'byteLength', min: 0});
+    }
+    if (this.isClosed) {
+      return false;
+    }
+    const resolve = this.waiters.shift();
+    if (resolve !== undefined) {
+      resolve(req);
+      return true;
+    }
+
+    const bytes = byteLength ?? this.measureRequestBytes(req);
+    if (
+      (this.countBounds.max !== undefined &&
+        this.queuedCount + 1 > this.countBounds.max) ||
+      (this.byteBounds.max !== undefined &&
+        this.queuedBytes + bytes > this.byteBounds.max)
+    ) {
+      return false;
+    }
+
+    this.enqueue(req, bytes);
+    return true;
+  }
 
   /**
    * Adds a request to the queue. If there is a pending `get()` call, it
    * will be resolved with the given request.
+   *
+   * Unlike `trySend()`, `send()` is not capped by `maxSize` or `maxBytes`, but
+   * buffered internal sends still count toward those limits and the
+   * pause/resume watermarks (so subsequent `trySend()` calls can be refused
+   * until queued items drain).
+   *
    * @param req The request to send.
+   * @throws {Error} When the queue is already closed.
+   * @throws {TypeError} When byte bounds are configured and `req` cannot be serialized with `JSON.stringify`.
    */
   send(req: LiveRequest) {
     if (this.isClosed) {
       throw new Error('Cannot send to a closed queue.');
     }
-    if (this.resolveFnFifoQueue.length > 0) {
-      const resolve = this.resolveFnFifoQueue.shift()!;
+    const resolve = this.waiters.shift();
+    if (resolve !== undefined) {
       resolve(req);
-    } else {
-      this.queue.push(req);
+      return;
     }
+    this.enqueue(req, this.measureRequestBytes(req));
   }
 
   /**
@@ -64,8 +221,10 @@ export class LiveRequestQueue {
    * @returns A promise that resolves with the next available request.
    */
   async get(abortSignal?: AbortSignal): Promise<LiveRequest> {
-    if (this.queue.length > 0) {
-      return this.queue.shift()!;
+    const entry = this.shiftEntry();
+    if (entry !== undefined) {
+      this.maybeResume();
+      return entry.request;
     }
     if (this.isClosed) {
       return {close: true};
@@ -75,9 +234,9 @@ export class LiveRequestQueue {
     }
     return new Promise<LiveRequest>((resolve, reject) => {
       const onAbort = () => {
-        const index = this.resolveFnFifoQueue.indexOf(resolveFn);
+        const index = this.waiters.indexOf(resolveFn);
         if (index !== -1) {
-          this.resolveFnFifoQueue.splice(index, 1);
+          this.waiters.splice(index, 1);
         }
         reject(new Error('LiveRequestQueue.get() was aborted.'));
       };
@@ -85,7 +244,7 @@ export class LiveRequestQueue {
         abortSignal?.removeEventListener('abort', onAbort);
         resolve(req);
       };
-      this.resolveFnFifoQueue.push(resolveFn);
+      this.waiters.push(resolveFn);
       abortSignal?.addEventListener('abort', onAbort, {once: true});
     });
   }
@@ -99,21 +258,83 @@ export class LiveRequestQueue {
     }
     this.isClosed = true;
 
-    // Satisfy pending gets with existing queue items
-    while (this.resolveFnFifoQueue.length > 0 && this.queue.length > 0) {
-      const resolve = this.resolveFnFifoQueue.shift()!;
-      const req = this.queue.shift()!;
-      resolve(req);
-    }
-
-    // Resolve remaining pending gets with close signal
     const closeRequest: LiveRequest = {close: true};
-    while (this.resolveFnFifoQueue.length > 0) {
-      const resolve = this.resolveFnFifoQueue.shift()!;
-      resolve(closeRequest);
+    while (this.waiters.length > 0) {
+      this.waiters.shift()?.(this.shiftEntry()?.request ?? closeRequest);
     }
 
-    // Remaining items in this.queue will be drained by subsequent get() calls.
+    // Remaining buffered entries will be drained by subsequent get() calls.
+  }
+
+  /**
+   * Discards all buffered requests to release memory immediately and closes
+   * the queue.
+   */
+  clearAndClose(): void {
+    this.entries = [];
+    this.headIndex = 0;
+    this.queuedCount = 0;
+    this.queuedBytes = 0;
+    this.paused = false;
+    this.close();
+  }
+
+  private enqueue(request: LiveRequest, bytes: number): void {
+    this.entries.push({request, bytes});
+    this.queuedCount++;
+    this.queuedBytes += bytes;
+    if (
+      !this.paused &&
+      ((this.countBounds.high !== undefined &&
+        this.queuedCount >= this.countBounds.high) ||
+        (this.byteBounds.high !== undefined &&
+          this.queuedBytes >= this.byteBounds.high))
+    ) {
+      this.paused = true;
+      this.onPause?.();
+    }
+  }
+
+  private shiftEntry(): QueuedLiveRequestEntry | undefined {
+    const entry = this.entries[this.headIndex];
+    if (entry === undefined) {
+      return undefined;
+    }
+    this.entries[this.headIndex] = undefined;
+    this.headIndex++;
+    this.queuedCount--;
+    this.queuedBytes -= entry.bytes;
+    if (this.queuedCount === 0) {
+      this.entries = [];
+      this.headIndex = 0;
+    } else if (this.headIndex * 2 >= this.entries.length) {
+      this.entries = this.entries.slice(this.headIndex);
+      this.headIndex = 0;
+    }
+    return entry;
+  }
+
+  private measureRequestBytes(req: LiveRequest): number {
+    return this.byteBounds.max === undefined &&
+      this.byteBounds.high === undefined
+      ? 0
+      : TEXT_ENCODER.encode(JSON.stringify(req) ?? '').byteLength;
+  }
+
+  private maybeResume(): void {
+    if (!this.paused || this.isClosed) {
+      return;
+    }
+    const countDrained =
+      this.countBounds.low === undefined ||
+      this.queuedCount <= this.countBounds.low;
+    const bytesDrained =
+      this.byteBounds.low === undefined ||
+      this.queuedBytes <= this.byteBounds.low;
+    if (countDrained && bytesDrained) {
+      this.paused = false;
+      this.onResume?.();
+    }
   }
 
   /**

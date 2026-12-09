@@ -28,6 +28,7 @@ const JWT_CLOCK_SKEW_SECS = 300;
 const DEFAULT_IAP_PUBLIC_KEYS_TTL_MS = 5 * 60 * 1000;
 const MAX_IAP_PUBLIC_KEYS_TTL_MS = 24 * 60 * 60 * 1000;
 const MIN_IAP_KEY_REFRESH_INTERVAL_MS = 60 * 1000;
+const A2A_CALLER_KIND_SYMBOL = Symbol.for('google.adk.a2aCallerKind');
 
 // RFC 6750 bearer token grammar restricted to printable non-whitespace ASCII.
 const BEARER_HEADER_RE = /^bearer +([\x21-\x7e]+)$/i;
@@ -56,7 +57,10 @@ export interface AuthRequestLike {
  * Authenticated principal returned by an {@link AdkRequestAuthenticator}.
  *
  * Distinguishes an individual end user (`kind: 'user'`) from a shared service
- * or backend-for-frontend principal (`kind: 'service'`).
+ * or backend-for-frontend principal (`kind: 'service'`). Callers with
+ * `kind: 'service'` are permitted for any target `userId` by
+ * {@link isUserAuthorizedForTarget}, whereas `kind: 'user'` callers are
+ * restricted to resources matching their `userId`.
  */
 export type AuthenticatedCaller =
   | {
@@ -122,10 +126,8 @@ export interface GoogleIdTokenAuthenticatorOptions {
    * When `hd` is absent, falls back to the domain part of `email` only for
    * single-tenant project service account domains
    * (`<project>.iam.gserviceaccount.com`) and Google consumer domains
-   * (`gmail.com`, `googlemail.com`). Unmanaged consumer accounts using
-   * external email addresses and multi-tenant default service account domains
-   * (such as `developer.gserviceaccount.com` or
-   * `cloudbuild.gserviceaccount.com`) are rejected; use `allowedEmails` to
+   * (`gmail.com`, `googlemail.com`). Unmanaged external emails and multi-tenant
+   * default service account domains are rejected; use `allowedEmails` to
    * allowlist specific service accounts.
    */
   readonly allowedDomains?: readonly string[];
@@ -167,11 +169,8 @@ export interface GoogleIapAuthenticatorOptions {
    * Optional case-insensitive allowlist of permitted domains matched against
    * `hd` when present, or the domain part of `email` when `hd` is absent.
    *
-   * Standard Google Cloud IAP JWT assertions omit `hd`; when using
-   * `allowedDomains`, configure IAP IAM policies to restrict access to your
-   * Google Workspace organization (rather than `allAuthenticatedUsers`) or use
-   * `allowedEmails` so unmanaged consumer or external IdP accounts with a
-   * matching email domain cannot authenticate.
+   * Standard Google Cloud IAP JWT assertions omit `hd`; restrict IAP IAM
+   * policies to your Google Workspace organization or use `allowedEmails`.
    */
   readonly allowedDomains?: readonly string[];
   /**
@@ -182,11 +181,6 @@ export interface GoogleIapAuthenticatorOptions {
   readonly userIdClaim?: 'sub' | 'email';
   /** Optional `OAuth2Client` instance used to fetch IAP keys and verify JWTs. */
   readonly oauth2Client?: OAuth2Client;
-}
-
-interface NormalizedStringList {
-  readonly values: string[];
-  readonly set: Set<string>;
 }
 
 type DomainMatchMode = 'hd-or-google-authoritative-email' | 'hd-or-email';
@@ -204,13 +198,23 @@ interface GoogleJwtPayload extends TokenPayload {
 }
 
 interface JwtClaimPolicy {
-  readonly audienceSet: ReadonlySet<string>;
-  readonly issuerSet: ReadonlySet<string>;
   readonly allowedEmailSet: ReadonlySet<string> | undefined;
   readonly allowedDomainSet: ReadonlySet<string> | undefined;
   readonly domainMatchMode: DomainMatchMode;
   readonly userIdClaim: 'sub' | 'email';
   readonly emailVerificationMode: EmailVerificationMode;
+}
+
+function isNonArrayObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isNonArrayObject(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
 }
 
 /**
@@ -221,12 +225,7 @@ export function isUserAuthorizedForTarget(
   caller: AuthenticatedCaller,
   targetUserId: string,
 ): boolean {
-  if (
-    !caller ||
-    typeof caller !== 'object' ||
-    Array.isArray(caller) ||
-    caller.authenticated !== true
-  ) {
+  if (!isNonArrayObject(caller) || caller.authenticated !== true) {
     return false;
   }
   switch (caller.kind) {
@@ -243,9 +242,7 @@ export function isUserAuthorizedForTarget(
       const exhaustive: never = caller;
       const raw: unknown = exhaustive;
       const rawKind =
-        typeof raw === 'object' && raw !== null && 'kind' in raw
-          ? raw.kind
-          : undefined;
+        isNonArrayObject(raw) && 'kind' in raw ? raw.kind : undefined;
       const kindLabel = typeof rawKind === 'string' ? rawKind : typeof rawKind;
       throw new Error(`Unknown AuthenticatedCaller kind: ${kindLabel}`);
     }
@@ -276,15 +273,11 @@ export function extractBearerToken(
   return match ? match[1] : undefined;
 }
 
-/**
- * Reads a single string header value case-insensitively, rejecting array
- * headers and duplicate header keys that differ only in casing.
- */
 function getSingleHeader(
   headers: IncomingHttpHeaders | undefined,
   lowerName: string,
 ): string | undefined {
-  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+  if (!isNonArrayObject(headers)) {
     return undefined;
   }
   let matched: string | undefined;
@@ -300,26 +293,69 @@ function getSingleHeader(
   return matched;
 }
 
-interface NormalizeListParams {
-  readonly raw: string | readonly string[];
+function normalizeStringList(params: {
+  readonly raw: unknown;
   readonly optionName: string;
   readonly callerName: string;
+  readonly allowSingleString?: boolean;
+  readonly lowercase?: boolean;
+  readonly requireNonEmpty?: boolean;
+}): string[] {
+  const {
+    raw,
+    optionName,
+    callerName,
+    allowSingleString = false,
+    lowercase = false,
+    requireNonEmpty = false,
+  } = params;
+  const items: unknown =
+    allowSingleString && typeof raw === 'string' ? [raw] : raw;
+  if (!Array.isArray(items)) {
+    const expected = allowSingleString
+      ? 'a non-empty string or array of strings'
+      : 'an array of strings';
+    throw new TypeError(`${callerName}: ${optionName} must be ${expected}.`);
+  }
+  const unique = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string') {
+      throw new TypeError(
+        `${callerName}: ${optionName} entries must be strings.`,
+      );
+    }
+    const trimmed = item.trim();
+    if (trimmed.length > 0) {
+      unique.add(lowercase ? trimmed.toLowerCase() : trimmed);
+    }
+  }
+  if (requireNonEmpty && unique.size === 0) {
+    throw new Error(
+      `${callerName}: ${optionName} must contain at least one non-empty value.`,
+    );
+  }
+  return [...unique];
 }
 
-interface NormalizeOptionalSetParams {
-  readonly raw: readonly string[] | undefined;
+function parseOptionalLowercaseSet(params: {
+  readonly raw: unknown;
   readonly optionName: string;
   readonly callerName: string;
+}): Set<string> | undefined {
+  if (params.raw === undefined) {
+    return undefined;
+  }
+  return new Set(
+    normalizeStringList({
+      raw: params.raw,
+      optionName: params.optionName,
+      callerName: params.callerName,
+      lowercase: true,
+    }),
+  );
 }
 
-interface ParsedGoogleJwtConfig {
-  readonly client: OAuth2Client;
-  readonly audienceValues: readonly string[];
-  readonly issuerValues: readonly string[];
-  readonly policy: JwtClaimPolicy;
-}
-
-interface ParseGoogleJwtConfigParams {
+function parseGoogleJwtConfig(params: {
   readonly options:
     GoogleIdTokenAuthenticatorOptions | GoogleIapAuthenticatorOptions;
   readonly defaultIssuers: readonly string[];
@@ -330,87 +366,16 @@ interface ParseGoogleJwtConfigParams {
     EmailVerificationMode,
     'ignore'
   >;
-}
-
-function normalizeRequiredStringList({
-  raw,
-  optionName,
-  callerName,
-}: NormalizeListParams): NormalizedStringList {
-  const items = typeof raw === 'string' ? [raw] : raw;
-  if (!Array.isArray(items)) {
-    throw new TypeError(
-      `${callerName}: ${optionName} must be a non-empty string or array of strings.`,
-    );
-  }
-  for (const item of items) {
-    if (typeof item !== 'string') {
-      throw new TypeError(
-        `${callerName}: ${optionName} entries must be strings.`,
-      );
-    }
-  }
-  const normalized = items
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-  if (normalized.length === 0) {
-    throw new Error(
-      `${callerName}: ${optionName} must contain at least one non-empty value.`,
-    );
-  }
-  const set = new Set(normalized);
-  return {values: [...set], set};
-}
-
-function normalizeOptionalLowercaseSet({
-  raw,
-  optionName,
-  callerName,
-}: NormalizeOptionalSetParams): Set<string> | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (!Array.isArray(raw)) {
-    throw new TypeError(
-      `${callerName}: ${optionName} must be an array of strings.`,
-    );
-  }
-  for (const item of raw) {
-    if (typeof item !== 'string') {
-      throw new TypeError(
-        `${callerName}: ${optionName} entries must be strings.`,
-      );
-    }
-  }
-  return new Set(
-    raw
-      .map((item) => item.trim().toLowerCase())
-      .filter((item) => item.length > 0),
-  );
-}
-
-function normalizeUserIdClaim(
-  claim: 'sub' | 'email' | undefined,
-  callerName: string,
-): 'sub' | 'email' {
-  if (claim === undefined) {
-    return 'sub';
-  }
-  if (claim !== 'sub' && claim !== 'email') {
-    throw new TypeError(`${callerName}: userIdClaim must be 'sub' or 'email'.`);
-  }
-  return claim;
-}
-
-function parseGoogleJwtConfig({
-  options,
-  defaultIssuers,
-  callerName,
-  domainMatchMode,
-  requireVerifiedEmail,
-  defaultEmailVerificationModeWhenEmailChecked,
-}: ParseGoogleJwtConfigParams): ParsedGoogleJwtConfig {
-  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+}) {
+  const {
+    options,
+    defaultIssuers,
+    callerName,
+    domainMatchMode,
+    requireVerifiedEmail,
+    defaultEmailVerificationModeWhenEmailChecked,
+  } = params;
+  if (!isNonArrayObject(options)) {
     throw new TypeError(`${callerName}: options must be an object.`);
   }
   if (
@@ -421,33 +386,38 @@ function parseGoogleJwtConfig({
       `${callerName}: requireVerifiedEmail must be a boolean.`,
     );
   }
-  const audience = normalizeRequiredStringList({
+  const audienceValues = normalizeStringList({
     raw: options.audience,
     optionName: 'audience',
     callerName,
+    allowSingleString: true,
+    requireNonEmpty: true,
   });
-  const issuers =
+  const issuerValues =
     options.allowedIssuers !== undefined
-      ? normalizeRequiredStringList({
+      ? normalizeStringList({
           raw: options.allowedIssuers,
           optionName: 'allowedIssuers',
           callerName,
+          allowSingleString: true,
+          requireNonEmpty: true,
         })
-      : {
-          values: [...defaultIssuers],
-          set: new Set(defaultIssuers),
-        };
-  const allowedEmailSet = normalizeOptionalLowercaseSet({
+      : [...defaultIssuers];
+  const allowedEmailSet = parseOptionalLowercaseSet({
     raw: options.allowedEmails,
     optionName: 'allowedEmails',
     callerName,
   });
-  const allowedDomainSet = normalizeOptionalLowercaseSet({
+  const allowedDomainSet = parseOptionalLowercaseSet({
     raw: options.allowedDomains,
     optionName: 'allowedDomains',
     callerName,
   });
-  const userIdClaim = normalizeUserIdClaim(options.userIdClaim, callerName);
+  const userIdClaim =
+    options.userIdClaim === undefined ? 'sub' : options.userIdClaim;
+  if (userIdClaim !== 'sub' && userIdClaim !== 'email') {
+    throw new TypeError(`${callerName}: userIdClaim must be 'sub' or 'email'.`);
+  }
   const emailRulesActive =
     userIdClaim === 'email' ||
     allowedEmailSet !== undefined ||
@@ -463,30 +433,20 @@ function parseGoogleJwtConfig({
       : 'ignore';
   }
   const client =
-    options.oauth2Client ?? new OAuth2Client({issuers: [...issuers.values]});
+    options.oauth2Client ?? new OAuth2Client({issuers: [...issuerValues]});
 
   return {
     client,
-    audienceValues: audience.values,
-    issuerValues: issuers.values,
+    audienceValues,
+    issuerValues,
     policy: {
-      audienceSet: audience.set,
-      issuerSet: issuers.set,
       allowedEmailSet,
       allowedDomainSet,
       domainMatchMode,
       userIdClaim,
       emailVerificationMode,
-    },
+    } satisfies JwtClaimPolicy,
   };
-}
-
-function extractEmailDomain(normalizedEmail: string): string | undefined {
-  const parts = normalizedEmail.split('@');
-  if (parts.length !== 2 || parts[0].length === 0 || parts[1].length === 0) {
-    return undefined;
-  }
-  return parts[1];
 }
 
 function isGoogleAuthoritativeEmailDomain(domain: string): boolean {
@@ -499,39 +459,33 @@ function isGoogleAuthoritativeEmailDomain(domain: string): boolean {
   ) {
     return false;
   }
-  const projectLabel = domain.slice(
-    0,
-    domain.length - GOOGLE_PROJECT_SERVICE_ACCOUNT_DOMAIN_SUFFIX.length,
+  return DNS_LABEL_RE.test(
+    domain.slice(
+      0,
+      domain.length - GOOGLE_PROJECT_SERVICE_ACCOUNT_DOMAIN_SUFFIX.length,
+    ),
   );
-  return DNS_LABEL_RE.test(projectLabel);
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
+function hasFalseEmailVerified(record: Record<string, unknown>): boolean {
+  return (
+    Object.hasOwn(record, 'email_verified') &&
+    record['email_verified'] !== undefined &&
+    record['email_verified'] !== true
+  );
 }
 
-function hasExplicitUnverifiedEmail(payload: GoogleJwtPayload): boolean {
-  if (
-    Object.hasOwn(payload, 'email_verified') &&
-    payload.email_verified !== undefined &&
-    payload.email_verified !== true
-  ) {
+function hasExplicitUnverifiedEmail(
+  payload: GoogleJwtPayload & Record<string, unknown>,
+): boolean {
+  if (hasFalseEmailVerified(payload)) {
     return true;
   }
-  if (
+  return (
     Object.hasOwn(payload, 'gcip') &&
     isPlainObject(payload.gcip) &&
-    Object.hasOwn(payload.gcip, 'email_verified') &&
-    payload.gcip.email_verified !== undefined &&
-    payload.gcip.email_verified !== true
-  ) {
-    return true;
-  }
-  return false;
+    hasFalseEmailVerified(payload.gcip)
+  );
 }
 
 function verifyGoogleJwtClaims(
@@ -541,6 +495,8 @@ function verifyGoogleJwtClaims(
   if (!isPlainObject(payload)) {
     return null;
   }
+  // `google-auth-library` coerces string `iat`/`exp` claims via `Number()`,
+  // so enforce finite numeric timestamps explicitly.
   if (
     typeof payload.iat !== 'number' ||
     !Number.isFinite(payload.iat) ||
@@ -550,20 +506,13 @@ function verifyGoogleJwtClaims(
     return null;
   }
   if (Object.hasOwn(payload, 'nbf') && payload.nbf !== undefined) {
-    const nowSec = Date.now() / 1000;
     if (
       typeof payload.nbf !== 'number' ||
       !Number.isFinite(payload.nbf) ||
-      nowSec + JWT_CLOCK_SKEW_SECS < payload.nbf
+      Date.now() / 1000 + JWT_CLOCK_SKEW_SECS < payload.nbf
     ) {
       return null;
     }
-  }
-  if (typeof payload.iss !== 'string' || !policy.issuerSet.has(payload.iss)) {
-    return null;
-  }
-  if (typeof payload.aud !== 'string' || !policy.audienceSet.has(payload.aud)) {
-    return null;
   }
   if (
     policy.emailVerificationMode === 'require-true' &&
@@ -594,7 +543,11 @@ function verifyGoogleJwtClaims(
     if (hostedDomain.length > 0) {
       effectiveDomain = hostedDomain;
     } else {
-      const emailDomain = extractEmailDomain(normalizedEmail);
+      const emailParts = normalizedEmail.split('@');
+      const emailDomain =
+        emailParts.length === 2 && emailParts[0] && emailParts[1]
+          ? emailParts[1]
+          : undefined;
       if (
         emailDomain &&
         (policy.domainMatchMode === 'hd-or-email' ||
@@ -631,8 +584,9 @@ function verifyGoogleJwtClaims(
  * Surrounding whitespace on `token` is trimmed; the trimmed token must contain
  * only printable non-whitespace ASCII characters so it can be presented in an
  * RFC 6750 `Bearer` credential. By default, authenticated callers are marked
- * `kind: 'service'` because a shared bearer token identifies a deployment or
- * backend-for-frontend rather than an individual user. Pass
+ * `kind: 'service'` (permitted for any target `userId` by
+ * {@link isUserAuthorizedForTarget}) because a shared bearer token identifies a
+ * deployment or backend-for-frontend rather than an individual user. Pass
  * `{bindToUser: true, userId}` to bind the token to a single end user
  * (`kind: 'user'`).
  */
@@ -655,11 +609,7 @@ export function bearerTokenAuthenticator(
         'non-whitespace ASCII characters.',
     );
   }
-
-  if (
-    options !== undefined &&
-    (options === null || typeof options !== 'object' || Array.isArray(options))
-  ) {
+  if (options !== undefined && !isNonArrayObject(options)) {
     throw new TypeError('bearerTokenAuthenticator: options must be an object.');
   }
   if (
@@ -670,25 +620,23 @@ export function bearerTokenAuthenticator(
       'bearerTokenAuthenticator: bindToUser must be a boolean.',
     );
   }
+
   const bindToUser = options?.bindToUser === true;
-  let userId: string;
+  let userId = DEFAULT_BEARER_USER_ID;
   if (options?.userId !== undefined) {
     if (typeof options.userId !== 'string') {
       throw new TypeError('bearerTokenAuthenticator: userId must be a string.');
     }
-    const trimmedUserId = options.userId.trim();
-    if (!trimmedUserId) {
+    userId = options.userId.trim();
+    if (!userId) {
       throw new Error(
         'bearerTokenAuthenticator: userId must be a non-empty string when provided.',
       );
     }
-    userId = trimmedUserId;
   } else if (bindToUser) {
     throw new Error(
       'bearerTokenAuthenticator: userId is required when bindToUser is true.',
     );
-  } else {
-    userId = DEFAULT_BEARER_USER_ID;
   }
 
   return (req: AuthRequestLike): AuthenticatedCaller | null => {
@@ -715,7 +663,7 @@ export function bearerTokenAuthenticator(
 export function googleIdTokenAuthenticator(
   options: GoogleIdTokenAuthenticatorOptions,
 ): AdkRequestAuthenticator {
-  const {client, audienceValues, policy} = parseGoogleJwtConfig({
+  const {client, audienceValues, issuerValues, policy} = parseGoogleJwtConfig({
     options,
     defaultIssuers: DEFAULT_GOOGLE_ID_TOKEN_ISSUERS,
     callerName: 'googleIdTokenAuthenticator',
@@ -723,6 +671,13 @@ export function googleIdTokenAuthenticator(
     requireVerifiedEmail: options?.requireVerifiedEmail,
     defaultEmailVerificationModeWhenEmailChecked: 'require-true',
   });
+  // `OAuth2Client.verifyIdToken` validates `iss` against `client.issuers`
+  // instead of taking an `issuers` parameter, and default `OAuth2Client`
+  // instances also accept `googleapis.com`.
+  const customClientIssuerSet =
+    options.oauth2Client !== undefined ? new Set(issuerValues) : undefined;
+  const audience =
+    audienceValues.length === 1 ? audienceValues[0] : [...audienceValues];
 
   return async (req: AuthRequestLike): Promise<AuthenticatedCaller | null> => {
     const idToken = extractBearerToken(
@@ -733,14 +688,17 @@ export function googleIdTokenAuthenticator(
     }
     let payload: TokenPayload | undefined;
     try {
-      const ticket = await client.verifyIdToken({
-        idToken,
-        audience:
-          audienceValues.length === 1 ? audienceValues[0] : [...audienceValues],
-      });
+      const ticket = await client.verifyIdToken({idToken, audience});
       payload = ticket.getPayload();
     } catch {
       logger.debug('Google ID token verification failed.');
+      return null;
+    }
+    if (
+      customClientIssuerSet !== undefined &&
+      (typeof payload?.iss !== 'string' ||
+        !customClientIssuerSet.has(payload.iss))
+    ) {
       return null;
     }
     return verifyGoogleJwtClaims(payload, policy);
@@ -752,26 +710,22 @@ type IapPublicKeysResult = Awaited<
 >;
 type IapPublicKeys = IapPublicKeysResult['pubkeys'];
 
-/**
- * Extracts the `kid` header parameter from an unverified compact JWT envelope
- * so `googleIapAuthenticator` can reject non-JWT headers and detect key
- * rotation before fetching public keys.
- */
 function extractJwtHeaderKid(jwt: string): string | undefined {
   if (!COMPACT_JWT_RE.test(jwt)) {
     return undefined;
   }
-  const headerSegment = jwt.split('.')[0];
   try {
-    const decoded = Buffer.from(headerSegment, 'base64url').toString('utf8');
+    const decoded = Buffer.from(jwt.split('.')[0], 'base64url').toString(
+      'utf8',
+    );
     const parsed: unknown = JSON.parse(decoded);
     if (
       isPlainObject(parsed) &&
       Object.hasOwn(parsed, 'kid') &&
-      typeof parsed.kid === 'string' &&
-      parsed.kid.trim().length > 0
+      typeof parsed['kid'] === 'string' &&
+      parsed['kid'].trim().length > 0
     ) {
-      return parsed.kid;
+      return parsed['kid'];
     }
   } catch {
     return undefined;
@@ -784,19 +738,15 @@ function isValidIapPublicKeys(value: unknown): value is IapPublicKeys {
     return false;
   }
   const entries = Object.entries(value);
-  if (entries.length === 0) {
-    return false;
-  }
-  return entries.every(
-    ([, keyMaterial]) =>
-      typeof keyMaterial === 'string' && keyMaterial.trim().length > 0,
+  return (
+    entries.length > 0 &&
+    entries.every(
+      ([, keyMaterial]) =>
+        typeof keyMaterial === 'string' && keyMaterial.trim().length > 0,
+    )
   );
 }
 
-/**
- * Parses a bounded cache TTL in milliseconds from an IAP public-key HTTP
- * response's `Cache-Control` header, falling back to a safe default TTL.
- */
 function parseIapCacheTtlMs(res: IapPublicKeysResult['res']): number {
   const cacheControl =
     typeof res?.headers?.get === 'function'
@@ -819,10 +769,6 @@ function parseIapCacheTtlMs(res: IapPublicKeysResult['res']): number {
   return Math.min(seconds * 1000, MAX_IAP_PUBLIC_KEYS_TTL_MS);
 }
 
-/**
- * Per-authenticator cache for Google Cloud IAP verification public keys,
- * deduplicating concurrent fetches and rate-limiting unknown-`kid` refreshes.
- */
 class IapPublicKeyCache {
   private cachedKeys: IapPublicKeys | undefined;
   private expiresAtMs = 0;
@@ -849,40 +795,28 @@ class IapPublicKeyCache {
   }
 
   private fetchKeys(): Promise<IapPublicKeys> {
-    if (this.inFlight !== undefined) {
-      return this.inFlight;
-    }
-    let settled = false;
-    const pending = this.loadKeys(() => {
-      settled = true;
+    this.inFlight ??= this.loadKeys().finally(() => {
       this.inFlight = undefined;
     });
-    if (!settled) {
-      this.inFlight = pending;
-    }
-    return pending;
+    return this.inFlight;
   }
 
-  private async loadKeys(onSettled: () => void): Promise<IapPublicKeys> {
-    try {
-      const {pubkeys, res} = await this.client.getIapPublicKeys();
-      if (!isValidIapPublicKeys(pubkeys)) {
-        throw new Error('Invalid IAP public keys response.');
-      }
-      const fetchedAt = Date.now();
-      const ttlMs = parseIapCacheTtlMs(res);
-      this.lastRefreshAttemptAtMs = fetchedAt;
-      if (ttlMs > 0) {
-        this.cachedKeys = pubkeys;
-        this.expiresAtMs = fetchedAt + ttlMs;
-      } else {
-        this.cachedKeys = undefined;
-        this.expiresAtMs = 0;
-      }
-      return pubkeys;
-    } finally {
-      onSettled();
+  private async loadKeys(): Promise<IapPublicKeys> {
+    const {pubkeys, res} = await this.client.getIapPublicKeys();
+    if (!isValidIapPublicKeys(pubkeys)) {
+      throw new Error('Invalid IAP public keys response.');
     }
+    const fetchedAt = Date.now();
+    const ttlMs = parseIapCacheTtlMs(res);
+    this.lastRefreshAttemptAtMs = fetchedAt;
+    if (ttlMs > 0) {
+      this.cachedKeys = pubkeys;
+      this.expiresAtMs = fetchedAt + ttlMs;
+    } else {
+      this.cachedKeys = undefined;
+      this.expiresAtMs = 0;
+    }
+    return pubkeys;
   }
 }
 
@@ -906,21 +840,19 @@ export function googleIapAuthenticator(
     defaultIssuers: DEFAULT_GOOGLE_IAP_ISSUERS,
     callerName: 'googleIapAuthenticator',
     domainMatchMode: 'hd-or-email',
-    // Standard Google Cloud IAP JWT assertions omit `email_verified`, but
-    // explicit `email_verified: false` / `gcip.email_verified: false` is
-    // rejected whenever email-based rules are active.
+    // Standard IAP assertions omit `email_verified`, but explicit false values
+    // must be rejected whenever email-based rules are active.
     defaultEmailVerificationModeWhenEmailChecked: 'reject-explicit-false',
   });
   const keyCache = new IapPublicKeyCache(client);
+  const audience =
+    audienceValues.length === 1 ? audienceValues[0] : [...audienceValues];
 
   return async (req: AuthRequestLike): Promise<AuthenticatedCaller | null> => {
     // Trust only the signed IAP JWT assertion, never unsigned user headers.
     const assertion = getSingleHeader(req?.headers, 'x-goog-iap-jwt-assertion');
-    if (!assertion) {
-      return null;
-    }
-    const kid = extractJwtHeaderKid(assertion);
-    if (!kid) {
+    const kid = assertion ? extractJwtHeaderKid(assertion) : undefined;
+    if (!assertion || !kid) {
       return null;
     }
     let payload: TokenPayload | undefined;
@@ -929,7 +861,7 @@ export function googleIapAuthenticator(
       const ticket = await client.verifySignedJwtWithCertsAsync(
         assertion,
         pubkeys,
-        audienceValues.length === 1 ? audienceValues[0] : [...audienceValues],
+        audience,
         [...issuerValues],
       );
       payload = ticket.getPayload();
@@ -941,8 +873,6 @@ export function googleIapAuthenticator(
   };
 }
 
-const A2A_CALLER_KIND_SYMBOL = Symbol.for('google.adk.a2aCallerKind');
-
 /**
  * Reads the caller kind attached by {@link toA2aUserBuilder}, or `undefined`
  * when the object was produced by another `UserBuilder`.
@@ -950,7 +880,7 @@ const A2A_CALLER_KIND_SYMBOL = Symbol.for('google.adk.a2aCallerKind');
 export function getA2aCallerKind(
   user: unknown,
 ): AuthenticatedCaller['kind'] | undefined {
-  if (typeof user !== 'object' || user === null) {
+  if (!isNonArrayObject(user)) {
     return undefined;
   }
   const kind = Reflect.get(user, A2A_CALLER_KIND_SYMBOL);
@@ -970,16 +900,11 @@ export function toA2aUserBuilder(
   return async (req) => {
     const caller = await authenticator(req);
     const userName =
-      caller &&
-      typeof caller === 'object' &&
-      !Array.isArray(caller) &&
-      typeof caller.userId === 'string'
+      isNonArrayObject(caller) && typeof caller.userId === 'string'
         ? caller.userId.trim()
         : '';
     if (
-      !caller ||
-      typeof caller !== 'object' ||
-      Array.isArray(caller) ||
+      !isNonArrayObject(caller) ||
       caller.authenticated !== true ||
       (caller.kind !== 'user' && caller.kind !== 'service') ||
       !userName

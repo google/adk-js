@@ -90,6 +90,26 @@ describe('loadWebPage', () => {
       expect(result).toBe('Failed to fetch url: http://api.localhost./');
       expect(fetchMock).not.toHaveBeenCalled();
     });
+
+    it.each([
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'http://metadata.goog/',
+      'http://sub.metadata.goog/',
+      'http://metadata/',
+      'http://metadata./',
+      'https://intranet.corp.internal/',
+      'http://printer.local/',
+      'https://PRINTER.LOCAL./',
+    ])(
+      'rejects cloud-metadata and .local/.internal hostname %s lexically without calling DNS',
+      async (url) => {
+        const result = await loadWebPage(url);
+
+        expect(result).toBe(`Failed to fetch url: ${url}`);
+        expect(lookupMock).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
   });
 
   describe('SSRF IP rejection', () => {
@@ -131,11 +151,11 @@ describe('loadWebPage', () => {
     it('rejects a private IP discovered via DNS resolution', async () => {
       resolveTo('169.254.169.254');
 
-      const url = 'http://metadata.google.internal/computeMetadata/v1/';
+      const url = 'http://private-target.example/computeMetadata/v1/';
       const result = await loadWebPage(url);
 
       expect(result).toBe(`Failed to fetch url: ${url}`);
-      expect(lookupMock).toHaveBeenCalledWith('metadata.google.internal', {
+      expect(lookupMock).toHaveBeenCalledWith('private-target.example', {
         all: true,
       });
       expect(fetchMock).not.toHaveBeenCalled();

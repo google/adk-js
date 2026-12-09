@@ -69,11 +69,13 @@ describe('OAuth2DiscoveryManager', () => {
       expect(fetch).not.toHaveBeenCalled();
     });
 
-    it('blocks 127.0.0.0/8 and cloud-metadata hostnames', async () => {
+    it('blocks 127.0.0.0/8, .local/.internal, and cloud-metadata hostnames', async () => {
       for (const url of [
         'https://127.0.0.2',
         'https://metadata.google.internal',
         'https://metadata.goog',
+        'https://service.local',
+        'https://intranet.internal',
       ]) {
         expect(await manager.discoverAuthServerMetadata(url)).toBeUndefined();
       }
@@ -290,8 +292,7 @@ describe('OAuth2DiscoveryManager', () => {
       expect(fetch).not.toHaveBeenCalled();
     });
 
-    it('allows hostname-based HTTPS discovery in browser environments without Node DNS', async () => {
-      vi.stubGlobal('window', {});
+    it('allows hostname-based HTTPS discovery in non-Node browsers without Node DNS', async () => {
       lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
       const mockMetadata = {
         issuer: 'https://auth.example.com',
@@ -303,9 +304,17 @@ describe('OAuth2DiscoveryManager', () => {
         json: async () => mockMetadata,
       } as Response);
 
-      const result = await manager.discoverAuthServerMetadata(
-        'https://auth.example.com',
-      );
+      const originalProcess = globalThis.process;
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', {env: {}});
+      let result;
+      try {
+        result = await manager.discoverAuthServerMetadata(
+          'https://auth.example.com',
+        );
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+      }
 
       expect(result).toEqual(mockMetadata);
       expect(lookupMock).not.toHaveBeenCalled();
@@ -758,8 +767,7 @@ describe('OAuth2DiscoveryManager', () => {
       expect(fetch).not.toHaveBeenCalled();
     });
 
-    it('allows hostname-based HTTPS resource discovery in browser environments without Node DNS', async () => {
-      vi.stubGlobal('window', {});
+    it('allows hostname-based HTTPS resource discovery in non-Node browsers without Node DNS', async () => {
       lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
       const mockMetadata = {
         resource: 'https://api.example.com',
@@ -770,9 +778,17 @@ describe('OAuth2DiscoveryManager', () => {
         json: async () => mockMetadata,
       } as Response);
 
-      const result = await manager.discoverResourceMetadata(
-        'https://api.example.com',
-      );
+      const originalProcess = globalThis.process;
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', {env: {}});
+      let result;
+      try {
+        result = await manager.discoverResourceMetadata(
+          'https://api.example.com',
+        );
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+      }
 
       expect(result).toEqual(mockMetadata);
       expect(lookupMock).not.toHaveBeenCalled();
@@ -916,11 +932,16 @@ describe('OAuth2DiscoveryManager', () => {
       expect(await isBlocked('https://sub.localhost/')).toBe(true);
       expect(await isBlocked('https://sub.localhost./')).toBe(true);
     });
-    it('blocks trailing-dot cloud-metadata hosts', async () => {
+    it('blocks trailing-dot cloud-metadata and .local/.internal hosts', async () => {
       expect(await isBlocked('https://metadata.google.internal./')).toBe(true);
       expect(await isBlocked('https://metadata.goog./')).toBe(true);
       expect(await isBlocked('https://sub.metadata.goog./')).toBe(true);
       expect(await isBlocked('https://metadata./')).toBe(true);
+      expect(await isBlocked('https://service.local/')).toBe(true);
+      expect(await isBlocked('https://service.local./')).toBe(true);
+      expect(await isBlocked('https://intranet.internal/')).toBe(true);
+      expect(validateDiscoveryUrl('https://service.local/')).toBe(false);
+      expect(validateDiscoveryUrl('https://intranet.internal./')).toBe(false);
     });
     it('blocks IPv6 embedded-IPv4 metadata addresses', async () => {
       expect(await isBlocked('https://[64:ff9b::a9fe:a9fe]/')).toBe(true);

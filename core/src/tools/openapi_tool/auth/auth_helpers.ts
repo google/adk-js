@@ -439,7 +439,8 @@ export function openidRecordToSchemeCredential(
  * Fetches an OpenID Connect discovery document and pairs it with a client
  * secret.
  *
- * Validates `openidUrl` with {@link assertSafeOutboundUrl} requiring HTTPS and
+ * Validates `openidUrl` with {@link assertSafeOutboundUrl} (requiring HTTPS
+ * and opting in to unresolved non-IP hostnames in non-Node browsers) and
  * blocks HTTP redirects before issuing the request.
  *
  * @param openidUrl The OpenID Connect discovery URL.
@@ -457,6 +458,7 @@ export async function openidUrlToSchemeCredential(
 ): Promise<[OpenIdConnectWithConfig, AuthCredential]> {
   const validatedUrl = await assertSafeOutboundUrl(openidUrl, {
     requireHttps: true,
+    allowUnresolvedInBrowser: true,
   });
 
   let response: Response;

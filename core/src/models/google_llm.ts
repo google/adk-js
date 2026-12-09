@@ -30,6 +30,7 @@ import {mergeTrackingHeaders} from '../utils/client_labels.js';
 import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import {GCP_DOMAIN_PREFIX_PATTERN} from '../utils/resource_name_validation.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
 import {BaseLlm} from './base_llm.js';
@@ -43,6 +44,8 @@ import {GeminiLlmConnection} from './gemini_llm_connection.js';
 import {generateContentViaInteractions} from './interactions_utils.js';
 import {LlmRequest} from './llm_request.js';
 import {createLlmResponse, LlmResponse} from './llm_response.js';
+
+const VERTEX_PROJECT_PATTERN = `(?:${GCP_DOMAIN_PREFIX_PATTERN}:)?[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\\.[a-zA-Z0-9_-]+)*`;
 
 /**
  * The parameters for creating a Gemini instance.
@@ -164,9 +167,13 @@ export class Gemini extends BaseLlm {
     // model optimizer pattern
     /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // fine-tuned vertex endpoint pattern
-    /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
+    new RegExp(
+      `^projects/${VERTEX_PROJECT_PATTERN}/locations/[a-zA-Z0-9_-]+/endpoints/[a-zA-Z0-9_-]+$`,
+    ),
     // vertex gemini long name
-    /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+    new RegExp(
+      `^projects/${VERTEX_PROJECT_PATTERN}/locations/[a-zA-Z0-9_-]+/publishers/google/models/gemini[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+)*(?:@[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+)*)?$`,
+    ),
   ];
 
   private _apiClient?: GoogleGenAI;

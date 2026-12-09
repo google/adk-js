@@ -174,13 +174,25 @@ describe('assertSafeUrlSegment', () => {
 });
 
 describe('assertSafeGcpProjectId', () => {
-  it('accepts numeric, hyphenated, underscored, and dotted IDs up to 128 chars', () => {
+  it('accepts numeric, hyphenated, underscored, dotted, and legacy domain:project IDs up to 128 chars', () => {
     expect(assertSafeGcpProjectId('123456789012')).toBe('123456789012');
     expect(assertSafeGcpProjectId('test-project')).toBe('test-project');
     expect(assertSafeGcpProjectId('my_project.v1')).toBe('my_project.v1');
     expect(assertSafeGcpProjectId('a')).toBe('a');
+    expect(assertSafeGcpProjectId('example.com:my-proj')).toBe(
+      'example.com:my-proj',
+    );
+    expect(assertSafeGcpProjectId('google.com:my-proj')).toBe(
+      'google.com:my-proj',
+    );
+    expect(assertSafeGcpProjectId('sub.domain.co.uk:123456')).toBe(
+      'sub.domain.co.uk:123456',
+    );
     const maxLenId = 'p'.repeat(128);
     expect(assertSafeGcpProjectId(maxLenId)).toBe(maxLenId);
+    const maxDomainProjId = `example.com:${'p'.repeat(128 - 'example.com:'.length)}`;
+    expect(maxDomainProjId).toHaveLength(128);
+    expect(assertSafeGcpProjectId(maxDomainProjId)).toBe(maxDomainProjId);
   });
 
   it.each([
@@ -189,12 +201,26 @@ describe('assertSafeGcpProjectId', () => {
     123,
     '',
     'p'.repeat(129),
+    `example.com:${'p'.repeat(129 - 'example.com:'.length)}`,
     '-leading-dash',
     '.leading-dot',
     '_leading-underscore',
     '..',
     'proj..ect',
-    'example.com:my-proj',
+    'http:localhost',
+    'C:evil',
+    'my-proj:action',
+    'example.com:',
+    ':my-proj',
+    '.example.com:my-proj',
+    'example.com.:my-proj',
+    'example..com:my-proj',
+    '-.-:p',
+    '-example.com:my-proj',
+    'example-.com:my-proj',
+    'example.com-:my-proj',
+    'example.com:my..proj',
+    'example.com:my-proj:extra',
     'proj/sub',
     'proj?q=1',
     'proj#frag',
@@ -452,12 +478,45 @@ describe('buildGcpResourceName', () => {
 });
 
 describe('validateGcpResourcePath', () => {
-  it('accepts valid relative resource paths', () => {
+  it('accepts valid relative resource paths including domain-scoped projects', () => {
     const path = 'projects/test-project/locations/us-central1/endpoints/ep-1';
     expect(validateGcpResourcePath(path)).toBe(path);
     expect(
       validateGcpResourcePath(`${path}:predict`, {allowedTrailingAction: true}),
     ).toBe(`${path}:predict`);
+
+    for (const domainPath of [
+      'projects/google.com:my-proj',
+      'projects/google.com:123456',
+      'projects/google.com:my-proj/locations/us-central1/endpoints/ep-1',
+    ]) {
+      expect(validateGcpResourcePath(domainPath)).toBe(domainPath);
+      expect(
+        validateGcpResourcePath(domainPath, {allowedTrailingAction: true}),
+      ).toBe(domainPath);
+    }
+    expect(
+      validateGcpResourcePath(
+        'projects/google.com:my-proj/locations/us-central1/endpoints/ep-1:predict',
+        {allowedTrailingAction: true},
+      ),
+    ).toBe(
+      'projects/google.com:my-proj/locations/us-central1/endpoints/ep-1:predict',
+    );
+  });
+
+  it('treats dotted colon-containing second segments after projects as domain-scoped project IDs before trailing-action parsing', () => {
+    expect(validateGcpResourcePath('projects/my.proj:cancel')).toBe(
+      'projects/my.proj:cancel',
+    );
+    expect(() => validateGcpResourcePath('projects/my-proj:cancel')).toThrow(
+      InputValidationError,
+    );
+    expect(
+      validateGcpResourcePath('projects/my-proj:cancel', {
+        allowedTrailingAction: true,
+      }),
+    ).toBe('projects/my-proj:cancel');
   });
 
   it.each([
@@ -477,6 +536,7 @@ describe('validateGcpResourcePath', () => {
     'projects/p\x00',
     'projects\\p',
     'projects/p:action',
+    'projects/my-proj:action',
     'projects/p:action/sub',
     'projects/p with space',
     '@evil.com/projects/p',
@@ -537,6 +597,16 @@ describe('validateGcpResourcePath', () => {
     ).toThrow(InputValidationError);
     expect(() =>
       validateGcpResourcePath('projects/@evil:predict', {
+        allowedTrailingAction: true,
+      }),
+    ).toThrow(InputValidationError);
+    expect(() =>
+      validateGcpResourcePath('projects/C:evil/locations/l', {
+        allowedTrailingAction: true,
+      }),
+    ).toThrow(InputValidationError);
+    expect(() =>
+      validateGcpResourcePath('projects/google.com:my-proj:predict', {
         allowedTrailingAction: true,
       }),
     ).toThrow(InputValidationError);
@@ -849,6 +919,10 @@ describe('assertSafeOutboundUrl', () => {
     'https://localhost/',
     'https://localhost./',
     'https://sub.localhost./',
+    'https://service.local/',
+    'https://SUB.LOCAL./',
+    'https://intranet.internal/',
+    'https://intranet.internal./',
     'https://metadata.google.internal/',
     'https://metadata.google.internal./',
     'https://metadata.goog/',
@@ -982,54 +1056,95 @@ describe('assertSafeOutboundUrl', () => {
     }
   });
 
-  it('skips Node DNS lookup for hostnames in browser environments while keeping lexical, allowlist, metadata, and IP checks', async () => {
-    vi.stubGlobal('window', {});
+  it('requires explicit allowUnresolvedInBrowser in non-Node browsers and fails closed in Node SSR', async () => {
     lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
 
-    const allowed = await assertSafeOutboundUrl(
-      'https://auth.example.com/token',
-      {requireHttps: true},
-    );
-    expect(allowed.href).toBe('https://auth.example.com/token');
+    async function runWithBrowserGlobals<T>(
+      processStub: Record<string, unknown> | undefined,
+      fn: () => Promise<T>,
+    ): Promise<T> {
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', processStub);
+      try {
+        return await fn();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    await expect(
+      runWithBrowserGlobals(undefined, () =>
+        assertSafeOutboundUrl('https://auth.example.com/token', {
+          requireHttps: true,
+        }),
+      ),
+    ).rejects.toThrow(InputValidationError);
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+
+    lookupMock.mockClear();
+    vi.stubGlobal('window', {});
+    try {
+      await expect(
+        assertSafeOutboundUrl('https://auth.example.com/token', {
+          requireHttps: true,
+          allowUnresolvedInBrowser: true,
+        }),
+      ).rejects.toThrow(InputValidationError);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+
+    lookupMock.mockClear();
+    for (const processStub of [undefined, {env: {}}]) {
+      const allowed = await runWithBrowserGlobals(processStub, () =>
+        assertSafeOutboundUrl('https://auth.example.com/token', {
+          requireHttps: true,
+          allowUnresolvedInBrowser: true,
+        }),
+      );
+      expect(allowed.href).toBe('https://auth.example.com/token');
+    }
     expect(lookupMock).not.toHaveBeenCalled();
 
-    const globalIp = await assertSafeOutboundUrl('https://8.8.8.8/token', {
-      requireHttps: true,
-    });
+    const globalIp = await runWithBrowserGlobals(undefined, () =>
+      assertSafeOutboundUrl('https://8.8.8.8/token', {
+        requireHttps: true,
+        allowUnresolvedInBrowser: true,
+      }),
+    );
     expect(globalIp.hostname).toBe('8.8.8.8');
     expect(lookupMock).not.toHaveBeenCalled();
 
+    for (const badUrl of [
+      'http://auth.example.com/token',
+      'https://localhost/token',
+      'https://metadata.google.internal/token',
+      'https://service.local/token',
+      'https://intranet.internal/token',
+      'https://169.254.169.254/token',
+      'https://127.0.0.1/token',
+      'https://[::1]/token',
+      'https://8.8.8.8../',
+    ]) {
+      await expect(
+        runWithBrowserGlobals(undefined, () =>
+          assertSafeOutboundUrl(badUrl, {
+            requireHttps: true,
+            allowUnresolvedInBrowser: true,
+          }),
+        ),
+      ).rejects.toThrow(InputValidationError);
+    }
     await expect(
-      assertSafeOutboundUrl('http://auth.example.com/token', {
-        requireHttps: true,
-      }),
+      runWithBrowserGlobals(undefined, () =>
+        assertSafeOutboundUrl('https://other.example.com/token', {
+          requireHttps: true,
+          allowedHosts: new Set(['auth.example.com']),
+          allowUnresolvedInBrowser: true,
+        }),
+      ),
     ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://other.example.com/token', {
-        requireHttps: true,
-        allowedHosts: new Set(['auth.example.com']),
-      }),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://localhost/token', {requireHttps: true}),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://metadata.google.internal/token', {
-        requireHttps: true,
-      }),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://169.254.169.254/token', {
-        requireHttps: true,
-      }),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://127.0.0.1/token', {requireHttps: true}),
-    ).rejects.toThrow(InputValidationError);
-    await expect(
-      assertSafeOutboundUrl('https://[::1]/token', {requireHttps: true}),
-    ).rejects.toThrow(InputValidationError);
-    expect(lookupMock).not.toHaveBeenCalled();
   });
 });
 

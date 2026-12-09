@@ -751,6 +751,8 @@ describe('openidUrlToSchemeCredential', () => {
     'http://169.254.169.254/latest/meta-data/',
     'https://localhost/.well-known/openid-configuration',
     'http://localhost/.well-known/openid-configuration',
+    'https://service.local/.well-known/openid-configuration',
+    'https://intranet.internal/.well-known/openid-configuration',
     'https://10.0.0.1/.well-known/openid-configuration',
     'https://127.0.0.1/.well-known/openid-configuration',
     'https://[::1]/.well-known/openid-configuration',
@@ -776,6 +778,35 @@ describe('openidUrlToSchemeCredential', () => {
       expect(fetch).not.toHaveBeenCalled();
     },
   );
+
+  it('allows hostname-based HTTPS OpenID discovery in non-Node browsers without Node DNS', async () => {
+    lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+    vi.mocked(fetch).mockResolvedValue(
+      jsonResponse({
+        authorization_endpoint: 'https://accounts.example/auth',
+        token_endpoint: 'https://accounts.example/token',
+      }),
+    );
+
+    const originalProcess = globalThis.process;
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('process', {env: {}});
+    let schemes;
+    try {
+      schemes = await openidUrlToSchemeCredential(
+        OPENID_DISCOVERY_URL,
+        [],
+        OPENID_CREDENTIAL_RECORD,
+      );
+    } finally {
+      vi.stubGlobal('process', originalProcess);
+    }
+
+    expect(schemes[0].authorizationEndpoint).toBe(
+      'https://accounts.example/auth',
+    );
+    expect(lookupMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('credentialToParam', () => {

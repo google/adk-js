@@ -16,6 +16,7 @@ import {
   isCloudMetadataHostname,
 } from '../../utils/resource_name_validation.js';
 import {
+  isInternalDomainHostname,
   isIpAddress,
   isLocalhostHostname,
   isNonGlobalAddress,
@@ -66,7 +67,7 @@ export const ProtectedResourceMetadataSchema = z.object({
 
 /**
  * Validates an OAuth2 discovery metadata endpoint URL with
- * `assertSafeOutboundUrl(..., {requireHttps: true})`.
+ * `assertSafeOutboundUrl(..., {requireHttps: true, allowUnresolvedInBrowser: true})`.
  *
  * Returns the canonical `URL.href`, `''` when `value` is blank and
  * `allowEmpty` is `true`, or `undefined` when validation fails.
@@ -102,7 +103,10 @@ export async function validateDiscoveredEndpointUrl({
     return undefined;
   }
   try {
-    const parsed = await assertSafeOutboundUrl(trimmed, {requireHttps: true});
+    const parsed = await assertSafeOutboundUrl(trimmed, {
+      requireHttps: true,
+      allowUnresolvedInBrowser: true,
+    });
     return parsed.href;
   } catch (e: unknown) {
     if (e instanceof InputValidationError) {
@@ -171,7 +175,10 @@ export class OAuth2DiscoveryManager {
   ): Promise<AuthorizationServerMetadata | undefined> {
     let url: URL;
     try {
-      url = await assertSafeOutboundUrl(issuerUrl, {requireHttps: true});
+      url = await assertSafeOutboundUrl(issuerUrl, {
+        requireHttps: true,
+        allowUnresolvedInBrowser: true,
+      });
     } catch (e: unknown) {
       if (e instanceof InputValidationError) {
         logger.warn(`Unsafe discovery URL for issuerUrl: ${e.message}`);
@@ -252,7 +259,10 @@ export class OAuth2DiscoveryManager {
   ): Promise<ProtectedResourceMetadata | undefined> {
     let url: URL;
     try {
-      url = await assertSafeOutboundUrl(resourceUrl, {requireHttps: true});
+      url = await assertSafeOutboundUrl(resourceUrl, {
+        requireHttps: true,
+        allowUnresolvedInBrowser: true,
+      });
     } catch (e: unknown) {
       if (e instanceof InputValidationError) {
         logger.warn(`Unsafe discovery URL for resourceUrl: ${e.message}`);
@@ -340,7 +350,8 @@ export function normaliseHostname(raw: string): string {
 /**
  * Validates that an OAuth2 discovery URL uses HTTPS, carries no control
  * characters, authority backslashes, or embedded credentials, and does not
- * target localhost, cloud metadata endpoints, or non-global IP literals.
+ * target localhost, cloud metadata endpoints, `.local`/`.internal` hostnames,
+ * or non-global IP literals.
  */
 export function validateDiscoveryUrl(urlStr: string): boolean {
   try {
@@ -387,6 +398,7 @@ export function validateDiscoveryUrl(urlStr: string): boolean {
     if (
       isLocalhostHostname(host) ||
       isCloudMetadataHostname(host) ||
+      isInternalDomainHostname(host) ||
       (isIpAddress(addr) && isNonGlobalAddress(addr))
     ) {
       logger.warn(`Unsafe host for discovery URL: ${host}`);

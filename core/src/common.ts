@@ -70,7 +70,10 @@ export type {
   LangGraphSystemMessage,
 } from './agents/langgraph_agent.js';
 export {LiveRequestQueue} from './agents/live_request_queue.js';
-export type {LiveRequest} from './agents/live_request_queue.js';
+export type {
+  LiveRequest,
+  LiveRequestQueueOptions,
+} from './agents/live_request_queue.js';
 export {
   LlmAgent as Agent,
   LlmAgent,
@@ -538,11 +541,7 @@ export type {
   ExperimentalFeature,
   TelemetryConfig,
 } from './telemetry/api/instrumentation.js';
-export {
-  AgentTool,
-  ISOLATE_CHILD_SESSIONS_SYMBOL,
-  isAgentTool,
-} from './tools/agent_tool.js';
+export {AgentTool, isAgentTool} from './tools/agent_tool.js';
 export type {AgentToolConfig} from './tools/agent_tool.js';
 export {
   AuthenticatedFunctionTool,

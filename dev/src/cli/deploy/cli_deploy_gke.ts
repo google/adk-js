@@ -481,16 +481,6 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
   const hasApiAuth =
     options.authToken !== undefined ||
     options.authTokenSecretName !== undefined;
-  if (hasApiAuth && options.allowUnauthenticated === true) {
-    throw new Error(
-      'Cannot combine --allow_unauthenticated_api with --auth_token or --auth_token_secret_name.',
-    );
-  }
-  if (!hasApiAuth && options.allowUnauthenticated !== true) {
-    throw new Error(
-      'Refusing to deploy to GKE without API authentication configured. Pass --auth_token, --auth_token_secret_name, or pass --allow_unauthenticated_api to deploy unauthenticated.',
-    );
-  }
 
   assertValidClusterName(options.clusterName);
   assertValidK8sServiceName(options.serviceName);
@@ -552,7 +542,6 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
     a2a: options.a2a,
     agentFileLoadOptions: options.agentFileLoadOptions,
     adkVersion,
-    allowUnauthenticated: !hasApiAuth && options.allowUnauthenticated === true,
     enableDevRoutes: options.enableDevRoutes,
   });
 
@@ -573,6 +562,11 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
   });
 
   warnIfWithUi(options.withUi, (msg) => logger.warn(msg));
+  if (!hasApiAuth && serviceType !== 'ClusterIP') {
+    logger.warn(
+      `SECURITY WARNING: deploying GKE Service with type ${serviceType} WITHOUT API authentication configured, so any caller that can reach the service can invoke the agent. Pass --auth_token or --auth_token_secret_name to require a bearer credential.`,
+    );
+  }
   if (
     options.a2a &&
     !options.a2aAuthToken &&
