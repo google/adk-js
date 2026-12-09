@@ -5,9 +5,9 @@
  */
 
 import {Part} from '@google/genai';
-import * as fs from 'fs/promises';
-import * as path from 'path';
-import {fileURLToPath, pathToFileURL} from 'url';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
@@ -24,20 +24,15 @@ import {
 } from './base_artifact_service.js';
 
 const USER_NAMESPACE_PREFIX = 'user:';
-const MAX_SYMLINK_DEPTH = 40;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 
-function isMissingOrNotDirError(e: unknown): boolean {
+function isErrorWithCode(e: unknown, ...codes: readonly string[]): boolean {
   return (
     typeof e === 'object' &&
     e !== null &&
     'code' in e &&
-    (e.code === 'ENOENT' || e.code === 'ENOTDIR')
-  );
-}
-
-function isSymlinkLoopError(e: unknown): boolean {
-  return (
-    typeof e === 'object' && e !== null && 'code' in e && e.code === 'ELOOP'
+    typeof e.code === 'string' &&
+    codes.includes(e.code)
   );
 }
 
@@ -49,248 +44,79 @@ function isInputValidationError(e: unknown): e is InputValidationError {
 }
 
 /**
- * Strips Windows NT/Win32 extended-length or object-manager namespace prefixes
- * (`\\?\`, `\??\`, `\\?\UNC\`, `\??\UNC\`) so `path.parse` and `path.relative`
- * compare canonical drive and UNC paths uniformly.
+ * Resolves `targetPath` through symlinks by walking upward to the nearest
+ * existing ancestor via `fs.lstat`, resolving it with `fs.realpath`, and
+ * joining any non-existent trailing segments lexically.
+ *
+ * @throws {InputValidationError} If `targetPath` hits a symlink loop or
+ *     references a dangling symbolic link.
  */
-export function stripWin32NamespacePrefix(
+async function resolveWithNearestExistingAncestor(
   targetPath: string,
-  sep = path.sep,
-): string {
-  if (sep !== '\\') {
-    return targetPath;
-  }
-  if (
-    targetPath.startsWith('\\\\?\\UNC\\') ||
-    targetPath.startsWith('\\??\\UNC\\')
-  ) {
-    return `\\\\${targetPath.slice('\\\\?\\UNC\\'.length)}`;
-  }
-  if (
-    (targetPath.startsWith('\\\\?\\') || targetPath.startsWith('\\??\\')) &&
-    /^[A-Za-z]:[\\/]/.test(targetPath.slice(4))
-  ) {
-    return targetPath.slice(4);
-  }
-  return targetPath;
-}
+  label: string,
+): Promise<string> {
+  let current = path.resolve(targetPath);
+  const missingTail: string[] = [];
 
-/**
- * Normalizes a relative symlink target on Windows (`sep === '\\'`) to match
- * Windows NT `IopGraftName`, which collapses `.` and `..` segments lexically
- * inside relative symlink targets before resolving intermediate reparse points.
- */
-export function normalizeRelativeSymlinkTarget(
-  linkTarget: string,
-  pathImpl: Pick<typeof path, 'sep' | 'normalize'> = path,
-): string {
-  return pathImpl.sep === '\\' ? pathImpl.normalize(linkTarget) : linkTarget;
-}
-
-function splitPathSegments(relativePart: string, sep = path.sep): string[] {
-  const parts =
-    sep === '/' ? relativePart.split('/') : relativePart.split(/[\\/]/);
-  return parts.filter((segment) => segment.length > 0 && segment !== '.');
-}
-
-async function resolveRealExistingPath({
-  existingPath,
-  label,
-  pathImpl = path,
-  fsImpl = fs,
-}: {
-  existingPath: string;
-  label: string;
-  pathImpl?: Pick<typeof path, 'sep'>;
-  fsImpl?: Pick<typeof fs, 'realpath'>;
-}): Promise<string> {
-  try {
-    return stripWin32NamespacePrefix(
-      await fsImpl.realpath(existingPath),
-      pathImpl.sep,
-    );
-  } catch (e: unknown) {
-    if (isSymlinkLoopError(e)) {
-      throw new InputValidationError(
-        `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
-        {cause: e},
-      );
-    }
-    throw e;
-  }
-}
-
-/** Options for {@link resolveWithNearestExistingAncestor}. */
-export interface ResolvePathOptions {
-  targetPath: string;
-  label: string;
-  pathImpl?: Pick<
-    typeof path,
-    'sep' | 'isAbsolute' | 'parse' | 'dirname' | 'join' | 'normalize'
-  >;
-  fsImpl?: Pick<typeof fs, 'realpath' | 'lstat' | 'readlink'>;
-  cwd?: string;
-}
-
-/**
- * Resolves `targetPath` through symlinks, including dangling symlinks and
- * uncreated trailing segments, walking segment by segment on POSIX so `..`
- * never collapses lexically across an unresolved symlink, while modeling
- * Windows NT lexical `..` folding inside relative symlink targets.
- */
-export async function resolveWithNearestExistingAncestor({
-  targetPath,
-  label,
-  pathImpl = path,
-  fsImpl = fs,
-  cwd,
-}: ResolvePathOptions): Promise<string> {
-  try {
-    return stripWin32NamespacePrefix(
-      await fsImpl.realpath(targetPath),
-      pathImpl.sep,
-    );
-  } catch (e: unknown) {
-    if (isSymlinkLoopError(e)) {
-      throw new InputValidationError(
-        `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
-        {cause: e},
-      );
-    }
-    if (!isMissingOrNotDirError(e)) {
-      throw e;
-    }
-  }
-
-  const normalizedTarget = stripWin32NamespacePrefix(targetPath, pathImpl.sep);
-  const getCwd = () =>
-    stripWin32NamespacePrefix(cwd ?? process.cwd(), pathImpl.sep);
-  let existingPrefix: string;
-  let pending: string[];
-  if (pathImpl.isAbsolute(normalizedTarget)) {
-    const parsedRoot = pathImpl.parse(normalizedTarget).root;
-    existingPrefix =
-      parsedRoot === pathImpl.sep && pathImpl.sep === '\\'
-        ? pathImpl.parse(getCwd()).root
-        : parsedRoot;
-    pending = splitPathSegments(
-      normalizedTarget.slice(parsedRoot.length),
-      pathImpl.sep,
-    );
-  } else {
-    const resolvedCwd = getCwd();
-    const cwdRoot = pathImpl.parse(resolvedCwd).root;
-    existingPrefix = cwdRoot;
-    pending = [
-      ...splitPathSegments(resolvedCwd.slice(cwdRoot.length), pathImpl.sep),
-      ...splitPathSegments(normalizedTarget, pathImpl.sep),
-    ];
-  }
-
-  const missingSegments: string[] = [];
-  let symlinkDepth = 0;
-
-  while (pending.length > 0) {
-    const segment = pending.shift();
-    if (segment === undefined) {
-      break;
-    }
-
-    if (segment === '..') {
-      if (missingSegments.length > 0) {
-        missingSegments.pop();
-      } else {
-        existingPrefix = pathImpl.dirname(existingPrefix);
-      }
-      continue;
-    }
-
-    if (missingSegments.length > 0) {
-      missingSegments.push(segment);
-      continue;
-    }
-
-    const candidate = pathImpl.join(existingPrefix, segment);
-    let isSymlink = false;
+  while (true) {
     try {
-      const stat = await fsImpl.lstat(candidate);
-      isSymlink = stat.isSymbolicLink();
-    } catch (e: unknown) {
-      if (isSymlinkLoopError(e)) {
-        throw new InputValidationError(
-          `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
-          {cause: e},
-        );
-      }
-      if (isMissingOrNotDirError(e)) {
-        missingSegments.push(segment);
-        continue;
-      }
-      throw e;
-    }
-
-    if (isSymlink) {
-      symlinkDepth++;
-      if (symlinkDepth > MAX_SYMLINK_DEPTH) {
-        throw new InputValidationError(
-          `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
-        );
-      }
-      let rawLinkTarget: string;
+      const stat = await fs.lstat(current);
       try {
-        rawLinkTarget = await fsImpl.readlink(candidate);
+        const resolved = await fs.realpath(current);
+        return missingTail.length === 0
+          ? resolved
+          : path.join(resolved, ...missingTail);
       } catch (e: unknown) {
-        if (isSymlinkLoopError(e)) {
+        if (stat.isSymbolicLink() && isErrorWithCode(e, 'ENOENT', 'ENOTDIR')) {
           throw new InputValidationError(
-            `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
+            `[FileArtifactService] ${label} must not reference a dangling symbolic link.`,
             {cause: e},
           );
         }
         throw e;
       }
-      const linkTarget = stripWin32NamespacePrefix(rawLinkTarget, pathImpl.sep);
-      if (pathImpl.isAbsolute(linkTarget)) {
-        const parsedTargetRoot = pathImpl.parse(linkTarget).root;
-        existingPrefix =
-          parsedTargetRoot === pathImpl.sep && pathImpl.sep === '\\'
-            ? pathImpl.parse(existingPrefix).root
-            : parsedTargetRoot;
-        pending.unshift(
-          ...splitPathSegments(
-            linkTarget.slice(parsedTargetRoot.length),
-            pathImpl.sep,
-          ),
-        );
-      } else {
-        pending.unshift(
-          ...splitPathSegments(
-            normalizeRelativeSymlinkTarget(linkTarget, pathImpl),
-            pathImpl.sep,
-          ),
+    } catch (e: unknown) {
+      if (isInputValidationError(e)) {
+        throw e;
+      }
+      if (isErrorWithCode(e, 'ELOOP')) {
+        throw new InputValidationError(
+          `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
+          {cause: e},
         );
       }
-      continue;
-    }
-
-    existingPrefix = candidate;
-  }
-
-  let canonicalPrefix = existingPrefix;
-  try {
-    canonicalPrefix = await resolveRealExistingPath({
-      existingPath: existingPrefix,
-      label,
-      pathImpl,
-      fsImpl,
-    });
-  } catch (e: unknown) {
-    if (!isMissingOrNotDirError(e)) {
-      throw e;
+      if (!isErrorWithCode(e, 'ENOENT', 'ENOTDIR')) {
+        throw e;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return missingTail.length === 0
+          ? current
+          : path.join(current, ...missingTail);
+      }
+      missingTail.unshift(path.basename(current));
+      current = parent;
     }
   }
-  return missingSegments.length === 0
-    ? canonicalPrefix
-    : pathImpl.join(canonicalPrefix, ...missingSegments);
+}
+
+function isRelativeOutsideRoot(relative: string, allowEqual = false): boolean {
+  if (!allowEqual && relative === '') {
+    return true;
+  }
+  return (
+    relative === '..' ||
+    relative.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relative)
+  );
+}
+
+function isPathOutsideRoot(
+  root: string,
+  target: string,
+  allowEqual = false,
+): boolean {
+  return isRelativeOutsideRoot(path.relative(root, target), allowEqual);
 }
 
 interface AssertRealPathInsideRootParams {
@@ -306,29 +132,102 @@ interface AssertRealPathInsideRootParams {
  * This `realpath`-based containment check is not a kernel sandbox: it does not
  * prevent TOCTOU races, hardlinks, or bind mounts.
  *
+ * @return The resolved `rootDir` path.
  * @throws {InputValidationError} If `targetPath` resolves to `rootDir` itself,
- *     escapes `rootDir`, or triggers a symlink loop.
+ *     escapes `rootDir`, references a dangling symlink, or triggers a symlink
+ *     loop.
  */
 async function assertRealPathInsideRoot({
   targetPath,
   rootDir,
   label,
-}: AssertRealPathInsideRootParams): Promise<void> {
+}: AssertRealPathInsideRootParams): Promise<string> {
   const [realRoot, realTarget] = await Promise.all([
-    resolveWithNearestExistingAncestor({targetPath: rootDir, label: 'rootDir'}),
-    resolveWithNearestExistingAncestor({targetPath, label}),
+    resolveWithNearestExistingAncestor(rootDir, 'rootDir'),
+    resolveWithNearestExistingAncestor(targetPath, label),
   ]);
-  const relative = path.relative(realRoot, realTarget);
-  if (
-    relative === '' ||
-    relative === '..' ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  ) {
+  if (isPathOutsideRoot(realRoot, realTarget)) {
     throw new InputValidationError(
       `[FileArtifactService] ${label} escapes storage root.`,
     );
   }
+  return realRoot;
+}
+
+async function assertNotSymlink({
+  targetPath,
+  label,
+  message,
+}: {
+  targetPath: string;
+  label: string;
+  message?: string;
+}): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw new InputValidationError(
+        message ??
+          `[FileArtifactService] ${label} must not be a symbolic link.`,
+      );
+    }
+    return true;
+  } catch (e: unknown) {
+    if (isErrorWithCode(e, 'ENOENT', 'ENOTDIR')) {
+      return false;
+    }
+    if (isErrorWithCode(e, 'ELOOP')) {
+      throw new InputValidationError(
+        `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
+        {cause: e},
+      );
+    }
+    throw e;
+  }
+}
+
+/**
+ * Verifies that `versionDir` and its parent `versions` directory are not
+ * symbolic links and that `versionDir` resolves strictly inside `scopeRoot`.
+ */
+async function assertContainedVersionDir(
+  versionDir: string,
+  scopeRoot: string,
+): Promise<void> {
+  await assertRealPathInsideRoot({
+    targetPath: versionDir,
+    rootDir: scopeRoot,
+    label: 'versionDir',
+  });
+  await assertNotSymlink({
+    targetPath: path.dirname(versionDir),
+    label: 'versionsDir',
+  });
+  await assertNotSymlink({
+    targetPath: versionDir,
+    label: 'versionDir',
+  });
+}
+
+/**
+ * Verifies that a version file (`contentPath` or `metadataPath`) is not a
+ * symbolic link and resolves strictly inside `versionDir`.
+ */
+async function assertContainedVersionFile({
+  targetPath,
+  versionDir,
+  label,
+}: {
+  targetPath: string;
+  versionDir: string;
+  label: string;
+}): Promise<void> {
+  await assertRealPathInsideRoot({
+    targetPath,
+    rootDir: versionDir,
+    label,
+  });
+  await assertNotSymlink({targetPath, label});
 }
 
 async function assertNoSymlinksInChain({
@@ -343,24 +242,13 @@ async function assertNoSymlinksInChain({
   let current = baseDir;
   for (const segment of segments) {
     current = path.join(current, segment);
-    try {
-      const stat = await fs.lstat(current);
-      if (stat.isSymbolicLink()) {
-        throw new InputValidationError(
-          `[FileArtifactService] ${label} must not traverse a symbolic link.`,
-        );
-      }
-    } catch (e: unknown) {
-      if (isMissingOrNotDirError(e)) {
-        return;
-      }
-      if (isSymlinkLoopError(e)) {
-        throw new InputValidationError(
-          `[FileArtifactService] Too many levels of symbolic links while resolving ${label}.`,
-          {cause: e},
-        );
-      }
-      throw e;
+    const exists = await assertNotSymlink({
+      targetPath: current,
+      label,
+      message: `[FileArtifactService] ${label} must not traverse a symbolic link.`,
+    });
+    if (!exists) {
+      return;
     }
   }
 }
@@ -382,20 +270,56 @@ async function assertScopeRootInsideRoot({
   structuralSegments,
   label,
 }: AssertScopeRootInsideRootParams): Promise<void> {
-  await assertRealPathInsideRoot({
+  const realRoot = await assertRealPathInsideRoot({
     targetPath: scopeRoot,
     rootDir,
     label,
-  });
-  const realRoot = await resolveWithNearestExistingAncestor({
-    targetPath: rootDir,
-    label: 'rootDir',
   });
   await assertNoSymlinksInChain({
     baseDir: realRoot,
     segments: structuralSegments,
     label,
   });
+}
+
+async function resolveContainedArtifactLocation({
+  rootDir,
+  userId,
+  sessionId,
+  filename,
+}: {
+  rootDir: string;
+  userId: string;
+  sessionId: string | undefined;
+  filename: string;
+}): Promise<{artifactDir: string; scopeRoot: string}> {
+  const {artifactDir, scopeRoot, structuralSegments} = resolveArtifactLocation({
+    rootDir,
+    userId,
+    sessionId,
+    filename,
+  });
+  await assertScopeRootInsideRoot({
+    scopeRoot,
+    rootDir,
+    structuralSegments,
+    label: 'scopeRoot',
+  });
+  const realScopeRoot = await assertRealPathInsideRoot({
+    targetPath: artifactDir,
+    rootDir: scopeRoot,
+    label: 'artifactDir',
+  });
+  const artifactSegments = path
+    .relative(scopeRoot, artifactDir)
+    .split(path.sep)
+    .filter((segment) => segment.length > 0);
+  await assertNoSymlinksInChain({
+    baseDir: realScopeRoot,
+    segments: artifactSegments,
+    label: 'artifactDir',
+  });
+  return {artifactDir, scopeRoot};
 }
 
 /**
@@ -456,13 +380,12 @@ export class FileArtifactService implements BaseArtifactService {
       throw new Error('Artifact must have either inlineData or text content.');
     }
 
-    const {artifactDir, scopeRoot, structuralSegments} =
-      resolveArtifactLocation({
-        rootDir: this.rootDir,
-        userId,
-        sessionId,
-        filename,
-      });
+    const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
+      rootDir: this.rootDir,
+      userId,
+      sessionId,
+      filename,
+    });
     if (
       path
         .basename(artifactDir)
@@ -473,17 +396,6 @@ export class FileArtifactService implements BaseArtifactService {
         'Artifact filename is reserved for version metadata.',
       );
     }
-    await assertScopeRootInsideRoot({
-      scopeRoot,
-      rootDir: this.rootDir,
-      structuralSegments,
-      label: 'scopeRoot',
-    });
-    await assertRealPathInsideRoot({
-      targetPath: artifactDir,
-      rootDir: scopeRoot,
-      label: 'artifactDir',
-    });
     await fs.mkdir(artifactDir, {recursive: true});
 
     const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
@@ -492,19 +404,21 @@ export class FileArtifactService implements BaseArtifactService {
 
     const versionsDir = getVersionsDir(artifactDir);
     const versionDir = path.join(versionsDir, nextVersion.toString());
-    await assertRealPathInsideRoot({
-      targetPath: versionDir,
-      rootDir: scopeRoot,
-      label: 'versionDir',
-    });
+    await assertContainedVersionDir(versionDir, scopeRoot);
     await fs.mkdir(versionDir, {recursive: true});
 
     const storedFilename = path.basename(artifactDir); // using the directory name which is the sanitized filename
     const contentPath = path.join(versionDir, storedFilename);
-    await assertRealPathInsideRoot({
+    await assertContainedVersionFile({
       targetPath: contentPath,
-      rootDir: scopeRoot,
+      versionDir,
       label: 'contentPath',
+    });
+    const metadataPath = path.join(versionDir, 'metadata.json');
+    await assertContainedVersionFile({
+      targetPath: metadataPath,
+      versionDir,
+      label: 'metadataPath',
     });
 
     let mimeType: string | undefined;
@@ -524,13 +438,7 @@ export class FileArtifactService implements BaseArtifactService {
       mimeType = artifact.fileData!.mimeType;
     }
 
-    const canonicalUri = await getCanonicalUri(
-      this.rootDir,
-      userId,
-      sessionId,
-      filename,
-      nextVersion,
-    );
+    const canonicalUri = buildCanonicalUri(artifactDir, nextVersion);
     const metadata: FileArtifactVersion = {
       fileName: filename,
       mimeType,
@@ -540,12 +448,6 @@ export class FileArtifactService implements BaseArtifactService {
       customMetadata,
     };
 
-    const metadataPath = path.join(versionDir, 'metadata.json');
-    await assertRealPathInsideRoot({
-      targetPath: metadataPath,
-      rootDir: scopeRoot,
-      label: 'metadataPath',
-    });
     await writeMetadata(metadataPath, metadata);
 
     return nextVersion;
@@ -558,23 +460,11 @@ export class FileArtifactService implements BaseArtifactService {
     version,
   }: LoadArtifactRequest): Promise<Part | undefined> {
     try {
-      const {artifactDir, scopeRoot, structuralSegments} =
-        resolveArtifactLocation({
-          rootDir: this.rootDir,
-          userId,
-          sessionId,
-          filename,
-        });
-      await assertScopeRootInsideRoot({
-        scopeRoot,
+      const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
-        structuralSegments,
-        label: 'scopeRoot',
-      });
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: scopeRoot,
-        label: 'artifactDir',
+        userId,
+        sessionId,
+        filename,
       });
 
       try {
@@ -609,15 +499,11 @@ export class FileArtifactService implements BaseArtifactService {
         getVersionsDir(artifactDir),
         versionToLoad.toString(),
       );
-      await assertRealPathInsideRoot({
-        targetPath: versionDir,
-        rootDir: scopeRoot,
-        label: 'versionDir',
-      });
+      await assertContainedVersionDir(versionDir, scopeRoot);
       const metadataPath = path.join(versionDir, 'metadata.json');
-      await assertRealPathInsideRoot({
+      await assertContainedVersionFile({
         targetPath: metadataPath,
-        rootDir: scopeRoot,
+        versionDir,
         label: 'metadataPath',
       });
       const metadata = await readMetadata(metadataPath);
@@ -628,44 +514,10 @@ export class FileArtifactService implements BaseArtifactService {
         };
       }
 
-      const storedFilename = path.basename(artifactDir);
-      let contentPath = path.join(versionDir, storedFilename);
-
-      if (metadata.canonicalUri) {
-        const uriPath = fileUriToPath(metadata.canonicalUri);
-        if (uriPath) {
-          let canonicalUriInsideVersionDir = false;
-          try {
-            await assertRealPathInsideRoot({
-              targetPath: uriPath,
-              rootDir: versionDir,
-              label: 'canonicalUri',
-            });
-            canonicalUriInsideVersionDir = true;
-          } catch (e: unknown) {
-            if (!isInputValidationError(e)) {
-              throw e;
-            }
-            logger.warn(
-              `[FileArtifactService] loadArtifact: Ignoring canonicalUri outside artifact version directory for artifact ${filename}, falling back to content path ${contentPath}`,
-            );
-          }
-          if (canonicalUriInsideVersionDir) {
-            try {
-              await fs.access(uriPath);
-              contentPath = uriPath;
-            } catch {
-              logger.warn(
-                `[FileArtifactService] loadArtifact: Artifact ${filename} missing at ${uriPath}, falling back to content path ${contentPath}`,
-              );
-            }
-          }
-        }
-      }
-
-      await assertRealPathInsideRoot({
+      const contentPath = path.join(versionDir, path.basename(artifactDir));
+      await assertContainedVersionFile({
         targetPath: contentPath,
-        rootDir: scopeRoot,
+        versionDir,
         label: 'contentPath',
       });
 
@@ -713,12 +565,6 @@ export class FileArtifactService implements BaseArtifactService {
   }: ListArtifactKeysRequest): Promise<string[]> {
     const filenames: Set<string> = new Set();
     const userRoot = getUserRoot(this.rootDir, userId);
-    await assertScopeRootInsideRoot({
-      scopeRoot: userRoot,
-      rootDir: this.rootDir,
-      structuralSegments: ['users', userId],
-      label: 'userRoot',
-    });
 
     // Session artifacts
     if (sessionId !== undefined) {
@@ -783,23 +629,11 @@ export class FileArtifactService implements BaseArtifactService {
     filename,
   }: DeleteArtifactRequest): Promise<void> {
     try {
-      const {artifactDir, scopeRoot, structuralSegments} =
-        resolveArtifactLocation({
-          rootDir: this.rootDir,
-          userId,
-          sessionId,
-          filename,
-        });
-      await assertScopeRootInsideRoot({
-        scopeRoot,
+      const {artifactDir} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
-        structuralSegments,
-        label: 'scopeRoot',
-      });
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: scopeRoot,
-        label: 'artifactDir',
+        userId,
+        sessionId,
+        filename,
       });
       await fs.rm(artifactDir, {recursive: true, force: true});
     } catch (e: unknown) {
@@ -819,23 +653,11 @@ export class FileArtifactService implements BaseArtifactService {
     filename,
   }: ListVersionsRequest): Promise<number[]> {
     try {
-      const {artifactDir, scopeRoot, structuralSegments} =
-        resolveArtifactLocation({
-          rootDir: this.rootDir,
-          userId,
-          sessionId,
-          filename,
-        });
-      await assertScopeRootInsideRoot({
-        scopeRoot,
+      const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
-        structuralSegments,
-        label: 'scopeRoot',
-      });
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: scopeRoot,
-        label: 'artifactDir',
+        userId,
+        sessionId,
+        filename,
       });
       return await getArtifactVersionsFromDir(artifactDir, scopeRoot);
     } catch (e: unknown) {
@@ -856,41 +678,32 @@ export class FileArtifactService implements BaseArtifactService {
     filename,
   }: ListVersionsRequest): Promise<ArtifactVersion[]> {
     try {
-      const {artifactDir, scopeRoot, structuralSegments} =
-        resolveArtifactLocation({
-          rootDir: this.rootDir,
-          userId,
-          sessionId,
-          filename,
-        });
-      await assertScopeRootInsideRoot({
-        scopeRoot,
+      const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
-        structuralSegments,
-        label: 'scopeRoot',
-      });
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: scopeRoot,
-        label: 'artifactDir',
+        userId,
+        sessionId,
+        filename,
       });
       const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
       const artifactVersions: ArtifactVersion[] = [];
 
       for (const version of versions) {
-        const metadataPath = path.join(
+        const versionDir = path.join(
           getVersionsDir(artifactDir),
           version.toString(),
-          'metadata.json',
         );
+        const metadataPath = path.join(versionDir, 'metadata.json');
         try {
-          await assertRealPathInsideRoot({
+          await assertContainedVersionDir(versionDir, scopeRoot);
+          await assertContainedVersionFile({
             targetPath: metadataPath,
-            rootDir: scopeRoot,
+            versionDir,
             label: 'metadataPath',
           });
           const metadata = await readMetadata(metadataPath);
-          artifactVersions.push(metadata);
+          artifactVersions.push(
+            buildArtifactVersion({artifactDir, version, metadata}),
+          );
         } catch (e: unknown) {
           if (isInputValidationError(e)) {
             throw e;
@@ -921,23 +734,11 @@ export class FileArtifactService implements BaseArtifactService {
     version,
   }: LoadArtifactRequest): Promise<ArtifactVersion | undefined> {
     try {
-      const {artifactDir, scopeRoot, structuralSegments} =
-        resolveArtifactLocation({
-          rootDir: this.rootDir,
-          userId,
-          sessionId,
-          filename,
-        });
-      await assertScopeRootInsideRoot({
-        scopeRoot,
+      const {artifactDir, scopeRoot} = await resolveContainedArtifactLocation({
         rootDir: this.rootDir,
-        structuralSegments,
-        label: 'scopeRoot',
-      });
-      await assertRealPathInsideRoot({
-        targetPath: artifactDir,
-        rootDir: scopeRoot,
-        label: 'artifactDir',
+        userId,
+        sessionId,
+        filename,
       });
 
       const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
@@ -955,17 +756,23 @@ export class FileArtifactService implements BaseArtifactService {
         versionToRead = version;
       }
 
-      const metadataPath = path.join(
+      const versionDir = path.join(
         getVersionsDir(artifactDir),
         versionToRead.toString(),
-        'metadata.json',
       );
-      await assertRealPathInsideRoot({
+      await assertContainedVersionDir(versionDir, scopeRoot);
+      const metadataPath = path.join(versionDir, 'metadata.json');
+      await assertContainedVersionFile({
         targetPath: metadataPath,
-        rootDir: scopeRoot,
+        versionDir,
         label: 'metadataPath',
       });
-      return await readMetadata(metadataPath);
+      const metadata = await readMetadata(metadataPath);
+      return buildArtifactVersion({
+        artifactDir,
+        version: versionToRead,
+        metadata,
+      });
     } catch (e: unknown) {
       if (isInputValidationError(e)) {
         throw e;
@@ -998,6 +805,11 @@ export function assertSafeSegment(value: string, label: string): void {
   }
 }
 
+/**
+ * Verifies that `resolvedPath` stays lexically inside `rootDir`.
+ *
+ * @throws {InputValidationError} If `resolvedPath` escapes `rootDir`.
+ */
 export function assertInsideRoot(
   resolvedPath: string,
   rootDir: string,
@@ -1005,13 +817,16 @@ export function assertInsideRoot(
 ): void {
   const root = path.resolve(rootDir);
   const resolved = path.resolve(resolvedPath);
-  if (!resolved.startsWith(root + path.sep) && resolved !== root) {
-    throw new Error(
+  if (isPathOutsideRoot(root, resolved, true)) {
+    throw new InputValidationError(
       `[FileArtifactService] ${label} escapes storage root. Resolved: ${resolved}, Root: ${root}`,
     );
   }
 }
 
+/**
+ * Returns the storage directory for a user's artifacts under `rootDir`.
+ */
 export function getUserRoot(rootDir: string, userId: string): string {
   assertSafeSegment(userId, 'userId');
   const result = path.join(rootDir, 'users', userId);
@@ -1023,6 +838,9 @@ function getUserArtifactsDir(userRoot: string): string {
   return path.join(userRoot, 'artifacts');
 }
 
+/**
+ * Returns the storage directory for a session's artifacts under `baseRoot`.
+ */
 export function getSessionArtifactsDir(
   baseRoot: string,
   sessionId: string,
@@ -1052,6 +870,12 @@ function resolveArtifactLocation({
   scopeRoot: string;
   structuralSegments: readonly string[];
 } {
+  if (typeof filename !== 'string' || filename.includes('\0')) {
+    throw new InputValidationError(
+      '[FileArtifactService] Artifact filename must be a string without null bytes.',
+    );
+  }
+
   const userRoot = getUserRoot(rootDir, userId);
   let scopeRoot: string;
   let structuralSegments: readonly string[];
@@ -1070,18 +894,28 @@ function resolveArtifactLocation({
   }
   cleanFilename = cleanFilename.trim();
 
-  if (path.isAbsolute(cleanFilename)) {
-    throw new Error(`Absolute artifact filename ${filename} is not permitted.`);
+  if (
+    path.isAbsolute(cleanFilename) ||
+    path.win32.isAbsolute(cleanFilename) ||
+    WINDOWS_DRIVE_RE.test(cleanFilename)
+  ) {
+    throw new InputValidationError(
+      `[FileArtifactService] Absolute artifact filename ${filename} is not permitted.`,
+    );
+  }
+
+  if (cleanFilename.split(/[\\/]/).includes('..')) {
+    throw new InputValidationError(
+      `[FileArtifactService] Artifact filename ${filename} escapes storage directory.`,
+    );
   }
 
   const resolvedDir = path.resolve(scopeRoot, cleanFilename);
   const relative = path.relative(scopeRoot, resolvedDir);
-  if (
-    relative === '..' ||
-    relative.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relative)
-  ) {
-    throw new Error(`Artifact filename ${filename} escapes storage directory.`);
+  if (isRelativeOutsideRoot(relative, true)) {
+    throw new InputValidationError(
+      `[FileArtifactService] Artifact filename ${filename} escapes storage directory.`,
+    );
   }
   const artifactDir =
     relative === '' || relative === '.'
@@ -1108,6 +942,7 @@ async function getArtifactVersionsFromDir(
     rootDir: scopeRoot,
     label: 'versionsDir',
   });
+  await assertNotSymlink({targetPath: versionsDir, label: 'versionsDir'});
   try {
     const files = await fs.readdir(versionsDir, {withFileTypes: true});
     const versions = files
@@ -1125,36 +960,39 @@ async function getArtifactVersionsFromDir(
 }
 
 /**
- * Gets the canonical URI for an artifact version.
- *
- * @param rootDir The root directory.
- * @param userId The user ID.
- * @param sessionId The session ID.
- * @param filename The filename.
- * @param version The version.
- * @returns A promise that resolves to the canonical URI.
+ * Computes the canonical `file://` URI for an artifact payload from layout.
  */
-async function getCanonicalUri(
-  rootDir: string,
-  userId: string,
-  sessionId: string | undefined,
-  filename: string,
-  version: number,
-): Promise<string> {
-  const {artifactDir} = resolveArtifactLocation({
-    rootDir,
-    userId,
-    sessionId,
-    filename,
-  });
-  const storedFilename = path.basename(artifactDir);
-  const versionsDir = getVersionsDir(artifactDir);
+function buildCanonicalUri(artifactDir: string, version: number): string {
   const payloadPath = path.join(
-    versionsDir,
+    getVersionsDir(artifactDir),
     version.toString(),
-    storedFilename,
+    path.basename(artifactDir),
   );
   return pathToFileURL(payloadPath).toString();
+}
+
+/**
+ * Builds an {@link ArtifactVersion} payload from on-disk metadata, recomputing
+ * `canonicalUri` from layout unless the record is a legacy `fileUri`-only
+ * entry with no `canonicalUri`.
+ */
+function buildArtifactVersion({
+  artifactDir,
+  version,
+  metadata,
+}: {
+  artifactDir: string;
+  version: number;
+  metadata: FileArtifactVersion;
+}): ArtifactVersion {
+  if (metadata.fileUri && metadata.canonicalUri === undefined) {
+    return {...metadata, version};
+  }
+  return {
+    ...metadata,
+    version,
+    canonicalUri: buildCanonicalUri(artifactDir, version),
+  };
 }
 
 /**
@@ -1187,6 +1025,7 @@ async function readMetadata(
  * Gets the latest metadata for an artifact.
  *
  * @param artifactDir The artifact directory.
+ * @param scopeRoot The user or session artifact scope directory.
  * @returns A promise that resolves to the latest metadata.
  */
 async function getLatestMetadata(
@@ -1198,14 +1037,15 @@ async function getLatestMetadata(
     return undefined;
   }
   const latestVersion = versions[versions.length - 1];
-  const metadataPath = path.join(
+  const versionDir = path.join(
     getVersionsDir(artifactDir),
     latestVersion.toString(),
-    'metadata.json',
   );
-  await assertRealPathInsideRoot({
+  await assertContainedVersionDir(versionDir, scopeRoot);
+  const metadataPath = path.join(versionDir, 'metadata.json');
+  await assertContainedVersionFile({
     targetPath: metadataPath,
-    rootDir: scopeRoot,
+    versionDir,
     label: 'metadataPath',
   });
   try {
@@ -1253,25 +1093,6 @@ async function* iterateArtifactDirs(
     }
   } catch (_e: unknown) {
     // ignore access errors
-  }
-}
-
-/**
- * Converts a file URI to a path.
- *
- * @param uri The file URI.
- * @returns The path.
- */
-function fileUriToPath(uri: string): string | undefined {
-  try {
-    return fileURLToPath(uri);
-  } catch (e) {
-    logger.warn(
-      `[FileArtifactService] fileUriToPath: Failed to convert file URI to path: ${uri}`,
-      e,
-    );
-
-    return undefined;
   }
 }
 
