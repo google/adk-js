@@ -101,6 +101,11 @@ function getInteractionMediaType(
 
 /**
  * Extracts the latest turn contents for interactions API.
+ *
+ * When `previous_interaction_id` is set, the stored interaction already holds
+ * all prior model steps (including function calls, search steps, and thought
+ * signatures), so only the trailing continuous `user` contents (new user input
+ * and function results) should be sent.
  */
 export function getLatestUserContents(contents: Content[]): Content[] {
   if (!contents || contents.length === 0) {
@@ -116,41 +121,6 @@ export function getLatestUserContents(contents: Content[]): Content[] {
     } else {
       // Stop when we hit a non-user message
       break;
-    }
-  }
-
-  // Check if the user contents contain a function_result
-  let hasFunctionResult = false;
-  for (const content of latestUserContents) {
-    if (content.parts) {
-      for (const part of content.parts) {
-        if (
-          part.functionResponse !== undefined &&
-          part.functionResponse !== null
-        ) {
-          hasFunctionResult = true;
-          break;
-        }
-      }
-    }
-    if (hasFunctionResult) {
-      break;
-    }
-  }
-
-  // If we have a function_result, we also need the preceding model content
-  // with the function_call so the API can match the call_id
-  if (hasFunctionResult && contents.length > latestUserContents.length) {
-    const userStartIdx = contents.length - latestUserContents.length;
-    if (userStartIdx > 0) {
-      const precedingContent = contents[userStartIdx - 1];
-      if (precedingContent.role === 'model' && precedingContent.parts) {
-        for (const part of precedingContent.parts) {
-          if (part.functionCall !== undefined && part.functionCall !== null) {
-            return [precedingContent, ...latestUserContents];
-          }
-        }
-      }
     }
   }
 
