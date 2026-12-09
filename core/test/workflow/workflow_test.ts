@@ -143,7 +143,7 @@ describe('Phase 2 — Workflow orchestration', () => {
     ).toThrow(/unreachable/i);
   });
 
-  it('uses a null-prototype fan-in map when a predecessor is named __proto__', async () => {
+  it('uses a plain-object fan-in map without mutating prototype when a predecessor is named __proto__', async () => {
     const protoNode = new FnNode('__proto__', () => ({polluted: true}));
     const safeNode = new FnNode('safe', () => 'ok');
     const join = new JoinNode({name: 'join'});
@@ -159,15 +159,20 @@ describe('Phase 2 — Workflow orchestration', () => {
     if (typeof output !== 'object' || output === null) {
       return;
     }
-    expect(Object.getPrototypeOf(output)).toBeNull();
+    expect(Object.getPrototypeOf(output)).toBe(Object.prototype);
+    expect(Reflect.get(output, 'hasOwnProperty')).toBe(
+      Object.prototype.hasOwnProperty,
+    );
+    expect(String(output)).toBe('[object Object]');
     expect('polluted' in output).toBe(false);
-    expect('constructor' in output).toBe(false);
+    expect('polluted' in Object.prototype).toBe(false);
+    expect(Object.hasOwn(output, 'constructor')).toBe(false);
     expect(Object.hasOwn(output, '__proto__')).toBe(true);
     expect(Reflect.get(output, '__proto__')).toEqual({polluted: true});
     expect(Reflect.get(output, 'safe')).toBe('ok');
   });
 
-  it('does not throw when a join node emits a null-prototype fan-in map with a non-JSON-serializable value', async () => {
+  it('does not throw when a join node emits a fan-in map with a non-JSON-serializable value', async () => {
     const bigIntNode = new FnNode('big', () => BigInt(7));
     const safeNode = new FnNode('safe', () => 'ok');
     const join = new JoinNode({name: 'join'});
@@ -183,7 +188,11 @@ describe('Phase 2 — Workflow orchestration', () => {
     if (typeof output !== 'object' || output === null) {
       return;
     }
-    expect(Object.getPrototypeOf(output)).toBeNull();
+    expect(Object.getPrototypeOf(output)).toBe(Object.prototype);
+    expect(Reflect.get(output, 'hasOwnProperty')).toBe(
+      Object.prototype.hasOwnProperty,
+    );
+    expect(String(output)).toBe('[object Object]');
     expect(Reflect.get(output, 'big')).toBe(BigInt(7));
     expect(Reflect.get(output, 'safe')).toBe('ok');
     const joinEvent = events.find((e) => e.author === 'join');

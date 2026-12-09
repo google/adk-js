@@ -15,6 +15,7 @@ import {
 import {InvocationContext, requireAgent} from '../agents/invocation_context.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {createEventActions} from '../events/event_actions.js';
+import {defineStateProperty} from '../sessions/internal_state.js';
 import {
   A2AEvent,
   getEventMetadata,
@@ -186,10 +187,11 @@ export class A2ARemoteAgentRunProcessor {
     }
 
     if (event.customMetadata) {
-      const customMeta: Record<string, unknown> =
-        agg.customMeta ?? Object.create(null);
+      const customMeta: Record<string, unknown> = agg.customMeta ?? {};
       agg.customMeta = customMeta;
-      Object.assign(customMeta, event.customMetadata);
+      for (const [key, value] of Object.entries(event.customMetadata)) {
+        defineStateProperty(customMeta, key, value);
+      }
     }
 
     if (event.groundingMetadata) {
@@ -267,7 +269,11 @@ export class A2ARemoteAgentRunProcessor {
     for (const [k, v] of Object.entries(toAdd)) {
       if (v === undefined || v === null) continue;
       // Use prefixed keys to avoid collisions
-      event.customMetadata[`${A2A_METADATA_KEY_PREFIX}${k}`] = v;
+      defineStateProperty(
+        event.customMetadata,
+        `${A2A_METADATA_KEY_PREFIX}${k}`,
+        v,
+      );
     }
   }
 }

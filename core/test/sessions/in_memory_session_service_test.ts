@@ -174,23 +174,36 @@ describe('InMemorySessionService', () => {
       });
     });
 
-    it('returns a null-prototype session.state via mergeStates even when __proto__ is present', async () => {
+    it('returns a plain-object session.state via mergeStates without prototype pollution when __proto__ is present', async () => {
       const initial = JSON.parse(
         '{"__proto__":{"isAdmin":true},"safe":"ok"}',
       ) as Record<string, unknown>;
       const session = await service.createSession({
-        appName: 'null-proto-app',
+        appName: 'proto-safe-app',
         userId: 'u1',
         state: initial,
       });
 
-      expect(Object.getPrototypeOf(session.state)).toBeNull();
-      expect(session.state['isAdmin']).toBeUndefined();
+      expect(Object.getPrototypeOf(session.state)).toBe(Object.prototype);
+      expect(Reflect.get(session.state, 'hasOwnProperty')).toBe(
+        Object.prototype.hasOwnProperty,
+      );
+      expect(String(session.state)).toBe('[object Object]');
+      expect(Object.hasOwn(session.state, '__proto__')).toBe(false);
+      expect('isAdmin' in session.state).toBe(false);
+      expect('isAdmin' in Object.prototype).toBe(false);
       expect(session.state['safe']).toBe('ok');
 
       const merged = mergeStates({flag: true}, {pref: 'dark'}, initial);
-      expect(Object.getPrototypeOf(merged)).toBeNull();
-      expect(merged['isAdmin']).toBeUndefined();
+      expect(Object.getPrototypeOf(merged)).toBe(Object.prototype);
+      expect(Reflect.get(merged, 'hasOwnProperty')).toBe(
+        Object.prototype.hasOwnProperty,
+      );
+      expect(String(merged)).toBe('[object Object]');
+      expect(Object.hasOwn(merged, '__proto__')).toBe(true);
+      expect(merged['__proto__']).toEqual({isAdmin: true});
+      expect('isAdmin' in merged).toBe(false);
+      expect('isAdmin' in Object.prototype).toBe(false);
       expect(merged['app:flag']).toBe(true);
       expect(merged['user:pref']).toBe('dark');
     });
@@ -1273,7 +1286,7 @@ describe('InMemorySessionService', () => {
         ),
       });
 
-      expect(Object.getPrototypeOf(session.state)).toBeNull();
+      expect(Object.getPrototypeOf(session.state)).toBe(Object.prototype);
       expect(new State(session.state).get('isAdmin')).toBeUndefined();
       expect(session.state).toEqual({
         constructor: 'ctorVal',
@@ -1296,7 +1309,7 @@ describe('InMemorySessionService', () => {
         userId: 'u1',
         sessionId: 's2',
       });
-      expect(Object.getPrototypeOf(next.state)).toBeNull();
+      expect(Object.getPrototypeOf(next.state)).toBe(Object.prototype);
       expect(next.state).toEqual({
         'app:constructor': 'appCtor',
         'user:prototype': 'userProto',
