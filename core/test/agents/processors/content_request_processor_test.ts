@@ -27,6 +27,7 @@ import type {Content} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {addInstructionsToUserContent} from '../../../src/agents/processors/content_request_processor.js';
 import {INSTRUCTIONS_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/instructions_llm_request_processor.js';
+import {isTransientUserContent} from '../../../src/models/llm_request.js';
 import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
@@ -1274,6 +1275,25 @@ describe('ContentRequestProcessor', () => {
       expect(request.contents[1]?.parts?.[0]?.text).toBe('Turn 1');
       expect(request.contents[2]?.parts?.[0]?.text).toBe('Reply 1');
       expect(request.contents[3]?.parts?.[0]?.text).toBe('Turn 2');
+    });
+
+    it('leaves leading static-prefix contents non-transient while marking dynamic instructions transient', () => {
+      const request = createEmptyRequest();
+      const staticContents = appendInstructions(request, {
+        role: 'user',
+        parts: [{inlineData: {data: 'ZGF0YQ==', mimeType: 'image/png'}}],
+      });
+      request.contents = [{role: 'user', parts: [{text: 'Current turn'}]}];
+      const dynamicContent: Content = {
+        role: 'user',
+        parts: [{text: 'Dynamic instruction'}],
+      };
+
+      addInstructionsToUserContent(request, staticContents);
+      addInstructionsToUserContent(request, [dynamicContent]);
+
+      expect(isTransientUserContent(request, staticContents[0])).toBe(false);
+      expect(isTransientUserContent(request, dynamicContent)).toBe(true);
     });
   });
 });

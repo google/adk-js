@@ -96,7 +96,8 @@ const TRANSIENT_USER_CONTENTS = new WeakMap<LlmRequest, WeakSet<Content>>();
 /**
  * Marks `contents` as framework-injected transient user contents on
  * `llmRequest` (such as dynamic instructions or loaded artifacts) so context
- * filters do not count them as human user turns.
+ * filters, continuation prompts, and prompt cache breakpoints distinguish them
+ * from ordinary conversation turns.
  *
  * @internal
  */
@@ -104,15 +105,22 @@ export function markTransientUserContents(
   llmRequest: LlmRequest,
   contents: readonly Content[],
 ): void {
-  if (contents.length === 0) {
+  if (
+    contents.length === 0 ||
+    typeof llmRequest !== 'object' ||
+    llmRequest === null
+  ) {
     return;
   }
   let transientSet = TRANSIENT_USER_CONTENTS.get(llmRequest);
-  if (!transientSet) {
-    transientSet = new WeakSet<Content>();
-    TRANSIENT_USER_CONTENTS.set(llmRequest, transientSet);
-  }
   for (const content of contents) {
+    if (typeof content !== 'object' || content === null) {
+      continue;
+    }
+    if (!transientSet) {
+      transientSet = new WeakSet<Content>();
+      TRANSIENT_USER_CONTENTS.set(llmRequest, transientSet);
+    }
     transientSet.add(content);
   }
 }
@@ -128,6 +136,28 @@ export function isTransientUserContent(
   content: Content,
 ): boolean {
   return TRANSIENT_USER_CONTENTS.get(llmRequest)?.has(content) ?? false;
+}
+
+/**
+ * Returns the last content in `llmRequest.contents` that is not
+ * framework-injected transient user content, or `undefined` if none exists.
+ *
+ * @internal
+ */
+export function lastNonTransientContent(
+  llmRequest: LlmRequest,
+): Content | undefined {
+  const contents = llmRequest?.contents;
+  if (!Array.isArray(contents)) {
+    return undefined;
+  }
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const content = contents[i];
+    if (!isTransientUserContent(llmRequest, content)) {
+      return content;
+    }
+  }
+  return undefined;
 }
 
 function markStaticInstructionPrefix(llmRequest: LlmRequest): void {
@@ -301,7 +331,6 @@ function appendContentInstructions(
 
   if (userContents.length > 0) {
     llmRequest.contents.push(...userContents);
-    markTransientUserContents(llmRequest, userContents);
     markStaticInstructionPrefix(llmRequest);
   }
 
