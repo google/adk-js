@@ -127,7 +127,9 @@ import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
 } from '../../src/utils/fencing_utils.js';
+import {LiveResponseAggregator} from '../../src/utils/live_connection_utils.js';
 import {logger} from '../../src/utils/logger.js';
+import {liveServerMessage} from '../utils/live_server_message_test_utils.js';
 
 class MockLlmConnection implements BaseLlmConnection {
   sendHistory(_history: Content[]): Promise<void> {
@@ -1635,6 +1637,57 @@ describe('LlmAgent partial function call events', () => {
 
     expect(executed).toEqual(['only']);
     expect(history).toEqual(['text', 'call', 'response', 'text']);
+  });
+
+  it('does not set longRunningToolIds or treat partial functionCall chunks as final in SSE mode', async () => {
+    const executed: string[] = [];
+    const runner = new InMemoryRunner({
+      appName: 'testApp',
+      agent: new LlmAgent({
+        name: 'lroAgent',
+        model: new CountingMockLlm([
+          [callTurn('partOne', true), callTurn('finalJob', false, 'fc-lro-1')],
+        ]),
+        tools: [
+          new LongRunningFunctionTool({
+            name: 'track',
+            description: 'Starts lookup.',
+            parameters: z4.object({callId: z4.string()}),
+            execute: ({callId}) => {
+              executed.push(callId);
+              return undefined;
+            },
+          }),
+        ],
+      }),
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'testApp',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'start lookup'}]},
+      runConfig: createRunConfig({streamingMode: StreamingMode.SSE}),
+    })) {
+      events.push(event);
+    }
+
+    expect(events[0].content?.parts?.[0]?.functionCall?.id).toMatch(/^adk-/);
+    expect(
+      events.map((e) => ({
+        partial: e.partial,
+        ids: e.longRunningToolIds,
+        final: isFinalResponse(e),
+      })),
+    ).toEqual([
+      {partial: true, ids: [], final: false},
+      {partial: false, ids: ['fc-lro-1'], final: true},
+    ]);
+    expect(executed).toEqual(['finalJob']);
   });
 });
 
@@ -3738,6 +3791,100 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     expect(events[0].timestamp).toBe(1_700_000_000_100);
     expect(events[1].timestamp).toBe(1_700_000_000_200);
     expect(events[2].timestamp).toBe(1_700_000_000_300);
+  });
+
+  it('executes mixed text and functionCall live turns and ignores partial long-running chunks until final', async () => {
+    const regularExec = vi.fn().mockReturnValue({state: 'ready'});
+    const longExec = vi.fn();
+    const lroChunk = (step: string, partial: boolean): LlmResponse => ({
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-lro', name: 'longTask', args: {step}}}],
+      },
+      partial,
+      ...(partial ? {} : {turnComplete: true}),
+    });
+    const connection = new ScriptedLiveConnection([
+      ...new LiveResponseAggregator().processMessage(
+        liveServerMessage({
+          serverContent: {
+            modelTurn: {
+              role: 'model',
+              parts: [
+                {text: 'Checking'},
+                {
+                  functionCall: {
+                    id: 'fc-reg',
+                    name: 'checkStatus',
+                    args: {target: 'j1'},
+                  },
+                },
+              ],
+            },
+            turnComplete: true,
+          },
+        }),
+      ),
+      lroChunk('partial', true),
+      lroChunk('final', false),
+    ]);
+    const liveRequestQueue = new LiveRequestQueue();
+    const agent = new LlmAgent({
+      name: 'liveMixedAgent',
+      model: new ScriptedLiveLlm(connection),
+      tools: [
+        new FunctionTool({
+          name: 'checkStatus',
+          description: 'Status.',
+          parameters: z4.object({target: z4.string()}),
+          execute: regularExec,
+        }),
+        new LongRunningFunctionTool({
+          name: 'longTask',
+          description: 'Task.',
+          parameters: z4.object({step: z4.string()}),
+          execute: longExec,
+        }),
+      ],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-mixed',
+      session: createSession({id: 'sess-live', appName: 'app', userId: 'u1'}),
+      agent,
+      liveRequestQueue,
+      pluginManager: new PluginManager(),
+    });
+
+    const events: Event[] = [];
+    try {
+      for await (const event of agent.runLive(ctx)) {
+        events.push(event);
+      }
+    } finally {
+      liveRequestQueue.close();
+    }
+
+    expect(regularExec).toHaveBeenCalledTimes(1);
+    expect(regularExec).toHaveBeenCalledWith({target: 'j1'}, expect.anything());
+    expect(longExec).toHaveBeenCalledTimes(1);
+    expect(longExec).toHaveBeenCalledWith({step: 'final'}, expect.anything());
+    expect(
+      connection.sentContents.map((c) => c.parts?.[0]?.functionResponse),
+    ).toEqual([
+      {id: 'fc-reg', name: 'checkStatus', response: {state: 'ready'}},
+    ]);
+    expect(
+      events
+        .filter((e) => getFunctionCalls(e).some((fc) => fc.id === 'fc-lro'))
+        .map((e) => ({
+          partial: e.partial,
+          ids: e.longRunningToolIds,
+          final: isFinalResponse(e),
+        })),
+    ).toEqual([
+      {partial: true, ids: [], final: false},
+      {partial: false, ids: ['fc-lro'], final: true},
+    ]);
   });
 });
 
