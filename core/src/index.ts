@@ -40,6 +40,22 @@ export {FileArtifactService} from './artifacts/file_artifact_service.js';
 export {GcsArtifactService} from './artifacts/gcs_artifact_service.js';
 export {getArtifactServiceFromUri} from './artifacts/registry.js';
 export {
+  bearerTokenAuthenticator,
+  extractBearerToken,
+  googleIapAuthenticator,
+  googleIdTokenAuthenticator,
+  isUserAuthorizedForTarget,
+  timingSafeEqualStrings,
+} from './auth/server_auth.js';
+export type {
+  AdkRequestAuthenticator,
+  AuthenticatedCaller,
+  AuthRequestLike,
+  BearerTokenAuthenticatorOptions,
+  GoogleIapAuthenticatorOptions,
+  GoogleIdTokenAuthenticatorOptions,
+} from './auth/server_auth.js';
+export {
   AgentEngineSandboxCodeExecutor,
   type AgentEngineSandboxCodeExecutorOptions,
 } from './code_executors/agent_engine_sandbox_code_executor.js';

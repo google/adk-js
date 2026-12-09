@@ -254,9 +254,8 @@ export interface ServerOptions {
    */
   authToken?: string;
   /**
-   * Explicit escape hatch allowing the server to bind to a non-loopback host
-   * without request authentication configured. Logs a security warning on
-   * startup when enabled. Defaults to `false`.
+   * @deprecated Unauthenticated non-loopback binds now log a warning and start
+   * without throwing; accepted for compatibility and ignored.
    */
   allowUnauthenticated?: boolean;
   /**
@@ -388,7 +387,6 @@ export class AdkApiServer {
   private readonly evalSetResultsManager: EvalSetResultsManager;
   private readonly serveDebugUI: boolean;
   private readonly enableDevRoutes: boolean;
-  private readonly allowUnauthenticated: boolean;
   private readonly authenticator?: AdkRequestAuthenticator;
   private readonly a2aAuthenticator?: AdkRequestAuthenticator;
   private readonly authenticatedCallers = new WeakMap<
@@ -468,7 +466,6 @@ export class AdkApiServer {
         options.agentFileLoadOptions,
         this.reloadAgents,
       );
-    this.allowUnauthenticated = options.allowUnauthenticated === true;
     // A browser sends one Origin per request, so a comma-separated
     // `--allow_origins` must become a list: `cors` never matches the joined
     // string, and the DNS-rebinding guard reads only its first host from it.
@@ -544,22 +541,14 @@ export class AdkApiServer {
     }
 
     if (!isLoopbackAddress(this.host) && this.authenticator === undefined) {
-      if (this.allowUnauthenticated) {
-        this.logger.warn(
-          `SECURITY WARNING: Starting AdkApiServer on non-loopback host "${this.host}" ` +
-            'WITHOUT authentication because `allowUnauthenticated: true` was set. ' +
-            'All API endpoints (and A2A when enabled) are exposed to network-reachable ' +
-            'callers. Configure `authentication`, `authToken`, or the ' +
-            `${AUTH_TOKEN_ENV_VAR} environment variable for non-loopback deployments.`,
-        );
-      } else {
-        throw new Error(
-          `AdkApiServer: refusing to bind to non-loopback host "${this.host}" ` +
-            'without authentication. Configure `authentication`, `authToken`, or ' +
-            `the ${AUTH_TOKEN_ENV_VAR} environment variable, or explicitly pass ` +
-            '`allowUnauthenticated: true` to opt out.',
-        );
-      }
+      this.logger.warn(
+        `SECURITY WARNING: ADK server is binding to a non-loopback address (${this.host}) ` +
+          'and has no authentication: any client that can reach it can read, ' +
+          "modify, and delete any user's sessions and artifacts. Do not expose " +
+          'it to untrusted networks without an authenticating proxy, or ' +
+          'configure `authentication`, `authToken`, or the ' +
+          `${AUTH_TOKEN_ENV_VAR} environment variable.`,
+      );
     }
 
     this.app = express();
@@ -661,9 +650,6 @@ export class AdkApiServer {
           (req) => this.authenticatedCallers.get(req) ?? effectiveA2aAuth(req),
         )
       : undefined;
-    const allowUnauthenticatedA2a =
-      authentication === undefined &&
-      (isLoopbackAddress(this.host) || this.allowUnauthenticated);
 
     for (const appName of appNames) {
       const hadCachedRunner = appName in this.runnerCache;
@@ -696,7 +682,7 @@ export class AdkApiServer {
           runner,
           app: this.app,
           authentication,
-          allowUnauthenticated: allowUnauthenticatedA2a,
+          allowUnauthenticated: authentication === undefined,
         });
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
@@ -1877,9 +1863,6 @@ export class AdkApiServer {
               rawBody['userId'] ?? rawBody['user_id'],
               'userId',
             );
-            if (!this.authorizeTargetUser(req, res, userId)) {
-              return;
-            }
 
             // `addEvalCase` validates the eval ID format below.
             const existingEvalSet = await this.evalSetsManager.getEvalSet(
