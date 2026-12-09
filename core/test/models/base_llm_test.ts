@@ -5,15 +5,18 @@
  */
 
 import {
+  appendInstructions,
   BaseLlm,
   BaseLlmConnection,
+  isBaseLlm,
   LlmRequest,
   LlmResponse,
-  isBaseLlm,
   runWithClientLabel,
   version,
 } from '@google/adk';
+import type {Content} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import {markTransientUserContents} from '../../src/models/llm_request.js';
 
 class TestLlm extends BaseLlm {
   constructor() {
@@ -181,6 +184,86 @@ describe('BaseLlm', () => {
           },
         ],
       });
+    });
+
+    const req = (contents: Content[]): LlmRequest => ({
+      contents,
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+    const continuePrompt =
+      'Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.';
+    const toolTurnContents: Content[] = [
+      {role: 'user', parts: [{text: 'Start'}]},
+      {role: 'model', parts: [{functionCall: {name: 'tool', args: {}}}]},
+      {role: 'user', parts: [{functionResponse: {name: 'tool', response: {}}}]},
+    ];
+
+    it.each([
+      {
+        label: 'only transient content is present',
+        contents: [] as Content[],
+        transientRole: 'user',
+        expectedLength: 2,
+        expectedTailText:
+          'Handle the requests as specified in the System Instruction.',
+      },
+      {
+        label: 'a model turn precedes transient user content',
+        contents: [
+          {role: 'user', parts: [{text: 'Start'}]},
+          {role: 'model', parts: [{text: 'Done'}]},
+        ],
+        transientRole: 'user',
+        expectedLength: 4,
+        expectedTailText: continuePrompt,
+      },
+      {
+        label: 'a function response precedes transient user content',
+        contents: toolTurnContents,
+        transientRole: 'user',
+        expectedLength: 4,
+      },
+      {
+        label: 'a function response precedes transient model content',
+        contents: toolTurnContents,
+        transientRole: 'model',
+        expectedLength: 5,
+        expectedTailText: continuePrompt,
+      },
+    ])(
+      'skips trailing transient content when $label',
+      ({contents, transientRole, expectedLength, expectedTailText}) => {
+        const llm = new TestLlm();
+        const transientContent: Content = {
+          role: transientRole,
+          parts: [{text: 'Dynamic instruction'}],
+        };
+        const llmRequest = req([...contents, transientContent]);
+        markTransientUserContents(llmRequest, [transientContent]);
+
+        llm.maybeAppendUserContent(llmRequest);
+
+        expect(llmRequest.contents).toHaveLength(expectedLength);
+        if (expectedTailText !== undefined) {
+          expect(llmRequest.contents.at(-1)?.parts?.[0]?.text).toBe(
+            expectedTailText,
+          );
+        } else {
+          expect(llmRequest.contents.at(-1)).toBe(transientContent);
+        }
+      },
+    );
+
+    it('does not append an initial prompt after multimodal static instructions', () => {
+      const llm = new TestLlm();
+      const llmRequest = req([]);
+      appendInstructions(llmRequest, {
+        role: 'user',
+        parts: [{inlineData: {data: 'ZGF0YQ==', mimeType: 'image/png'}}],
+      });
+      llm.maybeAppendUserContent(llmRequest);
+      expect(llmRequest.contents).toHaveLength(1);
     });
   });
 });

@@ -7,7 +7,7 @@
 import {getTrackingHeaders} from '../utils/client_labels.js';
 
 import {BaseLlmConnection} from './base_llm_connection.js';
-import {LlmRequest} from './llm_request.js';
+import {lastNonTransientContent, type LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
 
 /**
@@ -88,7 +88,8 @@ export abstract class BaseLlm {
    * @param llmRequest LlmRequest, the request to send to the LLM.
    */
   maybeAppendUserContent(llmRequest: LlmRequest): void {
-    if (llmRequest.contents.length === 0) {
+    const lastContent = lastNonTransientContent(llmRequest);
+    if (!lastContent) {
       llmRequest.contents.push({
         role: 'user',
         parts: [
@@ -97,9 +98,13 @@ export abstract class BaseLlm {
           },
         ],
       });
+      return;
     }
 
-    if (llmRequest.contents[llmRequest.contents.length - 1]?.role !== 'user') {
+    if (
+      lastContent.role !== 'user' ||
+      llmRequest.contents[llmRequest.contents.length - 1]?.role !== 'user'
+    ) {
       llmRequest.contents.push({
         role: 'user',
         parts: [

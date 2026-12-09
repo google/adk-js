@@ -10,6 +10,7 @@ import {
   appendInstructions,
   isContentObject,
   LlmRequest,
+  markTransientUserContents,
   systemInstructionIncludes,
 } from '../../models/llm_request.js';
 import {
@@ -142,10 +143,12 @@ export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
         invocationContext,
       );
       if (hasStatic) {
-        llmRequest.contents.push({
+        const dynamicContent: Content = {
           role: 'user',
           parts: [{text: labelDynamicInstruction(instructionWithState)}],
-        });
+        };
+        llmRequest.contents.push(dynamicContent);
+        markTransientUserContents(llmRequest, [dynamicContent]);
       } else {
         appendInstructions(llmRequest, [instructionWithState]);
       }
