@@ -10,15 +10,24 @@ import {
   BaseLlm,
   BaseLlmConnection,
   CodeExecutionLanguage,
+  Context,
+  FileContentEncoding,
   InMemoryRunner,
   InputValidationError,
   InvocationContext,
   LlmAgent,
   LlmRequest,
   LlmResponse,
+  PluginManager,
+  RunSkillScriptTool,
+  SkillToolset,
+  createSession,
   internalStateKey,
 } from '@google/adk';
 import {createHash, createHmac} from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {runInNewContext} from 'node:vm';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {CONTEXT_KEY} from '../../src/code_executors/code_executor_context.js';
@@ -2052,6 +2061,355 @@ describe('AgentEngineSandboxCodeExecutor', () => {
         }),
       );
       expect(ctx.session!.state![CONTEXT_KEY]).toBeUndefined();
+    });
+  });
+
+  describe('sandboxTtl and file contentEncoding', () => {
+    function makeContext(): InvocationContext {
+      return {
+        session: {
+          id: 'session-1',
+          appName: '123',
+          userId: 'user-1',
+          events: [],
+          lastUpdateTime: Date.now(),
+          state: {},
+        },
+      } as unknown as InvocationContext;
+    }
+
+    it('defaults sandbox TTL to 3600s when sandboxTtl is omitted', async () => {
+      const exec = new AgentEngineSandboxCodeExecutor({
+        agentEngineResourceName:
+          'projects/test-project/locations/us-central1/reasoningEngines/123',
+        client: mockClient as unknown as Client,
+      });
+
+      await exec.executeCode({
+        invocationContext: makeContext(),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.createInternal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            ttl: '3600s',
+          }),
+        }),
+      );
+    });
+
+    it.each(['600s', '86400s', '0.5s', '31536000s'])(
+      'forwards custom sandboxTtl %s to sandbox creation',
+      async (sandboxTtl) => {
+        const exec = new AgentEngineSandboxCodeExecutor({
+          agentEngineResourceName:
+            'projects/test-project/locations/us-central1/reasoningEngines/123',
+          sandboxTtl,
+          client: mockClient as unknown as Client,
+        });
+
+        await exec.executeCode({
+          invocationContext: makeContext(),
+          codeExecutionInput: {
+            code: 'print(1)',
+            language: CodeExecutionLanguage.PYTHON,
+            inputFiles: [],
+          },
+        });
+
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.createInternal,
+        ).toHaveBeenCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({
+              ttl: sandboxTtl,
+            }),
+          }),
+        );
+      },
+    );
+
+    it.each([
+      '',
+      '   ',
+      '0s',
+      '0.0s',
+      '-60s',
+      '3600',
+      '1h',
+      ' 3600s',
+      '3600s ',
+      '1.1234567890s',
+      123 as unknown as string,
+    ])('rejects invalid sandboxTtl %j with InputValidationError', (badTtl) => {
+      expect(
+        () =>
+          new AgentEngineSandboxCodeExecutor({
+            agentEngineResourceName:
+              'projects/test-project/locations/us-central1/reasoningEngines/123',
+            sandboxTtl: badTtl,
+            client: mockClient as unknown as Client,
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it('base64-encodes UTF-8 inputFiles while preserving BASE64 and omitted contentEncoding', async () => {
+      const exec = new AgentEngineSandboxCodeExecutor({
+        sandboxResourceName:
+          'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+        client: mockClient as unknown as Client,
+      });
+
+      const utf8Text = 'hello, café\nline2';
+      const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString(
+        'base64',
+      );
+      const legacyBase64 = Buffer.from('a,b,c', 'utf-8').toString('base64');
+
+      await exec.executeCode({
+        invocationContext: makeContext(),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [
+            {
+              name: 'notes.txt',
+              content: utf8Text,
+              contentEncoding: FileContentEncoding.UTF8,
+              mimeType: 'text/plain',
+            },
+            {
+              name: 'image.png',
+              content: pngBase64,
+              contentEncoding: FileContentEncoding.BASE64,
+              mimeType: 'image/png',
+            },
+            {
+              name: 'legacy.csv',
+              content: legacyBase64,
+              mimeType: 'text/csv',
+            },
+          ],
+        },
+      });
+
+      expect(
+        mockClient.agentEnginesInternal.sandboxes.executeCodeInternal,
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          inputs: [
+            expect.objectContaining({mimeType: 'application/json'}),
+            {
+              mimeType: 'text/plain',
+              data: Buffer.from(utf8Text, 'utf-8').toString('base64'),
+              metadata: {
+                attributes: {
+                  file_name: Buffer.from('notes.txt').toString('base64'),
+                },
+              },
+            },
+            {
+              mimeType: 'image/png',
+              data: pngBase64,
+              metadata: {
+                attributes: {
+                  file_name: Buffer.from('image.png').toString('base64'),
+                },
+              },
+            },
+            {
+              mimeType: 'text/csv',
+              data: legacyBase64,
+              metadata: {
+                attributes: {
+                  file_name: Buffer.from('legacy.csv').toString('base64'),
+                },
+              },
+            },
+          ],
+        }),
+      );
+    });
+
+    it('sets contentEncoding to BASE64 on returned outputFiles', async () => {
+      const payloadBase64 = Buffer.from('row1,row2\n1,2\n', 'utf-8').toString(
+        'base64',
+      );
+      mockClient.agentEnginesInternal.sandboxes.executeCodeInternal.mockResolvedValue(
+        {
+          outputs: [
+            {
+              mimeType: 'text/csv',
+              data: payloadBase64,
+              metadata: {
+                attributes: {
+                  file_name: Buffer.from('out.csv').toString('base64'),
+                },
+              },
+            },
+            {
+              mimeType: 'text/plain',
+              metadata: {
+                attributes: {
+                  file_name: Buffer.from('empty.txt').toString('base64'),
+                },
+              },
+            },
+          ],
+        },
+      );
+
+      const exec = new AgentEngineSandboxCodeExecutor({
+        sandboxResourceName:
+          'projects/test-project/locations/us-central1/reasoningEngines/123/sandboxEnvironments/456',
+        client: mockClient as unknown as Client,
+      });
+
+      const result = await exec.executeCode({
+        invocationContext: makeContext(),
+        codeExecutionInput: {
+          code: 'print(1)',
+          language: CodeExecutionLanguage.PYTHON,
+          inputFiles: [],
+        },
+      });
+
+      expect(result.outputFiles).toEqual([
+        {
+          name: 'out.csv',
+          content: payloadBase64,
+          contentEncoding: FileContentEncoding.BASE64,
+          mimeType: 'text/csv',
+        },
+        {
+          name: 'empty.txt',
+          content: '',
+          contentEncoding: FileContentEncoding.BASE64,
+          mimeType: 'text/plain',
+        },
+      ]);
+    });
+
+    it('round-trips UTF-8 inputs and materialized outputs through RunSkillScriptTool', async () => {
+      const outputDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'sandbox_skill_test_'),
+      );
+      try {
+        const expectedOutText = 'computed=99\n';
+        mockClient.agentEnginesInternal.sandboxes.executeCodeInternal.mockResolvedValue(
+          {
+            outputs: [
+              {
+                mimeType: 'application/json',
+                data: Buffer.from(
+                  JSON.stringify({msg_out: 'done', msg_err: ''}),
+                ).toString('base64'),
+              },
+              {
+                mimeType: 'text/plain',
+                data: Buffer.from(expectedOutText, 'utf-8').toString('base64'),
+                metadata: {
+                  attributes: {
+                    file_name: Buffer.from('summary.txt').toString('base64'),
+                  },
+                },
+              },
+            ],
+          },
+        );
+
+        const exec = new AgentEngineSandboxCodeExecutor({
+          agentEngineResourceName:
+            'projects/test-project/locations/us-central1/reasoningEngines/123',
+          sandboxTtl: '1800s',
+          client: mockClient as unknown as Client,
+        });
+
+        const scriptSrc = 'print("skill script")\n';
+        const csvAsset = 'k,v\na,1\n';
+        const skill = {
+          frontmatter: {name: 'calc', description: 'calc skill'},
+          instructions: 'Run calc.',
+          resources: {
+            scripts: {'run.py': {src: scriptSrc}},
+            assets: {'input.csv': csvAsset},
+          },
+        };
+        const toolset = new SkillToolset([skill], {
+          codeExecutor: exec,
+          scriptOutputDir: outputDir,
+        });
+        const tool = new RunSkillScriptTool(toolset);
+
+        const toolContext = new Context({
+          invocationContext: new InvocationContext({
+            invocationId: 'inv-skill-sandbox',
+            agent: new LlmAgent({
+              name: 'skill-agent',
+              model: 'gemini-flash-latest',
+            }),
+            session: createSession({
+              id: 'sess-skill-sandbox',
+              appName: 'skill-app',
+              userId: 'user-1',
+            }),
+            pluginManager: new PluginManager([]),
+          }),
+        });
+
+        const result = (await tool.runAsync({
+          args: {skill_name: 'calc', script_path: 'scripts/run.py'},
+          toolContext,
+        })) as {outputFiles: Array<{contentEncoding?: FileContentEncoding}>};
+
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.createInternal,
+        ).toHaveBeenCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({ttl: '1800s'}),
+          }),
+        );
+        expect(
+          mockClient.agentEnginesInternal.sandboxes.executeCodeInternal,
+        ).toHaveBeenCalledWith(
+          expect.objectContaining({
+            inputs: expect.arrayContaining([
+              expect.objectContaining({
+                data: Buffer.from(scriptSrc, 'utf-8').toString('base64'),
+                metadata: {
+                  attributes: {
+                    file_name: Buffer.from('scripts/run.py').toString('base64'),
+                  },
+                },
+              }),
+              expect.objectContaining({
+                data: Buffer.from(csvAsset, 'utf-8').toString('base64'),
+                metadata: {
+                  attributes: {
+                    file_name:
+                      Buffer.from('assets/input.csv').toString('base64'),
+                  },
+                },
+              }),
+            ]),
+          }),
+        );
+        expect(result.outputFiles[0].contentEncoding).toBe(
+          FileContentEncoding.BASE64,
+        );
+        expect(
+          await fs.readFile(path.join(outputDir, 'summary.txt'), 'utf-8'),
+        ).toBe(expectedOutText);
+      } finally {
+        await fs.rm(outputDir, {recursive: true, force: true});
+      }
     });
   });
 });

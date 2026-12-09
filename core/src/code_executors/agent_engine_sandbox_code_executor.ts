@@ -29,6 +29,7 @@ import {
   CodeExecutionLanguage,
   CodeExecutionResult,
   File,
+  FileContentEncoding,
 } from './code_execution_utils.js';
 import {CONTEXT_KEY} from './code_executor_context.js';
 
@@ -57,13 +58,36 @@ interface ComputeSandboxDisplayNameParams {
 }
 
 const DEFAULT_MAX_ATTEMPTS = 180;
-const DEFAULT_SANDBOX_TTL = '31536000s';
+const DEFAULT_SANDBOX_TTL = '3600s';
 const DEFAULT_SANDBOX_DISPLAY_NAME = 'default_sandbox';
 const DEFAULT_ENGINE_DISPLAY_NAME = 'default_engine';
 const MAX_SANDBOX_RESOURCE_NAME_LENGTH = 256;
 const SANDBOX_DISPLAY_NAME_PREFIX = 'adk_sandbox_';
 const SANDBOX_DISPLAY_NAME_DIGEST_LENGTH = 32;
 const NUMERIC_PROJECT_RE = /^\d+$/;
+const SANDBOX_TTL_RE = /^\d+(?:\.\d{1,9})?s$/;
+
+function validateSandboxTtl(ttl: string): string {
+  if (typeof ttl !== 'string' || !SANDBOX_TTL_RE.test(ttl)) {
+    throw new InputValidationError(
+      "sandboxTtl must be a positive duration string in seconds (for example, '3600s').",
+    );
+  }
+  const seconds = Number(ttl.slice(0, -1));
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new InputValidationError(
+      "sandboxTtl must be a positive duration string in seconds (for example, '3600s').",
+    );
+  }
+  return ttl;
+}
+
+function encodeInputFileData(file: File): string {
+  if (file.contentEncoding === FileContentEncoding.UTF8) {
+    return Buffer.from(file.content, 'utf-8').toString('base64');
+  }
+  return file.content;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -239,6 +263,12 @@ export interface AgentEngineSandboxCodeExecutorOptions {
    * derived with SHA-256. Must be a non-empty, non-whitespace string when set.
    */
   sessionBindingSecret?: string;
+
+  /**
+   * Time-to-live for newly created sandboxes as a positive duration string in
+   * seconds (for example, `'3600s'` or `'86400s'`). Defaults to `'3600s'`.
+   */
+  sandboxTtl?: string;
 }
 
 /**
@@ -265,11 +295,17 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
   private projectId?: string;
   private location?: string;
   private readonly sessionBindingSecret?: string;
+  private readonly sandboxTtl: string;
   private client: Client;
   private agentEngineCreationPromise?: Promise<string>;
 
   constructor(options: AgentEngineSandboxCodeExecutorOptions = {}) {
     super();
+
+    this.sandboxTtl =
+      options.sandboxTtl !== undefined
+        ? validateSandboxTtl(options.sandboxTtl)
+        : DEFAULT_SANDBOX_TTL;
 
     if (options.sessionBindingSecret !== undefined) {
       if (
@@ -433,7 +469,7 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
       for (const file of codeExecutionInput.inputFiles) {
         inputs.push({
           mimeType: file.mimeType,
-          data: file.content, // Assumed to be already base64 encoded based on CodeExecutionInput definition
+          data: encodeInputFileData(file),
           metadata: {
             attributes: {
               file_name: Buffer.from(file.name).toString('base64'),
@@ -493,6 +529,7 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
           outputFiles.push({
             name: name,
             content: output.data || '',
+            contentEncoding: FileContentEncoding.BASE64,
             mimeType: mimeType,
           });
         }
@@ -684,7 +721,7 @@ export class AgentEngineSandboxCodeExecutor extends BaseCodeExecutor {
           },
           config: {
             displayName: expectedDisplayName ?? DEFAULT_SANDBOX_DISPLAY_NAME,
-            ttl: DEFAULT_SANDBOX_TTL,
+            ttl: this.sandboxTtl,
           },
         });
 

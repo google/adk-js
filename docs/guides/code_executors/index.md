@@ -252,8 +252,12 @@ per language and stores its name in session state under
 `sandbox_name_<language>`, so later runs in the same session reuse it.
 
 The sandbox supports Python and JavaScript, and it returns files the code
-writes as output files. The code runs in Google Cloud, not on your machine.
-Input file content must already be base64 encoded.
+writes as output files with `contentEncoding` set to
+`FileContentEncoding.BASE64`. The code runs in Google Cloud, not on your
+machine. Input files marked with `FileContentEncoding.UTF8` are base64 encoded
+automatically before sending, while `FileContentEncoding.BASE64` (or omitted
+`contentEncoding`) is sent as base64 as-is. Newly created sandboxes default to a
+TTL of `'3600s'` (1 hour), which you can override with `sandboxTtl`.
 
 ````ts
 import {AgentEngineSandboxCodeExecutor, LlmAgent} from '@google/adk';
@@ -431,6 +435,7 @@ The executors add their own constructor options.
 | `AgentEngineSandboxCodeExecutor` | `agentEngineResourceName` | None, and one is created                     | The Agent Engine that owns new sandboxes.          |
 | `AgentEngineSandboxCodeExecutor` | `projectId`               | `GOOGLE_CLOUD_PROJECT`                       | The Google Cloud project.                          |
 | `AgentEngineSandboxCodeExecutor` | `location`                | `GOOGLE_CLOUD_LOCATION`, then `us-central1`  | The Google Cloud region.                           |
+| `AgentEngineSandboxCodeExecutor` | `sandboxTtl`              | `'3600s'`                                    | TTL for newly created sandboxes (e.g. `'86400s'`). |
 
 This example tells the model to use Python fences and gives it one retry.
 
