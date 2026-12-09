@@ -468,8 +468,9 @@ function raceWithAbort<T>(
   if (!abortSignal) {
     return promise;
   }
+  const racedPromise = Promise.resolve(promise);
+  void racedPromise.catch(keepErrorHandled);
   if (abortSignal.aborted) {
-    void promise.catch(keepErrorHandled);
     return Promise.reject(createBigtableAbortError(abortSignal));
   }
   return new Promise<T>((resolve, reject) => {
@@ -477,7 +478,7 @@ function raceWithAbort<T>(
       reject(createBigtableAbortError(abortSignal));
     };
     abortSignal.addEventListener('abort', onAbort, {once: true});
-    promise.then(
+    racedPromise.then(
       (value) => {
         abortSignal.removeEventListener('abort', onAbort);
         resolve(value);

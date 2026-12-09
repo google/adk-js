@@ -1003,6 +1003,51 @@ describe('getBigQueryClient and BigQueryClient', () => {
       location: 'EU',
     });
   });
+
+  it.each<{
+    method: string;
+    invoke: (client: BigQueryClient, projectId?: string) => Promise<unknown>;
+  }>([
+    {method: 'listDatasets', invoke: (c, p) => c.listDatasets(p)},
+    {
+      method: 'getDataset',
+      invoke: (c, p) => c.getDataset({projectId: p, datasetId: 'ds1'}),
+    },
+    {
+      method: 'listTables',
+      invoke: (c, p) => c.listTables({projectId: p, datasetId: 'ds1'}),
+    },
+    {
+      method: 'getTable',
+      invoke: (c, p) =>
+        c.getTable({projectId: p, datasetId: 'ds1', tableId: 'tbl1'}),
+    },
+  ])(
+    'forwards effectiveProjectId to getSdkClient in $method',
+    async ({invoke}) => {
+      const capturedProjectIds: unknown[] = [];
+      class FakeBigQuery implements BigQuerySdkClient {
+        constructor(options: Record<string, unknown>) {
+          capturedProjectIds.push(options['projectId']);
+        }
+        getDatasets = async (): Promise<[[]]> => [[]];
+        dataset = () => ({});
+        query = async (): Promise<[[]]> => [[]];
+        createQueryJob = async (): Promise<[BigQuerySdkJob]> => [{id: 'job-1'}];
+      }
+      const clientOptions: InternalGetBigQueryClientOptions = {
+        projectId: 'client-proj',
+        sdkLoader: async () => ({BigQuery: FakeBigQuery}),
+      };
+      const client = getBigQueryClient(clientOptions);
+
+      await invoke(client, 'override-proj');
+      await invoke(client, 'override-proj');
+      await invoke(client);
+
+      expect(capturedProjectIds).toEqual(['override-proj', 'client-proj']);
+    },
+  );
 });
 
 describe('BigQuery metadata tools', () => {
@@ -3980,6 +4025,11 @@ ${historyData}
       expected: 'All elements in id_cols must be valid identifiers.',
     },
     {
+      label: 'dotted identifier in id_cols',
+      overrides: {id_cols: ['valid', 'user.id']},
+      expected: 'All elements in id_cols must be valid identifiers.',
+    },
+    {
       label: 'non-string element in id_cols',
       overrides: {
         id_cols: JSON.parse('["valid", 123]') as string[],
@@ -5213,6 +5263,11 @@ ${inputData}
       expected: 'All elements in dimension_id_cols must be valid identifiers.',
     },
     {
+      label: 'dotted identifier in dimension_id_cols',
+      overrides: {dimension_id_cols: ['valid', 'user.id']},
+      expected: 'All elements in dimension_id_cols must be valid identifiers.',
+    },
+    {
       label: 'non-string element in dimension_id_cols',
       overrides: {
         dimension_id_cols: JSON.parse('["valid", 123]') as string[],
@@ -5352,6 +5407,49 @@ ${inputData}
       expect(querySpy).not.toHaveBeenCalled();
     },
   );
+
+  it('supports deprecated config fallback in analyzeContribution', async () => {
+    vi.spyOn(BigQueryClient.prototype, 'dryRun').mockImplementation(
+      async (opts) => ({
+        statementType: opts.createSession ? 'SELECT' : 'CREATE_MODEL',
+        ...(opts.createSession
+          ? {sessionInfo: {sessionId: 'contrib-config-session'}}
+          : {}),
+        destinationTable: {datasetId: '_anonymous_dataset'},
+      }),
+    );
+    const querySpy = vi
+      .spyOn(BigQueryClient.prototype, 'query')
+      .mockResolvedValue([]);
+    const baseArgs: AnalyzeContributionArgs = {
+      project_id: 'test-project',
+      input_data: 'test-dataset.test-table',
+      contribution_metric: 'SUM(metric)',
+      dimension_id_cols: ['dim1'],
+      is_test_col: 'is_test',
+      credentials: mockCredentials,
+    };
+    const plainRes = await analyzeContribution(
+      {...baseArgs, config: {writeMode: WriteMode.PROTECTED}},
+      createSessionToolContext('contrib-plain-config'),
+    );
+    expect(plainRes).toEqual({status: 'SUCCESS', rows: []});
+
+    const brandedRes = await analyzeContribution(
+      {
+        ...baseArgs,
+        config: new BigQueryToolConfig({
+          writeMode: WriteMode.ALLOWED,
+          maxQueryResultRows: 15,
+        }),
+      },
+      createSessionToolContext('contrib-branded-config'),
+    );
+    expect(brandedRes).toEqual({status: 'SUCCESS', rows: []});
+    expect(querySpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({maxResults: 15}),
+    );
+  });
 
   it('rejects unknown plain settings keys and mismatched computeProjectId in analyzeContribution before calling BigQueryClient', async () => {
     const dryRunSpy = vi.spyOn(BigQueryClient.prototype, 'dryRun');

@@ -1132,4 +1132,35 @@ describe('BigtableAdminClient and BigtableDataClient', () => {
     expect(dataLoader).toHaveBeenCalledTimes(2);
     await dataClient.close();
   });
+
+  it('normalizes rejecting non-native thenables without unhandledRejection on abort', async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const abortController = new AbortController();
+      const abortReason = new DOMException('Aborted RPC', 'AbortError');
+      const adminClient = createAdminWithSdk({projectId: 'proj'}, async () => ({
+        Bigtable: class {
+          getInstances = () => {
+            abortController.abort(abortReason);
+            return {
+              then: (_resolve: unknown, reject: (err: unknown) => void) =>
+                queueMicrotask(() => reject(new Error('late rejection'))),
+            };
+          };
+          close = async () => {};
+        },
+      }));
+
+      await expect(
+        adminClient.listInstances({abortSignal: abortController.signal}),
+      ).rejects.toBe(abortReason);
+      await adminClient.close();
+      await new Promise<void>((r) => setImmediate(r));
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
