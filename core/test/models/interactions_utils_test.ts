@@ -1115,6 +1115,51 @@ describe('interactions_utils', () => {
         interactionId: 'int-1',
       });
     });
+
+    it('should map usage on interaction.completed event', () => {
+      const event = {
+        event_type: 'interaction.completed',
+        interaction: {
+          id: 'int-1',
+          status: 'completed',
+          usage: {
+            total_input_tokens: 10,
+            total_output_tokens: 20,
+            total_tokens: 30,
+          },
+        },
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [],
+        'int-1',
+      );
+
+      expect(response?.usageMetadata).toEqual({
+        promptTokenCount: 10,
+        candidatesTokenCount: 20,
+        totalTokenCount: 30,
+      });
+    });
+
+    it('should map usage on interaction.status_update completed event', () => {
+      const event = {
+        event_type: 'interaction.status_update',
+        status: 'completed',
+        usage: {total_input_tokens: 7, total_output_tokens: 3},
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [],
+        'int-1',
+      );
+
+      expect(response?.usageMetadata).toEqual({
+        promptTokenCount: 7,
+        candidatesTokenCount: 3,
+        totalTokenCount: 10,
+      });
+    });
   });
 
   describe('generateContentViaInteractions', () => {
@@ -2350,6 +2395,85 @@ describe('interactions_utils', () => {
         responses.push(res);
       }
       expect(responses[0].interactionId).toBe('int-camel-case');
+    });
+
+    async function streamResponses(mockEvents: unknown[]) {
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield* mockEvents;
+        },
+      };
+      const mockApiClient = {
+        interactions: {create: vi.fn().mockResolvedValue(mockStream)},
+      };
+      const llmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      };
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient as any,
+        llmRequest as any,
+        true,
+      )) {
+        responses.push(res);
+      }
+      return responses;
+    }
+
+    it('should carry usage from interaction.completed to the final response', async () => {
+      const responses = await streamResponses([
+        {
+          event_type: 'step.start',
+          step: {type: 'model_output', content: []},
+          interaction_id: 'int-usage',
+        },
+        {event_type: 'step.delta', delta: {type: 'text', text: 'Hi'}},
+        {event_type: 'step.stop'},
+        {
+          event_type: 'interaction.completed',
+          interaction: {
+            id: 'int-usage',
+            status: 'completed',
+            usage: {
+              total_input_tokens: 12,
+              total_output_tokens: 2,
+              total_cached_tokens: 0,
+              total_tokens: 14,
+            },
+          },
+        },
+      ]);
+
+      const expectedUsage = {
+        promptTokenCount: 12,
+        candidatesTokenCount: 2,
+        cachedContentTokenCount: 0,
+        totalTokenCount: 14,
+      };
+      expect(responses.at(-2)?.usageMetadata).toEqual(expectedUsage);
+      expect(responses.at(-1)).toEqual({
+        content: {role: 'model', parts: [{text: 'Hi'}]},
+        partial: false,
+        turnComplete: true,
+        finishReason: 'STOP' as FinishReason,
+        usageMetadata: expectedUsage,
+        interactionId: 'int-usage',
+      });
+    });
+
+    it('should leave usage undefined when the stream has no completed event', async () => {
+      const responses = await streamResponses([
+        {
+          event_type: 'step.start',
+          step: {type: 'model_output', content: []},
+          interaction_id: 'int-cut',
+        },
+        {event_type: 'step.delta', delta: {type: 'text', text: 'Hi'}},
+      ]);
+
+      expect(responses.at(-1)?.turnComplete).toBe(true);
+      expect(responses.at(-1)?.usageMetadata).toBeUndefined();
     });
   });
 });
