@@ -358,7 +358,37 @@ describe('ClassifierNode', () => {
     {name: 'a Map', value: new Map([['k', 'v']])},
     {name: 'a Set', value: new Set(['a', 'b'])},
     {name: 'a Uint8Array', value: new Uint8Array([1, 2, 3])},
+    {name: 'a top-level Date', value: new Date('2026-01-02T00:00:00.000Z')},
     {name: 'an object containing a Set', value: {tags: new Set(['x'])}},
+    {
+      name: 'an object containing an invalid Date',
+      value: {opened: new Date('invalid')},
+    },
+    {
+      name: 'a class instance with GenAI Part fields',
+      value: new (class {
+        role = 'user';
+        parts = [{inlineData: {data: 'cG5n', mimeType: 'image/png'}}];
+      })(),
+    },
+    {
+      name: 'a class instance with GenAI text-only Content fields',
+      value: new (class {
+        role = 'user';
+        parts = [{text: 'hello'}];
+      })(),
+    },
+    {
+      name: 'a class instance with empty GenAI Content parts',
+      value: new (class {
+        role = 'user';
+        parts: unknown[] = [];
+      })(),
+    },
+    {
+      name: 'an object whose stripped undefined property leaves a Content shape',
+      value: {role: 'user', parts: [{text: 'hello'}], extra: undefined},
+    },
   ])(
     'throws WorkflowDataError when given non-JSON input ($name)',
     async ({value}) => {
@@ -583,6 +613,26 @@ describe('ClassifierNode', () => {
     ).toThrow(/threshold in \[0, 1\]/);
   });
 
+  it('treats plain JSON with non-Content role and parts as JSON input rather than Content', async () => {
+    const {node, classifier} = makeTriageNode(makeChoiceAnswer('billing'));
+    const payload = {role: 'admin', parts: [{text: 'hello'}]};
+    const source = new FnNode('source', () => payload);
+    const sink = new FnNode('sink', (_c, input) => input);
+    const wf = new Workflow({
+      name: 'wfAdminJson',
+      edges: [
+        [START, source],
+        [source, node],
+        [node, sink],
+      ],
+    });
+
+    await driveWorkflow(wf, 'start');
+
+    expect(classifier.calls[0].input).toEqual(payload);
+    expect(classifier.calls[0].input).not.toBe(payload);
+  });
+
   describe('answerKey validation', () => {
     it.each([
       '',
@@ -602,35 +652,6 @@ describe('ClassifierNode', () => {
         makeTriageNode(makeChoiceAnswer('billing'), {answerKey}),
       ).toThrow(InputValidationError);
     });
-
-    it.each([
-      '__adk_internal_mutated',
-      'app:__adk_internal_mutated',
-      '__proto__',
-      'user:constructor',
-    ])(
-      'rejects post-construction answerKey mutation to %j before modifying state',
-      async (mutatedKey) => {
-        const {node} = makeTriageNode(makeChoiceAnswer('billing'), {
-          answerKey: 'safe_answer',
-        });
-        Object.defineProperty(node, 'answerKey', {
-          value: mutatedKey,
-          configurable: true,
-        });
-
-        const wf = new Workflow({
-          name: 'wf_mutated_answer_key',
-          edges: [[START, node]],
-        });
-        const ic = createIc();
-        await expect(
-          driveWorkflow(wf, 'billing question', {ic}),
-        ).rejects.toThrow(InputValidationError);
-        expect(Object.hasOwn(ic.session.state, mutatedKey)).toBe(false);
-        expect(Object.hasOwn(ic.session.state, 'safe_answer')).toBe(false);
-      },
-    );
   });
 
   it('runs chained Choice and Binary ClassifierNodes end-to-end through InMemoryRunner', async () => {

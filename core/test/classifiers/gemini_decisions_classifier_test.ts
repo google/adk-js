@@ -235,7 +235,13 @@ describe('GeminiDecisionsClassifier', () => {
             inlineData: {data: 'JVBERg==', mimeType: 'application/pdf'},
           },
           {
-            inlineData: {data: 'cG5n', mimeType: 'image/png'},
+            inlineData: {data: 'YSxi', mimeType: 'text/csv'},
+          },
+          {
+            inlineData: {data: 'Ymlu', mimeType: 'application/octet-stream'},
+          },
+          {
+            inlineData: {data: 'cG5n', mimeType: 'IMAGE/PNG'},
             mediaResolution: {
               level: 'toString' as unknown as PartMediaResolutionLevel,
             },
@@ -264,10 +270,39 @@ describe('GeminiDecisionsClassifier', () => {
         mime_type: 'application/pdf',
       },
       {
+        type: 'document',
+        data: 'YSxi',
+        mime_type: 'text/csv',
+      },
+      {
+        type: 'document',
+        data: 'Ymlu',
+        mime_type: 'application/octet-stream',
+      },
+      {
         type: 'image',
         data: 'cG5n',
         mime_type: 'image/png',
       },
+    ]);
+  });
+
+  it('skips thought parts in Content inputs', async () => {
+    const server = new FakeFetchServer(
+      jsonResponse({answers: {urgent: {type: 'noul', noul: 0.5}}}),
+    );
+    const classifier = createClassifierWithServer(server);
+
+    await classifier.classify({
+      input: {
+        role: 'model',
+        parts: [{text: 'Let me think.', thought: true}, {text: 'Answer'}],
+      },
+      questions: {urgent: URGENT},
+    });
+
+    expect(server.requests[0].body['input']).toEqual([
+      {type: 'text', text: 'Answer'},
     ]);
   });
 
@@ -279,6 +314,14 @@ describe('GeminiDecisionsClassifier', () => {
     {
       name: 'when HTTP 400 reports safety block code',
       reply: () => badRequest('safety'),
+    },
+    {
+      name: 'when HTTP 400 reports jailbreak code',
+      reply: () => badRequest('jailbreak'),
+    },
+    {
+      name: 'when HTTP 400 reports model_armor code',
+      reply: () => badRequest('model_armor'),
     },
     {
       name: 'when HTTP 400 reports content_blocked code',
@@ -299,26 +342,54 @@ describe('GeminiDecisionsClassifier', () => {
     });
   });
 
-  it('rethrows non-safety 400 Bad Request errors without leaking response bodies', async () => {
-    const server = new FakeFetchServer(badRequest('invalid_argument'));
-    const classifier = createClassifierWithServer(server);
+  it.each<{
+    name: string;
+    response: () => Response;
+    expectedMessage: string | RegExp;
+  }>([
+    {
+      name: 'HTTP 400 non-safety error with JSON body',
+      response: () => badRequest('invalid_argument'),
+      expectedMessage: /HTTP 400.*invalid_argument/,
+    },
+    {
+      name: 'HTTP 500 error truncated to 500 characters',
+      response: () => new Response('x'.repeat(600), {status: 500}),
+      expectedMessage: `Gemini Decisions request failed with HTTP 500: ${'x'.repeat(500)}`,
+    },
+    {
+      name: 'HTTP 500 error truncated at 500 code points without splitting surrogate pairs',
+      response: () => new Response(`${'a'.repeat(499)}😀z`, {status: 500}),
+      expectedMessage: `Gemini Decisions request failed with HTTP 500: ${'a'.repeat(499)}😀`,
+    },
+  ])(
+    'rethrows $name without attaching a body property',
+    async ({response, expectedMessage}) => {
+      const server = new FakeFetchServer(response());
+      const classifier = createClassifierWithServer(server);
 
-    let caught: unknown;
-    try {
-      await classifier.classify({
-        input: 'x',
-        questions: {urgent: URGENT},
-      });
-    } catch (error: unknown) {
-      caught = error;
-    }
+      let caught: unknown;
+      try {
+        await classifier.classify({
+          input: 'x',
+          questions: {urgent: URGENT},
+        });
+      } catch (error: unknown) {
+        caught = error;
+      }
 
-    expect(caught).toBeInstanceOf(Error);
-    expect((caught as Error).message).toMatch(/HTTP 400/);
-    expect((caught as Error).message).not.toContain('invalid_argument');
-    expect('body' in (caught as object)).toBe(false);
-    expect(Object.keys(caught as object)).not.toContain('body');
-  });
+      expect(caught).toBeInstanceOf(Error);
+      if (!(caught instanceof Error)) {
+        throw new Error('Expected an Error to be thrown.');
+      }
+      if (expectedMessage instanceof RegExp) {
+        expect(caught.message).toMatch(expectedMessage);
+      } else {
+        expect(caught.message).toBe(expectedMessage);
+      }
+      expect('body' in caught).toBe(false);
+    },
+  );
 
   it('supports a client exposing decisions.create directly and rejects clients without it', async () => {
     expect(
@@ -415,78 +486,9 @@ describe('GeminiDecisionsClassifier', () => {
       pattern: /at least one question/,
     },
     {
-      name: 'when more than 1000 questions are passed',
-      questions: Object.fromEntries(
-        Array.from({length: 1001}, (_, i) => [`q${i}`, URGENT]),
-      ),
-      pattern: /at most 1000 questions/,
-    },
-    {
-      name: 'when a question name contains spaces',
-      questions: {'has space': URGENT},
-      pattern: /question names/,
-    },
-    {
-      name: 'when a question name exceeds 64 characters',
-      questions: {['x'.repeat(65)]: URGENT},
-      pattern: /question names/,
-    },
-    {
       name: 'when a question has no instructions',
       questions: {urgent: createBinary()},
       pattern: /needs instructions/,
-    },
-    {
-      name: 'when a Choice question has an empty option key',
-      questions: {
-        bad: createChoice({
-          instructions: 'Pick one.',
-          criteria: {'': 'empty', valid: null},
-        }),
-      },
-      pattern: /option keys/,
-    },
-    {
-      name: 'when a Choice question has an option key with leading/trailing spaces',
-      questions: {
-        bad: createChoice({
-          instructions: 'Pick one.',
-          criteria: {' bad': 'leading space', valid: null},
-        }),
-      },
-      pattern: /option keys/,
-    },
-    {
-      name: 'when a Choice question exceeds 255 options',
-      questions: {
-        big: createChoice({
-          instructions: 'Pick one.',
-          criteria: Object.fromEntries(
-            Array.from({length: 256}, (_, i) => [String(i), null]),
-          ),
-        }),
-      },
-      pattern: /at most 255 options/,
-    },
-    {
-      name: 'when a Score question has an empty rubric level',
-      questions: {
-        bad: createScore({
-          instructions: 'Rate it.',
-          criteria: ['low', ''],
-        }),
-      },
-      pattern: /must be non-empty/,
-    },
-    {
-      name: 'when a Score question exceeds 255 levels',
-      questions: {
-        big: createScore({
-          instructions: 'Rate it.',
-          criteria: Array.from({length: 256}, (_, i) => String(i)),
-        }),
-      },
-      pattern: /at most 255 options/,
     },
   ])(
     'rejects invalid questions before sending a request $name',
@@ -501,7 +503,83 @@ describe('GeminiDecisionsClassifier', () => {
     },
   );
 
-  it('rejects unsupported parts, unsupported MIME types, and empty Content before sending a request', async () => {
+  it('delegates question name, option key, and size limits to the Decisions API server', async () => {
+    const longQuestionName = 'x'.repeat(65);
+    const largeCriteria = Object.fromEntries(
+      Array.from({length: 256}, (_, i) => [String(i), null]),
+    );
+    const server = new FakeFetchServer(
+      jsonResponse({
+        answers: {
+          'has space': {type: 'noul', noul: 0.4},
+          [longQuestionName]: {type: 'noul', noul: 0.6},
+          emptyLevel: {
+            type: 'score',
+            score: 0,
+            probabilities: {'0': 1, '1': 0},
+          },
+          manyOptions: {
+            type: 'choice',
+            choice: '0',
+            probabilities: Object.fromEntries(
+              Array.from({length: 256}, (_, i) => [String(i), i === 0 ? 1 : 0]),
+            ),
+          },
+          optionKeys: {
+            type: 'choice',
+            choice: ' bad',
+            probabilities: {'': 0.2, ' bad': 0.8},
+          },
+        },
+      }),
+    );
+    const classifier = createClassifierWithServer(server);
+
+    const response = await classifier.classify({
+      input: '',
+      questions: {
+        'has space': URGENT,
+        [longQuestionName]: URGENT,
+        emptyLevel: createScore({
+          instructions: 'Rate it.',
+          criteria: ['low', ''],
+        }),
+        manyOptions: createChoice({
+          instructions: 'Pick one.',
+          criteria: largeCriteria,
+        }),
+        optionKeys: createChoice({
+          instructions: 'Pick one.',
+          criteria: {'': 'Empty label', ' bad': 'Leading space'},
+        }),
+      },
+    });
+
+    expect(server.requests).toHaveLength(1);
+    expect(server.requests[0].body['input']).toBe('');
+    expect(server.requests[0].body['questions']).toMatchObject({
+      optionKeys: {
+        type: 'choice',
+        instructions: 'Pick one.',
+        criteria: {'': 'Empty label', ' bad': 'Leading space'},
+      },
+    });
+    expect(response.answers['optionKeys']).toEqual(
+      createChoiceAnswer({
+        choice: ' bad',
+        probabilities: {'': 0.2, ' bad': 0.8},
+      }),
+    );
+    expect(Object.keys(response.answers)).toEqual([
+      'has space',
+      longQuestionName,
+      'emptyLevel',
+      'manyOptions',
+      'optionKeys',
+    ]);
+  });
+
+  it('rejects unsupported parts, missing MIME types, and empty or thought-only Content before sending a request', async () => {
     const server = new FakeFetchServer();
     const classifier = createClassifierWithServer(server);
 
@@ -519,15 +597,34 @@ describe('GeminiDecisionsClassifier', () => {
       classifier.classify({
         input: {
           role: 'user',
-          parts: [{inlineData: {data: 'YSxi', mimeType: 'text/csv'}}],
+          parts: [{inlineData: {data: 'YSxi'}}],
         },
         questions: {urgent: URGENT},
       }),
-    ).rejects.toThrow(/text\/csv/);
+    ).rejects.toThrow(/MIME type/);
+
+    await expect(
+      classifier.classify({
+        input: {
+          role: 'user',
+          parts: [
+            {fileData: {fileUri: 'https://example.com/a', mimeType: '   '}},
+          ],
+        },
+        questions: {urgent: URGENT},
+      }),
+    ).rejects.toThrow(/MIME type/);
 
     await expect(
       classifier.classify({
         input: {role: 'user', parts: []},
+        questions: {urgent: URGENT},
+      }),
+    ).rejects.toThrow(/empty input/);
+
+    await expect(
+      classifier.classify({
+        input: {role: 'model', parts: [{text: 'thinking', thought: true}]},
         questions: {urgent: URGENT},
       }),
     ).rejects.toThrow(/empty input/);

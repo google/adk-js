@@ -47,16 +47,7 @@ export const DEFAULT_GEMINI_DECISIONS_TIMEOUT_MS = 30_000;
 
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com';
 const DEFAULT_API_VERSION = 'v1beta';
-const MAX_QUESTIONS = 1000;
-const MAX_OPTIONS = 255;
-const MAX_OPTION_KEY_CHARS = 128;
-const MAX_OPTION_KEY_BYTES = 512;
-const QUESTION_NAME_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
-// Option keys allow internal ASCII spaces (0x20), disallow leading/trailing
-// spaces, control characters (0x00-0x1F, 0x7F-0x9F), and non-ASCII spaces.
-const INVALID_OPTION_KEY_CHAR_REGEX =
-  // eslint-disable-next-line no-control-regex -- intentionally rejects ASCII and C1 control characters per Decisions API limits
-  /[\u0000-\u001F\u007F-\u009F\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/;
+const MAX_ERROR_BODY_CHARS = 500;
 const CLAMP_TOLERANCE = 1e-6;
 
 const BLOCKED_CODES = new Set([
@@ -64,6 +55,8 @@ const BLOCKED_CODES = new Set([
   'prohibited_content',
   'blocklist',
   'image_safety',
+  'jailbreak',
+  'model_armor',
   'content_blocked',
 ]);
 
@@ -73,8 +66,6 @@ const MEDIA_RESOLUTIONS: Partial<Record<PartMediaResolutionLevel, string>> = {
   [PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH]: 'high',
   [PartMediaResolutionLevel.MEDIA_RESOLUTION_ULTRA_HIGH]: 'ultra_high',
 };
-
-const UTF8_ENCODER = new TextEncoder();
 
 /**
  * Content block sent in the `input` array of a Gemini Decisions API request.
@@ -253,38 +244,28 @@ function hasDecisionsResource(
   );
 }
 
-function resolveMediaType(
-  mimeType: string | undefined,
-): 'image' | 'audio' | 'video' | 'document' {
-  if (!mimeType || mimeType === 'application/octet-stream') {
+function resolveMediaBlock(mimeType: string | undefined): {
+  type: 'image' | 'audio' | 'video' | 'document';
+  mimeType: string;
+} {
+  const normalized = mimeType?.trim().toLowerCase();
+  if (!normalized) {
     throw new Error(
-      'GeminiDecisionsClassifier requires an explicit media MIME type.',
+      'GeminiDecisionsClassifier needs a MIME type on every inline data and file part.',
     );
   }
-  if (mimeType === 'application/pdf') {
-    return 'document';
-  }
-  const [prefix] = mimeType.split('/');
+  const [prefix] = normalized.split('/');
   switch (prefix) {
     case 'image':
-      return 'image';
     case 'audio':
-      return 'audio';
     case 'video':
-      return 'video';
+      return {type: prefix, mimeType: normalized};
     default:
-      throw new Error(
-        `GeminiDecisionsClassifier accepts image, audio, video, and PDF parts; got MIME type '${mimeType}'.`,
-      );
+      return {type: 'document', mimeType: normalized};
   }
 }
 
 function partToWireBlock(part: Part): GeminiDecisionInputBlock {
-  if (part.thought) {
-    throw new Error(
-      'GeminiDecisionsClassifier does not accept thought parts in input.',
-    );
-  }
   if (
     part.functionCall !== undefined ||
     part.functionResponse !== undefined ||
@@ -305,22 +286,22 @@ function partToWireBlock(part: Part): GeminiDecisionInputBlock {
       : undefined;
 
   if (part.inlineData?.data !== undefined && part.inlineData?.data !== null) {
-    const type = resolveMediaType(part.inlineData.mimeType);
+    const {type, mimeType} = resolveMediaBlock(part.inlineData.mimeType);
     return {
       type,
       data: part.inlineData.data,
-      mime_type: part.inlineData.mimeType,
+      mime_type: mimeType,
       ...(resolution && (type === 'image' || type === 'video')
         ? {resolution}
         : {}),
     };
   }
   if (part.fileData?.fileUri !== undefined && part.fileData?.fileUri !== null) {
-    const type = resolveMediaType(part.fileData.mimeType);
+    const {type, mimeType} = resolveMediaBlock(part.fileData.mimeType);
     return {
       type,
       uri: part.fileData.fileUri,
-      mime_type: part.fileData.mimeType,
+      mime_type: mimeType,
       ...(resolution && (type === 'image' || type === 'video')
         ? {resolution}
         : {}),
@@ -336,72 +317,30 @@ function inputToWire(
 ): string | GeminiDecisionInputBlock[] {
   const validated = validateClassifierInput(input);
   if (!isClassifierContentInput(validated)) {
-    const rendered = renderJSONContent(validated);
-    if (rendered.length === 0) {
-      throw new Error('GeminiDecisionsClassifier received empty input.');
-    }
-    return rendered;
+    return renderJSONContent(validated);
   }
-  const parts = validated.parts ?? [];
+  const parts = (validated.parts ?? []).filter((part) => !part.thought);
   if (parts.length === 0) {
     throw new Error('GeminiDecisionsClassifier received empty input.');
   }
   return parts.map(partToWireBlock);
 }
 
-function validateOptionKey(questionName: string, label: string): void {
-  if (
-    label.length === 0 ||
-    label.length > MAX_OPTION_KEY_CHARS ||
-    UTF8_ENCODER.encode(label).byteLength > MAX_OPTION_KEY_BYTES ||
-    label.startsWith(' ') ||
-    label.endsWith(' ') ||
-    INVALID_OPTION_KEY_CHAR_REGEX.test(label)
-  ) {
-    throw new Error(
-      `Gemini option keys in question ${JSON.stringify(questionName)} must be 1 to ${MAX_OPTION_KEY_CHARS} characters without leading/trailing spaces or control characters.`,
-    );
-  }
-}
-
 function questionToWire(
   name: string,
-  question: Question,
+  validated: Question,
 ): GeminiDecisionWireQuestion {
-  if (!QUESTION_NAME_REGEX.test(name)) {
-    throw new Error(
-      `Gemini needs question names of 1 to 64 letters, digits, "_" or "-"; got ${JSON.stringify(name)}.`,
-    );
-  }
-  const validated = validateQuestion(question);
-  if (validated.type !== 'binary') {
-    const count =
-      validated.type === 'choice'
-        ? Object.keys(validated.criteria).length
-        : validated.criteria.length;
-    if (count > MAX_OPTIONS) {
-      throw new Error(
-        `Gemini accepts at most ${MAX_OPTIONS} options in a question; question ${JSON.stringify(name)} has ${count}.`,
-      );
-    }
-  }
   if (validated.instructions === undefined) {
     throw new Error(
       `GeminiDecisionsClassifier needs instructions for question ${JSON.stringify(name)}.`,
     );
   }
   const instructions = renderJSONContent(validated.instructions);
-  if (instructions.length === 0) {
-    throw new Error(
-      `GeminiDecisionsClassifier needs non-empty instructions for question ${JSON.stringify(name)}.`,
-    );
-  }
 
   switch (validated.type) {
     case 'choice': {
       const criteria: Record<string, string> = {};
       for (const [label, description] of Object.entries(validated.criteria)) {
-        validateOptionKey(name, label);
         setOwnProperty(
           criteria,
           label,
@@ -428,22 +367,12 @@ function questionToWire(
             }
           : {}),
       };
-    case 'score': {
-      const criteria = validated.criteria.map((level) => {
-        const rendered = renderJSONContent(level);
-        if (rendered.length === 0) {
-          throw new Error(
-            `Gemini score levels in question ${JSON.stringify(name)} must be non-empty.`,
-          );
-        }
-        return rendered;
-      });
+    case 'score':
       return {
         type: 'score',
         instructions,
-        criteria,
+        criteria: validated.criteria.map(renderJSONContent),
       };
-    }
     default: {
       const exhaustive: never = validated;
       throw new Error(`Unknown question: ${JSON.stringify(exhaustive)}`);
@@ -575,6 +504,16 @@ function parseDecisionAnswer(
   });
 }
 
+function truncateErrorBody(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  // Bound iteration to at most 2 UTF-16 code units per code point (surrogate pairs).
+  return Array.from(text.slice(0, maxChars * 2))
+    .slice(0, maxChars)
+    .join('');
+}
+
 function parseErrorObjectCandidate(
   candidate: unknown,
 ): Record<string, unknown> | undefined {
@@ -695,8 +634,9 @@ function createRequestSignal(
  * and returns calibrated probabilities and confidence scores with zero output
  * tokens. `Binary` questions are sent as `noul` questions, and every question
  * requires `instructions`. Input can be text, JSON, or a `Content` with text,
- * image, audio, video, or PDF document parts. When Gemini safety filters block
- * the input, every question receives a {@link RefusalAnswer}.
+ * image, audio, video, or document parts; thought parts in `Content` inputs are
+ * skipped. When Gemini safety filters block the input, every question receives
+ * a {@link RefusalAnswer}.
  */
 @experimental
 export class GeminiDecisionsClassifier extends BaseClassifier {
@@ -803,8 +743,10 @@ export class GeminiDecisionsClassifier extends BaseClassifier {
       } catch {
         parsedError = undefined;
       }
+      const snippet = truncateErrorBody(responseText, MAX_ERROR_BODY_CHARS);
+      const detail = snippet ? `: ${snippet}` : '.';
       const error = new Error(
-        `Gemini Decisions request failed with HTTP ${response.status}.`,
+        `Gemini Decisions request failed with HTTP ${response.status}${detail}`,
       );
       Object.assign(error, {status: response.status});
       if (
@@ -841,11 +783,6 @@ export class GeminiDecisionsClassifier extends BaseClassifier {
     const questionEntries = Object.entries(questions);
     if (questionEntries.length === 0) {
       throw new Error('classify() requires at least one question.');
-    }
-    if (questionEntries.length > MAX_QUESTIONS) {
-      throw new Error(
-        `Gemini accepts at most ${MAX_QUESTIONS} questions in one call; got ${questionEntries.length}.`,
-      );
     }
 
     const validatedQuestions: Record<string, Question> = {};

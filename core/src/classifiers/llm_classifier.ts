@@ -15,7 +15,6 @@ import {BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import {LlmRequest, setOutputSchema} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {LLMRegistry} from '../models/registry.js';
-import {mergeTrackingHeaders} from '../utils/client_labels.js';
 import {experimental} from '../utils/experimental.js';
 import {BaseClassifier} from './base_classifier.js';
 import {
@@ -313,8 +312,9 @@ function extractResponseText(modelName: string, response: LlmResponse): string {
     );
   }
   if (response.errorCode) {
+    const detail = response.errorMessage ? `: ${response.errorMessage}` : '.';
     throw new Error(
-      `Model ${modelName} failed to classify: ${response.errorCode}.`,
+      `Model ${modelName} failed to classify: ${response.errorCode}${detail}`,
     );
   }
   const parts = response.content?.parts ?? [];
@@ -460,10 +460,6 @@ export class LlmClassifier extends BaseClassifier {
       .map(([name, question]) => describeQuestion(name, question))
       .join('\n\n');
     config.systemInstruction = `${SYSTEM_INSTRUCTION_PREFIX}${descriptions}`;
-    config.httpOptions = {
-      ...config.httpOptions,
-      headers: mergeTrackingHeaders(config.httpOptions?.headers),
-    };
 
     const llmRequest: LlmRequest = {
       model: llm.model,
