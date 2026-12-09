@@ -2756,13 +2756,17 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // =========================================================================
     // Builds the merged model response event
     // =========================================================================
-    // A response with NO content that carries usageMetadata or cacheMetadata
-    // is a stream-end metadata report, not an absent model response. In SSE
-    // streaming, close() reports token counts this way whenever the turn's
-    // parts were already yielded (for example, a tool-call-only turn), and
-    // Gemini.generateContentAsync synthesizes {partial: false, cacheMetadata}
-    // when a stream finishes without emitting usageMetadata so session history
-    // records the active cache for reuse instead of orphaning it.
+    // A response with NO content that carries usageMetadata, cacheMetadata, or
+    // groundingMetadata is a metadata-only report (such as stream-end token
+    // counts, cache metadata, or streamed Google Search grounding updates), not
+    // an absent model response. In SSE streaming, close() reports token counts
+    // this way whenever the turn's parts were already yielded (for example, a
+    // tool-call-only turn), Gemini.generateContentAsync synthesizes
+    // {partial: false, cacheMetadata} when a stream finishes without emitting
+    // usageMetadata so session history records the active cache for reuse
+    // instead of orphaning it, and Interactions API streams emit partial
+    // groundingMetadata updates for google_search_call, google_search_result,
+    // and text_annotation_delta events.
     //
     // Deliberately narrow: this covers `content === undefined` ONLY. A response
     // with an empty PARTS ARRAY stays suppressed, because emitting one puts
@@ -2772,7 +2776,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
     // it never enters history at all.
     const isMetadataOnlyReport =
       !llmResponse.content &&
-      (!!llmResponse.usageMetadata || !!llmResponse.cacheMetadata);
+      (!!llmResponse.usageMetadata ||
+        !!llmResponse.cacheMetadata ||
+        !!llmResponse.groundingMetadata);
 
     // If no model response, skip.
     if (

@@ -2403,6 +2403,25 @@ describe('LlmAgent usage metadata on content-less responses', () => {
     expect(events.find((e) => e.usageMetadata)).toBeUndefined();
   });
 
+  it('emits an event for a response that carries only grounding metadata', async () => {
+    const response: LlmResponse = {
+      partial: true,
+      groundingMetadata: {
+        webSearchQueries: ['adk interactions api'],
+      },
+    };
+    agent.model = new MockLlm(response);
+
+    const events = await runAndCollect();
+
+    const groundingEvent = events.find((e) => e.groundingMetadata);
+    expect(groundingEvent).toBeDefined();
+    expect(groundingEvent!.groundingMetadata?.webSearchQueries).toEqual([
+      'adk interactions api',
+    ]);
+    expect(groundingEvent!.content).toBeUndefined();
+  });
+
   it('does not call the parent model again after transfer_to_agent when a trailing usage-only chunk arrives in SSE mode', async () => {
     const usage = {
       promptTokenCount: 10,
