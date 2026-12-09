@@ -40,3 +40,14 @@ export function interactionOutcome(
       return {finishReason: FinishReason.OTHER};
   }
 }
+
+export function emptyOutcome(outcome: InteractionOutcome): InteractionOutcome {
+  if (outcome.errorCode || outcome.finishReason === FinishReason.STOP) {
+    return outcome;
+  }
+  return {
+    ...outcome,
+    errorCode: outcome.finishReason,
+    errorMessage: 'The interaction ended before producing any content.',
+  };
+}

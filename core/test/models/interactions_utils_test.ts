@@ -972,6 +972,33 @@ describe('interactions_utils', () => {
       expect(response.content?.parts?.[0]?.text).toBe('Cut off');
     });
 
+    it.each([
+      ['incomplete', 'MAX_TOKENS'],
+      ['budget_exceeded', 'MAX_TOKENS'],
+      ['a_future_status', 'OTHER'],
+    ])(
+      'should report %s status with no content as a %s error',
+      (status, code) => {
+        const interaction = {id: 'int-123', status, steps: []};
+        const response = convertInteractionToLlmResponse(interaction as any);
+        expect(response).toMatchObject({
+          finishReason: code,
+          errorCode: code,
+          errorMessage: 'The interaction ended before producing any content.',
+          turnComplete: true,
+          interactionId: 'int-123',
+        });
+      },
+    );
+
+    it('should keep a completed interaction with no content free of errors', () => {
+      const interaction = {id: 'int-123', status: 'completed', steps: []};
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response.errorCode).toBeUndefined();
+      expect(response.finishReason).toBe('STOP');
+      expect(response.turnComplete).toBe(true);
+    });
+
     it('should convert cancelled interaction to an error', () => {
       const interaction = {id: 'int-123', status: 'cancelled'};
       const response = convertInteractionToLlmResponse(interaction as any);
@@ -2134,8 +2161,27 @@ describe('interactions_utils', () => {
         [],
         'int-1',
       );
-      expect(response?.turnComplete).toBe(true);
-      expect(response?.finishReason).toBe('MAX_TOKENS');
+      expect(response).toEqual({
+        finishReason: 'MAX_TOKENS',
+        errorCode: 'MAX_TOKENS',
+        errorMessage: 'The interaction ended before producing any content.',
+        turnComplete: true,
+        interactionId: 'int-1',
+      });
+    });
+
+    it('should keep a completed status_update with no text free of errors', () => {
+      const event = {
+        event_type: 'interaction.status_update',
+        status: 'completed',
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [],
+        'int-1',
+      );
+      expect(response?.errorCode).toBeUndefined();
+      expect(response?.finishReason).toBe('STOP');
     });
 
     it('should convert status_update cancelled to an error', () => {
@@ -2536,10 +2582,10 @@ describe('interactions_utils', () => {
 
       expect(responses).toEqual([
         {
-          content: undefined,
-          partial: false,
-          turnComplete: true,
           finishReason: 'MAX_TOKENS',
+          errorCode: 'MAX_TOKENS',
+          errorMessage: 'The interaction ended before producing any content.',
+          turnComplete: true,
           interactionId: 'int-cut',
         },
       ]);

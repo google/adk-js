@@ -18,7 +18,11 @@ import {
 } from '@google/genai';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {logger} from '../utils/logger.js';
-import {InteractionOutcome, interactionOutcome} from './interaction_outcome.js';
+import {
+  emptyOutcome,
+  InteractionOutcome,
+  interactionOutcome,
+} from './interaction_outcome.js';
 import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
 
@@ -645,28 +649,29 @@ export function convertInteractionToLlmResponse(
   return {
     content: content,
     usageMetadata: usageMetadata,
-    finishReason: outcome?.finishReason,
+    ...(outcome && !content ? emptyOutcome(outcome) : outcome),
     turnComplete: outcome !== undefined,
     interactionId: interaction.id,
   };
 }
 
 function finalStreamResponse(
-  outcome: InteractionOutcome | undefined,
+  status: InteractionOutcome | undefined,
   aggregatedParts: Part[],
   interactionId?: string,
 ): LlmResponse | null {
-  if (!outcome) {
+  if (!status) {
     return null;
   }
+  const hasContent = aggregatedParts.length > 0;
+  const outcome = hasContent ? status : emptyOutcome(status);
   if (outcome.errorCode) {
     return {...outcome, turnComplete: true, interactionId: interactionId};
   }
   return {
-    content:
-      aggregatedParts.length > 0
-        ? {role: 'model', parts: [...aggregatedParts]}
-        : undefined,
+    content: hasContent
+      ? {role: 'model', parts: [...aggregatedParts]}
+      : undefined,
     partial: false,
     turnComplete: true,
     finishReason: outcome.finishReason,
