@@ -3141,7 +3141,7 @@ describe('Runner caller stateDelta sanitization', () => {
     vi.restoreAllMocks();
   });
 
-  it('strips app:, ADK-internal, and bare/scoped __proto__ keys by default while preserving user: and temp:', async () => {
+  it('preserves app:, user:, temp:, and benign keys while stripping ADK-internal and bare/scoped __proto__ keys', async () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const sessionService = new InMemorySessionService();
     const runner = new Runner({
@@ -3178,9 +3178,11 @@ describe('Runner caller stateDelta sanitization', () => {
       ) as Record<string, unknown>,
       {
         theme: 'dark',
+        'app:featureFlag': true,
         'user:lang': 'en',
         'temp:scratch': 'ephemeral',
-        'app:tenant': 'poisoned',
+        constructor: 'sessionCtor',
+        prototype: 'sessionProto',
         __adk_internal_flag: true,
         'app:__adk_internal_flag': true,
         'user:__adk_internal_flag': true,
@@ -3205,22 +3207,32 @@ describe('Runner caller stateDelta sanitization', () => {
 
     expect(stateSeenByAgent).toEqual({
       theme: 'dark',
+      'app:featureFlag': true,
       'user:lang': 'en',
       'temp:scratch': 'ephemeral',
+      constructor: 'sessionCtor',
+      prototype: 'sessionProto',
     });
     expect(updated?.state).toEqual({
       theme: 'dark',
+      'app:featureFlag': true,
       'user:lang': 'en',
+      constructor: 'sessionCtor',
+      prototype: 'sessionProto',
     });
     expect(updated?.events[0].actions.stateDelta).toEqual({
       theme: 'dark',
+      'app:featureFlag': true,
       'user:lang': 'en',
+      constructor: 'sessionCtor',
+      prototype: 'sessionProto',
     });
     expect([Object.prototype, null]).toContain(
       Object.getPrototypeOf(updated?.state),
     );
     expect(updated?.state['polluted']).toBeUndefined();
     expect('polluted' in {}).toBe(false);
+    expect(Object.prototype.constructor).toBe(Object);
 
     expect(warnSpy).toHaveBeenCalledTimes(1);
     const warning = String(warnSpy.mock.calls[0]?.[0]);
@@ -3229,13 +3241,21 @@ describe('Runner caller stateDelta sanitization', () => {
       'app:__proto__',
       'user:__proto__',
       'temp:__proto__',
-      'app:tenant',
       '__adk_internal_flag',
       'app:__adk_internal_flag',
       'user:__adk_internal_flag',
       'temp:__adk_internal_flag',
     ]) {
       expect(warning).toContain(JSON.stringify(key));
+    }
+    for (const keptKey of [
+      'app:featureFlag',
+      'user:lang',
+      'temp:scratch',
+      'constructor',
+      'prototype',
+    ]) {
+      expect(warning).not.toContain(keptKey);
     }
   });
 
@@ -3255,7 +3275,7 @@ describe('Runner caller stateDelta sanitization', () => {
 
     const stateDelta: Record<string, unknown> = {kept: 'ok'};
     for (let i = 0; i < 25; i++) {
-      stateDelta[`app:k${String(i).padStart(2, '0')}`] = i;
+      stateDelta[`__adk_internal_k${String(i).padStart(2, '0')}`] = i;
     }
 
     for await (const _ of runner.runAsync({
@@ -3271,64 +3291,8 @@ describe('Runner caller stateDelta sanitization', () => {
     const warning = String(warnSpy.mock.calls[0]?.[0]);
     expect(warning).toContain('25 disallowed caller stateDelta');
     expect(warning).toContain('(+5 more, 25 total)');
-    expect(warning).toContain(JSON.stringify('app:k00'));
-    expect(warning).not.toContain(JSON.stringify('app:k24'));
-  });
-
-  it('preserves app: keys when allowAppStateDelta is true while still stripping app:__adk_internal_* and app:__proto__', async () => {
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    const sessionService = new InMemorySessionService();
-    const runner = new Runner({
-      appName: TEST_APP_ID,
-      agent: new MockLlmAgent('allow_app_delta_agent'),
-      sessionService,
-    });
-    await sessionService.createSession({
-      appName: TEST_APP_ID,
-      userId: TEST_USER_ID,
-      sessionId: TEST_SESSION_ID,
-    });
-
-    const stateDelta = Object.assign(
-      JSON.parse('{"app:__proto__":{"polluted":true}}') as Record<
-        string,
-        unknown
-      >,
-      {
-        'app:featureFlag': true,
-        'app:__adk_internal_secret': 'blocked',
-        'user:pref': 'compact',
-      },
-    );
-
-    for await (const _ of runner.runAsync({
-      userId: TEST_USER_ID,
-      sessionId: TEST_SESSION_ID,
-      newMessage: {role: 'user', parts: [{text: 'hello'}]},
-      stateDelta,
-      allowAppStateDelta: true,
-    })) {
-      // consume events
-    }
-
-    const updated = await sessionService.getSession({
-      appName: TEST_APP_ID,
-      userId: TEST_USER_ID,
-      sessionId: TEST_SESSION_ID,
-    });
-
-    expect(updated?.state).toEqual({
-      'app:featureFlag': true,
-      'user:pref': 'compact',
-    });
-    expect(updated?.events[0].actions.stateDelta).toEqual({
-      'app:featureFlag': true,
-      'user:pref': 'compact',
-    });
-    expect(warnSpy).toHaveBeenCalledTimes(1);
-    const warning = String(warnSpy.mock.calls[0]?.[0]);
-    expect(warning).toContain(JSON.stringify('app:__adk_internal_secret'));
-    expect(warning).toContain(JSON.stringify('app:__proto__'));
+    expect(warning).toContain(JSON.stringify('__adk_internal_k00'));
+    expect(warning).not.toContain(JSON.stringify('__adk_internal_k24'));
   });
 
   it('leaves user event actions empty when every stateDelta key is stripped', async () => {
@@ -3350,10 +3314,16 @@ describe('Runner caller stateDelta sanitization', () => {
       userId: TEST_USER_ID,
       sessionId: TEST_SESSION_ID,
       newMessage: {role: 'user', parts: [{text: 'hello'}]},
-      stateDelta: {
-        'app:blocked': 'nope',
-        __adk_internal_secret: 'nope',
-      },
+      stateDelta: Object.assign(
+        JSON.parse('{"__proto__":{"polluted":true}}') as Record<
+          string,
+          unknown
+        >,
+        {
+          'app:__adk_internal_secret': 'nope',
+          __adk_internal_secret: 'nope',
+        },
+      ),
     })) {
       // consume events
     }
@@ -3369,8 +3339,8 @@ describe('Runner caller stateDelta sanitization', () => {
     expect(updated?.state).toEqual({});
   });
 
-  it('forwards allowAppStateDelta from runEphemeral and strips app: keys by default', async () => {
-    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+  it('preserves app:, user:, and temp: keys in runEphemeral while stripping ADK-internal and __proto__ keys', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const sessionService = new InMemorySessionService();
     const runner = new Runner({
       appName: TEST_APP_ID,
@@ -3398,36 +3368,40 @@ describe('Runner caller stateDelta sanitization', () => {
     for await (const _ of runner.runEphemeral({
       userId: TEST_USER_ID,
       newMessage: {role: 'user', parts: [{text: 'first'}]},
-      stateDelta: {
-        'app:blocked': 'no',
-        __adk_internal_blocked: 'no',
+      stateDelta: Object.assign(
+        JSON.parse(
+          '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true}}',
+        ) as Record<string, unknown>,
+        {
+          'app:allowed': 'yes',
+          __adk_internal_blocked: 'no',
+          'app:__adk_internal_blocked': 'no',
+          'temp:scratch': 'yes',
+          'user:pref': 'yes',
+        },
+      ),
+    })) {
+      // consume events
+    }
+
+    expect(seenStates).toEqual([
+      {
+        'app:allowed': 'yes',
         'temp:scratch': 'yes',
         'user:pref': 'yes',
       },
-    })) {
-      // consume events
+    ]);
+    expect('polluted' in {}).toBe(false);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warning = String(warnSpy.mock.calls[0]?.[0]);
+    for (const key of [
+      '__proto__',
+      'app:__proto__',
+      '__adk_internal_blocked',
+      'app:__adk_internal_blocked',
+    ]) {
+      expect(warning).toContain(JSON.stringify(key));
     }
-
-    for await (const _ of runner.runEphemeral({
-      userId: TEST_USER_ID,
-      newMessage: {role: 'user', parts: [{text: 'second'}]},
-      stateDelta: {
-        'app:allowed': 'yes',
-        'app:__adk_internal_blocked': 'no',
-      },
-      allowAppStateDelta: true,
-    })) {
-      // consume events
-    }
-
-    expect(seenStates[0]).toEqual({
-      'temp:scratch': 'yes',
-      'user:pref': 'yes',
-    });
-    expect(seenStates[1]).toEqual({
-      'app:allowed': 'yes',
-      'user:pref': 'yes',
-    });
   });
 });
 

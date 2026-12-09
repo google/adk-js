@@ -276,7 +276,7 @@ describe('Runner invocation resumption', () => {
     expect(events[1]?.actions.endOfAgent).toBe(true);
   });
 
-  it('persists sanitized stateDelta without app keys when resuming without newMessage', async () => {
+  it('preserves app: keys and strips ADK-internal and __proto__ keys in stateDelta when resuming without newMessage', async () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const agent = new CapturingAgent('rootAgent', 'continued');
     await using runner = new InMemoryRunner({app: createResumableApp(agent)});
@@ -297,10 +297,18 @@ describe('Runner invocation resumption', () => {
       userId: TEST_USER_ID,
       sessionId: session.id,
       invocationId: 'inv-state',
-      stateDelta: {
-        resumeFlag: 'enabled',
-        'app:disallowedKey': 'blocked',
-      },
+      stateDelta: Object.assign(
+        JSON.parse('{"app:__proto__":{"polluted":true}}') as Record<
+          string,
+          unknown
+        >,
+        {
+          resumeFlag: 'enabled',
+          'app:sharedFlag': 'allowed',
+          __adk_internal_blocked: 'blocked',
+          'app:__adk_internal_secret': 'blocked',
+        },
+      ),
       customMetadata: {
         traceId: 'trace-1',
         [`${INTERNAL_METADATA_PREFIX}secret`]: 'stripped',
@@ -308,17 +316,30 @@ describe('Runner invocation resumption', () => {
     });
 
     expect(events).toHaveLength(2);
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('app:disallowedKey'),
-    );
+    expect(warnSpy).toHaveBeenCalledOnce();
+    const warning = String(warnSpy.mock.calls[0]?.[0]);
+    for (const droppedKey of [
+      'app:__proto__',
+      '__adk_internal_blocked',
+      'app:__adk_internal_secret',
+    ]) {
+      expect(warning).toContain(JSON.stringify(droppedKey));
+    }
 
     const updatedSession = await runner.sessionService.getSession({
       appName: runner.appName,
       userId: TEST_USER_ID,
       sessionId: session.id,
     });
-    expect(updatedSession?.state['resumeFlag']).toBe('enabled');
-    expect(updatedSession?.state['app:disallowedKey']).toBeUndefined();
+    if (!updatedSession) {
+      throw new Error('Expected updated session to be defined');
+    }
+    expect(updatedSession.state['resumeFlag']).toBe('enabled');
+    expect(updatedSession.state['app:sharedFlag']).toBe('allowed');
+    expect(updatedSession.state['__adk_internal_blocked']).toBeUndefined();
+    expect(updatedSession.state['app:__adk_internal_secret']).toBeUndefined();
+    expect(Object.hasOwn(updatedSession.state, 'app:__proto__')).toBe(false);
+    expect('polluted' in {}).toBe(false);
 
     const stateDeltaEvent = updatedSession?.events[1];
     expect(stateDeltaEvent?.author).toBe('user');
@@ -326,40 +347,9 @@ describe('Runner invocation resumption', () => {
     expect(stateDeltaEvent?.content).toBeUndefined();
     expect(stateDeltaEvent?.actions.stateDelta).toEqual({
       resumeFlag: 'enabled',
+      'app:sharedFlag': 'allowed',
     });
     expect(stateDeltaEvent?.customMetadata).toEqual({traceId: 'trace-1'});
-  });
-
-  it('allows app-scoped stateDelta when allowAppStateDelta is true while resuming without newMessage', async () => {
-    const agent = new CapturingAgent('rootAgent', 'continued');
-    await using runner = new InMemoryRunner({app: createResumableApp(agent)});
-    const session = await runner.sessionService.createSession({
-      appName: runner.appName,
-      userId: TEST_USER_ID,
-    });
-    await runner.sessionService.appendEvent({
-      session,
-      event: createEvent({
-        invocationId: 'inv-app-state',
-        author: 'user',
-        content: {role: 'user', parts: [{text: 'start'}]},
-      }),
-    });
-
-    await collectEvents(runner, {
-      userId: TEST_USER_ID,
-      sessionId: session.id,
-      invocationId: 'inv-app-state',
-      stateDelta: {'app:sharedFlag': 'allowed'},
-      allowAppStateDelta: true,
-    });
-
-    const updatedSession = await runner.sessionService.getSession({
-      appName: runner.appName,
-      userId: TEST_USER_ID,
-      sessionId: session.id,
-    });
-    expect(updatedSession?.state['app:sharedFlag']).toBe('allowed');
   });
 
   it('returns zero events without invoking the agent or plugins when the active agent already ended', async () => {
@@ -1069,7 +1059,8 @@ describe('Runner invocation resumption', () => {
       newMessage: {role: 'user', parts: [{text: 'duplicate prompt'}]},
       stateDelta: {
         resumeFlag: 'kept',
-        'app:disallowedKey': 'blocked',
+        'app:sharedFlag': 'allowed',
+        __adk_internal_blocked: 'blocked',
       },
       customMetadata: {
         traceId: 'trace-dedup',
@@ -1083,7 +1074,7 @@ describe('Runner invocation resumption', () => {
       'Invocation inv-dedup-state already has a user message; skipping duplicate user message append.',
     );
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('app:disallowedKey'),
+      expect.stringContaining('__adk_internal_blocked'),
     );
 
     const updatedSession = await runner.sessionService.getSession({
@@ -1092,7 +1083,8 @@ describe('Runner invocation resumption', () => {
       sessionId: session.id,
     });
     expect(updatedSession?.state['resumeFlag']).toBe('kept');
-    expect(updatedSession?.state['app:disallowedKey']).toBeUndefined();
+    expect(updatedSession?.state['app:sharedFlag']).toBe('allowed');
+    expect(updatedSession?.state['__adk_internal_blocked']).toBeUndefined();
 
     const contentUserEvents = (updatedSession?.events ?? []).filter(
       (event) => event.author === 'user' && Boolean(event.content),
@@ -1111,6 +1103,7 @@ describe('Runner invocation resumption', () => {
     expect(stateDeltaEvents).toHaveLength(1);
     expect(stateDeltaEvents[0]?.actions.stateDelta).toEqual({
       resumeFlag: 'kept',
+      'app:sharedFlag': 'allowed',
     });
     expect(stateDeltaEvents[0]?.customMetadata).toEqual({
       traceId: 'trace-dedup',

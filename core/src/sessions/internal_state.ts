@@ -166,6 +166,14 @@ export function isInternalStateKey(key: string): boolean {
 }
 
 /**
+ * Returns whether `key` is `__proto__` (bare or with one leading `app:`,
+ * `user:`, or `temp:` scope prefix).
+ */
+export function isProtoStateKey(key: string): boolean {
+  return stripScopePrefix(key) === '__proto__';
+}
+
+/**
  * Returns whether `key` is a dangerous prototype property name (`__proto__`,
  * `constructor`, or `prototype`), stripping one optional leading `app:`,
  * `user:`, or `temp:` scope prefix.
@@ -189,7 +197,8 @@ export function tempInternalStateKey(name: string): string {
 }
 
 /**
- * Returns a null-prototype shallow copy of `state` without ADK-internal keys.
+ * Returns a null-prototype shallow copy of `state` without ADK-internal or
+ * bare/scoped `__proto__` keys.
  *
  * Use at ingress boundaries where callers supply initial session state. Dropped
  * keys are logged at debug level.
@@ -203,7 +212,7 @@ export function withoutInternalState(
   const kept: Record<string, unknown> = Object.create(null);
   const dropped: string[] = [];
   for (const [key, value] of Object.entries(state)) {
-    if (isInternalStateKey(key)) {
+    if (isInternalStateKey(key) || isProtoStateKey(key)) {
       dropped.push(key);
     } else {
       kept[key] = value;
@@ -211,7 +220,7 @@ export function withoutInternalState(
   }
   if (dropped.length > 0) {
     logger.debug(
-      `Dropping ADK-internal session state keys: ${formatDroppedKeysPreview(dropped)}`,
+      `Dropping disallowed session state keys: ${formatDroppedKeysPreview(dropped)}`,
     );
   }
   return kept;
