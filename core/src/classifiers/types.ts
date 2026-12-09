@@ -32,25 +32,6 @@ const PART_KEYS = new Set([
   'audioTranscription',
 ]);
 
-const UNAMBIGUOUS_PART_KEYS = new Set([
-  'inlineData',
-  'fileData',
-  'functionCall',
-  'functionResponse',
-  'executableCode',
-  'codeExecutionResult',
-  'videoMetadata',
-  'thought',
-  'thoughtSignature',
-  'partMetadata',
-  'mediaResolution',
-  'mediaProcessing',
-  'speechMetadata',
-  'toolCall',
-  'toolResponse',
-  'audioTranscription',
-]);
-
 const QUESTION_ALLOWED_KEYS = new Set(['type', 'instructions', 'criteria']);
 const CHOICE_ANSWER_ALLOWED_KEYS = new Set([
   'type',
@@ -113,12 +94,7 @@ export interface Choice {
 }
 
 /** Parameters for {@link createChoice}. */
-export interface CreateChoiceParams {
-  /** What to decide, for example `"Which department should handle this?"`. */
-  readonly instructions?: JSONContent;
-  /** Maps each label (at least two) to an optional description of when it applies. */
-  readonly criteria: Readonly<Record<string, JSONContent | null | undefined>>;
-}
+export type CreateChoiceParams = Omit<Choice, 'type'>;
 
 /**
  * Asks a classifier for the calibrated probability that a statement is true.
@@ -133,12 +109,7 @@ export interface Binary {
 }
 
 /** Parameters for {@link createBinary}. */
-export interface CreateBinaryParams {
-  /** The yes/no question, for example `"Does this action delete user data?"`. */
-  readonly instructions?: JSONContent;
-  /** Optional description of what counts as true; anything else counts as false. */
-  readonly criteria?: JSONContent;
-}
+export type CreateBinaryParams = Omit<Binary, 'type'>;
 
 /**
  * Asks a classifier to place an input on an ordered rubric starting at level 0.
@@ -153,12 +124,7 @@ export interface Score {
 }
 
 /** Parameters for {@link createScore}. */
-export interface CreateScoreParams {
-  /** What to rate, for example `"How urgent is this ticket?"`. */
-  readonly instructions?: JSONContent;
-  /** One description per rubric level (at least two), starting at level 0. */
-  readonly criteria: readonly JSONContent[];
-}
+export type CreateScoreParams = Omit<Score, 'type'>;
 
 /**
  * A typed question answered by a classifier: {@link Choice}, {@link Binary},
@@ -181,14 +147,7 @@ export interface ChoiceAnswer {
 }
 
 /** Parameters for {@link createChoiceAnswer}. */
-export interface CreateChoiceAnswerParams {
-  /** The most likely label. */
-  readonly choice: string;
-  /** Maps each label in the question to its probability in `[0, 1]`. */
-  readonly probabilities: Readonly<Record<string, number>>;
-  /** The provider's confidence in `[0, 1]`, when reported. */
-  readonly confidence?: number;
-}
+export type CreateChoiceAnswerParams = Omit<ChoiceAnswer, 'type'>;
 
 /**
  * The answer to a {@link Binary} question.
@@ -203,12 +162,7 @@ export interface BinaryAnswer {
 }
 
 /** Parameters for {@link createBinaryAnswer}. */
-export interface CreateBinaryAnswerParams {
-  /** The probability in `[0, 1]` that the statement is true. */
-  readonly probability: number;
-  /** The provider's confidence in `[0, 1]`, when reported. */
-  readonly confidence?: number;
-}
+export type CreateBinaryAnswerParams = Omit<BinaryAnswer, 'type'>;
 
 /**
  * The answer to a {@link Score} question.
@@ -225,14 +179,7 @@ export interface ScoreAnswer {
 }
 
 /** Parameters for {@link createScoreAnswer}. */
-export interface CreateScoreAnswerParams {
-  /** The expected rubric level, weighted by {@link probabilities}. */
-  readonly score: number;
-  /** Maps each 0-based rubric level to its probability in `[0, 1]`. */
-  readonly probabilities: Readonly<Record<number, number>>;
-  /** The provider's confidence in `[0, 1]`, when reported. */
-  readonly confidence?: number;
-}
+export type CreateScoreAnswerParams = Omit<ScoreAnswer, 'type'>;
 
 /**
  * Takes the place of an answer the model declined to give.
@@ -304,6 +251,17 @@ export function setOwnProperty<T>(
   });
 }
 
+function mapOwnProperties<TIn, TOut>(
+  source: Readonly<Record<string, TIn>>,
+  mapper: (value: TIn, key: string) => TOut,
+): Record<string, TOut> {
+  const target: Record<string, TOut> = {};
+  for (const [key, value] of Object.entries(source)) {
+    setOwnProperty(target, key, mapper(value, key));
+  }
+  return target;
+}
+
 /**
  * Returns whether `value` is a plain JSON object (prototype is `Object.prototype`
  * or `null`).
@@ -351,7 +309,9 @@ function isUnambiguousPartObject(value: unknown): boolean {
   if (!isPartObject(value)) {
     return false;
   }
-  return Object.keys(value).some((key) => UNAMBIGUOUS_PART_KEYS.has(key));
+  return Object.keys(value).some(
+    (key) => key !== 'text' && PART_KEYS.has(key) && value[key] !== undefined,
+  );
 }
 
 /**
@@ -371,10 +331,51 @@ export function isClassifierContentInput(value: unknown): value is Content {
     return false;
   }
   const parts = value['parts'];
-  if (parts.length > 0) {
-    return parts.every(isPartObject);
+  if (role === undefined || role === 'user' || role === 'model') {
+    return parts.length > 0 ? parts.every(isPartObject) : role !== undefined;
   }
-  return role === 'user' || role === 'model';
+  return (
+    parts.length > 0 &&
+    parts.every(isPartObject) &&
+    parts.some(isUnambiguousPartObject)
+  );
+}
+
+function normalizeJsonContainer(
+  value: unknown[] | Record<string, unknown>,
+  depth: number,
+  seen: Set<object>,
+): JsonValue[] | Record<string, JsonValue> {
+  if (depth >= MAX_JSON_CONTENT_DEPTH) {
+    throw new Error(
+      `JSON content exceeds maximum nesting depth of ${MAX_JSON_CONTENT_DEPTH}.`,
+    );
+  }
+  if (seen.has(value)) {
+    throw new Error('JSON content must not contain circular references.');
+  }
+  if (
+    !Array.isArray(value) &&
+    depth > 0 &&
+    (isClassifierContentInput(value) || isUnambiguousPartObject(value))
+  ) {
+    throw new Error(
+      'GenAI Content and Part objects are not valid inside JSON content; pass a single top-level Content or serialize them to text.',
+    );
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => normalizeJsonValue(item, depth + 1, seen));
+    }
+    const copy: Record<string, JsonValue> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      setOwnProperty(copy, key, normalizeJsonValue(entry, depth + 1, seen));
+    }
+    return copy;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function normalizeJsonValue(
@@ -395,49 +396,8 @@ function normalizeJsonValue(
     }
     return value + 0;
   }
-  if (Array.isArray(value)) {
-    if (depth >= MAX_JSON_CONTENT_DEPTH) {
-      throw new Error(
-        `JSON content exceeds maximum nesting depth of ${MAX_JSON_CONTENT_DEPTH}.`,
-      );
-    }
-    if (seen.has(value)) {
-      throw new Error('JSON content must not contain circular references.');
-    }
-    seen.add(value);
-    try {
-      return value.map((item) => normalizeJsonValue(item, depth + 1, seen));
-    } finally {
-      seen.delete(value);
-    }
-  }
-  if (isPlainJsonObject(value)) {
-    if (depth >= MAX_JSON_CONTENT_DEPTH) {
-      throw new Error(
-        `JSON content exceeds maximum nesting depth of ${MAX_JSON_CONTENT_DEPTH}.`,
-      );
-    }
-    if (seen.has(value)) {
-      throw new Error('JSON content must not contain circular references.');
-    }
-    if (
-      depth > 0 &&
-      (isClassifierContentInput(value) || isUnambiguousPartObject(value))
-    ) {
-      throw new Error(
-        'GenAI Content and Part objects are not valid inside JSON content; pass a single top-level Content or serialize them to text.',
-      );
-    }
-    seen.add(value);
-    try {
-      const copy: Record<string, JsonValue> = {};
-      for (const [key, entry] of Object.entries(value)) {
-        setOwnProperty(copy, key, normalizeJsonValue(entry, depth + 1, seen));
-      }
-      return copy;
-    } finally {
-      seen.delete(value);
-    }
+  if (Array.isArray(value) || isPlainJsonObject(value)) {
+    return normalizeJsonContainer(value, depth, seen);
   }
   throw new Error('Value is not valid JSON content.');
 }
@@ -450,17 +410,25 @@ export function validateJSONContent(content: unknown): JSONContent {
   if (typeof content === 'string') {
     return content;
   }
-  if (!Array.isArray(content) && !isPlainJsonObject(content)) {
+  if (Array.isArray(content)) {
+    return normalizeJsonContainer(content, 0, new Set<object>());
+  }
+  if (!isPlainJsonObject(content)) {
     throw new Error(
       'Expected string, plain object, or array for JSON content.',
     );
   }
-  if (isPlainJsonObject(content) && isUnambiguousPartObject(content)) {
+  if (isClassifierContentInput(content)) {
+    throw new Error(
+      'GenAI Content objects are not valid JSON content; pass a top-level Content instead.',
+    );
+  }
+  if (isUnambiguousPartObject(content)) {
     throw new Error(
       'GenAI Part objects are not valid JSON content; pass a top-level Content instead.',
     );
   }
-  return normalizeJsonValue(content, 0, new Set<object>()) as JSONContent;
+  return normalizeJsonContainer(content, 0, new Set<object>());
 }
 
 /**
@@ -516,36 +484,73 @@ function checkAllowedKeys(
   }
 }
 
+function validateOptionalJsonContent(value: unknown): JSONContent | undefined {
+  return value === undefined || value === null
+    ? undefined
+    : validateJSONContent(value);
+}
+
+function buildChoice(rawInstructions: unknown, rawCriteria: unknown): Choice {
+  if (!isPlainJsonObject(rawCriteria)) {
+    throw new Error('Choice criteria must be a plain object.');
+  }
+  const labelCount = Object.keys(rawCriteria).length;
+  if (labelCount < 2) {
+    throw new Error(
+      `Choice requires at least 2 criteria labels, got ${labelCount}.`,
+    );
+  }
+  const criteria = mapOwnProperties(rawCriteria, (description) =>
+    description === undefined || description === null
+      ? null
+      : validateJSONContent(description),
+  );
+  const instructions = validateOptionalJsonContent(rawInstructions);
+  return {
+    type: 'choice',
+    ...(instructions !== undefined ? {instructions} : {}),
+    criteria,
+  };
+}
+
+function buildBinary(rawInstructions: unknown, rawCriteria: unknown): Binary {
+  const instructions = validateOptionalJsonContent(rawInstructions);
+  const criteria = validateOptionalJsonContent(rawCriteria);
+  return {
+    type: 'binary',
+    ...(instructions !== undefined ? {instructions} : {}),
+    ...(criteria !== undefined ? {criteria} : {}),
+  };
+}
+
+function buildScore(rawInstructions: unknown, rawCriteria: unknown): Score {
+  if (!Array.isArray(rawCriteria)) {
+    throw new Error('Score criteria must be an array.');
+  }
+  if (rawCriteria.length < 2) {
+    throw new Error(
+      `Score requires at least 2 criteria levels, got ${rawCriteria.length}.`,
+    );
+  }
+  const criteria = rawCriteria.map((level) => {
+    if (level === null || level === undefined) {
+      throw new Error('Score criteria levels must not be null or undefined.');
+    }
+    return validateJSONContent(level);
+  });
+  const instructions = validateOptionalJsonContent(rawInstructions);
+  return {
+    type: 'score',
+    ...(instructions !== undefined ? {instructions} : {}),
+    criteria,
+  };
+}
+
 /**
  * Creates a validated {@link Choice} question.
  */
 export function createChoice(params: CreateChoiceParams): Choice {
-  if (!isPlainJsonObject(params.criteria)) {
-    throw new Error('Choice criteria must be a plain object.');
-  }
-  const entries = Object.entries(params.criteria);
-  if (entries.length < 2) {
-    throw new Error(
-      `Choice requires at least 2 criteria labels, got ${entries.length}.`,
-    );
-  }
-  const criteria: Record<string, JSONContent | null> = {};
-  for (const [label, description] of entries) {
-    setOwnProperty(
-      criteria,
-      label,
-      description === undefined || description === null
-        ? null
-        : validateJSONContent(description),
-    );
-  }
-  return {
-    type: 'choice',
-    ...(params.instructions !== undefined && params.instructions !== null
-      ? {instructions: validateJSONContent(params.instructions)}
-      : {}),
-    criteria,
-  };
+  return buildChoice(params.instructions, params.criteria);
 }
 
 /** Type guard for {@link Choice}. */
@@ -561,15 +566,7 @@ export function isChoice(value: unknown): value is Choice {
  * Creates a validated {@link Binary} question.
  */
 export function createBinary(params: CreateBinaryParams = {}): Binary {
-  return {
-    type: 'binary',
-    ...(params.instructions !== undefined && params.instructions !== null
-      ? {instructions: validateJSONContent(params.instructions)}
-      : {}),
-    ...(params.criteria !== undefined && params.criteria !== null
-      ? {criteria: validateJSONContent(params.criteria)}
-      : {}),
-  };
+  return buildBinary(params.instructions, params.criteria);
 }
 
 /** Type guard for {@link Binary}. */
@@ -585,27 +582,7 @@ export function isBinary(value: unknown): value is Binary {
  * Creates a validated {@link Score} question.
  */
 export function createScore(params: CreateScoreParams): Score {
-  if (!Array.isArray(params.criteria)) {
-    throw new Error('Score criteria must be an array.');
-  }
-  if (params.criteria.length < 2) {
-    throw new Error(
-      `Score requires at least 2 criteria levels, got ${params.criteria.length}.`,
-    );
-  }
-  const criteria = params.criteria.map((level) => {
-    if (level === null || level === undefined) {
-      throw new Error('Score criteria levels must not be null or undefined.');
-    }
-    return validateJSONContent(level);
-  });
-  return {
-    type: 'score',
-    ...(params.instructions !== undefined && params.instructions !== null
-      ? {instructions: validateJSONContent(params.instructions)}
-      : {}),
-    criteria,
-  };
+  return buildScore(params.instructions, params.criteria);
 }
 
 /** Type guard for {@link Score}. */
@@ -630,54 +607,96 @@ export function validateQuestion(question: unknown): Question {
     throw new Error('Question must be an object.');
   }
   checkAllowedKeys(question, QUESTION_ALLOWED_KEYS, 'question');
-  const rawInstructions = question['instructions'];
-  const instructions =
-    rawInstructions === undefined || rawInstructions === null
-      ? undefined
-      : validateJSONContent(rawInstructions);
-  const rawCriteria = question['criteria'];
   switch (question['type']) {
-    case 'choice': {
-      if (!isPlainJsonObject(rawCriteria)) {
-        throw new Error('Choice criteria must be a plain object.');
-      }
-      const criteria: Record<string, JSONContent | null> = {};
-      for (const [label, desc] of Object.entries(rawCriteria)) {
-        setOwnProperty(
-          criteria,
-          label,
-          desc === undefined || desc === null
-            ? null
-            : validateJSONContent(desc),
-        );
-      }
-      return createChoice({instructions, criteria});
-    }
+    case 'choice':
+      return buildChoice(question['instructions'], question['criteria']);
     case 'binary':
-      return createBinary({
-        instructions,
-        criteria:
-          rawCriteria === undefined || rawCriteria === null
-            ? undefined
-            : validateJSONContent(rawCriteria),
-      });
-    case 'score': {
-      if (!Array.isArray(rawCriteria)) {
-        throw new Error('Score criteria must be an array.');
-      }
-      const criteria = rawCriteria.map((level) => {
-        if (level === null || level === undefined) {
-          throw new Error(
-            'Score criteria levels must not be null or undefined.',
-          );
-        }
-        return validateJSONContent(level);
-      });
-      return createScore({instructions, criteria});
-    }
+      return buildBinary(question['instructions'], question['criteria']);
+    case 'score':
+      return buildScore(question['instructions'], question['criteria']);
     default:
       throw new Error('Unsupported question type.');
   }
+}
+
+function buildChoiceAnswer(
+  choice: unknown,
+  rawProbabilities: unknown,
+  rawConfidence: unknown,
+): ChoiceAnswer {
+  if (typeof choice !== 'string') {
+    throw new Error('ChoiceAnswer choice must be a string.');
+  }
+  if (!isPlainJsonObject(rawProbabilities)) {
+    throw new Error('ChoiceAnswer probabilities must be an object.');
+  }
+  if (Object.keys(rawProbabilities).length === 0) {
+    throw new Error('ChoiceAnswer probabilities must not be empty.');
+  }
+  const probabilities = mapOwnProperties(rawProbabilities, (prob) =>
+    validateProbability('ChoiceAnswer probability', prob),
+  );
+  const confidence = validateConfidence(rawConfidence);
+  return {
+    type: 'choice',
+    choice,
+    probabilities,
+    ...(confidence !== undefined ? {confidence} : {}),
+  };
+}
+
+function buildBinaryAnswer(
+  rawProbability: unknown,
+  rawConfidence: unknown,
+): BinaryAnswer {
+  const probability = validateProbability('probability', rawProbability);
+  const confidence = validateConfidence(rawConfidence);
+  return {
+    type: 'binary',
+    probability,
+    ...(confidence !== undefined ? {confidence} : {}),
+  };
+}
+
+function buildScoreAnswer(
+  rawScore: unknown,
+  rawProbabilities: unknown,
+  rawConfidence: unknown,
+): ScoreAnswer {
+  if (
+    typeof rawScore !== 'number' ||
+    !Number.isFinite(rawScore) ||
+    rawScore < 0
+  ) {
+    throw new Error('ScoreAnswer score must be a finite non-negative number.');
+  }
+  if (!isPlainJsonObject(rawProbabilities)) {
+    throw new Error('ScoreAnswer probabilities must be an object.');
+  }
+  const entries = Object.entries(rawProbabilities);
+  if (entries.length === 0) {
+    throw new Error('ScoreAnswer probabilities must not be empty.');
+  }
+  const probabilities: Record<number, number> = {};
+  for (const [rawLevel, prob] of entries) {
+    if (!NON_NEGATIVE_INTEGER_KEY_REGEX.test(rawLevel)) {
+      throw new Error(
+        'ScoreAnswer probability keys must be non-negative integers.',
+      );
+    }
+    const level = Number(rawLevel);
+    if (!Number.isSafeInteger(level)) {
+      throw new Error('ScoreAnswer probability key is out of range.');
+    }
+    probabilities[level] = validateProbability('ScoreAnswer probability', prob);
+  }
+  const confidence = validateConfidence(rawConfidence);
+  return {
+    type: 'score',
+    score: rawScore + 0,
+    probabilities,
+    ...(confidence !== undefined ? {confidence} : {}),
+  };
 }
 
 /**
@@ -686,31 +705,11 @@ export function validateQuestion(question: unknown): Question {
 export function createChoiceAnswer(
   params: CreateChoiceAnswerParams,
 ): ChoiceAnswer {
-  if (typeof params.choice !== 'string') {
-    throw new Error('ChoiceAnswer choice must be a string.');
-  }
-  if (!isPlainJsonObject(params.probabilities)) {
-    throw new Error('ChoiceAnswer probabilities must be an object.');
-  }
-  const entries = Object.entries(params.probabilities);
-  if (entries.length === 0) {
-    throw new Error('ChoiceAnswer probabilities must not be empty.');
-  }
-  const probabilities: Record<string, number> = {};
-  for (const [label, prob] of entries) {
-    setOwnProperty(
-      probabilities,
-      label,
-      validateProbability('ChoiceAnswer probability', prob),
-    );
-  }
-  const confidence = validateConfidence(params.confidence);
-  return {
-    type: 'choice',
-    choice: params.choice,
-    probabilities,
-    ...(confidence !== undefined ? {confidence} : {}),
-  };
+  return buildChoiceAnswer(
+    params.choice,
+    params.probabilities,
+    params.confidence,
+  );
 }
 
 /** Type guard for {@link ChoiceAnswer}. */
@@ -729,13 +728,7 @@ export function isChoiceAnswer(value: unknown): value is ChoiceAnswer {
 export function createBinaryAnswer(
   params: CreateBinaryAnswerParams,
 ): BinaryAnswer {
-  const probability = validateProbability('probability', params.probability);
-  const confidence = validateConfidence(params.confidence);
-  return {
-    type: 'binary',
-    probability,
-    ...(confidence !== undefined ? {confidence} : {}),
-  };
+  return buildBinaryAnswer(params.probability, params.confidence);
 }
 
 /** Type guard for {@link BinaryAnswer}. */
@@ -753,40 +746,11 @@ export function isBinaryAnswer(value: unknown): value is BinaryAnswer {
 export function createScoreAnswer(
   params: CreateScoreAnswerParams,
 ): ScoreAnswer {
-  if (
-    typeof params.score !== 'number' ||
-    !Number.isFinite(params.score) ||
-    params.score < 0
-  ) {
-    throw new Error('ScoreAnswer score must be a finite non-negative number.');
-  }
-  if (!isPlainJsonObject(params.probabilities)) {
-    throw new Error('ScoreAnswer probabilities must be an object.');
-  }
-  const entries = Object.entries(params.probabilities);
-  if (entries.length === 0) {
-    throw new Error('ScoreAnswer probabilities must not be empty.');
-  }
-  const probabilities: Record<number, number> = {};
-  for (const [rawLevel, prob] of entries) {
-    if (!NON_NEGATIVE_INTEGER_KEY_REGEX.test(rawLevel)) {
-      throw new Error(
-        'ScoreAnswer probability keys must be non-negative integers.',
-      );
-    }
-    const level = Number(rawLevel);
-    if (!Number.isSafeInteger(level)) {
-      throw new Error('ScoreAnswer probability key is out of range.');
-    }
-    probabilities[level] = validateProbability('ScoreAnswer probability', prob);
-  }
-  const confidence = validateConfidence(params.confidence);
-  return {
-    type: 'score',
-    score: params.score + 0,
-    probabilities,
-    ...(confidence !== undefined ? {confidence} : {}),
-  };
+  return buildScoreAnswer(
+    params.score,
+    params.probabilities,
+    params.confidence,
+  );
 }
 
 /** Type guard for {@link ScoreAnswer}. */
@@ -828,64 +792,24 @@ export function validateAnswer(answer: unknown): Answer {
   if (!isPlainJsonObject(answer)) {
     throw new Error('Answer must be an object.');
   }
-  const confidence = validateConfidence(answer['confidence']);
   switch (answer['type']) {
-    case 'choice': {
+    case 'choice':
       checkAllowedKeys(answer, CHOICE_ANSWER_ALLOWED_KEYS, 'ChoiceAnswer');
-      const choice = answer['choice'];
-      if (typeof choice !== 'string') {
-        throw new Error('ChoiceAnswer choice must be a string.');
-      }
-      const rawProbs = answer['probabilities'];
-      if (!isPlainJsonObject(rawProbs)) {
-        throw new Error('ChoiceAnswer probabilities must be an object.');
-      }
-      const probabilities: Record<string, number> = {};
-      for (const [label, prob] of Object.entries(rawProbs)) {
-        setOwnProperty(
-          probabilities,
-          label,
-          validateProbability('ChoiceAnswer probability', prob),
-        );
-      }
-      return createChoiceAnswer({choice, probabilities, confidence});
-    }
+      return buildChoiceAnswer(
+        answer['choice'],
+        answer['probabilities'],
+        answer['confidence'],
+      );
     case 'binary':
       checkAllowedKeys(answer, BINARY_ANSWER_ALLOWED_KEYS, 'BinaryAnswer');
-      return createBinaryAnswer({
-        probability: validateProbability('probability', answer['probability']),
-        confidence,
-      });
-    case 'score': {
+      return buildBinaryAnswer(answer['probability'], answer['confidence']);
+    case 'score':
       checkAllowedKeys(answer, SCORE_ANSWER_ALLOWED_KEYS, 'ScoreAnswer');
-      const score = answer['score'];
-      if (typeof score !== 'number' || !Number.isFinite(score) || score < 0) {
-        throw new Error(
-          'ScoreAnswer score must be a finite non-negative number.',
-        );
-      }
-      const rawProbs = answer['probabilities'];
-      if (!isPlainJsonObject(rawProbs)) {
-        throw new Error('ScoreAnswer probabilities must be an object.');
-      }
-      const probabilities: Record<number, number> = {};
-      for (const [rawLevel, prob] of Object.entries(rawProbs)) {
-        if (!NON_NEGATIVE_INTEGER_KEY_REGEX.test(rawLevel)) {
-          throw new Error(
-            'ScoreAnswer probability keys must be non-negative integers.',
-          );
-        }
-        const level = Number(rawLevel);
-        if (!Number.isSafeInteger(level)) {
-          throw new Error('ScoreAnswer probability key is out of range.');
-        }
-        probabilities[level] = validateProbability(
-          'ScoreAnswer probability',
-          prob,
-        );
-      }
-      return createScoreAnswer({score, probabilities, confidence});
-    }
+      return buildScoreAnswer(
+        answer['score'],
+        answer['probabilities'],
+        answer['confidence'],
+      );
     case 'refusal':
       checkAllowedKeys(answer, REFUSAL_ANSWER_ALLOWED_KEYS, 'RefusalAnswer');
       return createRefusalAnswer();
@@ -894,32 +818,38 @@ export function validateAnswer(answer: unknown): Answer {
   }
 }
 
+function buildClassifierResponse(
+  rawAnswers: unknown,
+  rawModelVersion: unknown,
+  modelVersionField = 'modelVersion',
+): ClassifierResponse {
+  if (!isPlainJsonObject(rawAnswers)) {
+    throw new Error('ClassifierResponse answers must be an object.');
+  }
+  if (
+    rawModelVersion !== undefined &&
+    rawModelVersion !== null &&
+    typeof rawModelVersion !== 'string'
+  ) {
+    throw new Error(
+      `ClassifierResponse ${modelVersionField} must be a string.`,
+    );
+  }
+  return {
+    answers: mapOwnProperties(rawAnswers, (answer) => validateAnswer(answer)),
+    ...(typeof rawModelVersion === 'string'
+      ? {modelVersion: rawModelVersion}
+      : {}),
+  };
+}
+
 /**
  * Creates a validated {@link ClassifierResponse}.
  */
 export function createClassifierResponse(
   params: CreateClassifierResponseParams,
 ): ClassifierResponse {
-  if (!isPlainJsonObject(params.answers)) {
-    throw new Error('ClassifierResponse answers must be an object.');
-  }
-  if (
-    params.modelVersion !== undefined &&
-    params.modelVersion !== null &&
-    typeof params.modelVersion !== 'string'
-  ) {
-    throw new Error('ClassifierResponse modelVersion must be a string.');
-  }
-  const answers: Record<string, Answer> = {};
-  for (const [name, answer] of Object.entries(params.answers)) {
-    setOwnProperty(answers, name, validateAnswer(answer));
-  }
-  return {
-    answers,
-    ...(typeof params.modelVersion === 'string'
-      ? {modelVersion: params.modelVersion}
-      : {}),
-  };
+  return buildClassifierResponse(params.answers, params.modelVersion);
 }
 
 /** Type guard for {@link ClassifierResponse}. */
@@ -938,27 +868,7 @@ export function validateClassifierResponse(
   if (!isPlainJsonObject(response)) {
     throw new Error('ClassifierResponse must be an object.');
   }
-  const rawAnswers = response['answers'];
-  if (!isPlainJsonObject(rawAnswers)) {
-    throw new Error('ClassifierResponse answers must be an object.');
-  }
-  const rawModelVersion = response['modelVersion'];
-  if (
-    rawModelVersion !== undefined &&
-    rawModelVersion !== null &&
-    typeof rawModelVersion !== 'string'
-  ) {
-    throw new Error('ClassifierResponse modelVersion must be a string.');
-  }
-  const answers: Record<string, Answer> = {};
-  for (const [name, answer] of Object.entries(rawAnswers)) {
-    setOwnProperty(answers, name, validateAnswer(answer));
-  }
-  return createClassifierResponse({
-    answers,
-    modelVersion:
-      typeof rawModelVersion === 'string' ? rawModelVersion : undefined,
-  });
+  return buildClassifierResponse(response['answers'], response['modelVersion']);
 }
 
 function parseJsonObjectInput(
@@ -995,17 +905,12 @@ export function parseQuestionJson(
 export function serializeQuestion(question: Question): Record<string, unknown> {
   const validated = validateQuestion(question);
   switch (validated.type) {
-    case 'choice': {
-      const criteria: Record<string, JSONContent | null> = {};
-      for (const [label, desc] of Object.entries(validated.criteria)) {
-        setOwnProperty(criteria, label, desc ?? null);
-      }
+    case 'choice':
       return {
         type: 'choice',
         instructions: validated.instructions ?? null,
-        criteria,
+        criteria: mapOwnProperties(validated.criteria, (desc) => desc ?? null),
       };
-    }
     case 'binary':
       return {
         type: 'binary',
@@ -1041,18 +946,16 @@ export function parseAnswerJson(
 export function serializeAnswer(answer: Answer): Record<string, unknown> {
   const validated = validateAnswer(answer);
   switch (validated.type) {
-    case 'choice': {
-      const probabilities: Record<string, number> = {};
-      for (const [label, prob] of Object.entries(validated.probabilities)) {
-        setOwnProperty(probabilities, label, prob);
-      }
+    case 'choice':
       return {
         type: 'choice',
         choice: validated.choice,
-        probabilities,
+        probabilities: mapOwnProperties(
+          validated.probabilities,
+          (prob) => prob,
+        ),
         confidence: validated.confidence ?? null,
       };
-    }
     case 'binary':
       return {
         type: 'binary',
@@ -1089,31 +992,11 @@ export function parseClassifierResponseJson(
 ): ClassifierResponse {
   const raw = parseJsonObjectInput(json, 'classifier response');
   checkAllowedKeys(raw, RESPONSE_WIRE_ALLOWED_KEYS, 'ClassifierResponse');
-  const rawModelVersion = raw['model_version'];
-  if (
-    rawModelVersion !== undefined &&
-    rawModelVersion !== null &&
-    typeof rawModelVersion !== 'string'
-  ) {
-    throw new Error('ClassifierResponse model_version must be a string.');
-  }
-  const rawAnswers = raw['answers'];
-  if (!isPlainJsonObject(rawAnswers)) {
-    throw new Error('ClassifierResponse answers must be an object.');
-  }
-  const answers: Record<string, Answer> = {};
-  for (const [name, rawAnswer] of Object.entries(rawAnswers)) {
-    if (!isPlainJsonObject(rawAnswer)) {
-      throw new Error('Each answer in ClassifierResponse must be an object.');
-    }
-    setOwnProperty(answers, name, validateAnswer(rawAnswer));
-  }
-  return {
-    answers,
-    ...(typeof rawModelVersion === 'string'
-      ? {modelVersion: rawModelVersion}
-      : {}),
-  };
+  return buildClassifierResponse(
+    raw['answers'],
+    raw['model_version'],
+    'model_version',
+  );
 }
 
 /**
@@ -1124,12 +1007,10 @@ export function serializeClassifierResponse(
   response: ClassifierResponse,
 ): Record<string, unknown> {
   const validated = validateClassifierResponse(response);
-  const answers: Record<string, Record<string, unknown>> = {};
-  for (const [name, answer] of Object.entries(validated.answers)) {
-    setOwnProperty(answers, name, serializeAnswer(answer));
-  }
   return {
-    answers,
+    answers: mapOwnProperties(validated.answers, (answer) =>
+      serializeAnswer(answer),
+    ),
     model_version: validated.modelVersion ?? null,
   };
 }

@@ -5,7 +5,7 @@
  */
 
 import {FinishReason, GenerateContentConfig, Type} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   BaseLlm,
   BaseLlmConnection,
@@ -15,6 +15,7 @@ import {
   createChoice,
   createChoiceAnswer,
   createScore,
+  Gemini,
   getClientLabels,
   isLlmClassifier,
   LlmClassifier,
@@ -30,6 +31,7 @@ interface FakeLlmOptions {
   readonly model?: string;
   readonly reply?: string | Record<string, unknown>;
   readonly errorCode?: string;
+  readonly errorMessage?: string;
   readonly modelVersion?: string;
   readonly finishReason?: FinishReason;
   readonly emitPartialFirst?: boolean;
@@ -38,6 +40,7 @@ interface FakeLlmOptions {
 class FakeLlm extends BaseLlm {
   readonly reply: string;
   readonly errorCode?: string;
+  readonly errorMessage?: string;
   readonly modelVersion?: string;
   readonly finishReason?: FinishReason;
   readonly emitPartialFirst: boolean;
@@ -52,6 +55,7 @@ class FakeLlm extends BaseLlm {
         ? options.reply
         : JSON.stringify(options.reply ?? {});
     this.errorCode = options.errorCode;
+    this.errorMessage = options.errorMessage;
     this.modelVersion = options.modelVersion;
     this.finishReason = options.finishReason;
     this.emitPartialFirst = options.emitPartialFirst ?? false;
@@ -77,7 +81,7 @@ class FakeLlm extends BaseLlm {
     if (this.errorCode) {
       yield {
         errorCode: this.errorCode,
-        errorMessage: 'sensitive upstream error detail',
+        errorMessage: this.errorMessage,
         finishReason: this.finishReason,
       };
       return;
@@ -111,6 +115,10 @@ function buildClassifier(
 }
 
 describe('LlmClassifier', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('picks the most likely label for a Choice question', async () => {
     const {classifier} = buildClassifier({
       route: {billing: 0.8, technical: 0.2},
@@ -266,6 +274,16 @@ describe('LlmClassifier', () => {
     });
     expect(llm.requests[1].contents[0].role).toBe('user');
     expect(llm.requests[1].contents[0].parts).toEqual([imagePart]);
+
+    const functionResponsePart = {
+      functionResponse: {name: 'x', response: {}},
+    };
+    await classifier.classify({
+      input: {role: 'function', parts: [functionResponsePart]},
+      questions: {risky: createBinary()},
+    });
+    expect(llm.requests[2].contents[0].role).toBe('user');
+    expect(llm.requests[2].contents[0].parts).toEqual([functionResponsePart]);
   });
 
   it('clones generateContentConfig (including httpOptions.fetch and abortSignal) without mutating the caller config', async () => {
@@ -333,9 +351,7 @@ describe('LlmClassifier', () => {
     expect(llm.clientLabels[0][llm.clientLabels[0].length - 1]).toBe(
       classifierClientLabel('llm'),
     );
-    expect(
-      llm.requests[0].config?.httpOptions?.headers?.['x-goog-api-client'],
-    ).toContain(classifierClientLabel('llm'));
+    expect(llm.requests[0].config?.httpOptions?.headers).toBeUndefined();
 
     await runWithClientLabel('google-adk-eval/1.0.0', async () => {
       await classifier.classify({
@@ -346,6 +362,52 @@ describe('LlmClassifier', () => {
     expect(llm.clientLabels[1][llm.clientLabels[1].length - 1]).toBe(
       'google-adk-eval/1.0.0',
     );
+  });
+
+  it('lets Gemini apply classifier tracking labels while preserving custom constructor headers', async () => {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      vertexai: false,
+      headers: {
+        'x-custom': 'ctor-value',
+        'x-goog-api-client': 'caller-token/1.0',
+      },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{text: JSON.stringify({risky: {probability: 0.8}})}],
+              },
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: {'content-type': 'application/json'},
+        },
+      ),
+    );
+
+    const classifier = new LlmClassifier({model: gemini});
+    const response = await classifier.classify({
+      input: 'x',
+      questions: {risky: createBinary()},
+    });
+
+    expect(response.answers['risky']).toEqual(
+      createBinaryAnswer({probability: 0.8}),
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const requestInit = fetchSpy.mock.calls[0][1];
+    const sentHeaders = new Headers(requestInit?.headers);
+    expect(sentHeaders.get('x-custom')).toBe('ctor-value');
+    const apiClientTokens = sentHeaders.get('x-goog-api-client')?.split(' ');
+    expect(apiClientTokens).toContain(classifierClientLabel('llm'));
+    expect(apiClientTokens).toContain('caller-token/1.0');
   });
 
   it('rejects invalid responses, model errors, and invalid configurations', async () => {
@@ -422,16 +484,38 @@ describe('LlmClassifier', () => {
       }),
     ).rejects.toThrow(/output tokens/);
 
+    const {classifier: dottedErrorClassifier} = buildClassifier(
+      {},
+      {errorCode: 'RESOURCE_EXHAUSTED', errorMessage: 'Quota exceeded.'},
+    );
+    await expect(
+      dottedErrorClassifier.classify({
+        input: 'x',
+        questions: {route: ROUTE_QUESTION},
+      }),
+    ).rejects.toThrow(/RESOURCE_EXHAUSTED: Quota exceeded\.$/);
+
     const {classifier: errorClassifier} = buildClassifier(
       {},
-      {errorCode: 'RESOURCE_EXHAUSTED'},
+      {errorCode: 'RESOURCE_EXHAUSTED', errorMessage: 'quota exceeded'},
     );
     await expect(
       errorClassifier.classify({
         input: 'x',
         questions: {route: ROUTE_QUESTION},
       }),
-    ).rejects.toThrow(/RESOURCE_EXHAUSTED/);
+    ).rejects.toThrow(/RESOURCE_EXHAUSTED: quota exceeded$/);
+
+    const {classifier: codeOnlyErrorClassifier} = buildClassifier(
+      {},
+      {errorCode: 'RESOURCE_EXHAUSTED'},
+    );
+    await expect(
+      codeOnlyErrorClassifier.classify({
+        input: 'x',
+        questions: {route: ROUTE_QUESTION},
+      }),
+    ).rejects.toThrow(/failed to classify: RESOURCE_EXHAUSTED\.$/);
   });
 
   it('respects and combines generateContentConfig.abortSignal with request.abortSignal', async () => {
