@@ -5,8 +5,11 @@
  */
 
 import {
+  ApigeeLlm,
   BaseLlm,
   BaseLlmConnection,
+  ChromeBuiltInLlm,
+  Gemini,
   LlmAgent,
   LLMRegistry,
   LlmRequest,
@@ -110,6 +113,148 @@ describe('LLMRegistry', () => {
 
     expect(LLMRegistry.resolve(model)).toBe(ReplacementLlm);
     expect(LLMRegistry.newLlm(model)).toBeInstanceOf(ReplacementLlm);
+  });
+
+  it('overrides a registered RegExp pattern when given a separate RegExp literal with matching source and flags', () => {
+    class OriginalRegExpLlm extends TestLlmModel {
+      static override readonly supportedModels = [/separate-regexp-.*/i];
+    }
+    class ReplacementRegExpLlm extends TestLlmModel {
+      static override readonly supportedModels = [/separate-regexp-.*/i];
+    }
+
+    LLMRegistry.register(OriginalRegExpLlm);
+    expect(LLMRegistry.resolve('SEPARATE-REGEXP-V1')).toBe(OriginalRegExpLlm);
+
+    LLMRegistry.register(ReplacementRegExpLlm);
+
+    expect(LLMRegistry.resolve('SEPARATE-REGEXP-V1')).toBe(
+      ReplacementRegExpLlm,
+    );
+    expect(LLMRegistry.newLlm('SEPARATE-REGEXP-V1')).toBeInstanceOf(
+      ReplacementRegExpLlm,
+    );
+  });
+
+  it('keeps RegExp patterns with different flags and slash-containing strings distinct', () => {
+    class CaseSensitiveLlm extends TestLlmModel {
+      static override readonly supportedModels = [/flag-distinct-.*/];
+    }
+    class CaseInsensitiveLlm extends TestLlmModel {
+      static override readonly supportedModels = [/flag-distinct-.*/i];
+    }
+    class SlashStringLlm extends TestLlmModel {
+      static override readonly supportedModels = ['slash-literal/i'];
+    }
+    class SlashRegExpLlm extends TestLlmModel {
+      static override readonly supportedModels = [/slash-literal/i];
+    }
+
+    LLMRegistry.register(CaseSensitiveLlm);
+    LLMRegistry.register(CaseInsensitiveLlm);
+    LLMRegistry.register(SlashStringLlm);
+    LLMRegistry.register(SlashRegExpLlm);
+
+    expect(LLMRegistry.resolve('flag-distinct-v1')).toBe(CaseSensitiveLlm);
+    expect(LLMRegistry.resolve('FLAG-DISTINCT-V1')).toBe(CaseInsensitiveLlm);
+    expect(LLMRegistry.resolve('slash-literal/i')).toBe(SlashStringLlm);
+    expect(LLMRegistry.resolve('SLASH-LITERAL')).toBe(SlashRegExpLlm);
+  });
+
+  it('overrides a built-in model class using a new RegExp literal instance and restores it', () => {
+    expect(LLMRegistry.resolve('chrome-on-device')).toBe(ChromeBuiltInLlm);
+    expect(LLMRegistry.resolve('gemini-flash-latest')).toBe(Gemini);
+
+    class OverrideChromeLlm extends TestLlmModel {
+      static override readonly supportedModels = [/chrome-on-device/];
+    }
+    class OverrideGeminiLlm extends TestLlmModel {
+      static override readonly supportedModels = [
+        /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+      ];
+    }
+
+    try {
+      LLMRegistry.register(OverrideChromeLlm);
+      expect(LLMRegistry.resolve('chrome-on-device')).toBe(OverrideChromeLlm);
+      expect(LLMRegistry.newLlm('chrome-on-device')).toBeInstanceOf(
+        OverrideChromeLlm,
+      );
+
+      LLMRegistry.register(OverrideGeminiLlm);
+      expect(LLMRegistry.resolve('gemini-flash-latest')).toBe(
+        OverrideGeminiLlm,
+      );
+      expect(LLMRegistry.newLlm('gemini-flash-latest')).toBeInstanceOf(
+        OverrideGeminiLlm,
+      );
+    } finally {
+      LLMRegistry.register(ChromeBuiltInLlm);
+      LLMRegistry.register(Gemini);
+    }
+
+    expect(LLMRegistry.resolve('chrome-on-device')).toBe(ChromeBuiltInLlm);
+    expect(LLMRegistry.resolve('gemini-flash-latest')).toBe(Gemini);
+  });
+
+  it('overrides built-in RegExp models using string patterns and overrides between string and RegExp', () => {
+    expect(LLMRegistry.resolve('chrome-on-device')).toBe(ChromeBuiltInLlm);
+    expect(LLMRegistry.resolve('chrome/nano')).toBe(ChromeBuiltInLlm);
+    expect(LLMRegistry.resolve('apigee/gemini-flash-latest')).toBe(ApigeeLlm);
+
+    class StringChromeOverrideLlm extends TestLlmModel {
+      static override readonly supportedModels = [
+        'chrome-on-device',
+        'chrome/.*',
+      ];
+    }
+    class StringApigeeOverrideLlm extends TestLlmModel {
+      static override readonly supportedModels = ['apigee/.*'];
+    }
+
+    try {
+      LLMRegistry.register(StringChromeOverrideLlm);
+      expect(LLMRegistry.resolve('chrome-on-device')).toBe(
+        StringChromeOverrideLlm,
+      );
+      expect(LLMRegistry.resolve('chrome/nano')).toBe(StringChromeOverrideLlm);
+      expect(LLMRegistry.newLlm('chrome-on-device')).toBeInstanceOf(
+        StringChromeOverrideLlm,
+      );
+
+      LLMRegistry.register(StringApigeeOverrideLlm);
+      expect(LLMRegistry.resolve('apigee/gemini-flash-latest')).toBe(
+        StringApigeeOverrideLlm,
+      );
+    } finally {
+      LLMRegistry.register(ChromeBuiltInLlm);
+      LLMRegistry.register(ApigeeLlm);
+    }
+
+    expect(LLMRegistry.resolve('chrome-on-device')).toBe(ChromeBuiltInLlm);
+    expect(LLMRegistry.resolve('chrome/nano')).toBe(ChromeBuiltInLlm);
+    expect(LLMRegistry.resolve('apigee/gemini-flash-latest')).toBe(ApigeeLlm);
+
+    class StringFirstLlm extends TestLlmModel {
+      static override readonly supportedModels = [
+        'cross-repr-.*',
+        'cross-repr-slash/.*',
+      ];
+    }
+    class RegExpOverrideLlm extends TestLlmModel {
+      static override readonly supportedModels = [
+        /cross-repr-.*/,
+        /cross-repr-slash\/.*/,
+      ];
+    }
+
+    LLMRegistry.register(StringFirstLlm);
+    expect(LLMRegistry.resolve('cross-repr-v1')).toBe(StringFirstLlm);
+    expect(LLMRegistry.resolve('cross-repr-slash/v1')).toBe(StringFirstLlm);
+
+    LLMRegistry.register(RegExpOverrideLlm);
+    expect(LLMRegistry.resolve('cross-repr-v1')).toBe(RegExpOverrideLlm);
+    expect(LLMRegistry.resolve('cross-repr-slash/v1')).toBe(RegExpOverrideLlm);
   });
 });
 
