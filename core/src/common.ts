@@ -541,11 +541,7 @@ export type {
   ExperimentalFeature,
   TelemetryConfig,
 } from './telemetry/api/instrumentation.js';
-export {
-  AgentTool,
-  ISOLATE_CHILD_SESSIONS_SYMBOL,
-  isAgentTool,
-} from './tools/agent_tool.js';
+export {AgentTool, isAgentTool} from './tools/agent_tool.js';
 export type {AgentToolConfig} from './tools/agent_tool.js';
 export {
   AuthenticatedFunctionTool,
