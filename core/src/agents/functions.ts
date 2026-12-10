@@ -25,6 +25,7 @@ import {
   isDefaultEventActions,
   mergeEventActions,
 } from '../events/event_actions.js';
+import {sanitizeForJson} from '../models/google_llm.js';
 import {
   carryDeltaStamp,
   carryMergedDeltaStamp,
@@ -232,6 +233,7 @@ async function callToolAsync(
           result,
           toolContext,
           toolContext.invocationContext,
+          false,
         ),
         rawResult: result,
       });
@@ -242,6 +244,60 @@ async function callToolAsync(
 
 /** A base64 string, as a computer use tool encodes its screenshot. */
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * Ensures a tool's `functionResponse.response` payload can be serialized by
+ * `JSON.stringify` before it enters the session history.
+ *
+ * Already JSON-serializable payloads are returned unchanged. When
+ * `JSON.stringify` fails (for example on `BigInt` values, circular references,
+ * or throwing getters), converts the payload with {@link sanitizeForJson} in
+ * `'functionResponse'` mode, falling back to an `{error}` payload if
+ * sanitization itself throws (for example on a throwing `toJSON` method or
+ * hostile Proxy).
+ */
+function ensureJsonSerializableResponse(
+  toolName: string,
+  response: Record<string, unknown> | undefined,
+  logWarning = true,
+): Record<string, unknown> | undefined {
+  if (response === undefined) {
+    return undefined;
+  }
+  try {
+    JSON.stringify(response);
+    return response;
+  } catch {
+    // Fall through to sanitize non-JSON values before recording in the session.
+  }
+
+  try {
+    const sanitized = sanitizeForJson(response, {mode: 'functionResponse'});
+    const normalized: Record<string, unknown> =
+      sanitized === null || typeof sanitized !== 'object'
+        ? {result: sanitized}
+        : Array.isArray(sanitized)
+          ? {results: sanitized}
+          : (sanitized as Record<string, unknown>);
+    JSON.stringify(normalized);
+    return normalized;
+  } catch (err: unknown) {
+    let reason = 'Unknown error';
+    try {
+      reason = formatError(err);
+    } catch {
+      // Keep default reason when formatting the error itself fails.
+    }
+    if (logWarning) {
+      logger.warn(
+        `Tool '${toolName}' returned an unserializable response: ${reason}`,
+      );
+    }
+    return {
+      error: `Tool '${toolName}' returned an unserializable response: ${reason}`,
+    };
+  }
+}
 
 /**
  * Builds the function response for a tool's result.
@@ -255,36 +311,51 @@ function buildFunctionResponse({
   tool,
   id,
   response,
+  logWarning = true,
 }: {
   tool: BaseTool;
   id: string | undefined;
   response: Record<string, unknown> | undefined;
+  logWarning?: boolean;
 }): FunctionResponse {
-  const image = isComputerUseTool(tool) ? response?.['image'] : undefined;
-  if (typeof image !== 'object' || image === null || !('data' in image)) {
-    return {id, name: tool.name, response};
+  if (isComputerUseTool(tool) && response !== undefined) {
+    try {
+      const image = response['image'];
+      if (typeof image === 'object' && image !== null && 'data' in image) {
+        const data = image.data;
+        const mimeType =
+          'mimeType' in image && typeof image.mimeType === 'string'
+            ? image.mimeType
+            : 'mimetype' in image && typeof image.mimetype === 'string'
+              ? image.mimetype
+              : undefined;
+        if (
+          typeof data === 'string' &&
+          mimeType !== undefined &&
+          BASE64.test(data)
+        ) {
+          const rest = {...response};
+          delete rest['image'];
+          return {
+            id,
+            name: tool.name,
+            response: ensureJsonSerializableResponse(
+              tool.name,
+              rest,
+              logWarning,
+            ),
+            parts: [{inlineData: {data, mimeType}}],
+          };
+        }
+      }
+    } catch {
+      // Fall through to sanitize the unserializable response below.
+    }
   }
-  const data = image.data;
-  const mimeType =
-    'mimeType' in image && typeof image.mimeType === 'string'
-      ? image.mimeType
-      : 'mimetype' in image && typeof image.mimetype === 'string'
-        ? image.mimetype
-        : undefined;
-  if (
-    typeof data !== 'string' ||
-    mimeType === undefined ||
-    !BASE64.test(data)
-  ) {
-    return {id, name: tool.name, response};
-  }
-  const rest = {...response};
-  delete rest['image'];
   return {
     id,
     name: tool.name,
-    response: rest,
-    parts: [{inlineData: {data, mimeType}}],
+    response: ensureJsonSerializableResponse(tool.name, response, logWarning),
   };
 }
 
@@ -293,6 +364,7 @@ function buildResponseEvent(
   functionResult: unknown,
   toolContext: Context,
   invocationContext: InvocationContext,
+  logWarning = true,
 ): Event {
   let responseResult: Record<string, unknown>;
   if (typeof functionResult !== 'object' || functionResult == null) {
@@ -308,6 +380,7 @@ function buildResponseEvent(
       tool,
       id: toolContext.functionCallId,
       response: responseResult,
+      logWarning,
     }),
   };
 
