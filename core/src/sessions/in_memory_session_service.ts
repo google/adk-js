@@ -293,7 +293,7 @@ export class InMemorySessionService extends BaseSessionService {
     session,
     event,
   }: AppendEventRequest): Promise<Event> {
-    await super.appendEvent({session, event});
+    event = await super.appendEvent({session, event});
     session.lastUpdateTime = event.timestamp;
 
     const appName = session.appName;

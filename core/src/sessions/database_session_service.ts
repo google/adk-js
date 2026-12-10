@@ -22,6 +22,7 @@ import {
   CreateSessionRequest,
   DeleteSessionRequest,
   GetSessionRequest,
+  isPropertyWritable,
   ListSessionsRequest,
   ListSessionsResponse,
   mergeStates,
@@ -339,24 +340,6 @@ function mergeStateMaps(
     }
   }
   return merged;
-}
-
-function isPropertyWritable(target: object, key: string): boolean {
-  let current: object | null = target;
-  while (current !== null) {
-    const desc = Object.getOwnPropertyDescriptor(current, key);
-    if (desc) {
-      if ('writable' in desc) {
-        return (
-          Boolean(desc.writable) &&
-          (current === target || Object.isExtensible(target))
-        );
-      }
-      return desc.set !== undefined;
-    }
-    current = Object.getPrototypeOf(current);
-  }
-  return Object.isExtensible(target);
 }
 
 /**

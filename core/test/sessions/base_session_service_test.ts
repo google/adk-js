@@ -16,6 +16,7 @@ import {
   type Session,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {isEvent} from '../../src/events/event.js';
 import {
   getDeltaWriteStamp,
   recordStateWrite,
@@ -158,5 +159,126 @@ describe('BaseSessionService', () => {
     }
     expectPlainProtoSafeRecord(reloaded.events[0].actions.stateDelta);
     expectPlainProtoSafeRecord(reloaded.state);
+  });
+
+  it.each([
+    {label: 'empty default delta', stateDelta: {} as Record<string, unknown>},
+    {label: 'plain non-temp delta', stateDelta: {k: 'v1'}},
+  ])(
+    'trimTempDeltaState returns the original event unchanged for frozen actions with $label',
+    ({stateDelta}) => {
+      const event = createEvent({
+        actions: createEventActions({stateDelta}),
+      });
+      Object.freeze(event.actions.stateDelta);
+      Object.freeze(event.actions);
+      Object.freeze(event);
+
+      const trimmed = trimTempDeltaState(event);
+
+      expect(trimmed).toBe(event);
+      expect(trimmed.actions.stateDelta).toEqual(stateDelta);
+    },
+  );
+
+  it.each([
+    {label: 'frozen actions', mode: 'freeze' as const},
+    {
+      label: 'non-writable stateDelta descriptor',
+      mode: 'non-writable' as const,
+    },
+    {label: 'getter-only stateDelta', mode: 'getter' as const},
+  ])(
+    'trimTempDeltaState returns a shallow copy without mutating caller actions for $label',
+    ({mode}) => {
+      const state: Record<string, unknown> = {};
+      const stateDelta: Record<string, unknown> = {
+        'temp:ephemeral': 't1',
+        safe: 'ok',
+      };
+      recordStateWrite(state, stateDelta, 'safe');
+      const expectedStamp = getDeltaWriteStamp(stateDelta, 'safe');
+
+      const event = createEvent({
+        actions: createEventActions({stateDelta}),
+      });
+      if (mode === 'freeze') {
+        Object.freeze(event.actions.stateDelta);
+        Object.freeze(event.actions);
+        Object.freeze(event);
+      } else if (mode === 'non-writable') {
+        Object.defineProperty(event.actions, 'stateDelta', {
+          value: stateDelta,
+          writable: false,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        Object.defineProperty(event.actions, 'stateDelta', {
+          get: () => stateDelta,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+
+      const trimmed = trimTempDeltaState(event);
+
+      expect(trimmed).not.toBe(event);
+      expect(isEvent(trimmed)).toBe(true);
+      expect(trimmed.actions.stateDelta).toEqual({safe: 'ok'});
+      expect(Object.hasOwn(trimmed.actions.stateDelta, 'temp:ephemeral')).toBe(
+        false,
+      );
+      expect(getDeltaWriteStamp(trimmed.actions.stateDelta, 'safe')).toBe(
+        expectedStamp,
+      );
+      expect(event.actions.stateDelta).toEqual({
+        'temp:ephemeral': 't1',
+        safe: 'ok',
+      });
+    },
+  );
+
+  it('trimTempDeltaState normalizes a null-prototype stateDelta on frozen actions without prototype pollution', () => {
+    const stateDelta: Record<string, unknown> = Object.create(null);
+    stateDelta['__proto__'] = {polluted: true};
+    stateDelta['safe'] = 'ok';
+    const event = createEvent({
+      actions: createEventActions({stateDelta}),
+    });
+    Object.freeze(event.actions);
+
+    const trimmed = trimTempDeltaState(event);
+
+    expect(trimmed).not.toBe(event);
+    expectPlainProtoSafeRecord(trimmed.actions.stateDelta);
+    expect(Object.getPrototypeOf(event.actions.stateDelta)).toBeNull();
+  });
+
+  it('BaseSessionService.appendEvent does not leave temp: keys in session.state when trimming throws', async () => {
+    const service = new StubSessionService();
+    const session = createSession({
+      id: 's-throw',
+      appName: 'app',
+      userId: 'u1',
+      state: {existing: 'ok'},
+    });
+    const delta: Record<string, unknown> = {'temp:leak': 'nope', kept: 'v1'};
+    const event = createEvent();
+    Object.defineProperty(event.actions, 'stateDelta', {
+      get: () => delta,
+      set: () => {
+        throw new Error('stateDelta setter failed');
+      },
+      enumerable: true,
+      configurable: true,
+    });
+
+    await expect(service.appendEvent({session, event})).rejects.toThrow(
+      'stateDelta setter failed',
+    );
+    expect(session.state).toEqual({existing: 'ok'});
+    expect(Object.hasOwn(session.state, 'temp:leak')).toBe(false);
+    expect(session.events).toEqual([]);
   });
 });
