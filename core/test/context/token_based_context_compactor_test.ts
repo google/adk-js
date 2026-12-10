@@ -14,12 +14,15 @@ import {
   Session,
   TokenBasedContextCompactor,
   createEvent,
+  createEventActions,
   stringifyContent,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {
   applyCompactionRanges,
-  markRangeCompactedEvent,
+  getCompactionEndTimestamp,
+  getCompactionStartTimestamp,
+  isCompactionEvent,
 } from '../../src/context/compaction_utils.js';
 import {
   createCompactedEvent,
@@ -93,6 +96,29 @@ function createMockInvocationContext(events: Event[]): InvocationContext {
     agent: {name: 'test-agent'} as BaseAgent,
     session,
     pluginManager: new PluginManager([]),
+  });
+}
+
+function createRangeCompactionEvent(
+  id: string,
+  invocationId: string,
+  startTimestamp: number,
+  endTimestamp: number,
+  text: string,
+  timestamp = endTimestamp + 1,
+): Event {
+  return createEvent({
+    id,
+    invocationId,
+    author: 'user',
+    timestamp,
+    actions: createEventActions({
+      compaction: {
+        startTimestamp,
+        endTimestamp,
+        compactedContent: {role: 'model', parts: [{text}]},
+      },
+    }),
   });
 }
 
@@ -376,22 +402,24 @@ describe('TokenBasedContextCompactor', () => {
         const firstEvent = events[0];
         const lastEvent = events[events.length - 1];
         const summaryText = events
-          .map((event) =>
-            isCompactedEvent(event)
+          .map((event) => {
+            if (event.actions?.compaction?.compactedContent?.parts?.length) {
+              return event.actions.compaction.compactedContent.parts
+                .map((part) => part.text ?? '')
+                .join('');
+            }
+            return isCompactedEvent(event)
               ? event.compactedContent
-              : stringifyContent(event),
-          )
+              : stringifyContent(event);
+          })
           .join(' | ');
         return createCompactedEvent({
           id: 'token-summary',
           author: 'system',
           timestamp: 100,
-          startTime: isCompactedEvent(firstEvent)
-            ? firstEvent.startTime
-            : firstEvent.timestamp,
-          endTime: isCompactedEvent(lastEvent)
-            ? lastEvent.endTime
-            : lastEvent.timestamp,
+          startTime:
+            getCompactionStartTimestamp(firstEvent) ?? firstEvent.timestamp,
+          endTime: getCompactionEndTimestamp(lastEvent) ?? lastEvent.timestamp,
           compactedContent: summaryText,
           content: {role: 'model', parts: [{text: summaryText}]},
         });
@@ -405,17 +433,13 @@ describe('TokenBasedContextCompactor', () => {
       timestamp: 10,
       content: {role: 'user', parts: [{text: 'compacted earlier turn'}]},
     });
-    const firstRangeSummary = markRangeCompactedEvent(
-      createCompactedEvent({
-        id: 'range-1',
-        invocationId: 'inv-range-1',
-        author: 'user',
-        timestamp: 21,
-        startTime: 10,
-        endTime: 20,
-        compactedContent: 'earlier range context',
-        content: {role: 'model', parts: [{text: 'earlier range context'}]},
-      }),
+    const firstRangeSummary = createRangeCompactionEvent(
+      'range-1',
+      'inv-range-1',
+      10,
+      20,
+      'earlier range context',
+      21,
     );
     const intermediateRaw = createEvent({
       id: 'raw-mid',
@@ -431,17 +455,13 @@ describe('TokenBasedContextCompactor', () => {
       timestamp: 30,
       content: {role: 'user', parts: [{text: 'compacted later turn'}]},
     });
-    const secondRangeSummary = markRangeCompactedEvent(
-      createCompactedEvent({
-        id: 'range-2',
-        invocationId: 'inv-range-2',
-        author: 'user',
-        timestamp: 41,
-        startTime: 30,
-        endTime: 40,
-        compactedContent: 'later range context',
-        content: {role: 'model', parts: [{text: 'later range context'}]},
-      }),
+    const secondRangeSummary = createRangeCompactionEvent(
+      'range-2',
+      'inv-range-2',
+      30,
+      40,
+      'later range context',
+      41,
     );
     const trailingRaw1 = createEvent({
       id: 'raw-tail-1',
@@ -503,29 +523,21 @@ describe('TokenBasedContextCompactor', () => {
   });
 
   it('includes earlier range summaries when estimating prompt tokens without usageMetadata', async () => {
-    const firstRangeSummary = markRangeCompactedEvent(
-      createCompactedEvent({
-        id: 'range-1',
-        invocationId: 'inv-range-1',
-        author: 'user',
-        timestamp: 21,
-        startTime: 10,
-        endTime: 20,
-        compactedContent: 'x'.repeat(200),
-        content: {role: 'model', parts: [{text: 'x'.repeat(200)}]},
-      }),
+    const firstRangeSummary = createRangeCompactionEvent(
+      'range-1',
+      'inv-range-1',
+      10,
+      20,
+      'x'.repeat(200),
+      21,
     );
-    const secondRangeSummary = markRangeCompactedEvent(
-      createCompactedEvent({
-        id: 'range-2',
-        invocationId: 'inv-range-2',
-        author: 'user',
-        timestamp: 41,
-        startTime: 30,
-        endTime: 40,
-        compactedContent: 'ok',
-        content: {role: 'model', parts: [{text: 'ok'}]},
-      }),
+    const secondRangeSummary = createRangeCompactionEvent(
+      'range-2',
+      'inv-range-2',
+      30,
+      40,
+      'ok',
+      41,
     );
     const raw1 = createEvent({
       id: 'raw-1',
@@ -555,5 +567,72 @@ describe('TokenBasedContextCompactor', () => {
     });
 
     expect(await compactor.shouldCompact(context)).toBe(true);
+  });
+
+  it('stops usageMetadata lookback at actions.compaction events', async () => {
+    const actionCompaction = createRangeCompactionEvent(
+      'action-summary',
+      'inv-summary',
+      2,
+      5,
+      'Short summary',
+      10,
+    );
+    actionCompaction.usageMetadata = {promptTokenCount: 50000};
+
+    const rawBefore = createMockEvent('raw-0', 9000, false, false, 'hi');
+    rawBefore.timestamp = 1;
+    const rawCovered = createMockEvent('raw-covered', 9000, false, false, 'c');
+    rawCovered.timestamp = 3;
+    const raw2 = createMockEvent('raw-2', undefined, false, false, 'ok');
+    raw2.timestamp = 20;
+    const raw3 = createMockEvent('raw-3', undefined, false, false, 'done');
+    raw3.timestamp = 30;
+
+    const lookbackContext = createMockInvocationContext([
+      rawBefore,
+      rawCovered,
+      actionCompaction,
+      raw2,
+      raw3,
+    ]);
+    const lookbackCompactor = new TokenBasedContextCompactor({
+      tokenThreshold: 100,
+      eventRetentionSize: 1,
+      summarizer: new MockSummarizer(),
+    });
+
+    expect(isCompactionEvent(actionCompaction)).toBe(true);
+    expect(await lookbackCompactor.shouldCompact(lookbackContext)).toBe(false);
+  });
+
+  it('excludes actions.compaction events from rawEvents when checking eventRetentionSize', async () => {
+    const actionCompaction = createRangeCompactionEvent(
+      'action-summary',
+      'inv-summary',
+      2,
+      5,
+      'Short summary',
+      10,
+    );
+    const rawWithUsage = createMockEvent('raw-2', 50000, false, false, 'ok');
+    rawWithUsage.timestamp = 20;
+    const raw3 = createMockEvent('raw-3', undefined, false, false, 'done');
+    raw3.timestamp = 30;
+
+    const retentionContext = createMockInvocationContext([
+      actionCompaction,
+      rawWithUsage,
+      raw3,
+    ]);
+    const retentionCompactor = new TokenBasedContextCompactor({
+      tokenThreshold: 100,
+      eventRetentionSize: 2,
+      summarizer: new MockSummarizer(),
+    });
+
+    expect(await retentionCompactor.shouldCompact(retentionContext)).toBe(
+      false,
+    );
   });
 });

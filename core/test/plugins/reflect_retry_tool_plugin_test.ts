@@ -33,6 +33,7 @@ import {
   ReflectAndRetryToolPlugin as PublicReflectAndRetryToolPlugin,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
   type ToolReflectionContext,
   type ToolReflectionGuidanceProvider,
 } from '@google/adk';
@@ -40,8 +41,10 @@ import type {Content} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod';
 import {Context} from '../../src/agents/context.js';
+import {INVOCATION_ABORTED} from '../../src/events/abort_events.js';
 import {
   GLOBAL_SCOPE_KEY,
+  isPausedInvocation,
   REFLECT_AND_RETRY_RESPONSE_TYPE,
   resolveScopeKey,
   ScopedFailureTracker,
@@ -114,6 +117,257 @@ describe('ScopedFailureTracker and Utils', () => {
     const results = await Promise.all(tasks);
     expect(results).toHaveLength(20);
     expect(await tracker.getCount('concurrent-scope', 'toolX')).toBe(20);
+  });
+
+  describe('isPausedInvocation', () => {
+    const invId = 'inv-pause-check';
+    const lroCall = (
+      id = 'call-1',
+      name = 'waitTool',
+      author = 'rootAgent',
+      lros: string[] = [id],
+      branch?: string,
+    ): Event =>
+      createEvent({
+        invocationId: invId,
+        author,
+        branch,
+        longRunningToolIds: lros,
+        content: {role: 'model', parts: [{functionCall: {id, name, args: {}}}]},
+      });
+    const frEvent = (
+      author: string,
+      id: string,
+      name: string,
+      response: Record<string, unknown>,
+      branch?: string,
+    ): Event =>
+      createEvent({
+        invocationId: invId,
+        author,
+        branch,
+        content: {
+          role: 'user',
+          parts: [{functionResponse: {id, name, response}}],
+        },
+      });
+    const makeCtx = (
+      events: Event[],
+      opts?: {
+        aborted?: boolean;
+        noAgent?: boolean;
+        endOfAgents?: Record<string, boolean>;
+      },
+    ) => {
+      const controller = new AbortController();
+      if (opts?.aborted) controller.abort();
+      return new InvocationContext({
+        invocationId: invId,
+        agent: opts?.noAgent
+          ? undefined
+          : new LlmAgent({name: 'rootAgent', model: 'gemini-flash-latest'}),
+        session: createSession({id: 's', appName: 'a', userId: 'u', events}),
+        pluginManager: new PluginManager(),
+        abortSignal: opts?.aborted ? controller.signal : undefined,
+        endOfAgents: opts?.endOfAgents,
+      });
+    };
+
+    it.each<
+      [
+        string,
+        Event[],
+        boolean,
+        {
+          aborted?: boolean;
+          noAgent?: boolean;
+          endOfAgents?: Record<string, boolean>;
+        }?,
+      ]
+    >([
+      ['empty events', [], false],
+      ['open LRO call', [lroCall()], true],
+      [
+        'pending agent LRO response',
+        [
+          lroCall(),
+          frEvent('rootAgent', 'call-1', 'waitTool', {status: 'pending'}),
+        ],
+        true,
+      ],
+      [
+        'legacy request input',
+        [lroCall('req-1', REQUEST_INPUT_FUNCTION_CALL_NAME, 'rootAgent', [])],
+        true,
+      ],
+      [
+        'legacy request credential',
+        [
+          lroCall(
+            'cred-1',
+            REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+            'rootAgent',
+            [],
+          ),
+        ],
+        true,
+      ],
+      [
+        'user functionResponse answer',
+        [lroCall(), frEvent('user', 'call-1', 'waitTool', {approved: true})],
+        false,
+      ],
+      [
+        'descendant user functionResponse',
+        [
+          lroCall(),
+          frEvent('user', 'sub-1', 'ask', {ok: true}, 'rootAgent.sub@call-1'),
+        ],
+        false,
+      ],
+      [
+        'reflect-and-retry settlement',
+        [
+          lroCall(),
+          frEvent('rootAgent', 'call-1', 'waitTool', {
+            response_type: REFLECT_AND_RETRY_RESPONSE_TYPE,
+          }),
+        ],
+        false,
+      ],
+      [
+        'author-matching errorCode',
+        [
+          lroCall(),
+          createEvent({
+            invocationId: invId,
+            author: 'rootAgent',
+            errorCode: 'UNKNOWN_ERROR',
+          }),
+        ],
+        false,
+      ],
+      [
+        'unrelated sibling errorCode',
+        [
+          lroCall('call-1', 'waitTool', 'pausedBranch'),
+          createEvent({
+            invocationId: invId,
+            author: 'otherBranch',
+            errorCode: 'UNKNOWN_ERROR',
+          }),
+        ],
+        true,
+      ],
+      ['aborted signal', [lroCall()], false, {aborted: true}],
+      [
+        'persisted INVOCATION_ABORTED',
+        [
+          lroCall(),
+          createEvent({
+            invocationId: invId,
+            author: 'rootAgent',
+            errorCode: INVOCATION_ABORTED,
+          }),
+        ],
+        false,
+      ],
+      [
+        'contentless checkpoint',
+        [
+          createEvent({
+            invocationId: invId,
+            author: 'rootAgent',
+            longRunningToolIds: ['call-1'],
+          }),
+        ],
+        false,
+      ],
+      [
+        'bare Workflow root',
+        [
+          {
+            ...lroCall('wf-1', REQUEST_INPUT_FUNCTION_CALL_NAME, 'nodeA'),
+            nodeInfo: {path: 'nodeA'},
+          },
+        ],
+        false,
+        {noAgent: true},
+      ],
+      [
+        'completed agent (endOfAgents)',
+        [lroCall()],
+        false,
+        {endOfAgents: {rootAgent: true}},
+      ],
+      [
+        'active agent with finished sibling (endOfAgents)',
+        [lroCall()],
+        true,
+        {endOfAgents: {rootAgent: false, otherBranch: true}},
+      ],
+    ])('returns %s -> %s', (_label, events, expected, opts) => {
+      expect(isPausedInvocation(makeCtx(events, opts))).toBe(expected);
+    });
+
+    it('treats completed NodeTool calls and their sub-branch interrupts as resolved', () => {
+      const syncNodeTool = new NodeTool(
+        node(() => ({ok: true}), {
+          name: 'syncNode',
+          inputSchema: z.object({topic: z.string()}),
+        }),
+      );
+      const agent = new LlmAgent({
+        name: 'rootAgent',
+        model: 'gemini-flash-latest',
+        tools: [syncNodeTool],
+      });
+      const makeNodeCtx = (events: Event[]) =>
+        new InvocationContext({
+          invocationId: invId,
+          agent,
+          session: createSession({id: 's', appName: 'a', userId: 'u', events}),
+          pluginManager: new PluginManager(),
+        });
+
+      const marked = makeNodeCtx([lroCall('node-1', 'syncNode')]);
+      marked.markCompletedNodeToolCall('node-1');
+      expect(isPausedInvocation(marked)).toBe(false);
+
+      expect(
+        isPausedInvocation(
+          makeNodeCtx([
+            lroCall('node-2', 'syncNode'),
+            lroCall(
+              'sub-1',
+              REQUEST_INPUT_FUNCTION_CALL_NAME,
+              'subNode',
+              ['sub-1'],
+              'rootAgent.syncNode@node-2',
+            ),
+            frEvent('rootAgent', 'node-2', 'syncNode', {ok: true}),
+          ]),
+        ),
+      ).toBe(false);
+
+      // BaseToolset-provided NodeTool on a fresh InvocationContext settles via
+      // observed branch run IDs even when not registered in agent.tools.
+      expect(
+        isPausedInvocation(
+          makeCtx([
+            lroCall('toolset-node-1', 'toolsetNode'),
+            lroCall(
+              'sub-2',
+              REQUEST_INPUT_FUNCTION_CALL_NAME,
+              'subNode',
+              ['sub-2'],
+              'rootAgent.toolsetNode@toolset-node-1',
+            ),
+            frEvent('rootAgent', 'toolset-node-1', 'toolsetNode', {ok: true}),
+          ]),
+        ),
+      ).toBe(false);
+    });
   });
 });
 
@@ -1841,20 +2095,20 @@ describe('ReflectAndRetryToolPlugin extended behavior', () => {
         );
         expect(failingCalls).toBe(2);
         const turn2InvId = turn2Events[0]?.invocationId ?? '';
-        expect(turn2InvId.length).toBeGreaterThan(0);
-        // Answering waitForApproval infers and reuses turn1InvId, while Turn 1's
-        // afterRunCallback already cleared that scope, so Turn 2 receives a
-        // fresh retry budget and finishes cleanly.
         expect(turn2InvId).toBe(turn1InvId);
-        const turn2ContentEvents = turn2Events.filter(
-          (event) => event.content !== undefined,
+        // Turn 2 inherits Turn 1's failure count and exhausts maxRetries: 1.
+        const turn2ErrorEvent = turn2Events.find(
+          (event) => event.errorCode !== undefined,
         );
+        expect(turn2ErrorEvent?.errorCode).toBe('UNKNOWN_ERROR');
+        expect(turn2ErrorEvent?.errorMessage).toContain('tool failed');
         expect(
-          turn2ContentEvents[turn2ContentEvents.length - 1]?.content?.parts?.[0]
-            ?.text,
-        ).toBe('all done');
+          turn2Events.some(
+            (event) => event.content?.parts?.[0]?.text === 'all done',
+          ),
+        ).toBe(false);
 
-        // The shared invocation scope does not remain in the tracker after completion.
+        // The shared invocation scope clears once the resumed invocation ends.
         const probeAfterCompletion = await plugin.onToolErrorCallback({
           tool: failingTool,
           toolArgs: {},
@@ -2386,6 +2640,131 @@ describe('ReflectAndRetryToolPlugin extended behavior', () => {
       );
       expect(getFunctionCalls(events[2])[0]?.name).toBe('increase');
       expect(calledCount).toBe(1);
+    });
+
+    it('keeps invocation retry counts when one ParallelAgent branch pauses while a sibling branch completes', async () => {
+      const plugin = new ReflectAndRetryToolPlugin({maxRetries: 1});
+      let markPaused: () => void = () => {};
+      const pauseObserved = new Promise<void>((r) => {
+        markPaused = r;
+      });
+      class PauseObserverPlugin extends BasePlugin {
+        constructor() {
+          super('pauseObserver');
+        }
+        override async onEventCallback({
+          event,
+        }: {
+          event: Event;
+        }): Promise<Event> {
+          if (
+            getFunctionCalls(event).some((fc) => fc.name === 'waitParallel')
+          ) {
+            markPaused();
+          }
+          return event;
+        }
+      }
+      let failingCalls = 0;
+      const failingTool = new FunctionTool({
+        name: 'failingBranchTool',
+        description: 'Fails.',
+        execute: () => {
+          failingCalls += 1;
+          throw new Error('parallel branch failed');
+        },
+      });
+      const waitParallel = new LongRunningFunctionTool({
+        name: 'waitParallel',
+        description: 'Pauses.',
+        execute: () => undefined,
+      });
+      const slowSibling = new FunctionTool({
+        name: 'slowSibling',
+        description: 'Completes after sibling pauses.',
+        execute: async () => {
+          await pauseObserved;
+          return {ok: true};
+        },
+      });
+      const callPart = (name: string): LlmResponse => ({
+        content: {role: 'model', parts: [{functionCall: {name, args: {}}}]},
+      });
+      const runner = new InMemoryRunner({
+        app: new App({
+          name: 'parallel-pause-app',
+          rootAgent: new ParallelAgent({
+            name: 'rootAgent',
+            subAgents: [
+              new LlmAgent({
+                name: 'pausedBranch',
+                model: new ScriptedLlm([
+                  callPart('failingBranchTool'),
+                  callPart('waitParallel'),
+                  callPart('failingBranchTool'),
+                ]),
+                tools: [failingTool, waitParallel],
+              }),
+              new LlmAgent({
+                name: 'finishingBranch',
+                model: new ScriptedLlm([
+                  callPart('slowSibling'),
+                  {content: {role: 'model', parts: [{text: 'sibling done'}]}},
+                ]),
+                tools: [slowSibling],
+              }),
+            ],
+          }),
+          plugins: [plugin, new PauseObserverPlugin()],
+          resumabilityConfig: createResumabilityConfig({isResumable: true}),
+        }),
+      });
+      const session = await runner.sessionService.createSession({
+        appName: 'parallel-pause-app',
+        userId: 'user-1',
+      });
+      const turn1 = await collectEvents(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'go'}]},
+        }),
+      );
+      const invId = turn1[0]?.invocationId ?? '';
+      const waitFc = turn1
+        .flatMap(getFunctionCalls)
+        .find((c) => c.name === 'waitParallel');
+      const turn2 = await collectEvents(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: waitFc?.id,
+                  name: 'waitParallel',
+                  response: {approved: true},
+                },
+              },
+            ],
+          },
+        }),
+      );
+      expect(failingCalls).toBe(2);
+      expect(turn2[0]?.invocationId).toBe(invId);
+      expect(turn2.find((e) => e.errorCode !== undefined)?.errorCode).toBe(
+        'UNKNOWN_ERROR',
+      );
+
+      const probe = await plugin.onToolErrorCallback({
+        tool: failingTool,
+        toolArgs: {},
+        toolContext: createRealContext({invocationId: invId}).toolContext,
+        error: new Error('probe'),
+      });
+      expect(probe?.['retry_count']).toBe(1);
     });
   });
 });

@@ -504,7 +504,7 @@ export class BigQueryClient {
       projectId,
       this.projectId,
     );
-    const sdk = await this.getSdkClient();
+    const sdk = await this.getSdkClient(effectiveProjectId);
     const response = await sdk.getDatasets({
       projectId: effectiveProjectId,
     });
@@ -523,7 +523,7 @@ export class BigQueryClient {
       this.projectId,
     );
     const datasetId = assertSafeBigQueryDatasetId(datasetRef.datasetId);
-    const sdk = await this.getSdkClient();
+    const sdk = await this.getSdkClient(effectiveProjectId);
     const dataset = sdk.dataset(datasetId, {
       projectId: effectiveProjectId,
     });
@@ -547,7 +547,7 @@ export class BigQueryClient {
       this.projectId,
     );
     const datasetId = assertSafeBigQueryDatasetId(datasetRef.datasetId);
-    const sdk = await this.getSdkClient();
+    const sdk = await this.getSdkClient(effectiveProjectId);
     const dataset = sdk.dataset(datasetId, {
       projectId: effectiveProjectId,
     });
@@ -571,7 +571,7 @@ export class BigQueryClient {
     );
     const datasetId = assertSafeBigQueryDatasetId(tableRef.datasetId);
     const tableId = assertSafeBigQueryTableId(tableRef.tableId);
-    const sdk = await this.getSdkClient();
+    const sdk = await this.getSdkClient(effectiveProjectId);
     const dataset = sdk.dataset(datasetId, {
       projectId: effectiveProjectId,
     });

@@ -49,6 +49,7 @@ import {
   isVertexAiSearchTool,
   LiveRequestQueue,
   LlmAgent,
+  LLMRegistry,
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
@@ -203,25 +204,34 @@ class StreamingMockLlm extends BaseLlm {
 }
 
 /**
- * Yields the chunks of `turns[n]` on the n-th call and counts how many turns
- * the agent asked for.
+ * Yields the chunks of `turns[n]` on the n-th call, records each request, and
+ * counts how many turns the agent asked for.
  */
 class CountingMockLlm extends BaseLlm {
   callCount = 0;
+  readonly capturedRequests: LlmRequest[] = [];
 
   constructor(private readonly turns: LlmResponse[][]) {
     super({model: 'counting-mock-llm'});
   }
 
   async *generateContentAsync(
-    _request: LlmRequest,
+    request: LlmRequest,
   ): AsyncGenerator<LlmResponse, void, void> {
+    this.capturedRequests.push(request);
     yield* this.turns[this.callCount++] ?? [];
   }
 
   async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
     return new MockLlmConnection();
   }
+}
+
+function functionCallTurn(
+  name: string,
+  args: Record<string, unknown>,
+): LlmResponse[] {
+  return [{content: {role: 'model', parts: [{functionCall: {name, args}}]}}];
 }
 
 class MockPlugin extends BasePlugin {
@@ -610,47 +620,55 @@ describe('LlmAgent Schema Initialization', () => {
     expect((agent.outputSchema as Schema).properties?.bar?.type).toBe('NUMBER');
   });
 
-  it('should enforce transfer restrictions when outputSchema is present', () => {
-    const outputSchema: Schema = {type: Type.OBJECT};
-    const agent = new LlmAgent({
-      name: 'test',
-      outputSchema,
+  it.each([
+    {
+      label: 'by default',
+      disallowTransferToParent: undefined,
+      disallowTransferToPeers: undefined,
+      subAgents: undefined,
+    },
+    {
+      label: 'when explicitly set to false',
       disallowTransferToParent: false,
       disallowTransferToPeers: false,
+      subAgents: undefined,
+    },
+    {
+      label: 'when subAgents are present',
+      disallowTransferToParent: undefined,
+      disallowTransferToPeers: undefined,
+      subAgents: [new LlmAgent({name: 'childAgent'})],
+    },
+  ])(
+    'preserves transfer flags as false and logs no warning with outputSchema $label',
+    ({disallowTransferToParent, disallowTransferToPeers, subAgents}) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const agent = new LlmAgent({
+          name: 'schemaAgent',
+          outputSchema: {type: Type.OBJECT},
+          disallowTransferToParent,
+          disallowTransferToPeers,
+          subAgents,
+        });
+        expect(agent.disallowTransferToParent).toBe(false);
+        expect(agent.disallowTransferToPeers).toBe(false);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it('respects explicit disallowTransferToParent and disallowTransferToPeers when outputSchema is present', () => {
+    const agent = new LlmAgent({
+      name: 'restrictedSchemaAgent',
+      outputSchema: {type: Type.OBJECT},
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
     });
     expect(agent.disallowTransferToParent).toBe(true);
     expect(agent.disallowTransferToPeers).toBe(true);
-  });
-
-  it('warns about transfer only when transfer was asked for explicitly', () => {
-    const outputSchema: Schema = {type: Type.OBJECT};
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-
-    const quiet = new LlmAgent({name: 'quiet', outputSchema});
-    expect(warnSpy).not.toHaveBeenCalled();
-    expect(quiet.disallowTransferToParent).toBe(true);
-    expect(quiet.disallowTransferToPeers).toBe(true);
-
-    new LlmAgent({
-      name: 'loud',
-      outputSchema,
-      disallowTransferToPeers: false,
-    });
-    expect(warnSpy).toHaveBeenCalledOnce();
-
-    warnSpy.mockRestore();
-  });
-
-  it('warns about transfer when outputSchema co-exists with subAgents', () => {
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    const agent = new LlmAgent({
-      name: 'parent',
-      outputSchema: {type: Type.OBJECT},
-      subAgents: [new LlmAgent({name: 'child'})],
-    });
-    expect(warnSpy).toHaveBeenCalledOnce();
-    expect(agent.disallowTransferToPeers).toBe(true);
-    warnSpy.mockRestore();
   });
 });
 
@@ -2147,6 +2165,131 @@ describe('LlmAgent outputSchema with tools', () => {
         SET_MODEL_RESPONSE_INSTRUCTION,
       ),
     ).toBe(false);
+  });
+
+  it('allows outputSchema agents to combine set_model_response, Runner resumption, and child/peer/parent transfers', async () => {
+    vi.stubEnv(VERTEX_ENV_VAR, undefined);
+
+    const coordinatorLlm = new CountingMockLlm([
+      functionCallTurn('transfer_to_agent', {agent_name: 'specialist'}),
+      functionCallTurn(SET_MODEL_RESPONSE_TOOL_NAME, {summary: 'from-parent'}),
+    ]);
+    const specialistLlm = new CountingMockLlm([
+      functionCallTurn(SET_MODEL_RESPONSE_TOOL_NAME, {
+        answer: 'from-specialist',
+      }),
+      functionCallTurn('transfer_to_agent', {agent_name: 'peerAgent'}),
+    ]);
+    const peerLlm = new CountingMockLlm([
+      functionCallTurn('transfer_to_agent', {agent_name: 'coordinator'}),
+    ]);
+
+    const specialist = new LlmAgent({
+      name: 'specialist',
+      description: 'Answers structured questions',
+      model: specialistLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      outputKey: 'specialistResult',
+    });
+    const peerAgent = new LlmAgent({
+      name: 'peerAgent',
+      description: 'Handles peer escalations',
+      model: peerLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      outputKey: 'peerResult',
+    });
+    const coordinator = new LlmAgent({
+      name: 'coordinator',
+      description: 'Routes requests',
+      model: coordinatorLlm,
+      outputSchema: z4.object({summary: z4.string()}),
+      outputKey: 'coordinatorSummary',
+      subAgents: [specialist, peerAgent],
+    });
+
+    const runner = new InMemoryRunner({
+      agent: coordinator,
+      appName: 'transferApp',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'transferApp',
+      userId: 'user-1',
+    });
+
+    const turn1Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'ask specialist'}]},
+    })) {
+      turn1Events.push(event);
+    }
+
+    expect(coordinatorLlm.capturedRequests[0]?.toolsDict).toHaveProperty(
+      'transfer_to_agent',
+    );
+    expect(coordinatorLlm.capturedRequests[0]?.toolsDict).toHaveProperty(
+      SET_MODEL_RESPONSE_TOOL_NAME,
+    );
+    const specReq = specialistLlm.capturedRequests[0];
+    expect(specReq?.config?.responseSchema).toBeUndefined();
+    expect(specReq?.toolsDict).toHaveProperty('transfer_to_agent');
+    expect(specReq?.toolsDict).toHaveProperty(SET_MODEL_RESPONSE_TOOL_NAME);
+    const transferDecl =
+      specReq?.toolsDict['transfer_to_agent']._getDeclaration();
+    expect(transferDecl?.parameters?.properties?.['agent_name']?.enum).toEqual([
+      'coordinator',
+      'peerAgent',
+    ]);
+    expect(
+      systemInstructionIncludes(
+        specReq?.config?.systemInstruction,
+        SET_MODEL_RESPONSE_INSTRUCTION,
+      ),
+    ).toBe(true);
+    expect(turn1Events.at(-1)?.author).toBe('specialist');
+    expect(turn1Events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      '{"answer":"from-specialist"}',
+    );
+    const afterTurn1 = await runner.sessionService.getSession({
+      appName: 'transferApp',
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    expect(afterTurn1?.state['specialistResult']).toEqual({
+      answer: 'from-specialist',
+    });
+    expect(afterTurn1?.state['coordinatorSummary']).toBeUndefined();
+
+    const turn2Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'escalate'}]},
+    })) {
+      turn2Events.push(event);
+    }
+
+    expect(turn2Events[0]?.author).toBe('specialist');
+    expect(coordinatorLlm.callCount).toBe(2);
+    expect(specialistLlm.callCount).toBe(2);
+    expect(peerLlm.callCount).toBe(1);
+    expect(turn2Events.at(-1)?.author).toBe('coordinator');
+    expect(turn2Events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      '{"summary":"from-parent"}',
+    );
+    const afterTurn2 = await runner.sessionService.getSession({
+      appName: 'transferApp',
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    expect(afterTurn2?.state['specialistResult']).toEqual({
+      answer: 'from-specialist',
+    });
+    expect(afterTurn2?.state['peerResult']).toBeUndefined();
+    expect(afterTurn2?.state['coordinatorSummary']).toEqual({
+      summary: 'from-parent',
+    });
   });
 
   it.each([
@@ -10050,5 +10193,595 @@ describe('LlmAgent grounding metadata propagation', () => {
     for (const event of events) {
       expect(event.groundingMetadata).toBeUndefined();
     }
+  });
+});
+
+function stubOfflineApiKeyEnv(): void {
+  vi.stubEnv('GOOGLE_API_KEY', undefined);
+  vi.stubEnv('GEMINI_API_KEY', undefined);
+  vi.stubEnv('GOOGLE_GENAI_API_KEY', undefined);
+  vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+}
+
+function createDeferred<T = void>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return {promise, resolve};
+}
+
+function snapshotTestRequest(llmRequest: LlmRequest): LlmRequest {
+  return {
+    ...llmRequest,
+    contents: structuredClone(llmRequest.contents),
+    config: llmRequest.config
+      ? {
+          ...llmRequest.config,
+          tools: llmRequest.config.tools
+            ? structuredClone(llmRequest.config.tools)
+            : undefined,
+        }
+      : undefined,
+  };
+}
+
+class StubOverrideLlm extends BaseLlm {
+  readonly recordedRequests: LlmRequest[] = [];
+  private readonly chunksByCall: LlmResponse[][];
+  private readonly mutateRequestInPlace?: (request: LlmRequest) => void;
+  private readonly onGenerate?: () => Promise<void> | void;
+  private callIndex = 0;
+
+  constructor(options: {
+    model: string;
+    chunksByCall?: LlmResponse[][];
+    mutateRequestInPlace?: (request: LlmRequest) => void;
+    onGenerate?: () => Promise<void> | void;
+  }) {
+    super({model: options.model});
+    this.chunksByCall = options.chunksByCall ?? [
+      [{content: {role: 'model', parts: [{text: 'ok'}]}, partial: false}],
+    ];
+    this.mutateRequestInPlace = options.mutateRequestInPlace;
+    this.onGenerate = options.onGenerate;
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    this.recordedRequests.push(snapshotTestRequest(llmRequest));
+    this.mutateRequestInPlace?.(llmRequest);
+    await this.onGenerate?.();
+    const chunks =
+      this.chunksByCall[
+        Math.min(this.callIndex, this.chunksByCall.length - 1)
+      ] ?? [];
+    this.callIndex++;
+    for (const chunk of chunks) {
+      yield chunk;
+    }
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    const connection = new MockLlmConnection();
+    let yielded = false;
+    connection.receive = async function* () {
+      if (!yielded) {
+        yielded = true;
+        yield {
+          content: {role: 'model', parts: [{text: 'cfc reply'}]},
+          turnComplete: true,
+        };
+      }
+    };
+    return connection;
+  }
+}
+
+class ModelOverrideTestPlugin extends BasePlugin {
+  readonly beforeModelCallRequests: LlmRequest[] = [];
+
+  constructor(
+    private readonly resolver: (params: {
+      invocationContext: InvocationContext;
+      agent: LlmAgent;
+    }) => BaseLlm | undefined | Promise<BaseLlm | undefined>,
+    private readonly onBeforeModelCall?: (params: {
+      invocationContext: InvocationContext;
+      agent: LlmAgent;
+      llmRequest: LlmRequest;
+    }) => void,
+  ) {
+    super('modelOverrideTestPlugin');
+  }
+
+  override async resolveModelOverride(params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    return this.resolver(params);
+  }
+
+  override async beforeModelCall(params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    this.beforeModelCallRequests.push(snapshotTestRequest(params.llmRequest));
+    this.onBeforeModelCall?.(params);
+  }
+}
+
+async function runDirectInvocation(options: {
+  agent: LlmAgent;
+  plugins: BasePlugin[];
+  session?: Session;
+  invocationId?: string;
+  streamingMode?: StreamingMode;
+  text?: string;
+}): Promise<Event[]> {
+  const sessionService = new InMemorySessionService();
+  const session =
+    options.session ??
+    createSession({
+      id: `sess-${options.invocationId ?? '1'}`,
+      appName: 'overrideApp',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: options.invocationId ?? 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: options.text ?? 'hello'}]},
+        }),
+      ],
+    });
+  const ctx = new InvocationContext({
+    invocationId: options.invocationId ?? 'inv-1',
+    agent: options.agent,
+    session,
+    sessionService,
+    pluginManager: new PluginManager(options.plugins),
+    runConfig: createRunConfig({
+      streamingMode: options.streamingMode ?? StreamingMode.NONE,
+    }),
+  });
+  const events: Event[] = [];
+  for await (const event of options.agent.runAsync(ctx)) {
+    events.push(event);
+  }
+  return events;
+}
+
+describe('LlmAgent model override hook', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('streams partial and final chunks offline on a string-model agent without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {content: {role: 'model', parts: [{text: 'hel'}]}, partial: true},
+          {content: {role: 'model', parts: [{text: 'lo'}]}, partial: true},
+          {content: {role: 'model', parts: [{text: 'hello'}]}, partial: false},
+        ],
+      ],
+    });
+    const agent = new LlmAgent({
+      name: 'offlineAgent',
+      model: 'gemini-flash-latest',
+    });
+
+    const events = await runDirectInvocation({
+      agent,
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+      streamingMode: StreamingMode.SSE,
+    });
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(events.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+      'hel',
+      'lo',
+      'hello',
+    ]);
+    expect(events.map((e) => e.partial)).toEqual([true, true, false]);
+  });
+
+  it('inherits parent configured string model without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    let overrideLlm: StubOverrideLlm | undefined;
+    const childAgent = new LlmAgent({name: 'childAgent'});
+    new LlmAgent({
+      name: 'parentAgent',
+      model: 'gemini-2.5-pro',
+      subAgents: [childAgent],
+    });
+
+    const plugin = new ModelOverrideTestPlugin(({agent}) => {
+      const configured = agent.configuredModel;
+      if (typeof configured !== 'string') {
+        return undefined;
+      }
+      overrideLlm ??= new StubOverrideLlm({model: configured});
+      return overrideLlm;
+    });
+
+    const events = await runDirectInvocation({
+      agent: childAgent,
+      plugins: [plugin],
+    });
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(overrideLlm?.recordedRequests[0]?.model).toBe('gemini-2.5-pro');
+  });
+
+  it('isolates distinct overrides across concurrent await-interleaved invocations on one agent', async () => {
+    stubOfflineApiKeyEnv();
+    const startedFirst = createDeferred();
+    const releaseFirst = createDeferred();
+    const llmOne = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'reply-1'}]},
+            partial: false,
+          },
+        ],
+      ],
+      onGenerate: async () => {
+        startedFirst.resolve();
+        await releaseFirst.promise;
+      },
+    });
+    const llmTwo = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'reply-2'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const sharedAgent = new LlmAgent({
+      name: 'sharedAgent',
+      model: 'gemini-flash-latest',
+    });
+    const plugin = new ModelOverrideTestPlugin(({invocationContext}) =>
+      invocationContext.invocationId === 'inv-1' ? llmOne : llmTwo,
+    );
+
+    const runOne = runDirectInvocation({
+      agent: sharedAgent,
+      plugins: [plugin],
+      invocationId: 'inv-1',
+    });
+    await startedFirst.promise;
+    const eventsTwo = await runDirectInvocation({
+      agent: sharedAgent,
+      plugins: [plugin],
+      invocationId: 'inv-2',
+    });
+    releaseFirst.resolve();
+    const eventsOne = await runOne;
+
+    expect(eventsOne[0]?.content?.parts?.[0]?.text).toBe('reply-1');
+    expect(eventsTwo[0]?.content?.parts?.[0]?.text).toBe('reply-2');
+  });
+
+  it('falls back to canonicalModel when resolveModelOverride returns undefined', async () => {
+    const fallbackLlm = new StubOverrideLlm({
+      model: 'fallback-model',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'canonical'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const agent = new LlmAgent({name: 'fallbackAgent', model: fallbackLlm});
+
+    const events = await runDirectInvocation({
+      agent,
+      plugins: [new ModelOverrideTestPlugin(() => undefined)],
+    });
+
+    expect(events[0]?.content?.parts?.[0]?.text).toBe('canonical');
+  });
+
+  it('rejects non-BaseLlm override returns with TypeError', async () => {
+    const agent = new LlmAgent({
+      name: 'badOverrideAgent',
+      model: 'gemini-flash-latest',
+    });
+    class BadOverridePlugin extends BasePlugin {}
+    const badPlugin = new BadOverridePlugin('badPlugin');
+    Reflect.defineProperty(badPlugin, 'resolveModelOverride', {
+      value: () => ({notAModel: true}),
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-bad-override',
+      agent,
+      session: createSession({
+        id: 'sess-bad-override',
+        appName: 'overrideApp',
+        userId: 'user-1',
+      }),
+      sessionService: new InMemorySessionService(),
+      pluginManager: new PluginManager([badPlugin]),
+    });
+
+    await expect(agent.resolveLlm(ctx)).rejects.toThrow(TypeError);
+  });
+
+  it('preserves concrete Gemini useInteractionsApi and Vertex outputSchema-with-tools capabilities during override', async () => {
+    stubOfflineApiKeyEnv();
+    // Pinned numeric model version because isGemini2OrAbove requires a versioned Gemini 2+ name.
+    const concreteGemini = new Gemini({
+      model: 'gemini-2.5-flash',
+      vertexai: true,
+      project: 'test-project',
+      location: 'us-central1',
+      useInteractionsApi: true,
+    });
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-2.5-flash',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: '{"answer":"ok"}'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const agent = new LlmAgent({
+      name: 'vertexInteractionsAgent',
+      model: concreteGemini,
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [
+        new FunctionTool({
+          name: 'ping',
+          description: 'Ping',
+          execute: async () => ({ok: true}),
+        }),
+      ],
+    });
+    const session = createSession({
+      id: 'sess-interactions',
+      appName: 'overrideApp',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-prev',
+          author: 'vertexInteractionsAgent',
+          interactionId: 'interaction-42',
+          content: {role: 'model', parts: [{text: 'prior'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-cur',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'next'}]},
+        }),
+      ],
+    });
+
+    await runDirectInvocation({
+      agent,
+      session,
+      invocationId: 'inv-cur',
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+    });
+
+    const sentRequest = overrideLlm.recordedRequests[0];
+    expect(sentRequest?.previousInteractionId).toBe('interaction-42');
+    expect(sentRequest?.config?.responseSchema).toBeDefined();
+    expect(
+      sentRequest?.config?.tools?.some((tool) =>
+        'functionDeclarations' in tool
+          ? tool.functionDeclarations?.some(
+              (decl) => decl.name === SET_MODEL_RESPONSE_TOOL_NAME,
+            )
+          : false,
+      ),
+    ).toBe(false);
+  });
+
+  it('resolves GoogleSearchAgentTool offline via configuredModel and via resolveLlm fallback without LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({model: 'gemini-flash-latest'});
+    const plugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Helper',
+      execute: async () => ({ok: true}),
+    });
+
+    const stringModelAgent = new LlmAgent({
+      name: 'searchStrAgent',
+      model: 'gemini-flash-latest',
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const stringTools = await stringModelAgent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-str-tool',
+          agent: stringModelAgent,
+          session: createSession({
+            id: 'sess-str-tool',
+            appName: 'overrideApp',
+            userId: 'user-1',
+          }),
+          sessionService: new InMemorySessionService(),
+          pluginManager: new PluginManager([plugin]),
+        }),
+      ),
+    );
+    expect(isGoogleSearchAgentTool(stringTools[1])).toBe(true);
+    expect(newLlmSpy).not.toHaveBeenCalled();
+
+    const modelLessAgent = new LlmAgent({
+      name: 'searchModelLessAgent',
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const resolveLlmSpy = vi.spyOn(modelLessAgent, 'resolveLlm');
+    const modelLessTools = await modelLessAgent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-modelless-tool',
+          agent: modelLessAgent,
+          session: createSession({
+            id: 'sess-modelless-tool',
+            appName: 'overrideApp',
+            userId: 'user-1',
+          }),
+          sessionService: new InMemorySessionService(),
+          pluginManager: new PluginManager([plugin]),
+        }),
+      ),
+    );
+    expect(resolveLlmSpy).toHaveBeenCalledOnce();
+    expect(isGoogleSearchAgentTool(modelLessTools[1])).toBe(true);
+    expect(newLlmSpy).not.toHaveBeenCalled();
+  });
+
+  it('supports Runner.runAsync with supportCfc offline on gemini-2.5-flash via override without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({model: 'gemini-2.5-flash'});
+    const runner = new Runner({
+      appName: 'cfcApp',
+      agent: new LlmAgent({name: 'cfcAgent', model: 'gemini-2.5-flash'}),
+      sessionService: new InMemorySessionService(),
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'cfcApp',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello cfc'}]},
+      runConfig: createRunConfig({supportCfc: true}),
+    })) {
+      events.push(event);
+    }
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(
+      events.some((e) => e.content?.parts?.[0]?.text === 'cfc reply'),
+    ).toBe(true);
+  });
+
+  it('rejects unsupported supportCfc models in Runner before LLMRegistry.newLlm, plugin callbacks, or session append', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const callbackSpy = vi.fn();
+    class SpyRunPlugin extends BasePlugin {
+      constructor() {
+        super('spyRunPlugin');
+      }
+      override async onUserMessageCallback() {
+        callbackSpy('onUserMessageCallback');
+        return undefined;
+      }
+      override async beforeRunCallback() {
+        callbackSpy('beforeRunCallback');
+        return undefined;
+      }
+    }
+    const runner = new Runner({
+      appName: 'cfcRejectApp',
+      agent: new LlmAgent({name: 'cfcLegacyAgent', model: 'gemini-1.5-flash'}),
+      sessionService: new InMemorySessionService(),
+      plugins: [new SpyRunPlugin()],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'cfcRejectApp',
+      userId: 'user-1',
+    });
+
+    await expect(
+      (async () => {
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          runConfig: createRunConfig({supportCfc: true}),
+        })) {
+          // drain
+        }
+      })(),
+    ).rejects.toThrow('CFC is not supported for model: gemini-1.5-flash');
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(callbackSpy).not.toHaveBeenCalled();
+    const persisted = await runner.sessionService.getSession({
+      appName: 'cfcRejectApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(persisted?.events).toEqual([]);
+  });
+
+  it('invokes beforeModelCall after beforeModelCallback, excludes generateContentAsync mutations, and skips on short-circuit', async () => {
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      mutateRequestInPlace: (req) => {
+        req.contents.push({role: 'user', parts: [{text: 'in-place-mutation'}]});
+      },
+    });
+    const plugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const mutatingAgent = new LlmAgent({
+      name: 'beforeCallMutateAgent',
+      model: 'gemini-flash-latest',
+      beforeModelCallback: ({request}) => {
+        request.contents.push({role: 'user', parts: [{text: 'from-callback'}]});
+        return undefined;
+      },
+    });
+
+    await runDirectInvocation({agent: mutatingAgent, plugins: [plugin]});
+
+    expect(plugin.beforeModelCallRequests).toHaveLength(1);
+    const capturedTexts = plugin.beforeModelCallRequests[0]?.contents.map(
+      (c) => c.parts?.[0]?.text,
+    );
+    expect(capturedTexts).toEqual(['hello', 'from-callback']);
+
+    const shortCircuitPlugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const shortCircuitAgent = new LlmAgent({
+      name: 'shortCircuitAgent',
+      model: 'gemini-flash-latest',
+      beforeModelCallback: () => ({
+        content: {role: 'model', parts: [{text: 'short-circuited'}]},
+        partial: false,
+      }),
+    });
+
+    const shortCircuitEvents = await runDirectInvocation({
+      agent: shortCircuitAgent,
+      plugins: [shortCircuitPlugin],
+    });
+    expect(shortCircuitEvents[0]?.content?.parts?.[0]?.text).toBe(
+      'short-circuited',
+    );
+    expect(shortCircuitPlugin.beforeModelCallRequests).toHaveLength(0);
   });
 });

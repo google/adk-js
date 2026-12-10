@@ -207,6 +207,52 @@ describe('generated_file_utils', () => {
       );
       await expect(loadTestCase(tempDir)).rejects.toThrow();
     });
+
+    it('rejects null unknown keys and null elements in user_messages or parts while accepting nullable optional UserMessage fields', async () => {
+      await fs.writeFile(
+        path.join(tempDir, 'spec.yaml'),
+        'description: d\nagent: a\nextra_null: null\n',
+        'utf-8',
+      );
+      await expect(loadTestCase(tempDir)).rejects.toThrow();
+
+      await fs.writeFile(
+        path.join(tempDir, 'spec.yaml'),
+        'description: d\nagent: a\nuser_messages:\n  - null\n',
+        'utf-8',
+      );
+      await expect(loadTestCase(tempDir)).rejects.toThrow();
+
+      await fs.writeFile(
+        path.join(tempDir, 'spec.yaml'),
+        [
+          'description: d',
+          'agent: a',
+          'user_messages:',
+          '  - content:',
+          '      role: user',
+          '      parts:',
+          '        - null',
+        ].join('\n'),
+        'utf-8',
+      );
+      await expect(loadTestCase(tempDir)).rejects.toThrow();
+
+      await fs.writeFile(
+        path.join(tempDir, 'spec.yaml'),
+        [
+          'description: d',
+          'agent: a',
+          'user_messages:',
+          '  - text: null',
+          '    content: null',
+          '    state_delta: null',
+        ].join('\n'),
+        'utf-8',
+      );
+      const spec = await loadTestCase(tempDir);
+      expect(spec.userMessages).toEqual([{}]);
+    });
   });
 
   describe('loadRecordedSession', () => {
@@ -306,6 +352,35 @@ describe('generated_file_utils', () => {
       await expect(
         loadRecordedSession(tempDir, StreamingMode.BIDI),
       ).rejects.toThrow(/Unsupported streaming mode/);
+    });
+
+    it('warns and returns undefined on null events, null parts, or __proto__ in session YAML', async () => {
+      const stderrMessages: string[] = [];
+      vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+        stderrMessages.push(String(chunk));
+        return true;
+      });
+
+      const invalidPayloads = [
+        'id: s1\napp_name: app\nuser_id: u1\nevents:\n  - null\n',
+        'id: s1\napp_name: app\nuser_id: u1\nevents:\n  - author: a\n    content:\n      role: model\n      parts:\n        - null\n',
+        'id: s1\napp_name: app\nuser_id: u1\n__proto__:\n  pollutedProp: true\n',
+      ];
+      for (const payload of invalidPayloads) {
+        stderrMessages.length = 0;
+        await fs.writeFile(
+          path.join(tempDir, 'generated-session.yaml'),
+          payload,
+          'utf-8',
+        );
+        await expect(
+          loadRecordedSession(tempDir, StreamingMode.NONE),
+        ).resolves.toBeUndefined();
+        expect(stderrMessages.join('')).toContain(
+          'Failed to parse session data',
+        );
+      }
+      expect(Object.hasOwn(Object.prototype, 'pollutedProp')).toBe(false);
     });
   });
 
@@ -410,6 +485,72 @@ describe('generated_file_utils', () => {
         inlineData: {mimeType: 'text/plain', data: 'aGk='},
         thoughtSignature: 'sig-1',
       });
+    });
+
+    it('omits empty default session and event fields while preserving explicit null user state values', async () => {
+      const session = createSession({
+        id: 'sess-compact',
+        appName: 'compactApp',
+        userId: 'user-compact',
+        state: {
+          _adk_recordings_config: {dir: tempDir, user_message_index: 0},
+          keptNull: null,
+        },
+        events: [
+          createEvent({
+            author: 'compactAgent',
+            content: {role: 'model', parts: [{text: 'compact'}]},
+          }),
+        ],
+      });
+
+      const savedPath = await saveRecordedSession(
+        tempDir,
+        session,
+        StreamingMode.NONE,
+      );
+      const rawYaml = await fs.readFile(savedPath, 'utf-8');
+      const parsed = yaml.load(rawYaml);
+
+      expect(parsed).toMatchObject({
+        id: 'sess-compact',
+        app_name: 'compactApp',
+        user_id: 'user-compact',
+        state: {keptNull: null},
+        events: [
+          {
+            author: 'compactAgent',
+            content: {role: 'model', parts: [{text: 'compact'}]},
+          },
+        ],
+      });
+      expect(parsed).not.toHaveProperty('last_update_time');
+      expect(parsed).not.toHaveProperty('events.0.invocation_id');
+      expect(parsed).not.toHaveProperty('events.0.long_running_tool_ids');
+      expect(parsed).not.toHaveProperty('events.0.node_info');
+      expect(parsed).not.toHaveProperty('events.0.actions');
+
+      const emptySession = createSession({
+        id: 'sess-empty',
+        appName: 'compactApp',
+        userId: 'user-compact',
+        state: {_adk_recordings_config: {dir: tempDir, user_message_index: 0}},
+      });
+      const emptyPath = await saveRecordedSession(
+        tempDir,
+        emptySession,
+        StreamingMode.SSE,
+      );
+      const parsedEmpty = yaml.load(await fs.readFile(emptyPath, 'utf-8'));
+      expect(parsedEmpty).toEqual({
+        id: 'sess-empty',
+        app_name: 'compactApp',
+        user_id: 'user-compact',
+      });
+
+      const reloaded = await loadRecordedSession(tempDir, StreamingMode.SSE);
+      expect(reloaded?.state).toEqual({});
+      expect(reloaded?.events).toEqual([]);
     });
   });
 });

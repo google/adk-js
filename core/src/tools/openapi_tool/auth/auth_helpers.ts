@@ -16,6 +16,7 @@ import {
   AuthScheme,
   OpenIdConnectWithConfig,
 } from '../../../auth/auth_schemes.js';
+import {registerDefaultServiceAccountExchanger} from '../../../auth/credential_manager.js';
 import {camelCaseKeys} from '../../../utils/case_utils.js';
 import {formatError} from '../../../utils/error_utils.js';
 import {
@@ -24,6 +25,7 @@ import {
 } from '../../../utils/http_header_utils.js';
 import {assertSafeOutboundUrl} from '../../../utils/resource_name_validation.js';
 import {ApiParameter} from '../openapi_spec_parser/operation_parser.js';
+import {ServiceAccountCredentialExchanger} from './credential_exchangers/service_account_exchanger.js';
 
 /**
  * Prefix that marks a tool parameter as auth-injected rather than
@@ -252,6 +254,23 @@ function bearerJwtScheme(): OpenAPIV3.HttpSecurityScheme {
   return {type: 'http', scheme: 'bearer', bearerFormat: 'JWT'};
 }
 
+/**
+ * Builds the OAuth2 client-credentials scheme for Google service-account
+ * credentials so `CredentialManager` treats them as a client-credentials flow
+ * and exchanges them via `ServiceAccountCredentialExchanger`.
+ */
+function serviceAccountAuthScheme(): OpenAPIV3.OAuth2SecurityScheme {
+  return {
+    type: 'oauth2',
+    flows: {
+      clientCredentials: {
+        tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+        scopes: {},
+      },
+    },
+  };
+}
+
 /** Builds the synthesized `Authorization: Bearer …` parameter and its value. */
 function bearerTokenParam(
   authScheme: AuthScheme,
@@ -329,8 +348,8 @@ export function tokenToSchemeCredential(
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from a raw Google
- * service-account JSON object.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from a raw Google service-account JSON object.
  *
  * @param config The parsed service-account key file.
  * @param scopes The scopes to request.
@@ -351,12 +370,12 @@ export function serviceAccountRecordToSchemeCredential(
       scopes,
     },
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from an already
- * built `ServiceAccount`.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from an already built `ServiceAccount`.
  *
  * @param config The service-account configuration.
  * @returns A `[scheme, credential]` pair.
@@ -368,7 +387,7 @@ export function serviceAccountSchemeCredential(
     authType: AuthCredentialTypes.SERVICE_ACCOUNT,
     serviceAccount: config,
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
@@ -598,3 +617,10 @@ export function recordToAuthScheme(data: Record<string, unknown>): AuthScheme {
       throw new Error(`Invalid security scheme type: ${securityType}`);
   }
 }
+
+// Register the Node-only default ServiceAccountCredentialExchanger factory so
+// bundled Node runtimes resolve it without a relative dynamic import, while
+// keeping browser entry points free of `node:crypto` and `google-auth-library`.
+registerDefaultServiceAccountExchanger(
+  () => new ServiceAccountCredentialExchanger(),
+);

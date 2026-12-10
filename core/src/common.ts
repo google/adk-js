@@ -343,7 +343,7 @@ export type {
   RouteKey,
 } from './events/event.js';
 export {createEventActions} from './events/event_actions.js';
-export type {EventActions} from './events/event_actions.js';
+export type {EventActions, EventCompaction} from './events/event_actions.js';
 export {
   INTERNAL_METADATA_PREFIX,
   RESTORED_EVENT_KEY,
@@ -425,7 +425,11 @@ export {Gemma, isGemma} from './models/gemma_llm.js';
 export type {GemmaFunctionCallModel, GemmaParams} from './models/gemma_llm.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
-export {appendInstructions} from './models/llm_request.js';
+export {
+  appendInstructions,
+  // @internal: exported for @google/adk-integrations only.
+  isTransientUserContent,
+} from './models/llm_request.js';
 export type {LlmRequest} from './models/llm_request.js';
 export {createLlmResponse} from './models/llm_response.js';
 export type {LlmResponse} from './models/llm_response.js';

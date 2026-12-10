@@ -12,6 +12,7 @@ import {
   LlmResponse,
   LlmSummarizer,
   createEvent,
+  createEventActions,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {createCompactedEvent} from '../../../src/events/compacted_event.js';
@@ -221,5 +222,74 @@ describe('LlmSummarizer', () => {
     const singleCompacted = await summarizer.summarize([priorCompacted]);
     expect(singleCompacted.startTime).toBe(1000);
     expect(singleCompacted.endTime).toBe(3000);
+  });
+
+  it('extracts non-thought text and range endpoints from actions.compaction events', async () => {
+    let capturedPrompt = '';
+    class PromptCapturingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'mock-model'});
+      }
+
+      async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        capturedPrompt = llmRequest.contents[0]?.parts?.[0]?.text ?? '';
+        yield {
+          content: {
+            role: 'model',
+            parts: [{text: 'Rolled-up summary.'}],
+          },
+        };
+      }
+
+      async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Method not implemented.');
+      }
+    }
+
+    const summarizer = new LlmSummarizer({llm: new PromptCapturingLlm()});
+    const priorActionCompaction = createEvent({
+      author: 'user',
+      timestamp: 5000,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 1000,
+          endTimestamp: 3000,
+          compactedContent: {
+            role: 'model',
+            parts: [
+              {text: 'Hidden thought', thought: true},
+              {text: 'Prior action summary.'},
+            ],
+          },
+        },
+      }),
+    });
+    const trailingActionCompaction = createEvent({
+      author: 'user',
+      timestamp: 9000,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 3500,
+          endTimestamp: 4500,
+          compactedContent: {
+            role: 'model',
+            parts: [{text: 'Later action summary.'}],
+          },
+        },
+      }),
+    });
+
+    const rolled = await summarizer.summarize([
+      priorActionCompaction,
+      trailingActionCompaction,
+    ]);
+
+    expect(rolled.startTime).toBe(1000);
+    expect(rolled.endTime).toBe(4500);
+    expect(capturedPrompt).toContain('Prior action summary.');
+    expect(capturedPrompt).toContain('Later action summary.');
+    expect(capturedPrompt).not.toContain('Hidden thought');
   });
 });

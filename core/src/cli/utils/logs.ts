@@ -11,7 +11,27 @@ import * as util from 'node:util';
 
 import {InputValidationError} from '../../errors/input_validation_error.js';
 import {Logger, LogLevel, setLogger, setLogLevel} from '../../utils/logger.js';
+import {hasControlChar} from '../../utils/resource_name_validation.js';
 import {isStrictlyInside, validatePathSegment} from './path_validation.js';
+
+/**
+ * Validates a relative log sub-path or prefix, allowing `/` separators while
+ * rejecting empty segments, traversal segments, backslashes, drive prefixes,
+ * leading/trailing slashes, and control characters.
+ */
+function validateRelativeLogPath(value: string, fieldName: string): void {
+  if (!value) {
+    throw new InputValidationError(`${fieldName} must not be empty.`);
+  }
+  if (hasControlChar(value)) {
+    throw new InputValidationError(
+      `${fieldName} must not contain control characters.`,
+    );
+  }
+  for (const segment of value.split('/')) {
+    validatePathSegment(segment, fieldName);
+  }
+}
 
 /**
  * Legacy Python `logging.Formatter` template string retained for compatibility.
@@ -149,9 +169,55 @@ function preparePrivateDirectory(dir: string): boolean {
 }
 
 /**
+ * Ensures an intermediate directory exists as a non-symlink directory owned by
+ * the current user and not writable by group or others.
+ */
+function ensureSafeIntermediateDirectory(dir: string): boolean {
+  try {
+    fs.mkdirSync(dir, {mode: 0o700});
+  } catch (e: unknown) {
+    if (!hasErrorCode(e, 'EEXIST')) {
+      if (!isSymlinkOrNonDirectory(dir)) {
+        throw e;
+      }
+      return false;
+    }
+  }
+  const stat = fs.lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    return false;
+  }
+  const uid = getUid();
+  return uid === undefined || (stat.uid === uid && (stat.mode & 0o022) === 0);
+}
+
+/**
+ * Verifies every intermediate segment under `baseDir` is a non-symlink
+ * directory owned by the current user and prepares the leaf with mode `0o700`.
+ */
+function preparePrivateDirectoryPath(
+  baseDir: string,
+  relativePath: string,
+): boolean {
+  const segments = relativePath.split('/');
+  let current = baseDir;
+  for (let i = 0; i < segments.length; i++) {
+    current = path.join(current, segments[i]);
+    if (i === segments.length - 1) {
+      return preparePrivateDirectory(current);
+    }
+    if (!ensureSafeIntermediateDirectory(current)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Returns a log directory in the system temp folder that only the current
  * user can use. If `<tmp>/<subFolder>` is a symlink, is not a directory, or is
- * owned by another user, `<tmp>/<subFolder>_<uid>` is used instead.
+ * owned by another user, `<tmp>/<subFolder>_<uid>` (or
+ * `<tmp>/<top>_<uid>/<rest>` for nested paths) is used instead.
  */
 function resolveLogDir(subFolder: string): string {
   const tmpRoot = path.resolve(os.tmpdir());
@@ -161,7 +227,7 @@ function resolveLogDir(subFolder: string): string {
       `Log directory '${subFolder}' escapes temporary directory.`,
     );
   }
-  if (preparePrivateDirectory(logDir)) {
+  if (preparePrivateDirectoryPath(tmpRoot, subFolder)) {
     return logDir;
   }
 
@@ -169,13 +235,15 @@ function resolveLogDir(subFolder: string): string {
   if (uid === undefined) {
     throw new Error(`Log directory ${logDir} is not a directory.`);
   }
-  const userLogDir = path.resolve(tmpRoot, `${subFolder}_${uid}`);
+  const [top, ...rest] = subFolder.split('/');
+  const userSubFolder = [`${top}_${uid}`, ...rest].join('/');
+  const userLogDir = path.resolve(tmpRoot, userSubFolder);
   if (!isStrictlyInside(tmpRoot, userLogDir)) {
     throw new InputValidationError(
-      `Log directory '${subFolder}_${uid}' escapes temporary directory.`,
+      `Log directory '${userSubFolder}' escapes temporary directory.`,
     );
   }
-  if (preparePrivateDirectory(userLogDir)) {
+  if (preparePrivateDirectoryPath(tmpRoot, userSubFolder)) {
     return userLogDir;
   }
   throw new Error(
@@ -202,6 +270,20 @@ function createExclusiveLogFile({
   logFileTimestamp: string;
 }): LogFileHandle {
   const resolvedLogDir = path.resolve(logDir);
+  if (logFilePrefix.includes('/')) {
+    const prefixDir = path.dirname(logFilePrefix);
+    const resolvedPrefixDir = path.resolve(resolvedLogDir, prefixDir);
+    if (!isStrictlyInside(resolvedLogDir, resolvedPrefixDir)) {
+      throw new InputValidationError(
+        `Log file path for '${logFilePrefix}.${logFileTimestamp}' escapes log directory.`,
+      );
+    }
+    if (!preparePrivateDirectoryPath(resolvedLogDir, prefixDir)) {
+      throw new Error(
+        `Log directory ${resolvedPrefixDir} is not a directory owned by the current user.`,
+      );
+    }
+  }
   for (let counter = 0; counter <= MAX_LOG_FILE_SUFFIX; counter++) {
     const suffix = counter === 0 ? '' : `_${counter}`;
     const candidate = path.resolve(
@@ -296,7 +378,8 @@ export function setupAdkLogger(level: LogLevel = LogLevel.INFO): void {
  * The log directory is restricted to the current user (mode `0o700`) and the
  * log file is created with mode `0o600`. If `<tmp>/<subFolder>` is a symlink,
  * is not a directory, or is owned by another user, the logs go to
- * `<tmp>/<subFolder>_<uid>` instead. Records are written through the file
+ * `<tmp>/<subFolder>_<uid>` (or `<tmp>/<top>_<uid>/<rest>` for nested paths)
+ * instead. Records are written through the file
  * descriptor opened at creation. The default timestamp includes the
  * process ID. If the log filename is already taken, a numeric `_<n>` suffix is
  * appended so that an existing file is never overwritten. The path of the log
@@ -318,8 +401,8 @@ export function logToTmpFolder(options: LogToTmpFolderOptions = {}): string {
     options.logFileTimestamp ??
     `${formatDateTimestamp(new Date())}_${process.pid}`;
 
-  validatePathSegment(subFolder, 'subFolder');
-  validatePathSegment(logFilePrefix, 'logFilePrefix');
+  validateRelativeLogPath(subFolder, 'subFolder');
+  validateRelativeLogPath(logFilePrefix, 'logFilePrefix');
   validatePathSegment(logFileTimestamp, 'logFileTimestamp');
 
   const logDir = resolveLogDir(subFolder);

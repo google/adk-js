@@ -5,21 +5,24 @@
  */
 
 import {
+  appendInstructions,
   Context,
   ContextFilterPlugin,
+  createSession,
   InMemoryArtifactService,
   InvocationContext,
   LOAD_ARTIFACTS,
   PluginManager,
   ScopedArtifactService,
-  appendInstructions,
-  createSession,
   type LlmRequest,
 } from '@google/adk';
 import type {Content} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {addInstructionsToUserContent} from '../../src/agents/processors/content_request_processor.js';
-import {markTransientUserContents} from '../../src/models/llm_request.js';
+import {
+  isTransientUserContent,
+  markTransientUserContents,
+} from '../../src/models/llm_request.js';
 import {logger} from '../../src/utils/logger.js';
 
 function createTextContent(role: 'user' | 'model', text: string): Content {
@@ -571,5 +574,50 @@ describe('ContextFilterPlugin', () => {
     expect(extractTexts(llmRequest.contents)).toContain(
       'Artifact notes.txt is:',
     );
+  });
+
+  it('preserves non-transient static prefix ahead of evicted turns and excludes it from invocation counts', async () => {
+    const plugin = new ContextFilterPlugin({numInvocationsToKeep: 1});
+    const staticPart = {inlineData: {data: 'c3RhdGlj', mimeType: 'image/png'}};
+
+    const countRequest = createLlmRequest([]);
+    const staticA = appendInstructions(countRequest, {
+      role: 'user',
+      parts: [staticPart],
+    });
+    countRequest.contents = [
+      createTextContent('model', 'modelPrelude'),
+      createTextContent('user', 'onlyUserTurn'),
+    ];
+    addInstructionsToUserContent(countRequest, staticA);
+    await plugin.beforeModelCallback({
+      callbackContext: createCallbackContext(),
+      llmRequest: countRequest,
+    });
+    expect(isTransientUserContent(countRequest, staticA[0])).toBe(false);
+    expect(countRequest.contents).toHaveLength(3);
+    expect(countRequest.contents[0]).toBe(staticA[0]);
+
+    const evictRequest = createLlmRequest([]);
+    const staticB = appendInstructions(evictRequest, {
+      role: 'user',
+      parts: [staticPart],
+    });
+    evictRequest.contents = [
+      createTextContent('user', 'oldPrompt'),
+      createTextContent('model', 'oldAnswer'),
+      createTextContent('user', 'latestPrompt'),
+    ];
+    addInstructionsToUserContent(evictRequest, staticB);
+    await plugin.beforeModelCallback({
+      callbackContext: createCallbackContext(),
+      llmRequest: evictRequest,
+    });
+    expect(isTransientUserContent(evictRequest, staticB[0])).toBe(false);
+    expect(evictRequest.contents).toHaveLength(2);
+    expect(evictRequest.contents[0]).toBe(staticB[0]);
+    expect(extractTexts(evictRequest.contents.slice(1))).toEqual([
+      'latestPrompt',
+    ]);
   });
 });

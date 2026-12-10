@@ -5,7 +5,9 @@
  */
 
 import type {Event, Session} from '@google/adk';
+import {FILE_HEADERS_ONLY, formatPatch, structuredPatch} from 'diff';
 import {isDeepStrictEqual} from 'node:util';
+import {isPlainObject, setOwnProperty} from '../integration/recordings_yaml.js';
 
 /**
  * Result of comparing actual and recorded conformance artifacts.
@@ -40,39 +42,23 @@ const EXCLUDED_PART_KEYS = new Set(['thoughtSignature']);
 const EXCLUDED_SESSION_KEYS = new Set(['id', 'lastUpdateTime', 'events']);
 
 const DIFF_CONTEXT_LINES = 3;
-const MAX_LCS_CELLS = 4_000_000;
 
-interface DiffOp {
-  type: 'equal' | 'delete' | 'insert';
-  line: string;
-  aLine: number;
-  bLine: number;
-}
-
-interface HunkRange {
-  start: number;
-  end: number;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return false;
+function projectPlainRecord(
+  value: Record<string, unknown>,
+  excludedKeys?: ReadonlySet<string>,
+): Record<string, unknown> {
+  const projected: Record<string, unknown> = {};
+  for (const key of Object.keys(value).sort()) {
+    if (excludedKeys?.has(key)) {
+      continue;
+    }
+    const entryValue = value[key];
+    if (entryValue === undefined || entryValue === null) {
+      continue;
+    }
+    setOwnProperty(projected, key, projectPlainValue(entryValue));
   }
-  const proto = Object.getPrototypeOf(value);
-  return proto === null || proto === Object.prototype;
-}
-
-function setOwnProperty(
-  target: Record<string, unknown>,
-  key: string,
-  value: unknown,
-): void {
-  Object.defineProperty(target, key, {
-    value,
-    writable: true,
-    enumerable: true,
-    configurable: true,
-  });
+  return projected;
 }
 
 function projectPlainValue(
@@ -85,19 +71,7 @@ function projectPlainValue(
   if (!isPlainObject(value)) {
     return value;
   }
-  const projected: Record<string, unknown> = {};
-  const keys = Object.keys(value).sort();
-  for (const key of keys) {
-    if (!Object.hasOwn(value, key) || excludedKeys?.has(key)) {
-      continue;
-    }
-    const entryValue = value[key];
-    if (entryValue === undefined || entryValue === null) {
-      continue;
-    }
-    setOwnProperty(projected, key, projectPlainValue(entryValue));
-  }
-  return projected;
+  return projectPlainRecord(value, excludedKeys);
 }
 
 function projectStateRecord(
@@ -106,10 +80,7 @@ function projectStateRecord(
   if (!isPlainObject(value)) {
     return undefined;
   }
-  return projectPlainValue(value, EXCLUDED_CONFIG_STATE_KEYS) as Record<
-    string,
-    unknown
-  >;
+  return projectPlainRecord(value, EXCLUDED_CONFIG_STATE_KEYS);
 }
 
 function projectPart(part: unknown): unknown {
@@ -117,9 +88,8 @@ function projectPart(part: unknown): unknown {
     return projectPlainValue(part);
   }
   const projected: Record<string, unknown> = {};
-  const keys = Object.keys(part).sort();
-  for (const key of keys) {
-    if (!Object.hasOwn(part, key) || EXCLUDED_PART_KEYS.has(key)) {
+  for (const key of Object.keys(part).sort()) {
+    if (EXCLUDED_PART_KEYS.has(key)) {
       continue;
     }
     const entryValue = part[key];
@@ -144,11 +114,7 @@ function projectContent(content: unknown): unknown {
     return projectPlainValue(content);
   }
   const projected: Record<string, unknown> = {};
-  const keys = Object.keys(content).sort();
-  for (const key of keys) {
-    if (!Object.hasOwn(content, key)) {
-      continue;
-    }
+  for (const key of Object.keys(content).sort()) {
     const entryValue = content[key];
     if (entryValue === undefined || entryValue === null) {
       continue;
@@ -167,22 +133,27 @@ function projectContent(content: unknown): unknown {
 }
 
 function projectActions(actions: unknown): Record<string, unknown> {
-  const source = isPlainObject(actions) ? actions : {};
+  if (!isPlainObject(actions)) {
+    return {};
+  }
   const projected: Record<string, unknown> = {};
-  const keys = new Set([...Object.keys(source), 'artifactDelta', 'stateDelta']);
-  for (const key of [...keys].sort()) {
+  for (const key of Object.keys(actions).sort()) {
     if (EXCLUDED_ACTION_KEYS.has(key)) {
       continue;
     }
-    const entryValue = Object.hasOwn(source, key) ? source[key] : undefined;
+    const entryValue = actions[key];
     if (key === 'stateDelta') {
-      setOwnProperty(projected, key, projectStateRecord(entryValue) ?? {});
+      const projectedState = projectStateRecord(entryValue);
+      if (projectedState && Object.keys(projectedState).length > 0) {
+        setOwnProperty(projected, key, projectedState);
+      }
     } else if (key === 'artifactDelta') {
-      setOwnProperty(
-        projected,
-        key,
-        isPlainObject(entryValue) ? projectPlainValue(entryValue) : {},
-      );
+      if (isPlainObject(entryValue)) {
+        const projectedArtifacts = projectPlainRecord(entryValue);
+        if (Object.keys(projectedArtifacts).length > 0) {
+          setOwnProperty(projected, key, projectedArtifacts);
+        }
+      }
     } else if (entryValue !== undefined && entryValue !== null) {
       setOwnProperty(projected, key, projectPlainValue(entryValue));
     }
@@ -191,16 +162,20 @@ function projectActions(actions: unknown): Record<string, unknown> {
 }
 
 function projectEvent(event: unknown): Record<string, unknown> {
-  const source = isPlainObject(event) ? event : {};
+  if (!isPlainObject(event)) {
+    return {};
+  }
   const projected: Record<string, unknown> = {};
-  const keys = new Set([...Object.keys(source), 'actions']);
-  for (const key of [...keys].sort()) {
+  for (const key of Object.keys(event).sort()) {
     if (EXCLUDED_EVENT_KEYS.has(key)) {
       continue;
     }
-    const entryValue = Object.hasOwn(source, key) ? source[key] : undefined;
+    const entryValue = event[key];
     if (key === 'actions') {
-      setOwnProperty(projected, key, projectActions(entryValue));
+      const projectedActions = projectActions(entryValue);
+      if (Object.keys(projectedActions).length > 0) {
+        setOwnProperty(projected, key, projectedActions);
+      }
     } else if (key === 'content') {
       if (entryValue !== undefined && entryValue !== null) {
         setOwnProperty(projected, key, projectContent(entryValue));
@@ -241,204 +216,24 @@ function generateMismatchMessage(
   );
 }
 
-function computeDiffOps(
-  recordedLines: readonly string[],
-  actualLines: readonly string[],
-): DiffOp[] {
-  let prefixLen = 0;
-  while (
-    prefixLen < recordedLines.length &&
-    prefixLen < actualLines.length &&
-    recordedLines[prefixLen] === actualLines[prefixLen]
-  ) {
-    prefixLen++;
-  }
-
-  let suffixLen = 0;
-  while (
-    suffixLen < recordedLines.length - prefixLen &&
-    suffixLen < actualLines.length - prefixLen &&
-    recordedLines[recordedLines.length - 1 - suffixLen] ===
-      actualLines[actualLines.length - 1 - suffixLen]
-  ) {
-    suffixLen++;
-  }
-
-  const aMid = recordedLines.slice(prefixLen, recordedLines.length - suffixLen);
-  const bMid = actualLines.slice(prefixLen, actualLines.length - suffixLen);
-
-  const ops: DiffOp[] = [];
-  for (let i = 0; i < prefixLen; i++) {
-    ops.push({
-      type: 'equal',
-      line: recordedLines[i],
-      aLine: i + 1,
-      bLine: i + 1,
-    });
-  }
-
-  const m = aMid.length;
-  const n = bMid.length;
-  if (m * n <= MAX_LCS_CELLS) {
-    const stride = n + 1;
-    const dp = new Int32Array((m + 1) * stride);
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        if (aMid[i] === bMid[j]) {
-          dp[i * stride + j] = 1 + dp[(i + 1) * stride + (j + 1)];
-        } else {
-          const down = dp[(i + 1) * stride + j];
-          const right = dp[i * stride + (j + 1)];
-          dp[i * stride + j] = down >= right ? down : right;
-        }
-      }
-    }
-
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (aMid[i] === bMid[j]) {
-        ops.push({
-          type: 'equal',
-          line: aMid[i],
-          aLine: prefixLen + i + 1,
-          bLine: prefixLen + j + 1,
-        });
-        i++;
-        j++;
-      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
-        ops.push({
-          type: 'delete',
-          line: aMid[i],
-          aLine: prefixLen + i + 1,
-          bLine: prefixLen + j + 1,
-        });
-        i++;
-      } else {
-        ops.push({
-          type: 'insert',
-          line: bMid[j],
-          aLine: prefixLen + i + 1,
-          bLine: prefixLen + j + 1,
-        });
-        j++;
-      }
-    }
-    while (i < m) {
-      ops.push({
-        type: 'delete',
-        line: aMid[i],
-        aLine: prefixLen + i + 1,
-        bLine: prefixLen + j + 1,
-      });
-      i++;
-    }
-    while (j < n) {
-      ops.push({
-        type: 'insert',
-        line: bMid[j],
-        aLine: prefixLen + i + 1,
-        bLine: prefixLen + j + 1,
-      });
-      j++;
-    }
-  } else {
-    for (let i = 0; i < m; i++) {
-      ops.push({
-        type: 'delete',
-        line: aMid[i],
-        aLine: prefixLen + i + 1,
-        bLine: prefixLen + 1,
-      });
-    }
-    for (let j = 0; j < n; j++) {
-      ops.push({
-        type: 'insert',
-        line: bMid[j],
-        aLine: prefixLen + m + 1,
-        bLine: prefixLen + j + 1,
-      });
-    }
-  }
-
-  const aSuffixStart = recordedLines.length - suffixLen;
-  const bSuffixStart = actualLines.length - suffixLen;
-  for (let i = 0; i < suffixLen; i++) {
-    ops.push({
-      type: 'equal',
-      line: recordedLines[aSuffixStart + i],
-      aLine: aSuffixStart + i + 1,
-      bLine: bSuffixStart + i + 1,
-    });
-  }
-
-  return ops;
-}
-
-function formatRangeUnified(start: number, count: number): string {
-  if (count === 1) {
-    return String(start);
-  }
-  return `${count === 0 ? start - 1 : start},${count}`;
-}
-
 function formatUnifiedDiff(
   context: string,
   recordedJson: string,
   actualJson: string,
 ): string | undefined {
-  const recordedLines = recordedJson.split('\n');
-  const actualLines = actualJson.split('\n');
-  const ops = computeDiffOps(recordedLines, actualLines);
-
-  const changeRanges: HunkRange[] = [];
-  for (let idx = 0; idx < ops.length; idx++) {
-    if (ops[idx].type === 'equal') {
-      continue;
-    }
-    const start = Math.max(0, idx - DIFF_CONTEXT_LINES);
-    const end = Math.min(ops.length, idx + DIFF_CONTEXT_LINES + 1);
-    const previous = changeRanges[changeRanges.length - 1];
-    if (previous && start <= previous.end) {
-      previous.end = Math.max(previous.end, end);
-    } else {
-      changeRanges.push({start, end});
-    }
-  }
-
-  if (changeRanges.length === 0) {
+  const patch = structuredPatch(
+    `recorded ${context}`,
+    `actual ${context}`,
+    `${recordedJson}\n`,
+    `${actualJson}\n`,
+    undefined,
+    undefined,
+    {context: DIFF_CONTEXT_LINES},
+  );
+  if (patch.hunks.length === 0) {
     return undefined;
   }
-
-  const outputLines: string[] = [
-    `--- recorded ${context}`,
-    `+++ actual ${context}`,
-  ];
-
-  for (const range of changeRanges) {
-    const slice = ops.slice(range.start, range.end);
-    const first = slice[0];
-    let aCount = 0;
-    let bCount = 0;
-    for (const op of slice) {
-      if (op.type === 'equal' || op.type === 'delete') {
-        aCount++;
-      }
-      if (op.type === 'equal' || op.type === 'insert') {
-        bCount++;
-      }
-    }
-    outputLines.push(
-      `@@ -${formatRangeUnified(first.aLine, aCount)} +${formatRangeUnified(first.bLine, bCount)} @@`,
-    );
-    for (const op of slice) {
-      const prefix =
-        op.type === 'delete' ? '-' : op.type === 'insert' ? '+' : ' ';
-      outputLines.push(`${prefix}${op.line}`);
-    }
-  }
-
-  return outputLines.join('\n');
+  return formatPatch(patch, FILE_HEADERS_ONLY).trimEnd();
 }
 
 function generateDiffMessage(

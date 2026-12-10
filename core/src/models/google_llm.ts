@@ -18,6 +18,7 @@ import {
   HttpRetryOptions,
   LiveServerMessage,
   type Part,
+  type PartUnion,
   Tool,
   type ToolListUnion,
   type ToolUnion,
@@ -27,9 +28,13 @@ import {adaptComputerUseTool} from '../tools/computer_use/computer_use_toolset.j
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {AsyncQueue} from '../utils/async_queue.js';
 import {mergeTrackingHeaders} from '../utils/client_labels.js';
-import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
+import {
+  base64Encode,
+  isBrowser,
+  isEnterpriseModeEnabled,
+} from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
-import {logger} from '../utils/logger.js';
+import {isLevelEnabled, logger, LogLevel} from '../utils/logger.js';
 import {GCP_DOMAIN_PREFIX_PATTERN} from '../utils/resource_name_validation.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
@@ -42,7 +47,7 @@ import {
 import {GeminiContextCacheManager} from './gemini_context_cache_manager.js';
 import {GeminiLlmConnection} from './gemini_llm_connection.js';
 import {generateContentViaInteractions} from './interactions_utils.js';
-import {LlmRequest} from './llm_request.js';
+import {isContentObject, LlmRequest} from './llm_request.js';
 import {createLlmResponse, LlmResponse} from './llm_response.js';
 
 const VERTEX_PROJECT_PATTERN = `(?:${GCP_DOMAIN_PREFIX_PATTERN}:)?[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\\.[a-zA-Z0-9_-]+)*`;
@@ -164,6 +169,8 @@ export class Gemini extends BaseLlm {
    */
   static override readonly supportedModels: Array<string | RegExp> = [
     /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+    // Gemma 4 works natively with Gemini without prompt-based workarounds.
+    /^gemma-4[a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)*$/,
     // model optimizer pattern
     /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // fine-tuned vertex endpoint pattern
@@ -277,7 +284,9 @@ export class Gemini extends BaseLlm {
       }
 
       try {
-        logger.debug(buildRequestLog(requestToSend));
+        if (isLevelEnabled(LogLevel.DEBUG)) {
+          logger.debug(buildRequestLog(requestToSend));
+        }
       } catch (error: unknown) {
         try {
           logger.debug(`Failed to build request log: ${formatError(error)}`);
@@ -615,7 +624,19 @@ export function geminiInitParams({
 
 const CONFIG_LOG_ERROR = '<error building config log>';
 
-function isCallableTool(tool: ToolUnion): tool is CallableTool {
+/**
+ * Options configuring {@link sanitizeForJson}.
+ *
+ * @internal
+ */
+export interface SanitizeForJsonOptions {
+  /** Serialization target: `'log'` (default) or `'functionResponse'`. */
+  readonly mode?: 'log' | 'functionResponse';
+  /** When `true`, rethrows property getter errors instead of replacing them with `'[Unreadable]'`. */
+  readonly rethrowGetterErrors?: boolean;
+}
+
+function isCallableTool(tool: unknown): tool is CallableTool {
   return (
     typeof tool === 'object' &&
     tool !== null &&
@@ -624,10 +645,23 @@ function isCallableTool(tool: ToolUnion): tool is CallableTool {
   );
 }
 
-function sanitizeForLog(
+function toUint8Array(value: unknown): Uint8Array | undefined {
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
+  return undefined;
+}
+
+function sanitizeForJsonWithAncestors(
   value: unknown,
   ancestors: Set<object>,
-  rethrowGetterErrors = false,
+  options: SanitizeForJsonOptions,
 ): unknown {
   if (value === null || value === undefined) {
     return value;
@@ -651,20 +685,26 @@ function sanitizeForLog(
   if (value instanceof RegExp) {
     return value.toString();
   }
+  const isFunctionResponse = options.mode === 'functionResponse';
   if (value instanceof Error) {
-    return value.message || value.name;
+    return isFunctionResponse
+      ? formatError(value)
+      : value.message || value.name;
   }
-  if (typeof AbortSignal !== 'undefined' && value instanceof AbortSignal) {
-    return '[AbortSignal]';
-  }
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-    return '[Binary]';
+  const binary = toUint8Array(value);
+  if (binary !== undefined) {
+    return isFunctionResponse ? base64Encode(binary) : '[Binary]';
   }
   if (typeof value !== 'object') {
     return String(value);
   }
-  if (isCallableTool(value as ToolUnion)) {
-    return '[CallableTool]';
+  if (!isFunctionResponse) {
+    if (typeof AbortSignal !== 'undefined' && value instanceof AbortSignal) {
+      return '[AbortSignal]';
+    }
+    if (isCallableTool(value)) {
+      return '[CallableTool]';
+    }
   }
   if (ancestors.has(value)) {
     return '[Circular]';
@@ -676,19 +716,43 @@ function sanitizeForLog(
       return value.map((item) =>
         item === undefined
           ? null
-          : sanitizeForLog(item, ancestors, rethrowGetterErrors),
+          : sanitizeForJsonWithAncestors(item, ancestors, options),
       );
     }
     if (value instanceof Set) {
       return Array.from(value, (item) =>
-        sanitizeForLog(item, ancestors, rethrowGetterErrors),
+        item === undefined
+          ? null
+          : sanitizeForJsonWithAncestors(item, ancestors, options),
       );
     }
     if (value instanceof Map) {
+      if (isFunctionResponse) {
+        return Object.fromEntries(
+          Array.from(value.entries())
+            .filter(([, v]) => v !== undefined)
+            .map(([k, v]): [string, unknown] => [
+              String(k),
+              sanitizeForJsonWithAncestors(v, ancestors, options),
+            ]),
+        );
+      }
       return Array.from(value.entries(), ([k, v]) => [
-        sanitizeForLog(k, ancestors, rethrowGetterErrors),
-        sanitizeForLog(v, ancestors, rethrowGetterErrors),
+        sanitizeForJsonWithAncestors(k, ancestors, options),
+        sanitizeForJsonWithAncestors(v, ancestors, options),
       ]);
+    }
+
+    if (isFunctionResponse) {
+      const toJson: unknown = Reflect.get(value, 'toJSON');
+      if (typeof toJson === 'function') {
+        const jsonValue: unknown = Reflect.apply(toJson, value, []);
+        if (jsonValue !== value) {
+          return jsonValue === undefined
+            ? null
+            : sanitizeForJsonWithAncestors(jsonValue, ancestors, options);
+        }
+      }
     }
 
     const keys = Object.keys(value);
@@ -703,7 +767,7 @@ function sanitizeForLog(
       try {
         propValue = Reflect.get(value, key);
       } catch (err: unknown) {
-        if (rethrowGetterErrors) {
+        if (options.rethrowGetterErrors) {
           throw err;
         }
         propValue = '[Unreadable]';
@@ -712,7 +776,7 @@ function sanitizeForLog(
         continue;
       }
       Object.defineProperty(sanitized, key, {
-        value: sanitizeForLog(propValue, ancestors, rethrowGetterErrors),
+        value: sanitizeForJsonWithAncestors(propValue, ancestors, options),
         writable: true,
         enumerable: true,
         configurable: true,
@@ -724,11 +788,22 @@ function sanitizeForLog(
   }
 }
 
+/**
+ * Recursively converts an arbitrary runtime value into a cycle-safe,
+ * JSON-friendly representation.
+ *
+ * @internal
+ */
+export function sanitizeForJson(
+  value: unknown,
+  options: SanitizeForJsonOptions = {},
+): unknown {
+  return sanitizeForJsonWithAncestors(value, new Set<object>(), options);
+}
+
 function safeLogStringify(value: unknown): string {
   try {
-    return (
-      JSON.stringify(sanitizeForLog(value, new Set<object>(), false)) ?? ''
-    );
+    return JSON.stringify(sanitizeForJson(value)) ?? '';
   } catch {
     return String(value);
   }
@@ -790,7 +865,12 @@ function buildFunctionDeclarationLog(funcDecl: FunctionDeclaration): string {
 }
 
 function redactPartForLog(part: Part): Part {
-  if (!part || typeof part !== 'object' || !part.inlineData) {
+  if (
+    !part ||
+    typeof part !== 'object' ||
+    !part.inlineData ||
+    typeof part.inlineData !== 'object'
+  ) {
     return part;
   }
   const {data: _data, ...inlineDataWithoutBytes} = part.inlineData;
@@ -798,6 +878,10 @@ function redactPartForLog(part: Part): Part {
     ...part,
     inlineData: inlineDataWithoutBytes,
   };
+}
+
+function redactPartUnionForLog(part: PartUnion): PartUnion {
+  return typeof part === 'string' ? part : redactPartForLog(part);
 }
 
 function buildContentLog(content: Content): string {
@@ -823,7 +907,23 @@ function buildSystemInstructionLog(
   if (typeof systemInstruction === 'string') {
     return systemInstruction;
   }
-  return safeLogStringify(systemInstruction);
+  try {
+    if (Array.isArray(systemInstruction)) {
+      return safeLogStringify(systemInstruction.map(redactPartUnionForLog));
+    }
+    if (isContentObject(systemInstruction)) {
+      const redactedContent: Content = Array.isArray(systemInstruction.parts)
+        ? {
+            ...systemInstruction,
+            parts: systemInstruction.parts.map(redactPartForLog),
+          }
+        : systemInstruction;
+      return safeLogStringify(redactedContent);
+    }
+    return safeLogStringify(redactPartForLog(systemInstruction));
+  } catch {
+    return '<error building system instruction log>';
+  }
 }
 
 function stripFunctionDeclarationsFromTool(tool: ToolUnion): unknown {
@@ -889,7 +989,7 @@ function buildConfigLog(
       }
     }
 
-    const sanitized = sanitizeForLog(configToLog, new Set<object>(), true);
+    const sanitized = sanitizeForJson(configToLog, {rethrowGetterErrors: true});
     return JSON.stringify(sanitized) ?? '{}';
   } catch {
     return CONFIG_LOG_ERROR;
@@ -901,6 +1001,8 @@ function buildConfigLog(
  *
  * Excludes `httpOptions`, `abortSignal`, and inline binary payloads so request
  * credentials and raw file bytes are never written to logs.
+ *
+ * @internal
  */
 export function buildRequestLog(req: LlmRequest): string {
   let config: GenerateContentConfig | undefined;

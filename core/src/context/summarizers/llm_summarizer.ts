@@ -12,7 +12,26 @@ import {
 import {Event, stringifyContent} from '../../events/event.js';
 import {BaseLlm} from '../../models/base_llm.js';
 import {LlmRequest} from '../../models/llm_request.js';
+import {
+  getCompactionEndTimestamp,
+  getCompactionStartTimestamp,
+  isEventCompaction,
+} from '../compaction_utils.js';
 import {BaseSummarizer} from './base_summarizer.js';
+
+function extractEventTextForSummary(event: Event): string {
+  const compaction = event.actions?.compaction;
+  if (isEventCompaction(compaction)) {
+    return (compaction.compactedContent.parts ?? [])
+      .filter((part) => !part.thought && typeof part.text === 'string')
+      .map((part) => part.text ?? '')
+      .join('');
+  }
+  return (
+    stringifyContent(event) ||
+    (isCompactedEvent(event) ? event.compactedContent : '')
+  );
+}
 
 /** Options for constructing an {@link LlmSummarizer}. */
 export interface LlmSummarizerOptions {
@@ -62,18 +81,15 @@ export class LlmSummarizer implements BaseSummarizer {
 
     const firstEvent = events[0];
     const lastEvent = events[events.length - 1];
-    const startTime = isCompactedEvent(firstEvent)
-      ? firstEvent.startTime
-      : firstEvent.timestamp;
-    const endTime = isCompactedEvent(lastEvent)
-      ? lastEvent.endTime
-      : lastEvent.timestamp;
+    const startTime =
+      getCompactionStartTimestamp(firstEvent) ?? firstEvent.timestamp;
+    const endTime = getCompactionEndTimestamp(lastEvent) ?? lastEvent.timestamp;
 
     // Format the events to be digestible by an LLM
     let formattedEvents = '';
     for (let i = 0; i < events.length; i++) {
       formattedEvents += `[Event ${i + 1} - Author: ${events[i].author}]\n`;
-      formattedEvents += `${stringifyContent(events[i])}\n\n`;
+      formattedEvents += `${extractEventTextForSummary(events[i])}\n\n`;
     }
 
     const fullPrompt = `${this.prompt}\n\n${formattedEvents}`;

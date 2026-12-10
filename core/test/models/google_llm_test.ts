@@ -7,25 +7,27 @@
 import {
   ComputerUseTool,
   Context,
+  createCacheMetadata,
+  createContextCacheConfig,
+  createSession,
   Gemini,
   GeminiContextCacheManager,
+  geminiInitParams,
   GeminiParams,
   GoogleLLMVariant,
   InputValidationError,
   InvocationContext,
-  LLMRegistry,
   LlmAgent,
+  LLMRegistry,
   LlmRequest,
   LlmResponse,
   PluginManager,
-  createCacheMetadata,
-  createContextCacheConfig,
-  createSession,
-  geminiInitParams,
   version,
 } from '@google/adk';
 import {
   type CallableTool,
+  type Content,
+  type ContentUnion,
   Environment,
   FinishReason,
   FunctionCallingConfigMode,
@@ -39,8 +41,19 @@ import {
 } from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {generateCacheFingerprint} from '../../src/models/gemini_context_cache_manager.js';
-import {buildRequestLog} from '../../src/models/google_llm.js';
-import {logger} from '../../src/utils/logger.js';
+import {
+  buildRequestLog,
+  sanitizeForJson,
+  type SanitizeForJsonOptions,
+} from '../../src/models/google_llm.js';
+import {
+  getLogger,
+  type Logger,
+  logger,
+  LogLevel,
+  setLogger,
+  setLogLevel,
+} from '../../src/utils/logger.js';
 import {GeminiStreamingResponseAggregator} from '../../src/utils/streaming_utils.js';
 
 vi.mock('@google/genai', async (importOriginal) => {
@@ -2297,6 +2310,33 @@ describe('GoogleLlm', () => {
         expect(() => LLMRegistry.resolve(model)).toThrow();
       }
     });
+
+    it('matches gemma-4 models and rejects gemma-3 and malformed gemma-4 names', () => {
+      for (const model of [
+        'gemma-4',
+        'gemma-4-31b-it',
+        'gemma-4n-e4b-it',
+        'gemma-4.1-it',
+      ]) {
+        expect(matchesSupportedModel(model)).toBe(true);
+        expect(LLMRegistry.resolve(model)).toBe(Gemini);
+      }
+
+      expect(matchesSupportedModel('gemma-3-27b-it')).toBe(false);
+      expect(LLMRegistry.resolve('gemma-3-27b-it')).not.toBe(Gemini);
+
+      for (const invalidGemma4 of [
+        'gemma-4/evil',
+        'gemma-4..1',
+        'gemma-4.',
+        'gemma-4?q=1',
+        'gemma-4#frag',
+        'gemma-4:generateContent',
+      ]) {
+        expect(matchesSupportedModel(invalidGemma4)).toBe(false);
+        expect(() => LLMRegistry.resolve(invalidGemma4)).toThrow();
+      }
+    });
   });
 });
 
@@ -3144,7 +3184,15 @@ describe('Gemini context caching integration', () => {
 });
 
 describe('buildRequestLog', () => {
+  let savedLogger: Logger;
+
+  beforeEach(() => {
+    savedLogger = getLogger();
+  });
+
   afterEach(() => {
+    setLogger(savedLogger);
+    setLogLevel(LogLevel.INFO);
     vi.restoreAllMocks();
   });
 
@@ -3409,6 +3457,7 @@ describe('buildRequestLog', () => {
       toolsDict: {},
     };
 
+    setLogLevel(LogLevel.DEBUG);
     for await (const _ of gemini.generateContentAsync(request, false)) {
       // consume response
     }
@@ -3487,7 +3536,7 @@ describe('buildRequestLog', () => {
   });
 
   it('does not fail Gemini.generateContentAsync when debug logging throws', async () => {
-    vi.spyOn(logger, 'debug').mockImplementation(() => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {
       throw new Error('debug logger unavailable');
     });
     const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
@@ -3501,6 +3550,7 @@ describe('buildRequestLog', () => {
     });
 
     const responses: LlmResponse[] = [];
+    setLogLevel(LogLevel.DEBUG);
     for await (const response of gemini.generateContentAsync(
       {
         model: 'gemini-2.5-flash',
@@ -3513,7 +3563,268 @@ describe('buildRequestLog', () => {
       responses.push(response);
     }
 
+    expect(debugSpy).toHaveBeenCalledTimes(2);
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.stringContaining('LLM Request:'),
+    );
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'Failed to build request log: debug logger unavailable',
+      ),
+    );
     expect(responses).toHaveLength(1);
     expect(responses[0]?.content?.parts?.[0]?.text).toBe('ok');
+  });
+
+  const inlineSystemData = {
+    data: 'secret-system-inline-bytes',
+    mimeType: 'image/png',
+    displayName: 'system-diagram.png',
+  };
+
+  it.each<{label: string; systemInstruction: ContentUnion}>([
+    {
+      label: 'Content',
+      systemInstruction: {
+        role: 'system',
+        parts: [{text: 'Follow diagram.'}, {inlineData: inlineSystemData}],
+      },
+    },
+    {label: 'single Part', systemInstruction: {inlineData: inlineSystemData}},
+    {
+      label: 'PartUnion array',
+      systemInstruction: ['Follow diagram.', {inlineData: inlineSystemData}],
+    },
+  ])(
+    'redacts inlineData.data in buildSystemInstructionLog for $label systemInstruction',
+    ({systemInstruction}) => {
+      const logOutput = buildRequestLog({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {systemInstruction},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+
+      const sysSection = logOutput
+        .split('System Instruction:')[1]
+        ?.split('---')[0];
+      expect(sysSection).toContain('"mimeType":"image/png"');
+      expect(sysSection).toContain('"displayName":"system-diagram.png"');
+      expect(sysSection).not.toContain('secret-system-inline-bytes');
+      expect(inlineSystemData.data).toBe('secret-system-inline-bytes');
+    },
+  );
+
+  it.each<{label: string; systemInstruction: ContentUnion}>([
+    {
+      label: 'Content.parts',
+      systemInstruction: Object.defineProperty<Content>(
+        {role: 'system'},
+        'parts',
+        {
+          enumerable: true,
+          get() {
+            throw new Error('parts getter failed');
+          },
+        },
+      ),
+    },
+    {
+      label: 'Part.inlineData',
+      systemInstruction: [
+        Object.defineProperty<Part>({}, 'inlineData', {
+          enumerable: true,
+          get() {
+            throw new Error('inlineData getter failed');
+          },
+        }),
+      ],
+    },
+  ])(
+    'returns <error building system instruction log> when $label getter throws',
+    ({systemInstruction}) => {
+      const logOutput = buildRequestLog({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {systemInstruction},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+      expect(logOutput).toContain('<error building system instruction log>');
+    },
+  );
+
+  function createMockGeminiWithSchemaProbe() {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+    });
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+    const schemaGetterSpy = vi.fn(() => ({type: 'object'}));
+    const config: NonNullable<LlmRequest['config']> = {};
+    Object.defineProperty(config, 'responseJsonSchema', {
+      enumerable: true,
+      get: schemaGetterSpy,
+    });
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config,
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    return {gemini, request, schemaGetterSpy};
+  }
+
+  const customLoggerWithoutIsLevelEnabled: Logger = {
+    setLogLevel: () => {},
+    log: () => {},
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  };
+
+  it.each([
+    {
+      label: 'LogLevel.INFO',
+      configure: () => setLogLevel(LogLevel.INFO),
+      expectedCalls: 0,
+    },
+    {
+      label: 'setLogger(null)',
+      configure: () => setLogger(null),
+      expectedCalls: 0,
+    },
+    {
+      label: 'custom logger without isLevelEnabled',
+      configure: () => setLogger(customLoggerWithoutIsLevelEnabled),
+      expectedCalls: 1,
+    },
+  ])(
+    'gates buildRequestLog and logger.debug ($label)',
+    async ({configure, expectedCalls}) => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const {gemini, request, schemaGetterSpy} =
+        createMockGeminiWithSchemaProbe();
+
+      configure();
+      for await (const _ of gemini.generateContentAsync(request, false)) {
+        // consume response
+      }
+
+      expect(debugSpy).toHaveBeenCalledTimes(expectedCalls);
+      expect(schemaGetterSpy).toHaveBeenCalledTimes(expectedCalls);
+    },
+  );
+});
+
+describe('sanitizeForJson', () => {
+  const paddedBuffer = new Uint8Array([0, 1, 2, 3]).buffer;
+
+  it.each<{
+    name: string;
+    input: () => unknown;
+    options?: SanitizeForJsonOptions;
+    expected: unknown;
+  }>([
+    {
+      name: 'masks binary views as [Binary] in log mode',
+      input: () => new Int16Array(paddedBuffer, 2, 1),
+      expected: '[Binary]',
+    },
+    {
+      name: 'base64-encodes sliced ArrayBufferView honoring byteOffset in functionResponse mode',
+      input: () => new Int16Array(paddedBuffer, 2, 1),
+      options: {mode: 'functionResponse'},
+      expected: 'AgM=',
+    },
+    {
+      name: 'falls back to error name for empty-message Error in log mode',
+      input: () => new Error(''),
+      expected: 'Error',
+    },
+    {
+      name: 'formats Error via formatError in functionResponse mode',
+      input: () => new Error(''),
+      options: {mode: 'functionResponse'},
+      expected: 'Unknown error',
+    },
+    {
+      name: 'formats AbortSignal and CallableTool placeholders in log mode',
+      input: () => ({
+        signal: new AbortController().signal,
+        tool: {tool: async () => ({}), callTool: async () => []},
+      }),
+      expected: {signal: '[AbortSignal]', tool: '[CallableTool]'},
+    },
+    {
+      name: 'serializes Map as entry tuples in log mode',
+      input: () => new Map([['a', 1]]),
+      expected: [['a', 1]],
+    },
+    {
+      name: 'ignores toJSON in log mode',
+      input: () =>
+        new (class {
+          raw = 'kept';
+          toJSON() {
+            return {ignored: true};
+          }
+        })(),
+      expected: {raw: 'kept'},
+    },
+    {
+      name: 'maps undefined toJSON return value to null in functionResponse mode',
+      input: () => ({toJSON: () => undefined}),
+      options: {mode: 'functionResponse'},
+      expected: null,
+    },
+    {
+      name: 'falls through when toJSON returns this in functionResponse mode',
+      input: () =>
+        new (class {
+          kept = 'value';
+          toJSON() {
+            return this;
+          }
+        })(),
+      options: {mode: 'functionResponse'},
+      expected: {kept: 'value'},
+    },
+  ])('$name', ({input, options, expected}) => {
+    expect(sanitizeForJson(input(), options)).toEqual(expected);
+  });
+
+  it('replaces throwing getters by default, rethrows when configured, and propagates throwing toJSON in functionResponse mode', () => {
+    const throwingObj: Record<string, unknown> = {ok: 1};
+    Object.defineProperty(throwingObj, 'bad', {
+      enumerable: true,
+      get() {
+        throw new Error('getter boom');
+      },
+    });
+    const throwingToJson = Object.defineProperty({}, 'toJSON', {
+      get() {
+        throw new Error('toJSON boom');
+      },
+    });
+
+    expect(sanitizeForJson(throwingObj)).toEqual({ok: 1, bad: '[Unreadable]'});
+    expect(() =>
+      sanitizeForJson(throwingObj, {rethrowGetterErrors: true}),
+    ).toThrow('getter boom');
+    expect(sanitizeForJson(throwingToJson)).toEqual({});
+    expect(() =>
+      sanitizeForJson(throwingToJson, {mode: 'functionResponse'}),
+    ).toThrow('toJSON boom');
   });
 });

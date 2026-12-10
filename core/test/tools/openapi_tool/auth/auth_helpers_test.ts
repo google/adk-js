@@ -10,12 +10,18 @@ import {
   AuthCredential,
   AuthCredentialTypes,
   AuthScheme,
+  Context,
+  createSession,
+  CredentialManager,
   credentialToParam,
   InputValidationError,
   INTERNAL_AUTH_PREFIX,
+  InvocationContext,
+  LlmAgent,
   OpenIdConfig,
   openidRecordToSchemeCredential,
   openidUrlToSchemeCredential,
+  PluginManager,
   recordToAuthScheme,
   ServiceAccount,
   serviceAccountRecordToSchemeCredential,
@@ -42,6 +48,16 @@ const BEARER_JWT_SCHEME = {
   type: 'http',
   scheme: 'bearer',
   bearerFormat: 'JWT',
+};
+
+const SERVICE_ACCOUNT_CLIENT_CREDENTIALS_SCHEME = {
+  type: 'oauth2',
+  flows: {
+    clientCredentials: {
+      tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+      scopes: {},
+    },
+  },
 };
 
 const OPENID_CREDENTIAL_RECORD = {
@@ -142,7 +158,7 @@ describe('auth helpers', () => {
     expect(credential).toBeUndefined();
   });
 
-  it('builds a bearer scheme and service-account credential from a key record', () => {
+  it('builds an OAuth2 client-credentials scheme and service-account credential from a key record', () => {
     const config = {
       type: 'service_account',
       project_id: 'project_id',
@@ -162,7 +178,7 @@ describe('auth helpers', () => {
       SCOPES,
     );
 
-    expect(scheme).toEqual(BEARER_JWT_SCHEME);
+    expect(scheme).toEqual(SERVICE_ACCOUNT_CLIENT_CREDENTIALS_SCHEME);
     expect(credential.authType).toBe(AuthCredentialTypes.SERVICE_ACCOUNT);
     expect(credential.serviceAccount?.scopes).toEqual(SCOPES);
     expect(credential.serviceAccount?.serviceAccountCredential?.projectId).toBe(
@@ -170,7 +186,7 @@ describe('auth helpers', () => {
     );
   });
 
-  it('builds a bearer scheme and service-account credential from a ServiceAccount object', () => {
+  it('builds an OAuth2 client-credentials scheme and service-account credential from a ServiceAccount object', () => {
     const config: ServiceAccount = {
       serviceAccountCredential: {
         type: 'service_account',
@@ -190,9 +206,53 @@ describe('auth helpers', () => {
 
     const [scheme, credential] = serviceAccountSchemeCredential(config);
 
-    expect(scheme).toEqual(BEARER_JWT_SCHEME);
+    expect(scheme).toEqual(SERVICE_ACCOUNT_CLIENT_CREDENTIALS_SCHEME);
     expect(credential.authType).toBe(AuthCredentialTypes.SERVICE_ACCOUNT);
     expect(credential.serviceAccount).toEqual(config);
+  });
+
+  it('produces a scheme that CredentialManager treats as a client-credentials flow for service accounts', async () => {
+    const [authScheme, rawAuthCredential] = serviceAccountSchemeCredential({
+      useDefaultCredential: true,
+      scopes: SCOPES,
+    });
+    const exchangedBearer: AuthCredential = {
+      authType: AuthCredentialTypes.HTTP,
+      http: {scheme: 'bearer', credentials: {token: 'sa-access-token'}},
+    };
+    const exchanger = {
+      exchange: vi.fn().mockResolvedValue({
+        credential: exchangedBearer,
+        wasExchanged: true,
+      }),
+    };
+    const manager = new CredentialManager({
+      credentialKey: 'sa-scheme-cred',
+      authScheme,
+      rawAuthCredential,
+    });
+    manager.registerCredentialExchanger(
+      AuthCredentialTypes.SERVICE_ACCOUNT,
+      exchanger,
+    );
+    const context = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-sa-1',
+        agent: new LlmAgent({name: 'testAgent'}),
+        session: createSession({
+          id: 'session-1',
+          appName: 'test-app',
+          userId: 'user-1',
+        }),
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId: 'fc-sa-1',
+    });
+
+    const result = await manager.getAuthCredential(context);
+
+    expect(result).toEqual(exchangedBearer);
+    expect(exchanger.exchange).toHaveBeenCalledTimes(1);
   });
 
   it('builds an OpenID Connect scheme and credential from config and credential records', () => {

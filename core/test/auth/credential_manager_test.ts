@@ -6,28 +6,43 @@
 
 import type {LookupAddress, LookupAllOptions} from 'node:dns';
 
+import {GoogleAuth, OAuth2Client} from 'google-auth-library';
+
 import {
   AuthConfig,
   AuthCredential,
+  AuthCredentialMissingError,
   AuthCredentialTypes,
   AuthScheme,
+  AuthSchemeType,
   type AuthorizationServerMetadata,
+  type BaseAuthProvider,
   BaseCredentialExchanger,
   BaseCredentialRefresher,
   BaseCredentialService,
   Context,
   CredentialExchangeError,
   CredentialManager,
+  CredentialRefresherError,
   ExchangeResult,
   type ExtendedOAuth2,
   InMemoryCredentialService,
   InvocationContext,
+  OAuth2CredentialRefresher,
   OAuth2DiscoveryManager,
   type OpenIdConnectWithConfig,
+  ServiceAccountCredentialExchanger,
   createSession,
   tempInternalStateKey,
 } from '@google/adk';
+import {logger} from '@google/adk/utils/logger.js';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {registerDefaultServiceAccountExchanger} from '../../src/auth/credential_manager.js';
+import {
+  TEST_RSA_PRIVATE_KEY,
+  createServiceAccountCredentialFixture,
+  stubJsonTokenFetch,
+} from './service_account_test_utils.js';
 
 const {lookupMock} = vi.hoisted(() => ({
   lookupMock:
@@ -97,26 +112,7 @@ function createOAuth2Credential(
 }
 
 function createServiceAccountCredential(): AuthCredential {
-  return {
-    authType: AuthCredentialTypes.SERVICE_ACCOUNT,
-    serviceAccount: {
-      serviceAccountCredential: {
-        type: 'service_account',
-        projectId: 'example-project',
-        privateKeyId: 'key-id-1',
-        privateKey: 'placeholder-private-key',
-        clientEmail: 'service@example.com',
-        clientId: '123456789',
-        authUri: 'https://accounts.google.com/o/oauth2/auth',
-        tokenUri: 'https://oauth2.googleapis.com/token',
-        authProviderX509CertUrl: 'https://www.googleapis.com/oauth2/v1/certs',
-        clientX509CertUrl:
-          'https://www.googleapis.com/robot/v1/metadata/x509/service%40example.com',
-        universeDomain: 'googleapis.com',
-      },
-      scopes: ['https://www.googleapis.com/auth/cloud-platform'],
-    },
-  };
+  return createServiceAccountCredentialFixture();
 }
 
 function createToolContext(
@@ -717,20 +713,336 @@ describe('CredentialManager', () => {
     );
   });
 
-  it('returns the service account credential unchanged when no service account exchanger is registered', async () => {
-    const serviceAccountCredential = createServiceAccountCredential();
+  it('falls back to ServiceAccountCredentialExchanger by default without touching credentialService', async () => {
+    const fetchMock = stubJsonTokenFetch('default-sa-token');
     const authConfig: AuthConfig = {
-      credentialKey: 'sa_cred',
+      credentialKey: 'sa-cred-default',
       authScheme: CLIENT_CREDENTIALS_SCHEME,
-      rawAuthCredential: serviceAccountCredential,
+      rawAuthCredential: createServiceAccountCredentialFixture({
+        privateKey: TEST_RSA_PRIVATE_KEY,
+        tokenUri: 'https://sa-auth.example/token',
+      }),
     };
-    const manager = new CredentialManager(authConfig);
+    const credentialService = new InMemoryCredentialService();
+    const loadSpy = vi.spyOn(credentialService, 'loadCredential');
+    const saveSpy = vi.spyOn(credentialService, 'saveCredential');
 
-    const result = await manager.getAuthCredential(createToolContext());
+    const result = await new CredentialManager(authConfig).getAuthCredential(
+      createToolContext({credentialService}),
+    );
 
-    expect(result).toEqual(serviceAccountCredential);
-    expect(result).not.toBe(serviceAccountCredential);
+    expect(result).toEqual({
+      authType: AuthCredentialTypes.HTTP,
+      http: {scheme: 'bearer', credentials: {token: 'default-sa-token'}},
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(saveSpy).not.toHaveBeenCalled();
   });
+
+  it('uses the registered default ServiceAccountCredentialExchanger factory before falling back to dynamic import', async () => {
+    const stubBearer: AuthCredential = {
+      authType: AuthCredentialTypes.HTTP,
+      http: {
+        scheme: 'bearer',
+        credentials: {token: 'registered-factory-token'},
+      },
+    };
+    const stubExchanger = new FakeExchanger(async () => ({
+      credential: stubBearer,
+      wasExchanged: true,
+    }));
+    const factorySpy = vi.fn(() => stubExchanger);
+
+    try {
+      registerDefaultServiceAccountExchanger(factorySpy);
+      expect(
+        await new CredentialManager({
+          credentialKey: 'sa-cred-registered',
+          authScheme: CLIENT_CREDENTIALS_SCHEME,
+          rawAuthCredential: createServiceAccountCredential(),
+        }).getAuthCredential(createToolContext()),
+      ).toEqual(stubBearer);
+      expect(factorySpy).toHaveBeenCalledTimes(1);
+
+      // Clearing the factory exercises the unbundled dynamic import fallback.
+      registerDefaultServiceAccountExchanger(undefined);
+      const fetchMock = stubJsonTokenFetch('fallback-import-token');
+      const fallbackResult = await new CredentialManager({
+        credentialKey: 'sa-cred-fallback',
+        authScheme: CLIENT_CREDENTIALS_SCHEME,
+        rawAuthCredential: createServiceAccountCredentialFixture({
+          privateKey: TEST_RSA_PRIVATE_KEY,
+          tokenUri: 'https://sa-auth.example/token',
+        }),
+      }).getAuthCredential(createToolContext());
+
+      expect(fallbackResult?.http?.credentials.token).toBe(
+        'fallback-import-token',
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      registerDefaultServiceAccountExchanger(
+        () => new ServiceAccountCredentialExchanger(),
+      );
+    }
+  });
+
+  it.each([
+    {
+      label: 'default exchanger missing key',
+      rawAuthCredential: {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+        },
+      } satisfies AuthCredential,
+      error: undefined,
+    },
+    {
+      label: 'AuthCredentialMissingError',
+      rawAuthCredential: createServiceAccountCredential(),
+      error: new AuthCredentialMissingError('missing SA key'),
+    },
+    {
+      label: 'CredentialExchangeError',
+      rawAuthCredential: createServiceAccountCredential(),
+      error: new CredentialExchangeError('exchange failed'),
+    },
+  ])(
+    'propagates service account exchange failure ($label)',
+    async ({rawAuthCredential, error}) => {
+      const manager = new CredentialManager({
+        credentialKey: 'sa-cred-err',
+        authScheme: CLIENT_CREDENTIALS_SCHEME,
+        rawAuthCredential,
+      });
+      if (error) {
+        manager.registerCredentialExchanger(
+          AuthCredentialTypes.SERVICE_ACCOUNT,
+          new FakeExchanger(async () => {
+            throw error;
+          }),
+        );
+      }
+
+      const pending = manager.getAuthCredential(createToolContext());
+      if (error) {
+        await expect(pending).rejects.toThrow(error.message);
+      } else {
+        await expect(pending).rejects.toBeInstanceOf(
+          AuthCredentialMissingError,
+        );
+      }
+    },
+  );
+
+  it.each([
+    {
+      label: 'unexchanged result',
+      rawAuthCredential: createServiceAccountCredential(),
+      resultFor: (authCredential: AuthCredential): ExchangeResult => ({
+        credential: authCredential,
+        wasExchanged: false,
+      }),
+      expectedReason: 'credential was not exchanged',
+    },
+    {
+      label: 'unchanged SA result',
+      rawAuthCredential: createServiceAccountCredential(),
+      resultFor: (authCredential: AuthCredential): ExchangeResult => ({
+        credential: authCredential,
+        wasExchanged: true,
+      }),
+      expectedReason: 'exchanger returned key material',
+    },
+    {
+      label: 'HTTP result retaining privateKey',
+      rawAuthCredential: createServiceAccountCredential(),
+      resultFor: (authCredential: AuthCredential): ExchangeResult => ({
+        credential: {
+          ...authCredential,
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'sa-access-token'}},
+        },
+        wasExchanged: true,
+      }),
+      expectedReason: 'exchanger returned key material',
+    },
+    {
+      label: 'unconverted ADC result',
+      rawAuthCredential: {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          useDefaultCredential: true,
+          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+        },
+      } satisfies AuthCredential,
+      resultFor: (authCredential: AuthCredential): ExchangeResult => ({
+        credential: authCredential,
+        wasExchanged: true,
+      }),
+      expectedReason:
+        'exchanger returned an unconverted service account credential',
+    },
+    {
+      label: 'raw HTTP credential carrying serviceAccount privateKey',
+      rawAuthCredential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'fallback-token'}},
+        serviceAccount: createServiceAccountCredential().serviceAccount,
+      } satisfies AuthCredential,
+      resultFor: undefined,
+      expectedReason: 'credential was not exchanged',
+    },
+  ])(
+    'discards unsafe service account result ($label) with warning',
+    async ({rawAuthCredential, resultFor, expectedReason}) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const manager = new CredentialManager({
+        credentialKey: 'sa_unsafe',
+        authScheme: CLIENT_CREDENTIALS_SCHEME,
+        rawAuthCredential,
+      });
+      if (resultFor) {
+        manager.registerCredentialExchanger(
+          AuthCredentialTypes.SERVICE_ACCOUNT,
+          new FakeExchanger(async ({authCredential}) =>
+            resultFor(authCredential),
+          ),
+        );
+      }
+
+      expect(
+        await manager.getAuthCredential(createToolContext()),
+      ).toBeUndefined();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toContain(expectedReason);
+    },
+  );
+
+  it.each([
+    {
+      label: 'SERVICE_ACCOUNT from auth response',
+      untrustedAuthType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      source: 'authResponse' as const,
+      expectedWarning: 'from auth response',
+      hasDeveloperSa: false,
+    },
+    {
+      label: 'SERVICE_ACCOUNT from credential service',
+      untrustedAuthType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      source: 'credentialService' as const,
+      expectedWarning: 'from credential service',
+      hasDeveloperSa: false,
+    },
+    {
+      label: 'spoofed SERVICE_ACCOUNT auth response with developer SA config',
+      untrustedAuthType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      source: 'authResponse' as const,
+      expectedWarning: 'from auth response',
+      hasDeveloperSa: true,
+    },
+    {
+      label: 'non-SERVICE_ACCOUNT carrying serviceAccount from auth response',
+      untrustedAuthType: AuthCredentialTypes.HTTP,
+      source: 'authResponse' as const,
+      expectedWarning: 'from auth response',
+      hasDeveloperSa: false,
+    },
+    {
+      label:
+        'non-SERVICE_ACCOUNT carrying serviceAccount from credential service',
+      untrustedAuthType: AuthCredentialTypes.HTTP,
+      source: 'credentialService' as const,
+      expectedWarning: 'from credential service',
+      hasDeveloperSa: false,
+    },
+  ])(
+    'discards untrusted $label without exchanging it',
+    async ({untrustedAuthType, source, expectedWarning, hasDeveloperSa}) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const adcClient = new OAuth2Client();
+      adcClient.setCredentials({
+        access_token: 'host-adc-token',
+        expiry_date: Date.now() + 3_600_000,
+      });
+      const googleAuthSpy = vi
+        .spyOn(GoogleAuth.prototype, 'getClient')
+        .mockResolvedValue(adcClient);
+      const saExchangeSpy = vi.spyOn(
+        ServiceAccountCredentialExchanger.prototype,
+        'exchange',
+      );
+      const untrustedCredential: AuthCredential = {
+        authType: untrustedAuthType,
+        serviceAccount: {
+          useDefaultCredential: true,
+          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+        },
+      };
+      const developerSa = createServiceAccountCredential();
+      const exchangedBearer: AuthCredential = {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'developer-sa-token'}},
+      };
+      const authConfig: AuthConfig = hasDeveloperSa
+        ? {
+            credentialKey: 'sa_spoof_test',
+            authScheme: CLIENT_CREDENTIALS_SCHEME,
+            rawAuthCredential: developerSa,
+          }
+        : {credentialKey: 'http_untrusted_sa', authScheme: HTTP_BEARER_SCHEME};
+      const credentialService = new InMemoryCredentialService();
+      const context = createToolContext({
+        credentialService,
+        state:
+          source === 'authResponse'
+            ? {
+                [tempInternalStateKey(`auth_${authConfig.credentialKey}`)]:
+                  untrustedCredential,
+              }
+            : {},
+      });
+      if (source === 'credentialService') {
+        await credentialService.saveCredential(
+          {...authConfig, exchangedAuthCredential: untrustedCredential},
+          context,
+        );
+      }
+      const saveSpy = vi.spyOn(credentialService, 'saveCredential');
+      const manager = new CredentialManager(authConfig);
+      let fakeExchanger: FakeExchanger | undefined;
+      if (hasDeveloperSa) {
+        fakeExchanger = new FakeExchanger(async () => ({
+          credential: exchangedBearer,
+          wasExchanged: true,
+        }));
+        manager.registerCredentialExchanger(
+          AuthCredentialTypes.SERVICE_ACCOUNT,
+          fakeExchanger,
+        );
+      } else {
+        manager.registerCredentialExchanger(
+          untrustedAuthType,
+          new ServiceAccountCredentialExchanger(),
+        );
+      }
+
+      const result = await manager.getAuthCredential(context);
+
+      expect(result).toEqual(hasDeveloperSa ? exchangedBearer : undefined);
+      if (fakeExchanger) {
+        expect(fakeExchanger.calls).toHaveLength(1);
+        expect(fakeExchanger.calls[0].authCredential).toEqual(developerSa);
+      }
+      expect(saExchangeSpy).not.toHaveBeenCalled();
+      expect(googleAuthSpy).not.toHaveBeenCalled();
+      expect(saveSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toContain(expectedWarning);
+    },
+  );
 
   it('exchanges a service account credential via a registered exchanger and skips credentialService load and save', async () => {
     const serviceAccountCredential = createServiceAccountCredential();
@@ -1898,6 +2210,367 @@ describe('CredentialManager', () => {
       }
 
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('AuthProviderRegistry integration', () => {
+    it('resolves custom schemes registered via CredentialManager.registerAuthProvider and rejects unregistered custom schemes', async () => {
+      const unregisteredScheme = {
+        type: 'unregisteredCustomScheme',
+      } as unknown as AuthScheme;
+      await expect(
+        new CredentialManager({
+          credentialKey: 'unregistered-cred',
+          authScheme: unregisteredScheme,
+        }).getAuthCredential(createToolContext()),
+      ).rejects.toThrow(
+        "No auth provider registered for custom auth scheme 'unregisteredCustomScheme'",
+      );
+
+      const expectedCredential: AuthCredential = {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'provider-api-key',
+      };
+      const provider: BaseAuthProvider = {
+        getAuthCredential: vi.fn().mockResolvedValue(expectedCredential),
+      };
+      const customScheme = {
+        type: 'customProviderScheme',
+      } as unknown as AuthScheme;
+      const authConfig: AuthConfig = {
+        credentialKey: 'custom-cred',
+        authScheme: customScheme,
+      };
+      CredentialManager.registerAuthProvider('customProviderScheme', provider);
+
+      const context = createToolContext();
+      expect(
+        await new CredentialManager(authConfig).getAuthCredential(context),
+      ).toBe(expectedCredential);
+      expect(provider.getAuthCredential).toHaveBeenCalledWith(
+        authConfig,
+        context,
+      );
+
+      const rawSimple: AuthCredential = {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'simple-custom-key',
+      };
+      const simpleResult = await new CredentialManager({
+        credentialKey: 'custom-simple-api-key',
+        authScheme: {type: 'customSimpleRawScheme'} as unknown as AuthScheme,
+        rawAuthCredential: rawSimple,
+      }).getAuthCredential(createToolContext());
+      expect(simpleResult).toEqual(rawSimple);
+      expect(simpleResult).not.toBe(rawSimple);
+    });
+
+    it('tracks consent authUri per Context and delivers it via requestCredential without mutating shared authConfig', async () => {
+      const consentCredentialA = createOAuth2Credential({
+        authUri: 'https://auth.example.com/consent?state=user-a',
+      });
+      const consentCredentialB = createOAuth2Credential({
+        authUri: 'https://auth.example.com/consent?state=user-b',
+      });
+      CredentialManager.registerAuthProvider('customConsentScheme', {
+        getAuthCredential: vi.fn(async (_authConfig, toolContext) =>
+          (toolContext as Context).invocationContext.session.userId === 'user-a'
+            ? consentCredentialA
+            : consentCredentialB,
+        ),
+      });
+      const authConfig: AuthConfig = {
+        credentialKey: 'provider-oauth-cred',
+        authScheme: {type: 'customConsentScheme'} as unknown as AuthScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      };
+      const manager = new CredentialManager(authConfig);
+      const contextA = createToolContext({
+        userId: 'user-a',
+        functionCallId: 'call-a',
+      });
+      const contextB = createToolContext({
+        userId: 'user-b',
+        functionCallId: 'call-b',
+      });
+
+      expect(
+        await Promise.all([
+          manager.getAuthCredential(contextA),
+          manager.getAuthCredential(contextB),
+        ]),
+      ).toEqual([undefined, undefined]);
+      expect(authConfig.exchangedAuthCredential).toBeUndefined();
+
+      await Promise.all([
+        manager.requestCredential(contextA),
+        manager.requestCredential(contextB),
+      ]);
+
+      expect(
+        contextA.eventActions.requestedAuthConfigs['call-a']
+          ?.exchangedAuthCredential,
+      ).toEqual(consentCredentialA);
+      expect(
+        contextB.eventActions.requestedAuthConfigs['call-b']
+          ?.exchangedAuthCredential,
+      ).toEqual(consentCredentialB);
+    });
+
+    it('throws when a registered auth provider returns undefined', async () => {
+      CredentialManager.registerAuthProvider('customMissingCredScheme', {
+        getAuthCredential: vi.fn().mockResolvedValue(undefined),
+      });
+      const manager = new CredentialManager({
+        credentialKey: 'missing-provider-cred',
+        authScheme: {type: 'customMissingCredScheme'} as unknown as AuthScheme,
+      });
+
+      await expect(
+        manager.getAuthCredential(createToolContext()),
+      ).rejects.toThrow('AuthProvider did not return a credential.');
+    });
+
+    it.each(Object.values(AuthSchemeType))(
+      'rejects registering an auth provider for standard OpenAPI scheme %s',
+      (schemeType) => {
+        const provider: BaseAuthProvider = {
+          getAuthCredential: vi.fn(),
+        };
+
+        expect(() =>
+          CredentialManager.registerAuthProvider(schemeType, provider),
+        ).toThrow(
+          `Cannot register an auth provider for standard OpenAPI auth scheme '${schemeType}'.`,
+        );
+      },
+    );
+
+    it('ignores exact duplicate provider registration and warns without overwriting on scheme collision', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const firstCredential: AuthCredential = {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'first-provider-key',
+      };
+      const provider1: BaseAuthProvider = {
+        getAuthCredential: vi.fn().mockResolvedValue(firstCredential),
+      };
+      const provider2: BaseAuthProvider = {
+        getAuthCredential: vi.fn(),
+      };
+
+      CredentialManager.registerAuthProvider(
+        'customCollisionScheme',
+        provider1,
+      );
+      CredentialManager.registerAuthProvider(
+        'customCollisionScheme',
+        provider1,
+      );
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      CredentialManager.registerAuthProvider(
+        'customCollisionScheme',
+        provider2,
+      );
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /already registered for scheme 'customCollisionScheme'/,
+        ),
+      );
+
+      const result = await new CredentialManager({
+        credentialKey: 'collision-cred',
+        authScheme: {type: 'customCollisionScheme'} as unknown as AuthScheme,
+      }).getAuthCredential(createToolContext());
+
+      expect(result).toBe(firstCredential);
+      expect(provider2.getAuthCredential).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('refreshCredential status and error handling', () => {
+    async function setupExpiredCredential(
+      credentialKey: string,
+      authScheme: AuthScheme = AUTHORIZATION_CODE_SCHEME,
+      credential = createOAuth2Credential({
+        accessToken: 'stale-token',
+        refreshToken: 'refresh-token-1',
+        expiresAt: 1000,
+      }),
+    ) {
+      const authConfig: AuthConfig = {
+        credentialKey,
+        authScheme,
+        rawAuthCredential: createOAuth2Credential(),
+      };
+      const credentialService = new InMemoryCredentialService();
+      const context = createToolContext({credentialService});
+      await credentialService.saveCredential(
+        {...authConfig, exchangedAuthCredential: credential},
+        context,
+      );
+      const saveSpy = vi.spyOn(credentialService, 'saveCredential');
+      return {authConfig, context, expiredCredential: credential, saveSpy};
+    }
+
+    it.each([
+      {
+        label: 'OAuth2CredentialRefresher HTTP 500',
+        setupRefresher: () => {
+          vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValue(new Response('', {status: 500})),
+          );
+          return new OAuth2CredentialRefresher();
+        },
+        expectedErrors: 2,
+      },
+      {
+        label: 'equal clone returned',
+        setupRefresher: (expired: AuthCredential) =>
+          new FakeRefresher(true, structuredClone(expired)),
+        expectedErrors: 0,
+      },
+      {
+        label: 'CredentialRefresherError after partial mutation',
+        setupRefresher: (): BaseCredentialRefresher => ({
+          isRefreshNeeded: vi.fn().mockResolvedValue(true),
+          refresh: vi.fn(async (cred) => {
+            if (cred.oauth2) {
+              cred.oauth2.accessToken = 'partially-mutated';
+            }
+            throw new CredentialRefresherError('revoked');
+          }),
+        }),
+        expectedErrors: 1,
+      },
+    ])(
+      'returns original credential with wasRefreshed false on $label',
+      async ({setupRefresher, expectedErrors}) => {
+        const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+        const {authConfig, context, expiredCredential, saveSpy} =
+          await setupExpiredCredential('oauth2-refresh-noop');
+        const manager = new CredentialManager(authConfig);
+        manager.registerCredentialRefresher(
+          AuthCredentialTypes.OAUTH2,
+          setupRefresher(expiredCredential),
+        );
+
+        expect(await manager.getAuthCredential(context)).toEqual(
+          expiredCredential,
+        );
+        expect(saveSpy).not.toHaveBeenCalled();
+        expect(errorSpy).toHaveBeenCalledTimes(expectedErrors);
+      },
+    );
+
+    it('persists rotated tokens when a refresher mutates the credential in place', async () => {
+      const store = new Map<string, AuthCredential>();
+      const credentialService: BaseCredentialService = {
+        async loadCredential(authConfig: AuthConfig) {
+          const saved = store.get(authConfig.credentialKey);
+          return saved ? structuredClone(saved) : undefined;
+        },
+        async saveCredential(authConfig: AuthConfig) {
+          if (authConfig.exchangedAuthCredential) {
+            store.set(
+              authConfig.credentialKey,
+              structuredClone(authConfig.exchangedAuthCredential),
+            );
+          }
+        },
+      };
+      const authConfig: AuthConfig = {
+        credentialKey: 'oauth2-in-place-mutate',
+        authScheme: AUTHORIZATION_CODE_SCHEME,
+        rawAuthCredential: createOAuth2Credential(),
+      };
+      const context = createToolContext({credentialService});
+      await credentialService.saveCredential(
+        {
+          ...authConfig,
+          exchangedAuthCredential: createOAuth2Credential({
+            accessToken: 'stale-token',
+            refreshToken: 'initial-refresh-token',
+            expiresAt: 1000,
+          }),
+        },
+        context,
+      );
+      const saveSpy = vi.spyOn(credentialService, 'saveCredential');
+      const inPlaceRefresher: BaseCredentialRefresher = {
+        isRefreshNeeded: vi.fn(
+          async (cred: AuthCredential) =>
+            (cred.oauth2?.expiresAt ?? 0) <= Date.now(),
+        ),
+        refresh: vi.fn(async (cred: AuthCredential) => {
+          if (cred.oauth2) {
+            cred.oauth2.accessToken = 'rotated-access-token';
+            cred.oauth2.refreshToken = 'rotated-refresh-token';
+            cred.oauth2.expiresAt = Date.now() + 3_600_000;
+          }
+          return cred;
+        }),
+      };
+      const manager = new CredentialManager(authConfig);
+      manager.registerCredentialRefresher(
+        AuthCredentialTypes.OAUTH2,
+        inPlaceRefresher,
+      );
+
+      const first = await manager.getAuthCredential(context);
+      expect(first?.oauth2?.accessToken).toBe('rotated-access-token');
+      expect(first?.oauth2?.refreshToken).toBe('rotated-refresh-token');
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+
+      const second = await manager.getAuthCredential(context);
+      expect(second?.oauth2?.refreshToken).toBe('rotated-refresh-token');
+      expect(inPlaceRefresher.refresh).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates unexpected non-CredentialRefresherError failures from refresher', async () => {
+      const {authConfig, context} = await setupExpiredCredential(
+        'oauth2-refresh-unexpected',
+      );
+      const manager = new CredentialManager(authConfig);
+      manager.registerCredentialRefresher(AuthCredentialTypes.OAUTH2, {
+        isRefreshNeeded: vi.fn().mockResolvedValue(true),
+        refresh: vi.fn().mockRejectedValue(new Error('unexpected failure')),
+      });
+
+      await expect(manager.getAuthCredential(context)).rejects.toThrow(
+        'unexpected failure',
+      );
+    });
+
+    it('reports key material warning reason when client-credentials re-exchange returns service account keys', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const {authConfig, context, saveSpy} = await setupExpiredCredential(
+        'cc-reexchange-sa-leak',
+        CLIENT_CREDENTIALS_SCHEME,
+        createOAuth2Credential({accessToken: 'expired-token', expiresAt: 1000}),
+      );
+      const manager = new CredentialManager(authConfig);
+      manager.registerCredentialExchanger(
+        AuthCredentialTypes.OAUTH2,
+        new FakeExchanger(async ({authCredential}) =>
+          authCredential.oauth2?.accessToken
+            ? {credential: authCredential, wasExchanged: false}
+            : {
+                credential: createServiceAccountCredential(),
+                wasExchanged: true,
+              },
+        ),
+      );
+
+      expect(await manager.getAuthCredential(context)).toBeUndefined();
+      expect(saveSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toContain(
+        'exchanger returned key material',
+      );
     });
   });
 });

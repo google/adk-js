@@ -98,7 +98,6 @@ export function addInstructionsToUserContent(
     prefixState.staticPrefixEndIndex === undefined
   ) {
     llmRequest.contents.splice(0, 0, ...instructionContents);
-    markTransientUserContents(llmRequest, instructionContents);
     prefixState.staticPrefixEndIndex = instructionContents.length;
     return;
   }

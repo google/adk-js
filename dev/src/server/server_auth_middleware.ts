@@ -95,8 +95,9 @@ function hasUnsafePathTraversalSegment(reqPath: string): boolean {
  * Returns `true` when `req` is a public A2A agent-card discovery request
  * (`GET /a2a/:appName/.well-known/agent-card.json`) while A2A is enabled.
  *
- * Rejects non-`GET` methods, traversal or empty segments, and `rest`/`jsonrpc`
- * transport segments so RPC paths cannot piggyback on the card exemption.
+ * Rejects non-`GET` methods, traversal or empty segments, and trailing
+ * `rest`/`jsonrpc` transport segments so RPC paths cannot piggyback on the
+ * card exemption.
  */
 export function isPublicA2aAgentCardRequest(
   req: Pick<Request, 'method' | 'path'>,
@@ -129,7 +130,8 @@ export function isPublicA2aAgentCardRequest(
   }
 
   const segments = appSegmentPortion.split('/');
-  for (const segment of segments) {
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
     if (segment.length === 0 || segment === '.' || segment === '..') {
       return false;
     }
@@ -147,10 +149,7 @@ export function isPublicA2aAgentCardRequest(
       decoded.includes('/') ||
       decoded.includes('\\') ||
       decoded.includes('\0') ||
-      segment === 'rest' ||
-      segment === 'jsonrpc' ||
-      lowerDecoded === 'rest' ||
-      lowerDecoded === 'jsonrpc'
+      (index > 0 && (lowerDecoded === 'rest' || lowerDecoded === 'jsonrpc'))
     ) {
       return false;
     }
@@ -188,7 +187,7 @@ export function isPublicServerRoute(
     return true;
   }
 
-  if (!options.serveDebugUI && req.method === 'GET' && req.path === '/') {
+  if ((req.method === 'GET' || req.method === 'HEAD') && req.path === '/') {
     return true;
   }
 

@@ -9,6 +9,7 @@ import {
   BaseTool,
   Context,
   InvocationContext,
+  type LlmAgent,
   LlmRequest,
   LlmResponse,
   logger,
@@ -175,6 +176,53 @@ export class RecordingsPlugin extends BasePlugin {
       `Created pending LLM recording for agent ${callbackContext.agentName}: model=${llmRequest.model ?? ''}, contents=${llmRequest.contents.length}`,
     );
     return undefined;
+  }
+
+  /**
+   * Refreshes the pending LLM request snapshot immediately before
+   * `BaseLlm.generateContentAsync` so downstream `beforeModelCallback` edits
+   * are captured while model-internal request mutations are excluded.
+   *
+   * @internal
+   */
+  override async beforeModelCall({
+    invocationContext,
+    agent,
+    llmRequest,
+  }: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    const ctx = new Context({invocationContext});
+    const config = parseRecordingSessionConfig(
+      ctx.state.get(RECORDINGS_CONFIG_KEY),
+    );
+    if (!config) {
+      return;
+    }
+
+    const state = this.requireInvocationState(invocationContext.invocationId);
+    const requestSnapshot = snapshotLlmRequest(llmRequest);
+    const existingPending = state.pendingLlmRecordings.get(agent.name);
+    if (
+      existingPending?.llmRecording &&
+      (existingPending.llmRecording.llmResponses?.length ?? 0) === 0
+    ) {
+      existingPending.llmRecording.llmRequest = requestSnapshot;
+      return;
+    }
+
+    const pendingRecording: Recording = {
+      userMessageIndex: state.userMessageIndex,
+      agentName: agent.name,
+      llmRecording: {
+        llmRequest: requestSnapshot,
+        llmResponses: [],
+      },
+    };
+    state.pendingLlmRecordings.set(agent.name, pendingRecording);
+    state.pendingRecordingsOrder.push(pendingRecording);
   }
 
   /** Appends each response chunk snapshot to the agent's pending LLM recording. */

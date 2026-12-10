@@ -377,29 +377,71 @@ describe('createGkeDeploymentManifest', () => {
     },
   );
 
-  it.each(['', '.', '..', 'proj with spaces', 'proj\nenv:'])(
-    'rejects invalid project %j',
-    (project) => {
-      expect(() =>
+  function expectInputValidationError(
+    fn: () => unknown,
+    pattern: RegExp,
+  ): void {
+    let caught: unknown;
+    try {
+      fn();
+    } catch (error: unknown) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(InputValidationError);
+    if (caught instanceof Error) {
+      expect(caught.message).toMatch(pattern);
+    }
+  }
+
+  it('rejects empty project with non-empty string InputValidationError', () => {
+    expectInputValidationError(
+      () =>
+        createGkeDeploymentManifest({
+          ...defaultManifestOptions,
+          project: '',
+        }),
+      /project must be a non-empty string/,
+    );
+  });
+
+  it.each([
+    '.',
+    '..',
+    'proj with spaces',
+    'proj\nenv:',
+    '--flag',
+    '-p',
+    'bad/proj',
+    'example.com:my-proj',
+  ])('rejects invalid project %j', (project) => {
+    expectInputValidationError(
+      () =>
         createGkeDeploymentManifest({
           ...defaultManifestOptions,
           project,
         }),
-      ).toThrow(/Invalid project/);
-    },
-  );
+      /Invalid project/,
+    );
+  });
 
-  it.each(['.', '..', 'us central1', 'us-east1\nenv:'])(
-    'rejects invalid region %j',
-    (region) => {
-      expect(() =>
+  it.each([
+    '.',
+    '..',
+    'us central1',
+    'us-east1\nenv:',
+    '--evil',
+    '-r',
+    'us.east1',
+  ])('rejects invalid region %j', (region) => {
+    expectInputValidationError(
+      () =>
         createGkeDeploymentManifest({
           ...defaultManifestOptions,
           region,
         }),
-      ).toThrow(/Invalid region/);
-    },
-  );
+      /Invalid region/,
+    );
+  });
 
   it.each(['', '>=1.0.0', '1.0.0;id', '1.0.0\nkind: Pod'])(
     'rejects invalid adkVersion %j',
@@ -1107,8 +1149,38 @@ describe('deployToGke', () => {
       expectedError: /Invalid project/,
     },
     {
+      label: 'flag-like project',
+      overrides: {project: '--project-flag'},
+      expectedError: /Invalid project/,
+    },
+    {
+      label: 'short-flag project',
+      overrides: {project: '-p'},
+      expectedError: /Invalid project/,
+    },
+    {
+      label: 'colon-scoped project',
+      overrides: {project: 'example.com:my-proj'},
+      expectedError: /Invalid project/,
+    },
+    {
       label: 'invalid region',
       overrides: {region: 'us-east1\nRUN id'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'flag-like region',
+      overrides: {region: '--region-flag'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'short-flag region',
+      overrides: {region: '-r'},
+      expectedError: /Invalid region/,
+    },
+    {
+      label: 'dotted region',
+      overrides: {region: 'us.east1'},
       expectedError: /Invalid region/,
     },
     {
@@ -1289,6 +1361,39 @@ describe('deployToGke', () => {
       expect(createTempDir).not.toHaveBeenCalled();
       expect(fs.mkdir).not.toHaveBeenCalled();
       expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    {label: 'flag-like', stdout: '--evil-flag\n'},
+    {label: 'colon-scoped', stdout: 'example.com:my-proj\n'},
+  ])(
+    'rejects $label gcloud config project before creating tempFolder or staging',
+    async ({stdout}) => {
+      spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+        const subArgs = getGcloudSubcommandArgs(args);
+        if (
+          subArgs[0] === 'config' &&
+          subArgs[1] === 'get-value' &&
+          subArgs[2] === 'project'
+        ) {
+          return createSpawnChild({stdout});
+        }
+        return createSpawnChild();
+      });
+
+      const rejection = deployToGke({
+        ...defaultDeployOptions,
+        project: undefined,
+        tempFolder: undefined,
+      });
+      await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+      await expect(rejection).rejects.toThrow(/Invalid project/);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(fs.mkdir).not.toHaveBeenCalled();
+      expect(spawnMock).toHaveBeenCalledTimes(1);
     },
   );
 

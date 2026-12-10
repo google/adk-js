@@ -7,11 +7,13 @@
 import {
   AuthConfig,
   AuthCredential,
+  AuthCredentialMissingError,
   AuthCredentialTypes,
   AuthScheme,
   AuthSchemeType,
   Context,
   createSession,
+  CredentialManager,
   InMemoryCredentialService,
   InvocationContext,
   isBaseAuthenticatedTool,
@@ -22,6 +24,7 @@ import {
   MCPToolOptions,
   McpToolOptions,
   PluginManager,
+  serviceAccountSchemeCredential,
   tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
@@ -31,6 +34,11 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the tool uses.
 import {logger} from '../../../src/utils/logger.js';
+import {
+  createServiceAccountConfigFixture,
+  stubJsonTokenFetch,
+  TEST_RSA_PRIVATE_KEY,
+} from '../../auth/service_account_test_utils.js';
 
 describe('MCPTool', () => {
   it('passes abort signal to callTool', async () => {
@@ -420,6 +428,7 @@ describe('MCPTool', () => {
     }
 
     afterEach(() => {
+      vi.unstubAllGlobals();
       vi.restoreAllMocks();
     });
 
@@ -726,9 +735,17 @@ describe('MCPTool', () => {
       expect(sessionManager.createSession).not.toHaveBeenCalled();
     });
 
-    it('warns and sends no header for a service account credential', async () => {
+    it('warns and sends no header when getAuthCredential returns a service account credential', async () => {
       const {sessionManager, mcpSessionManager} = createMocks();
       const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const unexchangedServiceAccountCredential: AuthCredential = {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {scopes: ['https://example.com/scope']},
+      };
+      vi.spyOn(
+        CredentialManager.prototype,
+        'getAuthCredential',
+      ).mockResolvedValueOnce(unexchangedServiceAccountCredential);
       const tool = new MCPTool({
         mcpTool: authTool,
         mcpSessionManager,
@@ -742,10 +759,7 @@ describe('MCPTool', () => {
               },
             },
           },
-          rawAuthCredential: {
-            authType: AuthCredentialTypes.SERVICE_ACCOUNT,
-            serviceAccount: {scopes: ['https://example.com/scope']},
-          },
+          rawAuthCredential: unexchangedServiceAccountCredential,
           credentialKey: 'mcp-service-account',
         },
       });
@@ -756,6 +770,54 @@ describe('MCPTool', () => {
       expect(warnSpy).toHaveBeenCalledWith(
         'Service account credentials should be exchanged before MCP session creation.',
       );
+    });
+
+    it('exchanges a service account credential via default ServiceAccountCredentialExchanger and sends a Bearer header', async () => {
+      const {sessionManager, mcpSessionManager} = createMocks();
+      const fetchMock = stubJsonTokenFetch('mcp-sa-token');
+      const [authScheme, rawAuthCredential] = serviceAccountSchemeCredential(
+        createServiceAccountConfigFixture({
+          privateKey: TEST_RSA_PRIVATE_KEY,
+          tokenUri: 'https://8.8.8.8/token',
+        }),
+      );
+      const tool = new MCPTool({
+        mcpTool: authTool,
+        mcpSessionManager,
+        authConfig: {
+          authScheme,
+          rawAuthCredential,
+          credentialKey: 'mcp-service-account-default',
+        },
+      });
+
+      await tool.runAsync({args: {}, toolContext: createToolContext()});
+
+      expect(sessionManager.createSession).toHaveBeenCalledWith({
+        Authorization: 'Bearer mcp-sa-token',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates AuthCredentialMissingError without opening an MCP session when default service account exchange fails', async () => {
+      const {sessionManager, mcpSessionManager} = createMocks();
+      const [authScheme, rawAuthCredential] = serviceAccountSchemeCredential(
+        createServiceAccountConfigFixture({tokenUri: 'https://8.8.8.8/token'}),
+      );
+      const tool = new MCPTool({
+        mcpTool: authTool,
+        mcpSessionManager,
+        authConfig: {
+          authScheme,
+          rawAuthCredential,
+          credentialKey: 'mcp-service-account-unexchanged',
+        },
+      });
+
+      await expect(
+        tool.runAsync({args: {}, toolContext: createToolContext()}),
+      ).rejects.toBeInstanceOf(AuthCredentialMissingError);
+      expect(sessionManager.createSession).not.toHaveBeenCalled();
     });
 
     describe('authScheme and authCredential options', () => {
@@ -920,6 +982,7 @@ describe('MCPTool', () => {
 
   describe('McpTool primary export and MCPTool alias', () => {
     afterEach(() => {
+      vi.unstubAllGlobals();
       vi.restoreAllMocks();
     });
 
@@ -990,6 +1053,7 @@ describe('MCPTool', () => {
 
   describe('rawMcpTool', () => {
     afterEach(() => {
+      vi.unstubAllGlobals();
       vi.restoreAllMocks();
     });
 

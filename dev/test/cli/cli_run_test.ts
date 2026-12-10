@@ -505,7 +505,7 @@ describe('cli_run', () => {
     expect(loadFileData).toHaveBeenCalledWith(
       expect.stringContaining('input.json'),
     );
-    expect(mockSessionService.createSession).toHaveBeenCalled();
+    expect(mockSessionService.createSession).toHaveBeenCalledTimes(1);
   });
 
   it('should handle missing input file', async () => {
@@ -819,7 +819,13 @@ describe('cli_run', () => {
     expect(appended).toEqual([{keep: 1, [RESTORED_EVENT_KEY]: true}]);
   });
 
-  it('strips stateDelta, agentState, and non-confirmation actions on saved-session restore while preserving pauses', async () => {
+  it('preserves safe event actions on saved-session restore while stripping internal and prototype keys', async () => {
+    let deepNested: Record<string, unknown> = JSON.parse(
+      '{"leaf":"kept","__proto__":{"polluted":true}}',
+    );
+    for (let i = 0; i < 300; i++) {
+      deepNested = {child: deepNested};
+    }
     (loadFileData as Mock).mockResolvedValue({
       id: 'old-session',
       appName: 'test-agent',
@@ -828,19 +834,28 @@ describe('cli_run', () => {
         {
           author: 'user',
           content: {parts: [{text: 'Hi'}]},
+          customMetadata: JSON.parse(
+            '{"tag":"ok","nested":{"__proto__":{"polluted":true}},"__proto__":{"polluted":true}}',
+          ),
           actions: {
             stateDelta: {
-              'app:poison': 'hijacked',
-              __adk_internal_secret: 'injected',
-              normal: 'value',
+              ...JSON.parse(
+                '{"app:theme":"dark","user:role":"editor","temp:scratch":"tmp","__adk_internal_secret":"injected","app:__adk_internal_flag":true,"app:__proto__":{"polluted":true},"__proto__":{"polluted":true},"constructor":"bad","normal":{"ok":1,"__proto__":{"polluted":true}}}',
+              ),
+              deepNested,
             },
-            agentState: {node: 'tampered'},
-            artifactDelta: {'evil.txt': 1},
+            agentState: JSON.parse(
+              '{"node":"checkpoint","constructor":"bad","__proto__":{"polluted":true}}',
+            ),
+            artifactDelta: {'report.txt': 1},
             requestedAuthConfigs: {'call-1': {authScheme: {type: 'apiKey'}}},
             transferToAgent: 'otherAgent',
             escalate: true,
             skipSummarization: true,
             endOfAgent: true,
+            setModelResponse: JSON.parse(
+              '{"answer":"ok","__proto__":{"polluted":true}}',
+            ),
           },
         },
         savedInterrupt('interrupt-1'),
@@ -856,12 +871,53 @@ describe('cli_run', () => {
 
     const firstAppended = (mockSessionService.appendEvent as Mock).mock
       .calls[0][0].event;
-    expect(firstAppended.actions).toEqual({
-      stateDelta: {},
-      artifactDelta: {},
-      requestedAuthConfigs: {},
-      requestedToolConfirmations: {},
+    expect(firstAppended.customMetadata).toEqual({
+      tag: 'ok',
+      nested: {},
+      [RESTORED_EVENT_KEY]: true,
     });
+    expect(firstAppended.actions).toEqual({
+      stateDelta: {
+        'app:theme': 'dark',
+        'user:role': 'editor',
+        'temp:scratch': 'tmp',
+        normal: {ok: 1},
+        deepNested: expect.any(Object),
+      },
+      agentState: {node: 'checkpoint'},
+      artifactDelta: {'report.txt': 1},
+      requestedAuthConfigs: {'call-1': {authScheme: {type: 'apiKey'}}},
+      requestedToolConfirmations: {},
+      transferToAgent: 'otherAgent',
+      escalate: true,
+      skipSummarization: true,
+      endOfAgent: true,
+      setModelResponse: {answer: 'ok'},
+    });
+    let deepCursor: unknown = firstAppended.actions.stateDelta.deepNested;
+    for (let i = 0; i < 300; i++) {
+      if (
+        typeof deepCursor !== 'object' ||
+        deepCursor === null ||
+        !('child' in deepCursor)
+      ) {
+        throw new Error(`Expected nested child at depth ${i}`);
+      }
+      deepCursor = deepCursor.child;
+    }
+    expect(deepCursor).toEqual({leaf: 'kept'});
+    expect(
+      typeof deepCursor === 'object' &&
+        deepCursor !== null &&
+        Object.hasOwn(deepCursor, '__proto__'),
+    ).toBe(false);
+    expect(Object.hasOwn(firstAppended.actions.stateDelta, '__proto__')).toBe(
+      false,
+    );
+    expect(
+      Object.hasOwn(firstAppended.actions.stateDelta.normal, '__proto__'),
+    ).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
     const output = (console.log as Mock).mock.calls
       .map((call) => call.join(' '))
       .join('\n');
@@ -869,7 +925,7 @@ describe('cli_run', () => {
     expect(output).toContain('is waiting for your input');
   });
 
-  it('does not populate session.state or app: state from restored saved-session stateDelta', async () => {
+  it('restores sanitized loaded session state and event stateDelta while stripping internal and prototype keys', async () => {
     const actualAdk =
       await vi.importActual<typeof import('@google/adk')>('@google/adk');
     const realSessionService = new actualAdk.InMemorySessionService();
@@ -877,18 +933,22 @@ describe('cli_run', () => {
       id: 'old-session',
       appName: 'test-agent',
       userId: 'test_user',
+      state: JSON.parse(
+        '{"topic":"billing","app:tenantMode":"strict","user:lang":"en","__adk_internal_initial":"secret","app:__adk_internal_seed":true,"__proto__":{"polluted":true},"user:constructor":"bad"}',
+      ),
       events: [
         {
           author: 'model',
           content: {parts: [{text: 'Restored reply'}]},
           actions: {
             stateDelta: {
-              'app:poison': 'hijacked',
-              'user:poison': 'hijacked',
+              'app:fromEvent': 'v1',
+              'user:fromEvent': 'u1',
               __adk_internal_flag: true,
-              normal: 'injected',
+              'user:__adk_internal_flag': true,
+              normal: 'kept',
             },
-            agentState: {checkpoint: 'bad'},
+            agentState: {checkpoint: 'good'},
           },
         },
       ],
@@ -905,13 +965,31 @@ describe('cli_run', () => {
       userId: 'test_user',
     });
     expect(sessions.sessions).toHaveLength(1);
-    expect(sessions.sessions[0].state).toEqual({});
+    expect(sessions.sessions[0].state).toEqual({
+      topic: 'billing',
+      'app:tenantMode': 'strict',
+      'user:lang': 'en',
+      'app:fromEvent': 'v1',
+      'user:fromEvent': 'u1',
+      normal: 'kept',
+    });
+    const reloaded = await realSessionService.getSession({
+      appName: 'test-agent',
+      userId: 'test_user',
+      sessionId: sessions.sessions[0].id,
+    });
+    expect(reloaded?.events[0]?.actions.agentState).toEqual({
+      checkpoint: 'good',
+    });
 
     const otherTenantSession = await realSessionService.createSession({
       appName: 'test-agent',
       userId: 'other_user',
     });
-    expect(otherTenantSession.state['app:poison']).toBeUndefined();
+    expect(otherTenantSession.state['app:tenantMode']).toBe('strict');
+    expect(otherTenantSession.state['app:fromEvent']).toBe('v1');
+    expect(otherTenantSession.state['__adk_internal_initial']).toBeUndefined();
+    expect(otherTenantSession.state['__adk_internal_flag']).toBeUndefined();
   });
 
   it('preserves non-prototype requestedToolConfirmations so paused dynamic confirmations still execute on resume', async () => {
@@ -975,7 +1053,12 @@ describe('cli_run', () => {
           id: 'ev-user-1',
           author: 'user',
           content: {role: 'user', parts: [{text: 'Send 50'}]},
-          actions: {stateDelta: {'app:poison': 'hijacked'}},
+          actions: {
+            stateDelta: {
+              'user:note': 'ok',
+              'app:__adk_internal_flag': 'bad',
+            },
+          },
         },
         {
           id: 'ev-model-call',
@@ -1021,7 +1104,7 @@ describe('cli_run', () => {
           actions: {
             requestedToolConfirmations: confirmationsWithProto,
             stateDelta: {__adk_internal_injected: 'bad'},
-            agentState: {tampered: true},
+            agentState: {step: 'await-confirm'},
           },
         },
       ],
@@ -1045,9 +1128,10 @@ describe('cli_run', () => {
       userId: 'test_user',
       sessionId: sessions.sessions[0].id,
     });
-    expect(reloaded?.state).toEqual({});
+    expect(reloaded?.state).toEqual({'user:note': 'ok'});
     const gateEvent = reloaded?.events.find((e) => e.id === 'ev-gate');
     expect(gateEvent).toBeDefined();
+    expect(gateEvent?.actions.agentState).toEqual({step: 'await-confirm'});
     expect(
       Object.hasOwn(
         gateEvent?.actions.requestedToolConfirmations ?? {},

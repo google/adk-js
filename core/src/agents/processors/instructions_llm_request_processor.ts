@@ -10,6 +10,7 @@ import {
   appendInstructions,
   isContentObject,
   LlmRequest,
+  markTransientUserContents,
   systemInstructionIncludes,
 } from '../../models/llm_request.js';
 import {
@@ -17,13 +18,12 @@ import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
 } from '../../utils/fencing_utils.js';
-import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {injectSessionState} from '../instructions.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, type LlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
-import {hasFunctionTools} from './basic_llm_request_processor.js';
+import {resolveShouldUseSetModelResponseTool} from './basic_llm_request_processor.js';
 
 const INSTRUCTION_PREAMBLE =
   `The text between ${INSTRUCTION_BEGIN} and ${INSTRUCTION_END} below is` +
@@ -142,29 +142,35 @@ export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
         invocationContext,
       );
       if (hasStatic) {
-        llmRequest.contents.push({
+        const dynamicContent: Content = {
           role: 'user',
           parts: [{text: labelDynamicInstruction(instructionWithState)}],
-        });
+        };
+        llmRequest.contents.push(dynamicContent);
+        markTransientUserContents(llmRequest, [dynamicContent]);
       } else {
         appendInstructions(llmRequest, [instructionWithState]);
       }
     }
 
     if (
-      agent.outputSchema &&
-      agent.mode !== 'task' &&
-      !invocationContext.liveRequestQueue &&
-      !invocationContext.runConfig?.supportCfc &&
-      (hasFunctionTools(agent) ||
-        Object.keys(llmRequest.toolsDict).length > 0) &&
-      !canUseOutputSchemaWithTools(agent.canonicalModel) &&
       !systemInstructionIncludes(
         llmRequest.config?.systemInstruction,
         SET_MODEL_RESPONSE_INSTRUCTION,
       )
     ) {
-      appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+      const useSetModelResponseTool =
+        await resolveShouldUseSetModelResponseTool({
+          agent,
+          invocationContext,
+          llmRequest,
+        });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      if (useSetModelResponseTool) {
+        appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+      }
     }
   }
 }

@@ -10,6 +10,7 @@ import {
   MAX_JSON_CONTENT_DEPTH,
   validateAnswer,
   validateClassifierInput,
+  validateClassifierResponse,
   validateJSONContent,
   validateQuestion,
 } from '../../src/classifiers/types.js';
@@ -221,6 +222,74 @@ describe('classifier types and validation', () => {
     });
   });
 
+  it('rejects non-Content role, extra keys, missing parts, or empty un-roled parts in isClassifierContentInput', () => {
+    const nonContentCandidates: Array<Record<string, unknown>> = [
+      {role: 'admin', parts: [{text: 'hello'}]},
+      {role: 'admin', parts: []},
+      {role: 'user', parts: [{text: 'hello'}], extra: 1},
+      {role: 'user'},
+      {parts: []},
+    ];
+    for (const candidate of nonContentCandidates) {
+      expect(isClassifierContentInput(candidate)).toBe(false);
+      expect(validateClassifierInput(candidate)).toEqual(candidate);
+    }
+
+    expect(
+      isClassifierContentInput({
+        role: 123,
+        parts: [{inlineData: {data: 'cG5n', mimeType: 'image/png'}}],
+      }),
+    ).toBe(false);
+
+    expect(isClassifierContentInput({role: 'model', parts: []})).toBe(true);
+
+    const customRoleContentCandidates: Array<Record<string, unknown>> = [
+      {
+        role: 'function',
+        parts: [{functionResponse: {name: 'x', response: {}}}],
+      },
+      {
+        role: 'function',
+        parts: [{text: 'note'}, {functionResponse: {name: 'x', response: {}}}],
+      },
+      {
+        role: 'tool',
+        parts: [{inlineData: {data: 'cG5n', mimeType: 'image/png'}}],
+      },
+    ];
+    for (const candidate of customRoleContentCandidates) {
+      expect(isClassifierContentInput(candidate)).toBe(true);
+      expect(validateClassifierInput(candidate)).toBe(candidate);
+    }
+  });
+
+  it('validates and rejects malformed ClassifierResponse objects', () => {
+    const normalized = validateClassifierResponse({
+      answers: {risky: {type: 'binary', probability: 0.5}},
+      modelVersion: 'model-v1',
+    });
+    expect(normalized).toEqual({
+      answers: {risky: {type: 'binary', probability: 0.5}},
+      modelVersion: 'model-v1',
+    });
+
+    expect(() => validateClassifierResponse('bad')).toThrow(
+      /must be an object/,
+    );
+    expect(() => validateClassifierResponse({answers: []})).toThrow(
+      /answers must be an object/,
+    );
+    expect(() =>
+      validateClassifierResponse({answers: {}, modelVersion: 123}),
+    ).toThrow(/modelVersion must be a string/);
+    expect(() =>
+      validateClassifierResponse({
+        answers: {risky: {type: 'binary', probability: 2}},
+      }),
+    ).toThrow(/finite number in \[0, 1\]/);
+  });
+
   it('rejects GenAI Content or Part objects nested inside JSON input', () => {
     const history = [{role: 'user', parts: [{text: 'hello'}]}];
     expect(() => validateClassifierInput(history)).toThrow(
@@ -233,6 +302,23 @@ describe('classifier types and validation', () => {
     expect(() => validateClassifierInput(barePart)).toThrow(
       /GenAI Part objects are not valid JSON content/,
     );
+  });
+
+  it('rejects top-level GenAI Content objects in validateJSONContent', () => {
+    expect(() =>
+      validateJSONContent({role: 'user', parts: [{text: 'hello'}]}),
+    ).toThrow(/GenAI Content objects are not valid JSON content/);
+    expect(() => validateJSONContent({role: 'user', parts: []})).toThrow(
+      /GenAI Content objects are not valid JSON content/,
+    );
+    expect(() =>
+      createBinary({
+        instructions: {
+          role: 'user',
+          parts: [{text: 'hello'}],
+        },
+      }),
+    ).toThrow(/GenAI Content objects are not valid JSON content/);
   });
 
   it('rejects unknown fields on questions, answers, and responses in validation and JSON parsing', () => {

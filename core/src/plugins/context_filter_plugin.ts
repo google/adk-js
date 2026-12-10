@@ -91,16 +91,22 @@ function isHumanUserContent(content: Content): boolean {
 }
 
 /**
- * Returns indices in `contents` that start a human user invocation, skipping
- * tool responses and framework-injected transient user contents.
+ * Returns indices in `contents` at or after `startIndex` that start a human
+ * user invocation, skipping tool responses and framework-injected transient
+ * user contents.
  */
-function getInvocationStartIndices(
-  contents: readonly Content[],
-  llmRequest: LlmRequest,
-): number[] {
+function getInvocationStartIndices({
+  contents,
+  llmRequest,
+  startIndex = 0,
+}: {
+  contents: readonly Content[];
+  llmRequest: LlmRequest;
+  startIndex?: number;
+}): number[] {
   const invocationStartIndices: number[] = [];
   let previousWasHumanUser = false;
-  for (let i = 0; i < contents.length; i++) {
+  for (let i = startIndex; i < contents.length; i++) {
     const content = contents[i];
     if (isTransientUserContent(llmRequest, content)) {
       continue;
@@ -125,12 +131,10 @@ function getLeadingStaticPrefixEnd(
   ) {
     return 0;
   }
-  const bound = Math.min(prefixState.staticPrefixEndIndex, contents.length);
-  let end = 0;
-  while (end < bound && isTransientUserContent(llmRequest, contents[end])) {
-    end += 1;
-  }
-  return end;
+  return Math.max(
+    0,
+    Math.min(prefixState.staticPrefixEndIndex, contents.length),
+  );
 }
 
 /**
@@ -189,18 +193,16 @@ export class ContextFilterPlugin extends BasePlugin {
         this.numInvocationsToKeep !== undefined &&
         this.numInvocationsToKeep > 0
       ) {
-        const invocationStartIndices = getInvocationStartIndices(
+        const staticPrefixEnd = getLeadingStaticPrefixEnd(contents, llmRequest);
+        const invocationStartIndices = getInvocationStartIndices({
           contents,
           llmRequest,
-        );
+          startIndex: staticPrefixEnd,
+        });
         if (
           invocationStartIndices.length >=
           this.numInvocationsToKeep + this.removeAmount
         ) {
-          const staticPrefixEnd = getLeadingStaticPrefixEnd(
-            contents,
-            llmRequest,
-          );
           let splitIndex =
             invocationStartIndices[
               invocationStartIndices.length - this.numInvocationsToKeep
