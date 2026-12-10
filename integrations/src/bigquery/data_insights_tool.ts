@@ -5,11 +5,11 @@
  */
 
 import {
-  assertSafeGcpProjectId,
   type Context,
   InputValidationError,
   isGoogleAuthClient,
 } from '@google/adk';
+import {assertSafeGcpProjectId} from '@google/adk/internal';
 import {z} from 'zod';
 
 import {

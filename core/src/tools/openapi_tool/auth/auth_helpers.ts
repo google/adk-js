@@ -458,7 +458,7 @@ export function openidRecordToSchemeCredential(
  * Fetches an OpenID Connect discovery document and pairs it with a client
  * secret.
  *
- * Validates `openidUrl` with {@link assertSafeOutboundUrl} (requiring HTTPS
+ * Validates `openidUrl` with `assertSafeOutboundUrl` (requiring HTTPS
  * and opting in to unresolved non-IP hostnames in non-Node browsers) and
  * blocks HTTP redirects before issuing the request.
  *

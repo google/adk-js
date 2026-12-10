@@ -237,6 +237,7 @@ export {
 export {RunSkillScriptTool} from './tools/skill/run_skill_script_tool.js';
 export {SkillToolset} from './tools/skill/skill_toolset.js';
 export type {JsonObject} from './utils/json_utils.js';
+export {validatePathSegment} from './utils/resource_name_validation.js';
 
 export * from './integrations/agent_registry/agent_registry.js';
 export {runWithAgentEngineContext} from './telemetry/export/agent_engine.js';
@@ -309,7 +310,4 @@ export {
   setupAdkLogger,
 } from './cli/utils/logs.js';
 export type {LogToTmpFolderOptions} from './cli/utils/logs.js';
-export {isStrictlyInside} from './cli/utils/path_validation.js';
 export * from './tools/mcp/index.js';
-export {assertSafeOutboundUrl} from './utils/resource_name_validation.js';
-export type {AssertSafeOutboundUrlOptions} from './utils/resource_name_validation.js';

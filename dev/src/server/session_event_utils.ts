@@ -5,7 +5,6 @@
  */
 
 import {
-  assertCallerAllowedStateKeys,
   type CacheMetadata,
   createCacheMetadata,
   createEvent,
@@ -19,6 +18,7 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from '@google/adk';
+import {assertCallerAllowedStateKeys} from '@google/adk/internal';
 import {Content, Part} from '@google/genai';
 
 export {assertCallerAllowedStateKeys};

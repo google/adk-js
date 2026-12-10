@@ -23,8 +23,8 @@
  * 5. `Context.saveCredential` and `Context.loadCredential` inside agent
  *    callbacks using `Runner` configured with `InMemoryCredentialService`.
  * 6. `LlmAgent` combining `outputSchema` with a `BaseToolset` configured with
- *    `toolNamePrefix` (`SetModelResponseTool` / `SET_MODEL_RESPONSE_TOOL_NAME`)
- *    and closing the runner via `runner.close()`.
+ *    `toolNamePrefix` (`set_model_response`) and closing the runner via
+ *    `runner.close()`.
  *
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver in `main()` to inspect the agent
@@ -63,7 +63,6 @@ import {
   LoopAgent,
   ParallelAgent,
   Runner,
-  SET_MODEL_RESPONSE_TOOL_NAME,
   SequentialAgent,
   createEvent,
   getFunctionResponses,
@@ -467,7 +466,7 @@ async function main(): Promise<void> {
             {
               functionCall: {
                 id: 'fc-structured-1',
-                name: SET_MODEL_RESPONSE_TOOL_NAME,
+                name: 'set_model_response',
                 args: {
                   city,
                   highlight,

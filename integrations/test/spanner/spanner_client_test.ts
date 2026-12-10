@@ -10,15 +10,7 @@ import {
   isGoogleAuthClient,
   logger,
 } from '@google/adk';
-import {
-  type GetSpannerClientOptions,
-  SPANNER_USER_AGENT,
-  SpannerClient,
-  type SpannerDatabaseTarget,
-  type SpannerQueryParameterType,
-  getSpannerClient,
-  isSpannerClient,
-} from '@google/adk-integrations';
+import {type SpannerQueryParameterType} from '@google/adk-integrations';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
@@ -26,7 +18,15 @@ import path from 'node:path';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import type {InternalGetSpannerClientOptions} from '../../src/spanner/client.js';
+import {
+  type GetSpannerClientOptions,
+  type InternalGetSpannerClientOptions,
+  SPANNER_USER_AGENT,
+  SpannerClient,
+  type SpannerDatabaseTarget,
+  getSpannerClient,
+  isSpannerClient,
+} from '../../src/spanner/client.js';
 
 vi.mock('@google-cloud/spanner', () => {
   throw new Error("Cannot find package '@google-cloud/spanner'");

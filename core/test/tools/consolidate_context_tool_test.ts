@@ -11,10 +11,10 @@ import {
   createSession,
   InvocationContext,
   PluginManager,
-  tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 
 const CONSOLIDATE_CONTEXT_KEY = tempInternalStateKey('consolidate_context');
 const CONSOLIDATE_CONTEXT_DETAIL_KEY = tempInternalStateKey(

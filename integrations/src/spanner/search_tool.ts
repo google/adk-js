@@ -649,7 +649,7 @@ export function parseOptionalStringOption(
  * Safely reads a positive integer option from a plain options object,
  * accepting safe integer numbers and base-10 integer strings for direct
  * callers (calls through `GoogleTool` validate against
- * {@link similaritySearchParameters}, which requires JSON integers).
+ * `similaritySearchParameters`, which requires JSON integers).
  *
  * @internal Not re-exported from the package barrel.
  */

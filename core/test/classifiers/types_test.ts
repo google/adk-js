@@ -4,16 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {describe, expect, it} from 'vitest';
-import {
-  isClassifierContentInput,
-  MAX_JSON_CONTENT_DEPTH,
-  validateAnswer,
-  validateClassifierInput,
-  validateClassifierResponse,
-  validateJSONContent,
-  validateQuestion,
-} from '../../src/classifiers/types.js';
 import {
   createBinary,
   createBinaryAnswer,
@@ -33,13 +23,23 @@ import {
   isRefusalAnswer,
   isScore,
   isScoreAnswer,
+} from '@google/adk/labs/classifiers';
+import {describe, expect, it} from 'vitest';
+import {
+  isClassifierContentInput,
+  MAX_JSON_CONTENT_DEPTH,
   parseAnswerJson,
   parseClassifierResponseJson,
   parseQuestionJson,
   serializeAnswer,
   serializeClassifierResponse,
   serializeQuestion,
-} from '../../src/index.js';
+  validateAnswer,
+  validateClassifierInput,
+  validateClassifierResponse,
+  validateJSONContent,
+  validateQuestion,
+} from '../../src/classifiers/types.js';
 
 describe('classifier types and validation', () => {
   it('requires at least two labels in a Choice question', () => {

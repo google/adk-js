@@ -23,9 +23,9 @@ import {
   createEventActions,
   createSession,
   isContextCacheRequestProcessor,
-  resolveCacheConfig,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {resolveCacheConfig} from '../../../src/models/prompt_cache.js';
 
 const TEST_CACHE_CONFIG = createContextCacheConfig({
   cacheIntervals: 10,

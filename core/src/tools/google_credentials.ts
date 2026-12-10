@@ -257,7 +257,7 @@ export function isGoogleOAuthRefreshError(
 }
 
 /**
- * Options for constructing {@link GoogleOAuthCredentialsImpl}.
+ * Options for constructing {@link GoogleOAuthCredentials} instances.
  */
 export interface GoogleOAuthCredentialsOptions {
   /** OAuth2 access token. */
@@ -596,9 +596,9 @@ export interface BaseGoogleCredentialsConfigOptions {
 
   /**
    * Session state key used to cache OAuth2 credentials. Must belong to ADK's
-   * internal state namespace (for example via {@link internalStateKey}) and
-   * must not use the `app:` scope prefix. Defaults to
-   * {@link GOOGLE_TOKEN_CACHE_KEY}.
+   * internal state namespace (`'__adk_internal_*'`, `'user:__adk_internal_*'`,
+   * or `'temp:__adk_internal_*'`) and must not use the `app:` scope prefix.
+   * Defaults to `'__adk_internal_google_token_cache'`.
    */
   tokenCacheKey?: string;
 }
@@ -693,7 +693,7 @@ export class BaseGoogleCredentialsConfig {
       }
       if (!isInternalStateKey(trimmed)) {
         throw new Error(
-          'tokenCacheKey must belong to ADK internal state (use internalStateKey()).',
+          "tokenCacheKey must belong to ADK internal state (prefix with '__adk_internal_', 'user:__adk_internal_', or 'temp:__adk_internal_').",
         );
       }
       resolvedTokenCacheKey = trimmed;
@@ -801,8 +801,7 @@ export class GoogleCredentialsManager {
   }
 
   /**
-   * Creates a {@link GoogleOAuthCredentialsImpl} instance from the given
-   * options.
+   * Creates a {@link GoogleOAuthCredentials} instance from the given options.
    */
   createOAuthCredentials(
     options: GoogleOAuthCredentialsOptions,

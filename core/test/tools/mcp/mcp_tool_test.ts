@@ -25,12 +25,12 @@ import {
   McpToolOptions,
   PluginManager,
   serviceAccountSchemeCredential,
-  tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {Tool} from '@modelcontextprotocol/sdk/types.js';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the tool uses.
 import {logger} from '../../../src/utils/logger.js';

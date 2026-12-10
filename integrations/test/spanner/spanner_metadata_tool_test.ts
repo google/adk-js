@@ -13,25 +13,29 @@ import {
   createSession,
 } from '@google/adk';
 import {
-  type GetSpannerClientOptions,
-  SpannerClient,
-  getSpannerClient,
   getTableSchema,
-  getTableSchemaParameters,
   listNamedSchemas,
-  listNamedSchemasParameters,
   listTableIndexColumns,
-  listTableIndexColumnsParameters,
   listTableIndexes,
-  listTableIndexesParameters,
   listTableNames,
-  listTableNamesParameters,
 } from '@google/adk-integrations';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  getTableSchemaParameters,
+  listNamedSchemasParameters,
+  listTableIndexColumnsParameters,
+  listTableIndexesParameters,
+  listTableNamesParameters,
+} from '../../src/spanner/metadata_tool.js';
 
-import type {InternalGetSpannerClientOptions} from '../../src/spanner/client.js';
+import {
+  type GetSpannerClientOptions,
+  type InternalGetSpannerClientOptions,
+  SpannerClient,
+  getSpannerClient,
+} from '../../src/spanner/client.js';
 
 const realWithDatabase = SpannerClient.prototype.withDatabase;
 

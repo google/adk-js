@@ -5,7 +5,6 @@
  */
 
 import {
-  Aclosing,
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
@@ -39,8 +38,6 @@ import {
   InMemorySessionService,
   InputValidationError,
   isApp,
-  isCallerAllowedStateKey,
-  isStrictlyInside,
   isUserAuthorizedForTarget,
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
@@ -56,7 +53,6 @@ import {
   NotFoundError,
   publicEvent,
   publicSession,
-  publicState,
   RunConfig,
   RunEvalRequest,
   type RunEvalResponse,
@@ -73,6 +69,12 @@ import {
   toA2aUserBuilder,
   validatePathSegment,
 } from '@google/adk';
+import {
+  Aclosing,
+  isCallerAllowedStateKey,
+  isStrictlyInside,
+  publicState,
+} from '@google/adk/internal';
 import {Content, type Modality} from '@google/genai';
 import {trace, TracerProvider} from '@opentelemetry/api';
 import {SimpleSpanProcessor} from '@opentelemetry/sdk-trace-base';

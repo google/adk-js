@@ -12,20 +12,21 @@ import {
   PluginManager,
   createSession,
 } from '@google/adk';
-import {
-  type GetSpannerClientOptions,
-  SpannerClient,
-  SpannerToolSettings,
-  executeSpannerSql,
-  executeSpannerSqlParameters,
-  getExecuteSpannerSqlDescription,
-  getSpannerClient,
-} from '@google/adk-integrations';
+import {SpannerToolSettings, executeSpannerSql} from '@google/adk-integrations';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  executeSpannerSqlParameters,
+  getExecuteSpannerSqlDescription,
+} from '../../src/spanner/query_tool.js';
 
-import type {InternalGetSpannerClientOptions} from '../../src/spanner/client.js';
+import {
+  type GetSpannerClientOptions,
+  type InternalGetSpannerClientOptions,
+  SpannerClient,
+  getSpannerClient,
+} from '../../src/spanner/client.js';
 
 const realWithDatabase = SpannerClient.prototype.withDatabase;
 

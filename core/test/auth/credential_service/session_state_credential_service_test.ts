@@ -15,11 +15,13 @@ import {
   State,
   createEvent,
   createEventActions,
-  internalStateKey,
-  isInternalStateKey,
   publicSession,
 } from '@google/adk';
 import {describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  isInternalStateKey,
+} from '../../../src/sessions/internal_state.js';
 import {logger} from '../../../src/utils/logger.js';
 
 /** A context whose session state is a real {@link State}. */

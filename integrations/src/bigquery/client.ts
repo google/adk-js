@@ -5,13 +5,15 @@
  */
 
 import {
-  assertSafeGcpLocation,
-  assertSafeGcpProjectId,
   type GoogleAuthClient,
   type GoogleOAuthCredentials,
   InputValidationError,
   isGoogleAuthClient,
 } from '@google/adk';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+} from '@google/adk/internal';
 
 import {version} from '../version.js';
 import {
@@ -124,7 +126,7 @@ function resolveValidatedOptionalIdentifier(
  * Application Default Credentials can supply the default project.
  *
  * @throws {InputValidationError} If a supplied `projectId` is not a string or
- *     if the resolved project ID fails {@link assertSafeGcpProjectId}.
+ *     if the resolved project ID fails `assertSafeGcpProjectId`.
  */
 export function resolveValidatedProjectId(
   projectId: unknown,
@@ -144,7 +146,7 @@ export function resolveValidatedProjectId(
  * optional fallback, normalizing empty strings to `undefined`.
  *
  * @throws {InputValidationError} If a supplied `location` is not a string or
- *     if the resolved location fails {@link assertSafeGcpLocation}.
+ *     if the resolved location fails `assertSafeGcpLocation`.
  */
 export function resolveValidatedLocation(
   location: unknown,

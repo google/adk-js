@@ -725,9 +725,8 @@ export interface LlmAgentConfig extends BaseAgentConfig {
    * {@link LlmAgentConfig.disallowTransferToParent} or
    * {@link LlmAgentConfig.disallowTransferToPeers}. Native `responseSchema`
    * enforcement is used when no tools or transfer targets are present, or on
-   * Vertex AI Gemini 2.0+ models; other models receive
-   * {@link SetModelResponseTool} during turn-by-turn runs when tools or
-   * transfer targets are present.
+   * Vertex AI Gemini 2.0+ models; other models receive `SetModelResponseTool`
+   * during turn-by-turn runs when tools or transfer targets are present.
    */
   outputSchema?: LlmAgentSchema;
 

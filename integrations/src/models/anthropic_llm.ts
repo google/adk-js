@@ -9,13 +9,15 @@ import type {AnthropicVertex} from '@anthropic-ai/vertex-sdk';
 import {
   BaseLlm,
   type BaseLlmConnection,
-  isTransientUserContent,
-  JsonPathTracker,
   type LlmRequest,
   type LlmResponse,
   logger,
-  resolveCacheConfig,
 } from '@google/adk';
+import {
+  isTransientUserContent,
+  JsonPathTracker,
+  resolveCacheConfig,
+} from '@google/adk/internal';
 import type {Part, PartialArg} from '@google/genai';
 
 import {

@@ -85,6 +85,14 @@ export default defineConfig({
           setupFiles: SETUP_FILES,
           testTimeout: UNIT_TEST_TIMEOUT_MS,
           alias: {
+            '@google/adk/internal': path.resolve(
+              import.meta.dirname,
+              './core/src/internal.ts',
+            ),
+            '@google/adk/labs/classifiers': path.resolve(
+              import.meta.dirname,
+              './core/src/classifiers/index.ts',
+            ),
             '@google/adk': path.resolve(import.meta.dirname, './core/src'),
             '@google/adk-integrations': path.resolve(
               import.meta.dirname,
@@ -106,6 +114,14 @@ export default defineConfig({
           // AdkApiServer serves the debug UI from `__dirname/../../browser`,
           // which only ever exists as the downloaded `dev/dist/browser`.
           alias: {
+            '@google/adk/internal': path.resolve(
+              import.meta.dirname,
+              './core/src/internal.ts',
+            ),
+            '@google/adk/labs/classifiers': path.resolve(
+              import.meta.dirname,
+              './core/src/classifiers/index.ts',
+            ),
             '@google/adk': path.resolve(import.meta.dirname, './core/src'),
             '@google/adk-devtools': path.resolve(
               import.meta.dirname,
@@ -127,6 +143,14 @@ export default defineConfig({
           setupFiles: SETUP_FILES,
           testTimeout: UNIT_TEST_TIMEOUT_MS,
           alias: {
+            '@google/adk/internal': path.resolve(
+              import.meta.dirname,
+              './core/src/internal.ts',
+            ),
+            '@google/adk/labs/classifiers': path.resolve(
+              import.meta.dirname,
+              './core/src/classifiers/index.ts',
+            ),
             '@google/adk': path.resolve(import.meta.dirname, './core/src'),
             '@google/adk-integrations': path.resolve(
               import.meta.dirname,
@@ -146,6 +170,14 @@ export default defineConfig({
           testTimeout: INTEGRATION_TEST_TIMEOUT_MS,
           server: {deps: {external: [AGENT_LOADER_BUNDLE_PATTERN]}},
           alias: {
+            '@google/adk/internal': path.resolve(
+              import.meta.dirname,
+              './core/src/internal.ts',
+            ),
+            '@google/adk/labs/classifiers': path.resolve(
+              import.meta.dirname,
+              './core/src/classifiers/index.ts',
+            ),
             '@google/adk': path.resolve(import.meta.dirname, './core/src'),
             '@google/adk-integrations': path.resolve(
               import.meta.dirname,
@@ -163,6 +195,14 @@ export default defineConfig({
           setupFiles: SETUP_FILES,
           testTimeout: UNIT_TEST_TIMEOUT_MS,
           alias: {
+            '@google/adk/internal': path.resolve(
+              import.meta.dirname,
+              './core/src/internal.ts',
+            ),
+            '@google/adk/labs/classifiers': path.resolve(
+              import.meta.dirname,
+              './core/src/classifiers/index.ts',
+            ),
             '@google/adk': path.resolve(import.meta.dirname, './core/src'),
             '@google/adk-integrations': path.resolve(
               import.meta.dirname,
@@ -179,6 +219,14 @@ export default defineConfig({
           execArgv: EXEC_ARGV,
           setupFiles: SETUP_FILES,
           alias: {
+            '@google/adk/internal': path.resolve(
+              import.meta.dirname,
+              './core/src/internal.ts',
+            ),
+            '@google/adk/labs/classifiers': path.resolve(
+              import.meta.dirname,
+              './core/src/classifiers/index.ts',
+            ),
             '@google/adk': path.resolve(import.meta.dirname, './core/src'),
             '@google/adk-integrations': path.resolve(
               import.meta.dirname,

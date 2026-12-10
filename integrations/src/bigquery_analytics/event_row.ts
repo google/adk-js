@@ -4,13 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  type Context,
-  type Event,
-  logger,
-  publicMetadata,
-  publicState,
-} from '@google/adk';
+import {type Context, type Event, logger, publicMetadata} from '@google/adk';
+import {publicState} from '@google/adk/internal';
 import {randomUUID} from 'node:crypto';
 import {type BigQueryLoggerConfig} from './config.js';
 import {type ContentKind, type HybridContentParser} from './content_parser.js';

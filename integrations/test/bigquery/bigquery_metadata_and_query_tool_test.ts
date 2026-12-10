@@ -14,10 +14,8 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
-  ANALYZE_CONTRIBUTION_DESCRIPTION,
   analyzeContribution,
   type AnalyzeContributionArgs,
-  analyzeContributionParameters,
   BIGQUERY_USER_AGENT,
   type BigQueryAuthClient,
   BigQueryClient,
@@ -31,9 +29,7 @@ import {
   type ExecuteSqlDryRunSuccessResult,
   type ExecuteSqlQueryResult,
   forecast,
-  FORECAST_DESCRIPTION,
   type ForecastArgs,
-  forecastParameters,
   getBigQueryClient,
   getDatasetInfo,
   getExecuteSql,
@@ -46,6 +42,12 @@ import {
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  ANALYZE_CONTRIBUTION_DESCRIPTION,
+  analyzeContributionParameters,
+  FORECAST_DESCRIPTION,
+  forecastParameters,
+} from '../../src/bigquery/query_tool.js';
 
 import type {
   BigQuerySdkClient,

@@ -10,26 +10,28 @@ import {
   type GoogleAuthClient,
   GoogleCredentialsManager,
   type GoogleOAuthCredentials,
-  GoogleOAuthCredentialsImpl,
   InvocationContext,
   LlmAgent,
   PluginManager,
   type State,
   createSession,
-  internalStateKey,
   isBaseGoogleCredentialsConfig,
   isGoogleAuthClient,
-  isInternalStateKey,
-  publicState,
 } from '@google/adk';
 import {
   SPANNER_DEFAULT_SCOPE,
-  SPANNER_TOKEN_CACHE_KEY,
   SpannerCredentialsConfig,
   isSpannerCredentialsConfig,
 } from '@google/adk-integrations';
+import {
+  GoogleOAuthCredentialsImpl,
+  internalStateKey,
+  isInternalStateKey,
+  publicState,
+} from '@google/adk/internal';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {SPANNER_TOKEN_CACHE_KEY} from '../../src/spanner/spanner_credentials.js';
 
 function createMockToolContext(initialState: Record<string, unknown> = {}): {
   context: Context;

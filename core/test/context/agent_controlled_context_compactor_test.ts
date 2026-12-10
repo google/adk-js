@@ -27,12 +27,12 @@ import {
   Runner,
   SecurityPlugin,
   Session,
-  tempInternalStateKey,
 } from '@google/adk';
 import {createUserContent} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';
 import {applyCompactionRanges} from '../../src/context/compaction_utils.js';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 
 const CONSOLIDATE_CONTEXT_KEY = tempInternalStateKey('consolidate_context');
 const CONSOLIDATE_CONTEXT_DETAIL_KEY = tempInternalStateKey(

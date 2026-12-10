@@ -8,11 +8,13 @@ import {
   type GoogleAuthClient,
   type GoogleCredentials,
   InputValidationError,
-  assertSafeGcpProjectId,
-  assertSafeGcpResourceId,
   isGoogleAuthClient,
   logger,
 } from '@google/adk';
+import {
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '@google/adk/internal';
 
 import {version} from '../version.js';
 import {
@@ -1007,8 +1009,7 @@ export class SpannerClient {
    * credentials, user agent, and metrics settings.
    *
    * @throws {InputValidationError} If a supplied `options.projectId` is not a
-   *     string or if the resolved project ID fails
-   *     {@link assertSafeGcpProjectId}.
+   *     string or if the resolved project ID fails `assertSafeGcpProjectId`.
    */
   constructor(options: GetSpannerClientOptions = {}) {
     if (
@@ -1038,7 +1039,7 @@ export class SpannerClient {
    *
    * @throws {InputValidationError} If `target` is not an object or if
    *     `target.instanceId` or `target.databaseId` fails
-   *     {@link assertSafeGcpResourceId}.
+   *     `assertSafeGcpResourceId`.
    */
   async withDatabase<T>(
     target: SpannerDatabaseTarget,
@@ -1072,7 +1073,7 @@ export class SpannerClient {
    *
    * @throws {InputValidationError} If `target` is not an object or if
    *     `target.instanceId` or `target.databaseId` fails
-   *     {@link assertSafeGcpResourceId}.
+   *     `assertSafeGcpResourceId`.
    */
   async getDatabaseDialect(
     target: SpannerDatabaseTarget,
@@ -1087,7 +1088,7 @@ export class SpannerClient {
    * database and returns normalized positional rows.
    *
    * @throws {InputValidationError} If `options.instanceId` or
-   *     `options.databaseId` fails {@link assertSafeGcpResourceId}.
+   *     `options.databaseId` fails `assertSafeGcpResourceId`.
    */
   async runReadOnlyQuery(
     options: SpannerDatabaseQueryOptions,
@@ -1251,7 +1252,7 @@ export class SpannerClient {
  *
  * @throws {InputValidationError} If a supplied `options.projectId` is not a
  *     string or if the resolved project ID fails
- *     {@link assertSafeGcpProjectId}.
+ *     `assertSafeGcpProjectId`.
  */
 export function getSpannerClient(
   options: GetSpannerClientOptions = {},

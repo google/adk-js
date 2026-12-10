@@ -13,22 +13,22 @@ import {
   PluginManager,
 } from '@google/adk';
 import {
-  ASK_DATA_INSIGHTS_DESCRIPTION,
   askDataInsights,
   type AskDataInsightsArgs,
-  askDataInsightsParameters,
   type AskDataInsightsResult,
   type AskDataInsightsSuccessResult,
   type BigQueryAuthClient,
   BigQueryCredentialsConfig,
   BigQueryToolConfig,
-  type GoogleAuthLibraryCredentials,
   type GoogleOAuthCredentials,
 } from '@google/adk-integrations';
 import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {type GoogleAuthLibraryCredentials} from '../../src/bigquery/bigquery_credentials.js';
 
 import {
+  ASK_DATA_INSIGHTS_DESCRIPTION,
+  askDataInsightsParameters,
   extractDataResult,
   formatDataRetrieved,
   getStream,

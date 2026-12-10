@@ -3,12 +3,11 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+import {InputValidationError, validatePathSegment} from '@google/adk';
 import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
-  InputValidationError,
-  validatePathSegment,
-} from '@google/adk';
+} from '@google/adk/internal';
 import * as yaml from 'js-yaml';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
