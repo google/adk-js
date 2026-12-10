@@ -30,6 +30,43 @@ export function hasFunctionTools(agent: LlmAgent): boolean {
   );
 }
 
+function isStructuredOutputTurn(
+  agent: LlmAgent,
+  invocationContext: InvocationContext,
+): boolean {
+  return (
+    agent.mode !== 'task' &&
+    !invocationContext.liveRequestQueue &&
+    !invocationContext.runConfig?.supportCfc
+  );
+}
+
+function requiresSetModelResponseTool(
+  agent: LlmAgent,
+  llmRequest: LlmRequest,
+): boolean {
+  return (
+    (hasFunctionTools(agent) || Object.keys(llmRequest.toolsDict).length > 0) &&
+    !canUseOutputSchemaWithTools(agent.canonicalModel)
+  );
+}
+
+/**
+ * Returns whether the turn must use `SetModelResponseTool` rather than native
+ * `responseSchema` enforcement for structured output.
+ */
+export function shouldUseSetModelResponseTool(
+  agent: LlmAgent,
+  invocationContext: InvocationContext,
+  llmRequest: LlmRequest,
+): boolean {
+  return (
+    Boolean(agent.outputSchema) &&
+    isStructuredOutputTurn(agent, invocationContext) &&
+    requiresSetModelResponseTool(agent, llmRequest)
+  );
+}
+
 /**
  * Populates the {@link LlmRequest} with model configuration derived from the
  * agent, including the model name, generation config, output schema, and live
@@ -65,12 +102,8 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     // response mime type).
     if (
       agent.outputSchema &&
-      agent.mode !== 'task' &&
-      !invocationContext.liveRequestQueue &&
-      !invocationContext.runConfig?.supportCfc &&
-      ((!hasFunctionTools(agent) &&
-        Object.keys(llmRequest.toolsDict).length === 0) ||
-        canUseOutputSchemaWithTools(agent.canonicalModel))
+      isStructuredOutputTurn(agent, invocationContext) &&
+      !requiresSetModelResponseTool(agent, llmRequest)
     ) {
       setOutputSchema(llmRequest, agent.outputSchema);
     }

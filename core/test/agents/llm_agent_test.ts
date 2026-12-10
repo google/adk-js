@@ -203,25 +203,34 @@ class StreamingMockLlm extends BaseLlm {
 }
 
 /**
- * Yields the chunks of `turns[n]` on the n-th call and counts how many turns
- * the agent asked for.
+ * Yields the chunks of `turns[n]` on the n-th call, records each request, and
+ * counts how many turns the agent asked for.
  */
 class CountingMockLlm extends BaseLlm {
   callCount = 0;
+  readonly capturedRequests: LlmRequest[] = [];
 
   constructor(private readonly turns: LlmResponse[][]) {
     super({model: 'counting-mock-llm'});
   }
 
   async *generateContentAsync(
-    _request: LlmRequest,
+    request: LlmRequest,
   ): AsyncGenerator<LlmResponse, void, void> {
+    this.capturedRequests.push(request);
     yield* this.turns[this.callCount++] ?? [];
   }
 
   async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
     return new MockLlmConnection();
   }
+}
+
+function functionCallTurn(
+  name: string,
+  args: Record<string, unknown>,
+): LlmResponse[] {
+  return [{content: {role: 'model', parts: [{functionCall: {name, args}}]}}];
 }
 
 class MockPlugin extends BasePlugin {
@@ -610,47 +619,55 @@ describe('LlmAgent Schema Initialization', () => {
     expect((agent.outputSchema as Schema).properties?.bar?.type).toBe('NUMBER');
   });
 
-  it('should enforce transfer restrictions when outputSchema is present', () => {
-    const outputSchema: Schema = {type: Type.OBJECT};
-    const agent = new LlmAgent({
-      name: 'test',
-      outputSchema,
+  it.each([
+    {
+      label: 'by default',
+      disallowTransferToParent: undefined,
+      disallowTransferToPeers: undefined,
+      subAgents: undefined,
+    },
+    {
+      label: 'when explicitly set to false',
       disallowTransferToParent: false,
       disallowTransferToPeers: false,
+      subAgents: undefined,
+    },
+    {
+      label: 'when subAgents are present',
+      disallowTransferToParent: undefined,
+      disallowTransferToPeers: undefined,
+      subAgents: [new LlmAgent({name: 'childAgent'})],
+    },
+  ])(
+    'preserves transfer flags as false and logs no warning with outputSchema $label',
+    ({disallowTransferToParent, disallowTransferToPeers, subAgents}) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const agent = new LlmAgent({
+          name: 'schemaAgent',
+          outputSchema: {type: Type.OBJECT},
+          disallowTransferToParent,
+          disallowTransferToPeers,
+          subAgents,
+        });
+        expect(agent.disallowTransferToParent).toBe(false);
+        expect(agent.disallowTransferToPeers).toBe(false);
+        expect(warnSpy).not.toHaveBeenCalled();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it('respects explicit disallowTransferToParent and disallowTransferToPeers when outputSchema is present', () => {
+    const agent = new LlmAgent({
+      name: 'restrictedSchemaAgent',
+      outputSchema: {type: Type.OBJECT},
+      disallowTransferToParent: true,
+      disallowTransferToPeers: true,
     });
     expect(agent.disallowTransferToParent).toBe(true);
     expect(agent.disallowTransferToPeers).toBe(true);
-  });
-
-  it('warns about transfer only when transfer was asked for explicitly', () => {
-    const outputSchema: Schema = {type: Type.OBJECT};
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-
-    const quiet = new LlmAgent({name: 'quiet', outputSchema});
-    expect(warnSpy).not.toHaveBeenCalled();
-    expect(quiet.disallowTransferToParent).toBe(true);
-    expect(quiet.disallowTransferToPeers).toBe(true);
-
-    new LlmAgent({
-      name: 'loud',
-      outputSchema,
-      disallowTransferToPeers: false,
-    });
-    expect(warnSpy).toHaveBeenCalledOnce();
-
-    warnSpy.mockRestore();
-  });
-
-  it('warns about transfer when outputSchema co-exists with subAgents', () => {
-    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    const agent = new LlmAgent({
-      name: 'parent',
-      outputSchema: {type: Type.OBJECT},
-      subAgents: [new LlmAgent({name: 'child'})],
-    });
-    expect(warnSpy).toHaveBeenCalledOnce();
-    expect(agent.disallowTransferToPeers).toBe(true);
-    warnSpy.mockRestore();
   });
 });
 
@@ -2147,6 +2164,131 @@ describe('LlmAgent outputSchema with tools', () => {
         SET_MODEL_RESPONSE_INSTRUCTION,
       ),
     ).toBe(false);
+  });
+
+  it('allows outputSchema agents to combine set_model_response, Runner resumption, and child/peer/parent transfers', async () => {
+    vi.stubEnv(VERTEX_ENV_VAR, undefined);
+
+    const coordinatorLlm = new CountingMockLlm([
+      functionCallTurn('transfer_to_agent', {agent_name: 'specialist'}),
+      functionCallTurn(SET_MODEL_RESPONSE_TOOL_NAME, {summary: 'from-parent'}),
+    ]);
+    const specialistLlm = new CountingMockLlm([
+      functionCallTurn(SET_MODEL_RESPONSE_TOOL_NAME, {
+        answer: 'from-specialist',
+      }),
+      functionCallTurn('transfer_to_agent', {agent_name: 'peerAgent'}),
+    ]);
+    const peerLlm = new CountingMockLlm([
+      functionCallTurn('transfer_to_agent', {agent_name: 'coordinator'}),
+    ]);
+
+    const specialist = new LlmAgent({
+      name: 'specialist',
+      description: 'Answers structured questions',
+      model: specialistLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      outputKey: 'specialistResult',
+    });
+    const peerAgent = new LlmAgent({
+      name: 'peerAgent',
+      description: 'Handles peer escalations',
+      model: peerLlm,
+      outputSchema: z4.object({answer: z4.string()}),
+      outputKey: 'peerResult',
+    });
+    const coordinator = new LlmAgent({
+      name: 'coordinator',
+      description: 'Routes requests',
+      model: coordinatorLlm,
+      outputSchema: z4.object({summary: z4.string()}),
+      outputKey: 'coordinatorSummary',
+      subAgents: [specialist, peerAgent],
+    });
+
+    const runner = new InMemoryRunner({
+      agent: coordinator,
+      appName: 'transferApp',
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'transferApp',
+      userId: 'user-1',
+    });
+
+    const turn1Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'ask specialist'}]},
+    })) {
+      turn1Events.push(event);
+    }
+
+    expect(coordinatorLlm.capturedRequests[0]?.toolsDict).toHaveProperty(
+      'transfer_to_agent',
+    );
+    expect(coordinatorLlm.capturedRequests[0]?.toolsDict).toHaveProperty(
+      SET_MODEL_RESPONSE_TOOL_NAME,
+    );
+    const specReq = specialistLlm.capturedRequests[0];
+    expect(specReq?.config?.responseSchema).toBeUndefined();
+    expect(specReq?.toolsDict).toHaveProperty('transfer_to_agent');
+    expect(specReq?.toolsDict).toHaveProperty(SET_MODEL_RESPONSE_TOOL_NAME);
+    const transferDecl =
+      specReq?.toolsDict['transfer_to_agent']._getDeclaration();
+    expect(transferDecl?.parameters?.properties?.['agent_name']?.enum).toEqual([
+      'coordinator',
+      'peerAgent',
+    ]);
+    expect(
+      systemInstructionIncludes(
+        specReq?.config?.systemInstruction,
+        SET_MODEL_RESPONSE_INSTRUCTION,
+      ),
+    ).toBe(true);
+    expect(turn1Events.at(-1)?.author).toBe('specialist');
+    expect(turn1Events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      '{"answer":"from-specialist"}',
+    );
+    const afterTurn1 = await runner.sessionService.getSession({
+      appName: 'transferApp',
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    expect(afterTurn1?.state['specialistResult']).toEqual({
+      answer: 'from-specialist',
+    });
+    expect(afterTurn1?.state['coordinatorSummary']).toBeUndefined();
+
+    const turn2Events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: session.userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'escalate'}]},
+    })) {
+      turn2Events.push(event);
+    }
+
+    expect(turn2Events[0]?.author).toBe('specialist');
+    expect(coordinatorLlm.callCount).toBe(2);
+    expect(specialistLlm.callCount).toBe(2);
+    expect(peerLlm.callCount).toBe(1);
+    expect(turn2Events.at(-1)?.author).toBe('coordinator');
+    expect(turn2Events.at(-1)?.content?.parts?.[0]?.text).toBe(
+      '{"summary":"from-parent"}',
+    );
+    const afterTurn2 = await runner.sessionService.getSession({
+      appName: 'transferApp',
+      userId: session.userId,
+      sessionId: session.id,
+    });
+    expect(afterTurn2?.state['specialistResult']).toEqual({
+      answer: 'from-specialist',
+    });
+    expect(afterTurn2?.state['peerResult']).toBeUndefined();
+    expect(afterTurn2?.state['coordinatorSummary']).toEqual({
+      summary: 'from-parent',
+    });
   });
 
   it.each([

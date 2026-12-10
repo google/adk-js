@@ -80,7 +80,6 @@ import {
   isInternalStateKey,
 } from '../sessions/internal_state.js';
 import {logger} from '../utils/logger.js';
-import {canUseOutputSchemaWithTools} from '../utils/output_schema_utils.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
 import {Context} from './context.js';
 
@@ -122,7 +121,7 @@ import {
 } from './processors/agent_transfer_llm_request_processor.js';
 import {
   BASIC_LLM_REQUEST_PROCESSOR,
-  hasFunctionTools,
+  shouldUseSetModelResponseTool,
 } from './processors/basic_llm_request_processor.js';
 import {
   CODE_EXECUTION_REQUEST_PROCESSOR,
@@ -721,10 +720,14 @@ export interface LlmAgentConfig extends BaseAgentConfig {
   /**
    * The output schema when the agent replies.
    *
-   * Can be combined with {@link LlmAgentConfig.tools}. Native `responseSchema`
-   * enforcement is used on Vertex AI Gemini 2.0+ models; other models receive
-   * {@link SetModelResponseTool} during turn-by-turn runs. Configuring an output
-   * schema automatically disables parent and peer agent transfers.
+   * Works alongside {@link LlmAgentConfig.tools} and agent transfers
+   * (`subAgents`, parent, and peers) without overriding
+   * {@link LlmAgentConfig.disallowTransferToParent} or
+   * {@link LlmAgentConfig.disallowTransferToPeers}. Native `responseSchema`
+   * enforcement is used when no tools or transfer targets are present, or on
+   * Vertex AI Gemini 2.0+ models; other models receive
+   * {@link SetModelResponseTool} during turn-by-turn runs when tools or
+   * transfer targets are present.
    */
   outputSchema?: LlmAgentSchema;
 
@@ -1247,23 +1250,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       logger.warn(
         `Agent ${this.name}: both generateContentConfig.thinkingConfig and planner.thinkingConfig are set. The planner's thinkingConfig takes precedence.`,
       );
-    }
-
-    // Validate output schema related configurations.
-    if (this.outputSchema) {
-      const transferRequested =
-        config.disallowTransferToParent === false ||
-        config.disallowTransferToPeers === false ||
-        !!this.subAgents?.length;
-      if (transferRequested) {
-        logger.warn(
-          `Invalid config for agent ${
-            this.name
-          }: outputSchema cannot co-exist with agent transfer configurations. Setting disallowTransferToParent=true, disallowTransferToPeers=true`,
-        );
-      }
-      this.disallowTransferToParent = true;
-      this.disallowTransferToPeers = true;
     }
   }
 
@@ -2545,12 +2531,7 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       allTools.push(this.finishTaskTool);
     } else if (
       outputSchemaForTool &&
-      !invocationContext.liveRequestQueue &&
-      !invocationContext.runConfig?.supportCfc &&
-      (allTools.length > 0 ||
-        hasFunctionTools(this) ||
-        Object.keys(llmRequest.toolsDict).length > 0) &&
-      !canUseOutputSchemaWithTools(this.canonicalModel)
+      shouldUseSetModelResponseTool(this, invocationContext, llmRequest)
     ) {
       if (llmRequest.config) {
         delete llmRequest.config.responseSchema;
