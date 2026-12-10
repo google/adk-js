@@ -9,7 +9,9 @@ import {Content} from '@google/genai';
 import {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {LlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
+import type {BaseLlm} from '../models/base_llm.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BaseTool} from '../tools/base_tool.js';
@@ -342,6 +344,37 @@ export abstract class BasePlugin {
   }): Promise<LlmResponse | undefined> {
     return;
   }
+
+  /**
+   * Resolves a replacement {@link BaseLlm} instance for an LLM invocation
+   * before `LLMRegistry.newLlm` constructs a live model.
+   *
+   * Must be idempotent: callers invoke this during request preprocessing as
+   * well as model execution, so implementations must not advance per-call
+   * state on resolution. When `agent.model` is already a concrete `BaseLlm`
+   * instance, request processors still inspect that configured instance for
+   * model capabilities (such as `useInteractionsApi` and Vertex output-schema
+   * support) while using the override's `model` name and `generateContentAsync`.
+   *
+   * @internal
+   */
+  resolveModelOverride?(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): BaseLlm | undefined | Promise<BaseLlm | undefined>;
+
+  /**
+   * Notifies plugins immediately before `BaseLlm.generateContentAsync` is
+   * called, after all plugin and agent `beforeModelCallback` handlers complete
+   * without short-circuiting.
+   *
+   * @internal
+   */
+  beforeModelCall?(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): void | Promise<void>;
 
   /**
    * Callback executed after a response is received from the model.

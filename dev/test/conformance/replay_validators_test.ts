@@ -238,6 +238,57 @@ describe('replay_validators', () => {
       expect(result.errorMessage).toContain('-        "text": "rec"');
       expect(result.errorMessage).toContain('+        "text": "actual-text"');
     });
+
+    it('omits empty and post-redaction-empty stateDelta, artifactDelta, and actions from diffs', () => {
+      const actual = textEvent('same', {
+        actions: createEventActions({
+          stateDelta: {_adk_replay_config: {dir: '/tmp'}},
+          artifactDelta: {},
+        }),
+      });
+      const recorded = textEvent('different', {
+        actions: createEventActions(),
+      });
+
+      const result = compareEvents([actual], [recorded]);
+
+      expect(result.success).toBe(false);
+      expect(result.errorMessage).not.toContain('stateDelta');
+      expect(result.errorMessage).not.toContain('artifactDelta');
+      expect(result.errorMessage).not.toContain('"actions"');
+    });
+
+    it('emits separate compact hunks for widely separated mismatches', () => {
+      const makeSessionState = (first: string, last: string) =>
+        createSession({
+          id: 's1',
+          appName: 'app',
+          userId: 'u1',
+          state: {
+            k00: first,
+            k01: '1',
+            k02: '2',
+            k03: '3',
+            k04: '4',
+            k05: '5',
+            k06: '6',
+            k07: '7',
+            k08: '8',
+            k09: '9',
+            k10: '10',
+            k11: last,
+          },
+        });
+
+      const result = compareSession(
+        makeSessionState('actual-first', 'actual-last'),
+        makeSessionState('recorded-first', 'recorded-last'),
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.errorMessage?.match(/^@@ /gm)).toHaveLength(2);
+      expect(result.errorMessage).not.toContain('"k05"');
+    });
   });
 
   describe('compareSession', () => {

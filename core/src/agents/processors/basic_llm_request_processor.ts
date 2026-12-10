@@ -5,6 +5,7 @@
  */
 
 import {Event} from '../../events/event.js';
+import {isBaseLlm} from '../../models/base_llm.js';
 import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {InvocationContext} from '../invocation_context.js';
@@ -41,21 +42,13 @@ function isStructuredOutputTurn(
   );
 }
 
-function requiresSetModelResponseTool(
-  agent: LlmAgent,
-  llmRequest: LlmRequest,
-): boolean {
+function hasRequestTools(agent: LlmAgent, llmRequest: LlmRequest): boolean {
   return (
-    (hasFunctionTools(agent) || Object.keys(llmRequest.toolsDict).length > 0) &&
-    !canUseOutputSchemaWithTools(agent.canonicalModel)
+    hasFunctionTools(agent) || Object.keys(llmRequest.toolsDict).length > 0
   );
 }
 
-/**
- * Returns whether the turn must use `SetModelResponseTool` rather than native
- * `responseSchema` enforcement for structured output.
- */
-export function shouldUseSetModelResponseTool(
+function needsOutputSchemaToolCheck(
   agent: LlmAgent,
   invocationContext: InvocationContext,
   llmRequest: LlmRequest,
@@ -63,8 +56,35 @@ export function shouldUseSetModelResponseTool(
   return (
     Boolean(agent.outputSchema) &&
     isStructuredOutputTurn(agent, invocationContext) &&
-    requiresSetModelResponseTool(agent, llmRequest)
+    hasRequestTools(agent, llmRequest)
   );
+}
+
+/**
+ * Returns whether the turn must use `SetModelResponseTool` rather than native
+ * `responseSchema` enforcement for structured output, resolving model overrides
+ * through `LlmAgent.resolveLlm` while preserving concrete `BaseLlm`
+ * capability flags.
+ *
+ * @internal
+ */
+export async function resolveShouldUseSetModelResponseTool({
+  agent,
+  invocationContext,
+  llmRequest,
+}: {
+  agent: LlmAgent;
+  invocationContext: InvocationContext;
+  llmRequest: LlmRequest;
+}): Promise<boolean> {
+  if (!needsOutputSchemaToolCheck(agent, invocationContext, llmRequest)) {
+    return false;
+  }
+  const configured = agent.configuredModel;
+  const model = isBaseLlm(configured)
+    ? configured
+    : await agent.resolveLlm(invocationContext);
+  return !canUseOutputSchemaWithTools(model);
 }
 
 /**
@@ -90,10 +110,17 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
       return;
     }
 
+    const llm = await agent.resolveLlm(invocationContext);
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
+
     // set model string, not model instance.
-    llmRequest.model = agent.canonicalModel.model;
+    llmRequest.model = llm.model;
 
     llmRequest.config = {...(agent.generateContentConfig ?? {})};
+    const configured = agent.configuredModel;
+    const capabilityModel = isBaseLlm(configured) ? configured : llm;
     // Models that cannot take an output schema alongside tools get the
     // prompt-based `set_model_response` workaround instead, injected by
     // `LlmAgent.runOneStepAsync` and the instructions processor.
@@ -103,7 +130,8 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     if (
       agent.outputSchema &&
       isStructuredOutputTurn(agent, invocationContext) &&
-      !requiresSetModelResponseTool(agent, llmRequest)
+      (!hasRequestTools(agent, llmRequest) ||
+        canUseOutputSchemaWithTools(capabilityModel))
     ) {
       setOutputSchema(llmRequest, agent.outputSchema);
     }
