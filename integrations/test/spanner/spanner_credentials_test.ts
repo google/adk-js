@@ -56,7 +56,7 @@ function createMockToolContext(initialState: Record<string, unknown> = {}): {
   const context = new Context({invocationContext, functionCallId: 'fc-1'});
   const getAuthResponseAsync = vi
     .spyOn(context, 'getAuthResponseAsync')
-    .mockReturnValue(undefined);
+    .mockResolvedValue(undefined);
   const requestCredential = vi
     .spyOn(context, 'requestCredential')
     .mockImplementation(() => {});

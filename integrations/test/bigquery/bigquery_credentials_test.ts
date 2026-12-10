@@ -94,7 +94,7 @@ function createRealToolContext(
   });
   const getAuthResponseAsync = vi
     .spyOn(context, 'getAuthResponseAsync')
-    .mockReturnValue(undefined);
+    .mockResolvedValue(undefined);
   const requestCredential = vi
     .spyOn(context, 'requestCredential')
     .mockImplementation(() => {});

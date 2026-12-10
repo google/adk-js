@@ -6,6 +6,7 @@
 
 import {
   AuthConfig,
+  AuthCredential,
   AuthHandler,
   State,
   tempInternalStateKey,
@@ -240,5 +241,44 @@ describe('oauth2 authorization-code round trip', () => {
     // The stored response is left alone, so nothing was spent.
     const stored = state.get(STATE_KEY) as StoredOAuth2;
     expect(stored?.oauth2?.authResponseUri).toContain('code=the-code');
+  });
+
+  it('exchanges for a public client that has no secret to send', async () => {
+    const publicConfig: AuthConfig = {
+      ...toolAuthConfig(),
+      rawAuthCredential: {
+        authType: 'oauth2',
+        oauth2: {
+          clientId: CLIENT_ID,
+          redirectUri: 'https://app.example.com/callback',
+          codeChallengeMethod: 'S256',
+        },
+      } as AuthCredential,
+    };
+
+    // A public client cannot be asked for a secret it does not have, so the
+    // sign-in response is stored and read back with the same config.
+    const state = new State({});
+    const requested = new AuthHandler(publicConfig).generateAuthUri();
+    const response = callbackResponseFor({
+      ...publicConfig,
+      exchangedAuthCredential: requested,
+    });
+    await new AuthHandler({
+      ...response,
+      rawAuthCredential: publicConfig.rawAuthCredential,
+    }).parseAndStoreAuthResponse(state);
+
+    const credential = await new AuthHandler(publicConfig).getAuthResponseAsync(
+      state,
+    );
+
+    expect(tokenRequests).toHaveLength(1);
+    expect(tokenRequests[0].get('client_id')).toBe(CLIENT_ID);
+    // No empty client_secret, which an authorization server reads as a
+    // confidential client failing to authenticate.
+    expect(tokenRequests[0].has('client_secret')).toBe(false);
+    expect(tokenRequests[0].get('code_verifier')).toBeTruthy();
+    expect(credential?.oauth2?.accessToken).toBe('the-access-token');
   });
 });
