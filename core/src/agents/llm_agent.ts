@@ -121,7 +121,7 @@ import {
 } from './processors/agent_transfer_llm_request_processor.js';
 import {
   BASIC_LLM_REQUEST_PROCESSOR,
-  shouldUseSetModelResponseTool,
+  resolveShouldUseSetModelResponseTool,
 } from './processors/basic_llm_request_processor.js';
 import {
   CODE_EXECUTION_REQUEST_PROCESSOR,
@@ -903,7 +903,7 @@ async function convertToolUnionToTools({
 }: {
   toolUnion: ToolUnion;
   context?: ReadonlyContext;
-  getModel: () => string | BaseLlm;
+  getModel: () => string | BaseLlm | Promise<string | BaseLlm>;
   multipleTools?: boolean;
 }): Promise<BaseTool[]> {
   if (
@@ -912,7 +912,7 @@ async function convertToolUnionToTools({
     toolUnion.bypassMultiToolsLimit
   ) {
     const createTool = await loadGoogleSearchAgentToolFactory();
-    return [createTool(getModel())];
+    return [createTool(await getModel())];
   }
   if (
     multipleTools &&
@@ -1270,27 +1270,62 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
   }
 
   /**
-   * The resolved BaseLlm instance.
+   * The configured model string or `BaseLlm` instance for this agent, walking
+   * ancestor `LlmAgent`s when unset.
    *
-   * When not set, the agent will inherit the model from its ancestor.
+   * @internal
    */
-  get canonicalModel(): BaseLlm {
+  get configuredModel(): string | BaseLlm | undefined {
     if (isBaseLlm(this.model)) {
       return this.model;
     }
 
     if (typeof this.model === 'string' && this.model) {
-      return LLMRegistry.newLlm(this.model);
+      return this.model;
     }
 
     let ancestorAgent = this.parentAgent;
     while (ancestorAgent) {
       if (isLlmAgent(ancestorAgent)) {
-        return ancestorAgent.canonicalModel;
+        return ancestorAgent.configuredModel;
       }
       ancestorAgent = ancestorAgent.parentAgent;
     }
+    return undefined;
+  }
+
+  /**
+   * The resolved BaseLlm instance.
+   *
+   * When not set, the agent will inherit the model from its ancestor.
+   */
+  get canonicalModel(): BaseLlm {
+    const configured = this.configuredModel;
+    if (isBaseLlm(configured)) {
+      return configured;
+    }
+
+    if (typeof configured === 'string') {
+      return LLMRegistry.newLlm(configured);
+    }
+
     throw new Error(`No model found for ${this.name}.`);
+  }
+
+  /**
+   * Resolves the effective `BaseLlm` for an invocation, giving registered
+   * plugins an opportunity to override the model before `canonicalModel`
+   * constructs a live client.
+   *
+   * @internal
+   */
+  async resolveLlm(invocationContext: InvocationContext): Promise<BaseLlm> {
+    return (
+      (await invocationContext.pluginManager.runResolveModelOverride({
+        invocationContext,
+        agent: this,
+      })) ?? this.canonicalModel
+    );
   }
 
   /**
@@ -1365,7 +1400,11 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       this.tools.length > 1 ||
       (this.mode === 'task' && this.tools.length > 0) ||
       getTransferTargets(this).length > 0;
-    const getModel = () => this.canonicalModel;
+    const getModel = () =>
+      this.configuredModel ??
+      (context
+        ? this.resolveLlm(context.invocationContext)
+        : this.canonicalModel);
     const resolvedTools: BaseTool[] = [];
     for (const toolUnion of this.tools) {
       const tools = await convertToolUnionToTools({
@@ -1811,7 +1850,10 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       invocationContext.liveSessionResumptionHandle = configuredHandle;
     }
 
-    const llm = this.canonicalModel;
+    const llm = await this.resolveLlm(invocationContext);
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
     let reconnectAttempts = 0;
 
     // Outer reconnect loop. Re-enters on recoverable failures when a session
@@ -2001,7 +2043,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       this.tools.length > 1 ||
       Object.keys(llmRequest.toolsDict).length > 0 ||
       getTransferTargets(this).length > 0;
-    const getModel = () => this.canonicalModel;
+    const getModel = () =>
+      this.configuredModel ?? this.resolveLlm(invocationContext);
     for (const toolUnion of this.tools) {
       const toolContext = new Context({invocationContext});
       if (isBaseToolset(toolUnion)) {
@@ -2025,6 +2068,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           multipleTools,
         }),
       );
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
       for (const tool of tools) {
         await tool.processLlmRequest({toolContext, llmRequest});
         if (invocationContext.abortSignal?.aborted) {
@@ -2529,32 +2575,40 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       // Task mode: the agent completes by calling `finish_task` (whose params
       // mirror the output schema) rather than emitting structured output.
       allTools.push(this.finishTaskTool);
-    } else if (
-      outputSchemaForTool &&
-      shouldUseSetModelResponseTool(this, invocationContext, llmRequest)
-    ) {
-      if (llmRequest.config) {
-        delete llmRequest.config.responseSchema;
-        if (this.generateContentConfig?.responseMimeType !== undefined) {
-          llmRequest.config.responseMimeType =
-            this.generateContentConfig.responseMimeType;
-        } else {
-          delete llmRequest.config.responseMimeType;
+    } else if (outputSchemaForTool) {
+      const useSetModelResponseTool =
+        await resolveShouldUseSetModelResponseTool({
+          agent: this,
+          invocationContext,
+          llmRequest,
+        });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      if (useSetModelResponseTool) {
+        if (llmRequest.config) {
+          delete llmRequest.config.responseSchema;
+          if (this.generateContentConfig?.responseMimeType !== undefined) {
+            llmRequest.config.responseMimeType =
+              this.generateContentConfig.responseMimeType;
+          } else {
+            delete llmRequest.config.responseMimeType;
+          }
         }
-      }
-      if (
-        !systemInstructionIncludes(
-          llmRequest.config?.systemInstruction,
-          SET_MODEL_RESPONSE_INSTRUCTION,
-        )
-      ) {
-        appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
-      }
-      if (
-        !allTools.some(isSetModelResponseTool) &&
-        !Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
-      ) {
-        allTools.push(new SetModelResponseTool(outputSchemaForTool));
+        if (
+          !systemInstructionIncludes(
+            llmRequest.config?.systemInstruction,
+            SET_MODEL_RESPONSE_INSTRUCTION,
+          )
+        ) {
+          appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+        }
+        if (
+          !allTools.some(isSetModelResponseTool) &&
+          !Object.hasOwn(llmRequest.toolsDict, SET_MODEL_RESPONSE_TOOL_NAME)
+        ) {
+          allTools.push(new SetModelResponseTool(outputSchemaForTool));
+        }
       }
     }
     // Collect turn metadata and event actions
@@ -2568,7 +2622,8 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       allTools.length > 1 ||
       Object.keys(llmRequest.toolsDict).length > 0 ||
       getTransferTargets(this).length > 0;
-    const getModel = () => this.canonicalModel;
+    const getModel = () =>
+      this.configuredModel ?? this.resolveLlm(invocationContext);
     for (const toolUnion of allTools) {
       const toolContext = new Context({
         invocationContext,
@@ -2604,6 +2659,9 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
           }) || tool.name === SET_MODEL_RESPONSE_TOOL_NAME
         );
       });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
 
       for (const tool of tools) {
         await tool.processLlmRequest({toolContext, llmRequest});
@@ -3089,7 +3147,6 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
       llmRequest.config.labels[ADK_AGENT_NAME_LABEL_KEY] = this.name;
     }
 
-    const llm = this.canonicalModel;
     invocationContext.incrementLlmCallCount();
     const groundingToolCheckCache: {hasPropagatingTool?: boolean} = {};
     if (invocationContext.runConfig?.supportCfc) {
@@ -3130,6 +3187,18 @@ export class LlmAgent extends BaseAgent<LlmAgentConfig> {
         liveRequestQueue.close();
       }
     } else {
+      const llm = await this.resolveLlm(invocationContext);
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      await invocationContext.pluginManager.runBeforeModelCall({
+        invocationContext,
+        agent: this,
+        llmRequest,
+      });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
       const responsesGenerator = recordInference(
         {invocationContext, llmRequest, modelResponseEvent},
         () =>

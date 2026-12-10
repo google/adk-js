@@ -49,6 +49,7 @@ import {
   isVertexAiSearchTool,
   LiveRequestQueue,
   LlmAgent,
+  LLMRegistry,
   LlmRequest,
   LlmResponse,
   LongRunningFunctionTool,
@@ -10192,5 +10193,595 @@ describe('LlmAgent grounding metadata propagation', () => {
     for (const event of events) {
       expect(event.groundingMetadata).toBeUndefined();
     }
+  });
+});
+
+function stubOfflineApiKeyEnv(): void {
+  vi.stubEnv('GOOGLE_API_KEY', undefined);
+  vi.stubEnv('GEMINI_API_KEY', undefined);
+  vi.stubEnv('GOOGLE_GENAI_API_KEY', undefined);
+  vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+}
+
+function createDeferred<T = void>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((res) => {
+    resolve = res;
+  });
+  return {promise, resolve};
+}
+
+function snapshotTestRequest(llmRequest: LlmRequest): LlmRequest {
+  return {
+    ...llmRequest,
+    contents: structuredClone(llmRequest.contents),
+    config: llmRequest.config
+      ? {
+          ...llmRequest.config,
+          tools: llmRequest.config.tools
+            ? structuredClone(llmRequest.config.tools)
+            : undefined,
+        }
+      : undefined,
+  };
+}
+
+class StubOverrideLlm extends BaseLlm {
+  readonly recordedRequests: LlmRequest[] = [];
+  private readonly chunksByCall: LlmResponse[][];
+  private readonly mutateRequestInPlace?: (request: LlmRequest) => void;
+  private readonly onGenerate?: () => Promise<void> | void;
+  private callIndex = 0;
+
+  constructor(options: {
+    model: string;
+    chunksByCall?: LlmResponse[][];
+    mutateRequestInPlace?: (request: LlmRequest) => void;
+    onGenerate?: () => Promise<void> | void;
+  }) {
+    super({model: options.model});
+    this.chunksByCall = options.chunksByCall ?? [
+      [{content: {role: 'model', parts: [{text: 'ok'}]}, partial: false}],
+    ];
+    this.mutateRequestInPlace = options.mutateRequestInPlace;
+    this.onGenerate = options.onGenerate;
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    this.recordedRequests.push(snapshotTestRequest(llmRequest));
+    this.mutateRequestInPlace?.(llmRequest);
+    await this.onGenerate?.();
+    const chunks =
+      this.chunksByCall[
+        Math.min(this.callIndex, this.chunksByCall.length - 1)
+      ] ?? [];
+    this.callIndex++;
+    for (const chunk of chunks) {
+      yield chunk;
+    }
+  }
+
+  override async connect(): Promise<BaseLlmConnection> {
+    const connection = new MockLlmConnection();
+    let yielded = false;
+    connection.receive = async function* () {
+      if (!yielded) {
+        yielded = true;
+        yield {
+          content: {role: 'model', parts: [{text: 'cfc reply'}]},
+          turnComplete: true,
+        };
+      }
+    };
+    return connection;
+  }
+}
+
+class ModelOverrideTestPlugin extends BasePlugin {
+  readonly beforeModelCallRequests: LlmRequest[] = [];
+
+  constructor(
+    private readonly resolver: (params: {
+      invocationContext: InvocationContext;
+      agent: LlmAgent;
+    }) => BaseLlm | undefined | Promise<BaseLlm | undefined>,
+    private readonly onBeforeModelCall?: (params: {
+      invocationContext: InvocationContext;
+      agent: LlmAgent;
+      llmRequest: LlmRequest;
+    }) => void,
+  ) {
+    super('modelOverrideTestPlugin');
+  }
+
+  override async resolveModelOverride(params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    return this.resolver(params);
+  }
+
+  override async beforeModelCall(params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    this.beforeModelCallRequests.push(snapshotTestRequest(params.llmRequest));
+    this.onBeforeModelCall?.(params);
+  }
+}
+
+async function runDirectInvocation(options: {
+  agent: LlmAgent;
+  plugins: BasePlugin[];
+  session?: Session;
+  invocationId?: string;
+  streamingMode?: StreamingMode;
+  text?: string;
+}): Promise<Event[]> {
+  const sessionService = new InMemorySessionService();
+  const session =
+    options.session ??
+    createSession({
+      id: `sess-${options.invocationId ?? '1'}`,
+      appName: 'overrideApp',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: options.invocationId ?? 'inv-1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: options.text ?? 'hello'}]},
+        }),
+      ],
+    });
+  const ctx = new InvocationContext({
+    invocationId: options.invocationId ?? 'inv-1',
+    agent: options.agent,
+    session,
+    sessionService,
+    pluginManager: new PluginManager(options.plugins),
+    runConfig: createRunConfig({
+      streamingMode: options.streamingMode ?? StreamingMode.NONE,
+    }),
+  });
+  const events: Event[] = [];
+  for await (const event of options.agent.runAsync(ctx)) {
+    events.push(event);
+  }
+  return events;
+}
+
+describe('LlmAgent model override hook', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('streams partial and final chunks offline on a string-model agent without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {content: {role: 'model', parts: [{text: 'hel'}]}, partial: true},
+          {content: {role: 'model', parts: [{text: 'lo'}]}, partial: true},
+          {content: {role: 'model', parts: [{text: 'hello'}]}, partial: false},
+        ],
+      ],
+    });
+    const agent = new LlmAgent({
+      name: 'offlineAgent',
+      model: 'gemini-flash-latest',
+    });
+
+    const events = await runDirectInvocation({
+      agent,
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+      streamingMode: StreamingMode.SSE,
+    });
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(events.map((e) => e.content?.parts?.[0]?.text)).toEqual([
+      'hel',
+      'lo',
+      'hello',
+    ]);
+    expect(events.map((e) => e.partial)).toEqual([true, true, false]);
+  });
+
+  it('inherits parent configured string model without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    let overrideLlm: StubOverrideLlm | undefined;
+    const childAgent = new LlmAgent({name: 'childAgent'});
+    new LlmAgent({
+      name: 'parentAgent',
+      model: 'gemini-2.5-pro',
+      subAgents: [childAgent],
+    });
+
+    const plugin = new ModelOverrideTestPlugin(({agent}) => {
+      const configured = agent.configuredModel;
+      if (typeof configured !== 'string') {
+        return undefined;
+      }
+      overrideLlm ??= new StubOverrideLlm({model: configured});
+      return overrideLlm;
+    });
+
+    const events = await runDirectInvocation({
+      agent: childAgent,
+      plugins: [plugin],
+    });
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(events).toHaveLength(1);
+    expect(overrideLlm?.recordedRequests[0]?.model).toBe('gemini-2.5-pro');
+  });
+
+  it('isolates distinct overrides across concurrent await-interleaved invocations on one agent', async () => {
+    stubOfflineApiKeyEnv();
+    const startedFirst = createDeferred();
+    const releaseFirst = createDeferred();
+    const llmOne = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'reply-1'}]},
+            partial: false,
+          },
+        ],
+      ],
+      onGenerate: async () => {
+        startedFirst.resolve();
+        await releaseFirst.promise;
+      },
+    });
+    const llmTwo = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'reply-2'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const sharedAgent = new LlmAgent({
+      name: 'sharedAgent',
+      model: 'gemini-flash-latest',
+    });
+    const plugin = new ModelOverrideTestPlugin(({invocationContext}) =>
+      invocationContext.invocationId === 'inv-1' ? llmOne : llmTwo,
+    );
+
+    const runOne = runDirectInvocation({
+      agent: sharedAgent,
+      plugins: [plugin],
+      invocationId: 'inv-1',
+    });
+    await startedFirst.promise;
+    const eventsTwo = await runDirectInvocation({
+      agent: sharedAgent,
+      plugins: [plugin],
+      invocationId: 'inv-2',
+    });
+    releaseFirst.resolve();
+    const eventsOne = await runOne;
+
+    expect(eventsOne[0]?.content?.parts?.[0]?.text).toBe('reply-1');
+    expect(eventsTwo[0]?.content?.parts?.[0]?.text).toBe('reply-2');
+  });
+
+  it('falls back to canonicalModel when resolveModelOverride returns undefined', async () => {
+    const fallbackLlm = new StubOverrideLlm({
+      model: 'fallback-model',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: 'canonical'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const agent = new LlmAgent({name: 'fallbackAgent', model: fallbackLlm});
+
+    const events = await runDirectInvocation({
+      agent,
+      plugins: [new ModelOverrideTestPlugin(() => undefined)],
+    });
+
+    expect(events[0]?.content?.parts?.[0]?.text).toBe('canonical');
+  });
+
+  it('rejects non-BaseLlm override returns with TypeError', async () => {
+    const agent = new LlmAgent({
+      name: 'badOverrideAgent',
+      model: 'gemini-flash-latest',
+    });
+    class BadOverridePlugin extends BasePlugin {}
+    const badPlugin = new BadOverridePlugin('badPlugin');
+    Reflect.defineProperty(badPlugin, 'resolveModelOverride', {
+      value: () => ({notAModel: true}),
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-bad-override',
+      agent,
+      session: createSession({
+        id: 'sess-bad-override',
+        appName: 'overrideApp',
+        userId: 'user-1',
+      }),
+      sessionService: new InMemorySessionService(),
+      pluginManager: new PluginManager([badPlugin]),
+    });
+
+    await expect(agent.resolveLlm(ctx)).rejects.toThrow(TypeError);
+  });
+
+  it('preserves concrete Gemini useInteractionsApi and Vertex outputSchema-with-tools capabilities during override', async () => {
+    stubOfflineApiKeyEnv();
+    // Pinned numeric model version because isGemini2OrAbove requires a versioned Gemini 2+ name.
+    const concreteGemini = new Gemini({
+      model: 'gemini-2.5-flash',
+      vertexai: true,
+      project: 'test-project',
+      location: 'us-central1',
+      useInteractionsApi: true,
+    });
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-2.5-flash',
+      chunksByCall: [
+        [
+          {
+            content: {role: 'model', parts: [{text: '{"answer":"ok"}'}]},
+            partial: false,
+          },
+        ],
+      ],
+    });
+    const agent = new LlmAgent({
+      name: 'vertexInteractionsAgent',
+      model: concreteGemini,
+      outputSchema: z4.object({answer: z4.string()}),
+      tools: [
+        new FunctionTool({
+          name: 'ping',
+          description: 'Ping',
+          execute: async () => ({ok: true}),
+        }),
+      ],
+    });
+    const session = createSession({
+      id: 'sess-interactions',
+      appName: 'overrideApp',
+      userId: 'user-1',
+      events: [
+        createEvent({
+          invocationId: 'inv-prev',
+          author: 'vertexInteractionsAgent',
+          interactionId: 'interaction-42',
+          content: {role: 'model', parts: [{text: 'prior'}]},
+        }),
+        createEvent({
+          invocationId: 'inv-cur',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'next'}]},
+        }),
+      ],
+    });
+
+    await runDirectInvocation({
+      agent,
+      session,
+      invocationId: 'inv-cur',
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+    });
+
+    const sentRequest = overrideLlm.recordedRequests[0];
+    expect(sentRequest?.previousInteractionId).toBe('interaction-42');
+    expect(sentRequest?.config?.responseSchema).toBeDefined();
+    expect(
+      sentRequest?.config?.tools?.some((tool) =>
+        'functionDeclarations' in tool
+          ? tool.functionDeclarations?.some(
+              (decl) => decl.name === SET_MODEL_RESPONSE_TOOL_NAME,
+            )
+          : false,
+      ),
+    ).toBe(false);
+  });
+
+  it('resolves GoogleSearchAgentTool offline via configuredModel and via resolveLlm fallback without LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({model: 'gemini-flash-latest'});
+    const plugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Helper',
+      execute: async () => ({ok: true}),
+    });
+
+    const stringModelAgent = new LlmAgent({
+      name: 'searchStrAgent',
+      model: 'gemini-flash-latest',
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const stringTools = await stringModelAgent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-str-tool',
+          agent: stringModelAgent,
+          session: createSession({
+            id: 'sess-str-tool',
+            appName: 'overrideApp',
+            userId: 'user-1',
+          }),
+          sessionService: new InMemorySessionService(),
+          pluginManager: new PluginManager([plugin]),
+        }),
+      ),
+    );
+    expect(isGoogleSearchAgentTool(stringTools[1])).toBe(true);
+    expect(newLlmSpy).not.toHaveBeenCalled();
+
+    const modelLessAgent = new LlmAgent({
+      name: 'searchModelLessAgent',
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const resolveLlmSpy = vi.spyOn(modelLessAgent, 'resolveLlm');
+    const modelLessTools = await modelLessAgent.canonicalTools(
+      new ReadonlyContext(
+        new InvocationContext({
+          invocationId: 'inv-modelless-tool',
+          agent: modelLessAgent,
+          session: createSession({
+            id: 'sess-modelless-tool',
+            appName: 'overrideApp',
+            userId: 'user-1',
+          }),
+          sessionService: new InMemorySessionService(),
+          pluginManager: new PluginManager([plugin]),
+        }),
+      ),
+    );
+    expect(resolveLlmSpy).toHaveBeenCalledOnce();
+    expect(isGoogleSearchAgentTool(modelLessTools[1])).toBe(true);
+    expect(newLlmSpy).not.toHaveBeenCalled();
+  });
+
+  it('supports Runner.runAsync with supportCfc offline on gemini-2.5-flash via override without calling LLMRegistry.newLlm', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const overrideLlm = new StubOverrideLlm({model: 'gemini-2.5-flash'});
+    const runner = new Runner({
+      appName: 'cfcApp',
+      agent: new LlmAgent({name: 'cfcAgent', model: 'gemini-2.5-flash'}),
+      sessionService: new InMemorySessionService(),
+      plugins: [new ModelOverrideTestPlugin(() => overrideLlm)],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'cfcApp',
+      userId: 'user-1',
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello cfc'}]},
+      runConfig: createRunConfig({supportCfc: true}),
+    })) {
+      events.push(event);
+    }
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(
+      events.some((e) => e.content?.parts?.[0]?.text === 'cfc reply'),
+    ).toBe(true);
+  });
+
+  it('rejects unsupported supportCfc models in Runner before LLMRegistry.newLlm, plugin callbacks, or session append', async () => {
+    stubOfflineApiKeyEnv();
+    const newLlmSpy = vi.spyOn(LLMRegistry, 'newLlm');
+    const callbackSpy = vi.fn();
+    class SpyRunPlugin extends BasePlugin {
+      constructor() {
+        super('spyRunPlugin');
+      }
+      override async onUserMessageCallback() {
+        callbackSpy('onUserMessageCallback');
+        return undefined;
+      }
+      override async beforeRunCallback() {
+        callbackSpy('beforeRunCallback');
+        return undefined;
+      }
+    }
+    const runner = new Runner({
+      appName: 'cfcRejectApp',
+      agent: new LlmAgent({name: 'cfcLegacyAgent', model: 'gemini-1.5-flash'}),
+      sessionService: new InMemorySessionService(),
+      plugins: [new SpyRunPlugin()],
+    });
+    const session = await runner.sessionService.createSession({
+      appName: 'cfcRejectApp',
+      userId: 'user-1',
+    });
+
+    await expect(
+      (async () => {
+        for await (const _ of runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'hello'}]},
+          runConfig: createRunConfig({supportCfc: true}),
+        })) {
+          // drain
+        }
+      })(),
+    ).rejects.toThrow('CFC is not supported for model: gemini-1.5-flash');
+
+    expect(newLlmSpy).not.toHaveBeenCalled();
+    expect(callbackSpy).not.toHaveBeenCalled();
+    const persisted = await runner.sessionService.getSession({
+      appName: 'cfcRejectApp',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+    expect(persisted?.events).toEqual([]);
+  });
+
+  it('invokes beforeModelCall after beforeModelCallback, excludes generateContentAsync mutations, and skips on short-circuit', async () => {
+    const overrideLlm = new StubOverrideLlm({
+      model: 'gemini-flash-latest',
+      mutateRequestInPlace: (req) => {
+        req.contents.push({role: 'user', parts: [{text: 'in-place-mutation'}]});
+      },
+    });
+    const plugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const mutatingAgent = new LlmAgent({
+      name: 'beforeCallMutateAgent',
+      model: 'gemini-flash-latest',
+      beforeModelCallback: ({request}) => {
+        request.contents.push({role: 'user', parts: [{text: 'from-callback'}]});
+        return undefined;
+      },
+    });
+
+    await runDirectInvocation({agent: mutatingAgent, plugins: [plugin]});
+
+    expect(plugin.beforeModelCallRequests).toHaveLength(1);
+    const capturedTexts = plugin.beforeModelCallRequests[0]?.contents.map(
+      (c) => c.parts?.[0]?.text,
+    );
+    expect(capturedTexts).toEqual(['hello', 'from-callback']);
+
+    const shortCircuitPlugin = new ModelOverrideTestPlugin(() => overrideLlm);
+    const shortCircuitAgent = new LlmAgent({
+      name: 'shortCircuitAgent',
+      model: 'gemini-flash-latest',
+      beforeModelCallback: () => ({
+        content: {role: 'model', parts: [{text: 'short-circuited'}]},
+        partial: false,
+      }),
+    });
+
+    const shortCircuitEvents = await runDirectInvocation({
+      agent: shortCircuitAgent,
+      plugins: [shortCircuitPlugin],
+    });
+    expect(shortCircuitEvents[0]?.content?.parts?.[0]?.text).toBe(
+      'short-circuited',
+    );
+    expect(shortCircuitPlugin.beforeModelCallRequests).toHaveLength(0);
   });
 });

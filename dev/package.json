@@ -61,6 +61,7 @@
     "camelcase-keys": "^6.2.2",
     "commander": "^14.0.0",
     "cors": "^2.8.5",
+    "diff": "^9.0.0",
     "dotenv": "^17.2.3",
     "esbuild": "^0.28.1",
     "esbuild-shim-plugin": "^1.0.3",

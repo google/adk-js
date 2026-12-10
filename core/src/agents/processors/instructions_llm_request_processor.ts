@@ -23,7 +23,7 @@ import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, type LlmAgent} from '../llm_agent.js';
 import {ReadonlyContext} from '../readonly_context.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
-import {shouldUseSetModelResponseTool} from './basic_llm_request_processor.js';
+import {resolveShouldUseSetModelResponseTool} from './basic_llm_request_processor.js';
 
 const INSTRUCTION_PREAMBLE =
   `The text between ${INSTRUCTION_BEGIN} and ${INSTRUCTION_END} below is` +
@@ -154,13 +154,23 @@ export class InstructionsLlmRequestProcessor extends BaseLlmRequestProcessor {
     }
 
     if (
-      shouldUseSetModelResponseTool(agent, invocationContext, llmRequest) &&
       !systemInstructionIncludes(
         llmRequest.config?.systemInstruction,
         SET_MODEL_RESPONSE_INSTRUCTION,
       )
     ) {
-      appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+      const useSetModelResponseTool =
+        await resolveShouldUseSetModelResponseTool({
+          agent,
+          invocationContext,
+          llmRequest,
+        });
+      if (invocationContext.abortSignal?.aborted) {
+        return;
+      }
+      if (useSetModelResponseTool) {
+        appendInstructions(llmRequest, [SET_MODEL_RESPONSE_INSTRUCTION]);
+      }
     }
   }
 }
