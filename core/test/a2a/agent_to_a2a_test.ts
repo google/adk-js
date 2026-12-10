@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {AgentCard, SecurityScheme, type Task} from '@a2a-js/sdk';
+import {AgentCard, SecurityScheme, type Task, TaskState} from '@a2a-js/sdk';
 import {
   DefaultRequestHandler,
   InMemoryTaskStore,
@@ -100,9 +100,25 @@ vi.mock('../../src/a2a/agent_executor.js', () => ({
   }),
 }));
 
+/** An interface of a mocked card, for the given A2A protocol version. */
+function mockInterface(protocolVersion: string) {
+  return {
+    url: 'http://localhost:8000/jsonrpc',
+    protocolBinding: 'JSONRPC',
+    protocolVersion,
+    tenant: '',
+  };
+}
+
 vi.mock('../../src/a2a/agent_card.js', () => ({
-  getA2AAgentCard: vi.fn().mockResolvedValue({name: 'mocked_card'}),
-  resolveAgentCard: vi.fn().mockResolvedValue({name: 'resolved_card'}),
+  getA2AAgentCard: vi.fn().mockResolvedValue({
+    name: 'mocked_card',
+    supportedInterfaces: [mockInterface('1.0'), mockInterface('0.3')],
+  }),
+  resolveAgentCard: vi.fn().mockResolvedValue({
+    name: 'resolved_card',
+    supportedInterfaces: [mockInterface('1.0'), mockInterface('0.3')],
+  }),
 }));
 
 // toA2a forwards these to getA2AAgentCard even when neither was configured.
@@ -132,11 +148,35 @@ describe('toA2a', () => {
     expect(expressMock.json).toHaveBeenCalledWith({limit: '50mb'});
     expect(app.use).toHaveBeenCalledWith('json_middleware');
 
+    // A2A v1.0 first, then v0.3 on the same URLs so the compatibility layer
+    // answers v0.3 clients.
     expect(getA2AAgentCard).toHaveBeenCalledWith(
       agent,
       [
-        {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-        {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+        {
+          url: 'http://localhost:8000/jsonrpc',
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '1.0',
+          tenant: '',
+        },
+        {
+          url: 'http://localhost:8000/rest',
+          protocolBinding: 'HTTP+JSON',
+          protocolVersion: '1.0',
+          tenant: '',
+        },
+        {
+          url: 'http://localhost:8000/jsonrpc',
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '0.3',
+          tenant: '',
+        },
+        {
+          url: 'http://localhost:8000/rest',
+          protocolBinding: 'HTTP+JSON',
+          protocolVersion: '0.3',
+          tenant: '',
+        },
       ],
       NO_CARD_SECURITY,
     );
@@ -152,11 +192,19 @@ describe('toA2a', () => {
 
     expect(DefaultRequestHandler).toHaveBeenCalled();
 
-    expect(agentCardHandler).toHaveBeenCalled();
-    expect(restHandler).toHaveBeenCalled();
+    expect(agentCardHandler).toHaveBeenCalledWith({
+      agentCardProvider: expect.any(Object),
+      legacyCompat: {enabled: true},
+    });
+    expect(restHandler).toHaveBeenCalledWith({
+      requestHandler: expect.any(Object),
+      userBuilder: 'noAuthentication',
+      legacyCompat: {enabled: true},
+    });
     expect(jsonRpcHandler).toHaveBeenCalledWith({
       requestHandler: expect.any(Object),
       userBuilder: 'noAuthentication',
+      legacyCompat: {enabled: true},
     });
 
     expect(app.use).toHaveBeenCalledWith(
@@ -195,8 +243,30 @@ describe('toA2a', () => {
     expect(getA2AAgentCard).toHaveBeenCalledWith(
       agent,
       [
-        {url: 'https://custom-host:9000api/v1/jsonrpc', transport: 'JSONRPC'},
-        {url: 'https://custom-host:9000api/v1/rest', transport: 'HTTP+JSON'},
+        {
+          url: 'https://custom-host:9000api/v1/jsonrpc',
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '1.0',
+          tenant: '',
+        },
+        {
+          url: 'https://custom-host:9000api/v1/rest',
+          protocolBinding: 'HTTP+JSON',
+          protocolVersion: '1.0',
+          tenant: '',
+        },
+        {
+          url: 'https://custom-host:9000api/v1/jsonrpc',
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '0.3',
+          tenant: '',
+        },
+        {
+          url: 'https://custom-host:9000api/v1/rest',
+          protocolBinding: 'HTTP+JSON',
+          protocolVersion: '0.3',
+          tenant: '',
+        },
       ],
       NO_CARD_SECURITY,
     );
@@ -252,8 +322,30 @@ describe('toA2a', () => {
       expect(getA2AAgentCard).toHaveBeenCalledWith(
         agent,
         [
-          {url: `${expectedBase}/jsonrpc`, transport: 'JSONRPC'},
-          {url: `${expectedBase}/rest`, transport: 'HTTP+JSON'},
+          {
+            url: `${expectedBase}/jsonrpc`,
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: `${expectedBase}/rest`,
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: `${expectedBase}/jsonrpc`,
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
+          {
+            url: `${expectedBase}/rest`,
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
         ],
         NO_CARD_SECURITY,
       );
@@ -284,6 +376,32 @@ describe('toA2a', () => {
 
     expect(resolveAgentCard).toHaveBeenCalledWith(card, undefined);
     expect(getA2AAgentCard).not.toHaveBeenCalled();
+  });
+
+  it('turns the v0.3 compatibility layer off for a card that declares only v1.0', async () => {
+    vi.mocked(resolveAgentCard).mockResolvedValueOnce({
+      name: 'v1_only_card',
+      supportedInterfaces: [mockInterface('1.0')],
+    } as unknown as AgentCard);
+
+    await toA2a(agent, {
+      agentCard: 'path/to/card.json',
+      allowUnauthenticated: true,
+    });
+
+    // With it on, the card endpoint would answer a request without an
+    // A2A-Version header with an error: the card has no v0.3 interface to
+    // build a v0.3 card from.
+    const legacyCompat = {enabled: false};
+    expect(agentCardHandler).toHaveBeenCalledWith(
+      expect.objectContaining({legacyCompat}),
+    );
+    expect(restHandler).toHaveBeenCalledWith(
+      expect.objectContaining({legacyCompat}),
+    );
+    expect(jsonRpcHandler).toHaveBeenCalledWith(
+      expect.objectContaining({legacyCompat}),
+    );
   });
 
   it('forwards resolveAgentCardOptions to resolveAgentCard when provided', async () => {
@@ -327,10 +445,12 @@ describe('toA2a', () => {
       expect(restHandler).toHaveBeenCalledWith({
         requestHandler: expect.any(Object),
         userBuilder: 'noAuthentication',
+        legacyCompat: {enabled: true},
       });
       expect(jsonRpcHandler).toHaveBeenCalledWith({
         requestHandler: expect.any(Object),
         userBuilder: 'noAuthentication',
+        legacyCompat: {enabled: true},
       });
 
       warnSpy.mockRestore();
@@ -350,10 +470,12 @@ describe('toA2a', () => {
       expect(restHandler).toHaveBeenCalledWith({
         requestHandler: expect.any(Object),
         userBuilder: authenticator,
+        legacyCompat: {enabled: true},
       });
       expect(jsonRpcHandler).toHaveBeenCalledWith({
         requestHandler: expect.any(Object),
         userBuilder: authenticator,
+        legacyCompat: {enabled: true},
       });
       expect(warnSpy).not.toHaveBeenCalled();
 
@@ -410,8 +532,30 @@ describe('toA2a', () => {
       expect(getA2AAgentCard).toHaveBeenCalledWith(
         workflow,
         [
-          {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-          {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+          {
+            url: 'http://localhost:8000/jsonrpc',
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/rest',
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/jsonrpc',
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/rest',
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
         ],
         NO_CARD_SECURITY,
       );
@@ -435,11 +579,27 @@ describe('toA2a', () => {
           [
             {
               url: 'http://localhost:8000/analysis-agent/jsonrpc',
-              transport: 'JSONRPC',
+              protocolBinding: 'JSONRPC',
+              protocolVersion: '1.0',
+              tenant: '',
             },
             {
               url: 'http://localhost:8000/analysis-agent/rest',
-              transport: 'HTTP+JSON',
+              protocolBinding: 'HTTP+JSON',
+              protocolVersion: '1.0',
+              tenant: '',
+            },
+            {
+              url: 'http://localhost:8000/analysis-agent/jsonrpc',
+              protocolBinding: 'JSONRPC',
+              protocolVersion: '0.3',
+              tenant: '',
+            },
+            {
+              url: 'http://localhost:8000/analysis-agent/rest',
+              protocolBinding: 'HTTP+JSON',
+              protocolVersion: '0.3',
+              tenant: '',
             },
           ],
           NO_CARD_SECURITY,
@@ -475,8 +635,30 @@ describe('toA2a', () => {
         expect(getA2AAgentCard).toHaveBeenCalledWith(
           agent,
           [
-            {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-            {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+            {
+              url: 'http://localhost:8000/jsonrpc',
+              protocolBinding: 'JSONRPC',
+              protocolVersion: '1.0',
+              tenant: '',
+            },
+            {
+              url: 'http://localhost:8000/rest',
+              protocolBinding: 'HTTP+JSON',
+              protocolVersion: '1.0',
+              tenant: '',
+            },
+            {
+              url: 'http://localhost:8000/jsonrpc',
+              protocolBinding: 'JSONRPC',
+              protocolVersion: '0.3',
+              tenant: '',
+            },
+            {
+              url: 'http://localhost:8000/rest',
+              protocolBinding: 'HTTP+JSON',
+              protocolVersion: '0.3',
+              tenant: '',
+            },
           ],
           NO_CARD_SECURITY,
         );
@@ -501,11 +683,27 @@ describe('toA2a', () => {
         [
           {
             url: 'http://localhost:8000/team/agent/jsonrpc',
-            transport: 'JSONRPC',
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '1.0',
+            tenant: '',
           },
           {
             url: 'http://localhost:8000/team/agent/rest',
-            transport: 'HTTP+JSON',
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/team/agent/jsonrpc',
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/team/agent/rest',
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '0.3',
+            tenant: '',
           },
         ],
         NO_CARD_SECURITY,
@@ -553,8 +751,30 @@ describe('toA2a', () => {
       expect(getA2AAgentCard).toHaveBeenCalledWith(
         agent,
         [
-          {url: `${expectedBase}/jsonrpc`, transport: 'JSONRPC'},
-          {url: `${expectedBase}/rest`, transport: 'HTTP+JSON'},
+          {
+            url: `${expectedBase}/jsonrpc`,
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: `${expectedBase}/rest`,
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: `${expectedBase}/jsonrpc`,
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
+          {
+            url: `${expectedBase}/rest`,
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
         ],
         NO_CARD_SECURITY,
       );
@@ -600,6 +820,12 @@ describe('toA2a', () => {
         expect.anything(),
         customTaskStore,
         expect.anything(),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {keepBusAliveStates: []},
       );
     });
 
@@ -627,12 +853,20 @@ describe('toA2a', () => {
         undefined,
         customPushStore,
         undefined,
+        undefined,
+        undefined,
+        {keepBusAliveStates: []},
       );
     });
 
     it('forwards securitySchemes and defaultSkillSecurity to getA2AAgentCard', async () => {
       const securitySchemes: Record<string, SecurityScheme> = {
-        api: {type: 'apiKey', in: 'header', name: 'X-Api-Key'},
+        api: {
+          scheme: {
+            $case: 'apiKeySecurityScheme',
+            value: {description: '', location: 'header', name: 'X-Api-Key'},
+          },
+        },
       };
       const defaultSkillSecurity: SkillSecurity = [{api: []}];
 
@@ -645,8 +879,30 @@ describe('toA2a', () => {
       expect(getA2AAgentCard).toHaveBeenCalledWith(
         agent,
         [
-          {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-          {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+          {
+            url: 'http://localhost:8000/jsonrpc',
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/rest',
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '1.0',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/jsonrpc',
+            protocolBinding: 'JSONRPC',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
+          {
+            url: 'http://localhost:8000/rest',
+            protocolBinding: 'HTTP+JSON',
+            protocolVersion: '0.3',
+            tenant: '',
+          },
         ],
         {
           securitySchemes,
@@ -794,10 +1050,19 @@ describe('toA2a', () => {
       state: 'submitted' | 'working' = 'submitted',
     ): Task {
       return {
-        kind: 'task',
         id,
         contextId: `ctx-${id}`,
-        status: {state},
+        artifacts: [],
+        history: [],
+        metadata: undefined,
+        status: {
+          state:
+            state === 'working'
+              ? TaskState.TASK_STATE_WORKING
+              : TaskState.TASK_STATE_SUBMITTED,
+          message: undefined,
+          timestamp: undefined,
+        },
       };
     }
 
@@ -812,6 +1077,15 @@ describe('toA2a', () => {
             backingMap.set(task.id, task);
           },
           load: async (taskId: string) => backingMap.get(taskId),
+          list: async () => {
+            const tasks = Array.from(backingMap.values());
+            return {
+              tasks,
+              nextPageToken: '',
+              pageSize: 50,
+              totalSize: tasks.length,
+            };
+          },
         } as unknown as InMemoryTaskStore;
       });
 
@@ -844,8 +1118,8 @@ describe('toA2a', () => {
         kind: 'user',
         userId: 'bob',
       }))({} as express.Request);
-      const aliceCtx = new ServerCallContext(undefined, aliceUser);
-      const bobCtx = new ServerCallContext(undefined, bobUser);
+      const aliceCtx = new ServerCallContext({user: aliceUser});
+      const bobCtx = new ServerCallContext({user: bobUser});
 
       const initialTask = createFakeTask('task-1', 'submitted');
       await taskStore.save(initialTask, aliceCtx);
@@ -887,9 +1161,9 @@ describe('toA2a', () => {
         kind: 'service',
         userId: 'gateway-service',
       }))({} as express.Request);
-      const aliceCtx = new ServerCallContext(undefined, aliceUser);
-      const bobCtx = new ServerCallContext(undefined, bobUser);
-      const serviceCtx = new ServerCallContext(undefined, serviceUser);
+      const aliceCtx = new ServerCallContext({user: aliceUser});
+      const bobCtx = new ServerCallContext({user: bobUser});
+      const serviceCtx = new ServerCallContext({user: serviceUser});
 
       const initialTask = createFakeTask('task-service', 'submitted');
       await taskStore.save(initialTask, aliceCtx);
@@ -910,9 +1184,11 @@ describe('toA2a', () => {
 
     it('allows unauthenticated and missing contexts to access unauthenticated-created tasks', async () => {
       const {taskStore} = await buildWrappedDefaultTaskStore();
-      const unauthCtx = new ServerCallContext(undefined, {
-        isAuthenticated: false,
-        userName: '',
+      const unauthCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: false,
+          userName: '',
+        },
       });
       const task = createFakeTask('task-unauth', 'submitted');
 
@@ -921,20 +1197,27 @@ describe('toA2a', () => {
       await expect(taskStore.load('task-unauth', unauthCtx)).resolves.toEqual(
         task,
       );
-      await expect(taskStore.load('task-unauth', undefined)).resolves.toEqual(
-        task,
-      );
+      await expect(
+        taskStore.load(
+          'task-unauth',
+          undefined as unknown as ServerCallContext,
+        ),
+      ).resolves.toEqual(task);
     });
 
     it('enforces ownership for custom authenticated UserBuilders without a caller-kind marker', async () => {
       const {taskStore} = await buildWrappedDefaultTaskStore();
-      const customAliceCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'custom-alice',
+      const customAliceCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'custom-alice',
+        },
       });
-      const customBobCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'custom-bob',
+      const customBobCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'custom-bob',
+        },
       });
       const task = createFakeTask('task-custom', 'submitted');
 
@@ -963,11 +1246,13 @@ describe('toA2a', () => {
         kind: 'service',
         userId: 'gateway-service',
       }))({} as express.Request);
-      const aliceCtx = new ServerCallContext(undefined, aliceUser);
-      const serviceCtx = new ServerCallContext(undefined, serviceUser);
-      const unauthCtx = new ServerCallContext(undefined, {
-        isAuthenticated: false,
-        userName: '',
+      const aliceCtx = new ServerCallContext({user: aliceUser});
+      const serviceCtx = new ServerCallContext({user: serviceUser});
+      const unauthCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: false,
+          userName: '',
+        },
       });
 
       await taskStore.save(createFakeTask('task-alice', 'submitted'), aliceCtx);
@@ -977,7 +1262,7 @@ describe('toA2a', () => {
         taskStore.load('task-alice', unauthCtx),
       ).resolves.toBeUndefined();
       await expect(
-        taskStore.load('task-alice', undefined),
+        taskStore.load('task-alice', undefined as unknown as ServerCallContext),
       ).resolves.toBeUndefined();
       await expect(
         taskStore.save(createFakeTask('task-alice', 'working'), unauthCtx),
@@ -1003,11 +1288,13 @@ describe('toA2a', () => {
         kind: 'service',
         userId: 'gateway-service',
       }))({} as express.Request);
-      const aliceCtx = new ServerCallContext(undefined, aliceUser);
-      const serviceCtx = new ServerCallContext(undefined, serviceUser);
-      const unauthCtx = new ServerCallContext(undefined, {
-        isAuthenticated: false,
-        userName: '',
+      const aliceCtx = new ServerCallContext({user: aliceUser});
+      const serviceCtx = new ServerCallContext({user: serviceUser});
+      const unauthCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: false,
+          userName: '',
+        },
       });
 
       const svcTask = createFakeTask('task-svc-owned', 'submitted');
@@ -1047,16 +1334,23 @@ describe('toA2a', () => {
       'fails closed for authenticated custom UserBuilder with $label',
       async ({userName}) => {
         const {taskStore} = await buildWrappedDefaultTaskStore();
-        const aliceCtx = new ServerCallContext(undefined, {
-          isAuthenticated: true,
-          userName: 'alice',
+        const aliceCtx = new ServerCallContext({
+          user: {
+            isAuthenticated: true,
+            userName: 'alice',
+          },
         });
-        const badUserCtx = new ServerCallContext(undefined, {
-          isAuthenticated: true,
-          userName,
+        const badUserCtx = new ServerCallContext({
+          user: {
+            isAuthenticated: true,
+            userName,
+          },
         });
         const unauthTask = createFakeTask('task-unowned', 'submitted');
-        await taskStore.save(unauthTask, undefined);
+        await taskStore.save(
+          unauthTask,
+          undefined as unknown as ServerCallContext,
+        );
         await taskStore.save(
           createFakeTask('task-owned', 'submitted'),
           aliceCtx,
@@ -1105,13 +1399,17 @@ describe('toA2a', () => {
         );
       }
 
-      const aliceCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'alice',
+      const aliceCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'alice',
+        },
       });
-      const bobCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'bob',
+      const bobCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'bob',
+        },
       });
 
       const firstSavePromise = taskStore.save(
@@ -1169,17 +1467,23 @@ describe('toA2a', () => {
         );
       }
 
-      const paddedAliceCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: '  alice  ',
+      const paddedAliceCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: '  alice  ',
+        },
       });
-      const trimmedAliceCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'alice',
+      const trimmedAliceCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'alice',
+        },
       });
-      const bobCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'bob',
+      const bobCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'bob',
+        },
       });
 
       const firstSave = taskStore.save(
@@ -1237,17 +1541,23 @@ describe('toA2a', () => {
         );
       }
 
-      const aliceCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'alice',
+      const aliceCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'alice',
+        },
       });
-      const bobCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'bob',
+      const bobCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'bob',
+        },
       });
-      const unauthCtx = new ServerCallContext(undefined, {
-        isAuthenticated: false,
-        userName: '',
+      const unauthCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: false,
+          userName: '',
+        },
       });
 
       const firstSave = taskStore.save(
@@ -1313,13 +1623,17 @@ describe('toA2a', () => {
         );
       }
 
-      const aliceCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'alice',
+      const aliceCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'alice',
+        },
       });
-      const bobCtx = new ServerCallContext(undefined, {
-        isAuthenticated: true,
-        userName: 'bob',
+      const bobCtx = new ServerCallContext({
+        user: {
+          isAuthenticated: true,
+          userName: 'bob',
+        },
       });
 
       const firstSave = taskStore.save(
@@ -1342,6 +1656,66 @@ describe('toA2a', () => {
       await expect(taskStore.load('task-both-fail', bobCtx)).resolves.toEqual(
         bobTask,
       );
+    });
+
+    it('isolates task listings per owner without leaking totalSize', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const aliceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'alice',
+      }))({} as express.Request);
+      const bobUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'bob',
+      }))({} as express.Request);
+      const serviceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'service',
+        userId: 'gateway-service',
+      }))({} as express.Request);
+      const aliceCtx = new ServerCallContext({user: aliceUser});
+      const bobCtx = new ServerCallContext({user: bobUser});
+      const serviceCtx = new ServerCallContext({user: serviceUser});
+      const unauthCtx = new ServerCallContext({
+        user: {isAuthenticated: false, userName: ''},
+      });
+
+      const aliceTask = createFakeTask('task-alice', 'submitted');
+      const bobTask = createFakeTask('task-bob', 'submitted');
+      const unauthTask = createFakeTask('task-unauth', 'submitted');
+      await taskStore.save(aliceTask, aliceCtx);
+      await taskStore.save(bobTask, bobCtx);
+      await taskStore.save(unauthTask, unauthCtx);
+
+      const listParams = {
+        tenant: '',
+        contextId: '',
+        status: TaskState.TASK_STATE_UNSPECIFIED,
+        pageToken: '',
+        statusTimestampAfter: undefined,
+      };
+
+      const aliceList = await taskStore.list(listParams, aliceCtx);
+      expect(aliceList.tasks.map((t) => t.id)).toEqual(['task-alice']);
+      expect(aliceList.totalSize).toBe(1);
+
+      const bobList = await taskStore.list(listParams, bobCtx);
+      expect(bobList.tasks.map((t) => t.id)).toEqual(['task-bob']);
+      expect(bobList.totalSize).toBe(1);
+
+      const unauthList = await taskStore.list(listParams, unauthCtx);
+      expect(unauthList.tasks.map((t) => t.id)).toEqual(['task-unauth']);
+      expect(unauthList.totalSize).toBe(1);
+
+      const serviceList = await taskStore.list(listParams, serviceCtx);
+      expect(serviceList.tasks.map((t) => t.id)).toEqual([
+        'task-alice',
+        'task-bob',
+        'task-unauth',
+      ]);
+      expect(serviceList.totalSize).toBe(3);
     });
   });
 });

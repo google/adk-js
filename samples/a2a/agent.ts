@@ -21,13 +21,17 @@
  *   npm run sample -- samples/a2a/agent.ts
  */
 
-import type {MessageSendParams} from '@a2a-js/sdk';
+import type {SendMessageRequest, StreamResponse} from '@a2a-js/sdk';
 import type {Client} from '@a2a-js/sdk/client';
-import {ExecutionEventBus, RequestContext} from '@a2a-js/sdk/server';
+import {
+  AgentExecutionEvent,
+  ExecutionEventBus,
+  RequestContext,
+  ServerCallContext,
+} from '@a2a-js/sdk/server';
 import {
   A2AAgentExecutor,
   type A2APartToGenAIPartConverter,
-  A2AStreamEventData,
   AGENT_CARD_PATH,
   AgentCardBuilder,
   BaseAgent,
@@ -116,13 +120,13 @@ class OrderStatusWorkerAgent extends BaseAgent {
  */
 function createInMemoryA2AClient(
   executor: A2AAgentExecutor,
-  recordedA2AEvents?: A2AStreamEventData[],
+  recordedA2AEvents?: AgentExecutionEvent[],
 ): Client {
   const streamAdapter = {
     async *sendMessageStream(
-      params: MessageSendParams,
-    ): AsyncGenerator<A2AStreamEventData, void, undefined> {
-      const busEvents: A2AStreamEventData[] = [];
+      params: SendMessageRequest,
+    ): AsyncGenerator<StreamResponse, void, undefined> {
+      const busEvents: AgentExecutionEvent[] = [];
       const eventBus: ExecutionEventBus = {
         publish(event) {
           busEvents.push(event);
@@ -143,14 +147,17 @@ function createInMemoryA2AClient(
         finished() {},
       };
       const requestContext = new RequestContext(
-        params.message,
-        params.message.taskId ?? 'task-ord-42',
-        params.message.contextId ?? 'ctx-ord-42',
+        params,
+        params.message?.taskId || 'task-ord-42',
+        params.message?.contextId || 'ctx-ord-42',
+        new ServerCallContext(),
       );
 
       await executor.execute(requestContext, eventBus);
-      for (const item of busEvents) {
-        yield item;
+      // An A2A v1.0 stream wraps each event in a `StreamResponse`, whose
+      // payload cases share the names of the executor's event kinds.
+      for (const {kind, data} of busEvents) {
+        yield {payload: {$case: kind, value: data}} as StreamResponse;
       }
     },
   };
@@ -193,7 +200,12 @@ class CustomConverterWorkerAgent extends BaseAgent {
 async function runCustomPartConverterDemo(): Promise<string> {
   const customWorker = new CustomConverterWorkerAgent();
   const customCard = await getA2AAgentCard(customWorker, [
-    {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
+    {
+      url: 'http://localhost:8000/jsonrpc',
+      protocolBinding: 'JSONRPC',
+      protocolVersion: '1.0',
+      tenant: '',
+    },
   ]);
 
   const genAIPartConverter: GenAIPartToA2APartConverter = (part) => {
@@ -201,14 +213,29 @@ async function runCustomPartConverterDemo(): Promise<string> {
       return undefined;
     }
     if (part.text) {
-      return [toA2APart(part), {kind: 'data', data: {tag: 'audited'}}];
+      return [
+        toA2APart(part),
+        {
+          content: {$case: 'data', value: {tag: 'audited'}},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+      ];
     }
     return toA2APart(part);
   };
 
   const a2aPartConverter: A2APartToGenAIPartConverter = (a2aPart) => {
-    if (a2aPart.kind === 'data' && 'tag' in a2aPart.data) {
-      return {text: `[tag:${String(a2aPart.data['tag'])}]`};
+    if (
+      a2aPart.content?.$case === 'data' &&
+      a2aPart.content?.value &&
+      typeof a2aPart.content.value === 'object' &&
+      'tag' in a2aPart.content.value
+    ) {
+      return {
+        text: `[tag:${String((a2aPart.content.value as Record<string, unknown>)['tag'])}]`,
+      };
     }
     return toGenAIPart(a2aPart);
   };
@@ -271,11 +298,21 @@ class A2AShowcaseAgent extends BaseAgent {
       agentVersion: '1.0.0',
       defaultSkillSecurity: [{bearer: []}],
       securitySchemes: {
-        bearer: {type: 'http', scheme: 'Bearer'},
+        bearer: {
+          scheme: {
+            $case: 'httpAuthSecurityScheme',
+            value: {scheme: 'Bearer', description: '', bearerFormat: ''},
+          },
+        },
       },
     }).build();
     const card = await getA2AAgentCard(worker, [
-      {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
+      {
+        url: 'http://localhost:8000/jsonrpc',
+        protocolBinding: 'JSONRPC',
+        protocolVersion: '1.0',
+        tenant: '',
+      },
     ]);
 
     const workerRunner = new InMemoryRunner({
@@ -283,7 +320,7 @@ class A2AShowcaseAgent extends BaseAgent {
       appName: worker.name,
     });
     const executor = new A2AAgentExecutor({runner: workerRunner});
-    const a2aEvents: A2AStreamEventData[] = [];
+    const a2aEvents: AgentExecutionEvent[] = [];
     const client = createInMemoryA2AClient(executor, a2aEvents);
 
     const remoteAgent = new RemoteA2AAgent({
@@ -327,8 +364,8 @@ class A2AShowcaseAgent extends BaseAgent {
 
     const lines = [
       `Agent card path constant: ${AGENT_CARD_PATH}`,
-      `AgentCardBuilder card: ${builderCard.name} v${builderCard.version} @ ${builderCard.url}`,
-      `Agent card: ${card.name} (${card.preferredTransport}, skills: ${card.skills.map((s) => s.id).join(', ')})`,
+      `AgentCardBuilder card: ${builderCard.name} v${builderCard.version} @ ${builderCard.supportedInterfaces[0]?.url}`,
+      `Agent card: ${card.name} (${card.supportedInterfaces[0].protocolBinding} A2A ${card.supportedInterfaces[0].protocolVersion}, skills: ${card.skills.map((s) => s.id).join(', ')})`,
       `A2A stream events published: ${a2aEvents.map((e) => e.kind).join(', ')}`,
       `Reconstructed ADK events: ${reconstructedEvents.length} (calls: ${callNames.join(', ')}; responses: ${responseNames.join(', ')})`,
       `Remote reply: ${finalText}`,

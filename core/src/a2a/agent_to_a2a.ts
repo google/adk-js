@@ -5,11 +5,16 @@
  */
 
 import {
+  A2A_PROTOCOL_VERSION,
   AGENT_CARD_PATH,
   AgentCard,
+  AgentInterface,
+  type ListTasksRequest,
+  type ListTasksResponse,
   SecurityScheme,
   type Task,
 } from '@a2a-js/sdk';
+import {A2A_LEGACY_PROTOCOL_VERSION} from '@a2a-js/sdk/compat/v0_3';
 import {
   InMemoryTaskStore,
   PushNotificationSender,
@@ -113,6 +118,13 @@ function getTaskCallerPolicy(context?: ServerCallContext): TaskCallerPolicy {
   };
 }
 
+function encodeListCursor(task: Task): string {
+  return Buffer.from(
+    JSON.stringify({id: task.id, timestamp: task.status?.timestamp ?? ''}),
+    'utf8',
+  ).toString('base64url');
+}
+
 /**
  * Wraps the default `InMemoryTaskStore` to isolate tasks per authenticated
  * end-user while allowing unauthenticated development mode (only for unowned
@@ -122,6 +134,64 @@ class UserScopedTaskStore implements TaskStore {
   private readonly taskOwners = new Map<string, TaskOwnerRecord>();
 
   constructor(private readonly delegate: TaskStore) {}
+
+  async list(
+    params: ListTasksRequest,
+    context?: ServerCallContext,
+  ): Promise<ListTasksResponse> {
+    const policy = getTaskCallerPolicy(context);
+    const pageSize = params.pageSize ?? 50;
+
+    if (policy.kind === 'service') {
+      return this.delegate.list(params, context as ServerCallContext);
+    }
+    if (policy.kind === 'user' && policy.owner === null) {
+      return {tasks: [], nextPageToken: '', pageSize, totalSize: 0};
+    }
+
+    // Collect every task matching the delegate's filters, then retain only
+    // tasks visible to the caller so neither tasks nor totalSize leak across
+    // owners.
+    const visible: Task[] = [];
+    let delegateToken: string | undefined;
+    for (;;) {
+      const response = await this.delegate.list(
+        {...params, pageSize: 100, pageToken: delegateToken ?? ''},
+        context as ServerCallContext,
+      );
+      for (const task of response.tasks) {
+        const existing = this.taskOwners.get(task.id);
+        const allowed =
+          policy.kind === 'unauthenticated'
+            ? existing === undefined ||
+              existing.owner === UNAUTHENTICATED_TASK_OWNER
+            : existing?.owner === policy.owner;
+        if (allowed) {
+          visible.push(task);
+        }
+      }
+      if (!response.nextPageToken) {
+        break;
+      }
+      delegateToken = response.nextPageToken;
+    }
+
+    const totalSize = visible.length;
+    let remaining = visible;
+    if (params.pageToken) {
+      const cursorIndex = remaining.findIndex(
+        (task) => encodeListCursor(task) === params.pageToken,
+      );
+      remaining = cursorIndex === -1 ? [] : remaining.slice(cursorIndex + 1);
+    }
+
+    const tasks = remaining.slice(0, pageSize);
+    const nextPageToken =
+      remaining.length > pageSize
+        ? encodeListCursor(tasks[tasks.length - 1])
+        : '';
+    return {tasks, nextPageToken, pageSize, totalSize};
+  }
 
   async save(task: Task, context?: ServerCallContext): Promise<void> {
     const policy = getTaskCallerPolicy(context);
@@ -176,7 +246,7 @@ class UserScopedTaskStore implements TaskStore {
 
     record.pendingSaves++;
     try {
-      await this.delegate.save(task, context);
+      await this.delegate.save(task, context as ServerCallContext);
       record.pendingSaves--;
       record.settled = true;
     } catch (error: unknown) {
@@ -201,7 +271,7 @@ class UserScopedTaskStore implements TaskStore {
 
     switch (policy.kind) {
       case 'service':
-        return this.delegate.load(taskId, context);
+        return this.delegate.load(taskId, context as ServerCallContext);
       case 'unauthenticated':
         if (
           existing !== undefined &&
@@ -209,12 +279,12 @@ class UserScopedTaskStore implements TaskStore {
         ) {
           return undefined;
         }
-        return this.delegate.load(taskId, context);
+        return this.delegate.load(taskId, context as ServerCallContext);
       case 'user':
         if (policy.owner === null || existing?.owner !== policy.owner) {
           return undefined;
         }
-        return this.delegate.load(taskId, context);
+        return this.delegate.load(taskId, context as ServerCallContext);
       default: {
         const exhaustive: never = policy;
         throw new Error(`Unknown caller policy: ${JSON.stringify(exhaustive)}`);
@@ -386,7 +456,51 @@ function resolveA2aUserBuilder(
 }
 
 /**
+ * Builds the interfaces `toA2a` serves: JSON-RPC and HTTP+JSON, each for
+ * A2A v1.0 first and then for A2A v0.3 on the same URL.
+ *
+ * The v0.3 entries are what lets the compatibility layer of `@a2a-js/sdk`
+ * answer a v0.3 client: it accepts a request only for a protocol version the
+ * card declares, and it builds the v0.3 card from them. A v1.0 client picks the
+ * v1.0 entries.
+ */
+function buildAgentInterfaces(rpcUrl: string): AgentInterface[] {
+  const endpoints = [
+    {url: `${rpcUrl}/jsonrpc`, protocolBinding: 'JSONRPC'},
+    {url: `${rpcUrl}/rest`, protocolBinding: 'HTTP+JSON'},
+  ];
+  return [A2A_PROTOCOL_VERSION, A2A_LEGACY_PROTOCOL_VERSION].flatMap(
+    (protocolVersion) =>
+      endpoints.map(({url, protocolBinding}) => ({
+        url,
+        protocolBinding,
+        protocolVersion,
+        tenant: '',
+      })),
+  );
+}
+
+/**
+ * Reports whether a card declares an A2A v0.3 interface: one whose protocol
+ * version is in [0.3, 1.0), or that names no version, which A2A reads as 0.3.
+ */
+function declaresLegacyInterface(agentCard: AgentCard): boolean {
+  return (agentCard.supportedInterfaces ?? []).some(
+    ({protocolVersion}) => !protocolVersion || /^0\./.test(protocolVersion),
+  );
+}
+
+/**
  * Converts an ADK agent to an Express application with A2A handlers.
+ *
+ * The handlers serve A2A v1.0. When the card declares an A2A v0.3 interface
+ * (the generated card does), they also answer A2A v0.3 clients through the
+ * compatibility layer of `@a2a-js/sdk`: a request without an `A2A-Version`
+ * header, or with `A2A-Version: 0.3`, is served as v0.3, and the agent card
+ * endpoint returns the v1.0 card to a request with `A2A-Version: 1.0` and
+ * otherwise a v0.3 card that also lists the v1.0 interfaces. For a card that
+ * declares only v1.0 interfaces, the compatibility layer stays off and the
+ * card endpoint always returns the v1.0 card.
  *
  * @param agent The ADK agent or workflow to convert
  * @param options Configuration options
@@ -447,19 +561,9 @@ export async function toA2a(
     defaultSkillSecurity = undefined;
   }
 
-  const transports = [
-    {
-      url: `${rpcUrl}/jsonrpc`,
-      transport: 'JSONRPC',
-    },
-    {
-      url: `${rpcUrl}/rest`,
-      transport: 'HTTP+JSON',
-    },
-  ];
   const agentCard = options.agentCard
     ? await resolveAgentCard(options.agentCard, options.resolveAgentCardOptions)
-    : await getA2AAgentCard(agent, transports, {
+    : await getA2AAgentCard(agent, buildAgentInterfaces(rpcUrl), {
         securitySchemes,
         defaultSkillSecurity,
       });
@@ -485,8 +589,13 @@ export async function toA2a(
         },
       });
 
-  const taskStore =
-    options.taskStore ?? new UserScopedTaskStore(new InMemoryTaskStore());
+  // Pass a shared owner scope to the delegate store so `UserScopedTaskStore`
+  // is the single source of truth for ownership isolation (allowing `'service'`
+  // callers to access user-owned tasks while isolating end users from each
+  // other).
+  const taskStore: TaskStore =
+    options.taskStore ??
+    new UserScopedTaskStore(new InMemoryTaskStore(() => ''));
   const requestHandler =
     options.pushConfigStore !== undefined ||
     options.pushNotificationSender !== undefined
@@ -500,6 +609,8 @@ export async function toA2a(
         )
       : new AdkDefaultRequestHandler(agentCard, taskStore, agentExecutor);
 
+  const legacyCompat = {enabled: declaresLegacyInterface(agentCard)};
+
   const app = options.app ?? expressFactory();
   if (!options.app) {
     // Parse JSON bodies only. `application/x-www-form-urlencoded` is a
@@ -512,7 +623,10 @@ export async function toA2a(
 
   app.use(
     `${basePath}/${AGENT_CARD_PATH}`,
-    a2aExpress.agentCardHandler({agentCardProvider: requestHandler}),
+    a2aExpress.agentCardHandler({
+      agentCardProvider: requestHandler,
+      legacyCompat,
+    }),
   );
   app.use(
     `${basePath}/rest`,
@@ -520,6 +634,7 @@ export async function toA2a(
     a2aExpress.restHandler({
       requestHandler,
       userBuilder,
+      legacyCompat,
     }),
   );
   app.use(
@@ -528,6 +643,7 @@ export async function toA2a(
     a2aExpress.jsonRpcHandler({
       requestHandler,
       userBuilder,
+      legacyCompat,
     }),
   );
 

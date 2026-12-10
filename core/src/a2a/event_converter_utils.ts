@@ -22,22 +22,23 @@ import {
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {createEventActions} from '../events/event_actions.js';
 import {withoutInternalMetadata} from '../events/internal_metadata.js';
-import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   A2AEvent,
+  createMessage,
   getEventMetadata,
   getFailedTaskStatusUpdateEventError,
   isAuthRequiredTaskStatusUpdateEvent,
   isFailedTaskStatusUpdateEvent,
+  isFinalTaskStatusUpdateEvent,
   isInputRequiredTaskStatusUpdateEvent,
   isMessage,
   isTask,
   isTaskArtifactUpdateEvent,
   isTaskStatusUpdateEvent,
   isTerminalTaskStatusUpdateEvent,
-  MessageRole,
+  Role,
   TaskState,
 } from './a2a_event.js';
 import {
@@ -73,18 +74,15 @@ export function toA2AMessage(
     partConverter?: GenAIPartToA2APartConverter;
   },
 ): Message {
-  return {
-    kind: 'message',
-    messageId: randomUUID(),
-    role:
-      event.author === MessageRole.USER ? MessageRole.USER : MessageRole.AGENT,
+  return createMessage({
+    role: event.author === 'user' ? Role.ROLE_USER : Role.ROLE_AGENT,
     parts: toA2AParts(
       event.content?.parts || [],
       event.longRunningToolIds,
       partConverter,
     ),
     metadata: getA2AEventMetadata(event, {appName, userId, sessionId}),
-  };
+  });
 }
 
 /**
@@ -140,7 +138,7 @@ export function toAdkEvent(
   }
 
   if (isTaskStatusUpdateEvent(event)) {
-    return event.final
+    return isFinalTaskStatusUpdateEvent(event)
       ? finalTaskStatusUpdateToAdkEvent({
           a2aEvent: event,
           invocationId,
@@ -180,7 +178,7 @@ function messageToAdkEvent({
   const content =
     parts.length === 0
       ? undefined
-      : msg.role === MessageRole.USER
+      : msg.role === Role.ROLE_USER
         ? createUserContent(parts)
         : createModelContent(parts);
 
@@ -259,7 +257,7 @@ function finalTaskStatusUpdateToAdkEvent({
   branch?: string;
   partConverter: A2APartToGenAIPartConverter;
 }): AdkEvent | undefined {
-  const partsToConvert = a2aEvent.status.message?.parts || [];
+  const partsToConvert = a2aEvent.status?.message?.parts || [];
   if (partsToConvert.length === 0) {
     return undefined;
   }
@@ -298,7 +296,7 @@ function taskStatusUpdateToAdkEvent({
   branch?: string;
   partConverter: A2APartToGenAIPartConverter;
 }): AdkEvent | undefined {
-  const msg = a2aEvent.status.message;
+  const msg = a2aEvent.status?.message;
   if (!msg) {
     return undefined;
   }
@@ -420,7 +418,7 @@ function taskToAdkEvent({
  */
 function getLastAgentMessageParts(history: Message[] = []): A2APart[] {
   for (let index = history.length - 1; index >= 0; index--) {
-    if (history[index].role === MessageRole.AGENT) {
+    if (history[index].role === Role.ROLE_AGENT) {
       return history[index].parts ?? [];
     }
   }
@@ -434,8 +432,8 @@ function getLastAgentMessageParts(history: Message[] = []): A2APart[] {
  */
 function isFinishedTask(a2aTask: Task): boolean {
   return (
-    a2aTask.status?.state === TaskState.COMPLETED ||
-    a2aTask.status?.state === TaskState.CANCELED
+    a2aTask.status?.state === TaskState.TASK_STATE_COMPLETED ||
+    a2aTask.status?.state === TaskState.TASK_STATE_CANCELED
   );
 }
 
@@ -504,7 +502,7 @@ function convertA2APartsToAdkParts(
       const converted = normalizeConvertedParts(partConverter(a2aPart));
       if (converted.length === 0) {
         logger.warn(
-          `Failed to convert A2A part of kind "${a2aPart.kind}", skipping.`,
+          `Failed to convert A2A part of kind "${a2aPart.content?.$case}", skipping.`,
         );
         continue;
       }

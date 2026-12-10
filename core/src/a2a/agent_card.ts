@@ -13,6 +13,7 @@ import {
   SecurityScheme,
 } from '@a2a-js/sdk';
 import {DefaultAgentCardResolver} from '@a2a-js/sdk/client';
+import {isLegacyAgentCard} from '@a2a-js/sdk/compat/v0_3/client';
 import * as fs from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {BaseAgent, isBaseAgent} from '../agents/base_agent.js';
@@ -158,8 +159,7 @@ export async function resolveAgentCard(
       }
       return await resolveAgentCardSource(source, options);
     }
-    validateResolvedAgentCard(agentCard);
-    return agentCard;
+    return normalizeAgentCard(agentCard);
   } catch (e: unknown) {
     throw new AgentCardResolutionError(getErrorMessage(e), {cause: e});
   }
@@ -173,6 +173,7 @@ async function resolveAgentCardSource(
   if (source.startsWith('http://') || source.startsWith('https://')) {
     await refuseLinkLocalHost(source);
     const resolver = new DefaultAgentCardResolver({
+      legacyCompat: {enabled: true},
       fetchImpl:
         options.timeoutMs === undefined
           ? tracePropagatingRefuseRedirectFetch
@@ -195,16 +196,48 @@ async function resolveAgentCardSource(
         'Use http://, https:// or file://, or pass a filesystem path with no scheme.',
     );
   }
-  const card = await readAgentCardFile(source, url);
-  validateResolvedAgentCard(card);
-  return card;
+  return normalizeAgentCard(await readAgentCardFile(source, url));
 }
 
 /**
- * Checks that a resolved card is a plain object whose `url` parses with a
- * scheme and a host.
+ * Resolves cards with the A2A v0.3 shape (a top-level `url`, `protocolVersion`
+ * and `additionalInterfaces`) into the A2A v1.0 shape, whose interfaces carry
+ * their own protocol version.
  */
-function validateResolvedAgentCard(card: unknown): asserts card is AgentCard {
+const legacyAwareCardResolver = new DefaultAgentCardResolver({
+  legacyCompat: {enabled: true},
+});
+
+/**
+ * Validates a card provided as an object or read from a file and converts it
+ * to the A2A v1.0 shape.
+ *
+ * An A2A v0.3 card keeps working: its interfaces are marked with protocol
+ * version 0.3, so a client created from it speaks 0.3. The fields v0.3 requires
+ * but older cards often omit (`capabilities`, the default modes and `skills`)
+ * default to empty values rather than failing the conversion.
+ */
+function normalizeAgentCard(card: unknown): AgentCard {
+  validateAgentCardObject(card);
+  const normalized = legacyAwareCardResolver.normalizeAgentCard(
+    isLegacyAgentCard(card)
+      ? {
+          capabilities: {},
+          defaultInputModes: [],
+          defaultOutputModes: [],
+          skills: [],
+          ...card,
+        }
+      : card,
+  );
+  validateResolvedAgentCard(normalized);
+  return normalized;
+}
+
+/** Checks that a card is a plain, non-null object. */
+function validateAgentCardObject(
+  card: unknown,
+): asserts card is Record<string, unknown> {
   if (
     typeof card !== 'object' ||
     card === null ||
@@ -213,22 +246,44 @@ function validateResolvedAgentCard(card: unknown): asserts card is AgentCard {
   ) {
     throw new Error('Agent card must be a non-null object.');
   }
-  if (!('url' in card) || typeof card.url !== 'string' || !card.url.trim()) {
+}
+
+/**
+ * Checks that a resolved card is a plain object that declares at least one
+ * interface, and that the `url` of each interface parses with a scheme and a
+ * host.
+ */
+function validateResolvedAgentCard(card: unknown): asserts card is AgentCard {
+  validateAgentCardObject(card);
+  const interfaces = card['supportedInterfaces'];
+  if (!Array.isArray(interfaces) || interfaces.length === 0) {
     throw new Error(
-      'Invalid RPC URL in agent card: Agent card must have a valid URL.',
+      'Invalid RPC URL in agent card: Agent card must declare at least one ' +
+        'supported interface with a valid URL.',
     );
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(card.url);
-  } catch (err: unknown) {
-    throw new Error(
-      `Invalid RPC URL in agent card: ${card.url}: ${getErrorMessage(err)}`,
-      {cause: err},
-    );
-  }
-  if (!parsed.protocol || !parsed.host) {
-    throw new Error(`Invalid RPC URL in agent card: ${card.url}`);
+  for (const agentInterface of interfaces as unknown[]) {
+    const url =
+      typeof agentInterface === 'object' && agentInterface !== null
+        ? (agentInterface as Partial<AgentInterface>).url
+        : undefined;
+    if (typeof url !== 'string' || !url.trim()) {
+      throw new Error(
+        'Invalid RPC URL in agent card: Agent card must have a valid URL.',
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch (err: unknown) {
+      throw new Error(
+        `Invalid RPC URL in agent card: ${url}: ${getErrorMessage(err)}`,
+        {cause: err},
+      );
+    }
+    if (!parsed.protocol || !parsed.host) {
+      throw new Error(`Invalid RPC URL in agent card: ${url}`);
+    }
   }
 }
 
@@ -321,11 +376,11 @@ function parseCardUrl(source: string): URL | null {
 async function readAgentCardFile(
   source: string,
   url: URL | null,
-): Promise<AgentCard> {
+): Promise<unknown> {
   try {
     const path = url ? fileURLToPath(url) : source;
     const content = await fs.readFile(path, 'utf-8');
-    return JSON.parse(content) as AgentCard;
+    return JSON.parse(content) as unknown;
   } catch (err: unknown) {
     throw new Error(
       `Failed to read agent card from file ${source}: ${getErrorMessage(err)}`,
@@ -347,8 +402,8 @@ async function readAgentCardFile(
  * carries, would go to wherever the card says, not wherever it was
  * actually fetched from.
  *
- * Every URL the card offers is checked (the primary `url` and each of
- * `additionalInterfaces`), not only whichever one a given transport
+ * Every URL the card offers is checked (the `url` of each of its
+ * `supportedInterfaces`), not only whichever one a given transport
  * negotiation would select, since any of them could end up being used.
  * This applies two independent checks, each with its own escape hatch
  * (see {@link ResolveAgentCardOptions}), since they defend against
@@ -380,10 +435,9 @@ function validateCardRpcTargets(
     );
   }
 
-  const rpcUrls: string[] = [
-    card.url,
-    ...(card.additionalInterfaces ?? []).map((i: AgentInterface) => i.url),
-  ];
+  const rpcUrls: string[] = card.supportedInterfaces.map(
+    (i: AgentInterface) => i.url,
+  );
 
   for (const rpcUrl of rpcUrls) {
     let parsed: URL;
@@ -512,7 +566,7 @@ export interface AgentCardBuilderOptions {
    * (default: `'http://localhost:80/a2a'`). Trailing slashes are stripped.
    */
   rpcUrl?: string;
-  /** Optional A2A capabilities advertised on the card (default: `{streaming: true}`). */
+  /** Optional A2A capabilities advertised on the card (default: `{extensions: [], pushNotifications: false, streaming: true}`). */
   capabilities?: AgentCapabilities;
   /** Optional documentation URL (`documentationUrl` on the resulting `AgentCard`). */
   docUrl?: string;
@@ -528,9 +582,8 @@ export interface AgentCardBuilderOptions {
    */
   defaultSkillSecurity?: SkillSecurity;
   /**
-   * Optional list of transport interfaces advertised on the card. When
-   * non-empty, the first one sets the card's `url` and `preferredTransport`,
-   * and `rpcUrl` is unused.
+   * Optional list of transport interfaces advertised on the card, in order of
+   * preference. When non-empty, `rpcUrl` is unused.
    */
   transports?: AgentInterface[];
 }
@@ -560,7 +613,7 @@ export function isAgentCardBuilder(obj: unknown): obj is AgentCardBuilder {
 }
 
 /**
- * Builder class for creating A2A `AgentCard` objects from ADK agents and workflows.
+ * Builder class for creating A2A v1.0 `AgentCard` objects from ADK agents and workflows.
  *
  * Skill-level security requirements can be set across all generated skills via
  * {@link AgentCardBuilderOptions.defaultSkillSecurity}, while individual tools
@@ -573,15 +626,13 @@ export class AgentCardBuilder {
   readonly [AGENT_CARD_BUILDER_SIGNATURE_SYMBOL] = true;
 
   private readonly agent: RunnableRoot;
-  private readonly url: string;
-  private readonly preferredTransport: string;
   private readonly capabilities: AgentCapabilities;
   private readonly docUrl?: string;
   private readonly provider?: AgentProvider;
   private readonly securitySchemes?: Record<string, SecurityScheme>;
   private readonly defaultSkillSecurity?: SkillSecurity;
   private readonly agentVersion: string;
-  private readonly transports?: AgentInterface[];
+  private readonly transports: AgentInterface[];
 
   /**
    * @throws TypeError when `agent` is not a `BaseAgent` or `Workflow`,
@@ -602,18 +653,27 @@ export class AgentCardBuilder {
       );
     }
 
-    const primaryTransport = options.transports?.[0];
-    if (primaryTransport) {
-      this.url = primaryTransport.url;
-      this.preferredTransport = primaryTransport.transport;
+    if (options.transports && options.transports.length > 0) {
       this.transports = options.transports;
     } else {
-      this.url = normalizeRpcUrl(options.rpcUrl || 'http://localhost:80/a2a');
-      this.preferredTransport = 'JSONRPC';
+      const url = normalizeRpcUrl(options.rpcUrl || 'http://localhost:80/a2a');
+      this.transports = [
+        {
+          url,
+          protocolBinding: 'JSONRPC',
+          protocolVersion: '1.0',
+          tenant: '',
+        },
+      ];
     }
 
     this.agent = options.agent;
-    this.capabilities = options.capabilities ?? {streaming: true};
+    this.capabilities = {
+      extensions: [],
+      pushNotifications: false,
+      streaming: true,
+      ...options.capabilities,
+    };
     this.docUrl = options.docUrl;
     this.provider = options.provider;
     this.securitySchemes = options.securitySchemes;
@@ -622,7 +682,7 @@ export class AgentCardBuilder {
   }
 
   /**
-   * Builds and returns the complete A2A `AgentCard`.
+   * Builds and returns the complete A2A v1.0 `AgentCard`.
    */
   async build(): Promise<AgentCard> {
     try {
@@ -635,27 +695,19 @@ export class AgentCardBuilder {
       const card: AgentCard = {
         name: this.agent.name,
         description: this.agent.description || 'An ADK Agent',
-        url: this.url,
+        supportedInterfaces: this.transports,
+        provider: this.provider,
         version: this.agentVersion,
-        protocolVersion: '0.3.0',
-        preferredTransport: this.preferredTransport,
         capabilities: this.capabilities,
         skills,
+        securitySchemes: this.securitySchemes ?? {},
+        securityRequirements: [],
         defaultInputModes: ['text/plain'],
         defaultOutputModes: ['text/plain'],
-        supportsAuthenticatedExtendedCard: false,
+        signatures: [],
       };
       if (this.docUrl !== undefined) {
         card.documentationUrl = this.docUrl;
-      }
-      if (this.provider !== undefined) {
-        card.provider = this.provider;
-      }
-      if (this.securitySchemes !== undefined) {
-        card.securitySchemes = this.securitySchemes;
-      }
-      if (this.transports !== undefined) {
-        card.additionalInterfaces = this.transports;
       }
       return card;
     } catch (e: unknown) {
@@ -682,7 +734,7 @@ function normalizeRpcUrl(rpcUrl: string): string {
 }
 
 /**
- * Converts an ADK agent to an A2A AgentCard.
+ * Converts an ADK agent to an A2A v1.0 AgentCard.
  *
  * This is {@link AgentCardBuilder} with the card's URL and interfaces taken from
  * `transports`, so both produce the same card for the same inputs.
@@ -695,18 +747,6 @@ export async function getA2AAgentCard(
   return new AgentCardBuilder({...options, agent, transports}).build();
 }
 
-/**
- * Builds a list of AgentSkills based on agent descriptions and types.
- * This information can be used in AgentCard to help clients understand agent capabilities.
- *
- * The result is the primary skills of `agent` followed by the skills of each of
- * its immediate child nodes: sub-agents for an agent, graph nodes for a
- * `Workflow`.
- *
- * @param agent The agent to build skills for.
- * @param defaultSkillSecurity Optional default security requirements for generated skills.
- * @returns A promise resolving to a list of AgentSkills.
- */
 export async function buildAgentSkills(
   agent: RunnableRoot,
   defaultSkillSecurity?: SkillSecurity,
@@ -716,7 +756,13 @@ export async function buildAgentSkills(
     buildSubAgentSkills(agent, defaultSkillSecurity),
   ]);
 
-  return [...primarySkills, ...subAgentSkills];
+  return [...primarySkills, ...subAgentSkills].map((skill) => ({
+    ...skill,
+    examples: skill.examples ?? [],
+    inputModes: skill.inputModes ?? [],
+    outputModes: skill.outputModes ?? [],
+    securityRequirements: skill.securityRequirements ?? [],
+  }));
 }
 
 function buildSkillObject(params: {
@@ -734,19 +780,18 @@ function buildSkillObject(params: {
     name: params.name,
     description: params.description,
     tags: params.tags,
+    examples: params.examples ?? [],
+    inputModes: params.inputModes ?? [],
+    outputModes: params.outputModes ?? [],
+    securityRequirements:
+      params.security !== undefined
+        ? params.security.map((req) => ({
+            schemes: Object.fromEntries(
+              Object.entries(req).map(([scheme, list]) => [scheme, {list}]),
+            ),
+          }))
+        : [],
   };
-  if (params.examples !== undefined) {
-    skill.examples = params.examples;
-  }
-  if (params.inputModes !== undefined) {
-    skill.inputModes = params.inputModes;
-  }
-  if (params.outputModes !== undefined) {
-    skill.outputModes = params.outputModes;
-  }
-  if (params.security !== undefined) {
-    skill.security = params.security;
-  }
   return skill;
 }
 
@@ -790,8 +835,8 @@ export async function buildSubAgentSkills(
     try {
       const skills = await buildPrimarySkills(sub, defaultSkillSecurity);
       for (const subSkill of skills) {
-        result.push(
-          buildSkillObject({
+        result.push({
+          ...buildSkillObject({
             id: `${sub.name}_${subSkill.id}`,
             name: `${sub.name}: ${subSkill.name}`,
             description: subSkill.description,
@@ -799,9 +844,9 @@ export async function buildSubAgentSkills(
             inputModes: subSkill.inputModes,
             outputModes: subSkill.outputModes,
             tags: [`sub_agent:${sub.name}`, ...(subSkill.tags ?? [])],
-            security: subSkill.security,
           }),
-        );
+          securityRequirements: subSkill.securityRequirements ?? [],
+        });
       }
     } catch (e: unknown) {
       logger.warn(
@@ -1048,11 +1093,11 @@ export function validateSkillSecurityReferences(
 ): void {
   const schemeNames = new Set(Object.keys(securitySchemes));
   for (const skill of skills) {
-    if (!skill.security) {
+    if (!skill.securityRequirements) {
       continue;
     }
-    for (const requirement of skill.security) {
-      for (const refName of Object.keys(requirement)) {
+    for (const requirement of skill.securityRequirements) {
+      for (const refName of Object.keys(requirement.schemes ?? {})) {
         if (!schemeNames.has(refName)) {
           logger.warn(
             `Skill "${skill.id}" references security scheme "${refName}" which is not declared in securitySchemes. Declared schemes: ${JSON.stringify([...schemeNames].sort())}`,

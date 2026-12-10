@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {TextPart} from '@a2a-js/sdk';
+import {Part} from '@a2a-js/sdk';
 import type {GenAIPartToA2APartConverter} from '@google/adk';
 import {describe, expect, it, vi} from 'vitest';
 import {
@@ -20,6 +20,11 @@ import {BaseAgent} from '../../src/agents/base_agent.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {createEvent} from '../../src/events/event.js';
 import {createSession, Session} from '../../src/sessions/session.js';
+
+/** Returns the text of an A2A v1 text part, or undefined for other parts. */
+function textOf(part: Part): string | undefined {
+  return part.content?.$case === 'text' ? part.content.value : undefined;
+}
 
 describe('remote_agent_utils', () => {
   const mockAgent = {
@@ -275,7 +280,7 @@ describe('remote_agent_utils', () => {
 
       const result = toMissingRemoteSessionParts(mockCtx, session);
       expect(result.parts.length).toBe(1);
-      expect((result.parts[0] as TextPart).text).toBe('hello');
+      expect(textOf(result.parts[0])).toBe('hello');
       expect(result.contextId).toBeUndefined();
     });
 
@@ -298,7 +303,7 @@ describe('remote_agent_utils', () => {
 
       const result = toMissingRemoteSessionParts(mockCtx, session);
       expect(result.parts.length).toBe(1);
-      expect((result.parts[0] as TextPart).text).toBe('new message');
+      expect(textOf(result.parts[0])).toBe('new message');
       expect(result.contextId).toBe('ctx-remote');
     });
 
@@ -312,8 +317,8 @@ describe('remote_agent_utils', () => {
 
       const result = toMissingRemoteSessionParts(mockCtx, session);
       expect(result.parts.length).toBe(2); // "For context:" and "[other-agent] said: ..."
-      expect((result.parts[0] as TextPart).text).toBe('For context:');
-      expect((result.parts[1] as TextPart).text).toBe(
+      expect(textOf(result.parts[0])).toBe('For context:');
+      expect(textOf(result.parts[1])).toBe(
         '[other-agent] said: other response',
       );
     });
@@ -360,9 +365,7 @@ describe('remote_agent_utils', () => {
       expect(dumped).not.toContain('SUPER_SECRET_DO_NOT_LEAK');
       expect(dumped).not.toContain('adk_request_credential');
       expect(
-        result.parts.some((p) =>
-          (p as TextPart).text?.includes('accompanying text'),
-        ),
+        result.parts.some((p) => textOf(p)?.includes('accompanying text')),
       ).toBe(true);
     });
 
@@ -627,7 +630,11 @@ describe('remote_agent_utils', () => {
         content: {role: 'model', parts: [{text: 'response'}]},
         customMetadata: {
           [AdkMetadataKeys.CONTEXT_ID]: 'ctx-remote',
-          'a2a:response': {kind: 'message'},
+          'a2a:response': {
+            messageId: 'm1',
+            role: 'ROLE_AGENT',
+            parts: [{text: 'response'}],
+          },
         },
       });
       const unsentMessage = createEvent({
@@ -648,7 +655,7 @@ describe('remote_agent_utils', () => {
 
       const result = toMissingRemoteSessionParts(mockCtx, session);
 
-      expect(result.parts.map((part) => (part as TextPart).text)).toEqual([
+      expect(result.parts.map(textOf)).toEqual([
         'unsent message',
         'new message',
       ]);
@@ -665,7 +672,10 @@ describe('remote_agent_utils', () => {
         errorMessage: 'The task failed.',
         customMetadata: {
           [AdkMetadataKeys.CONTEXT_ID]: 'ctx-remote',
-          'a2a:response': {kind: 'task'},
+          'a2a:response': {
+            id: 'task-1',
+            status: {state: 'TASK_STATE_FAILED'},
+          },
         },
       });
       const newUserMessage = createEvent({
@@ -678,9 +688,7 @@ describe('remote_agent_utils', () => {
 
       const result = toMissingRemoteSessionParts(mockCtx, session);
 
-      expect(result.parts.map((part) => (part as TextPart).text)).toEqual([
-        'new message',
-      ]);
+      expect(result.parts.map(textOf)).toEqual(['new message']);
       expect(result.contextId).toBe('ctx-remote');
     });
 
@@ -711,8 +719,18 @@ describe('remote_agent_utils', () => {
           return undefined;
         }
         return [
-          {kind: 'text', text: `custom:${part.text ?? ''}`},
-          {kind: 'text', text: 'extra'},
+          {
+            content: {$case: 'text', value: `custom:${part.text ?? ''}`},
+            filename: '',
+            mediaType: '',
+            metadata: undefined,
+          },
+          {
+            content: {$case: 'text', value: 'extra'},
+            filename: '',
+            mediaType: '',
+            metadata: undefined,
+          },
         ];
       });
 
@@ -724,8 +742,18 @@ describe('remote_agent_utils', () => {
 
       expect(partConverter).toHaveBeenCalledTimes(2);
       expect(result.parts).toEqual([
-        {kind: 'text', text: 'custom:hello'},
-        {kind: 'text', text: 'extra'},
+        {
+          content: {$case: 'text', value: 'custom:hello'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'text', value: 'extra'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
       ]);
     });
 
@@ -761,9 +789,24 @@ describe('remote_agent_utils', () => {
       const result = toMissingRemoteSessionParts(mockCtx, session);
 
       expect(result.parts).toEqual([
-        {kind: 'text', text: 'For context:'},
-        {kind: 'text', text: '[agentBeta] said: visible summary'},
-        {kind: 'text', text: 'follow up'},
+        {
+          content: {$case: 'text', value: 'For context:'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'text', value: '[agentBeta] said: visible summary'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'text', value: 'follow up'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
       ]);
       expect(result.contextId).toBeUndefined();
     });
@@ -773,15 +816,24 @@ describe('remote_agent_utils', () => {
     it('applies custom GenAIPartToA2APartConverter after scrubbing credentials and preserves longRunningToolIds', () => {
       const partConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
         if (part.text) {
-          return {kind: 'text', text: `custom:${part.text}`};
+          return {
+            content: {$case: 'text', value: `custom:${part.text}`},
+            filename: '',
+            mediaType: '',
+            metadata: undefined,
+          };
         }
         return {
-          kind: 'data',
-          data: {
-            id: part.functionResponse?.id,
-            name: part.functionResponse?.name,
-            custom: true,
+          content: {
+            $case: 'data',
+            value: {
+              id: part.functionResponse?.id,
+              name: part.functionResponse?.name,
+              custom: true,
+            },
           },
+          filename: '',
+          mediaType: '',
           metadata: {adk_type: 'function_response'},
         };
       });
@@ -818,10 +870,19 @@ describe('remote_agent_utils', () => {
 
       expect(partConverter).toHaveBeenCalledTimes(2);
       expect(parts).toEqual([
-        {kind: 'text', text: 'custom:approved'},
         {
-          kind: 'data',
-          data: {id: 'peer-call-1', name: 'askApproval', custom: true},
+          content: {$case: 'text', value: 'custom:approved'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {
+            $case: 'data',
+            value: {id: 'peer-call-1', name: 'askApproval', custom: true},
+          },
+          filename: '',
+          mediaType: '',
           metadata: {
             adk_type: 'function_response',
             adk_is_long_running: true,

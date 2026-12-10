@@ -5,12 +5,12 @@
  */
 
 import {Content, FinishReason, Part} from '@google/genai';
-import {v4 as uuidv4} from 'uuid';
 import {Context} from '../agents/context.js';
 import type {InvocationContext} from '../agents/invocation_context.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {FunctionTool} from '../tools/function_tool.js';
+import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
@@ -400,7 +400,7 @@ Formulate a new plan based on your analysis and try a corrected or different app
    * Generates a unique ID for the model retry tool call.
    */
   protected getModelRetryUuid(): string {
-    return `${ADK_HANDLE_MODEL_ERROR_TOOL_NAME}_${uuidv4()}`;
+    return `${ADK_HANDLE_MODEL_ERROR_TOOL_NAME}_${randomUUID()}`;
   }
 
   /**

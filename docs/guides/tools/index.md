@@ -181,24 +181,24 @@ The `ToolboxToolsetOptions` interface configures `new ToolboxToolset(options)`.
 
 The `GoogleSearchToolParams` interface configures `new GoogleSearchTool(params)` (`GOOGLE_SEARCH` uses default options, and `isGoogleSearchTool` identifies instances across bundles).
 
-| Option                  | Type      | Default | Description                                                                                                                   |
-| :---------------------- | :-------- | :------ | :---------------------------------------------------------------------------------------------------------------------------- |
+| Option                  | Type      | Default | Description                                                                                                                                                     |
+| :---------------------- | :-------- | :------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `bypassMultiToolsLimit` | `boolean` | `false` | Allows Gemini 1.x multi-tool requests and instructs `LlmAgent` to wrap the tool in `GoogleSearchAgentTool` when mixed tools or transfer targets are configured. |
 
 ### `VertexAiSearchToolParams`
 
 The `VertexAiSearchToolParams` union of `DataStoreParams` and `SearchEngineParams` configures `new VertexAiSearchTool(params)` (`isVertexAiSearchTool` identifies instances across bundles).
 
-| Option                  | Type                            | Default              | Description                                                                                                                                        |
-| :---------------------- | :------------------------------ | :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dataStoreId`           | `string`                        | `undefined`          | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                                                                |
-| `searchEngineId`        | `string`                        | `undefined`          | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                                                       |
-| `dataStoreSpecs`        | `VertexAISearchDataStoreSpec[]` | `undefined`          | Optional data store specifications; requires `searchEngineId` to be set.                                                                           |
-| `filter`                | `string`                        | `undefined`          | Filter expression applied to Vertex AI Search queries.                                                                                             |
-| `maxResults`            | `number`                        | `undefined`          | Maximum number of search results returned per query.                                                                                              |
+| Option                  | Type                            | Default              | Description                                                                                                                                                |
+| :---------------------- | :------------------------------ | :------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dataStoreId`           | `string`                        | `undefined`          | Vertex AI Search data store resource path; mutually exclusive with `searchEngineId`.                                                                       |
+| `searchEngineId`        | `string`                        | `undefined`          | Vertex AI Search engine resource path; mutually exclusive with `dataStoreId`.                                                                              |
+| `dataStoreSpecs`        | `VertexAISearchDataStoreSpec[]` | `undefined`          | Optional data store specifications; requires `searchEngineId` to be set.                                                                                   |
+| `filter`                | `string`                        | `undefined`          | Filter expression applied to Vertex AI Search queries.                                                                                                     |
+| `maxResults`            | `number`                        | `undefined`          | Maximum number of search results returned per query.                                                                                                       |
 | `bypassMultiToolsLimit` | `boolean`                       | `false`              | Allows Gemini 1.x multi-tool requests and causes `LlmAgent` to substitute `DiscoveryEngineSearchTool` when mixed tools or transfer targets are configured. |
-| `name`                  | `string`                        | `'vertex_ai_search'` | Optional tool name override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                            |
-| `description`           | `string`                        | `'vertex_ai_search'` | Optional tool description override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                     |
+| `name`                  | `string`                        | `'vertex_ai_search'` | Optional tool name override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                                    |
+| `description`           | `string`                        | `'vertex_ai_search'` | Optional tool description override forwarded to `DiscoveryEngineSearchTool` when `bypassMultiToolsLimit` substitution applies.                             |
 
 Exactly one of `dataStoreId` or `searchEngineId` must be supplied. Passing `dataStoreSpecs` without `searchEngineId` throws an error at construction time. Each `VertexAISearchDataStoreSpec` accepts `dataStore` and an optional AIP-160 `filter`. When `LlmAgent` substitutes `VertexAiSearchTool` with `DiscoveryEngineSearchTool`, it uses the constructor registered by the Node.js `@google/adk` entry point (with a dynamic import fallback for unbundled Node runs), so Node bundlers resolve it without relative external imports while browser bundles stay free of `google-auth-library`.
 

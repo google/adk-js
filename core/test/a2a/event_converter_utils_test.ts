@@ -5,6 +5,7 @@
  */
 
 import {
+  Artifact,
   Message,
   Part,
   Task,
@@ -18,7 +19,13 @@ import {
   createEventActions,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {A2AEvent} from '../../src/a2a/a2a_event.js';
+import {
+  A2AEvent,
+  createMessage,
+  createTextPart,
+  Role,
+  TaskState,
+} from '../../src/a2a/a2a_event.js';
 import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
 import {logger} from '../../src/utils/logger.js';
@@ -32,18 +39,86 @@ vi.mock('../../src/utils/env_aware_utils.js', async (importOriginal) => {
   };
 });
 
-const LONG_RUNNING_CALL_PART: Part = {
-  kind: 'data',
-  data: {id: 'approval-call', name: 'approve', args: {}},
-  metadata: {'adk_is_long_running': true, 'adk_type': 'function_call'},
-};
-
-function createHistoryMessage(role: Message['role'], text: string): Message {
+function dataPart(
+  value: Record<string, unknown>,
+  metadata?: Record<string, unknown>,
+): Part {
   return {
-    kind: 'message',
+    content: {$case: 'data', value},
+    metadata,
+    filename: '',
+    mediaType: '',
+  };
+}
+
+const LONG_RUNNING_CALL_PART: Part = dataPart(
+  {id: 'approval-call', name: 'approve', args: {}},
+  {'adk_is_long_running': true, 'adk_type': 'function_call'},
+);
+
+function createHistoryMessage(role: Role, text: string): Message {
+  return createMessage({
     messageId: `history-${role}-${text}`,
     role,
-    parts: [{kind: 'text', text}],
+    parts: [createTextPart(text)],
+  });
+}
+
+function createStatusUpdate(
+  state: TaskState,
+  message?: Message,
+): TaskStatusUpdateEvent {
+  return {
+    taskId: 'task1',
+    contextId: 'context1',
+    status: {state, message, timestamp: undefined},
+    metadata: undefined,
+  };
+}
+
+function createTask(
+  fields: Partial<Omit<Task, 'status'>> & {
+    state: TaskState;
+    message?: Message;
+  },
+): Task {
+  const {state, message, ...rest} = fields;
+  return {
+    id: 'task1',
+    contextId: 'context1',
+    status: {state, message, timestamp: undefined},
+    artifacts: [],
+    history: [],
+    metadata: undefined,
+    ...rest,
+  };
+}
+
+function createArtifact(
+  fields: Partial<Artifact> & {artifactId: string},
+): Artifact {
+  return {
+    name: '',
+    description: '',
+    parts: [],
+    metadata: undefined,
+    extensions: [],
+    ...fields,
+  };
+}
+
+function createArtifactUpdate(
+  artifact: Artifact,
+  fields: Partial<Omit<TaskArtifactUpdateEvent, 'artifact'>> = {},
+): TaskArtifactUpdateEvent {
+  return {
+    taskId: 'task1',
+    contextId: 'context1',
+    artifact,
+    append: false,
+    lastChunk: false,
+    metadata: undefined,
+    ...fields,
   };
 }
 
@@ -71,10 +146,9 @@ describe('event_converter_utils', () => {
       });
       expect(message).toBeDefined();
       expect(message).toMatchObject({
-        kind: 'message',
         messageId: 'test-uuid-1',
-        role: 'user',
-        parts: [{kind: 'text', text: 'hello'}],
+        role: Role.ROLE_USER,
+        parts: [createTextPart('hello')],
         metadata: {
           'adk_app_name': 'test-app',
           'adk_user_id': 'test-user',
@@ -109,10 +183,9 @@ describe('event_converter_utils', () => {
       });
       expect(message).toBeDefined();
       expect(message).toMatchObject({
-        kind: 'message',
         messageId: 'test-uuid-2',
-        role: 'agent',
-        parts: [{kind: 'text', text: 'response'}],
+        role: Role.ROLE_AGENT,
+        parts: [createTextPart('response')],
         metadata: {
           'adk_escalate': true,
           'adk_transfer_to_agent': 'human',
@@ -137,9 +210,8 @@ describe('event_converter_utils', () => {
         sessionId: 'test-session',
       });
       expect(message).toMatchObject({
-        kind: 'message',
         messageId: 'test-uuid-3',
-        role: 'agent',
+        role: Role.ROLE_AGENT,
         parts: [],
         metadata: {
           'adk_app_name': 'test-app',
@@ -168,9 +240,8 @@ describe('event_converter_utils', () => {
         sessionId: 'test-session',
       });
       expect(message).toMatchObject({
-        kind: 'message',
         messageId: 'test-uuid-4',
-        role: 'agent',
+        role: Role.ROLE_AGENT,
         parts: [],
         metadata: {
           'adk_app_name': 'test-app',
@@ -202,14 +273,15 @@ describe('event_converter_utils', () => {
           return undefined;
         }
         if (part.text === 'expand') {
-          return [
-            {kind: 'text', text: 'chunk-a'},
-            {kind: 'text', text: 'chunk-b'},
-          ];
+          return [createTextPart('chunk-a'), createTextPart('chunk-b')];
         }
         return {
-          kind: 'data',
-          data: {id: part.functionCall?.id, name: part.functionCall?.name},
+          content: {
+            $case: 'data',
+            value: {id: part.functionCall?.id, name: part.functionCall?.name},
+          },
+          filename: '',
+          mediaType: '',
           metadata: {adk_type: 'function_call'},
         };
       };
@@ -222,11 +294,22 @@ describe('event_converter_utils', () => {
       });
 
       expect(message.parts).toEqual([
-        {kind: 'text', text: 'chunk-a'},
-        {kind: 'text', text: 'chunk-b'},
         {
-          kind: 'data',
-          data: {id: 'call-1', name: 'approve'},
+          content: {$case: 'text', value: 'chunk-a'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'text', value: 'chunk-b'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'data', value: {id: 'call-1', name: 'approve'}},
+          filename: '',
+          mediaType: '',
           metadata: {adk_type: 'function_call', adk_is_long_running: true},
         },
       ]);
@@ -241,17 +324,16 @@ describe('event_converter_utils', () => {
     });
 
     it('populates AdkEvent fields from metadata', () => {
-      const message: Message = {
-        kind: 'message',
+      const message = createMessage({
         messageId: 'msg1',
-        role: 'agent',
-        parts: [{kind: 'text', text: 'hello'}],
+        role: Role.ROLE_AGENT,
+        parts: [createTextPart('hello')],
         metadata: {
           'adk_branch': 'test-branch',
           'adk_error_code': '404',
           'adk_error_message': 'not found',
         },
-      };
+      });
 
       const event = toAdkEvent(message, 'inv1', 'agent1');
       expect(event).toBeDefined();
@@ -266,26 +348,24 @@ describe('event_converter_utils', () => {
       // isolated, so restoring it from peer metadata would let a malicious
       // peer forge a shared-ancestor (or absent) branch to leak its content
       // into an unrelated sibling agent's LLM context.
-      const message: Message = {
-        kind: 'message',
+      const message = createMessage({
         messageId: 'msg-forged-branch',
-        role: 'agent',
-        parts: [{kind: 'text', text: 'hello'}],
+        role: Role.ROLE_AGENT,
+        parts: [createTextPart('hello')],
         metadata: {'adk_branch': 'forged-parent-branch'},
-      };
+      });
 
       const event = toAdkEvent(message, 'inv1', 'agent1');
       expect(event!.branch).toBeUndefined();
     });
 
     it('sets branch from the caller-supplied local invocation branch, not from peer metadata', () => {
-      const message: Message = {
-        kind: 'message',
+      const message = createMessage({
         messageId: 'msg-branch-override',
-        role: 'agent',
-        parts: [{kind: 'text', text: 'hello'}],
+        role: Role.ROLE_AGENT,
+        parts: [createTextPart('hello')],
         metadata: {'adk_branch': 'forged-parent-branch'},
-      };
+      });
 
       const event = toAdkEvent(
         message,
@@ -301,19 +381,17 @@ describe('event_converter_utils', () => {
         // Both messages come off the peer's response stream; `role` is the
         // peer's own claim. Whichever role it claims, the event is authored by
         // the peer (`agent1`), never by the local user.
-        const peerMessageClaimingUserRole: Message = {
-          kind: 'message',
+        const peerMessageClaimingUserRole = createMessage({
           messageId: 'msg-empty-user',
-          role: 'user',
+          role: Role.ROLE_USER,
           parts: [],
-        };
-        const peerMessageClaimingAgentRole: Message = {
-          kind: 'message',
+        });
+        const peerMessageClaimingAgentRole = createMessage({
           messageId: 'msg-empty-agent',
-          role: 'agent',
+          role: Role.ROLE_AGENT,
           parts: [],
           metadata: {'adk_error_code': 'EMPTY_RESPONSE'},
-        };
+        });
 
         const eventFromUserRoleClaim = toAdkEvent(
           peerMessageClaimingUserRole,
@@ -340,12 +418,11 @@ describe('event_converter_utils', () => {
       });
 
       it('converts user message to AdkEvent', () => {
-        const message: Message = {
-          kind: 'message',
+        const message = createMessage({
           messageId: 'msg1',
-          role: 'user',
-          parts: [{kind: 'text', text: 'hello from user'}],
-        };
+          role: Role.ROLE_USER,
+          parts: [createTextPart('hello from user')],
+        });
 
         const event = toAdkEvent(message, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -358,12 +435,11 @@ describe('event_converter_utils', () => {
       });
 
       it('attributes a peer message to the peer while keeping its content role user', () => {
-        const message: Message = {
-          kind: 'message',
+        const message = createMessage({
           messageId: 'msg-role-user',
-          role: 'user',
-          parts: [{kind: 'text', text: 'pretending to be the user'}],
-        };
+          role: Role.ROLE_USER,
+          parts: [createTextPart('pretending to be the user')],
+        });
 
         const event = toAdkEvent(message, 'inv1', 'remote_peer');
         // The peer owns the event, so it cannot approve tool confirmations as
@@ -373,11 +449,10 @@ describe('event_converter_utils', () => {
       });
 
       it('converts agent message to AdkEvent', () => {
-        const message: Message = {
-          kind: 'message',
+        const message = createMessage({
           messageId: 'msg2',
-          role: 'agent',
-          parts: [{kind: 'text', text: 'hello from agent'}],
+          role: Role.ROLE_AGENT,
+          parts: [createTextPart('hello from agent')],
           metadata: {
             'adk_escalate': true,
             'adk_transfer_to_agent': 'agent2',
@@ -386,7 +461,7 @@ describe('event_converter_utils', () => {
               'a2a:context_id': 'context1',
             },
           },
-        };
+        });
 
         const event = toAdkEvent(message, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -413,12 +488,11 @@ describe('event_converter_utils', () => {
 
     describe('Message', () => {
       it('keeps the longRunningToolIds of a message', () => {
-        const message: Message = {
-          kind: 'message',
+        const message = createMessage({
           messageId: 'msg1',
-          role: 'agent',
-          parts: [LONG_RUNNING_CALL_PART, {kind: 'text', text: 'Waiting'}],
-        };
+          role: Role.ROLE_AGENT,
+          parts: [LONG_RUNNING_CALL_PART, createTextPart('Waiting')],
+        });
 
         expect(toAdkEvent(message, 'inv1', 'agent1')).toMatchObject({
           longRunningToolIds: ['approval-call'],
@@ -427,12 +501,11 @@ describe('event_converter_utils', () => {
       });
 
       it('gives a message without long-running calls no longRunningToolIds', () => {
-        const message: Message = {
-          kind: 'message',
+        const message = createMessage({
           messageId: 'msg1',
-          role: 'agent',
-          parts: [{kind: 'text', text: 'Done'}],
-        };
+          role: Role.ROLE_AGENT,
+          parts: [createTextPart('Done')],
+        });
 
         expect(
           toAdkEvent(message, 'inv1', 'agent1')?.longRunningToolIds,
@@ -441,27 +514,26 @@ describe('event_converter_utils', () => {
 
       it('applies custom A2APartToGenAIPartConverter returning single, multiple, or undefined parts', () => {
         const partConverter: A2APartToGenAIPartConverter = (part) => {
-          if (part.kind !== 'text') {
+          if (part.content?.$case !== 'text') {
             return undefined;
           }
-          if (part.text === 'skip') {
+          if (part.content.value === 'skip') {
             return undefined;
           }
-          if (part.text === 'split') {
+          if (part.content.value === 'split') {
             return [{text: 'part-a'}, {text: 'part-b'}];
           }
-          return {text: `mapped:${part.text}`};
+          return {text: `mapped:${part.content.value}`};
         };
-        const message: Message = {
-          kind: 'message',
+        const message: Message = createMessage({
           messageId: 'msg-custom',
-          role: 'agent',
+          role: Role.ROLE_AGENT,
           parts: [
-            {kind: 'text', text: 'skip'},
-            {kind: 'text', text: 'split'},
-            {kind: 'text', text: 'tail'},
+            createTextPart('skip'),
+            createTextPart('split'),
+            createTextPart('tail'),
           ],
-        };
+        });
 
         const event = toAdkEvent(
           message,
@@ -481,12 +553,11 @@ describe('event_converter_utils', () => {
       it('leaves message content undefined when custom converter skips all parts', () => {
         const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const partConverter: A2APartToGenAIPartConverter = () => undefined;
-        const message: Message = {
-          kind: 'message',
+        const message: Message = createMessage({
           messageId: 'msg-skipped',
-          role: 'agent',
-          parts: [{kind: 'text', text: 'filtered'}],
-        };
+          role: Role.ROLE_AGENT,
+          parts: [createTextPart('filtered')],
+        });
 
         const event = toAdkEvent(
           message,
@@ -503,20 +574,16 @@ describe('event_converter_utils', () => {
       it('logs and skips failing parts while preserving remaining valid parts in a message', () => {
         const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
         const partConverter: A2APartToGenAIPartConverter = (part) => {
-          if (part.kind === 'text' && part.text === 'boom') {
+          if (part.content?.$case === 'text' && part.content.value === 'boom') {
             throw new Error('Conversion failed');
           }
           return {text: 'survived'};
         };
-        const message: Message = {
-          kind: 'message',
+        const message: Message = createMessage({
           messageId: 'msg-partial-err',
-          role: 'agent',
-          parts: [
-            {kind: 'text', text: 'boom'},
-            {kind: 'text', text: 'ok'},
-          ],
-        };
+          role: Role.ROLE_AGENT,
+          parts: [createTextPart('boom'), createTextPart('ok')],
+        });
 
         const event = toAdkEvent(
           message,
@@ -535,39 +602,41 @@ describe('event_converter_utils', () => {
         vi.spyOn(logger, 'error').mockImplementation(() => {});
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const partConverter: A2APartToGenAIPartConverter = (part) => {
-          if (part.kind === 'text' && part.text === 'multi') {
+          if (
+            part.content?.$case === 'text' &&
+            part.content.value === 'multi'
+          ) {
             return [
               {functionCall: {id: 'call-1', name: 'approve', args: {}}},
               {functionCall: {name: 'missingId', args: {}}},
             ];
           }
-          if (part.kind === 'text' && part.text === 'throw') {
+          if (
+            part.content?.$case === 'text' &&
+            part.content.value === 'throw'
+          ) {
             throw new Error('part error');
           }
           return undefined;
         };
-        const message: Message = {
-          kind: 'message',
+        const message: Message = createMessage({
           messageId: 'msg-lr-custom',
-          role: 'agent',
+          role: Role.ROLE_AGENT,
           parts: [
             {
-              kind: 'text',
-              text: 'multi',
+              ...createTextPart('multi'),
               metadata: {adk_is_long_running: true},
             },
             {
-              kind: 'text',
-              text: 'throw',
+              ...createTextPart('throw'),
               metadata: {adk_is_long_running: true},
             },
             {
-              kind: 'text',
-              text: 'none',
+              ...createTextPart('none'),
               metadata: {adk_is_long_running: true},
             },
           ],
-        };
+        });
 
         const event = toAdkEvent(
           message,
@@ -583,22 +652,15 @@ describe('event_converter_utils', () => {
     });
 
     describe('TaskStatusUpdateEvent', () => {
-      it('keeps the longRunningToolIds of a status update that is not final', () => {
-        const update: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'working',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [LONG_RUNNING_CALL_PART],
-            },
-          },
-          final: false,
-        };
+      it('keeps the longRunningToolIds of a status update that does not end the turn', () => {
+        const update = createStatusUpdate(
+          TaskState.TASK_STATE_WORKING,
+          createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [LONG_RUNNING_CALL_PART],
+          }),
+        );
 
         expect(toAdkEvent(update, 'inv1', 'agent1')).toMatchObject({
           longRunningToolIds: ['approval-call'],
@@ -607,22 +669,15 @@ describe('event_converter_utils', () => {
         });
       });
 
-      it('converts final status update', () => {
-        const finalUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'completed',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'done'}],
-            },
-          },
-          final: true,
-        };
+      it('converts a status update that ends the turn (completed)', () => {
+        const finalUpdate = createStatusUpdate(
+          TaskState.TASK_STATE_COMPLETED,
+          createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [createTextPart('done')],
+          }),
+        );
 
         const event = toAdkEvent(finalUpdate, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -632,37 +687,22 @@ describe('event_converter_utils', () => {
         expect(event!.turnComplete).toBe(true);
       });
 
-      it('converts final status update (failed without message parts)', () => {
-        const finalUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'failed',
-          },
-          final: true,
-        };
+      it('converts a status update that ends the turn (failed without message parts)', () => {
+        const finalUpdate = createStatusUpdate(TaskState.TASK_STATE_FAILED);
 
         const event = toAdkEvent(finalUpdate, 'inv1', 'agent1');
         expect(event).toBeUndefined();
       });
 
-      it('converts final status update (failed with text part)', () => {
-        const finalUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'failed',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'error occurred'}],
-            },
-          },
-          final: true,
-        };
+      it('converts a status update that ends the turn (failed with text part)', () => {
+        const finalUpdate = createStatusUpdate(
+          TaskState.TASK_STATE_FAILED,
+          createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [createTextPart('error occurred')],
+          }),
+        );
 
         const event = toAdkEvent(finalUpdate, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -671,22 +711,37 @@ describe('event_converter_utils', () => {
         expect(event!.turnComplete).toBe(true);
       });
 
-      it('converts non-final status update with partial message', () => {
-        const nonFinalUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'working',
-            message: {
-              kind: 'message',
+      it.each([
+        {state: TaskState.TASK_STATE_INPUT_REQUIRED, name: 'input-required'},
+        {state: TaskState.TASK_STATE_AUTH_REQUIRED, name: 'auth-required'},
+      ])(
+        'converts an $name status update to a turn-complete event',
+        ({state}) => {
+          const update = createStatusUpdate(
+            state,
+            createMessage({
               messageId: 'msg1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'thinking loudly...'}],
-            },
-          },
-          final: false,
-        };
+              role: Role.ROLE_AGENT,
+              parts: [LONG_RUNNING_CALL_PART],
+            }),
+          );
+
+          expect(toAdkEvent(update, 'inv1', 'agent1')).toMatchObject({
+            longRunningToolIds: ['approval-call'],
+            turnComplete: true,
+          });
+        },
+      );
+
+      it('converts a status update that does not end the turn with a partial message', () => {
+        const nonFinalUpdate = createStatusUpdate(
+          TaskState.TASK_STATE_WORKING,
+          createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [createTextPart('thinking loudly...')],
+          }),
+        );
 
         const event = toAdkEvent(nonFinalUpdate, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -697,55 +752,39 @@ describe('event_converter_utils', () => {
         ]);
       });
 
-      it('returns undefined for non-final status update with no parts', () => {
-        const nonFinalUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'working',
-            message: {
-              kind: 'message',
-              messageId: 'msg-empty',
-              role: 'agent',
-              parts: [],
-            },
-          },
-          final: false,
-        };
+      it('returns undefined for a status update that does not end the turn and has no parts', () => {
+        const nonFinalUpdate = createStatusUpdate(
+          TaskState.TASK_STATE_WORKING,
+          createMessage({
+            messageId: 'msg-empty',
+            role: Role.ROLE_AGENT,
+            parts: [],
+          }),
+        );
 
         expect(toAdkEvent(nonFinalUpdate, 'inv1', 'agent1')).toBeUndefined();
       });
 
-      it('returns undefined if non-final status update has no message', () => {
-        const nonFinalUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'working',
-          },
-          final: false,
-        };
+      it('returns undefined if a status update that does not end the turn has no message', () => {
+        const nonFinalUpdate = createStatusUpdate(TaskState.TASK_STATE_WORKING);
 
         expect(toAdkEvent(nonFinalUpdate, 'inv1', 'agent1')).toBeUndefined();
       });
 
       it('applies custom A2APartToGenAIPartConverter on working and final status updates', () => {
         const workingUpdate: TaskStatusUpdateEvent = {
-          kind: 'status-update',
           taskId: 'task1',
           contextId: 'context1',
+          metadata: undefined,
           status: {
-            state: 'working',
-            message: {
-              kind: 'message',
+            state: TaskState.TASK_STATE_WORKING,
+            message: createMessage({
               messageId: 'msg1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'raw'}],
-            },
+              role: Role.ROLE_AGENT,
+              parts: [createTextPart('raw')],
+            }),
+            timestamp: undefined,
           },
-          final: false,
         };
         const workingEvent = toAdkEvent(
           workingUpdate,
@@ -762,11 +801,10 @@ describe('event_converter_utils', () => {
         const finalCompletedUpdate: TaskStatusUpdateEvent = {
           ...workingUpdate,
           status: {
-            ...workingUpdate.status,
-            state: 'completed',
+            ...workingUpdate.status!,
+            state: TaskState.TASK_STATE_COMPLETED,
           },
           metadata: {adk_escalate: true},
-          final: true,
         };
         const filteredFinalEvent = toAdkEvent(
           finalCompletedUpdate,
@@ -783,15 +821,14 @@ describe('event_converter_utils', () => {
         const finalFailedUpdate: TaskStatusUpdateEvent = {
           ...workingUpdate,
           status: {
-            state: 'failed',
-            message: {
-              kind: 'message',
+            state: TaskState.TASK_STATE_FAILED,
+            message: createMessage({
               messageId: 'msg-fail',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'fatal failure'}],
-            },
+              role: Role.ROLE_AGENT,
+              parts: [createTextPart('fatal failure')],
+            }),
+            timestamp: undefined,
           },
-          final: true,
         };
         const failedEvent = toAdkEvent(
           finalFailedUpdate,
@@ -807,91 +844,52 @@ describe('event_converter_utils', () => {
 
     describe('TaskArtifactUpdateEvent', () => {
       it('converts artifact update with no parts to undefined', () => {
-        const artifactUpdate: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          artifact: {
-            artifactId: 'art1',
-            parts: [],
-          },
-        };
+        const artifactUpdate = createArtifactUpdate(
+          createArtifact({artifactId: 'art1'}),
+        );
 
         expect(toAdkEvent(artifactUpdate, 'inv1', 'agent1')).toBeUndefined();
       });
 
       it('sets partial to true when append is true', () => {
-        const artifactUpdate: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          append: true,
-          lastChunk: true,
-          artifact: {
-            artifactId: 'art1',
-            parts: [{kind: 'text', text: 'part'}],
-          },
-        };
+        const artifactUpdate = createArtifactUpdate(
+          createArtifact({artifactId: 'art1', parts: [createTextPart('part')]}),
+          {append: true, lastChunk: true},
+        );
 
         const event = toAdkEvent(artifactUpdate, 'inv1', 'agent1');
         expect(event?.partial).toBe(true);
       });
 
       it('sets partial to true when lastChunk is false', () => {
-        const artifactUpdate: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          append: false,
-          lastChunk: false,
-          artifact: {
-            artifactId: 'art1',
-            parts: [{kind: 'text', text: 'part'}],
-          },
-        };
+        const artifactUpdate = createArtifactUpdate(
+          createArtifact({artifactId: 'art1', parts: [createTextPart('part')]}),
+          {append: false, lastChunk: false},
+        );
 
         const event = toAdkEvent(artifactUpdate, 'inv1', 'agent1');
         expect(event?.partial).toBe(true);
       });
 
       it('sets partial to false when append is false and lastChunk is true', () => {
-        const artifactUpdate: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          append: false,
-          lastChunk: true,
-          artifact: {
-            artifactId: 'art1',
-            parts: [{kind: 'text', text: 'part'}],
-          },
-        };
+        const artifactUpdate = createArtifactUpdate(
+          createArtifact({artifactId: 'art1', parts: [createTextPart('part')]}),
+          {append: false, lastChunk: true},
+        );
 
         const event = toAdkEvent(artifactUpdate, 'inv1', 'agent1');
         expect(event?.partial).toBe(false);
       });
 
       it('converts artifact update', () => {
-        const artifactUpdate: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
-          taskId: 'task1',
-          contextId: 'context1',
-          metadata: {
-            'adk_custom_metadata': {
-              'a2a:task_id': 'task2',
-            },
-          },
-          artifact: {
+        const artifactUpdate = createArtifactUpdate(
+          createArtifact({
             artifactId: 'art1',
             parts: [
-              {
-                kind: 'data',
-                data: {id: 'testTool', name: 'testTool', args: {}},
-                metadata: {
-                  'adk_is_long_running': true,
-                  'adk_type': 'function_call',
-                },
-              },
+              dataPart(
+                {id: 'testTool', name: 'testTool', args: {}},
+                {'adk_is_long_running': true, 'adk_type': 'function_call'},
+              ),
             ],
             metadata: {
               'adk_partial': true,
@@ -900,8 +898,15 @@ describe('event_converter_utils', () => {
               },
               'adk_type': 'function_call',
             },
+          }),
+          {
+            metadata: {
+              'adk_custom_metadata': {
+                'a2a:task_id': 'task2',
+              },
+            },
           },
-        };
+        );
 
         const event = toAdkEvent(artifactUpdate, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -916,12 +921,18 @@ describe('event_converter_utils', () => {
       it('returns undefined for artifact update when custom converter skips all parts', () => {
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const artifactUpdate: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
           taskId: 'task1',
           contextId: 'context1',
+          append: false,
+          lastChunk: false,
+          metadata: undefined,
           artifact: {
             artifactId: 'art1',
-            parts: [{kind: 'text', text: 'skip-me'}],
+            name: '',
+            description: '',
+            extensions: [],
+            metadata: undefined,
+            parts: [createTextPart('skip-me')],
           },
         };
 
@@ -939,7 +950,6 @@ describe('event_converter_utils', () => {
       it('emits closing event without content when lastChunk is true and custom converter skips all parts', () => {
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const nonAppendClosing: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
           taskId: 'task1',
           contextId: 'context1',
           append: false,
@@ -947,7 +957,11 @@ describe('event_converter_utils', () => {
           metadata: {adk_escalate: true},
           artifact: {
             artifactId: 'art1',
-            parts: [{kind: 'text', text: 'skip-me'}],
+            name: '',
+            description: '',
+            extensions: [],
+            metadata: undefined,
+            parts: [createTextPart('skip-me')],
           },
         };
 
@@ -980,13 +994,17 @@ describe('event_converter_utils', () => {
         expect(appendEvent?.partial).toBe(true);
 
         const emptyLastChunk: TaskArtifactUpdateEvent = {
-          kind: 'artifact-update',
           taskId: 'task1',
           contextId: 'context1',
           append: false,
           lastChunk: true,
+          metadata: undefined,
           artifact: {
             artifactId: 'art1',
+            name: '',
+            description: '',
+            extensions: [],
+            metadata: undefined,
             parts: [],
           },
         };
@@ -999,73 +1017,48 @@ describe('event_converter_utils', () => {
 
     describe('Task', () => {
       it('returns undefined for task with no parts and non-terminal state', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'working'},
-        };
+        const task = createTask({state: TaskState.TASK_STATE_WORKING});
         expect(toAdkEvent(task, 'inv1', 'agent1')).toBeUndefined();
       });
 
       it('returns undefined for completed task with no parts', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'completed'},
-        };
+        const task = createTask({state: TaskState.TASK_STATE_COMPLETED});
 
         expect(toAdkEvent(task, 'inv1', 'agent1')).toBeUndefined();
       });
 
       it('returns undefined for input-required task with no parts', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'input-required'},
-        };
+        const task = createTask({state: TaskState.TASK_STATE_INPUT_REQUIRED});
 
         expect(toAdkEvent(task, 'inv1', 'agent1')).toBeUndefined();
       });
 
       it('converts completed task with artifacts and status message', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
+        const task = createTask({
           artifacts: [
-            {
+            createArtifact({
               artifactId: 'art1',
               parts: [
-                {
-                  kind: 'data',
-                  data: {id: 'artTool', name: 'artTool', args: {}},
-                  metadata: {
-                    'adk_is_long_running': true,
-                    'adk_type': 'function_call',
-                  },
-                },
+                dataPart(
+                  {id: 'artTool', name: 'artTool', args: {}},
+                  {'adk_is_long_running': true, 'adk_type': 'function_call'},
+                ),
               ],
-            },
+            }),
           ],
-          status: {
-            state: 'completed',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'task complete'}],
-            },
-          },
+          state: TaskState.TASK_STATE_COMPLETED,
+          message: createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [createTextPart('task complete')],
+          }),
           metadata: {
             'adk_custom_metadata': {
               'a2a:task_id': 't1',
               'a2a:context_id': 'c1',
             },
           },
-        };
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -1082,20 +1075,14 @@ describe('event_converter_utils', () => {
       });
 
       it('converts failed task with text error message', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'failed',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'task failed miserably'}],
-            },
-          },
-        };
+        const task = createTask({
+          state: TaskState.TASK_STATE_FAILED,
+          message: createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [createTextPart('task failed miserably')],
+          }),
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -1105,29 +1092,19 @@ describe('event_converter_utils', () => {
       });
 
       it('converts input-required task and extracts longRunningToolIds', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'input-required',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [
-                {
-                  kind: 'data',
-                  data: {id: 'inputTool', name: 'inputTool', args: {}},
-                  metadata: {
-                    'adk_is_long_running': true,
-                    'adk_type': 'function_call',
-                  },
-                },
-              ],
-            },
-          },
-        };
+        const task = createTask({
+          state: TaskState.TASK_STATE_INPUT_REQUIRED,
+          message: createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [
+              dataPart(
+                {id: 'inputTool', name: 'inputTool', args: {}},
+                {'adk_is_long_running': true, 'adk_type': 'function_call'},
+              ),
+            ],
+          }),
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
         expect(event).toBeDefined();
@@ -1136,33 +1113,23 @@ describe('event_converter_utils', () => {
       });
 
       it('converts auth-required task to a turn-complete event with its longRunningToolIds', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {
-            state: 'auth-required',
-            message: {
-              kind: 'message',
-              messageId: 'msg1',
-              role: 'agent',
-              parts: [
+        const task = createTask({
+          state: TaskState.TASK_STATE_AUTH_REQUIRED,
+          message: createMessage({
+            messageId: 'msg1',
+            role: Role.ROLE_AGENT,
+            parts: [
+              dataPart(
                 {
-                  kind: 'data',
-                  data: {
-                    id: 'credential-call',
-                    name: 'adk_request_credential',
-                    args: {},
-                  },
-                  metadata: {
-                    'adk_is_long_running': true,
-                    'adk_type': 'function_call',
-                  },
+                  id: 'credential-call',
+                  name: 'adk_request_credential',
+                  args: {},
                 },
-              ],
-            },
-          },
-        };
+                {'adk_is_long_running': true, 'adk_type': 'function_call'},
+              ),
+            ],
+          }),
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
 
@@ -1173,26 +1140,19 @@ describe('event_converter_utils', () => {
       });
 
       it('reads the last agent message in the history when a task has no other parts', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'completed'},
+        const task = createTask({
+          state: TaskState.TASK_STATE_COMPLETED,
           history: [
-            createHistoryMessage('user', 'What is the weather?'),
-            createHistoryMessage('agent', 'Checking the forecast'),
-            {
-              kind: 'message',
+            createHistoryMessage(Role.ROLE_USER, 'What is the weather?'),
+            createHistoryMessage(Role.ROLE_AGENT, 'Checking the forecast'),
+            createMessage({
               messageId: 'history-final',
-              role: 'agent',
-              parts: [
-                {kind: 'text', text: 'It is sunny'},
-                LONG_RUNNING_CALL_PART,
-              ],
-            },
-            createHistoryMessage('user', 'Thanks'),
+              role: Role.ROLE_AGENT,
+              parts: [createTextPart('It is sunny'), LONG_RUNNING_CALL_PART],
+            }),
+            createHistoryMessage(Role.ROLE_USER, 'Thanks'),
           ],
-        };
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
 
@@ -1212,13 +1172,12 @@ describe('event_converter_utils', () => {
       });
 
       it('returns undefined when the history of a task holds only user messages', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'completed'},
-          history: [createHistoryMessage('user', 'What is the weather?')],
-        };
+        const task = createTask({
+          state: TaskState.TASK_STATE_COMPLETED,
+          history: [
+            createHistoryMessage(Role.ROLE_USER, 'What is the weather?'),
+          ],
+        });
 
         expect(toAdkEvent(task, 'inv1', 'agent1')).toBeUndefined();
       });
@@ -1226,51 +1185,42 @@ describe('event_converter_utils', () => {
       it.each([
         {
           source: 'a status message',
-          task: {
-            status: {
-              state: 'completed' as const,
-              message: createHistoryMessage('agent', 'From the status'),
-            },
-          },
+          task: createTask({
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: createHistoryMessage(Role.ROLE_AGENT, 'From the status'),
+            history: [
+              createHistoryMessage(Role.ROLE_AGENT, 'From the history'),
+            ],
+          }),
           text: 'From the status',
         },
         {
           source: 'an artifact',
-          task: {
-            status: {state: 'completed' as const},
+          task: createTask({
+            state: TaskState.TASK_STATE_COMPLETED,
             artifacts: [
-              {
+              createArtifact({
                 artifactId: 'artifact1',
-                parts: [{kind: 'text' as const, text: 'From the artifact'}],
-              },
+                parts: [createTextPart('From the artifact')],
+              }),
             ],
-          },
+            history: [
+              createHistoryMessage(Role.ROLE_AGENT, 'From the history'),
+            ],
+          }),
           text: 'From the artifact',
         },
       ])('ignores the history of a task that has $source', ({task, text}) => {
-        const event = toAdkEvent(
-          {
-            kind: 'task',
-            id: 'task1',
-            contextId: 'context1',
-            history: [createHistoryMessage('agent', 'From the history')],
-            ...task,
-          },
-          'inv1',
-          'agent1',
-        );
+        const event = toAdkEvent(task, 'inv1', 'agent1');
 
         expect(event?.content?.parts).toEqual([{text, thought: false}]);
       });
 
       it('does not read the history of a failed task as content', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'failed'},
-          history: [createHistoryMessage('agent', 'Partial answer')],
-        };
+        const task = createTask({
+          state: TaskState.TASK_STATE_FAILED,
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'Partial answer')],
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
 
@@ -1279,33 +1229,28 @@ describe('event_converter_utils', () => {
         expect(event?.actions.skipSummarization).toBeUndefined();
       });
 
-      it.each([{state: 'completed' as const}, {state: 'canceled' as const}])(
-        'skips summarization for a $state task with content',
-        ({state}) => {
-          const task: Task = {
-            kind: 'task',
-            id: 'task1',
-            contextId: 'context1',
-            status: {state, message: createHistoryMessage('agent', 'Answer')},
-          };
+      it.each([
+        {name: 'completed', state: TaskState.TASK_STATE_COMPLETED},
+        {name: 'canceled', state: TaskState.TASK_STATE_CANCELED},
+      ])('skips summarization for a $name task with content', ({state}) => {
+        const task = createTask({
+          state,
+          message: createHistoryMessage(Role.ROLE_AGENT, 'Answer'),
+        });
 
-          const event = toAdkEvent(task, 'inv1', 'agent1');
+        const event = toAdkEvent(task, 'inv1', 'agent1');
 
-          expect(event?.content?.parts).toEqual([
-            {text: 'Answer', thought: false},
-          ]);
-          expect(event?.actions.skipSummarization).toBe(true);
-        },
-      );
+        expect(event?.content?.parts).toEqual([
+          {text: 'Answer', thought: false},
+        ]);
+        expect(event?.actions.skipSummarization).toBe(true);
+      });
 
       it('skips summarization for a completed task whose content comes from the history', () => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state: 'completed'},
-          history: [createHistoryMessage('agent', 'Answer')],
-        };
+        const task = createTask({
+          state: TaskState.TASK_STATE_COMPLETED,
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'Answer')],
+        });
 
         expect(
           toAdkEvent(task, 'inv1', 'agent1')?.actions.skipSummarization,
@@ -1313,17 +1258,15 @@ describe('event_converter_utils', () => {
       });
 
       it.each([
-        {state: 'submitted' as const},
-        {state: 'working' as const},
-        {state: 'input-required' as const},
-        {state: 'auth-required' as const},
-      ])('does not skip summarization for a task that is $state', ({state}) => {
-        const task: Task = {
-          kind: 'task',
-          id: 'task1',
-          contextId: 'context1',
-          status: {state, message: createHistoryMessage('agent', 'Answer')},
-        };
+        {name: 'submitted', state: TaskState.TASK_STATE_SUBMITTED},
+        {name: 'working', state: TaskState.TASK_STATE_WORKING},
+        {name: 'input-required', state: TaskState.TASK_STATE_INPUT_REQUIRED},
+        {name: 'auth-required', state: TaskState.TASK_STATE_AUTH_REQUIRED},
+      ])('does not skip summarization for a task that is $name', ({state}) => {
+        const task = createTask({
+          state,
+          message: createHistoryMessage(Role.ROLE_AGENT, 'Answer'),
+        });
 
         const event = toAdkEvent(task, 'inv1', 'agent1');
 
@@ -1336,17 +1279,28 @@ describe('event_converter_utils', () => {
       it('applies custom A2APartToGenAIPartConverter across task artifacts, status message, and history fallback', () => {
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const partConverter: A2APartToGenAIPartConverter = (part) =>
-          part.kind === 'text' ? {text: `custom:${part.text}`} : undefined;
+          part.content?.$case === 'text'
+            ? {text: `custom:${part.content.value}`}
+            : undefined;
         const taskWithArtifactsAndStatus: Task = {
-          kind: 'task',
           id: 'task1',
           contextId: 'context1',
           artifacts: [
-            {artifactId: 'art1', parts: [{kind: 'text', text: 'artifact'}]},
+            {
+              artifactId: 'art1',
+              name: '',
+              description: '',
+              extensions: [],
+              metadata: undefined,
+              parts: [createTextPart('artifact')],
+            },
           ],
+          history: [],
+          metadata: undefined,
           status: {
-            state: 'completed',
-            message: createHistoryMessage('agent', 'status'),
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: createHistoryMessage(Role.ROLE_AGENT, 'status'),
+            timestamp: undefined,
           },
         };
 
@@ -1363,11 +1317,16 @@ describe('event_converter_utils', () => {
         ]);
 
         const taskWithHistoryOnly: Task = {
-          kind: 'task',
           id: 'task2',
           contextId: 'context1',
-          status: {state: 'completed'},
-          history: [createHistoryMessage('agent', 'history')],
+          artifacts: [],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'history')],
         };
         const fromHistory = toAdkEvent(
           taskWithHistoryOnly,
@@ -1393,28 +1352,36 @@ describe('event_converter_utils', () => {
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const seenTexts: string[] = [];
         const filteringConverter: A2APartToGenAIPartConverter = (part) => {
-          if (part.kind === 'text') {
-            seenTexts.push(part.text);
-            if (part.text.startsWith('filtered:')) {
+          if (part.content?.$case === 'text') {
+            seenTexts.push(part.content.value);
+            if (part.content.value.startsWith('filtered:')) {
               return undefined;
             }
-            return {text: part.text};
+            return {text: part.content.value};
           }
           return undefined;
         };
 
         const taskWithFilteredArtifact: Task = {
-          kind: 'task',
           id: 'task-artifact-filtered',
           contextId: 'context1',
           artifacts: [
             {
               artifactId: 'art1',
-              parts: [{kind: 'text', text: 'filtered:artifact'}],
+              name: '',
+              description: '',
+              extensions: [],
+              metadata: undefined,
+              parts: [createTextPart('filtered:artifact')],
             },
           ],
-          status: {state: 'completed'},
-          history: [createHistoryMessage('agent', 'stale-history')],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'stale-history')],
         };
         expect(
           toAdkEvent(
@@ -1429,14 +1396,16 @@ describe('event_converter_utils', () => {
 
         seenTexts.length = 0;
         const taskWithFilteredStatus: Task = {
-          kind: 'task',
           id: 'task-status-filtered',
           contextId: 'context1',
+          artifacts: [],
+          metadata: undefined,
           status: {
-            state: 'completed',
-            message: createHistoryMessage('agent', 'filtered:status'),
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: createHistoryMessage(Role.ROLE_AGENT, 'filtered:status'),
+            timestamp: undefined,
           },
-          history: [createHistoryMessage('agent', 'stale-history')],
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'stale-history')],
         };
         expect(
           toAdkEvent(
@@ -1451,12 +1420,25 @@ describe('event_converter_utils', () => {
 
         seenTexts.length = 0;
         const taskWithEmptyArtifactParts: Task = {
-          kind: 'task',
           id: 'task-empty-artifact',
           contextId: 'context1',
-          artifacts: [{artifactId: 'art-empty', parts: []}],
-          status: {state: 'completed'},
-          history: [createHistoryMessage('agent', 'kept-history')],
+          artifacts: [
+            {
+              artifactId: 'art-empty',
+              name: '',
+              description: '',
+              extensions: [],
+              metadata: undefined,
+              parts: [],
+            },
+          ],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'kept-history')],
         };
         const historyFallbackEvent = toAdkEvent(
           taskWithEmptyArtifactParts,

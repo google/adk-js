@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {AgentCard} from '@a2a-js/sdk';
+import {AgentCard} from '@a2a-js/sdk';
 import {
   Client,
   ClientFactory,
@@ -42,19 +42,52 @@ import {logger} from '../../src/utils/logger.js';
 const AGENT_NAME = 'remote_peer';
 const CARD_PATH = '/.well-known/agent-card.json';
 
-function buildCard(overrides: Partial<AgentCard> = {}): AgentCard {
+/** Builds an A2A v1.0 agent card with one v1.0 JSON-RPC interface. */
+function buildCard({
+  url = 'http://127.0.0.1:1/',
+  description = 'Answers pings.',
+  streaming = false,
+}: {url?: string; description?: string; streaming?: boolean} = {}): AgentCard {
   return {
     name: 'peer',
-    description: 'Answers pings.',
-    protocolVersion: '0.3.0',
+    description,
     version: '1.0.0',
-    url: 'http://127.0.0.1:1/',
-    preferredTransport: 'JSONRPC',
-    capabilities: {streaming: false},
+    supportedInterfaces: [
+      {
+        url,
+        protocolBinding: 'JSONRPC',
+        protocolVersion: '1.0',
+        tenant: '',
+      },
+    ],
+    provider: undefined,
+    capabilities: {streaming, extensions: []},
+    securitySchemes: {},
+    securityRequirements: [],
     skills: [],
     defaultInputModes: ['text/plain'],
     defaultOutputModes: ['text/plain'],
-    ...overrides,
+    signatures: [],
+  };
+}
+
+/** The JSON a server sends for a v1.0 agent card. */
+function cardJson(card: AgentCard): string {
+  return JSON.stringify(AgentCard.toJSON(card));
+}
+
+/** The A2A v1.0 JSON-RPC result of a `SendMessage` that answers `text`. */
+function v1MessageResult(
+  text: string,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    message: {
+      messageId: 'message-1',
+      role: 'ROLE_AGENT',
+      parts: [{text}],
+      ...extra,
+    },
   };
 }
 
@@ -298,8 +331,8 @@ describe('RemoteA2AAgent', () => {
           'a2a:error': 'A2A request failed: Connection refused.',
           'a2a:request': {
             message: {
-              role: 'user',
-              parts: [{kind: 'text', text: 'ping'}],
+              role: 'ROLE_USER',
+              parts: [{text: 'ping'}],
             },
           },
         },
@@ -375,10 +408,7 @@ describe('RemoteA2AAgent', () => {
       expect(events[0].customMetadata).toMatchObject({
         'a2a:request': {
           message: {
-            parts: [
-              {kind: 'text', text: 'ping'},
-              {kind: 'text', text: 'ping again'},
-            ],
+            parts: [{text: 'ping'}, {text: 'ping again'}],
           },
         },
       });
@@ -393,7 +423,7 @@ describe('RemoteA2AAgent', () => {
         const baseUrl = await listen(() => {});
         const agent = new RemoteA2AAgent({
           name: AGENT_NAME,
-          agentCard: buildCard({url: `${baseUrl}/`, capabilities: {streaming}}),
+          agentCard: buildCard({url: `${baseUrl}/`, streaming}),
           timeoutMs: 50,
         });
 
@@ -411,27 +441,26 @@ describe('RemoteA2AAgent', () => {
 
   it('fetches the agent card one time across two runs', async () => {
     const requests: string[] = [];
+    const rpcCalls: Array<{method: string; version?: string}> = [];
     const baseUrl: string = await listen((req, res) => {
       requests.push(`${req.method} ${req.url}`);
       res.setHeader('content-type', 'application/json');
       if (req.url === CARD_PATH) {
-        res.end(JSON.stringify(buildCard({url: `${baseUrl}/`})));
+        res.end(cardJson(buildCard({url: `${baseUrl}/`})));
         return;
       }
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
-        const {id} = JSON.parse(Buffer.concat(chunks).toString('utf-8'));
+        const {id, method} = JSON.parse(
+          Buffer.concat(chunks).toString('utf-8'),
+        );
+        rpcCalls.push({method, version: req.headers['a2a-version'] as string});
         res.end(
           JSON.stringify({
             jsonrpc: '2.0',
             id,
-            result: {
-              kind: 'message',
-              messageId: 'message-1',
-              role: 'agent',
-              parts: [{kind: 'text', text: 'pong'}],
-            },
+            result: v1MessageResult('pong'),
           }),
         );
       });
@@ -448,6 +477,66 @@ describe('RemoteA2AAgent', () => {
       expect(replies[0].content?.parts).toMatchObject([{text: 'pong'}]);
     }
     expect(requests).toEqual([`GET ${CARD_PATH}`, 'POST /', 'POST /']);
+    // The client speaks A2A v1.0 to a card that declares a v1.0 interface.
+    expect(rpcCalls).toEqual([
+      {method: 'SendMessage', version: '1.0'},
+      {method: 'SendMessage', version: '1.0'},
+    ]);
+  });
+
+  it('speaks v0.3 to a card with the v0.3 shape', async () => {
+    const rpcCalls: Array<{method: string; version?: string}> = [];
+    const baseUrl: string = await listen((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const {id, method} = JSON.parse(
+          Buffer.concat(chunks).toString('utf-8'),
+        );
+        rpcCalls.push({method, version: req.headers['a2a-version'] as string});
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              kind: 'message',
+              messageId: 'message-1',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'pong'}],
+            },
+          }),
+        );
+      });
+    });
+    // A card object in the A2A v0.3 shape: a top-level url, no interfaces.
+    const legacyCard = {
+      name: 'peer',
+      description: 'Answers pings.',
+      protocolVersion: '0.3.0',
+      version: '1.0.0',
+      url: `${baseUrl}/`,
+      preferredTransport: 'JSONRPC',
+      capabilities: {streaming: false},
+      skills: [],
+      defaultInputModes: ['text/plain'],
+      defaultOutputModes: ['text/plain'],
+    };
+    const agent = new RemoteA2AAgent({
+      name: AGENT_NAME,
+      agentCard: legacyCard as unknown as AgentCard,
+    });
+
+    const replies = (await runWithRunner(agent)).filter(
+      (event) => event.author === AGENT_NAME,
+    );
+
+    expect(replies).toHaveLength(1);
+    expect(replies[0].errorMessage).toBeUndefined();
+    expect(replies[0].content?.parts).toMatchObject([{text: 'pong'}]);
+    expect(rpcCalls).toEqual([
+      {method: 'message/send', version: expect.not.stringMatching(/^1/)},
+    ]);
   });
 
   describe('description adoption and URL trimming', () => {
@@ -472,12 +561,7 @@ describe('RemoteA2AAgent', () => {
             JSON.stringify({
               jsonrpc: '2.0',
               id,
-              result: {
-                kind: 'message',
-                messageId: 'message-1',
-                role: 'agent',
-                parts: [{kind: 'text', text: 'pong'}],
-              },
+              result: v1MessageResult('pong'),
             }),
           );
         });
@@ -485,7 +569,7 @@ describe('RemoteA2AAgent', () => {
       const cardFile = join(tempDir, 'card.json');
       await writeFile(
         cardFile,
-        JSON.stringify(
+        cardJson(
           buildCard({
             url: `${baseUrl}/`,
             description: 'File-sourced agent description.',
@@ -525,7 +609,7 @@ describe('RemoteA2AAgent', () => {
         res.setHeader('content-type', 'application/json');
         if (req.url === CARD_PATH) {
           res.end(
-            JSON.stringify(
+            cardJson(
               buildCard({
                 url: `${baseUrl}/`,
                 description: longDescription,
@@ -542,12 +626,7 @@ describe('RemoteA2AAgent', () => {
             JSON.stringify({
               jsonrpc: '2.0',
               id,
-              result: {
-                kind: 'message',
-                messageId: 'message-1',
-                role: 'agent',
-                parts: [{kind: 'text', text: 'pong'}],
-              },
+              result: v1MessageResult('pong'),
             }),
           );
         });
@@ -589,7 +668,7 @@ describe('RemoteA2AAgent', () => {
     const baseUrl: string = await listen((req, res) => {
       res.setHeader('content-type', 'application/json');
       if (req.url === CARD_PATH) {
-        res.end(JSON.stringify(buildCard({url: `${baseUrl}/`})));
+        res.end(cardJson(buildCard({url: `${baseUrl}/`})));
         return;
       }
       const chunks: Buffer[] = [];
@@ -601,13 +680,10 @@ describe('RemoteA2AAgent', () => {
           JSON.stringify({
             jsonrpc: '2.0',
             id: body.id,
-            result: {
-              kind: 'message',
+            result: v1MessageResult('pong', {
               messageId: `msg-${receivedContextIds.length}`,
-              role: 'agent',
               contextId: 'ctx-message-only',
-              parts: [{kind: 'text', text: 'pong'}],
-            },
+            }),
           }),
         );
       });
@@ -664,20 +740,35 @@ describe('RemoteA2AAgent', () => {
           return undefined;
         }
         return [
-          {kind: 'text', text: `out:${part.text ?? ''}`},
-          {kind: 'text', text: 'out-extra'},
+          {
+            content: {$case: 'text', value: `out:${part.text ?? ''}`},
+            filename: '',
+            mediaType: '',
+            metadata: undefined,
+          },
+          {
+            content: {$case: 'text', value: 'out-extra'},
+            filename: '',
+            mediaType: '',
+            metadata: undefined,
+          },
         ];
       });
       const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => {
-        if (part.kind === 'text' && part.text === 'skip-in') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'skip-in'
+        ) {
           return undefined;
         }
-        return {text: `in:${part.kind === 'text' ? part.text : ''}`};
+        return {
+          text: `in:${part.content?.$case === 'text' ? part.content.value : ''}`,
+        };
       });
 
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {
             id: string | number;
@@ -688,13 +779,11 @@ describe('RemoteA2AAgent', () => {
             jsonrpc: '2.0',
             id: body.id,
             result: {
-              kind: 'message',
-              messageId: 'reply-1',
-              role: 'agent',
-              parts: [
-                {kind: 'text', text: 'skip-in'},
-                {kind: 'text', text: 'hello'},
-              ],
+              message: {
+                messageId: 'reply-1',
+                role: 'ROLE_AGENT',
+                parts: [{text: 'skip-in'}, {text: 'hello'}],
+              },
             },
           });
           return new Response(`data: ${payload}\n\n`, {
@@ -721,10 +810,7 @@ describe('RemoteA2AAgent', () => {
         ),
       );
 
-      expect(sentParts).toEqual([
-        {kind: 'text', text: 'out:hi'},
-        {kind: 'text', text: 'out-extra'},
-      ]);
+      expect(sentParts).toEqual([{text: 'out:hi'}, {text: 'out-extra'}]);
       expect(events).toHaveLength(1);
       expect(events[0].content?.parts).toEqual([{text: 'in:hello'}]);
       expect(genAIPartConverter).toHaveBeenCalledTimes(2);
@@ -734,21 +820,25 @@ describe('RemoteA2AAgent', () => {
     it('applies genAIPartConverter to user function responses and a2aPartConverter to non-streaming responses', async () => {
       const sentParts: unknown[] = [];
       const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
-        kind: 'data',
-        data: {
-          id: part.functionResponse?.id,
-          name: part.functionResponse?.name,
-          customForwarded: true,
+        content: {
+          $case: 'data',
+          value: {
+            id: part.functionResponse?.id,
+            name: part.functionResponse?.name,
+            customForwarded: true,
+          },
         },
+        filename: '',
+        mediaType: '',
         metadata: {adk_type: 'function_response'},
       }));
       const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => ({
-        text: `nonstream:${part.kind === 'text' ? part.text : ''}`,
+        text: `nonstream:${part.content?.$case === 'text' ? part.content.value : ''}`,
       }));
 
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: false}}),
+        agentCard: buildCard({streaming: false}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {
             id: string | number;
@@ -760,10 +850,11 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'message',
-                messageId: 'reply-2',
-                role: 'agent',
-                parts: [{kind: 'text', text: 'done'}],
+                message: {
+                  messageId: 'reply-2',
+                  role: 'ROLE_AGENT',
+                  parts: [{text: 'done'}],
+                },
               },
             }),
             {
@@ -812,7 +903,6 @@ describe('RemoteA2AAgent', () => {
 
       expect(sentParts).toEqual([
         {
-          kind: 'data',
           data: {id: 'call-1', name: 'askUser', customForwarded: true},
           metadata: {adk_type: 'function_response', adk_is_long_running: true},
         },
@@ -826,14 +916,17 @@ describe('RemoteA2AAgent', () => {
     it('flushes buffered partial chunks when a closing lastChunk artifact update has all parts filtered', async () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'text' && part.text === 'internal-closing') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'internal-closing'
+        ) {
           return undefined;
         }
         return toGenAIPart(part);
       };
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const chunks = [
@@ -841,14 +934,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'Hello '}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'Hello '}],
+                  },
                 },
               },
             },
@@ -856,14 +950,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'world'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'world'}],
+                  },
                 },
               },
             },
@@ -871,14 +966,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: true,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'internal-closing'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: true,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'internal-closing'}],
+                  },
                 },
               },
             },
@@ -914,14 +1010,17 @@ describe('RemoteA2AAgent', () => {
     it('flushes buffered partial chunks and preserves metadata when a final status update has all parts filtered', async () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'text' && part.text === 'internal-final') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'internal-final'
+        ) {
           return undefined;
         }
         return toGenAIPart(part);
       };
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const chunks = [
@@ -929,14 +1028,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'Streamed text'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'Streamed text'}],
+                  },
                 },
               },
             },
@@ -944,18 +1044,17 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'status-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                final: true,
-                metadata: {adk_escalate: true},
-                status: {
-                  state: 'completed',
-                  message: {
-                    kind: 'message',
-                    messageId: 'msg-final',
-                    role: 'agent',
-                    parts: [{kind: 'text', text: 'internal-final'}],
+                statusUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  metadata: {adk_escalate: true},
+                  status: {
+                    state: 'TASK_STATE_COMPLETED',
+                    message: {
+                      messageId: 'msg-final',
+                      role: 'ROLE_AGENT',
+                      parts: [{text: 'internal-final'}],
+                    },
                   },
                 },
               },
@@ -993,14 +1092,15 @@ describe('RemoteA2AAgent', () => {
         mode: 'a non-append closing artifact',
         chunks: [
           {
-            kind: 'artifact-update',
-            taskId: 'task-1',
-            contextId: 'ctx-1',
-            append: false,
-            lastChunk: true,
-            artifact: {
-              artifactId: 'art-1',
-              parts: [{kind: 'text', text: 'internal-only'}],
+            artifactUpdate: {
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: false,
+              lastChunk: true,
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{text: 'internal-only'}],
+              },
             },
           },
         ],
@@ -1009,15 +1109,16 @@ describe('RemoteA2AAgent', () => {
         mode: 'a non-append closing artifact carrying usage metadata',
         chunks: [
           {
-            kind: 'artifact-update',
-            taskId: 'task-1',
-            contextId: 'ctx-1',
-            append: false,
-            lastChunk: true,
-            metadata: {adk_usage_metadata: {totalTokenCount: 7}},
-            artifact: {
-              artifactId: 'art-1',
-              parts: [{kind: 'text', text: 'internal-only'}],
+            artifactUpdate: {
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: false,
+              lastChunk: true,
+              metadata: {adk_usage_metadata: {totalTokenCount: 7}},
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{text: 'internal-only'}],
+              },
             },
           },
         ],
@@ -1026,25 +1127,27 @@ describe('RemoteA2AAgent', () => {
         mode: 'an append artifact stream with nothing buffered',
         chunks: [
           {
-            kind: 'artifact-update',
-            taskId: 'task-1',
-            contextId: 'ctx-1',
-            append: true,
-            lastChunk: false,
-            artifact: {
-              artifactId: 'art-1',
-              parts: [{kind: 'text', text: 'internal-1'}],
+            artifactUpdate: {
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: true,
+              lastChunk: false,
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{text: 'internal-1'}],
+              },
             },
           },
           {
-            kind: 'artifact-update',
-            taskId: 'task-1',
-            contextId: 'ctx-1',
-            append: true,
-            lastChunk: true,
-            artifact: {
-              artifactId: 'art-1',
-              parts: [{kind: 'text', text: 'internal-2'}],
+            artifactUpdate: {
+              taskId: 'task-1',
+              contextId: 'ctx-1',
+              append: true,
+              lastChunk: true,
+              artifact: {
+                artifactId: 'art-1',
+                parts: [{text: 'internal-2'}],
+              },
             },
           },
         ],
@@ -1055,7 +1158,7 @@ describe('RemoteA2AAgent', () => {
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const agent = new RemoteA2AAgent({
           name: AGENT_NAME,
-          agentCard: buildCard({capabilities: {streaming: true}}),
+          agentCard: buildCard({streaming: true}),
           clientFactory: clientFactoryWithFetch(async (_url, init) => {
             const body = JSON.parse(String(init?.body)) as {
               id: string | number;
@@ -1085,14 +1188,17 @@ describe('RemoteA2AAgent', () => {
     it('drops prior buffered chunks when a non-append closing artifact has all parts filtered', async () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'text' && part.text === 'internal-replace') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'internal-replace'
+        ) {
           return undefined;
         }
         return toGenAIPart(part);
       };
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const chunks = [
@@ -1100,14 +1206,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'draft'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'draft'}],
+                  },
                 },
               },
             },
@@ -1115,14 +1222,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: false,
-                lastChunk: true,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'internal-replace'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: false,
+                  lastChunk: true,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'internal-replace'}],
+                  },
                 },
               },
             },
@@ -1130,11 +1238,11 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'status-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                final: true,
-                status: {state: 'completed'},
+                statusUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  status: {state: 'TASK_STATE_COMPLETED'},
+                },
               },
             },
           ];
@@ -1163,7 +1271,7 @@ describe('RemoteA2AAgent', () => {
     it.each([
       {
         reason: 'filtered by a2aPartConverter',
-        middleParts: [{kind: 'text', text: 'internal-replace'}],
+        middleParts: [{text: 'internal-replace'}],
       },
       {
         reason: 'empty',
@@ -1174,14 +1282,17 @@ describe('RemoteA2AAgent', () => {
       async ({middleParts}) => {
         vi.spyOn(logger, 'warn').mockImplementation(() => {});
         const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-          if (part.kind === 'text' && part.text === 'internal-replace') {
+          if (
+            part.content?.$case === 'text' &&
+            part.content.value === 'internal-replace'
+          ) {
             return undefined;
           }
           return toGenAIPart(part);
         };
         const agent = new RemoteA2AAgent({
           name: AGENT_NAME,
-          agentCard: buildCard({capabilities: {streaming: true}}),
+          agentCard: buildCard({streaming: true}),
           clientFactory: clientFactoryWithFetch(async (_url, init) => {
             const body = JSON.parse(String(init?.body)) as {
               id: string | number;
@@ -1191,14 +1302,15 @@ describe('RemoteA2AAgent', () => {
                 jsonrpc: '2.0',
                 id: body.id,
                 result: {
-                  kind: 'artifact-update',
-                  taskId: 'task-1',
-                  contextId: 'ctx-1',
-                  append: true,
-                  lastChunk: false,
-                  artifact: {
-                    artifactId: 'art-1',
-                    parts: [{kind: 'text', text: 'draft'}],
+                  artifactUpdate: {
+                    taskId: 'task-1',
+                    contextId: 'ctx-1',
+                    append: true,
+                    lastChunk: false,
+                    artifact: {
+                      artifactId: 'art-1',
+                      parts: [{text: 'draft'}],
+                    },
                   },
                 },
               },
@@ -1206,14 +1318,15 @@ describe('RemoteA2AAgent', () => {
                 jsonrpc: '2.0',
                 id: body.id,
                 result: {
-                  kind: 'artifact-update',
-                  taskId: 'task-1',
-                  contextId: 'ctx-1',
-                  append: false,
-                  lastChunk: false,
-                  artifact: {
-                    artifactId: 'art-1',
-                    parts: middleParts,
+                  artifactUpdate: {
+                    taskId: 'task-1',
+                    contextId: 'ctx-1',
+                    append: false,
+                    lastChunk: false,
+                    artifact: {
+                      artifactId: 'art-1',
+                      parts: middleParts,
+                    },
                   },
                 },
               },
@@ -1221,14 +1334,15 @@ describe('RemoteA2AAgent', () => {
                 jsonrpc: '2.0',
                 id: body.id,
                 result: {
-                  kind: 'artifact-update',
-                  taskId: 'task-1',
-                  contextId: 'ctx-1',
-                  append: true,
-                  lastChunk: true,
-                  artifact: {
-                    artifactId: 'art-1',
-                    parts: [{kind: 'text', text: 'replacement'}],
+                  artifactUpdate: {
+                    taskId: 'task-1',
+                    contextId: 'ctx-1',
+                    append: true,
+                    lastChunk: true,
+                    artifact: {
+                      artifactId: 'art-1',
+                      parts: [{text: 'replacement'}],
+                    },
                   },
                 },
               },
@@ -1264,14 +1378,17 @@ describe('RemoteA2AAgent', () => {
     it('keeps buffered draft when a filtered append non-closing artifact update arrives before the closing chunk', async () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'text' && part.text === 'internal-middle') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'internal-middle'
+        ) {
           return undefined;
         }
         return toGenAIPart(part);
       };
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const chunks = [
@@ -1282,14 +1399,15 @@ describe('RemoteA2AAgent', () => {
             jsonrpc: '2.0',
             id: body.id,
             result: {
-              kind: 'artifact-update',
-              taskId: 'task-1',
-              contextId: 'ctx-1',
-              append: true,
-              lastChunk,
-              artifact: {
-                artifactId: 'art-1',
-                parts: [{kind: 'text', text}],
+              artifactUpdate: {
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk,
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{kind: 'text', text}],
+                },
               },
             },
           }));
@@ -1323,14 +1441,17 @@ describe('RemoteA2AAgent', () => {
     it('keeps buffered draft when a filtered non-append non-closing artifact update is marked adk_partial', async () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'text' && part.text === 'internal-replace') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'internal-replace'
+        ) {
           return undefined;
         }
         return toGenAIPart(part);
       };
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const chunks = [
@@ -1338,14 +1459,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'draft'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'draft'}],
+                  },
                 },
               },
             },
@@ -1353,15 +1475,16 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: false,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'internal-replace'}],
-                  metadata: {adk_partial: true},
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: false,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'internal-replace'}],
+                    metadata: {adk_partial: true},
+                  },
                 },
               },
             },
@@ -1369,14 +1492,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: true,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: ' tail'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: true,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: ' tail'}],
+                  },
                 },
               },
             },
@@ -1411,14 +1535,17 @@ describe('RemoteA2AAgent', () => {
     it('merges peer customMetadata and escalate on a filtered append closing chunk without emitting a spurious partial event', async () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'text' && part.text === 'internal-closing') {
+        if (
+          part.content?.$case === 'text' &&
+          part.content.value === 'internal-closing'
+        ) {
           return undefined;
         }
         return toGenAIPart(part);
       };
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const chunks = [
@@ -1426,14 +1553,15 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: false,
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'Hello '}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: false,
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'Hello '}],
+                  },
                 },
               },
             },
@@ -1441,18 +1569,19 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'artifact-update',
-                taskId: 'task-1',
-                contextId: 'ctx-1',
-                append: true,
-                lastChunk: true,
-                metadata: {
-                  adk_custom_metadata: {trace: 'done'},
-                  adk_escalate: true,
-                },
-                artifact: {
-                  artifactId: 'art-1',
-                  parts: [{kind: 'text', text: 'internal-closing'}],
+                artifactUpdate: {
+                  taskId: 'task-1',
+                  contextId: 'ctx-1',
+                  append: true,
+                  lastChunk: true,
+                  metadata: {
+                    adk_custom_metadata: {trace: 'done'},
+                    adk_escalate: true,
+                  },
+                  artifact: {
+                    artifactId: 'art-1',
+                    parts: [{text: 'internal-closing'}],
+                  },
                 },
               },
             },
@@ -1487,22 +1616,23 @@ describe('RemoteA2AAgent', () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const payload = JSON.stringify({
             jsonrpc: '2.0',
             id: body.id,
             result: {
-              kind: 'artifact-update',
-              taskId: 'task-1',
-              contextId: 'ctx-1',
-              append: true,
-              lastChunk: true,
-              metadata: {adk_custom_metadata: {trace: 'done'}},
-              artifact: {
-                artifactId: 'art-1',
-                parts: [{kind: 'text', text: 'internal-only'}],
+              artifactUpdate: {
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: true,
+                lastChunk: true,
+                metadata: {adk_custom_metadata: {trace: 'done'}},
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{text: 'internal-only'}],
+                },
               },
             },
           });
@@ -1525,22 +1655,23 @@ describe('RemoteA2AAgent', () => {
       vi.spyOn(logger, 'warn').mockImplementation(() => {});
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {id: string | number};
           const payload = JSON.stringify({
             jsonrpc: '2.0',
             id: body.id,
             result: {
-              kind: 'artifact-update',
-              taskId: 'task-1',
-              contextId: 'ctx-1',
-              append: false,
-              lastChunk: true,
-              metadata: {adk_escalate: true},
-              artifact: {
-                artifactId: 'art-1',
-                parts: [{kind: 'text', text: 'internal-only'}],
+              artifactUpdate: {
+                taskId: 'task-1',
+                contextId: 'ctx-1',
+                append: false,
+                lastChunk: true,
+                metadata: {adk_escalate: true},
+                artifact: {
+                  artifactId: 'art-1',
+                  parts: [{text: 'internal-only'}],
+                },
               },
             },
           });
@@ -1572,7 +1703,7 @@ describe('RemoteA2AAgent', () => {
 
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: true}}),
+        agentCard: buildCard({streaming: true}),
         clientFactory: clientFactoryWithFetch(fetchSpy),
         beforeRequestCallbacks: [beforeCallback],
         genAIPartConverter,
@@ -1640,7 +1771,7 @@ describe('RemoteA2AAgent', () => {
 
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: false}}),
+        agentCard: buildCard({streaming: false}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {
             id: string | number;
@@ -1652,11 +1783,12 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'message',
-                messageId: `reply-${sentMessages.length}`,
-                contextId: 'ctx-1',
-                role: 'agent',
-                parts: [{kind: 'text', text: `ack-${sentMessages.length}`}],
+                message: {
+                  messageId: `reply-${sentMessages.length}`,
+                  contextId: 'ctx-1',
+                  role: 'ROLE_AGENT',
+                  parts: [{text: `ack-${sentMessages.length}`}],
+                },
               },
             }),
             {status: 200, headers: {'content-type': 'application/json'}},
@@ -1714,7 +1846,7 @@ describe('RemoteA2AAgent', () => {
       expect(sentMessages[1]).toEqual(
         expect.objectContaining({
           contextId: 'ctx-1',
-          parts: [{kind: 'text', text: 'continue'}],
+          parts: [{text: 'continue'}],
         }),
       );
     });
@@ -1728,15 +1860,22 @@ describe('RemoteA2AAgent', () => {
         return toA2APart(part);
       };
       const a2aPartConverter: A2APartToGenAIPartConverter = (part) => {
-        if (part.kind === 'data' && 'badge' in part.data) {
-          return {text: `[badge:${String(part.data['badge'])}]`};
+        if (
+          part.content?.$case === 'data' &&
+          part.content.value &&
+          typeof part.content.value === 'object' &&
+          'badge' in part.content.value
+        ) {
+          return {
+            text: `[badge:${String((part.content.value as Record<string, unknown>)['badge'])}]`,
+          };
         }
         return toGenAIPart(part);
       };
 
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: false}}),
+        agentCard: buildCard({streaming: false}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {
             id: string | number;
@@ -1748,13 +1887,11 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'message',
-                messageId: 'reply-fallback',
-                role: 'agent',
-                parts: [
-                  {kind: 'data', data: {badge: 'verified'}},
-                  {kind: 'text', text: 'pong'},
-                ],
+                message: {
+                  messageId: 'reply-fallback',
+                  role: 'ROLE_AGENT',
+                  parts: [{data: {badge: 'verified'}}, {text: 'pong'}],
+                },
               },
             }),
             {status: 200, headers: {'content-type': 'application/json'}},
@@ -1787,8 +1924,8 @@ describe('RemoteA2AAgent', () => {
 
       expect(sentParts).toEqual([
         {
-          kind: 'file',
-          file: {bytes: 'abc', mimeType: 'text/plain'},
+          raw: 'abc=',
+          mediaType: 'text/plain',
           metadata: {},
         },
       ]);
@@ -1805,7 +1942,7 @@ describe('RemoteA2AAgent', () => {
       const sentParts: unknown[] = [];
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: false}}),
+        agentCard: buildCard({streaming: false}),
         clientFactory: clientFactoryWithFetch(async (_url, init) => {
           const body = JSON.parse(String(init?.body)) as {
             id: string | number;
@@ -1817,10 +1954,11 @@ describe('RemoteA2AAgent', () => {
               jsonrpc: '2.0',
               id: body.id,
               result: {
-                kind: 'message',
-                messageId: 'reply-thought-1',
-                role: 'agent',
-                parts: [{kind: 'text', text: 'pong'}],
+                message: {
+                  messageId: 'reply-thought-1',
+                  role: 'ROLE_AGENT',
+                  parts: [{text: 'pong'}],
+                },
               },
             }),
             {status: 200, headers: {'content-type': 'application/json'}},
@@ -1859,9 +1997,9 @@ describe('RemoteA2AAgent', () => {
       );
 
       expect(sentParts).toEqual([
-        {kind: 'text', text: 'For context:'},
-        {kind: 'text', text: '[agentBeta] said: public reply'},
-        {kind: 'text', text: 'ping'},
+        {text: 'For context:'},
+        {text: '[agentBeta] said: public reply'},
+        {text: 'ping'},
       ]);
       expect(events).toHaveLength(1);
       expect(events[0].content?.parts).toEqual([
@@ -1874,7 +2012,7 @@ describe('RemoteA2AAgent', () => {
       const fetchSpy = vi.fn<typeof fetch>();
       const agent = new RemoteA2AAgent({
         name: AGENT_NAME,
-        agentCard: buildCard({capabilities: {streaming: false}}),
+        agentCard: buildCard({streaming: false}),
         clientFactory: clientFactoryWithFetch(fetchSpy),
       });
       const thoughtOnlyEvent = createEvent({
