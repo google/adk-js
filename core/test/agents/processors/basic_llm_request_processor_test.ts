@@ -637,5 +637,59 @@ describe('BasicLlmRequestProcessor', () => {
       expect(vertexRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
       expect(vertexRequest.config?.responseMimeType).toBe('application/json');
     });
+
+    it.each([
+      {
+        label:
+          'skips native responseSchema on non-Vertex child under LlmAgent parent with default transfer flags',
+        disallowTransferToParent: undefined,
+        disallowTransferToPeers: undefined,
+        expectNativeSchema: false,
+      },
+      {
+        label:
+          'keeps native responseSchema when parent and peer transfers are disallowed',
+        disallowTransferToParent: true,
+        disallowTransferToPeers: true,
+        expectNativeSchema: true,
+      },
+    ])(
+      '$label',
+      async ({
+        disallowTransferToParent,
+        disallowTransferToPeers,
+        expectNativeSchema,
+      }) => {
+        vi.stubEnv(VERTEX_ENV_VAR, undefined);
+        const model = new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        });
+        const child = new LlmAgent({
+          name: 'schemaChild',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          disallowTransferToParent,
+          disallowTransferToPeers,
+        });
+        new LlmAgent({
+          name: 'llmParent',
+          model,
+          subAgents: [child],
+        });
+
+        const llmRequest = makeLlmRequest();
+        await runProcessor(createMockInvocationContext(child), llmRequest);
+
+        if (expectNativeSchema) {
+          expect(llmRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+          expect(llmRequest.config?.responseMimeType).toBe('application/json');
+        } else {
+          expect(llmRequest.config?.responseSchema).toBeUndefined();
+          expect(llmRequest.config?.responseMimeType).toBeUndefined();
+        }
+      },
+    );
   });
 });
