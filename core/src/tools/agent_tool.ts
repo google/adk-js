@@ -324,6 +324,7 @@ export class AgentTool extends BaseTool {
     }
 
     let lastContent: Content | undefined;
+    let lastErrorMessage: string | undefined;
     let lastGroundingMetadata: GroundingMetadata | undefined;
     for await (const event of new Aclosing(
       runner.runAsync({
@@ -349,6 +350,9 @@ export class AgentTool extends BaseTool {
         }
       }
 
+      if (event.errorMessage) {
+        lastErrorMessage = event.errorMessage;
+      }
       if (event.content?.parts?.length) {
         lastContent = event.content;
         lastGroundingMetadata = event.groundingMetadata;
@@ -356,7 +360,7 @@ export class AgentTool extends BaseTool {
     }
 
     if (!lastContent?.parts?.length) {
-      return '';
+      return lastErrorMessage ?? '';
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
@@ -366,6 +370,15 @@ export class AgentTool extends BaseTool {
       .map((part) => part.text)
       .filter((text) => text)
       .join('\n');
+
+    if (!mergedText && lastErrorMessage) {
+      propagateGroundingMetadataIfPresent(
+        toolContext.state,
+        this.propagateGroundingMetadata,
+        lastGroundingMetadata,
+      );
+      return lastErrorMessage;
+    }
 
     if (hasOutputSchema && isLlmAgent(this.agent)) {
       const toolResult = validateAndStripAgentOutput(this.agent, mergedText);
