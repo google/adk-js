@@ -15,6 +15,10 @@ import {
 } from '../sessions/internal_state.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import {
+  assertSafeOutboundUrl,
+  extractUrlAuthority,
+} from '../utils/resource_name_validation.js';
 
 /**
  * Default session state key used to cache serialized Google OAuth2
@@ -25,75 +29,14 @@ export const GOOGLE_TOKEN_CACHE_KEY = internalStateKey('google_token_cache');
 const GOOGLE_OAUTH_AUTHORIZATION_URL =
   'https://accounts.google.com/o/oauth2/auth';
 const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const GOOGLE_OAUTH_TOKEN_ENDPOINTS: ReadonlySet<string> = new Set([
-  'https://oauth2.googleapis.com/token',
+const CANONICAL_GOOGLE_TOKEN_URLS: ReadonlySet<string> = new Set([
+  GOOGLE_OAUTH_TOKEN_URL,
+  'https://oauth2.mtls.googleapis.com/token',
   'https://www.googleapis.com/oauth2/v4/token',
   'https://www.googleapis.com/oauth2/v3/token',
   'https://accounts.google.com/o/oauth2/token',
   'https://accounts.google.com/o/oauth2/v2/token',
 ]);
-
-function hasControlOrWhitespace(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function assertSafeGoogleOAuthTokenUri(tokenUri: string): string {
-  if (
-    typeof tokenUri !== 'string' ||
-    tokenUri.length === 0 ||
-    hasControlOrWhitespace(tokenUri) ||
-    tokenUri.includes('\\') ||
-    tokenUri.includes('@') ||
-    tokenUri.includes('?') ||
-    tokenUri.includes('#') ||
-    tokenUri.includes('..')
-  ) {
-    throw new InputValidationError(
-      'OAuth2 token endpoint URL is not an allowed Google OAuth token endpoint.',
-    );
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(tokenUri);
-  } catch {
-    throw new InputValidationError(
-      'OAuth2 token endpoint URL is not a valid URL.',
-    );
-  }
-
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.username !== '' ||
-    parsed.password !== '' ||
-    parsed.port !== '' ||
-    parsed.search !== '' ||
-    parsed.hash !== '' ||
-    parsed.hostname.endsWith('.')
-  ) {
-    throw new InputValidationError(
-      'OAuth2 token endpoint URL is not an allowed Google OAuth token endpoint.',
-    );
-  }
-
-  const canonical = `${parsed.origin}${parsed.pathname}`;
-  if (
-    parsed.href !== canonical ||
-    !GOOGLE_OAUTH_TOKEN_ENDPOINTS.has(canonical)
-  ) {
-    throw new InputValidationError(
-      'OAuth2 token endpoint URL is not an allowed Google OAuth token endpoint.',
-    );
-  }
-
-  return canonical;
-}
 
 /**
  * Clock-skew and in-flight leeway subtracted from token expiry checks, matching
@@ -136,6 +79,24 @@ function optionalNumber(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value)
     ? value
     : undefined;
+}
+
+function validateTokenEndpointSyntax(tokenUri: string): void {
+  if (!validateDiscoveryUrl(tokenUri)) {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL failed security validation.',
+    );
+  }
+  if (tokenUri.includes('?') || tokenUri.includes('#')) {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL failed security validation: query strings and fragments are not allowed.',
+    );
+  }
+  if (extractUrlAuthority(tokenUri.trim()).includes('@')) {
+    throw new InputValidationError(
+      'OAuth2 token endpoint URL failed security validation: embedded credentials are not allowed.',
+    );
+  }
 }
 
 /**
@@ -303,7 +264,12 @@ export interface GoogleOAuthCredentialsOptions {
   token?: string;
   /** OAuth2 refresh token. */
   refreshToken?: string;
-  /** Token endpoint URI. Defaults to `'https://oauth2.googleapis.com/token'`. */
+  /**
+   * Token endpoint URI. Accepts any SSRF-validated HTTPS endpoint (not only
+   * Google token endpoints), while cached session credentials remain pinned
+   * to `'https://oauth2.googleapis.com/token'`. Defaults to
+   * `'https://oauth2.googleapis.com/token'`.
+   */
   tokenUri?: string;
   /** OAuth2 client ID. */
   clientId?: string;
@@ -464,7 +430,10 @@ export class GoogleOAuthCredentialsImpl implements GoogleOAuthCredentials {
 
   /**
    * Refreshes the OAuth2 access token using the configured refresh handler or
-   * token endpoint.
+   * token endpoint. Accepts any SSRF-validated HTTPS `tokenUri` (skipping DNS
+   * resolution for Google's canonical OAuth2 token endpoints), while cached
+   * session credentials created via {@link GoogleCredentialsManager} remain
+   * pinned to `'https://oauth2.googleapis.com/token'`.
    */
   async refresh(): Promise<void> {
     if (this.refreshHandler) {
@@ -490,11 +459,7 @@ export class GoogleOAuthCredentialsImpl implements GoogleOAuthCredentials {
       return;
     }
 
-    if (!validateDiscoveryUrl(this.tokenUri)) {
-      throw new InputValidationError(
-        'OAuth2 token endpoint URL failed security validation.',
-      );
-    }
+    validateTokenEndpointSyntax(this.tokenUri);
     if (!this.refreshToken) {
       throw new GoogleOAuthRefreshError(
         'Cannot refresh credentials without a refresh token.',
@@ -506,7 +471,25 @@ export class GoogleOAuthCredentialsImpl implements GoogleOAuthCredentials {
       );
     }
 
-    const validatedTokenUri = assertSafeGoogleOAuthTokenUri(this.tokenUri);
+    let validatedTokenUrl: URL;
+    if (CANONICAL_GOOGLE_TOKEN_URLS.has(this.tokenUri)) {
+      validatedTokenUrl = new URL(this.tokenUri);
+    } else {
+      try {
+        validatedTokenUrl = await assertSafeOutboundUrl(this.tokenUri, {
+          requireHttps: true,
+          allowUnresolvedInBrowser: true,
+        });
+      } catch (error: unknown) {
+        if (error instanceof InputValidationError) {
+          throw new InputValidationError(
+            `OAuth2 token endpoint URL failed security validation: ${error.message}`,
+            {cause: error},
+          );
+        }
+        throw error;
+      }
+    }
 
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
@@ -514,7 +497,7 @@ export class GoogleOAuthCredentialsImpl implements GoogleOAuthCredentials {
       client_id: this.clientId,
       client_secret: this.clientSecret,
     });
-    const response = await fetch(validatedTokenUri, {
+    const response = await fetch(validatedTokenUrl.href, {
       method: 'POST',
       headers: {'Content-Type': 'application/x-www-form-urlencoded'},
       body: body.toString(),
@@ -967,16 +950,13 @@ export class GoogleCredentialsManager {
         await creds.refresh();
       } else {
         const tokenUri = creds.tokenUri ?? GOOGLE_OAUTH_TOKEN_URL;
+        const isGoogleTokenUri = CANONICAL_GOOGLE_TOKEN_URLS.has(tokenUri);
         const clientId =
           creds.clientId ??
-          (tokenUri === GOOGLE_OAUTH_TOKEN_URL
-            ? this.credentialsConfig.clientId
-            : undefined);
+          (isGoogleTokenUri ? this.credentialsConfig.clientId : undefined);
         const clientSecret =
           creds.clientSecret ??
-          (tokenUri === GOOGLE_OAUTH_TOKEN_URL
-            ? this.credentialsConfig.clientSecret
-            : undefined);
+          (isGoogleTokenUri ? this.credentialsConfig.clientSecret : undefined);
         const impl = new GoogleOAuthCredentialsImpl({
           token: creds.token,
           refreshToken: creds.refreshToken,

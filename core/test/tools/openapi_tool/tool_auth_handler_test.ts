@@ -26,13 +26,17 @@ import {
   OpenIdConnectWithConfig,
   PluginManager,
   publicSession,
+  ServiceAccountCredentialExchanger,
+  serviceAccountSchemeCredential,
   ToolAuthHandler,
   ToolContextCredentialStore,
 } from '@google/adk';
+import {GoogleAuth, OAuth2Client} from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {State} from '../../../src/sessions/state.js';
 import {AutoAuthCredentialExchanger} from '../../../src/tools/openapi_tool/auth/credential_exchangers/auto_auth_credential_exchanger.js';
 import {logger} from '../../../src/utils/logger.js';
+import {createServiceAccountConfigFixture} from '../../auth/service_account_test_utils.js';
 
 vi.mock('node:dns/promises', () => ({
   lookup: async () => [{address: '93.184.216.34', family: 4}],
@@ -1518,4 +1522,264 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     expect(stored?.oauth2?.accessToken).toBe('refreshed-access-token');
     expect(stored?.oauth2?.clientSecret).toBeUndefined();
   });
+});
+
+describe('ToolAuthHandler service account credentials', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function createServiceAccountPair(): [AuthScheme, AuthCredential] {
+    return serviceAccountSchemeCredential(createServiceAccountConfigFixture());
+  }
+
+  it.each([
+    {
+      label: 'AuthCredentialMissingError',
+      scheme: undefined,
+      credential: undefined,
+      exchanger: {
+        exchange: vi
+          .fn()
+          .mockRejectedValue(new AuthCredentialMissingError('missing SA key')),
+      },
+      expectedError: new AuthCredentialMissingError('missing SA key'),
+    },
+    {
+      label: 'CredentialExchangeError',
+      scheme: undefined,
+      credential: undefined,
+      exchanger: {
+        exchange: vi
+          .fn()
+          .mockRejectedValue(
+            new CredentialExchangeError('token endpoint failed'),
+          ),
+      },
+      expectedError: new CredentialExchangeError('token endpoint failed'),
+    },
+    {
+      label: 'non-SERVICE_ACCOUNT credential missing key',
+      scheme: OAUTH2_SCHEME,
+      credential: {
+        authType: AuthCredentialTypes.HTTP,
+        serviceAccount: {scopes: []},
+      } satisfies AuthCredential,
+      exchanger: new ServiceAccountCredentialExchanger(),
+      expectedError: AuthCredentialMissingError,
+    },
+  ])(
+    'propagates $label without falling back to requestCredential',
+    async ({scheme, credential, exchanger, expectedError}) => {
+      const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+      const [defaultScheme, defaultCredential] = createServiceAccountPair();
+      const context = createToolContext();
+      const requestCredential = vi.spyOn(context, 'requestCredential');
+
+      await expect(
+        new ToolAuthHandler(
+          context,
+          scheme ?? defaultScheme,
+          credential ?? defaultCredential,
+          {credentialExchanger: exchanger},
+        ).prepareAuthCredentials(),
+      ).rejects.toThrow(expectedError);
+
+      expect(requestCredential).not.toHaveBeenCalled();
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    {
+      label: 'unexchanged result',
+      inputCredential: undefined,
+      resultFor: (credential: AuthCredential): ExchangeResult | null => ({
+        credential,
+        wasExchanged: false,
+      }),
+      expectedReason: 'credential was not exchanged',
+    },
+    {
+      label: 'unconverted SERVICE_ACCOUNT result',
+      inputCredential: undefined,
+      resultFor: (): ExchangeResult | null => ({
+        credential: {
+          authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+          serviceAccount: {useDefaultCredential: true, scopes: []},
+        },
+        wasExchanged: true,
+      }),
+      expectedReason:
+        'exchanger returned an unconverted service account credential',
+    },
+    {
+      label: 'result retaining privateKey',
+      inputCredential: undefined,
+      resultFor: (credential: AuthCredential): ExchangeResult | null => ({
+        credential: {
+          ...credential,
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'sa-token'}},
+        },
+        wasExchanged: true,
+      }),
+      expectedReason: 'exchanger returned key material',
+    },
+    {
+      label: 'null result for non-SERVICE_ACCOUNT credential',
+      inputCredential: {
+        authType: AuthCredentialTypes.HTTP,
+        serviceAccount: {useDefaultCredential: true},
+      } satisfies AuthCredential,
+      resultFor: (): ExchangeResult | null => null,
+      expectedReason: 'exchanger returned no result',
+    },
+    {
+      label: 'result retaining serviceAccount payload',
+      inputCredential: {
+        authType: AuthCredentialTypes.HTTP,
+        serviceAccount: {useDefaultCredential: true},
+      } satisfies AuthCredential,
+      resultFor: (): ExchangeResult | null => ({
+        credential: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'sa-token'}},
+          serviceAccount: {useDefaultCredential: true},
+        },
+        wasExchanged: true,
+      }),
+      expectedReason:
+        'exchanger returned an unconverted service account credential',
+    },
+  ])(
+    'rejects $label with CredentialExchangeError and skips requestCredential and storage',
+    async ({inputCredential, resultFor, expectedReason}) => {
+      const [defaultScheme, defaultCredential] = createServiceAccountPair();
+      const scheme = inputCredential ? OAUTH2_SCHEME : defaultScheme;
+      const credential = inputCredential ?? defaultCredential;
+      const context = createToolContext();
+      const requestCredential = vi.spyOn(context, 'requestCredential');
+      const exchanger: BaseCredentialExchanger = {
+        exchange: vi.fn().mockResolvedValue(resultFor(credential)),
+      };
+
+      await expect(
+        new ToolAuthHandler(context, scheme, credential, {
+          credentialExchanger: exchanger,
+        }).prepareAuthCredentials(),
+      ).rejects.toThrow(
+        new CredentialExchangeError(
+          `Failed to exchange service account credential: ${expectedReason}.`,
+        ),
+      );
+
+      expect(requestCredential).not.toHaveBeenCalled();
+      expect(context.state.hasDelta()).toBe(false);
+    },
+  );
+
+  it('returns done and caches bearer token when service account exchange succeeds', async () => {
+    const [scheme, credential] = createServiceAccountPair();
+    const context = createToolContext();
+    const requestCredential = vi.spyOn(context, 'requestCredential');
+    const bearer: AuthCredential = {
+      authType: AuthCredentialTypes.HTTP,
+      http: {scheme: 'bearer', credentials: {token: 'sa-bearer-token'}},
+    };
+    const exchanger: BaseCredentialExchanger = {
+      exchange: vi.fn().mockResolvedValue({
+        credential: bearer,
+        wasExchanged: true,
+      }),
+    };
+
+    const result = await new ToolAuthHandler(context, scheme, credential, {
+      credentialExchanger: exchanger,
+    }).prepareAuthCredentials();
+
+    expect(result).toEqual({
+      state: 'done',
+      authScheme: scheme,
+      authCredential: bearer,
+    });
+    expect(requestCredential).not.toHaveBeenCalled();
+    expect(
+      new ToolContextCredentialStore(context).getCredential(scheme, credential),
+    ).toEqual(bearer);
+  });
+
+  it.each([
+    {
+      label: 'SERVICE_ACCOUNT',
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      source: 'authResponse' as const,
+    },
+    {
+      label: 'SERVICE_ACCOUNT',
+      authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+      source: 'credentialStore' as const,
+    },
+    {
+      label: 'non-SERVICE_ACCOUNT carrying serviceAccount',
+      authType: AuthCredentialTypes.HTTP,
+      source: 'authResponse' as const,
+    },
+    {
+      label: 'non-SERVICE_ACCOUNT carrying serviceAccount',
+      authType: AuthCredentialTypes.HTTP,
+      source: 'credentialStore' as const,
+    },
+  ])(
+    'ignores untrusted $label credential from $source',
+    async ({authType, source}) => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const adcClient = new OAuth2Client();
+      adcClient.setCredentials({
+        access_token: 'host-adc-token',
+        expiry_date: Date.now() + 3_600_000,
+      });
+      const googleAuthSpy = vi
+        .spyOn(GoogleAuth.prototype, 'getClient')
+        .mockResolvedValue(adcClient);
+      const exchangeSpy = vi.spyOn(
+        ServiceAccountCredentialExchanger.prototype,
+        'exchange',
+      );
+      const context = createToolContext();
+      const requestCredential = vi.spyOn(context, 'requestCredential');
+      const untrustedSa: AuthCredential = {
+        authType,
+        serviceAccount: {
+          useDefaultCredential: true,
+          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+        },
+      };
+      if (source === 'authResponse') {
+        vi.spyOn(context, 'getAuthResponse').mockReturnValue(untrustedSa);
+      } else {
+        const store = new ToolContextCredentialStore(context);
+        store.storeCredential(
+          store.getCredentialKey(API_KEY_SCHEME, undefined),
+          untrustedSa,
+        );
+      }
+
+      const result = await new ToolAuthHandler(
+        context,
+        API_KEY_SCHEME,
+        undefined,
+        {credentialExchanger: new ServiceAccountCredentialExchanger()},
+      ).prepareAuthCredentials();
+
+      expect(result.state).toBe('pending');
+      expect(exchangeSpy).not.toHaveBeenCalled();
+      expect(googleAuthSpy).not.toHaveBeenCalled();
+      expect(requestCredential).toHaveBeenCalledOnce();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      if (source === 'authResponse') {
+        expect(context.state.hasDelta()).toBe(false);
+      }
+    },
+  );
 });

@@ -142,7 +142,7 @@ describe('GoogleApiTool', () => {
     });
   });
 
-  it('configures service account credentials and bearer auth scheme on the wrapped RestApiTool', () => {
+  it('configures service account credentials and OAuth2 clientCredentials scheme on the wrapped RestApiTool', () => {
     const restApiTool = createTestRestApiTool();
     const schemeSpy = vi.spyOn(restApiTool, 'configureAuthScheme');
     const credentialSpy = vi.spyOn(restApiTool, 'configureAuthCredential');
@@ -153,9 +153,13 @@ describe('GoogleApiTool', () => {
 
     expect(schemeSpy).toHaveBeenCalledTimes(1);
     expect(schemeSpy).toHaveBeenCalledWith({
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT',
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
     });
     expect(credentialSpy).toHaveBeenCalledTimes(1);
     expect(credentialSpy).toHaveBeenCalledWith({
@@ -231,9 +235,13 @@ describe('GoogleApiTool constructor options', () => {
     expect(isGoogleApiTool(googleApiTool)).toBe(true);
     expect(schemeSpy).toHaveBeenCalledTimes(1);
     expect(schemeSpy).toHaveBeenCalledWith({
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT',
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
     });
     expect(credentialSpy).toHaveBeenCalledTimes(1);
     expect(credentialSpy).toHaveBeenCalledWith({
@@ -256,9 +264,13 @@ describe('GoogleApiTool constructor options', () => {
 
     expect(schemeSpy).toHaveBeenCalledTimes(1);
     expect(schemeSpy).toHaveBeenCalledWith({
-      type: 'http',
-      scheme: 'bearer',
-      bearerFormat: 'JWT',
+      type: 'oauth2',
+      flows: {
+        clientCredentials: {
+          tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+          scopes: {},
+        },
+      },
     });
     expect(credentialSpy).toHaveBeenCalledTimes(1);
     expect(credentialSpy).toHaveBeenCalledWith({

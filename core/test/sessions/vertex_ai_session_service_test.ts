@@ -4207,6 +4207,204 @@ describe('VertexAiSessionService', () => {
       ).toThrow(InputValidationError);
       expect(clientConstructor).not.toHaveBeenCalled();
     });
+
+    it.each(['_session-1', '-session_2', 'sess_3-abc'])(
+      'accepts session ID %j with leading underscores or hyphens across lifecycle operations',
+      async (validSessionId) => {
+        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+          done: true,
+          response: {
+            name: `projects/p/locations/l/sessions/${validSessionId}`,
+            sessionState: {},
+          },
+        });
+        const created = await service.createSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: validSessionId,
+        });
+        expect(created.id).toBe(validSessionId);
+        expect(mockClient.createInternal).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({sessionId: validSessionId}),
+          }),
+        );
+
+        const fetched = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: validSessionId,
+        });
+        expect(fetched?.id).toBe(validSessionId);
+        expect(mockClient.get).toHaveBeenLastCalledWith({
+          name: `reasoningEngines/12345/sessions/${validSessionId}`,
+        });
+
+        await service.deleteSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: validSessionId,
+        });
+        expect(mockClient.delete).toHaveBeenLastCalledWith({
+          name: `reasoningEngines/12345/sessions/${validSessionId}`,
+        });
+
+        const session = createSession({
+          id: validSessionId,
+          appName: '12345',
+          userId: 'testUser',
+          state: {},
+        });
+        await service.appendEvent({
+          session,
+          event: createEvent({
+            invocationId: 'inv-underscore',
+            author: 'user',
+          }),
+        });
+        expect(mockClient.events.append).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            name: `reasoningEngines/12345/sessions/${validSessionId}`,
+          }),
+        );
+      },
+    );
+
+    function createScopedService(): VertexAiSessionService {
+      return new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+    }
+
+    it.each(['_session-1', '-session_2'])(
+      'polls session-scoped createSession operation names for session ID %j',
+      async (validSessionId) => {
+        const scopedService = createScopedService();
+        const operationName = `projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/${validSessionId}/operations/op-1`;
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: operationName,
+          done: false,
+        });
+        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+          done: true,
+          response: {
+            name: `projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/${validSessionId}`,
+            sessionState: {},
+          },
+        });
+
+        vi.useFakeTimers();
+        try {
+          const promise = scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: validSessionId,
+          });
+          await vi.runAllTimersAsync();
+          const created = await promise;
+          expect(created.id).toBe(validSessionId);
+        } finally {
+          vi.useRealTimers();
+        }
+        expect(mockClient.getSessionOperationInternal).toHaveBeenLastCalledWith(
+          {operationName},
+        );
+      },
+    );
+
+    it.each([
+      'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/_sess-1',
+      'projects/my-project/locations/us-central1/sessions/_sess-1',
+      'reasoningEngines/12345/sessions/_sess-1',
+    ])(
+      'extracts the short session ID from full resource name %s in createSession, getSession, and deleteSession',
+      async (fullSessionName) => {
+        const scopedService = createScopedService();
+        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+          done: true,
+          response: {
+            name: 'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/_sess-1',
+            sessionState: {},
+          },
+        });
+
+        const created = await scopedService.createSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: fullSessionName,
+        });
+        expect(created.id).toBe('_sess-1');
+        expect(mockClient.createInternal).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({sessionId: '_sess-1'}),
+          }),
+        );
+
+        const fetched = await scopedService.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: fullSessionName,
+        });
+        expect(fetched?.id).toBe('_sess-1');
+        expect(mockClient.get).toHaveBeenLastCalledWith({
+          name: 'reasoningEngines/12345/sessions/_sess-1',
+        });
+
+        await scopedService.deleteSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: fullSessionName,
+        });
+        expect(mockClient.delete).toHaveBeenLastCalledWith({
+          name: 'reasoningEngines/12345/sessions/_sess-1',
+        });
+      },
+    );
+
+    it.each([
+      'invalid/id',
+      'projects/my-project/locations/us-central1/reasoningEngines/99999/sessions/sess-1',
+      'reasoningEngines/99999/sessions/sess-1',
+      'projects/other-project/locations/us-central1/reasoningEngines/12345/sessions/sess-1',
+      'projects/my-project/locations/europe-west4/reasoningEngines/12345/sessions/sess-1',
+      'projects/my-project/locations/us-central1/endpoints/12345/sessions/sess-1',
+      'projects/../locations/us-central1/sessions/sess-1',
+      'projects/my-project/locations/us-central1/sessions/bad?x=1',
+      'projects/my-project/locations/us-central1/sessions/',
+    ])(
+      'rejects mismatched or malformed session resource name %j before calling API',
+      async (badSessionName) => {
+        const scopedService = createScopedService();
+
+        await expect(
+          scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionName,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          scopedService.getSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionName,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          scopedService.deleteSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionName,
+          }),
+        ).rejects.toThrow(InputValidationError);
+
+        expect(mockClient.createInternal).not.toHaveBeenCalled();
+        expect(mockClient.get).not.toHaveBeenCalled();
+        expect(mockClient.delete).not.toHaveBeenCalled();
+      },
+    );
   });
 });
 

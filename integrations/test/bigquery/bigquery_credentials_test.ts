@@ -1422,15 +1422,11 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     it.each([
       'http://169.254.169.254/',
-      'https://evil.example/token',
       'http://oauth2.googleapis.com/token',
-      'https://sts.googleapis.com/v1/token',
+      'https://metadata.google.internal/token',
       'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
-      'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o',
       'https://oauth2.googleapis.com/token?foo=bar',
       'https://oauth2.googleapis.com/token#frag',
-      'https://oauth2.googleapis.com:8443/token',
-      'https://oauth2.googleapis.com./token',
       `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
     ])(
       'rejects BigQueryOAuthCredentials.refresh for unsafe tokenUri %s without calling fetch',
@@ -1459,7 +1455,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
         clientId: 'test-client-id',
         clientSecret: 'test-client-secret',
       });
-      creds.tokenUri = 'https://evil.example/token';
+      creds.tokenUri = 'https://metadata.google.internal/token';
 
       await expect(creds.refresh()).rejects.toBeInstanceOf(
         InputValidationError,
@@ -1469,10 +1465,9 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     it.each([
       'http://169.254.169.254/',
-      'https://evil.example/token',
       'http://oauth2.googleapis.com/token',
+      'https://metadata.google.internal/token',
       'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
-      'https://oauth2.googleapis.com:8443/token',
       `https://user:${'dummy-pass'}@oauth2.googleapis.com/token`,
     ])(
       'rejects plain GoogleOAuthCredentials refresh via BigQueryCredentialsConfig for unsafe tokenUri %s',
@@ -1500,6 +1495,7 @@ describe('GoogleCredentialsManager with BigQueryCredentialsConfig', () => {
 
     it.each([
       'https://oauth2.googleapis.com/token',
+      'https://oauth2.mtls.googleapis.com/token',
       'https://www.googleapis.com/oauth2/v4/token',
       'https://www.googleapis.com/oauth2/v3/token',
       'https://accounts.google.com/o/oauth2/token',

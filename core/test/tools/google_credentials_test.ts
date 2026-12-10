@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
 import {
   AuthCredentialTypes,
   AuthHandler,
@@ -38,7 +40,18 @@ import {
   JWT,
   OAuth2Client,
 } from 'google-auth-library';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 function createTestToolContext(
   initialState: Record<string, unknown> = {},
@@ -72,6 +85,11 @@ function readOAuthToken(
 }
 
 describe('GoogleCredentials', () => {
+  beforeEach(() => {
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
@@ -315,6 +333,28 @@ describe('GoogleCredentials', () => {
       );
     });
 
+    it('throws GoogleOAuthRefreshError without DNS lookup when refreshToken or client credentials are missing', async () => {
+      lookupMock.mockRejectedValue(new Error('ENOTFOUND'));
+      const missingRefreshToken = new GoogleOAuthCredentialsImpl({
+        token: 'expired-tok',
+        tokenUri: 'https://custom.auth.example/token',
+      });
+      await expect(missingRefreshToken.refresh()).rejects.toSatisfy(
+        isGoogleOAuthRefreshError,
+      );
+
+      const missingClientSecret = new GoogleOAuthCredentialsImpl({
+        token: 'expired-tok',
+        refreshToken: 'refresh-1',
+        clientId: 'client-1',
+        tokenUri: 'https://custom.auth.example/token',
+      });
+      await expect(missingClientSecret.refresh()).rejects.toSatisfy(
+        isGoogleOAuthRefreshError,
+      );
+      expect(lookupMock).not.toHaveBeenCalled();
+    });
+
     it('refreshes tokens and returns updated authorization headers cleanly', async () => {
       const fetchMock = vi.fn().mockResolvedValue(
         new Response(
@@ -347,50 +387,20 @@ describe('GoogleCredentials', () => {
 
     it.each([
       {
-        label: 'disallowed HTTPS host',
-        tokenUri: 'https://evil.example/token',
+        label: 'HTTP scheme',
+        tokenUri: 'http://oauth2.googleapis.com/token',
       },
       {
-        label: 'STS host not supporting refresh_token grant',
-        tokenUri: 'https://sts.googleapis.com/v1/token',
+        label: 'cloud metadata hostname',
+        tokenUri: 'https://metadata.google.internal/token',
       },
       {
-        label: 'disallowed GCS upload path on www.googleapis.com',
-        tokenUri:
-          'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o',
-      },
-      {
-        label: 'disallowed GCS upload path with query string',
-        tokenUri:
-          'https://www.googleapis.com/upload/storage/v1/b/test-bucket/o?uploadType=media&name=creds.txt',
-      },
-      {
-        label: 'disallowed path on oauth2.googleapis.com',
-        tokenUri: 'https://oauth2.googleapis.com/token/',
-      },
-      {
-        label: 'dot-segment traversal path on oauth2.googleapis.com',
-        tokenUri: 'https://oauth2.googleapis.com/upload/../token',
-      },
-      {
-        label: 'query string on allowlisted endpoint',
+        label: 'query string',
         tokenUri: 'https://oauth2.googleapis.com/token?foo=bar',
       },
       {
-        label: 'empty trailing query delimiter on allowlisted endpoint',
-        tokenUri: 'https://oauth2.googleapis.com/token?',
-      },
-      {
-        label: 'fragment on allowlisted endpoint',
+        label: 'fragment',
         tokenUri: 'https://oauth2.googleapis.com/token#frag',
-      },
-      {
-        label: 'non-default port on allowlisted host',
-        tokenUri: 'https://oauth2.googleapis.com:8443/token',
-      },
-      {
-        label: 'trailing dot on allowlisted host',
-        tokenUri: 'https://oauth2.googleapis.com./token',
       },
       {
         label: 'embedded credentials',
@@ -400,8 +410,12 @@ describe('GoogleCredentials', () => {
         label: 'empty embedded authority marker',
         tokenUri: 'https://@oauth2.googleapis.com/token',
       },
+      {
+        label: 'control characters',
+        tokenUri: 'https://oauth2.googleapis.com/token\n',
+      },
     ])(
-      'rejects refresh with InputValidationError for $label without calling fetch',
+      'rejects refresh with InputValidationError for $label without calling fetch or DNS',
       async ({tokenUri}) => {
         const fetchMock = vi.fn();
         vi.stubGlobal('fetch', fetchMock);
@@ -418,17 +432,20 @@ describe('GoogleCredentials', () => {
           InputValidationError,
         );
         expect(fetchMock).not.toHaveBeenCalled();
+        expect(lookupMock).not.toHaveBeenCalled();
       },
     );
 
     it.each([
       'https://oauth2.googleapis.com/token',
+      'https://oauth2.mtls.googleapis.com/token',
       'https://www.googleapis.com/oauth2/v4/token',
       'https://www.googleapis.com/oauth2/v3/token',
       'https://accounts.google.com/o/oauth2/token',
       'https://accounts.google.com/o/oauth2/v2/token',
+      'https://custom.auth.example/oauth/token',
     ])(
-      'allows refresh against canonical Google OAuth token endpoint %s with redirect error',
+      'allows refresh against validated HTTPS token endpoint %s with redirect error',
       async (tokenUri) => {
         const fetchMock = vi.fn().mockResolvedValue(
           new Response(
@@ -462,6 +479,51 @@ describe('GoogleCredentials', () => {
         expect(creds.token).toBe('allowlisted-token');
       },
     );
+
+    it('skips DNS lookup for canonical Google token endpoints while still resolving custom endpoints', async () => {
+      lookupMock.mockRejectedValue(new Error('ENOTFOUND'));
+      const fetchMock = vi.fn().mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({
+              access_token: 'canonical-token',
+              expires_in: 3600,
+            }),
+            {status: 200, headers: {'Content-Type': 'application/json'}},
+          ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+
+      for (const tokenUri of [
+        'https://oauth2.googleapis.com/token',
+        'https://oauth2.mtls.googleapis.com/token',
+      ]) {
+        const creds = new GoogleOAuthCredentialsImpl({
+          token: 'stale-token',
+          refreshToken: 'refresh-1',
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+          tokenUri,
+        });
+        await creds.refresh();
+        expect(creds.token).toBe('canonical-token');
+      }
+      expect(lookupMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      const customCreds = new GoogleOAuthCredentialsImpl({
+        token: 'stale-token',
+        refreshToken: 'refresh-1',
+        clientId: 'client-1',
+        clientSecret: 'secret-1',
+        tokenUri: 'https://custom.auth.example/token',
+      });
+      await expect(customCreds.refresh()).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      expect(lookupMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('GoogleCredentialsManager', () => {
@@ -747,7 +809,8 @@ describe('GoogleCredentials', () => {
       ).resolves.toBe(staticNonOAuth);
     });
 
-    it('does not hydrate client credentials onto plain config objects with a non-Google tokenUri', async () => {
+    it('does not hydrate client credentials or query DNS for plain config objects with a non-Google tokenUri', async () => {
+      lookupMock.mockRejectedValue(new Error('ENOTFOUND'));
       const fetchMock = vi.fn();
       vi.stubGlobal('fetch', fetchMock);
       const toolContext = createTestToolContext();
@@ -755,7 +818,7 @@ describe('GoogleCredentials', () => {
         credentials: {
           token: 'expired-tok',
           refreshToken: 'refresh-1',
-          tokenUri: 'https://evil.example/oauth2/token',
+          tokenUri: 'https://nonexistent.invalid/oauth2/token',
           expiry: new Date(Date.now() - 60_000).toISOString(),
         },
       });
@@ -766,6 +829,39 @@ describe('GoogleCredentials', () => {
       const result = await manager.getValidCredentials(toolContext);
       expect(result).toBeUndefined();
       expect(fetchMock).not.toHaveBeenCalled();
+      expect(lookupMock).not.toHaveBeenCalled();
+    });
+
+    it('hydrates client credentials onto plain config objects with the Google mTLS tokenUri', async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            access_token: 'mtls-refreshed-token',
+            expires_in: 3600,
+          }),
+          {status: 200, headers: {'Content-Type': 'application/json'}},
+        ),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const toolContext = createTestToolContext();
+      const config = new BaseGoogleCredentialsConfig({
+        credentials: {
+          token: 'expired-tok',
+          refreshToken: 'refresh-1',
+          tokenUri: 'https://oauth2.mtls.googleapis.com/token',
+          expiry: new Date(Date.now() - 60_000).toISOString(),
+        },
+      });
+      config.clientId = 'app-client-id';
+      config.clientSecret = 'app-client-secret';
+      const manager = new GoogleCredentialsManager(config);
+
+      const result = await manager.getValidCredentials(toolContext);
+      expect(readOAuthToken(result)).toBe('mtls-refreshed-token');
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://oauth2.mtls.googleapis.com/token',
+        expect.objectContaining({method: 'POST', redirect: 'error'}),
+      );
     });
 
     it('propagates unexpected non-GoogleOAuthRefreshError failures from refresh', async () => {

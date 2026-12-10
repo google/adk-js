@@ -31,6 +31,7 @@ const DEFAULT_MAX_GCP_RESOURCE_ID_LENGTH = 128;
 const MAX_GCP_PROJECT_ID_LENGTH = 128;
 const MAX_RESOURCE_NAME_LENGTH = 256;
 const MAX_GCP_RESOURCE_PATH_LENGTH = 2048;
+const MAX_GCS_BUCKET_LABEL_LENGTH = 63;
 /** Maximum allowed hostname length per RFC 1035. */
 export const MAX_HOSTNAME_LENGTH = 255;
 const USER_NAMESPACE_PREFIX = 'user:';
@@ -53,13 +54,25 @@ const GCP_RESOURCE_ID_ALLOW_DOT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const GCP_COLLECTION_LITERAL_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const GCP_ACTION_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const NUMERIC_ID_RE = /^\d+$/;
+/** Pattern matching valid Vertex AI Agent Engine short session IDs. */
+export const VERTEX_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
 
 /**
  * Pattern matching safe single-segment identifiers for artifact `appName`,
  * `userId`, and `sessionId` keys.
+ *
+ * Allows identifier characters such as `+`, `:`, spaces, Unicode, and
+ * non-traversal leading dots while rejecting `.`, `..`, empty or
+ * whitespace-only values, drive prefixes (`^[A-Za-z]:`), `/`, `\`, and
+ * control characters.
  */
 export const SAFE_ARTIFACT_SEGMENT_RE =
-  /^[a-zA-Z0-9_@-][a-zA-Z0-9_.@-]{0,255}$/;
+  /^(?!\.\.?$)(?!\s*$)(?![A-Za-z]:)[^/\\\p{Cc}]{1,256}$/u;
+
+/**
+ * Pattern matching valid Google Cloud Storage bucket names.
+ */
+export const GCS_BUCKET_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/;
 
 /** Options for {@link assertSafeUrlSegment}. */
 export interface AssertSafeUrlSegmentOptions {
@@ -188,13 +201,13 @@ function findFirstDelimiterIndex(
 }
 
 /**
- * Returns whether the authority section of a trimmed URL string contains a
- * backslash before WHATWG `new URL` can normalize it into a path separator.
+ * Extracts the authority section of a trimmed URL string before WHATWG
+ * `new URL` normalizes extra slashes, backslashes, or empty userinfo markers.
  */
-export function hasAuthorityBackslash(trimmedUrl: string): boolean {
+export function extractUrlAuthority(trimmedUrl: string): string {
   const colonIdx = trimmedUrl.indexOf(':');
   if (colonIdx === -1) {
-    return false;
+    return '';
   }
   let authorityStart = colonIdx + 1;
   while (trimmedUrl[authorityStart] === '/') {
@@ -205,11 +218,17 @@ export function hasAuthorityBackslash(trimmedUrl: string): boolean {
     ['/', '?', '#'],
     authorityStart,
   );
-  const authority =
-    authorityEnd === -1
-      ? trimmedUrl.slice(authorityStart)
-      : trimmedUrl.slice(authorityStart, authorityEnd);
-  return authority.includes('\\');
+  return authorityEnd === -1
+    ? trimmedUrl.slice(authorityStart)
+    : trimmedUrl.slice(authorityStart, authorityEnd);
+}
+
+/**
+ * Returns whether the authority section of a trimmed URL string contains a
+ * backslash before WHATWG `new URL` can normalize it into a path separator.
+ */
+export function hasAuthorityBackslash(trimmedUrl: string): boolean {
+  return extractUrlAuthority(trimmedUrl).includes('\\');
 }
 
 export {stripTrailingDots};
@@ -462,10 +481,39 @@ function parseEngineNameParts(
   return {parts, parsed: {projectId, location, reasoningEngineId}};
 }
 
-function assertSafeArtifactSegment(value: unknown, label: string): string {
+/**
+ * Validates that an artifact segment (`appName`, `userId`, or `sessionId`)
+ * matches {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ *
+ * @throws {InputValidationError} If `value` is not a string matching
+ *     {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ */
+export function assertSafeArtifactSegment(
+  value: unknown,
+  label: string,
+): string {
   if (typeof value !== 'string' || !SAFE_ARTIFACT_SEGMENT_RE.test(value)) {
     throw new InputValidationError(
       `Invalid ${label}: value contains disallowed characters.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validates that `value` is a valid Google Cloud Storage bucket name.
+ *
+ * @throws {InputValidationError} If `value` is not a valid GCS bucket name.
+ */
+export function assertSafeGcsBucketName(value: unknown, label: string): string {
+  if (
+    typeof value !== 'string' ||
+    !GCS_BUCKET_NAME_RE.test(value) ||
+    value.includes('..') ||
+    value.split('.').some((part) => part.length > MAX_GCS_BUCKET_LABEL_LENGTH)
+  ) {
+    throw new InputValidationError(
+      `Invalid ${label}: must be a valid Google Cloud Storage bucket name.`,
     );
   }
   return value;
@@ -684,6 +732,10 @@ export function matchesConfiguredProject(
  * or `projects/{project}/locations/{location}/reasoningEngines/{reasoningEngineId}/.../operations/{operationId}`
  * and belongs to the configured project, location, and reasoning engine.
  *
+ * In session-scoped operation paths
+ * (`.../sessions/{sessionId}/operations/{operationId}`), `{sessionId}` may
+ * begin with `_` or `-` (matching `^[A-Za-z0-9_-]{1,256}$`).
+ *
  * @throws {InputValidationError} If `rawName` is malformed or outside the
  *     configured project, location, or reasoning engine scope.
  */
@@ -693,8 +745,27 @@ export function validateScopedOperationName({
   configuredLocation,
   configuredReasoningEngineId,
 }: ValidateScopedOperationNameParams): string {
-  const operationName = validateGcpResourcePath(rawName);
+  const operationName =
+    typeof rawName === 'string' ? rawName : validateGcpResourcePath(rawName);
   const parts = operationName.split('/');
+  if (
+    parts.length === 10 &&
+    parts[0] === 'projects' &&
+    parts[2] === 'locations' &&
+    parts[4] === 'reasoningEngines' &&
+    parts[6] === 'sessions' &&
+    parts[8] === 'operations'
+  ) {
+    validateGcpResourcePath(parts.slice(0, 6).join('/'));
+    if (!VERTEX_SESSION_ID_RE.test(parts[7])) {
+      throw new InputValidationError(
+        'Resource path contains invalid session ID characters.',
+      );
+    }
+    assertSafeGcpResourceId(parts[9], 'operationId', {allowDot: true});
+  } else {
+    validateGcpResourcePath(operationName);
+  }
 
   if (parts[0] === 'operations') {
     if (parts.length !== 2) {
@@ -768,6 +839,9 @@ export function validateScopedOperationName({
 /**
  * Validates artifact key components and constructs a GCS object key matching
  * {@link GcsArtifactService}'s layout.
+ *
+ * Rejects `sessionId: 'user'` for non-`user:` filenames to prevent aliasing
+ * user-scoped artifacts, while allowing it for `user:`-prefixed filenames.
  *
  * @throws {InputValidationError} If any key component fails validation.
  */

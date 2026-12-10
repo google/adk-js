@@ -245,6 +245,21 @@ describe('FileArtifactService', () => {
           getSessionArtifactsDir(`${ROOT}/users/alice`, 'session-abc123'),
         ).not.toThrow();
       });
+      it('allows literal percent characters in userId and sessionId while staying inside root', () => {
+        expect(getUserRoot(ROOT, 'team%2Fproject')).toBe(
+          path.join(ROOT, 'users', 'team%2Fproject'),
+        );
+        expect(getSessionArtifactsDir(`${ROOT}/users/alice`, 'sess%2F1')).toBe(
+          path.join(
+            ROOT,
+            'users',
+            'alice',
+            'sessions',
+            'sess%2F1',
+            'artifacts',
+          ),
+        );
+      });
     });
 
     describe('assertSafeSegment - userId attacks', () => {
@@ -253,11 +268,6 @@ describe('FileArtifactService', () => {
       });
       it('blocks forward slash in userId', () => {
         expect(() => getUserRoot(ROOT, 'a/b')).toThrow('Invalid userId');
-      });
-      it('blocks percent-encoded slash in userId', () => {
-        expect(() => getUserRoot(ROOT, '..%2F..%2Fetc')).toThrow(
-          'Invalid userId',
-        );
       });
       it('blocks null byte in userId', () => {
         expect(() => getUserRoot(ROOT, 'alice\x00')).toThrow('Invalid userId');
@@ -278,11 +288,6 @@ describe('FileArtifactService', () => {
         expect(() => getSessionArtifactsDir(base, 'sess/../../etc')).toThrow(
           'Invalid sessionId',
         );
-      });
-      it('blocks percent-encoded slash in sessionId', () => {
-        expect(() =>
-          getSessionArtifactsDir(base, '..%2F..%2F..%2Fsecret'),
-        ).toThrow('Invalid sessionId');
       });
       it('blocks empty string as sessionId', () => {
         expect(() => getSessionArtifactsDir(base, '')).toThrow(
