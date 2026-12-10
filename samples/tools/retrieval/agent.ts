@@ -31,10 +31,11 @@
  * The `FilesRetrieval` half indexes `data/`, which ships with the sample, so
  * there is nothing to set up. Those are the same two documents adk-python's
  * `contributing/samples/integrations/files_retrieval_agent` indexes, with the
- * statements that named Python corrected. It needs two optional peer
- * dependencies and an embedding model; without them it is skipped with a note
- * and the rest of the sample still runs:
- *   npm install llamaindex @llamaindex/readers
+ * statements that named Python corrected. It needs three optional peer
+ * dependencies (unless you pass a custom `embeddingModel` or configure
+ * `Settings.embedModel`); without them it is
+ * skipped with a note and the rest of the sample still runs:
+ *   npm install llamaindex @llamaindex/readers @llamaindex/google
  * Point ADK_SAMPLE_DOCS_DIR elsewhere to index your own files instead.
  */
 
@@ -105,11 +106,12 @@ const docsDir =
   process.env.ADK_SAMPLE_DOCS_DIR ??
   path.join(path.dirname(fileURLToPath(import.meta.url)), 'data');
 
-// Optional, and the sample runs either way. `llamaindex` and
-// `@llamaindex/readers` are peer dependencies of `FilesRetrieval` rather than
-// of `@google/adk`, so this half activates when they are installed and is
-// skipped with a note when they are not. Failing the whole sample over an
-// optional package would make the interesting half unreachable.
+// Optional, and the sample runs either way. `llamaindex`,
+// `@llamaindex/readers`, and `@llamaindex/google` are peer dependencies of
+// `FilesRetrieval` rather than of `@google/adk`, so this half activates when
+// they are installed and is skipped with a note when they are not. Failing the
+// whole sample over an optional package would make the interesting half
+// unreachable.
 try {
   tools.push(
     await FilesRetrieval.create({
@@ -126,7 +128,7 @@ try {
 } catch (e) {
   console.log(
     `[sample] search_documents is off: ${(e as Error).message}\n` +
-      '[sample] install it with: npm install llamaindex @llamaindex/readers',
+      '[sample] install it with: npm install llamaindex @llamaindex/readers @llamaindex/google',
   );
 }
 

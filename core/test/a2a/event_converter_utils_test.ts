@@ -6,15 +6,22 @@
 
 import {
   Message,
+  Part,
   Task,
   TaskArtifactUpdateEvent,
   TaskStatusUpdateEvent,
 } from '@a2a-js/sdk';
-import {createEvent, createEventActions} from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  createEvent,
+  createEventActions,
+} from '@google/adk';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {A2AEvent} from '../../src/a2a/a2a_event.js';
 import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
+import {logger} from '../../src/utils/logger.js';
 
 vi.mock('../../src/utils/env_aware_utils.js', async (importOriginal) => {
   const actual =
@@ -25,7 +32,26 @@ vi.mock('../../src/utils/env_aware_utils.js', async (importOriginal) => {
   };
 });
 
+const LONG_RUNNING_CALL_PART: Part = {
+  kind: 'data',
+  data: {id: 'approval-call', name: 'approve', args: {}},
+  metadata: {'adk_is_long_running': true, 'adk_type': 'function_call'},
+};
+
+function createHistoryMessage(role: Message['role'], text: string): Message {
+  return {
+    kind: 'message',
+    messageId: `history-${role}-${text}`,
+    role,
+    parts: [{kind: 'text', text}],
+  };
+}
+
 describe('event_converter_utils', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   describe('toA2AMessage', () => {
     it('converts a simple user event to an A2A message', () => {
       vi.mocked(envAwareUtils.randomUUID).mockReturnValue('test-uuid-1');
@@ -95,6 +121,115 @@ describe('event_converter_utils', () => {
           },
         },
       });
+    });
+
+    it('converts event without content to message with empty parts and session metadata', () => {
+      vi.mocked(envAwareUtils.randomUUID).mockReturnValue('test-uuid-3');
+      const event = createEvent({
+        invocationId: 'inv3',
+        author: 'agent_1',
+        content: undefined,
+      });
+
+      const message = toA2AMessage(event, {
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+      });
+      expect(message).toMatchObject({
+        kind: 'message',
+        messageId: 'test-uuid-3',
+        role: 'agent',
+        parts: [],
+        metadata: {
+          'adk_app_name': 'test-app',
+          'adk_user_id': 'test-user',
+          'adk_session_id': 'test-session',
+          'adk_invocation_id': 'inv3',
+          'adk_author': 'agent_1',
+        },
+      });
+    });
+
+    it('converts event with empty parts to message with empty parts and session metadata', () => {
+      vi.mocked(envAwareUtils.randomUUID).mockReturnValue('test-uuid-4');
+      const event = createEvent({
+        invocationId: 'inv4',
+        author: 'agent_1',
+        content: {
+          role: 'model',
+          parts: [],
+        },
+      });
+
+      const message = toA2AMessage(event, {
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+      });
+      expect(message).toMatchObject({
+        kind: 'message',
+        messageId: 'test-uuid-4',
+        role: 'agent',
+        parts: [],
+        metadata: {
+          'adk_app_name': 'test-app',
+          'adk_user_id': 'test-user',
+          'adk_session_id': 'test-session',
+          'adk_invocation_id': 'inv4',
+          'adk_author': 'agent_1',
+        },
+      });
+    });
+
+    it('applies custom GenAIPartToA2APartConverter and marks long-running calls', () => {
+      vi.mocked(envAwareUtils.randomUUID).mockReturnValue('test-uuid-5');
+      const event = createEvent({
+        invocationId: 'inv5',
+        author: 'agent-1',
+        longRunningToolIds: ['call-1'],
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'drop'},
+            {text: 'expand'},
+            {functionCall: {id: 'call-1', name: 'approve', args: {}}},
+          ],
+        },
+      });
+      const partConverter: GenAIPartToA2APartConverter = (part) => {
+        if (part.text === 'drop') {
+          return undefined;
+        }
+        if (part.text === 'expand') {
+          return [
+            {kind: 'text', text: 'chunk-a'},
+            {kind: 'text', text: 'chunk-b'},
+          ];
+        }
+        return {
+          kind: 'data',
+          data: {id: part.functionCall?.id, name: part.functionCall?.name},
+          metadata: {adk_type: 'function_call'},
+        };
+      };
+
+      const message = toA2AMessage(event, {
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+        partConverter,
+      });
+
+      expect(message.parts).toEqual([
+        {kind: 'text', text: 'chunk-a'},
+        {kind: 'text', text: 'chunk-b'},
+        {
+          kind: 'data',
+          data: {id: 'call-1', name: 'approve'},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
     });
   });
 
@@ -276,7 +411,202 @@ describe('event_converter_utils', () => {
       });
     });
 
+    describe('Message', () => {
+      it('keeps the longRunningToolIds of a message', () => {
+        const message: Message = {
+          kind: 'message',
+          messageId: 'msg1',
+          role: 'agent',
+          parts: [LONG_RUNNING_CALL_PART, {kind: 'text', text: 'Waiting'}],
+        };
+
+        expect(toAdkEvent(message, 'inv1', 'agent1')).toMatchObject({
+          longRunningToolIds: ['approval-call'],
+          turnComplete: true,
+        });
+      });
+
+      it('gives a message without long-running calls no longRunningToolIds', () => {
+        const message: Message = {
+          kind: 'message',
+          messageId: 'msg1',
+          role: 'agent',
+          parts: [{kind: 'text', text: 'Done'}],
+        };
+
+        expect(
+          toAdkEvent(message, 'inv1', 'agent1')?.longRunningToolIds,
+        ).toEqual([]);
+      });
+
+      it('applies custom A2APartToGenAIPartConverter returning single, multiple, or undefined parts', () => {
+        const partConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.kind !== 'text') {
+            return undefined;
+          }
+          if (part.text === 'skip') {
+            return undefined;
+          }
+          if (part.text === 'split') {
+            return [{text: 'part-a'}, {text: 'part-b'}];
+          }
+          return {text: `mapped:${part.text}`};
+        };
+        const message: Message = {
+          kind: 'message',
+          messageId: 'msg-custom',
+          role: 'agent',
+          parts: [
+            {kind: 'text', text: 'skip'},
+            {kind: 'text', text: 'split'},
+            {kind: 'text', text: 'tail'},
+          ],
+        };
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.content?.parts).toEqual([
+          {text: 'part-a'},
+          {text: 'part-b'},
+          {text: 'mapped:tail'},
+        ]);
+      });
+
+      it('leaves message content undefined when custom converter skips all parts', () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = () => undefined;
+        const message: Message = {
+          kind: 'message',
+          messageId: 'msg-skipped',
+          role: 'agent',
+          parts: [{kind: 'text', text: 'filtered'}],
+        };
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.content).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('logs and skips failing parts while preserving remaining valid parts in a message', () => {
+        const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.kind === 'text' && part.text === 'boom') {
+            throw new Error('Conversion failed');
+          }
+          return {text: 'survived'};
+        };
+        const message: Message = {
+          kind: 'message',
+          messageId: 'msg-partial-err',
+          role: 'agent',
+          parts: [
+            {kind: 'text', text: 'boom'},
+            {kind: 'text', text: 'ok'},
+          ],
+        };
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.content?.parts).toEqual([{text: 'survived'}]);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy.mock.calls[0]?.[0]).toContain('Conversion failed');
+      });
+
+      it('extracts longRunningToolIds from custom converter outputs and ignores missing IDs or failed conversions', () => {
+        vi.spyOn(logger, 'error').mockImplementation(() => {});
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.kind === 'text' && part.text === 'multi') {
+            return [
+              {functionCall: {id: 'call-1', name: 'approve', args: {}}},
+              {functionCall: {name: 'missingId', args: {}}},
+            ];
+          }
+          if (part.kind === 'text' && part.text === 'throw') {
+            throw new Error('part error');
+          }
+          return undefined;
+        };
+        const message: Message = {
+          kind: 'message',
+          messageId: 'msg-lr-custom',
+          role: 'agent',
+          parts: [
+            {
+              kind: 'text',
+              text: 'multi',
+              metadata: {adk_is_long_running: true},
+            },
+            {
+              kind: 'text',
+              text: 'throw',
+              metadata: {adk_is_long_running: true},
+            },
+            {
+              kind: 'text',
+              text: 'none',
+              metadata: {adk_is_long_running: true},
+            },
+          ],
+        };
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.longRunningToolIds).toEqual(['call-1']);
+        expect(event?.content?.parts).toHaveLength(2);
+      });
+    });
+
     describe('TaskStatusUpdateEvent', () => {
+      it('keeps the longRunningToolIds of a status update that is not final', () => {
+        const update: TaskStatusUpdateEvent = {
+          kind: 'status-update',
+          taskId: 'task1',
+          contextId: 'context1',
+          status: {
+            state: 'working',
+            message: {
+              kind: 'message',
+              messageId: 'msg1',
+              role: 'agent',
+              parts: [LONG_RUNNING_CALL_PART],
+            },
+          },
+          final: false,
+        };
+
+        expect(toAdkEvent(update, 'inv1', 'agent1')).toMatchObject({
+          longRunningToolIds: ['approval-call'],
+          partial: true,
+          turnComplete: false,
+        });
+      });
+
       it('converts final status update', () => {
         const finalUpdate: TaskStatusUpdateEvent = {
           kind: 'status-update',
@@ -400,6 +730,79 @@ describe('event_converter_utils', () => {
 
         expect(toAdkEvent(nonFinalUpdate, 'inv1', 'agent1')).toBeUndefined();
       });
+
+      it('applies custom A2APartToGenAIPartConverter on working and final status updates', () => {
+        const workingUpdate: TaskStatusUpdateEvent = {
+          kind: 'status-update',
+          taskId: 'task1',
+          contextId: 'context1',
+          status: {
+            state: 'working',
+            message: {
+              kind: 'message',
+              messageId: 'msg1',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'raw'}],
+            },
+          },
+          final: false,
+        };
+        const workingEvent = toAdkEvent(
+          workingUpdate,
+          'inv1',
+          'agent1',
+          undefined,
+          () => [{text: 'a'}, {text: 'b'}],
+        );
+        expect(workingEvent?.content?.parts).toEqual([
+          {text: 'a'},
+          {text: 'b'},
+        ]);
+
+        const finalCompletedUpdate: TaskStatusUpdateEvent = {
+          ...workingUpdate,
+          status: {
+            ...workingUpdate.status,
+            state: 'completed',
+          },
+          metadata: {adk_escalate: true},
+          final: true,
+        };
+        const filteredFinalEvent = toAdkEvent(
+          finalCompletedUpdate,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(filteredFinalEvent).toBeDefined();
+        expect(filteredFinalEvent?.content).toBeUndefined();
+        expect(filteredFinalEvent?.turnComplete).toBe(true);
+        expect(filteredFinalEvent?.actions.escalate).toBe(true);
+
+        const finalFailedUpdate: TaskStatusUpdateEvent = {
+          ...workingUpdate,
+          status: {
+            state: 'failed',
+            message: {
+              kind: 'message',
+              messageId: 'msg-fail',
+              role: 'agent',
+              parts: [{kind: 'text', text: 'fatal failure'}],
+            },
+          },
+          final: true,
+        };
+        const failedEvent = toAdkEvent(
+          finalFailedUpdate,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(failedEvent?.errorMessage).toBe('fatal failure');
+        expect(failedEvent?.content).toBeUndefined();
+      });
     });
 
     describe('TaskArtifactUpdateEvent', () => {
@@ -508,6 +911,89 @@ describe('event_converter_utils', () => {
         expect(event!.content?.parts).toEqual([
           {functionCall: {id: 'testTool', name: 'testTool', args: {}}},
         ]);
+      });
+
+      it('returns undefined for artifact update when custom converter skips all parts', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const artifactUpdate: TaskArtifactUpdateEvent = {
+          kind: 'artifact-update',
+          taskId: 'task1',
+          contextId: 'context1',
+          artifact: {
+            artifactId: 'art1',
+            parts: [{kind: 'text', text: 'skip-me'}],
+          },
+        };
+
+        expect(
+          toAdkEvent(
+            artifactUpdate,
+            'inv1',
+            'agent1',
+            undefined,
+            () => undefined,
+          ),
+        ).toBeUndefined();
+      });
+
+      it('emits closing event without content when lastChunk is true and custom converter skips all parts', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const nonAppendClosing: TaskArtifactUpdateEvent = {
+          kind: 'artifact-update',
+          taskId: 'task1',
+          contextId: 'context1',
+          append: false,
+          lastChunk: true,
+          metadata: {adk_escalate: true},
+          artifact: {
+            artifactId: 'art1',
+            parts: [{kind: 'text', text: 'skip-me'}],
+          },
+        };
+
+        const nonAppendEvent = toAdkEvent(
+          nonAppendClosing,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(nonAppendEvent).toBeDefined();
+        expect(nonAppendEvent?.content).toBeUndefined();
+        expect(nonAppendEvent?.partial).toBe(false);
+        expect(nonAppendEvent?.actions.escalate).toBe(true);
+
+        const appendClosing: TaskArtifactUpdateEvent = {
+          ...nonAppendClosing,
+          append: true,
+          lastChunk: true,
+        };
+        const appendEvent = toAdkEvent(
+          appendClosing,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(appendEvent).toBeDefined();
+        expect(appendEvent?.content).toBeUndefined();
+        expect(appendEvent?.partial).toBe(true);
+
+        const emptyLastChunk: TaskArtifactUpdateEvent = {
+          kind: 'artifact-update',
+          taskId: 'task1',
+          contextId: 'context1',
+          append: false,
+          lastChunk: true,
+          artifact: {
+            artifactId: 'art1',
+            parts: [],
+          },
+        };
+        const emptyClosingEvent = toAdkEvent(emptyLastChunk, 'inv1', 'agent1');
+        expect(emptyClosingEvent).toBeDefined();
+        expect(emptyClosingEvent?.content).toBeUndefined();
+        expect(emptyClosingEvent?.partial).toBe(false);
       });
     });
 
@@ -647,6 +1133,342 @@ describe('event_converter_utils', () => {
         expect(event).toBeDefined();
         expect(event!.turnComplete).toBe(true);
         expect(event!.longRunningToolIds).toEqual(['inputTool']);
+      });
+
+      it('converts auth-required task to a turn-complete event with its longRunningToolIds', () => {
+        const task: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          status: {
+            state: 'auth-required',
+            message: {
+              kind: 'message',
+              messageId: 'msg1',
+              role: 'agent',
+              parts: [
+                {
+                  kind: 'data',
+                  data: {
+                    id: 'credential-call',
+                    name: 'adk_request_credential',
+                    args: {},
+                  },
+                  metadata: {
+                    'adk_is_long_running': true,
+                    'adk_type': 'function_call',
+                  },
+                },
+              ],
+            },
+          },
+        };
+
+        const event = toAdkEvent(task, 'inv1', 'agent1');
+
+        expect(event).toMatchObject({
+          turnComplete: true,
+          longRunningToolIds: ['credential-call'],
+        });
+      });
+
+      it('reads the last agent message in the history when a task has no other parts', () => {
+        const task: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          status: {state: 'completed'},
+          history: [
+            createHistoryMessage('user', 'What is the weather?'),
+            createHistoryMessage('agent', 'Checking the forecast'),
+            {
+              kind: 'message',
+              messageId: 'history-final',
+              role: 'agent',
+              parts: [
+                {kind: 'text', text: 'It is sunny'},
+                LONG_RUNNING_CALL_PART,
+              ],
+            },
+            createHistoryMessage('user', 'Thanks'),
+          ],
+        };
+
+        const event = toAdkEvent(task, 'inv1', 'agent1');
+
+        expect(event).toMatchObject({
+          author: 'agent1',
+          content: {
+            role: 'model',
+            parts: [
+              {text: 'It is sunny', thought: false},
+              {functionCall: {id: 'approval-call', name: 'approve', args: {}}},
+            ],
+          },
+          longRunningToolIds: ['approval-call'],
+          turnComplete: true,
+        });
+        expect(event?.content?.parts).toHaveLength(2);
+      });
+
+      it('returns undefined when the history of a task holds only user messages', () => {
+        const task: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          status: {state: 'completed'},
+          history: [createHistoryMessage('user', 'What is the weather?')],
+        };
+
+        expect(toAdkEvent(task, 'inv1', 'agent1')).toBeUndefined();
+      });
+
+      it.each([
+        {
+          source: 'a status message',
+          task: {
+            status: {
+              state: 'completed' as const,
+              message: createHistoryMessage('agent', 'From the status'),
+            },
+          },
+          text: 'From the status',
+        },
+        {
+          source: 'an artifact',
+          task: {
+            status: {state: 'completed' as const},
+            artifacts: [
+              {
+                artifactId: 'artifact1',
+                parts: [{kind: 'text' as const, text: 'From the artifact'}],
+              },
+            ],
+          },
+          text: 'From the artifact',
+        },
+      ])('ignores the history of a task that has $source', ({task, text}) => {
+        const event = toAdkEvent(
+          {
+            kind: 'task',
+            id: 'task1',
+            contextId: 'context1',
+            history: [createHistoryMessage('agent', 'From the history')],
+            ...task,
+          },
+          'inv1',
+          'agent1',
+        );
+
+        expect(event?.content?.parts).toEqual([{text, thought: false}]);
+      });
+
+      it('does not read the history of a failed task as content', () => {
+        const task: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          status: {state: 'failed'},
+          history: [createHistoryMessage('agent', 'Partial answer')],
+        };
+
+        const event = toAdkEvent(task, 'inv1', 'agent1');
+
+        expect(event).toBeDefined();
+        expect(event?.content).toBeUndefined();
+        expect(event?.actions.skipSummarization).toBeUndefined();
+      });
+
+      it.each([{state: 'completed' as const}, {state: 'canceled' as const}])(
+        'skips summarization for a $state task with content',
+        ({state}) => {
+          const task: Task = {
+            kind: 'task',
+            id: 'task1',
+            contextId: 'context1',
+            status: {state, message: createHistoryMessage('agent', 'Answer')},
+          };
+
+          const event = toAdkEvent(task, 'inv1', 'agent1');
+
+          expect(event?.content?.parts).toEqual([
+            {text: 'Answer', thought: false},
+          ]);
+          expect(event?.actions.skipSummarization).toBe(true);
+        },
+      );
+
+      it('skips summarization for a completed task whose content comes from the history', () => {
+        const task: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          status: {state: 'completed'},
+          history: [createHistoryMessage('agent', 'Answer')],
+        };
+
+        expect(
+          toAdkEvent(task, 'inv1', 'agent1')?.actions.skipSummarization,
+        ).toBe(true);
+      });
+
+      it.each([
+        {state: 'submitted' as const},
+        {state: 'working' as const},
+        {state: 'input-required' as const},
+        {state: 'auth-required' as const},
+      ])('does not skip summarization for a task that is $state', ({state}) => {
+        const task: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          status: {state, message: createHistoryMessage('agent', 'Answer')},
+        };
+
+        const event = toAdkEvent(task, 'inv1', 'agent1');
+
+        expect(event?.content?.parts).toEqual([
+          {text: 'Answer', thought: false},
+        ]);
+        expect(event?.actions.skipSummarization).toBeUndefined();
+      });
+
+      it('applies custom A2APartToGenAIPartConverter across task artifacts, status message, and history fallback', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = (part) =>
+          part.kind === 'text' ? {text: `custom:${part.text}`} : undefined;
+        const taskWithArtifactsAndStatus: Task = {
+          kind: 'task',
+          id: 'task1',
+          contextId: 'context1',
+          artifacts: [
+            {artifactId: 'art1', parts: [{kind: 'text', text: 'artifact'}]},
+          ],
+          status: {
+            state: 'completed',
+            message: createHistoryMessage('agent', 'status'),
+          },
+        };
+
+        const combined = toAdkEvent(
+          taskWithArtifactsAndStatus,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+        expect(combined?.content?.parts).toEqual([
+          {text: 'custom:artifact'},
+          {text: 'custom:status'},
+        ]);
+
+        const taskWithHistoryOnly: Task = {
+          kind: 'task',
+          id: 'task2',
+          contextId: 'context1',
+          status: {state: 'completed'},
+          history: [createHistoryMessage('agent', 'history')],
+        };
+        const fromHistory = toAdkEvent(
+          taskWithHistoryOnly,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+        expect(fromHistory?.content?.parts).toEqual([{text: 'custom:history'}]);
+
+        expect(
+          toAdkEvent(
+            taskWithArtifactsAndStatus,
+            'inv1',
+            'agent1',
+            undefined,
+            () => undefined,
+          ),
+        ).toBeUndefined();
+      });
+
+      it('does not fall back to task history when custom converter filters out all artifact or status message parts', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const seenTexts: string[] = [];
+        const filteringConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.kind === 'text') {
+            seenTexts.push(part.text);
+            if (part.text.startsWith('filtered:')) {
+              return undefined;
+            }
+            return {text: part.text};
+          }
+          return undefined;
+        };
+
+        const taskWithFilteredArtifact: Task = {
+          kind: 'task',
+          id: 'task-artifact-filtered',
+          contextId: 'context1',
+          artifacts: [
+            {
+              artifactId: 'art1',
+              parts: [{kind: 'text', text: 'filtered:artifact'}],
+            },
+          ],
+          status: {state: 'completed'},
+          history: [createHistoryMessage('agent', 'stale-history')],
+        };
+        expect(
+          toAdkEvent(
+            taskWithFilteredArtifact,
+            'inv1',
+            'agent1',
+            undefined,
+            filteringConverter,
+          ),
+        ).toBeUndefined();
+        expect(seenTexts).toEqual(['filtered:artifact']);
+
+        seenTexts.length = 0;
+        const taskWithFilteredStatus: Task = {
+          kind: 'task',
+          id: 'task-status-filtered',
+          contextId: 'context1',
+          status: {
+            state: 'completed',
+            message: createHistoryMessage('agent', 'filtered:status'),
+          },
+          history: [createHistoryMessage('agent', 'stale-history')],
+        };
+        expect(
+          toAdkEvent(
+            taskWithFilteredStatus,
+            'inv1',
+            'agent1',
+            undefined,
+            filteringConverter,
+          ),
+        ).toBeUndefined();
+        expect(seenTexts).toEqual(['filtered:status']);
+
+        seenTexts.length = 0;
+        const taskWithEmptyArtifactParts: Task = {
+          kind: 'task',
+          id: 'task-empty-artifact',
+          contextId: 'context1',
+          artifacts: [{artifactId: 'art-empty', parts: []}],
+          status: {state: 'completed'},
+          history: [createHistoryMessage('agent', 'kept-history')],
+        };
+        const historyFallbackEvent = toAdkEvent(
+          taskWithEmptyArtifactParts,
+          'inv1',
+          'agent1',
+          undefined,
+          filteringConverter,
+        );
+        expect(historyFallbackEvent?.content?.parts).toEqual([
+          {text: 'kept-history'},
+        ]);
+        expect(seenTexts).toEqual(['kept-history']);
       });
     });
   });

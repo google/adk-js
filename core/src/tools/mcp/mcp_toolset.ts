@@ -14,12 +14,16 @@ import type {
 } from '@modelcontextprotocol/sdk/types.js';
 
 import {ReadonlyContext} from '../../agents/readonly_context.js';
+import {AuthCredential} from '../../auth/auth_credential.js';
+import {AuthScheme} from '../../auth/auth_schemes.js';
+import {AuthConfig} from '../../auth/auth_tool.js';
 import {logger} from '../../utils/logger.js';
 import {BaseTool} from '../base_tool.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 
+import {resolveAuthConfig} from './mcp_auth_utils.js';
 import {MCPConnectionParams, MCPSessionManager} from './mcp_session_manager.js';
-import {MCPTool} from './mcp_tool.js';
+import {McpTool} from './mcp_tool.js';
 
 export type {
   SseConnectionParams,
@@ -27,24 +31,76 @@ export type {
 } from './mcp_session_manager.js';
 
 /**
+ * Options for the {@link McpToolset} constructor.
+ */
+export interface McpToolsetOptions {
+  /** How to connect to the MCP server. */
+  connectionParams: MCPConnectionParams;
+  /** Restricts which tools reach the model, by name or predicate. */
+  toolFilter?: ToolPredicate | string[];
+  /**
+   * Prefixes every discovered tool name inside {@link McpToolset.getTools} with
+   * `${prefix}_` before `toolFilter` is applied. Prefer {@link toolNamePrefix}
+   * when `getTools()` and `toolFilter` should keep unprefixed names, and avoid
+   * setting both `prefix` and `toolNamePrefix` together because
+   * {@link BaseToolset.getToolsWithPrefix} applies both prefixes.
+   */
+  prefix?: string;
+  /**
+   * Prefix that {@link BaseToolset.getToolsWithPrefix} prepends to each tool
+   * name as `${toolNamePrefix}_` without mutating {@link McpToolset.getTools}
+   * or changing `toolFilter` matching. Avoid combining with {@link prefix},
+   * which applies both prefixes in `getToolsWithPrefix()`.
+   */
+  toolNamePrefix?: string;
+  /**
+   * The authentication configuration given to every discovered
+   * {@link McpTool}. It applies to tool calls only, not to tool discovery or
+   * resource reads. Give either this or `authScheme`, not both.
+   */
+  authConfig?: AuthConfig;
+  /**
+   * The auth scheme given to every discovered {@link McpTool}. With
+   * `authCredential` and `credentialKey`, an alternative to `authConfig`.
+   */
+  authScheme?: AuthScheme;
+  /** The raw credential for `authScheme`. Requires `authScheme`. */
+  authCredential?: AuthCredential;
+  /**
+   * The key the credential is saved under in the credential service. Requires
+   * `authScheme`. Defaults to a key derived from `authScheme` and
+   * `authCredential`.
+   */
+  credentialKey?: string;
+}
+
+function isMcpToolsetOptions(
+  arg: MCPConnectionParams | McpToolsetOptions,
+): arg is McpToolsetOptions {
+  return typeof arg === 'object' && arg !== null && 'connectionParams' in arg;
+}
+
+/**
  * A toolset that dynamically discovers and provides tools from a Model Context
  * Protocol (MCP) server.
  *
  * This class connects to an MCP server, retrieves the list of available tools,
- * and wraps each of them in an {@link MCPTool} instance. This allows the agent
+ * and wraps each of them in an {@link McpTool} instance. This allows the agent
  * to seamlessly use tools from an external MCP-compliant service.
  *
  * The toolset can be configured with a filter to selectively expose a subset
  * of the tools provided by the MCP server.
  *
- * It can also be configured with a prefix. If provided, all tools discovered
- * from the MCP server will have their names prefixed with `${prefix}_`. When the
- * LLM invokes the prefixed tool, this toolset transparently strips the prefix
- * before sending the request to the underlying MCP server.
+ * It can also be configured with `toolNamePrefix` (applied non-mutatingly by
+ * {@link BaseToolset.getToolsWithPrefix}, e.g. by `LlmAgent`, while
+ * `getTools()` and `toolFilter` keep unprefixed names) or with `prefix`
+ * (applied inside `getTools()` before `toolFilter`). When the LLM invokes a
+ * prefixed tool, the underlying `McpTool` sends its original unprefixed name
+ * to the MCP server.
  *
  * @example
  * ```ts
- * import {MCPToolset} from '@google/adk';
+ * import {McpToolset} from '@google/adk';
  * import type {StreamableHTTPConnectionParams} from '@google/adk';
  *
  * const connectionParams: StreamableHTTPConnectionParams = {
@@ -52,13 +108,13 @@ export type {
  *   url: 'http://localhost:8788/mcp',
  * };
  *
- * const mcpToolset = new MCPToolset(connectionParams);
+ * const mcpToolset = new McpToolset(connectionParams);
  * const tools = await mcpToolset.getTools();
  * ```
  *
  * @example
  * ```ts
- * import {MCPToolset} from '@google/adk';
+ * import {McpToolset} from '@google/adk';
  * import type {SseConnectionParams} from '@google/adk';
  *
  * const sseParams: SseConnectionParams = {
@@ -66,20 +122,79 @@ export type {
  *   url: 'http://localhost:8090/sse',
  * };
  *
- * const sseToolset = new MCPToolset(sseParams);
+ * const sseToolset = new McpToolset(sseParams);
  * const sseTools = await sseToolset.getTools();
  * ```
+ *
+ * @example
+ * ```ts
+ * import {AuthCredentialTypes, McpToolset} from '@google/adk';
+ *
+ * const authToolset = new McpToolset({
+ *   connectionParams: {
+ *     type: 'StreamableHTTPConnectionParams',
+ *     url: 'http://localhost:8788/mcp',
+ *   },
+ *   authConfig: {
+ *     authScheme: {type: 'apiKey', in: 'header', name: 'X-API-Key'},
+ *     rawAuthCredential: {
+ *       authType: AuthCredentialTypes.API_KEY,
+ *       apiKey: process.env.MCP_API_KEY,
+ *     },
+ *     credentialKey: 'mcp-api-key',
+ *   },
+ * });
+ * ```
+ *
+ * Instead of `authConfig`, the options can give `authScheme`, an optional
+ * `authCredential` and an optional `credentialKey`.
+ *
+ * Authentication is experimental. With an `authConfig`, each tool call sends
+ * the resolved credential as HTTP headers; see {@link McpTool}.
  */
-export class MCPToolset extends BaseToolset {
+export class McpToolset extends BaseToolset {
   private readonly mcpSessionManager: MCPSessionManager;
+  private readonly authConfig?: AuthConfig;
 
+  /**
+   * @param options The connection parameters, tool filter, prefixing options,
+   *     and optional authentication configuration.
+   */
+  constructor(options: McpToolsetOptions);
+  /**
+   * @param connectionParams How to connect to the MCP server.
+   * @param toolFilter Restricts which tools reach the model, by name or
+   *     predicate.
+   * @param prefix Prefixes every discovered tool name with `${prefix}_`.
+   */
   constructor(
     connectionParams: MCPConnectionParams,
+    toolFilter?: ToolPredicate | string[],
+    prefix?: string,
+  );
+  constructor(
+    paramsOrOptions: MCPConnectionParams | McpToolsetOptions,
     toolFilter: ToolPredicate | string[] = [],
     prefix?: string,
   ) {
-    super(toolFilter, prefix);
-    this.mcpSessionManager = new MCPSessionManager(connectionParams);
+    const options = isMcpToolsetOptions(paramsOrOptions)
+      ? paramsOrOptions
+      : {connectionParams: paramsOrOptions, toolFilter, prefix};
+    if (!options.connectionParams) {
+      throw new Error('MCPToolset needs connectionParams.');
+    }
+    super({
+      toolFilter: options.toolFilter ?? [],
+      prefix: options.prefix,
+      toolNamePrefix: options.toolNamePrefix,
+    });
+    if (options.prefix && options.toolNamePrefix) {
+      logger.warn(
+        'McpToolset received both prefix and toolNamePrefix; getToolsWithPrefix() will apply toolNamePrefix on top of prefix.',
+      );
+    }
+    this.mcpSessionManager = new MCPSessionManager(options.connectionParams);
+    this.authConfig = resolveAuthConfig(options, 'MCPToolset');
   }
 
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
@@ -87,7 +202,10 @@ export class MCPToolset extends BaseToolset {
 
     let listResult: ListToolsResult;
     try {
-      listResult = (await session.listTools()) as ListToolsResult;
+      listResult = (await session.listTools(
+        undefined,
+        this.mcpSessionManager.getRequestOptions(),
+      )) as ListToolsResult;
     } finally {
       await this.mcpSessionManager.closeSession(session);
     }
@@ -97,12 +215,15 @@ export class MCPToolset extends BaseToolset {
     }
 
     const tools = listResult.tools.map((tool) => {
-      // Create a cloned tool definition with the prefixed name
-      const toolWithPrefix = {
-        ...tool,
-        name: this.prefix ? `${this.prefix}_${tool.name}` : tool.name,
-      };
-      return new MCPTool(toolWithPrefix, this.mcpSessionManager, tool.name);
+      const mcpTool = this.prefix
+        ? {...tool, name: `${this.prefix}_${tool.name}`}
+        : tool;
+      return new McpTool({
+        mcpTool,
+        mcpSessionManager: this.mcpSessionManager,
+        originalName: tool.name,
+        authConfig: this.authConfig,
+      });
     });
 
     return tools.filter((tool) => this.isToolSelected(tool, context));
@@ -116,7 +237,10 @@ export class MCPToolset extends BaseToolset {
   async listResources(): Promise<string[]> {
     const session = await this.mcpSessionManager.createSession();
     try {
-      const result = (await session.listResources()) as ListResourcesResult;
+      const result = (await session.listResources(
+        undefined,
+        this.mcpSessionManager.getRequestOptions(),
+      )) as ListResourcesResult;
       return result.resources.map((resource) => resource.name);
     } finally {
       await this.mcpSessionManager.closeSession(session);
@@ -134,7 +258,10 @@ export class MCPToolset extends BaseToolset {
     const session = await this.mcpSessionManager.createSession();
     let result: ListResourcesResult;
     try {
-      result = (await session.listResources()) as ListResourcesResult;
+      result = (await session.listResources(
+        undefined,
+        this.mcpSessionManager.getRequestOptions(),
+      )) as ListResourcesResult;
     } finally {
       await this.mcpSessionManager.closeSession(session);
     }
@@ -169,9 +296,12 @@ export class MCPToolset extends BaseToolset {
 
     const session = await this.mcpSessionManager.createSession();
     try {
-      const result = (await session.readResource({
-        uri: resourceInfo.uri,
-      })) as ReadResourceResult;
+      const result = (await session.readResource(
+        {
+          uri: resourceInfo.uri,
+        },
+        this.mcpSessionManager.getRequestOptions(),
+      )) as ReadResourceResult;
       return result.contents;
     } finally {
       await this.mcpSessionManager.closeSession(session);
@@ -185,3 +315,12 @@ export class MCPToolset extends BaseToolset {
     );
   }
 }
+
+/** @deprecated Use {@link McpToolsetOptions} instead. */
+export type MCPToolsetOptions = McpToolsetOptions;
+
+/** @deprecated Use {@link McpToolset} instead. */
+export const MCPToolset = McpToolset;
+
+/** @deprecated Use {@link McpToolset} instead. */
+export type MCPToolset = McpToolset; // eslint-disable-line no-redeclare -- TypeScript companion type for deprecated value alias; js/recommended enables JS no-redeclare.

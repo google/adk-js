@@ -12,6 +12,7 @@ import {
   ApigeeLlmParams,
   BaseLlmConnection,
   Gemini,
+  InputValidationError,
   LLMRegistry,
   LlmRequest,
 } from '@google/adk';
@@ -136,6 +137,20 @@ describe('ApigeeLlm', () => {
         'httpOptions'
       ] as HttpOptions;
       expect(httpOptions.baseUrl).toBe('https://proxy.example.com');
+    });
+
+    it('should store retryOptions and forward them to apiClient httpOptions', () => {
+      const retryOptions = {initialDelay: 1, attempts: 2};
+      const llm = new ApigeeLlm({
+        model: geminiModelString,
+        proxyUrl: defaultProxyUrl,
+        retryOptions,
+      });
+
+      expect(llm.retryOptions).toEqual(retryOptions);
+      const httpOptions: HttpOptions | undefined =
+        llm.apiClient['apiClient']['clientOptions']['httpOptions'];
+      expect(httpOptions?.retryOptions).toEqual(retryOptions);
     });
   });
 
@@ -341,6 +356,155 @@ describe('ApigeeLlm', () => {
           new ApigeeLlm({model, proxyUrl: defaultProxyUrl});
         }).toThrowError(/not a valid Apigee model/);
       });
+    });
+
+    it('accepts dotted model IDs such as gemini-1.5-flash', () => {
+      expect(
+        () =>
+          new ApigeeLlm({
+            model: 'apigee/v1/gemini-1.5-flash',
+            proxyUrl: defaultProxyUrl,
+          }),
+      ).not.toThrow();
+    });
+
+    it.each([
+      'apigee/.',
+      'apigee/..',
+      'apigee/foo..bar',
+      'apigee/gemini/.',
+      'apigee/gemini/..',
+      'apigee/gemini/foo..bar',
+      'apigee/gemini/model?q=1',
+      'apigee/gemini/model#frag',
+      'apigee/gemini/model:generate',
+      'apigee/gemini/model%2e%2e',
+      'apigee/gemini/model name',
+      'apigee/gemini/model\r\n',
+      'apigee/v1..2/gemini-1.5-flash',
+      'apigee/v1?q=1/gemini-1.5-flash',
+      'apigee/v1#frag/gemini-1.5-flash',
+      'apigee/v1:beta/gemini-1.5-flash',
+      'apigee/v1%2e%2e/gemini-1.5-flash',
+      'apigee/v1 beta/gemini-1.5-flash',
+      'apigee/v1\n/gemini-1.5-flash',
+      'apigee/gemini/v1..2/gemini-1.5-flash',
+      'apigee/vertex_ai/v1%2e%2e/gemini-1.5-flash',
+    ])(
+      'rejects unsafe model segment %j in constructor and request override',
+      async (badModel) => {
+        expect(() => {
+          new ApigeeLlm({model: badModel, proxyUrl: defaultProxyUrl});
+        }).toThrowError(/not a valid Apigee model/);
+
+        const llm = new ApigeeLlm({
+          model: geminiModelString,
+          proxyUrl: defaultProxyUrl,
+        });
+        const request: LlmRequest = {
+          contents: [],
+          model: badModel,
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+        await expect(
+          llm.generateContentAsync(request).next(),
+        ).rejects.toThrowError(/not a valid Apigee model/);
+      },
+    );
+
+    it.each([
+      'not-a-url',
+      'ftp://proxy.example.com',
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+      'https://proxy.example.com\r\nX-Injected: 1',
+      'https://proxy.example.com\t/v1',
+      'https://proxy.example.com\x1f/v1',
+      'https://proxy.example.com/v1?x=1',
+      'https://proxy.example.com/v1?',
+      'https://proxy.example.com/v1#frag',
+      'https://proxy.example.com/v1#',
+      'https://user@proxy.example.com/v1',
+      'https://proxy.example.com\\@evil.com',
+      'https://proxy.example.com\\@evil.com/v1',
+      'http://169.254.169.254',
+      'http://169.254.169.254/computeMetadata/v1',
+      'http://[fe80::1]/v1',
+      'http://[::ffff:169.254.169.254]/v1',
+      'http://metadata.google.internal',
+      'http://metadata.google.internal./v1',
+      'https://metadata.goog/v1',
+      'http://metadata/v1',
+      'https://./v1',
+    ])(
+      'rejects invalid or unsafe proxyUrl %j via constructor and APIGEE_PROXY_URL env',
+      (badProxyUrl) => {
+        expect(
+          () =>
+            new ApigeeLlm({
+              model: geminiModelString,
+              proxyUrl: badProxyUrl,
+            }),
+        ).toThrow(InputValidationError);
+
+        process.env['APIGEE_PROXY_URL'] = badProxyUrl;
+        expect(() => new ApigeeLlm({model: geminiModelString})).toThrow(
+          InputValidationError,
+        );
+      },
+    );
+
+    it('still allows localhost and loopback proxyUrl values for local development', () => {
+      expect(
+        () =>
+          new ApigeeLlm({
+            model: geminiModelString,
+            proxyUrl: 'http://localhost:8080/v1',
+          }),
+      ).not.toThrow();
+      expect(
+        () =>
+          new ApigeeLlm({
+            model: geminiModelString,
+            proxyUrl: 'http://127.0.0.1:8080/v1',
+          }),
+      ).not.toThrow();
+    });
+
+    it('rejects proxyUrl containing a NUL byte in constructor', () => {
+      expect(
+        () =>
+          new ApigeeLlm({
+            model: geminiModelString,
+            proxyUrl: 'https://proxy.example.com\x00/v1',
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it('does not leak URL credentials in proxyUrl validation error messages', () => {
+      const secretPass = ['secret', 'pass'].join('-');
+      for (const badProxyUrl of [
+        `ftp://user:${secretPass}@proxy.example.com`,
+        `https://user:${secretPass}@proxy.example.com`,
+      ]) {
+        expect(
+          () =>
+            new ApigeeLlm({
+              model: geminiModelString,
+              proxyUrl: badProxyUrl,
+            }),
+        ).toThrow(InputValidationError);
+        try {
+          new ApigeeLlm({
+            model: geminiModelString,
+            proxyUrl: badProxyUrl,
+          });
+        } catch (err: unknown) {
+          expect(err).toBeInstanceOf(InputValidationError);
+          expect((err as Error).message).not.toContain(secretPass);
+        }
+      }
     });
   });
 

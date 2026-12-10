@@ -54,10 +54,11 @@ Every sample in this category calls a live model. Set `GEMINI_API_KEY`; a
 
 `samples/tools/retrieval` has one optional half. Set `ADK_SAMPLE_DOCS_DIR` to a
 directory of documents to add a `FilesRetrieval` tool over it, which needs the
-optional peer dependencies and a configured LlamaIndex embedding model:
+optional peer dependencies (including `@llamaindex/google` when using the
+default embedding model):
 
 ```bash
-npm install llamaindex @llamaindex/readers
+npm install llamaindex @llamaindex/readers @llamaindex/google
 export ADK_SAMPLE_DOCS_DIR=./my-docs
 ```
 
@@ -65,16 +66,16 @@ Left unset, the sample runs on the corpus written into the file.
 
 ## Samples
 
-| Sample                                                                   | Shows                                                                                        | Key | Extra                                      |
-| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | --- | ------------------------------------------ |
-| `retrieval`                                                              | `LlamaIndexRetrieval` over a hand-written retriever, plus an optional `FilesRetrieval`       | ✅  | `llamaindex` for the `FilesRetrieval` half |
-| [`openapi_tool`](openapi_tool/README.md)                                 | An OpenAPI spec as a set of tools, one tool selected by name, and an authenticated call      | ✅  |                                            |
-| [`application_integration_tool`](application_integration_tool/README.md) | An Application Integration trigger or an Integration Connectors connection as a set of tools | ✅  | A Google Cloud project and credentials     |
-| `google_api_tool`                                                        | Google Discovery spec converted to OpenAPI, tool filtering, and OpenID Connect auth          | —   |                                            |
-| [`apihub_tool`](apihub_tool/README.md)                                   | An API Hub spec as a set of tools, from a local stand-in or a real API Hub resource          | ✅  |                                            |
-| [`mcp_tool`](mcp_tool/README.md)                                         | `MCPToolset` over stdio or SSE, `LoadMcpResourceTool`, and `genaiSchemaToJsonSchema`         | ✅  | `@modelcontextprotocol/sdk`                |
-| [`computer_use`](computer_use/README.md)                                 | `ComputerUseToolset` over an in-memory `BaseComputer` that needs no browser                  | ✅  |                                            |
-| `agent.ts`                                                               | `FunctionTool`, `AgentTool`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, `EXIT_LOOP`    | —   | `npx tsx samples/tools/agent.ts`           |
+| Sample                                                                   | Shows                                                                                                                                                                                                                                                        | Key | Extra                                      |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --- | ------------------------------------------ |
+| `retrieval`                                                              | `LlamaIndexRetrieval` over a hand-written retriever, plus an optional `FilesRetrieval`                                                                                                                                                                       | ✅  | `llamaindex` for the `FilesRetrieval` half |
+| [`openapi_tool`](openapi_tool/README.md)                                 | An OpenAPI spec as a set of tools, one tool selected by name, and an authenticated call                                                                                                                                                                      | ✅  |                                            |
+| [`application_integration_tool`](application_integration_tool/README.md) | An Application Integration trigger or an Integration Connectors connection as a set of tools                                                                                                                                                                 | ✅  | A Google Cloud project and credentials     |
+| `google_api_tool`                                                        | Google Discovery spec converted to OpenAPI, tool filtering, and OpenID Connect auth                                                                                                                                                                          | —   |                                            |
+| [`apihub_tool`](apihub_tool/README.md)                                   | An API Hub spec as a set of tools, from a local stand-in or a real API Hub resource                                                                                                                                                                          | ✅  |                                            |
+| [`mcp_tool`](mcp_tool/README.md)                                         | `McpToolset` over stdio or SSE, `LoadMcpResourceTool`, and `genaiSchemaToJsonSchema`                                                                                                                                                                         | ✅  | `@modelcontextprotocol/sdk`                |
+| [`computer_use`](computer_use/README.md)                                 | `ComputerUseToolset` over an in-memory `BaseComputer` that needs no browser                                                                                                                                                                                  | ✅  |                                            |
+| `agent.ts`                                                               | `FunctionTool`, `AuthenticatedFunctionTool`, `BaseAuthenticatedTool`, `GoogleTool`, `BaseGoogleCredentialsConfig`, `BaseToolset`, `SetModelResponseTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `GOOGLE_MAPS_GROUNDING`, `CrewaiTool`, `LangchainTool`, `ToolboxToolset`, `EXIT_LOOP` | —   | `npx tsx samples/tools/agent.ts`           |
 
 ## Worth knowing
 
@@ -100,10 +101,12 @@ Left unset, the sample runs on the corpus written into the file.
   tool it generates.** The pair is a toolset-wide override, so a specification
   describing several operations authenticates all of them the same way. Give
   each service its own toolset when they need different credentials.
-- **A failing HTTP call returns a result, not an exception.** `RestApiTool`
-  answers a non-2xx response with `{error: "Tool ... execution failed. ..."}`,
-  so the model reads the failure. An agent that is not told what to do with it
-  may report the error text as though it were the answer.
+- **An HTTP error response returns a result, not an exception.** `RestApiTool`
+  answers a response with status `>= 400` with
+  `{error: "Tool ... execution failed. ..."}` (while `fetch` transport
+  failures still reject), so the model reads the failure. An agent that is not
+  told what to do with it may report the error text as though it were the
+  answer.
 - **The type hints reaching the model are Python tokens in a TypeScript SDK.**
   `int`, `str` and `Dict[str, Any]` appear inside the generated description,
   and adk-python emits the same tokens for the same operation. Matching them is
@@ -121,7 +124,7 @@ Left unset, the sample runs on the corpus written into the file.
 
 ## See also
 
-- [Tools](../../docs/guides/tools/index.md) - `BaseTool`, `FunctionTool`, `LongRunningFunctionTool`, `AgentTool`, `ToolContext`, `CrewaiTool`, `LangchainTool`, and `ToolboxToolset`.
+- [Tools](../../docs/guides/tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `SetModelResponseTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `CrewaiTool`, `LangchainTool`, and `ToolboxToolset`.
 - [BaseRetrievalTool](../../docs/guides/tools/retrieval/base_retrieval_tool/index.md) - The abstract base, and how client-side retrieval differs from `VertexRagRetrievalTool`.
 - [LlamaIndexRetrieval](../../docs/guides/tools/retrieval/llama_index_retrieval/index.md) - Answers from any object with a `retrieve` method.
 - [FilesRetrieval](../../docs/guides/tools/retrieval/files_retrieval/index.md) - Builds the retriever from a directory of documents.
@@ -130,5 +133,5 @@ Left unset, the sample runs on the corpus written into the file.
 - [Application Integration tool](../../docs/guides/tools/application_integration_tool/index.md) - Tools for an Application Integration trigger or an Integration Connectors connection.
 - [Google API tool](../../docs/guides/tools/google_api_tool/index.md) - Converting a Google Discovery spec into tools and configuring OpenID Connect credentials.
 - [Google API tool sample](google_api_tool/README.md) - Running Discovery conversion, tool filtering, and OpenID Connect configuration offline.
-- [MCP tool](../../docs/guides/tools/mcp_tool/index.md) - Connecting `MCPToolset` over stdio, Streamable HTTP, or SSE, reading MCP resources, and converting ADK tool schemas.
+- [MCP tool](../../docs/guides/tools/mcp_tool/index.md) - Connecting `McpToolset` over stdio, Streamable HTTP, or SSE, reading MCP resources, and converting ADK tool schemas.
 - [Graph workflow samples](../workflows/README.md) - The other sample category, one directory per section of the graph documentation.

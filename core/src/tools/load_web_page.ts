@@ -6,12 +6,15 @@
 
 import {z} from 'zod';
 
+import {isCloudMetadataHostname} from '../utils/resource_name_validation.js';
 import {
   isHttpUrl,
+  isInternalDomainHostname,
   isLocalhostHostname,
   isNonGlobalAddress,
   normalizeHost,
   resolveHostAddresses,
+  stripTrailingDots,
 } from '../utils/ssrf_guard.js';
 import {FunctionTool} from './function_tool.js';
 
@@ -41,7 +44,12 @@ function assertUrlAllowed(url: string): URL {
   if (!isHttpUrl(parsed)) {
     throw new Error(`Unsupported url scheme: ${url}`);
   }
-  if (isLocalhostHostname(parsed.hostname)) {
+  const normalizedHost = stripTrailingDots(parsed.hostname.toLowerCase());
+  if (
+    isLocalhostHostname(normalizedHost) ||
+    isCloudMetadataHostname(normalizedHost) ||
+    isInternalDomainHostname(normalizedHost)
+  ) {
     throw new Error(`Blocked host: ${parsed.hostname}`);
   }
   return parsed;
@@ -89,11 +97,12 @@ function htmlToText(html: string): string {
  * Fetches the content at `url` and returns its extracted, readable text.
  *
  * Hardened against SSRF: only `http`/`https` URLs are fetched, the host is
- * resolved and rejected up front if it is `localhost`-style or resolves to a
- * private / loopback / link-local / shared / reserved / multicast address, and
- * redirects are never followed. Never throws for expected failures (bad scheme,
- * blocked host, non-200, timeout, network error); returns
- * `Failed to fetch url: <url>` instead.
+ * resolved and rejected up front if it is `localhost`-style, a cloud metadata
+ * hostname, ends in `.local` or `.internal`, or resolves to a private /
+ * loopback / link-local / shared / reserved / multicast address, and redirects
+ * are never followed. Never throws for expected failures (bad scheme, blocked
+ * host, non-200, timeout, network error); returns `Failed to fetch url: <url>`
+ * instead.
  *
  * Known limitation: global `fetch` performs its own DNS resolution at connect
  * time, so a residual time-of-check/time-of-use (DNS-rebinding) window exists

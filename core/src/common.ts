@@ -6,7 +6,11 @@
 
 export {ActiveStreamingTool} from './agents/active_streaming_tool.js';
 export type {ActiveStreamingToolParams} from './agents/active_streaming_tool.js';
-export {BaseAgent, isBaseAgent} from './agents/base_agent.js';
+export {
+  BaseAgent,
+  isBaseAgent,
+  validateAgentName,
+} from './agents/base_agent.js';
 export type {
   AfterAgentCallback,
   BaseAgentConfig,
@@ -14,6 +18,14 @@ export type {
   SingleAgentCallback,
 } from './agents/base_agent.js';
 export {Context} from './agents/context.js';
+export {
+  createContextCacheConfig,
+  formatCacheTtlString,
+} from './agents/context_cache_config.js';
+export type {
+  ContextCacheConfig,
+  ResolvedContextCacheConfig,
+} from './agents/context_cache_config.js';
 export {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
@@ -28,11 +40,14 @@ export {injectSessionState} from './agents/instructions.js';
 export {
   InvocationContext,
   LlmCallsLimitExceededError,
+  createBaseAgentState,
   isLlmCallsLimitExceededError,
   requireAgent,
 } from './agents/invocation_context.js';
 export type {
+  BaseAgentState,
   InvocationContextParams,
+  RealtimeCacheEntry,
   WorkflowInstructionScope,
 } from './agents/invocation_context.js';
 export {
@@ -55,8 +70,16 @@ export type {
   LangGraphSystemMessage,
 } from './agents/langgraph_agent.js';
 export {LiveRequestQueue} from './agents/live_request_queue.js';
-export type {LiveRequest} from './agents/live_request_queue.js';
-export {LlmAgent as Agent, LlmAgent, isLlmAgent} from './agents/llm_agent.js';
+export type {
+  LiveRequest,
+  LiveRequestQueueOptions,
+} from './agents/live_request_queue.js';
+export {
+  LlmAgent as Agent,
+  LlmAgent,
+  isLlmAgent,
+  validateGenerateContentConfig,
+} from './agents/llm_agent.js';
 export type {
   AfterModelCallback,
   AfterToolCallback,
@@ -71,10 +94,17 @@ export type {
   SingleBeforeToolCallback,
   ToolUnion,
 } from './agents/llm_agent.js';
-export {LoopAgent, isLoopAgent} from './agents/loop_agent.js';
-export type {LoopAgentConfig} from './agents/loop_agent.js';
+export {
+  LoopAgent,
+  createLoopAgentState,
+  isLoopAgent,
+} from './agents/loop_agent.js';
+export type {LoopAgentConfig, LoopAgentState} from './agents/loop_agent.js';
 export {ParallelAgent, isParallelAgent} from './agents/parallel_agent.js';
-export {AgentTransferLlmRequestProcessor} from './agents/processors/agent_transfer_llm_request_processor.js';
+export {
+  AgentTransferLlmRequestProcessor,
+  isAgentTransferLlmRequestProcessor,
+} from './agents/processors/agent_transfer_llm_request_processor.js';
 export {
   BaseLlmRequestProcessor,
   BaseLlmResponseProcessor,
@@ -84,6 +114,11 @@ export {
   CONTENT_REQUEST_PROCESSOR,
   ContentRequestProcessor,
 } from './agents/processors/content_request_processor.js';
+export {
+  CONTEXT_CACHE_REQUEST_PROCESSOR,
+  ContextCacheRequestProcessor,
+  isContextCacheRequestProcessor,
+} from './agents/processors/context_cache_request_processor.js';
 export {ContextCompactorRequestProcessor} from './agents/processors/context_compactor_request_processor.js';
 export {
   INTERACTIONS_REQUEST_PROCESSOR,
@@ -94,7 +129,12 @@ export {RoutedAgent, isRoutedAgent} from './agents/routed_agent.js';
 export type {AgentRouter, RoutedAgentConfig} from './agents/routed_agent.js';
 export {StreamingMode, createRunConfig} from './agents/run_config.js';
 export type {RunConfig} from './agents/run_config.js';
-export {SequentialAgent, isSequentialAgent} from './agents/sequential_agent.js';
+export {
+  SequentialAgent,
+  createSequentialAgentState,
+  isSequentialAgent,
+} from './agents/sequential_agent.js';
+export type {SequentialAgentState} from './agents/sequential_agent.js';
 export type {TranscriptionEntry} from './agents/transcription_entry.js';
 export {
   getPendingUserInputRequests,
@@ -105,6 +145,17 @@ export type {
   UserInputKind,
   UserInputRequest,
 } from './agents/user_input_request.js';
+export {
+  BaseEventsSummarizer,
+  isBaseEventsSummarizer,
+} from './apps/base_events_summarizer.js';
+export {createEventsCompactionConfig} from './apps/events_compaction_config.js';
+export type {EventsCompactionConfig} from './apps/events_compaction_config.js';
+export {
+  LlmEventSummarizer,
+  isLlmEventSummarizer,
+} from './apps/llm_event_summarizer.js';
+export type {LlmEventSummarizerOptions} from './apps/llm_event_summarizer.js';
 export {createResumabilityConfig} from './apps/resumability_config.js';
 export type {ResumabilityConfig} from './apps/resumability_config.js';
 export type {
@@ -139,10 +190,16 @@ export {
   AuthSchemeType,
   OAuthGrantType,
   getOAuthGrantTypeFromFlow,
+  isOpenIdConnectWithConfig,
 } from './auth/auth_schemes.js';
-export type {AuthScheme, OpenIdConnectWithConfig} from './auth/auth_schemes.js';
+export type {
+  AuthScheme,
+  ExtendedOAuth2,
+  OpenIdConnectWithConfig,
+} from './auth/auth_schemes.js';
 export type {AuthConfig} from './auth/auth_tool.js';
 export type {BaseAuthProvider} from './auth/base_auth_provider.js';
+export {CredentialManager} from './auth/credential_manager.js';
 export type {BaseCredentialService} from './auth/credential_service/base_credential_service.js';
 export {InMemoryCredentialService} from './auth/credential_service/in_memory_credential_service.js';
 export {SessionStateCredentialService} from './auth/credential_service/session_state_credential_service.js';
@@ -151,10 +208,86 @@ export type {
   BaseCredentialExchanger,
   ExchangeResult,
 } from './auth/exchanger/base_credential_exchanger.js';
+export {CredentialExchangerRegistry} from './auth/exchanger/credential_exchanger_registry.js';
 export {OAuth2CredentialExchanger} from './auth/oauth2/oauth2_credential_exchanger.js';
+export {OAuth2CredentialRefresher} from './auth/oauth2/oauth2_credential_refresher.js';
 export {OAuth2DiscoveryManager} from './auth/oauth2/oauth2_discovery.js';
+export type {
+  AuthorizationServerMetadata,
+  ProtectedResourceMetadata,
+} from './auth/oauth2/oauth2_discovery.js';
+export {CredentialRefresherError} from './auth/refresher/base_credential_refresher.js';
 export type {BaseCredentialRefresher} from './auth/refresher/base_credential_refresher.js';
 export {CredentialRefresherRegistry} from './auth/refresher/credential_refresher_registry.js';
+export {
+  BaseClassifier,
+  isBaseClassifier,
+} from './classifiers/base_classifier.js';
+export type {
+  BaseClassifierConfig,
+  BaseClassifierParams,
+} from './classifiers/base_classifier.js';
+export {
+  ClassifierNode,
+  isClassifierNode,
+} from './classifiers/classifier_node.js';
+export type {ClassifierNodeConfig} from './classifiers/classifier_node.js';
+export {
+  GeminiDecisionsClassifier,
+  isGeminiDecisionsClassifier,
+} from './classifiers/gemini_decisions_classifier.js';
+export type {GeminiDecisionsClassifierConfig} from './classifiers/gemini_decisions_classifier.js';
+export {LlmClassifier, isLlmClassifier} from './classifiers/llm_classifier.js';
+export type {LlmClassifierConfig} from './classifiers/llm_classifier.js';
+export {
+  createBinary,
+  createBinaryAnswer,
+  createChoice,
+  createChoiceAnswer,
+  createClassifierResponse,
+  createRefusalAnswer,
+  createScore,
+  createScoreAnswer,
+  isAnswer,
+  isBinary,
+  isBinaryAnswer,
+  isChoice,
+  isChoiceAnswer,
+  isClassifierResponse,
+  isQuestion,
+  isRefusalAnswer,
+  isScore,
+  isScoreAnswer,
+  parseAnswerJson,
+  parseClassifierResponseJson,
+  parseQuestionJson,
+  serializeAnswer,
+  serializeClassifierResponse,
+  serializeQuestion,
+} from './classifiers/types.js';
+export type {
+  Answer,
+  Binary,
+  BinaryAnswer,
+  Choice,
+  ChoiceAnswer,
+  ClassifierInput,
+  ClassifierRequest,
+  ClassifierResponse,
+  CreateBinaryAnswerParams,
+  CreateBinaryParams,
+  CreateChoiceAnswerParams,
+  CreateChoiceParams,
+  CreateClassifierResponseParams,
+  CreateScoreAnswerParams,
+  CreateScoreParams,
+  JSONContent,
+  JsonValue,
+  Question,
+  RefusalAnswer,
+  Score,
+  ScoreAnswer,
+} from './classifiers/types.js';
 export {BaseCodeExecutor} from './code_executors/base_code_executor.js';
 export type {ExecuteCodeParams} from './code_executors/base_code_executor.js';
 export {BuiltInCodeExecutor} from './code_executors/built_in_code_executor.js';
@@ -258,6 +391,13 @@ export type {ApigeeLlmParams} from './models/apigee_llm.js';
 export {BaseLlm, isBaseLlm} from './models/base_llm.js';
 export type {BaseLlmConnection} from './models/base_llm_connection.js';
 export {
+  createCacheMetadata,
+  formatCacheMetadata,
+  isCacheExpiringSoon,
+  validateCacheMetadata,
+} from './models/cache_metadata.js';
+export type {CacheMetadata} from './models/cache_metadata.js';
+export {
   ChromeBuiltInLlm,
   ChromeModelUnavailableError,
   stripAdkIdentityPreamble,
@@ -276,12 +416,24 @@ export type {
   ChromeModelAvailability,
   ChromePromptOptions,
 } from './models/chrome_prompt_llm.js';
+export {
+  GeminiContextCacheManager,
+  isGeminiContextCacheManager,
+} from './models/gemini_context_cache_manager.js';
+export type {GeminiContextCacheManagerOptions} from './models/gemini_context_cache_manager.js';
+export {Gemma, isGemma} from './models/gemma_llm.js';
+export type {GemmaFunctionCallModel, GemmaParams} from './models/gemma_llm.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
-export {appendInstructions} from './models/llm_request.js';
+export {
+  appendInstructions,
+  // @internal: exported for @google/adk-integrations only.
+  isTransientUserContent,
+} from './models/llm_request.js';
 export type {LlmRequest} from './models/llm_request.js';
 export {createLlmResponse} from './models/llm_response.js';
 export type {LlmResponse} from './models/llm_response.js';
+export {resolveCacheConfig, useOneHourTtl} from './models/prompt_cache.js';
 export {LLMRegistry} from './models/registry.js';
 export type {BaseLlmType} from './models/registry.js';
 export {RoutedLlm} from './models/routed_llm.js';
@@ -289,6 +441,11 @@ export type {LlmRouter} from './models/routed_llm.js';
 export {BasePlanner, isBasePlanner} from './planners/base_planner.js';
 export {BuiltInPlanner, isBuiltInPlanner} from './planners/built_in_planner.js';
 export {PlanReActPlanner} from './planners/plan_re_act_planner.js';
+export {
+  toolResultClassification,
+  type ToolResultClassification,
+  type ToolResultClassifier,
+} from './plugins/_callback_helpers.js';
 export {
   GLOBAL_SCOPE_KEY,
   REFLECT_AND_RETRY_RESPONSE_TYPE,
@@ -298,7 +455,13 @@ export {
   type PerItemFailuresCounter,
   type ToolFailureResponse,
 } from './plugins/_reflect_retry_utils.js';
-export {BasePlugin, ContextCompactionTrigger} from './plugins/base_plugin.js';
+export {
+  BasePlugin,
+  ContextCompactionTrigger,
+  isBasePlugin,
+} from './plugins/base_plugin.js';
+export {ContextFilterPlugin} from './plugins/context_filter_plugin.js';
+export type {ContextFilterPluginOptions} from './plugins/context_filter_plugin.js';
 export type {
   DebugEntry,
   DebugLoggingPluginOptions,
@@ -306,7 +469,9 @@ export type {
 } from './plugins/debug_logging_plugin.js';
 export {GlobalInstructionPlugin} from './plugins/global_instruction_plugin.js';
 export {LoggingPlugin} from './plugins/logging_plugin.js';
+export type {LoggingPluginOptions} from './plugins/logging_plugin.js';
 export {PluginManager} from './plugins/plugin_manager.js';
+export type {PluginCallbackName} from './plugins/plugin_manager.js';
 export {
   ADK_HANDLE_MODEL_ERROR_TOOL_NAME,
   RESERVED_TOOL_CALL_ERROR_TYPE,
@@ -315,8 +480,13 @@ export {
 } from './plugins/reflect_retry_model_plugin.js';
 export {
   ReflectAndRetryToolPlugin,
+  type PerToolFailuresCounter,
   type ReflectAndRetryToolPluginOptions,
+  type ToolReflectionContext,
+  type ToolReflectionGuidanceProvider,
 } from './plugins/reflect_retry_tool_plugin.js';
+export {SaveFilesAsArtifactsPlugin} from './plugins/save_files_as_artifacts_plugin.js';
+export type {SaveFilesAsArtifactsPluginOptions} from './plugins/save_files_as_artifacts_plugin.js';
 export {
   InMemoryPolicyEngine,
   PolicyOutcome,
@@ -353,8 +523,22 @@ export type {
   ListSessionsResponse,
 } from './sessions/base_session_service.js';
 export {InMemorySessionService} from './sessions/in_memory_session_service.js';
+export {
+  INTERNAL_STATE_PREFIX,
+  assertCallerAllowedStateKeys,
+  internalStateKey,
+  isCallerAllowedStateKey,
+  isInternalStateKey,
+  publicState,
+  tempInternalStateKey,
+  withoutInternalState,
+} from './sessions/internal_state.js';
 export {createSession} from './sessions/session.js';
 export type {CompositeSessionKey, Session} from './sessions/session.js';
+export {
+  StaleSessionError,
+  isStaleSessionError,
+} from './sessions/stale_session_error.js';
 export {State, StateSchemaError, isStateSchemaError} from './sessions/state.js';
 export type {
   ContentCapturingMode,
@@ -363,6 +547,22 @@ export type {
 } from './telemetry/api/instrumentation.js';
 export {AgentTool, isAgentTool} from './tools/agent_tool.js';
 export type {AgentToolConfig} from './tools/agent_tool.js';
+export {
+  AuthenticatedFunctionTool,
+  isAuthenticatedFunctionTool,
+} from './tools/authenticated_function_tool.js';
+export type {
+  AuthenticatedFunctionToolOptions,
+  AuthenticatedToolExecuteFunction,
+} from './tools/authenticated_function_tool.js';
+export {
+  BaseAuthenticatedTool,
+  isBaseAuthenticatedTool,
+} from './tools/base_authenticated_tool.js';
+export type {
+  BaseAuthenticatedToolParams,
+  RunAsyncAuthenticatedToolRequest,
+} from './tools/base_authenticated_tool.js';
 export {BaseTool, isBaseTool} from './tools/base_tool.js';
 export type {
   BaseToolParams,
@@ -370,7 +570,7 @@ export type {
   ToolProcessLlmRequest,
 } from './tools/base_tool.js';
 export {BaseToolset, isBaseToolset} from './tools/base_toolset.js';
-export type {ToolPredicate} from './tools/base_toolset.js';
+export type {BaseToolsetOptions, ToolPredicate} from './tools/base_toolset.js';
 export {BuiltInTool} from './tools/built_in_tool.js';
 export {
   BaseComputer,
@@ -404,7 +604,7 @@ export {
   ENTERPRISE_WEB_SEARCH,
   EnterpriseWebSearchTool,
 } from './tools/enterprise_web_search_tool.js';
-export {ExampleTool} from './tools/example_tool.js';
+export {ExampleTool, isExampleTool} from './tools/example_tool.js';
 export {EXIT_LOOP, ExitLoopTool} from './tools/exit_loop_tool.js';
 export {
   FINISH_TASK_SUCCESS_RESULT,
@@ -422,10 +622,47 @@ export type {
 } from './tools/function_tool.js';
 export {getUserChoiceTool} from './tools/get_user_choice_tool.js';
 export {
+  BaseGoogleCredentialsConfig,
+  GOOGLE_TOKEN_CACHE_KEY,
+  GoogleCredentialsManager,
+  GoogleOAuthCredentialsImpl,
+  GoogleOAuthRefreshError,
+  isBaseGoogleCredentialsConfig,
+  isGoogleAuthClient,
+  isGoogleCredentialsManager,
+  isGoogleOAuthCredentialsImpl,
+  isGoogleOAuthRefreshError,
+} from './tools/google_credentials.js';
+export type {
+  BaseGoogleCredentialsConfigOptions,
+  GoogleAuthClient,
+  GoogleCredentials,
+  GoogleOAuthCredentials,
+  GoogleOAuthCredentialsOptions,
+} from './tools/google_credentials.js';
+export {
   GOOGLE_MAPS_GROUNDING,
   GoogleMapsGroundingTool,
 } from './tools/google_maps_grounding_tool.js';
-export {GOOGLE_SEARCH, GoogleSearchTool} from './tools/google_search_tool.js';
+export {
+  GoogleSearchAgentTool,
+  createGoogleSearchAgent,
+  isGoogleSearchAgentTool,
+} from './tools/google_search_agent_tool.js';
+export type {GoogleSearchAgentToolConfig} from './tools/google_search_agent_tool.js';
+export {
+  GOOGLE_SEARCH,
+  GoogleSearchTool,
+  isGoogleSearchTool,
+} from './tools/google_search_tool.js';
+export type {GoogleSearchToolParams} from './tools/google_search_tool.js';
+export {GoogleTool, isGoogleTool} from './tools/google_tool.js';
+export type {
+  GoogleToolExecuteFunction,
+  GoogleToolExecuteInput,
+  GoogleToolOptions,
+  RunAsyncWithCredentialRequest,
+} from './tools/google_tool.js';
 export {
   LOAD_ARTIFACTS,
   LoadArtifactsTool,
@@ -447,6 +684,11 @@ export type {
   LlamaIndexRetriever,
 } from './tools/retrieval/llama_index_retrieval.js';
 export {
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+  isSetModelResponseTool,
+} from './tools/set_model_response_tool.js';
+export {
   IntentMismatchError,
   ToolConfirmation,
   isIntentMismatchError,
@@ -454,8 +696,12 @@ export {
 export type {IntentMismatchReason} from './tools/tool_confirmation.js';
 export {CallbackContext, ToolContext} from './tools/tool_context.js';
 export {URL_CONTEXT, UrlContextTool} from './tools/url_context_tool.js';
-export {VertexAiSearchTool} from './tools/vertex_ai_search_tool.js';
+export {
+  VertexAiSearchTool,
+  isVertexAiSearchTool,
+} from './tools/vertex_ai_search_tool.js';
 export type {
+  BaseVertexAiSearchToolParams,
   DataStoreParams,
   SearchEngineParams,
   VertexAISearchConfig,
@@ -480,13 +726,26 @@ export type {
   WebMCPToolAnnotations,
 } from './tools/webmcp/webmcp_types.js';
 export {AsyncQueue} from './utils/async_queue.js';
+export {
+  CachePerformanceAnalyzer,
+  isCachePerformanceAnalyzer,
+} from './utils/cache_performance_analyzer.js';
+export type {
+  ActiveCachePerformanceAnalysis,
+  AnalyzeAgentCachePerformanceParams,
+  CachePerformanceAnalysis,
+  CachePerformanceAnalyzerOptions,
+  NoCacheDataPerformanceAnalysis,
+} from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
+export {Aclosing, isAclosing} from './utils/context_utils.js';
 export {toGeminiSchema} from './utils/gemini_schema_util.js';
 export type {MCPToolSchema} from './utils/gemini_schema_util.js';
 export {genaiSchemaToJsonSchema} from './utils/genai_schema_to_json.js';
 export {newId, resetIdProvider, setIdProvider} from './utils/id_provider.js';
 export type {IdProvider} from './utils/id_provider.js';
+export {JsonPathTracker} from './utils/json_path_tracker.js';
 export {
   LogLevel,
   getLogger,
@@ -502,6 +761,27 @@ export {
   isGemini3xFlashLive,
   isGemini3xLive,
 } from './utils/model_name.js';
+export {
+  SAFE_ARTIFACT_SEGMENT_RE,
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  assertSafeUrlSegment,
+  buildGcpResourceName,
+  buildGcsArtifactKey,
+  parseReasoningEngineResourceName,
+  parseSandboxResourceName,
+  validateGcpResourcePath,
+  validatePathSegment,
+} from './utils/resource_name_validation.js';
+export type {
+  AssertSafeGcpResourceIdOptions,
+  AssertSafeUrlSegmentOptions,
+  BuildGcsArtifactKeyParams,
+  ReasoningEngineResourceName,
+  SandboxResourceName,
+  ValidateGcpResourcePathOptions,
+} from './utils/resource_name_validation.js';
 export {toJsonSchema} from './utils/schema.js';
 export type {SchemaLike} from './utils/schema.js';
 export {
@@ -524,7 +804,11 @@ export {SearchSkillsTool} from './tools/skill/search_skills_tool.js';
 export * from './artifacts/base_artifact_service.js';
 export * from './features/feature_registry.js';
 export * from './memory/base_memory_service.js';
-export * from './sessions/base_session_service.js';
+export {
+  mergeStates,
+  trimTempDeltaState,
+  trimTempState,
+} from './sessions/base_session_service.js';
 export * from './tools/base_tool.js';
 
 // Workflow (parity port of google/adk-python `google/adk/workflow`). Named
@@ -549,6 +833,7 @@ export {
   START,
   ToolNode,
   Workflow,
+  WorkflowDataError,
   WorkflowNode,
   asRunnableRoot,
   commonPrefixOf,
@@ -564,6 +849,7 @@ export {
   isRequestInput,
   isRunnableRoot,
   isWorkflow,
+  isWorkflowDataError,
   node,
   normalizeRetryExceptions,
   prepareRetryConfig,
@@ -602,22 +888,23 @@ export type {
 
 export {App, isApp, validateAppName} from './apps/app.js';
 export type {AppOptions} from './apps/app.js';
-export * from './artifacts/base_artifact_service.js';
-export * from './features/feature_registry.js';
-export * from './memory/base_memory_service.js';
-export * from './sessions/base_session_service.js';
-export * from './tools/base_tool.js';
 
 export {RUNNER_CLEANUP_TIMEOUT_MS, closeRunners} from './cli/utils/cleanup.js';
 export {
   convertSessionToEvalFormat,
-  createEmptyState,
+  convertSessionToEvalInvocations,
 } from './cli/utils/evals.js';
 export type {
+  EvalCase,
+  EvalIntermediateData,
+  EvalInvocation,
+  EvalSessionInput,
+  EvalSet,
   EvaluationItem,
   IntermediateAgentResponseItem,
   ToolUseItem,
 } from './cli/utils/evals.js';
+export {createEmptyState} from './cli/utils/state.js';
 export {
   buildFunctionDeclarationForLangchain,
   buildFunctionDeclarationForParamsForCrewai,

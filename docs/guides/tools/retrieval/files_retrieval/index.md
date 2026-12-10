@@ -47,38 +47,47 @@ export const rootAgent = new LlmAgent({
 
 `create` is asynchronous where adk-python's constructor is not, because reading
 the directory and building the index are both asynchronous in LlamaIndexTS. It
-also needs two optional peer dependencies, which is the subject of
+also needs optional peer dependencies, which is the subject of
 [Limitations](#limitations).
 
 ## How it works
 
-`create` loads the directory with `SimpleDirectoryReader`, indexes the documents
-with `VectorStoreIndex.fromDocuments`, and passes `index.asRetriever()` to the
-`LlamaIndexRetrieval` constructor. Both packages are loaded through dynamic
-imports behind non-literal specifiers, which is what keeps them optional: a
-project that never calls `create` neither installs them nor compiles against
-them. The load reports progress through the ADK logger at info level, where
-adk-python prints to standard output.
+`create` loads the directory with `SimpleDirectoryReader`, resolves
+`embeddingModel` (preserving a pre-configured `Settings.embedModel` if set, or
+otherwise defaulting to `GeminiEmbedding` with `'gemini-embedding-2-preview'`
+and `embedBatchSize = 1` from `@llamaindex/google`), indexes
+the documents with `VectorStoreIndex.fromDocuments` and builds the retriever
+with `index.asRetriever()` inside `Settings.withEmbedModel` (when available),
+and wraps the retriever so query-time retrieval uses the same embedding model
+without mutating global `Settings`. All optional packages are loaded through
+dynamic imports behind non-literal specifiers, so a project that never calls
+`create` neither installs them nor compiles against them. The load reports
+progress through the ADK logger at info level.
 
 Answering a query is entirely inherited. See
 [LlamaIndexRetrieval](../llama_index_retrieval/index.md#how-it-works).
 
 ## Configuration options
 
-| Option        | Type                  | Default                    | Description                                |
-| :------------ | :-------------------- | :------------------------- | :----------------------------------------- |
-| `name`        | `string`              | required                   | The function name the model calls.         |
-| `description` | `string`              | required                   | What the corpus contains, for the model.   |
-| `inputDir`    | `string`              | required                   | The directory whose files are indexed.     |
-| `retriever`   | `LlamaIndexRetriever` | required, constructor only | A retriever already built over `inputDir`. |
+| Option           | Type                       | Default                                                              | Description                                                                                                                                                                                                            |
+| :--------------- | :------------------------- | :------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`           | `string`                   | required                                                             | The function name the model calls.                                                                                                                                                                                     |
+| `description`    | `string`                   | required                                                             | What the corpus contains, for the model.                                                                                                                                                                               |
+| `inputDir`       | `string`                   | required                                                             | The directory whose files are indexed.                                                                                                                                                                                 |
+| `embeddingModel` | `LlamaIndexEmbeddingModel` | `Settings.embedModel` or `'gemini-embedding-2-preview'`, create only | Optional LlamaIndexTS `BaseEmbedding` instance (such as `GeminiEmbedding` or `OpenAIEmbedding`). Preserves `Settings.embedModel` if already set, otherwise defaults to `@llamaindex/google` with `embedBatchSize = 1`. |
+| `retriever`      | `LlamaIndexRetriever`      | required, constructor only                                           | A retriever already built over `inputDir`.                                                                                                                                                                             |
 
-`create` takes the first three and builds the fourth. The constructor takes all
-four, which is the path for a caller who built the index some other way — a
-persisted vector store, a different reader, a retriever with tuned `topK` — and
-still wants the tool to record which directory it came from. `inputDir` is
-exposed as a readonly field and is otherwise inert after construction: nothing
-re-reads the directory, so a file added afterwards is invisible until you build
-a new tool.
+`create` takes `name`, `description`, `inputDir`, and optional `embeddingModel`,
+and builds the retriever. Pass a real LlamaIndexTS `BaseEmbedding` instance
+(such as `GeminiEmbedding` or `OpenAIEmbedding`) for `embeddingModel`, because
+LlamaIndexTS invokes additional `BaseEmbedding` methods beyond
+`getTextEmbedding` during indexing and retrieval. The constructor takes a
+prebuilt `retriever` instead of `embeddingModel`, which is the path for a
+caller who built the index some other way — a persisted vector store, a
+different reader, a retriever with tuned `topK` — and still wants the tool to
+record which directory it came from. `inputDir` is exposed as a readonly field
+and is otherwise inert after construction: nothing re-reads the directory, so a
+file added afterwards is invisible until you build a new tool.
 
 The two shapes have separate types, `FilesRetrievalParams` for `create` and
 `FilesRetrievalConstructorParams` for the constructor, so passing the wrong one
@@ -118,12 +127,17 @@ export const rootAgent = new LlmAgent({
 ## Limitations
 
 `FilesRetrieval.create` needs `llamaindex` and `@llamaindex/readers`, neither of
-which is a dependency of `@google/adk`. Both are loaded through dynamic imports,
-so a missing one surfaces at the `create` call rather than at import time, and
-the error names the package to install. Nothing in the type signatures reveals
-the requirement, which is why it is worth stating before a reader ships a build
-that fails on first use. `create` also depends on a configured LlamaIndex
-embedding model; `VectorStoreIndex.fromDocuments` fails without one.
+which is a dependency of `@google/adk`. When `embeddingModel` is omitted and no
+`Settings.embedModel` is already configured, it also dynamically imports
+`@llamaindex/google` to construct `GeminiEmbedding` with
+`'gemini-embedding-2-preview'`. Because these packages are loaded through
+dynamic imports, a missing one surfaces at the `create` call rather than at
+import time, and the error names the package to install (or notes that you can
+pass a custom `embeddingModel`).
+
+When `embeddingModel` is omitted and `Settings.embedModel` is already
+configured globally, `create` preserves that configured model without loading
+`@llamaindex/google`.
 
 `FilesRetrieval` indexes once, at `create`. There is no refresh, no
 invalidation, and no incremental update, so a file added afterwards is invisible

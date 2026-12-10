@@ -10,6 +10,7 @@ import {
   Modality,
   ProactivityConfig,
   RealtimeInputConfig,
+  SessionResumptionConfig,
   SpeechConfig,
 } from '@google/genai';
 
@@ -51,6 +52,8 @@ export interface RunConfig {
 
   /**
    * Whether or not to save the input blobs as artifacts.
+   *
+   * @deprecated Use {@link SaveFilesAsArtifactsPlugin} instead.
    */
   saveInputBlobsAsArtifacts?: boolean;
 
@@ -74,14 +77,19 @@ export interface RunConfig {
   streamingMode?: StreamingMode;
 
   /**
-   * Output audio transcription config.
+   * Output audio transcription config. {@link createRunConfig} defaults this to
+   * a fresh `{}` object when audio output is enabled (`supportCfc` is not
+   * `true` and `responseModalities` is unset, empty, or includes
+   * `Modality.AUDIO`); pass `undefined` explicitly to disable it.
    */
-  outputAudioTranscription?: AudioTranscriptionConfig;
+  outputAudioTranscription?: AudioTranscriptionConfig | undefined;
 
   /**
    * Input transcription for live agents with audio input from user.
+   * {@link createRunConfig} defaults this to a fresh `{}` object; pass
+   * `undefined` explicitly to disable it.
    */
-  inputAudioTranscription?: AudioTranscriptionConfig;
+  inputAudioTranscription?: AudioTranscriptionConfig | undefined;
 
   /**
    * If enabled, the model will detect emotions and adapt its responses
@@ -105,6 +113,17 @@ export interface RunConfig {
    * `triggerTokens`, the server compresses older history to `targetTokens`.
    */
   contextWindowCompression?: ContextWindowCompressionConfig;
+
+  /**
+   * Session resumption configuration for live agents.
+   */
+  sessionResumption?: SessionResumptionConfig;
+
+  /**
+   * If true, a live session saves the audio of each turn to the artifact
+   * service and yields an event that references each saved file.
+   */
+  saveLiveBlob?: boolean;
 
   /**
    * A limit on the total number of llm calls for a given run.
@@ -183,6 +202,71 @@ export interface RunConfig {
   remoteDelivered?: boolean;
 }
 
+const defaultOutputAudioTranscriptionConfigs =
+  new WeakSet<AudioTranscriptionConfig>();
+
+function createDefaultOutputAudioTranscription(): AudioTranscriptionConfig {
+  const config: AudioTranscriptionConfig = {};
+  defaultOutputAudioTranscriptionConfigs.add(config);
+  return config;
+}
+
+/**
+ * Returns whether `config` is an unmodified default `outputAudioTranscription`
+ * object created by {@link createRunConfig}.
+ */
+export function isDefaultOutputAudioTranscription(
+  config: AudioTranscriptionConfig | undefined,
+): boolean {
+  return (
+    config != null &&
+    defaultOutputAudioTranscriptionConfigs.has(config) &&
+    Object.keys(config).length === 0
+  );
+}
+
+/**
+ * Returns whether the live run config requests or defaults to audio output.
+ * `supportCfc` forces `[Modality.TEXT]`, and a non-empty `responseModalities`
+ * without `Modality.AUDIO` requests non-audio output.
+ */
+export function hasAudioOutputModality(
+  runConfig: Pick<RunConfig, 'supportCfc' | 'responseModalities'>,
+): boolean {
+  if (runConfig.supportCfc) {
+    return false;
+  }
+  if (!runConfig.responseModalities?.length) {
+    return true;
+  }
+  return runConfig.responseModalities.includes(Modality.AUDIO);
+}
+
+/**
+ * Returns whether `runConfig.outputAudioTranscription` should be forwarded to
+ * `liveConnectConfig`, omitting unmodified defaults when audio output is off.
+ */
+export function shouldIncludeOutputAudioTranscription(
+  runConfig: Pick<
+    RunConfig,
+    'supportCfc' | 'responseModalities' | 'outputAudioTranscription'
+  >,
+  fallbackResponseModalities?: Modality[],
+): boolean {
+  const config = runConfig.outputAudioTranscription;
+  if (config == null) {
+    return false;
+  }
+  if (!isDefaultOutputAudioTranscription(config)) {
+    return true;
+  }
+  return hasAudioOutputModality({
+    supportCfc: runConfig.supportCfc,
+    responseModalities:
+      runConfig.responseModalities ?? fallbackResponseModalities,
+  });
+}
+
 /**
  * Creates a {@link RunConfig} with production-safe defaults.
  *
@@ -191,23 +275,59 @@ export interface RunConfig {
  * - `supportCfc` → `false`
  * - `enableAffectiveDialog` → `false`
  * - `streamingMode` → {@link StreamingMode.NONE}
+ * - `outputAudioTranscription` → `{}` (fresh instance per call when
+ *   `supportCfc` is not `true` and `responseModalities` is unset, empty, or
+ *   includes `Modality.AUDIO`; omitted otherwise; pass `undefined` to disable)
+ * - `inputAudioTranscription` → `{}` (fresh instance per call; pass `undefined`
+ *   to disable)
  * - `maxLlmCalls` → `500` (validated via `validateMaxLlmCalls`)
  * - `pauseOnToolCalls` → `false`
+ * - `saveLiveBlob` → `false`
  *
  * @param params - Optional partial {@link RunConfig} overriding defaults.
  * @returns A merged {@link RunConfig} object.
  * @throws {Error} When `params.maxLlmCalls` exceeds `Number.MAX_SAFE_INTEGER`.
  * @throws {Error} When `params.streamingMode` is {@link StreamingMode.BIDI}.
  */
-export function createRunConfig(params: Partial<RunConfig> = {}) {
+export function createRunConfig(params: Partial<RunConfig> = {}): RunConfig & {
+  saveInputBlobsAsArtifacts: boolean;
+  supportCfc: boolean;
+  enableAffectiveDialog: boolean;
+  streamingMode: StreamingMode;
+  pauseOnToolCalls: boolean;
+  saveLiveBlob: boolean;
+  maxLlmCalls: number;
+} {
   validateStreamingMode(params.streamingMode);
+  const allowDefaultOutputTranscription = hasAudioOutputModality(params);
+  let resolvedParams = params;
+  if (
+    !allowDefaultOutputTranscription &&
+    isDefaultOutputAudioTranscription(params.outputAudioTranscription)
+  ) {
+    const {outputAudioTranscription: _omitted, ...rest} = params;
+    resolvedParams = rest;
+  }
+  const normalizedNulls: Partial<RunConfig> = {};
+  if (Object.is(resolvedParams.outputAudioTranscription, null)) {
+    normalizedNulls.outputAudioTranscription = undefined;
+  }
+  if (Object.is(resolvedParams.inputAudioTranscription, null)) {
+    normalizedNulls.inputAudioTranscription = undefined;
+  }
   return {
     saveInputBlobsAsArtifacts: false,
     supportCfc: false,
     enableAffectiveDialog: false,
     streamingMode: StreamingMode.NONE,
+    ...(allowDefaultOutputTranscription
+      ? {outputAudioTranscription: createDefaultOutputAudioTranscription()}
+      : {}),
+    inputAudioTranscription: {},
     pauseOnToolCalls: false,
-    ...params,
+    saveLiveBlob: false,
+    ...resolvedParams,
+    ...normalizedNulls,
     maxLlmCalls: validateMaxLlmCalls(params.maxLlmCalls ?? 500),
   };
 }

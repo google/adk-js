@@ -6,27 +6,46 @@
 
 import {
   Blob,
+  type CallableTool,
+  type Content,
+  type ContentUnion,
   createPartFromText,
   FileData,
+  type FunctionDeclaration,
+  type GenerateContentConfig,
   GoogleGenAI,
   HttpOptions,
+  HttpRetryOptions,
   LiveServerMessage,
+  type Part,
   Tool,
+  type ToolListUnion,
+  type ToolUnion,
 } from '@google/genai';
 
 import {adaptComputerUseTool} from '../tools/computer_use/computer_use_toolset.js';
-import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
-import {logger} from '../utils/logger.js';
-import {GoogleLLMVariant} from '../utils/variant_utils.js';
-
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {AsyncQueue} from '../utils/async_queue.js';
+import {mergeTrackingHeaders} from '../utils/client_labels.js';
+import {isBrowser, isEnterpriseModeEnabled} from '../utils/env_aware_utils.js';
+import {formatError} from '../utils/error_utils.js';
+import {logger} from '../utils/logger.js';
+import {GCP_DOMAIN_PREFIX_PATTERN} from '../utils/resource_name_validation.js';
 import {GeminiStreamingResponseAggregator} from '../utils/streaming_utils.js';
+import {GoogleLLMVariant} from '../utils/variant_utils.js';
 import {BaseLlm} from './base_llm.js';
 import {BaseLlmConnection} from './base_llm_connection.js';
+import {
+  type CacheMetadata,
+  validateCachedContentName,
+} from './cache_metadata.js';
+import {GeminiContextCacheManager} from './gemini_context_cache_manager.js';
 import {GeminiLlmConnection} from './gemini_llm_connection.js';
 import {generateContentViaInteractions} from './interactions_utils.js';
 import {LlmRequest} from './llm_request.js';
 import {createLlmResponse, LlmResponse} from './llm_response.js';
+
+const VERTEX_PROJECT_PATTERN = `(?:${GCP_DOMAIN_PREFIX_PATTERN}:)?[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\\.[a-zA-Z0-9_-]+)*`;
 
 /**
  * The parameters for creating a Gemini instance.
@@ -63,6 +82,10 @@ export interface GeminiParams {
    * Whether to use the Interactions API for stateful conversations.
    */
   useInteractionsApi?: boolean;
+  /**
+   * Allow Gemini to retry failed responses.
+   */
+  retryOptions?: HttpRetryOptions;
 }
 
 const GEMINI_MODEL_SYMBOL = Symbol.for('google.adk.geminiModel');
@@ -92,6 +115,7 @@ export class Gemini extends BaseLlm {
   private readonly location?: string;
   private readonly headers?: Record<string, string>;
   readonly useInteractionsApi: boolean;
+  readonly retryOptions?: HttpRetryOptions;
 
   /**
    * @param params The parameters for creating a Gemini instance.
@@ -104,6 +128,7 @@ export class Gemini extends BaseLlm {
     location,
     headers,
     useInteractionsApi,
+    retryOptions,
   }: GeminiParams) {
     if (!model) {
       model = 'gemini-2.5-flash';
@@ -129,6 +154,7 @@ export class Gemini extends BaseLlm {
     this.headers = headers;
     this.vertexai = !!params.vertexai;
     this.useInteractionsApi = !!useInteractionsApi;
+    this.retryOptions = retryOptions;
   }
 
   /**
@@ -137,11 +163,17 @@ export class Gemini extends BaseLlm {
    * @returns A list of supported models.
    */
   static override readonly supportedModels: Array<string | RegExp> = [
-    /gemini-.*/,
+    /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
+    // model optimizer pattern
+    /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
     // fine-tuned vertex endpoint pattern
-    /projects\/.+\/locations\/.+\/endpoints\/.+/,
+    new RegExp(
+      `^projects/${VERTEX_PROJECT_PATTERN}/locations/[a-zA-Z0-9_-]+/endpoints/[a-zA-Z0-9_-]+$`,
+    ),
     // vertex gemini long name
-    /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
+    new RegExp(
+      `^projects/${VERTEX_PROJECT_PATTERN}/locations/[a-zA-Z0-9_-]+/publishers/google/models/gemini[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+)*(?:@[a-zA-Z0-9_-]+(?:\\.[a-zA-Z0-9_-]+)*)?$`,
+    ),
   ];
 
   private _apiClient?: GoogleGenAI;
@@ -158,9 +190,10 @@ export class Gemini extends BaseLlm {
    * @yields Each {@link LlmResponse} produced by the model. A non-streaming
    *     call yields exactly one; a streaming call yields the partial responses
    *     as they arrive, then a final aggregated response whenever the stream
-   *     carried either content or usage/grounding/citation metadata. A
-   *     metadata-only stream therefore still ends with one, holding the
-   *     metadata and no `content`; only a stream with neither ends silently.
+   *     carried either content or usage/grounding/citation/logprobs/cache
+   *     metadata. A metadata-only stream therefore still ends with one, holding
+   *     the metadata and no `content`; only a stream with neither ends
+   *     silently.
    */
   override async *generateContentAsync(
     llmRequest: LlmRequest,
@@ -174,52 +207,157 @@ export class Gemini extends BaseLlm {
     }
     this.preprocessRequest(llmRequest);
     this.maybeAppendUserContent(llmRequest);
-    logger.info(
-      `Sending out request, model: ${llmRequest.model ?? this.model}, backend: ${this.apiBackend}, stream: ${stream}`,
-    );
 
-    if (!llmRequest.config) {
-      llmRequest.config = {};
-    }
-
-    if (llmRequest.config.httpOptions) {
-      llmRequest.config.httpOptions.headers = {
-        ...llmRequest.config.httpOptions.headers,
-        ...this.trackingHeaders,
+    let requestToSend = llmRequest;
+    let cacheMetadata: CacheMetadata | undefined;
+    let cacheManager: GeminiContextCacheManager | undefined;
+    if (llmRequest.cacheConfig) {
+      // Apply explicit caching onto a shallow copy so failover wrappers such as
+      // RoutedLlm still see the unstripped model, systemInstruction, tools, and
+      // contents if this model call fails before yielding.
+      requestToSend = {
+        ...llmRequest,
+        model: llmRequest.model ?? this.model,
+        contents: [...llmRequest.contents],
+        config: llmRequest.config ? {...llmRequest.config} : undefined,
       };
+      cacheManager = new GeminiContextCacheManager({
+        genaiClient: this.apiClient,
+      });
+      cacheMetadata = await cacheManager.handleContextCaching(
+        requestToSend,
+        abortSignal,
+      );
+    } else if (requestToSend.config?.cachedContent !== undefined) {
+      validateCachedContentName(
+        requestToSend.config.cachedContent,
+        'cachedContent',
+      );
     }
 
-    if (abortSignal) {
-      llmRequest.config.abortSignal = abortSignal;
-    }
+    const createdCacheName =
+      cacheMetadata?.createdAt !== undefined &&
+      cacheMetadata.cacheName &&
+      cacheMetadata.cacheName !== llmRequest.cacheMetadata?.cacheName
+        ? cacheMetadata.cacheName
+        : undefined;
+    let cacheMetadataYielded = false;
 
-    // The SDK resumes generations that the model pauses with a continuation
-    // token, so a paused generation still arrives as one response or stream.
-    const params = {
-      model: llmRequest.model ?? this.model,
-      contents: llmRequest.contents,
-      config: llmRequest.config,
-    };
+    try {
+      if (llmRequest.cacheConfig && abortSignal?.aborted) {
+        return;
+      }
 
-    if (stream) {
-      const streamResult =
-        await this.apiClient.models.generateContentStream(params);
-      const aggregator = new GeminiStreamingResponseAggregator();
-      for await (const response of streamResult) {
-        yield* aggregator.processResponse(response);
+      logger.info(
+        `Sending out request, model: ${requestToSend.model ?? this.model}, backend: ${this.apiBackend}, stream: ${stream}`,
+      );
+
+      if (!requestToSend.config) {
+        requestToSend.config = {};
       }
-      const finalResponse = aggregator.close();
-      if (finalResponse) {
-        yield finalResponse;
+
+      if (requestToSend === llmRequest) {
+        requestToSend.config.httpOptions ??= {};
+        requestToSend.config.httpOptions.headers = mergeTrackingHeaders(
+          requestToSend.config.httpOptions.headers,
+          this.getInstanceTrackingHeaders(),
+        );
+      } else {
+        requestToSend.config.httpOptions = {
+          ...requestToSend.config.httpOptions,
+          headers: mergeTrackingHeaders(
+            requestToSend.config.httpOptions?.headers,
+            this.getInstanceTrackingHeaders(),
+          ),
+        };
       }
-    } else {
-      const response = await this.apiClient.models.generateContent(params);
-      yield createLlmResponse(response);
+
+      if (abortSignal) {
+        requestToSend.config.abortSignal = abortSignal;
+      }
+
+      try {
+        logger.debug(buildRequestLog(requestToSend));
+      } catch (error: unknown) {
+        try {
+          logger.debug(`Failed to build request log: ${formatError(error)}`);
+        } catch {
+          // Ignore debug-logging failures so model calls are not blocked.
+        }
+      }
+
+      // The SDK resumes generations that the model pauses with a continuation
+      // token, so a paused generation still arrives as one response or stream.
+      const params = {
+        model: requestToSend.model ?? this.model,
+        contents: requestToSend.contents,
+        config: requestToSend.config,
+      };
+
+      if (stream) {
+        const streamResult =
+          await this.apiClient.models.generateContentStream(params);
+        const aggregator = new GeminiStreamingResponseAggregator();
+        let receivedAnyChunk = false;
+        for await (const response of toClosableAsyncIterable(streamResult)) {
+          receivedAnyChunk = true;
+          yield* aggregator.processResponse(response);
+        }
+        const finalResponse =
+          aggregator.close() ??
+          (receivedAnyChunk && cacheMetadata && cacheManager
+            ? {partial: false}
+            : undefined);
+        if (finalResponse) {
+          if (cacheMetadata && cacheManager) {
+            cacheManager.populateCacheMetadataInResponse(
+              finalResponse,
+              cacheMetadata,
+            );
+            cacheMetadataYielded = true;
+          }
+          yield finalResponse;
+        }
+      } else {
+        const response = await this.apiClient.models.generateContent(params);
+        const llmResponse = createLlmResponse(response);
+        if (cacheMetadata && cacheManager) {
+          cacheManager.populateCacheMetadataInResponse(
+            llmResponse,
+            cacheMetadata,
+          );
+          cacheMetadataYielded = true;
+        }
+        yield llmResponse;
+      }
+    } finally {
+      if (!cacheMetadataYielded && createdCacheName && cacheManager) {
+        await cacheManager.cleanupCache(createdCacheName);
+      }
     }
   }
 
   protected getHttpOptions(): HttpOptions {
-    return {headers: {...this.trackingHeaders, ...this.headers}};
+    return {
+      headers: mergeTrackingHeaders(this.headers, this.trackingHeaders),
+      ...(this.retryOptions ? {retryOptions: this.retryOptions} : {}),
+    };
+  }
+
+  private getInstanceTrackingHeaders(): Record<string, string> {
+    const baseTrackingHeaders = this.trackingHeaders;
+    const trackingHeaderKeys = new Set(
+      Object.keys(baseTrackingHeaders).map((key) => key.toLowerCase()),
+    );
+    const mergedHeaders = mergeTrackingHeaders(
+      this.headers,
+      baseTrackingHeaders,
+    );
+    return Object.fromEntries(
+      Object.entries(mergedHeaders).filter(([key]) =>
+        trackingHeaderKeys.has(key.toLowerCase()),
+      ),
+    );
   }
 
   get apiClient(): GoogleGenAI {
@@ -354,7 +492,7 @@ export class Gemini extends BaseLlm {
     return new GeminiLlmConnection(liveSession, modelVersion, messageQueue);
   }
 
-  private preprocessRequest(llmRequest: LlmRequest): void {
+  protected preprocessRequest(llmRequest: LlmRequest): void {
     if (this.apiBackend === GoogleLLMVariant.GEMINI_API) {
       if (llmRequest.config) {
         // Using API key from Google AI Studio to call model doesn't support
@@ -365,8 +503,14 @@ export class Gemini extends BaseLlm {
         for (const content of llmRequest.contents) {
           if (!content.parts) continue;
           for (const part of content.parts) {
-            removeDisplayNameIfPresent(part.inlineData);
-            removeDisplayNameIfPresent(part.fileData);
+            if (part.inlineData) {
+              part.inlineData = {...part.inlineData};
+              removeDisplayNameIfPresent(part.inlineData);
+            }
+            if (part.fileData) {
+              part.fileData = {...part.fileData};
+              removeDisplayNameIfPresent(part.fileData);
+            }
           }
         }
       }
@@ -467,4 +611,347 @@ export function geminiInitParams({
     }
   }
   return params;
+}
+
+const CONFIG_LOG_ERROR = '<error building config log>';
+
+function isCallableTool(tool: ToolUnion): tool is CallableTool {
+  return (
+    typeof tool === 'object' &&
+    tool !== null &&
+    'tool' in tool &&
+    typeof tool.tool === 'function'
+  );
+}
+
+function sanitizeForLog(
+  value: unknown,
+  ancestors: Set<object>,
+  rethrowGetterErrors = false,
+): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'boolean' || typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (
+    typeof value === 'bigint' ||
+    typeof value === 'symbol' ||
+    typeof value === 'function'
+  ) {
+    return String(value);
+  }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+  }
+  if (value instanceof RegExp) {
+    return value.toString();
+  }
+  if (value instanceof Error) {
+    return value.message || value.name;
+  }
+  if (typeof AbortSignal !== 'undefined' && value instanceof AbortSignal) {
+    return '[AbortSignal]';
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return '[Binary]';
+  }
+  if (typeof value !== 'object') {
+    return String(value);
+  }
+  if (isCallableTool(value as ToolUnion)) {
+    return '[CallableTool]';
+  }
+  if (ancestors.has(value)) {
+    return '[Circular]';
+  }
+
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        item === undefined
+          ? null
+          : sanitizeForLog(item, ancestors, rethrowGetterErrors),
+      );
+    }
+    if (value instanceof Set) {
+      return Array.from(value, (item) =>
+        sanitizeForLog(item, ancestors, rethrowGetterErrors),
+      );
+    }
+    if (value instanceof Map) {
+      return Array.from(value.entries(), ([k, v]) => [
+        sanitizeForLog(k, ancestors, rethrowGetterErrors),
+        sanitizeForLog(v, ancestors, rethrowGetterErrors),
+      ]);
+    }
+
+    const keys = Object.keys(value);
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== null && proto !== Object.prototype && keys.length === 0) {
+      return String(value);
+    }
+
+    const sanitized: Record<string, unknown> = {};
+    for (const key of keys) {
+      let propValue: unknown;
+      try {
+        propValue = Reflect.get(value, key);
+      } catch (err: unknown) {
+        if (rethrowGetterErrors) {
+          throw err;
+        }
+        propValue = '[Unreadable]';
+      }
+      if (propValue === undefined) {
+        continue;
+      }
+      Object.defineProperty(sanitized, key, {
+        value: sanitizeForLog(propValue, ancestors, rethrowGetterErrors),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return sanitized;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function safeLogStringify(value: unknown): string {
+  try {
+    return (
+      JSON.stringify(sanitizeForLog(value, new Set<object>(), false)) ?? ''
+    );
+  } catch {
+    return String(value);
+  }
+}
+
+interface FoundFunctionDeclarations {
+  readonly declarations: FunctionDeclaration[];
+  readonly toolIndex?: number;
+}
+
+function findFunctionDeclarations(
+  tools: ToolListUnion | undefined,
+): FoundFunctionDeclarations {
+  if (!tools) {
+    return {declarations: []};
+  }
+  for (let idx = 0; idx < tools.length; idx++) {
+    const tool = tools[idx];
+    if (!tool || isCallableTool(tool)) {
+      continue;
+    }
+    if (
+      'functionDeclarations' in tool &&
+      Array.isArray(tool.functionDeclarations) &&
+      tool.functionDeclarations.length > 0
+    ) {
+      return {
+        declarations: tool.functionDeclarations,
+        toolIndex: idx,
+      };
+    }
+  }
+  return {declarations: []};
+}
+
+function buildFunctionDeclarationLog(funcDecl: FunctionDeclaration): string {
+  if (!funcDecl || typeof funcDecl !== 'object') {
+    return '';
+  }
+  try {
+    let paramStr = '{}';
+    if (funcDecl.parameters?.properties) {
+      paramStr = safeLogStringify(funcDecl.parameters.properties);
+    } else if (funcDecl.parametersJsonSchema !== undefined) {
+      paramStr = safeLogStringify(funcDecl.parametersJsonSchema);
+    }
+
+    let returnStr = '';
+    if (funcDecl.response) {
+      returnStr = `-> ${safeLogStringify(funcDecl.response)}`;
+    } else if (funcDecl.responseJsonSchema !== undefined) {
+      returnStr = `-> ${safeLogStringify(funcDecl.responseJsonSchema)}`;
+    }
+
+    return `${funcDecl.name ?? ''}: ${paramStr} ${returnStr}`;
+  } catch {
+    return '<error building function declaration log>';
+  }
+}
+
+function redactPartForLog(part: Part): Part {
+  if (!part || typeof part !== 'object' || !part.inlineData) {
+    return part;
+  }
+  const {data: _data, ...inlineDataWithoutBytes} = part.inlineData;
+  return {
+    ...part,
+    inlineData: inlineDataWithoutBytes,
+  };
+}
+
+function buildContentLog(content: Content): string {
+  if (!content || typeof content !== 'object') {
+    return safeLogStringify(content);
+  }
+  try {
+    const redactedContent: Content = Array.isArray(content.parts)
+      ? {...content, parts: content.parts.map(redactPartForLog)}
+      : content;
+    return safeLogStringify(redactedContent);
+  } catch {
+    return '<error building content log>';
+  }
+}
+
+function buildSystemInstructionLog(
+  systemInstruction: ContentUnion | undefined,
+): string {
+  if (systemInstruction === undefined || systemInstruction === null) {
+    return '';
+  }
+  if (typeof systemInstruction === 'string') {
+    return systemInstruction;
+  }
+  return safeLogStringify(systemInstruction);
+}
+
+function stripFunctionDeclarationsFromTool(tool: ToolUnion): unknown {
+  if (isCallableTool(tool)) {
+    return '[CallableTool]';
+  }
+  const {functionDeclarations: _omitted, ...rest} = tool;
+  return rest;
+}
+
+function buildConfigLog(
+  config: GenerateContentConfig | undefined,
+  functionDeclToolIndex: number | undefined,
+): string {
+  if (!config) {
+    return '{}';
+  }
+
+  try {
+    const configToLog: Record<string, unknown> = {};
+    for (const key of Object.keys(config)) {
+      if (
+        key === 'systemInstruction' ||
+        key === 'httpOptions' ||
+        key === 'abortSignal'
+      ) {
+        continue;
+      }
+
+      if (key === 'tools') {
+        const tools = config.tools;
+        if (
+          functionDeclToolIndex === undefined ||
+          !tools ||
+          tools.length === 0
+        ) {
+          continue;
+        }
+        const sanitizedTools = tools.map((tool, idx) =>
+          idx === functionDeclToolIndex
+            ? stripFunctionDeclarationsFromTool(tool)
+            : isCallableTool(tool)
+              ? '[CallableTool]'
+              : tool,
+        );
+        Object.defineProperty(configToLog, 'tools', {
+          value: sanitizedTools,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        continue;
+      }
+
+      const propValue: unknown = Reflect.get(config, key);
+      if (propValue !== undefined) {
+        Object.defineProperty(configToLog, key, {
+          value: propValue,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+
+    const sanitized = sanitizeForLog(configToLog, new Set<object>(), true);
+    return JSON.stringify(sanitized) ?? '{}';
+  } catch {
+    return CONFIG_LOG_ERROR;
+  }
+}
+
+/**
+ * Builds a sanitized debug log representation of an {@link LlmRequest}.
+ *
+ * Excludes `httpOptions`, `abortSignal`, and inline binary payloads so request
+ * credentials and raw file bytes are never written to logs.
+ */
+export function buildRequestLog(req: LlmRequest): string {
+  let config: GenerateContentConfig | undefined;
+  let configAccessFailed = false;
+  try {
+    config = req.config;
+  } catch {
+    configAccessFailed = true;
+  }
+
+  let systemInstruction: ContentUnion | undefined;
+  try {
+    systemInstruction = config?.systemInstruction;
+  } catch {
+    systemInstruction = undefined;
+  }
+
+  let foundDecls: FoundFunctionDeclarations = {declarations: []};
+  try {
+    foundDecls = findFunctionDeclarations(config?.tools);
+  } catch {
+    foundDecls = {declarations: []};
+  }
+
+  const functionLogs = foundDecls.declarations.map(buildFunctionDeclarationLog);
+  let contentsLogs: string[];
+  try {
+    contentsLogs = Array.isArray(req.contents)
+      ? req.contents.map(buildContentLog)
+      : [];
+  } catch {
+    contentsLogs = ['<error building contents log>'];
+  }
+  const configLog = configAccessFailed
+    ? CONFIG_LOG_ERROR
+    : buildConfigLog(config, foundDecls.toolIndex);
+
+  return `
+LLM Request:
+-----------------------------------------------------------
+System Instruction:
+${buildSystemInstructionLog(systemInstruction)}
+-----------------------------------------------------------
+Config:
+${configLog}
+-----------------------------------------------------------
+Contents:
+${contentsLogs.join('\n')}
+-----------------------------------------------------------
+Functions:
+${functionLogs.join('\n')}
+-----------------------------------------------------------
+`;
 }

@@ -5,15 +5,123 @@
  */
 
 import {Context} from '../agents/context.js';
+import type {InvocationContext} from '../agents/invocation_context.js';
 import {BaseTool} from '../tools/base_tool.js';
 import {
+  describeValueType,
+  getErrorMessage,
+  isInvocationCancellation,
+} from '../utils/error_utils.js';
+import {logger} from '../utils/logger.js';
+import {
+  isPausedInvocation,
+  type PerItemFailuresCounter,
   REFLECT_AND_RETRY_RESPONSE_TYPE,
   resolveScopeKey,
   ScopedFailureTracker,
-  ToolFailureResponse,
+  type ToolFailureResponse,
   TrackingScope,
+  validateMaxRetries,
 } from './_reflect_retry_utils.js';
 import {BasePlugin} from './base_plugin.js';
+
+/**
+ * A mapping from a tool's name to its consecutive failure count.
+ */
+export type PerToolFailuresCounter = PerItemFailuresCounter;
+
+/**
+ * Context provided to reflection and retry-exceeded guidance providers.
+ */
+export interface ToolReflectionContext {
+  /** Name of the tool that failed. */
+  readonly toolName: string;
+  /** Arguments passed to the failed tool call. */
+  readonly toolArgs: Record<string, unknown>;
+  /** The thrown error, or the value returned by `extractErrorFromResult`. */
+  readonly error: unknown;
+  /** Formatted error details string (`"<ErrorName>: <message>"` for `Error` instances). */
+  readonly errorDetails: string;
+  /**
+   * Consecutive failure count, capped at `maxRetries` once the limit is
+   * exceeded (`0` when `maxRetries` is `0`).
+   */
+  readonly retryCount: number;
+  /** The plugin's configured retry limit. */
+  readonly maxRetries: number;
+  /** The tool execution context of the failed call. */
+  readonly toolContext: Context;
+  /**
+   * The built-in guidance text for this failure, which a provider can return,
+   * extend, or ignore.
+   */
+  readonly defaultGuidance: string;
+}
+
+/**
+ * Synchronous or asynchronous function returning custom guidance text for a
+ * tool failure.
+ */
+export type ToolReflectionGuidanceProvider = (
+  context: ToolReflectionContext,
+) => string | Promise<string>;
+
+function stringifyErrorValue(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === 'string') {
+    return error;
+  }
+  if (typeof error === 'object' && error !== null) {
+    try {
+      const serialized = JSON.stringify(error);
+      if (serialized !== undefined) {
+        return serialized;
+      }
+    } catch {
+      // Fall through when the object contains circular references, BigInt, or
+      // throwing getters.
+    }
+    try {
+      const fallback = getErrorMessage(error);
+      return fallback === '[object Object]' ? '[unserializable]' : fallback;
+    } catch {
+      return '[unserializable]';
+    }
+  }
+  return getErrorMessage(error);
+}
+
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {}, null, 2) ?? '{}';
+  } catch {
+    return '[unserializable]';
+  }
+}
+
+function validateGuidanceOption(value: unknown): void {
+  if (
+    value !== undefined &&
+    typeof value !== 'string' &&
+    typeof value !== 'function'
+  ) {
+    throw new TypeError(
+      `Guidance must be a string or a function, got ${describeValueType(value)}.`,
+    );
+  }
+}
+
+async function resolveGuidance(
+  provider: string | ToolReflectionGuidanceProvider,
+  reflectionContext: ToolReflectionContext,
+): Promise<string> {
+  if (typeof provider === 'string') {
+    return provider;
+  }
+  return await provider(reflectionContext);
+}
 
 /**
  * Options for configuring {@link ReflectAndRetryToolPlugin}.
@@ -43,6 +151,21 @@ export interface ReflectAndRetryToolPluginOptions {
    * Defaults to `TrackingScope.INVOCATION` (tracking per-invocation).
    */
   trackingScope?: TrackingScope;
+
+  /**
+   * Custom guidance for retry attempts: a string, or a sync or async function
+   * taking a {@link ToolReflectionContext}. `undefined` keeps the built-in
+   * text.
+   */
+  readonly reflectionGuidance?: string | ToolReflectionGuidanceProvider;
+
+  /**
+   * Custom guidance once the retry limit is exceeded and
+   * `throwExceptionIfRetryExceeded` is `false`: a string, or a sync or async
+   * function taking a {@link ToolReflectionContext}. `undefined` keeps the
+   * built-in text.
+   */
+  readonly retryExceededGuidance?: string | ToolReflectionGuidanceProvider;
 }
 
 /**
@@ -87,6 +210,8 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
   readonly maxRetries: number;
   readonly throwExceptionIfRetryExceeded: boolean;
   readonly scope: TrackingScope;
+  readonly reflectionGuidance?: string | ToolReflectionGuidanceProvider;
+  readonly retryExceededGuidance?: string | ToolReflectionGuidanceProvider;
   private readonly tracker: ScopedFailureTracker;
 
   /**
@@ -97,15 +222,16 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
   constructor(options: ReflectAndRetryToolPluginOptions = {}) {
     super(options.name ?? 'reflect_retry_tool_plugin');
 
-    const retries = options.maxRetries ?? 3;
-    if (retries < 0) {
-      throw new Error('maxRetries must be a non-negative integer.');
-    }
+    const retries = validateMaxRetries(options.maxRetries ?? 3);
+    validateGuidanceOption(options.reflectionGuidance);
+    validateGuidanceOption(options.retryExceededGuidance);
 
     this.maxRetries = retries;
     this.throwExceptionIfRetryExceeded =
       options.throwExceptionIfRetryExceeded ?? true;
     this.scope = options.trackingScope ?? TrackingScope.INVOCATION;
+    this.reflectionGuidance = options.reflectionGuidance;
+    this.retryExceededGuidance = options.retryExceededGuidance;
     this.tracker = new ScopedFailureTracker();
   }
 
@@ -126,12 +252,33 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
     tool: BaseTool;
     toolArgs: Record<string, unknown>;
     toolContext: Context;
-    result: Record<string, unknown>;
+    result?: Record<string, unknown> | null;
   }): Promise<Record<string, unknown> | undefined> {
+    if (toolContext.abortSignal?.aborted === true) {
+      return undefined;
+    }
+
     if (
       result &&
       typeof result === 'object' &&
       result['response_type'] === REFLECT_AND_RETRY_RESPONSE_TYPE
+    ) {
+      return undefined;
+    }
+
+    // A call that requested confirmation or credentials returns a placeholder
+    // before pausing (and confirmation placeholders carry an "error" key); it
+    // is neither a tool failure nor a success.
+    const callId = toolContext.functionCallId;
+    if (
+      callId &&
+      ((toolContext.actions?.requestedToolConfirmations &&
+        Object.hasOwn(
+          toolContext.actions.requestedToolConfirmations,
+          callId,
+        )) ||
+        (toolContext.actions?.requestedAuthConfigs &&
+          Object.hasOwn(toolContext.actions.requestedAuthConfigs, callId)))
     ) {
       return undefined;
     }
@@ -189,7 +336,72 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
     toolContext: Context;
     error: Error;
   }): Promise<Record<string, unknown> | undefined> {
+    if (isInvocationCancellation(error, toolContext.abortSignal)) {
+      return undefined;
+    }
     return await this.handleToolError(tool, toolArgs, toolContext, error);
+  }
+
+  /**
+   * Drops invocation-scoped failure counts once a non-paused run ends.
+   *
+   * Counts for paused runs remain under the invocation ID until the invocation
+   * completes or fails; abandoned interrupts—and denied confirmation on a
+   * long-running tool in a non-resumable app—stay in memory for the lifetime
+   * of the plugin.
+   */
+  override async afterRunCallback({
+    invocationContext,
+  }: {
+    invocationContext: InvocationContext;
+  }): Promise<void> {
+    await this.clearInvocationFailures(invocationContext, {keepIfPaused: true});
+  }
+
+  /**
+   * Drops invocation-scoped failure counts when a run fails.
+   */
+  override async onRunErrorCallback({
+    invocationContext,
+  }: {
+    invocationContext: InvocationContext;
+    error: Error;
+  }): Promise<void> {
+    await this.clearInvocationFailures(invocationContext, {
+      keepIfPaused: false,
+    });
+  }
+
+  private async clearInvocationFailures(
+    invocationContext: InvocationContext,
+    options: {keepIfPaused: boolean},
+  ): Promise<void> {
+    if (this.scope !== TrackingScope.INVOCATION) {
+      return;
+    }
+    const invocationId = invocationContext.invocationId;
+    if (!invocationId) {
+      return;
+    }
+    try {
+      const scopeKey = this.getScopeKey(new Context({invocationContext}));
+      // A paused agent invocation resumes under the same invocation ID, so keep
+      // its counts until it completes or fails (bare Workflow roots mint a fresh
+      // invocation ID per turn and return false from isPausedInvocation). A key
+      // that does not embed the invocation ID (such as a per-session or
+      // per-user override) is meant to outlive the run.
+      if (!scopeKey.includes(invocationId)) {
+        return;
+      }
+      if (options.keepIfPaused && isPausedInvocation(invocationContext)) {
+        return;
+      }
+      await this.tracker.clearScope(scopeKey);
+    } catch (error: unknown) {
+      logger.warn(
+        `Failed to clear failure counts for invocation ${invocationId}: ${getErrorMessage(error)}`,
+      );
+    }
   }
 
   /**
@@ -207,31 +419,61 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
     toolContext: Context,
     error: unknown,
   ): Promise<Record<string, unknown> | undefined> {
-    if (this.maxRetries === 0) {
-      if (this.throwExceptionIfRetryExceeded) {
-        throw this.ensureException(error);
-      }
-      return this.getToolRetryExceedMsg(tool, toolArgs, error);
+    let currentRetries = 0;
+    if (this.maxRetries > 0) {
+      const scopeKey = this.getScopeKey(toolContext);
+      currentRetries = await this.tracker.increment(scopeKey, tool.name);
     }
 
-    const scopeKey = this.getScopeKey(toolContext);
-    const currentRetries = await this.tracker.increment(scopeKey, tool.name);
+    const exceeded = this.maxRetries === 0 || currentRetries > this.maxRetries;
+    if (exceeded && this.throwExceptionIfRetryExceeded) {
+      throw this.ensureException(error);
+    }
 
-    if (currentRetries <= this.maxRetries) {
-      return this.createToolReflectionResponse(
-        tool,
+    const errorDetails = this.formatErrorDetails(error);
+    const retryCount = Math.min(currentRetries, this.maxRetries);
+    const provider = exceeded
+      ? this.retryExceededGuidance
+      : this.reflectionGuidance;
+    const defaultGuidance = exceeded
+      ? this.getDefaultRetryExceededGuidance(tool.name, toolArgs, errorDetails)
+      : this.getDefaultReflectionGuidance(
+          tool.name,
+          toolArgs,
+          errorDetails,
+          retryCount,
+        );
+
+    let guidance = defaultGuidance;
+    if (provider !== undefined) {
+      guidance = await resolveGuidance(provider, {
+        toolName: tool.name,
         toolArgs,
         error,
-        currentRetries,
+        errorDetails,
+        retryCount,
+        maxRetries: this.maxRetries,
+        toolContext,
+        defaultGuidance,
+      });
+    }
+
+    if (typeof guidance !== 'string') {
+      throw new TypeError(
+        `Guidance must be a string, got ${describeValueType(guidance)}.`,
       );
     }
 
-    // Max Retry exceeded
-    if (this.throwExceptionIfRetryExceeded) {
-      throw this.ensureException(error);
-    } else {
-      return this.getToolRetryExceedMsg(tool, toolArgs, error);
+    if (exceeded) {
+      return this.getToolRetryExceedMsg(tool, toolArgs, error, guidance);
     }
+    return this.createToolReflectionResponse(
+      tool,
+      toolArgs,
+      error,
+      currentRetries,
+      guidance,
+    );
   }
 
   /**
@@ -268,7 +510,9 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
    * @returns An Error instance.
    */
   protected ensureException(error: unknown): Error {
-    return error instanceof Error ? error : new Error(String(error));
+    return error instanceof Error
+      ? error
+      : new Error(stringifyErrorValue(error), {cause: error});
   }
 
   /**
@@ -282,29 +526,21 @@ export class ReflectAndRetryToolPlugin extends BasePlugin {
       const name = error.name || 'Error';
       return `${name}: ${error.message}`;
     }
-    return String(error);
+    return stringifyErrorValue(error);
   }
 
   /**
-   * Generates structured reflection guidance for tool failures.
-   *
-   * @param tool - The tool that failed.
-   * @param toolArgs - The arguments supplied to the tool.
-   * @param error - The error encountered.
-   * @param retryCount - The current retry count.
-   * @returns The structured tool failure response record.
+   * Generates the default reflection guidance message for a retry attempt.
    */
-  protected createToolReflectionResponse(
-    tool: BaseTool,
+  protected getDefaultReflectionGuidance(
+    toolName: string,
     toolArgs: Record<string, unknown>,
-    error: unknown,
+    errorDetails: string,
     retryCount: number,
-  ): Record<string, unknown> {
-    const argsSummary = JSON.stringify(toolArgs ?? {}, null, 2);
-    const errorDetails = this.formatErrorDetails(error);
-
-    const reflectionMessage = `
-The call to tool \`${tool.name}\` failed.
+  ): string {
+    const argsSummary = safeJsonStringify(toolArgs);
+    return `
+The call to tool \`${toolName}\` failed.
 
 **Error Details:**
 \`\`\`
@@ -327,36 +563,19 @@ This is retry attempt **${retryCount} of ${this.maxRetries}**. Analyze the error
 
 Formulate a new plan based on your analysis and try a corrected or different approach.
 `.trim();
-
-    const response: ToolFailureResponse = {
-      response_type: REFLECT_AND_RETRY_RESPONSE_TYPE,
-      error_type: error instanceof Error ? error.name || 'Error' : 'ToolError',
-      error_details: error instanceof Error ? error.message : String(error),
-      retry_count: retryCount,
-      reflection_guidance: reflectionMessage,
-    };
-
-    return response;
   }
 
   /**
-   * Generates guidance when the maximum retry limit is exceeded.
-   *
-   * @param tool - The tool that failed.
-   * @param toolArgs - The arguments supplied to the tool.
-   * @param error - The error encountered.
-   * @returns The structured retry-exceeded failure response record.
+   * Generates the default guidance message once the retry limit is exceeded.
    */
-  protected getToolRetryExceedMsg(
-    tool: BaseTool,
+  protected getDefaultRetryExceededGuidance(
+    toolName: string,
     toolArgs: Record<string, unknown>,
-    error: unknown,
-  ): Record<string, unknown> {
-    const errorDetails = this.formatErrorDetails(error);
-    const argsSummary = JSON.stringify(toolArgs ?? {}, null, 2);
-
-    const reflectionMessage = `
-The tool \`${tool.name}\` has failed consecutively ${this.maxRetries} times and the retry limit has been exceeded.
+    errorDetails: string,
+  ): string {
+    const argsSummary = safeJsonStringify(toolArgs);
+    return `
+The tool \`${toolName}\` has failed consecutively ${this.maxRetries} times and the retry limit has been exceeded.
 
 **Last Error:**
 \`\`\`
@@ -369,15 +588,78 @@ ${argsSummary}
 \`\`\`
 
 **Final Instruction:**
-**Do not attempt to use the \`${tool.name}\` tool again for this task.** You must now try a different approach. Acknowledge the failure and devise a new strategy, potentially using other available tools or informing the user that the task cannot be completed.
+**Do not attempt to use the \`${toolName}\` tool again for this task.** You must now try a different approach. Acknowledge the failure and devise a new strategy, potentially using other available tools or informing the user that the task cannot be completed.
 `.trim();
+  }
+
+  /**
+   * Generates structured reflection guidance for tool failures.
+   *
+   * @param tool - The tool that failed.
+   * @param toolArgs - The arguments supplied to the tool.
+   * @param error - The error encountered.
+   * @param retryCount - The current retry count.
+   * @param reflectionGuidance - Optional custom guidance text overriding the
+   *   default message.
+   * @returns The structured tool failure response record.
+   */
+  protected createToolReflectionResponse(
+    tool: BaseTool,
+    toolArgs: Record<string, unknown>,
+    error: unknown,
+    retryCount: number,
+    reflectionGuidance?: string,
+  ): Record<string, unknown> {
+    const guidance =
+      reflectionGuidance ??
+      this.getDefaultReflectionGuidance(
+        tool.name,
+        toolArgs,
+        this.formatErrorDetails(error),
+        retryCount,
+      );
 
     const response: ToolFailureResponse = {
       response_type: REFLECT_AND_RETRY_RESPONSE_TYPE,
       error_type: error instanceof Error ? error.name || 'Error' : 'ToolError',
-      error_details: error instanceof Error ? error.message : String(error),
+      error_details: stringifyErrorValue(error),
+      retry_count: retryCount,
+      reflection_guidance: guidance,
+    };
+
+    return response;
+  }
+
+  /**
+   * Generates guidance when the maximum retry limit is exceeded.
+   *
+   * @param tool - The tool that failed.
+   * @param toolArgs - The arguments supplied to the tool.
+   * @param error - The error encountered.
+   * @param retryExceededGuidance - Optional custom guidance text overriding the
+   *   default message.
+   * @returns The structured retry-exceeded failure response record.
+   */
+  protected getToolRetryExceedMsg(
+    tool: BaseTool,
+    toolArgs: Record<string, unknown>,
+    error: unknown,
+    retryExceededGuidance?: string,
+  ): Record<string, unknown> {
+    const guidance =
+      retryExceededGuidance ??
+      this.getDefaultRetryExceededGuidance(
+        tool.name,
+        toolArgs,
+        this.formatErrorDetails(error),
+      );
+
+    const response: ToolFailureResponse = {
+      response_type: REFLECT_AND_RETRY_RESPONSE_TYPE,
+      error_type: error instanceof Error ? error.name || 'Error' : 'ToolError',
+      error_details: stringifyErrorValue(error),
       retry_count: this.maxRetries,
-      reflection_guidance: reflectionMessage,
+      reflection_guidance: guidance,
     };
 
     return response;

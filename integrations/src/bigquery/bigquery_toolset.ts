@@ -14,6 +14,16 @@ import {
 import type {BigQueryCredentialsConfig} from './bigquery_credentials.js';
 import {BigQueryTool} from './bigquery_tool.js';
 import {
+  BigQueryToolConfig,
+  type BigQueryToolConfigOptions,
+  isBigQueryToolConfig,
+} from './config.js';
+import {
+  ASK_DATA_INSIGHTS_DESCRIPTION,
+  askDataInsights,
+  askDataInsightsParameters,
+} from './data_insights_tool.js';
+import {
   getDatasetInfo,
   getDatasetInfoParameters,
   getTableInfo,
@@ -23,7 +33,17 @@ import {
   listTableIds,
   listTableIdsParameters,
 } from './metadata_tool.js';
-import {executeSql, executeSqlParameters} from './query_tool.js';
+import {
+  ANALYZE_CONTRIBUTION_DESCRIPTION,
+  analyzeContribution,
+  analyzeContributionParameters,
+  executeSqlParameters,
+  forecast,
+  FORECAST_DESCRIPTION,
+  forecastParameters,
+  getExecuteSql,
+  getExecuteSqlDescription,
+} from './query_tool.js';
 
 /**
  * Configuration options for {@link BigQueryToolset}.
@@ -40,6 +60,18 @@ export interface BigQueryToolsetOptions {
    * Optional BigQuery credentials configuration shared across all tools in the toolset.
    */
   credentialsConfig?: BigQueryCredentialsConfig;
+
+  /**
+   * Optional BigQuery tool configuration (such as write mode, query row
+   * limits, application name, compute project ID, and location) shared across
+   * all tools in the toolset.
+   */
+  toolConfig?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
+   * Optional prefix prepended to each tool name by `getToolsWithPrefix()`.
+   */
+  toolNamePrefix?: string;
 }
 
 const BIGQUERY_TOOLSET_SIGNATURE_SYMBOL = Symbol.for(
@@ -54,12 +86,13 @@ export function isBigQueryToolset(obj: unknown): obj is BigQueryToolset {
     typeof obj === 'object' &&
     obj !== null &&
     BIGQUERY_TOOLSET_SIGNATURE_SYMBOL in obj &&
-    (obj as Record<symbol, unknown>)[BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] === true
+    obj[BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] === true
   );
 }
 
 function createBigQueryTools(
   credentialsConfig?: BigQueryCredentialsConfig,
+  toolSettings?: BigQueryToolConfig,
 ): BaseTool[] {
   return [
     new BigQueryTool({
@@ -67,23 +100,25 @@ function createBigQueryTools(
       description:
         'Get metadata information about a BigQuery dataset. Returns an object ' +
         'with the properties of the dataset, such as datasetReference, ' +
-        'location, creationTime and access. On failure, returns ' +
+        'description, location, creationTime and access. On failure, returns ' +
         "{status: 'ERROR', error_details}.",
       parameters: getDatasetInfoParameters,
       execute: getDatasetInfo,
       credentialsConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'get_table_info',
       description:
         'Get metadata information about a BigQuery table. Returns an object ' +
-        'with the properties of the table, such as tableReference, schema ' +
+        'with the properties of the table, such as tableReference, description, schema ' +
         '(the table fields with their name, type and mode), numRows, ' +
         'numBytes, type and location. On failure, returns ' +
         "{status: 'ERROR', error_details}.",
       parameters: getTableInfoParameters,
       execute: getTableInfo,
       credentialsConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'list_dataset_ids',
@@ -94,58 +129,92 @@ function createBigQueryTools(
       parameters: listDatasetIdsParameters,
       execute: listDatasetIds,
       credentialsConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'list_table_ids',
       description:
         'List table ids in a BigQuery dataset. Returns an array of table ' +
-        "ids, for example ['iris', 'penguins']. On failure, returns " +
+        "ids, for example ['chronic_disease_indicators', 'local_data_for_better_health_county_data']. On failure, returns " +
         "{status: 'ERROR', error_details}.",
       parameters: listTableIdsParameters,
       execute: listTableIds,
       credentialsConfig,
+      toolSettings,
     }),
     new BigQueryTool({
       name: 'execute_sql',
-      description:
-        'Run a BigQuery SQL query in the project and return the result. ' +
-        "Returns {status: 'SUCCESS', rows}, where each row is an object that maps column names " +
-        'to values. At most 50 rows are returned. If the result contains ' +
-        'result_is_likely_truncated: true, more rows can match the query than ' +
-        'the result contains; use aggregation, filters or LIMIT to get a ' +
-        "smaller result. On failure, returns {status: 'ERROR', error_details}.",
+      description: getExecuteSqlDescription(toolSettings),
       parameters: executeSqlParameters,
-      execute: executeSql,
+      execute: getExecuteSql(toolSettings),
       credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
+      name: 'forecast',
+      description: FORECAST_DESCRIPTION,
+      parameters: forecastParameters,
+      execute: forecast,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
+      name: 'analyze_contribution',
+      description: ANALYZE_CONTRIBUTION_DESCRIPTION,
+      parameters: analyzeContributionParameters,
+      execute: analyzeContribution,
+      credentialsConfig,
+      toolSettings,
+    }),
+    new BigQueryTool({
+      name: 'ask_data_insights',
+      description: ASK_DATA_INSIGHTS_DESCRIPTION,
+      parameters: askDataInsightsParameters,
+      execute: askDataInsights,
+      credentialsConfig,
+      toolSettings,
     }),
   ];
 }
 
 /**
- * Toolset providing first-party BigQuery metadata and SQL execution tools:
+ * Toolset providing first-party BigQuery metadata, SQL execution, time-series
+ * forecasting, contribution analysis, and data insights tools:
  * `get_dataset_info`, `get_table_info`, `list_dataset_ids`, `list_table_ids`,
- * and `execute_sql`.
+ * `execute_sql`, `forecast`, `analyze_contribution`, and `ask_data_insights`.
  *
- * `execute_sql` executes any SQL statement permitted by the configured
- * credentials, including DML and DDL statements, without a read-only dry-run
- * check. Grant read-only IAM roles or scopes when write access is not intended.
+ * In default read-only mode, `execute_sql` verifies that queries are SELECT
+ * statements before running and `analyze_contribution` is disabled. Configure
+ * `toolConfig` with `writeMode: WriteMode.PROTECTED` to allow session-scoped
+ * anonymous dataset writes (and enable `analyze_contribution`), or
+ * `writeMode: WriteMode.ALLOWED` to permit all DDL and DML write queries.
  */
 export class BigQueryToolset extends BaseToolset {
   readonly [BIGQUERY_TOOLSET_SIGNATURE_SYMBOL] = true;
 
   private readonly credentialsConfig?: BigQueryCredentialsConfig;
+  readonly toolConfig: BigQueryToolConfig;
 
   constructor(options: BigQueryToolsetOptions = {}) {
-    super(options.toolFilter);
+    super({
+      toolFilter: options.toolFilter,
+      toolNamePrefix: options.toolNamePrefix,
+    });
     this.credentialsConfig = options.credentialsConfig;
+    this.toolConfig = options.toolConfig
+      ? isBigQueryToolConfig(options.toolConfig)
+        ? options.toolConfig
+        : new BigQueryToolConfig(options.toolConfig)
+      : new BigQueryToolConfig();
   }
 
   /**
-   * Returns the {@link BigQueryTool} instances selected by `toolFilter`.
+   * Returns the {@link BigQueryTool} instances (extending `GoogleTool`)
+   * selected by `toolFilter`.
    */
   override async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    return createBigQueryTools(this.credentialsConfig).filter((tool) =>
-      this.isToolSelected(tool, context),
+    return createBigQueryTools(this.credentialsConfig, this.toolConfig).filter(
+      (tool) => this.isToolSelected(tool, context),
     );
   }
 

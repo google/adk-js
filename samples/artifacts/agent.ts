@@ -17,9 +17,9 @@
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver (`main()`) because the CLI only
  * prints conversational text — running directly lets `main()` inspect the
- * `artifactDelta` on each `Event` and verify that `user:`-prefixed artifacts
+ * `artifactDelta` on each `Event`, verify that `user:`-prefixed artifacts
  * remain accessible from a second session while session-scoped artifacts stay
- * isolated.
+ * isolated, and list user-scoped artifacts without supplying `sessionId`.
  *
  * Run (offline, no API key):
  *   npx tsx samples/artifacts/agent.ts
@@ -221,6 +221,14 @@ async function main() {
   });
   process.stdout.write(
     `Keys visible in second session (${session2.id}): ${JSON.stringify(session2Keys)}\n`,
+  );
+
+  const userOnlyKeys = await runner.artifactService?.listArtifactKeys({
+    appName,
+    userId,
+  });
+  process.stdout.write(
+    `User-scoped keys without sessionId: ${JSON.stringify(userOnlyKeys)}\n`,
   );
 }
 

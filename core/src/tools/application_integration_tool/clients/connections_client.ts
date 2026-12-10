@@ -6,7 +6,17 @@
 
 import {OpenAPIV3} from 'openapi-types';
 import {experimental} from '../../../utils/experimental.js';
-import {JsonObject, toJsonObject} from '../../../utils/json_utils.js';
+import {
+  isJsonObject,
+  JsonObject,
+  toJsonObject,
+} from '../../../utils/json_utils.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  validateGcpResourcePath,
+} from '../../../utils/resource_name_validation.js';
 import {CloudPlatformTokenSource, sendCloudRequest} from './cloud_request.js';
 
 /** Base URL of the Integration Connectors API. */
@@ -14,6 +24,9 @@ const CONNECTOR_URL = 'https://connectors.googleapis.com';
 
 /** Wait between two polls of a long-running operation, in milliseconds. */
 const OPERATION_POLL_INTERVAL_MS = 1000;
+
+/** Maximum number of polls for a long-running operation before timing out. */
+const MAX_OPERATION_POLL_ATTEMPTS = 60;
 
 /** Options for {@link ConnectionsClient}. */
 export interface ConnectionsClientOptions {
@@ -141,6 +154,20 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function formatOperationError(error: unknown): string {
+  if (typeof error === 'string' && error.length > 0) {
+    return error;
+  }
+  if (
+    isJsonObject(error) &&
+    typeof error['message'] === 'string' &&
+    error['message'].length > 0
+  ) {
+    return error['message'];
+  }
+  return JSON.stringify(error);
+}
+
 function schemaRef(name: string): {$ref: string} {
   return {$ref: `#/components/schemas/${name}`};
 }
@@ -224,6 +251,12 @@ export const CONNECTOR_BASE_SPEC: ConnectorSpec = {
         default: 120,
         description: 'Timeout in seconds for execution of custom query',
       },
+      sortByColumns: {
+        type: 'array',
+        items: {type: 'string'},
+        default: [],
+        description: 'Column to sort the results by',
+      },
       connectorOutputPayload: {type: 'object'},
       nextPageToken: {type: 'string'},
       'execute-connector_Response': {
@@ -292,7 +325,12 @@ export function connectorPayload(jsonSchema: JsonObject): JsonObject {
     for (const [name, schema] of Object.entries(
       toJsonObject(jsonSchema['properties']),
     )) {
-      properties[name] = connectorPayload(toJsonObject(schema));
+      Object.defineProperty(properties, name, {
+        value: connectorPayload(toJsonObject(schema)),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     openApiSchema['properties'] = properties;
   } else if (openApiSchema['type'] === 'array' && 'items' in jsonSchema) {
@@ -625,6 +663,7 @@ export function listOperationRequest(options?: {
     serviceName: schemaRef('serviceName'),
     host: schemaRef('host'),
     entity: schemaRef('entity'),
+    sortByColumns: schemaRef('sortByColumns'),
   };
   if (options?.includeDynamicAuthConfig) {
     properties['dynamicAuthConfig'] = schemaRef('dynamicAuthConfig');
@@ -722,9 +761,9 @@ export class ConnectionsClient {
   private readonly tokenSource: CloudPlatformTokenSource;
 
   constructor(options: ConnectionsClientOptions) {
-    this.project = options.project;
-    this.location = options.location;
-    this.connection = options.connection;
+    this.project = assertSafeGcpProjectId(options.project, 'project');
+    this.location = assertSafeGcpLocation(options.location, 'location');
+    this.connection = assertSafeGcpResourceId(options.connection, 'connection');
     this.tokenSource = new CloudPlatformTokenSource(options.serviceAccountJson);
   }
 
@@ -748,12 +787,13 @@ export class ConnectionsClient {
    * Reads the JSON schema of an entity and the operations it supports.
    *
    * @param entity The entity name.
-   * @throws Error When the API starts no operation for the entity.
+   * @throws Error When the API starts no operation for the entity, or the
+   *   operation fails or times out.
    */
   async getEntitySchemaAndOperations(
     entity: string,
   ): Promise<EntitySchemaAndOperations> {
-    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getEntityType?entityId=${entity}`;
+    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getEntityType?entityId=${encodeURIComponent(entity)}`;
     const operationId = toStringValue(
       toJsonObject(await this.executeApiCall(url))['name'],
     );
@@ -779,10 +819,11 @@ export class ConnectionsClient {
    * Reads the input and output JSON schemas of an action.
    *
    * @param action The action name.
-   * @throws Error When the API starts no operation for the action.
+   * @throws Error When the API starts no operation for the action, or the
+   *   operation fails or times out.
    */
   async getActionSchema(action: string): Promise<ActionSchema> {
-    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getAction?actionId=${action}`;
+    const url = `${CONNECTOR_URL}/v1/projects/${this.project}/locations/${this.location}/connections/${this.connection}/connectionSchemaMetadata:getAction?actionId=${encodeURIComponent(action)}`;
     const operationId = toStringValue(
       toJsonObject(await this.executeApiCall(url))['name'],
     );
@@ -818,14 +859,31 @@ export class ConnectionsClient {
     });
   }
 
-  /** Polls a long-running operation until it reports `done`. */
+  /**
+   * Polls a long-running operation until it reports `done`.
+   *
+   * @throws Error When the operation reports an `error` or does not finish
+   *   within `MAX_OPERATION_POLL_ATTEMPTS` polls.
+   */
   private async pollOperation(operationId: string): Promise<JsonObject> {
-    const url = `${CONNECTOR_URL}/v1/${operationId}`;
-    let operation = toJsonObject(await this.executeApiCall(url));
-    while (operation['done'] !== true) {
-      await sleep(OPERATION_POLL_INTERVAL_MS);
-      operation = toJsonObject(await this.executeApiCall(url));
+    const safeOperationId = validateGcpResourcePath(operationId);
+    const url = `${CONNECTOR_URL}/v1/${safeOperationId}`;
+    for (let attempt = 0; attempt < MAX_OPERATION_POLL_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        await sleep(OPERATION_POLL_INTERVAL_MS);
+      }
+      const operation = toJsonObject(await this.executeApiCall(url));
+      if (operation['error']) {
+        throw new Error(
+          `Operation ${operationId} failed: ${formatOperationError(operation['error'])}`,
+        );
+      }
+      if (operation['done'] === true) {
+        return operation;
+      }
     }
-    return operation;
+    throw new Error(
+      `Operation ${operationId} timed out after ${MAX_OPERATION_POLL_ATTEMPTS} poll attempts.`,
+    );
   }
 }

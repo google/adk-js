@@ -5,12 +5,16 @@
  */
 
 import {Schema, Type} from '@google/genai';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {toSnakeCaseName} from './case_utils.js';
 
 export type MCPToolSchema = {
   type: 'object';
   properties?: Record<string, unknown>;
   required?: string[];
+  $defs?: Record<string, unknown>;
+  definitions?: Record<string, unknown>;
+  $schema?: string;
 };
 type MCPTypeArrayItem = string | {type: string};
 
@@ -63,6 +67,10 @@ const STRINGIFIED_CONSTRAINT_FIELDS = [
 /** Constraint keywords the genai `Schema` declares as numbers. */
 const NUMERIC_CONSTRAINT_FIELDS = ['maximum', 'minimum'] as const;
 
+const STRINGIFIED_CONSTRAINT_FIELD_SET: ReadonlySet<string> = new Set(
+  STRINGIFIED_CONSTRAINT_FIELDS,
+);
+
 /**
  * Formats whose accompanying `pattern` is redundant: the Zod serializer emits
  * a large generated regex next to the format, and `zodObjectToSchema` has
@@ -72,6 +80,35 @@ const PATTERN_REDUNDANT_FORMATS: ReadonlySet<string> = new Set([
   'email',
   'uuid',
 ]);
+
+/**
+ * Formats the Gemini backend accepts on `INTEGER` and `NUMBER` schema fields.
+ */
+const GEMINI_INTEGER_NUMBER_FORMATS: ReadonlySet<string> = new Set([
+  'int32',
+  'int64',
+]);
+
+/**
+ * Formats the Gemini backend accepts on `STRING` schema fields.
+ */
+const GEMINI_STRING_FORMATS: ReadonlySet<string> = new Set([
+  'date-time',
+  'enum',
+]);
+
+function keepsGeminiFormat(type: unknown, format: unknown): boolean {
+  if (typeof type !== 'string' || typeof format !== 'string') {
+    return false;
+  }
+  if (type === 'integer' || type === 'number') {
+    return GEMINI_INTEGER_NUMBER_FORMATS.has(format);
+  }
+  if (type === 'string') {
+    return GEMINI_STRING_FORMATS.has(format);
+  }
+  return false;
+}
 
 /**
  * Copies the constraint keywords a genai `Schema` declares from a JSON Schema
@@ -90,9 +127,9 @@ const PATTERN_REDUNDANT_FORMATS: ReadonlySet<string> = new Set([
  * - `pattern` is already a string in both dialects, and survives unless it
  *   merely restates an `email`/`uuid` format.
  *
- * Every other JSON Schema keyword (`title`, `default`, `example`, `format`,
- * `exclusiveMinimum`, ...) has no `Schema` field the backend accepts, so it is
- * still dropped.
+ * Every other JSON Schema keyword (`title`, `default`, `example`,
+ * `exclusiveMinimum`, ...) and any unsupported `format` has no `Schema` field
+ * the backend accepts, so it is still dropped.
  *
  * @param source The JSON Schema node to read the constraints from.
  * @param target The `Schema` node to write them to; may be `source` itself.
@@ -135,10 +172,492 @@ export function copySchemaConstraints(
   }
 }
 
+const JSON_POINTER_ARRAY_INDEX_RE = /^(0|[1-9][0-9]*)$/;
+
+/** Maximum recursion depth permitted while dereferencing a JSON Schema. */
+const MAX_SCHEMA_DEPTH = 128;
+
+/**
+ * Maximum materialized entries (objects, arrays, own property keys, array
+ * elements, and nested data payload entries) permitted across expanded `$ref`
+ * subtrees while dereferencing a JSON Schema.
+ */
+const MAX_DEREFERENCED_SCHEMA_NODES = 10_000;
+
+interface CachedRefResolution {
+  refKey: string;
+  target: Record<string, unknown> | undefined;
+  isRootPointer: boolean;
+}
+
+interface DereferenceState {
+  nodes: number;
+  resolvedRefs: Map<string, CachedRefResolution>;
+}
+
+const SCHEMA_MAP_KEYWORDS: ReadonlySet<string> = new Set([
+  'properties',
+  '$defs',
+  'definitions',
+  'patternProperties',
+  'dependentSchemas',
+]);
+
+const NON_SCHEMA_DATA_KEYWORDS: ReadonlySet<string> = new Set([
+  'enum',
+  'const',
+  'default',
+  'example',
+  'examples',
+]);
+
+function defineOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function getRefKey(refUri: string): string {
+  const lastSlash = refUri.lastIndexOf('/');
+  return lastSlash === -1 ? refUri : refUri.slice(lastSlash + 1);
+}
+
+function resolveJsonPointerRaw(
+  refPath: string,
+  root: Record<string, unknown>,
+): unknown {
+  if (refPath === '#') {
+    return root;
+  }
+  if (!refPath.startsWith('#/')) {
+    return undefined;
+  }
+
+  let current: unknown = root;
+  let segmentStart = 2;
+
+  while (segmentStart <= refPath.length) {
+    const slashIndex = refPath.indexOf('/', segmentStart);
+    const rawSegment =
+      slashIndex === -1
+        ? refPath.slice(segmentStart)
+        : refPath.slice(segmentStart, slashIndex);
+    let decodedSegment: string;
+    try {
+      decodedSegment = decodeURIComponent(rawSegment);
+    } catch {
+      return undefined;
+    }
+    const segment = decodedSegment.includes('~')
+      ? decodedSegment.replace(/~1/g, '/').replace(/~0/g, '~')
+      : decodedSegment;
+
+    if (Array.isArray(current)) {
+      if (!JSON_POINTER_ARRAY_INDEX_RE.test(segment)) {
+        return undefined;
+      }
+      const index = Number(segment);
+      if (index >= current.length) {
+        return undefined;
+      }
+      current = current[index];
+    } else if (isPlainObject(current)) {
+      if (!Object.hasOwn(current, segment)) {
+        return undefined;
+      }
+      current = current[segment];
+    } else {
+      return undefined;
+    }
+
+    if (slashIndex === -1) {
+      break;
+    }
+    segmentStart = slashIndex + 1;
+  }
+
+  return current;
+}
+
+/**
+ * Resolves a URI-fragment JSON Pointer (such as `#` or `#/path/to/node`)
+ * against `root`, returning the target plain schema object (`Object.prototype`
+ * or `null` prototype) or `undefined` if the pointer is invalid, missing, or
+ * resolves to a non-plain-object value.
+ */
+export function resolveJsonPointer(
+  refPath: string,
+  root: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const resolved = resolveJsonPointerRaw(refPath, root);
+  return isPlainObject(resolved) ? resolved : undefined;
+}
+
+function resolveRefTarget(
+  refUri: string,
+  rootSchema: Record<string, unknown>,
+  defs: Record<string, unknown>,
+  state: DereferenceState,
+): CachedRefResolution {
+  const cached = state.resolvedRefs.get(refUri);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const refKey = getRefKey(refUri);
+  const resolvedPointer = resolveJsonPointerRaw(refUri, rootSchema);
+  let target: Record<string, unknown> | undefined;
+  let isRootPointer = false;
+
+  if (isPlainObject(resolvedPointer)) {
+    target = resolvedPointer;
+    isRootPointer = resolvedPointer === rootSchema;
+  } else if (
+    (resolvedPointer === undefined || resolvedPointer === null) &&
+    refUri.startsWith('#/') &&
+    Object.hasOwn(defs, refKey) &&
+    isPlainObject(defs[refKey])
+  ) {
+    target = defs[refKey];
+  }
+
+  const entry: CachedRefResolution = {refKey, target, isRootPointer};
+  state.resolvedRefs.set(refUri, entry);
+  return entry;
+}
+
+function buildDefsLookup(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  const defs: Record<string, unknown> = Object.create(null);
+  const definitions = schema['definitions'];
+  if (isPlainObject(definitions)) {
+    for (const [key, value] of Object.entries(definitions)) {
+      defs[key] = value;
+    }
+  }
+  const dollarDefs = schema['$defs'];
+  if (isPlainObject(dollarDefs)) {
+    for (const [key, value] of Object.entries(dollarDefs)) {
+      defs[key] = value;
+    }
+  }
+  return defs;
+}
+
+function assertSchemaNodeBudget(projectedNodes: number): void {
+  if (projectedNodes > MAX_DEREFERENCED_SCHEMA_NODES) {
+    throw new InputValidationError(
+      `Schema dereferencing exceeded maximum node limit of ${MAX_DEREFERENCED_SCHEMA_NODES}.`,
+    );
+  }
+}
+
+function mergeResolvedSchema(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+  state: DereferenceState,
+  skipRootDefs: boolean,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  let keyCount = 0;
+  let copyCount = 0;
+
+  for (const key in target) {
+    if (!Object.hasOwn(target, key)) {
+      continue;
+    }
+    if (skipRootDefs && (key === '$defs' || key === 'definitions')) {
+      continue;
+    }
+    keyCount += 1;
+    copyCount += 1;
+    assertSchemaNodeBudget(state.nodes + 1 + keyCount);
+    defineOwnProperty(merged, key, target[key]);
+  }
+
+  const hasChainedRef =
+    Object.hasOwn(merged, '$ref') && typeof merged['$ref'] === 'string';
+
+  for (const key in source) {
+    if (!Object.hasOwn(source, key) || key === '$ref') {
+      continue;
+    }
+    if (skipRootDefs && (key === '$defs' || key === 'definitions')) {
+      continue;
+    }
+    copyCount += 1;
+    if (!Object.hasOwn(merged, key)) {
+      keyCount += 1;
+      assertSchemaNodeBudget(state.nodes + 1 + keyCount);
+    }
+    if (hasChainedRef) {
+      assertSchemaNodeBudget(state.nodes + copyCount);
+    }
+    defineOwnProperty(merged, key, source[key]);
+  }
+
+  if (hasChainedRef) {
+    // Chained `$ref` objects re-enter `resolveSchemaRefs` without reaching
+    // its key-charging loop, so charge sibling `defineOwnProperty` copies
+    // here (`$ref` itself was already charged by the caller).
+    chargeSchemaNodes(state, copyCount - 1);
+  }
+
+  return merged;
+}
+
+function chargeSchemaNodes(state: DereferenceState, count = 1): void {
+  state.nodes += count;
+  assertSchemaNodeBudget(state.nodes);
+}
+
+function chargeDataPayloadNodes(
+  rootValue: unknown,
+  state: DereferenceState,
+): void {
+  if (!Array.isArray(rootValue) && !isPlainObject(rootValue)) {
+    return;
+  }
+  const stack: unknown[] = [rootValue];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      chargeSchemaNodes(state, 1 + current.length);
+      for (const item of current) {
+        if (Array.isArray(item) || isPlainObject(item)) {
+          stack.push(item);
+        }
+      }
+    } else if (isPlainObject(current)) {
+      chargeSchemaNodes(state, 1);
+      for (const key in current) {
+        if (!Object.hasOwn(current, key)) {
+          continue;
+        }
+        chargeSchemaNodes(state, 1);
+        const entry = current[key];
+        if (Array.isArray(entry) || isPlainObject(entry)) {
+          stack.push(entry);
+        }
+      }
+    }
+  }
+}
+
+function resolveSchemaRefs(
+  node: unknown,
+  rootSchema: Record<string, unknown>,
+  defs: Record<string, unknown>,
+  pathRefs: ReadonlySet<string>,
+  inSchemaMap: boolean,
+  depth: number,
+  state: DereferenceState,
+  isRoot: boolean,
+  inExpandedRef: boolean,
+): unknown {
+  if (!Array.isArray(node) && !isPlainObject(node)) {
+    return node;
+  }
+  if (depth > MAX_SCHEMA_DEPTH) {
+    throw new InputValidationError(
+      `Schema dereferencing exceeded maximum recursion depth of ${MAX_SCHEMA_DEPTH}.`,
+    );
+  }
+
+  if (Array.isArray(node)) {
+    if (inExpandedRef) {
+      if (state.nodes + 1 + node.length > MAX_DEREFERENCED_SCHEMA_NODES) {
+        chargeSchemaNodes(state, 1 + node.length);
+      }
+      chargeSchemaNodes(state, 1);
+    }
+    return node.map((item) => {
+      if (!Array.isArray(item) && !isPlainObject(item)) {
+        if (inExpandedRef) {
+          chargeSchemaNodes(state, 1);
+        }
+        return item;
+      }
+      return resolveSchemaRefs(
+        item,
+        rootSchema,
+        defs,
+        pathRefs,
+        false,
+        depth + 1,
+        state,
+        false,
+        inExpandedRef,
+      );
+    });
+  }
+
+  if (inSchemaMap) {
+    if (inExpandedRef) {
+      chargeSchemaNodes(state, 1);
+    }
+    const mapCopy: Record<string, unknown> = {};
+    for (const key in node) {
+      if (!Object.hasOwn(node, key)) {
+        continue;
+      }
+      if (inExpandedRef) {
+        chargeSchemaNodes(state, 1);
+      }
+      defineOwnProperty(
+        mapCopy,
+        key,
+        resolveSchemaRefs(
+          node[key],
+          rootSchema,
+          defs,
+          pathRefs,
+          false,
+          depth + 1,
+          state,
+          false,
+          inExpandedRef,
+        ),
+      );
+    }
+    return mapCopy;
+  }
+
+  if (typeof node['$ref'] === 'string') {
+    const refUri = node['$ref'];
+    const {refKey, target, isRootPointer} = resolveRefTarget(
+      refUri,
+      rootSchema,
+      defs,
+      state,
+    );
+
+    if (pathRefs.has(refUri)) {
+      if (inExpandedRef) {
+        chargeSchemaNodes(state, 3);
+      }
+      return {
+        type: 'object',
+        description: `Circular ref to ${refKey}`,
+      };
+    }
+
+    if (target !== undefined) {
+      chargeSchemaNodes(state, 1);
+      const nextPath = new Set(pathRefs);
+      nextPath.add(refUri);
+      const childIsRoot = isRoot || isRootPointer;
+      const merged = mergeResolvedSchema(target, node, state, childIsRoot);
+      return resolveSchemaRefs(
+        merged,
+        rootSchema,
+        defs,
+        nextPath,
+        false,
+        depth + 1,
+        state,
+        childIsRoot,
+        true,
+      );
+    }
+  }
+
+  if (inExpandedRef) {
+    chargeSchemaNodes(state, 1);
+  }
+  const copy: Record<string, unknown> = {};
+  for (const key in node) {
+    if (!Object.hasOwn(node, key)) {
+      continue;
+    }
+    // Root-level definition tables are already indexed in `defs` and stripped
+    // before return, so traversing them would waste budget or expand unused DAGs.
+    if (isRoot && (key === '$defs' || key === 'definitions')) {
+      continue;
+    }
+    const value = node[key];
+    if (inExpandedRef) {
+      chargeSchemaNodes(state, 1);
+    }
+    if (NON_SCHEMA_DATA_KEYWORDS.has(key)) {
+      if (inExpandedRef) {
+        chargeDataPayloadNodes(value, state);
+      }
+      defineOwnProperty(copy, key, value);
+      continue;
+    }
+    const childIsMap = SCHEMA_MAP_KEYWORDS.has(key) && isPlainObject(value);
+    defineOwnProperty(
+      copy,
+      key,
+      resolveSchemaRefs(
+        value,
+        rootSchema,
+        defs,
+        pathRefs,
+        childIsMap,
+        depth + 1,
+        state,
+        false,
+        inExpandedRef,
+      ),
+    );
+  }
+  return copy;
+}
+
+/**
+ * Resolves local `$ref` JSON Pointers, `$defs`, and Draft-07 `definitions`
+ * within a plain JSON Schema object (`Object.prototype` or `null` prototype)
+ * while breaking circular references cleanly.
+ *
+ * Unresolvable, external, or dangling `$ref` nodes and pointers targeting
+ * non-plain-object values are left unchanged. Throws {@link InputValidationError}
+ * if traversal exceeds the maximum recursion depth or the expanded-entry budget
+ * across inlined `$ref` subtrees.
+ */
+export function dereferenceSchema(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isPlainObject(schema)) {
+    return schema;
+  }
+  const defs = buildDefsLookup(schema);
+  const dereferenced = resolveSchemaRefs(
+    schema,
+    schema,
+    defs,
+    new Set<string>(),
+    false,
+    0,
+    {nodes: 0, resolvedRefs: new Map()},
+    true,
+    false,
+  );
+  if (!isPlainObject(dereferenced)) {
+    throw new TypeError('Dereferenced JSON schema must remain an object.');
+  }
+  delete dereferenced['$defs'];
+  delete dereferenced['definitions'];
+  return dereferenced;
+}
+
 export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
   if (!mcpSchema) {
     return undefined;
   }
+
+  const dereferencedSchema = isPlainObject(mcpSchema)
+    ? dereferenceSchema(mcpSchema)
+    : mcpSchema;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function recursiveConvert(mcp: any): Schema {
@@ -192,6 +711,12 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
       }
     }
 
+    // The type is read here, after a nullable type array or `anyOf` has been
+    // reduced to its single non-null branch and before the inference below.
+    // A format survives only on a type the schema declares, never on an
+    // inferred one.
+    const declaredType = mcp.type;
+
     // Infer unknown types
     if (!mcp.type) {
       if (mcp.properties || mcp.$ref) {
@@ -237,6 +762,10 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
       geminiSchema.description = mcp.description;
     }
 
+    if (keepsGeminiFormat(declaredType, mcp.format)) {
+      geminiSchema.format = mcp.format;
+    }
+
     if (mcp.enum) {
       // A null member carries nullability, not a value. Every member is
       // stringified below, so keeping it would offer the model 'null'.
@@ -251,11 +780,14 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
 
     if (geminiType === Type.OBJECT) {
       geminiSchema.properties = {};
-      if (mcp.properties) {
-        for (const name in mcp.properties) {
-          geminiSchema.properties[name] = recursiveConvert(
-            mcp.properties[name],
-          );
+      if (mcp.properties && typeof mcp.properties === 'object') {
+        for (const name of Object.keys(mcp.properties)) {
+          Object.defineProperty(geminiSchema.properties, name, {
+            value: recursiveConvert(mcp.properties[name]),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         }
       }
       if (mcp.required) {
@@ -277,7 +809,7 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
     );
     return geminiSchema;
   }
-  return recursiveConvert(mcpSchema);
+  return recursiveConvert(dereferencedSchema);
 }
 
 /**
@@ -311,14 +843,13 @@ const GEMINI_SCHEMA_FIELDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Fields the Gemini backend rejects even though `Schema` declares them. A
- * `format` of `date` on a STRING, for example, fails with "only 'enum' and
- * 'date-time' are supported for STRING type".
+ * Fields the Gemini backend rejects even though `Schema` declares them.
+ * Unsupported `format` values (such as `date` on a STRING) are filtered by
+ * {@link keepsGeminiFormat}.
  */
 const GEMINI_REJECTED_SCHEMA_FIELDS: ReadonlySet<string> = new Set([
   'title',
   'default',
-  'format',
 ]);
 
 /**
@@ -336,7 +867,11 @@ function toGeminiSchemaField(key: string): string {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -346,7 +881,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * When `type` is an array containing multiple non-null types, the first
  * non-null entry is selected as the primary Gemini schema type.
  */
-export function normalizeJsonSchemaType(
+function normalizeJsonSchemaType(
   jsonSchemaType?: unknown,
 ): [string | undefined, boolean] {
   if (typeof jsonSchemaType === 'string') {
@@ -375,17 +910,154 @@ function convertSchemaField(field: string, value: unknown): unknown {
     return Object.fromEntries(
       Object.entries(value).map(([name, property]) => [
         name,
-        openApiSchemaToGeminiSchema(property),
+        convertOpenApiSchemaNode(property),
       ]),
     );
   }
-  if (field === 'items' && isPlainObject(value)) {
-    return openApiSchemaToGeminiSchema(value);
+  if (field === 'items') {
+    if (value === true) {
+      return {type: Type.OBJECT};
+    }
+    if (isPlainObject(value)) {
+      return convertOpenApiSchemaNode(value);
+    }
+    return undefined;
   }
-  if (field === 'anyOf' && Array.isArray(value)) {
-    return value.map((item) => openApiSchemaToGeminiSchema(item));
+  if (field === 'enum' && Array.isArray(value)) {
+    const filtered = value.filter((v) => v != null).map(String);
+    return filtered.length > 0 ? filtered : undefined;
+  }
+  if (
+    STRINGIFIED_CONSTRAINT_FIELD_SET.has(field) &&
+    typeof value === 'number'
+  ) {
+    return Number.isFinite(value) ? String(value) : undefined;
   }
   return value;
+}
+
+function isNullSchema(value: unknown): boolean {
+  return isPlainObject(value) && value['type'] === 'null';
+}
+
+/**
+ * Removes the `anyOf` and `oneOf` keys from `schema` and returns their
+ * branches, or `undefined` when the schema has neither.
+ *
+ * The Gemini `Schema` has no `oneOf`, so its branches are folded into `anyOf`.
+ * This widens the schema slightly: `anyOf` also accepts a value that matches
+ * more than one branch. A schema may carry both keys, so the branches are
+ * accumulated rather than replaced.
+ */
+function takeUnionBranches(
+  schema: Record<string, unknown>,
+): unknown[] | undefined {
+  let branches: unknown[] | undefined;
+  for (const [key, value] of Object.entries(schema)) {
+    const field = toGeminiSchemaField(key);
+    if (field !== 'anyOf' && field !== 'oneOf') {
+      continue;
+    }
+    delete schema[key];
+    if (Array.isArray(value)) {
+      branches = [...(branches ?? []), ...value];
+    }
+  }
+  return branches;
+}
+
+function convertOpenApiSchemaNode(openApiSchema?: unknown): Schema | undefined {
+  if (openApiSchema === undefined || openApiSchema === null) {
+    return undefined;
+  }
+  if (!isPlainObject(openApiSchema)) {
+    throw new TypeError('openApiSchema must be a plain object');
+  }
+
+  const source: Record<string, unknown> = {...openApiSchema};
+  let unionNullable = false;
+  let anyOf: Schema[] | undefined;
+  const branches = takeUnionBranches(source);
+  if (branches) {
+    const nonNullBranches = branches.filter((branch) => !isNullSchema(branch));
+    unionNullable = nonNullBranches.length !== branches.length;
+    if (nonNullBranches.length === 1 && isPlainObject(nonNullBranches[0])) {
+      // The parent's own keys, such as `description`, describe the property
+      // and take precedence over the same keys on the branch. The merged
+      // schema is converted again, because the branch may itself be a union.
+      const merged = convertOpenApiSchemaNode({
+        ...nonNullBranches[0],
+        ...source,
+      }) as Schema;
+      if (unionNullable) {
+        merged.nullable = true;
+      }
+      return merged;
+    } else if (nonNullBranches.length > 0) {
+      anyOf = nonNullBranches.map(
+        (branch) => convertOpenApiSchemaNode(branch) as Schema,
+      );
+    }
+  }
+
+  const [schemaType, typeNullable] = normalizeJsonSchemaType(source['type']);
+  source['type'] = schemaType;
+  if (typeNullable || unionNullable) {
+    source['nullable'] = true;
+  }
+  // A schema with no type at all fails with "one_of or any_of must specify a
+  // type", so an untyped schema is treated as an object. A union is left
+  // untyped, because its branches carry the types.
+  if (!source['type'] && !anyOf) {
+    source['type'] = 'object';
+  }
+
+  // Every key is checked against GEMINI_SCHEMA_FIELDS before it is written, so
+  // the accumulated record holds only fields the Gemini `Schema` declares.
+  const converted: Record<string, unknown> = {};
+  let forbidItems = false;
+  let enumHasNull = false;
+  for (const [key, value] of Object.entries(source)) {
+    const field = toGeminiSchemaField(key);
+    if (
+      value === undefined ||
+      value === null ||
+      !GEMINI_SCHEMA_FIELDS.has(field) ||
+      GEMINI_REJECTED_SCHEMA_FIELDS.has(field)
+    ) {
+      continue;
+    }
+    if (field === 'format') {
+      // The format is checked against the declared type, read before an
+      // untyped schema defaults to an object.
+      if (keepsGeminiFormat(schemaType, value)) {
+        converted[field] = value;
+      }
+      continue;
+    }
+    if (field === 'items' && value === false) {
+      forbidItems = true;
+      continue;
+    }
+    if (field === 'enum' && Array.isArray(value) && value.includes(null)) {
+      enumHasNull = true;
+    }
+    const convertedValue = convertSchemaField(field, value);
+    if (convertedValue !== undefined) {
+      converted[field] = convertedValue;
+    }
+  }
+  if (forbidItems) {
+    // JSON Schema `items: false` forbids any element, i.e. an empty array.
+    converted['maxItems'] = '0';
+  }
+  if (enumHasNull) {
+    converted['nullable'] = true;
+  }
+  if (anyOf) {
+    converted['anyOf'] = anyOf;
+  }
+  return converted as Schema;
 }
 
 /**
@@ -393,12 +1065,18 @@ function convertSchemaField(field: string, value: unknown): unknown {
  *
  * This is the counterpart of `toGeminiSchema` for an arbitrary OpenAPI schema
  * rather than an MCP tool input schema. An OpenAPI document may carry any key
- * it likes, so a key the Gemini `Schema` does not declare is dropped instead of
- * being forwarded to a backend that rejects it.
+ * it likes, so nullish fields and keys the Gemini `Schema` does not declare are
+ * dropped instead of being forwarded to a backend that rejects them.
+ *
+ * `oneOf` branches are folded into `anyOf`. A `{type: 'null'}` branch is
+ * removed and marks the schema `nullable`. When only one branch remains, it is
+ * merged into the parent schema instead of being kept as a one-item `anyOf`.
  *
  * @param openApiSchema The OpenAPI schema, which may be any value.
  * @returns The converted schema, or `undefined` when there is no input.
- * @throws {TypeError} If the input is neither an object nor nullish.
+ * @throws {TypeError} If the input is neither nullish nor a plain object
+ *   (`Object.prototype` or `null` prototype).
+ * @throws {InputValidationError} If schema dereferencing exceeds depth or node limits.
  */
 export function openApiSchemaToGeminiSchema(
   openApiSchema?: unknown,
@@ -407,33 +1085,8 @@ export function openApiSchemaToGeminiSchema(
     return undefined;
   }
   if (!isPlainObject(openApiSchema)) {
-    throw new TypeError('openapi_schema must be a dictionary');
+    throw new TypeError('openApiSchema must be a plain object');
   }
 
-  const source: Record<string, unknown> = {...openApiSchema};
-  const [schemaType, nullable] = normalizeJsonSchemaType(source['type']);
-  source['type'] = schemaType;
-  if (nullable) {
-    source['nullable'] = true;
-  }
-  // A schema with no type at all fails with "one_of or any_of must specify a
-  // type", so an untyped schema is treated as an object.
-  if (!source['type']) {
-    source['type'] = 'object';
-  }
-
-  // Every key is checked against GEMINI_SCHEMA_FIELDS before it is written, so
-  // the accumulated record holds only fields the Gemini `Schema` declares.
-  const converted: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
-    const field = toGeminiSchemaField(key);
-    if (
-      !GEMINI_SCHEMA_FIELDS.has(field) ||
-      GEMINI_REJECTED_SCHEMA_FIELDS.has(field)
-    ) {
-      continue;
-    }
-    converted[field] = convertSchemaField(field, value);
-  }
-  return converted as Schema;
+  return convertOpenApiSchemaNode(dereferenceSchema(openApiSchema));
 }

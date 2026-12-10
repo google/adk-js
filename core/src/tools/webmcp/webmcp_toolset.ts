@@ -36,7 +36,7 @@ export interface WebMCPToolsetOptions {
  * page through the handlers it published instead of scraping the DOM. Each
  * tool's own `execute` runs in the page, so its UI updates as a side effect.
  *
- * Unlike {@link MCPToolset}, nothing is transported anywhere: discovery and
+ * Unlike {@link McpToolset}, nothing is transported anywhere: discovery and
  * execution are same-document browser calls.
  *
  * Outside a browser, or in a browser without WebMCP, `getTools()` returns an

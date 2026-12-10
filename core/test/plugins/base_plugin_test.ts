@@ -12,11 +12,12 @@ import {
   createEvent,
   Event,
   InvocationContext,
+  isBasePlugin,
   LlmRequest,
   LlmResponse,
 } from '@google/adk';
 import {Content} from '@google/genai';
-import {describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {ContextCompactionTrigger} from '../../src/plugins/base_plugin.js';
 import {resetLogger, setLogger} from '../../src/utils/logger.js';
 
@@ -150,6 +151,14 @@ describe('BasePlugin', () => {
   const mockLlmResponse = {} as LlmResponse;
   const mockEvent = {} as Event;
   const mockError = new Error('mock error');
+
+  beforeEach(() => {
+    vi.stubEnv('ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
 
   it('should initialize with the correct name', () => {
     const pluginName = 'my_test_plugin';
@@ -427,5 +436,107 @@ describe('BasePlugin', () => {
     } finally {
       resetLogger();
     }
+  });
+});
+
+describe('isBasePlugin', () => {
+  it('returns true for BasePlugin subclass instances', () => {
+    expect(isBasePlugin(new TestablePlugin('myPlugin'))).toBe(true);
+    expect(isBasePlugin(new FullOverridePlugin('overridePlugin'))).toBe(true);
+  });
+
+  it('returns true for BasePlugin subclass prototypes', () => {
+    expect(isBasePlugin(TestablePlugin.prototype)).toBe(true);
+    expect(isBasePlugin(FullOverridePlugin.prototype)).toBe(true);
+  });
+
+  it('returns true for cross-copy objects carrying the shared signature symbol', () => {
+    const crossCopyPlugin = {
+      name: 'crossCopyPlugin',
+      [Symbol.for('google.adk.basePlugin')]: true,
+    };
+    expect(isBasePlugin(crossCopyPlugin)).toBe(true);
+  });
+
+  it('defines a non-enumerable signature getter on BasePlugin.prototype and keeps BasePlugin structurally implementable', () => {
+    const plugin = new TestablePlugin('nonEnumerablePlugin');
+    const descriptor = Object.getOwnPropertyDescriptor(
+      BasePlugin.prototype,
+      Symbol.for('google.adk.basePlugin'),
+    );
+
+    expect(descriptor?.enumerable).toBe(false);
+    expect(typeof descriptor?.get).toBe('function');
+    expect(Object.keys(plugin)).toEqual(['name']);
+
+    class StructuralPlugin implements BasePlugin {
+      readonly name = 'structuralPlugin';
+      async onUserMessageCallback() {
+        return undefined;
+      }
+      async beforeRunCallback() {
+        return undefined;
+      }
+      async onEventCallback() {
+        return undefined;
+      }
+      async afterRunCallback() {}
+      async onAgentErrorCallback() {}
+      async onRunErrorCallback() {}
+      async beforeAgentCallback() {
+        return undefined;
+      }
+      async afterAgentCallback() {
+        return undefined;
+      }
+      async beforeNodeCallback() {
+        return undefined;
+      }
+      async afterNodeCallback() {
+        return undefined;
+      }
+      async beforeModelCallback() {
+        return undefined;
+      }
+      async afterModelCallback() {
+        return undefined;
+      }
+      async onModelErrorCallback() {
+        return undefined;
+      }
+      async beforeToolSelection() {
+        return undefined;
+      }
+      async beforeContextCompaction() {}
+      async afterContextCompaction() {}
+      async beforeToolCallback() {
+        return undefined;
+      }
+      async afterToolCallback() {
+        return undefined;
+      }
+      async onToolErrorCallback() {
+        return undefined;
+      }
+    }
+
+    const structural: BasePlugin = new StructuralPlugin();
+    expect(structural.name).toBe('structuralPlugin');
+  });
+
+  it('returns false for null, undefined, primitives, plain objects, and wrong symbol values', () => {
+    expect(isBasePlugin(null)).toBe(false);
+    expect(isBasePlugin(undefined)).toBe(false);
+    expect(isBasePlugin('plugin')).toBe(false);
+    expect(isBasePlugin(42)).toBe(false);
+    expect(isBasePlugin(true)).toBe(false);
+    expect(isBasePlugin(() => {})).toBe(false);
+    expect(isBasePlugin({name: 'plainPlugin'})).toBe(false);
+    expect(
+      isBasePlugin({
+        name: 'badSignaturePlugin',
+        [Symbol.for('google.adk.basePlugin')]: false,
+      }),
+    ).toBe(false);
   });
 });

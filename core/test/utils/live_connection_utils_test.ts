@@ -4,8 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GroundingMetadata, LiveServerGoAway} from '@google/genai';
+import {
+  GroundingMetadata,
+  LiveServerGoAway,
+  type LiveServerMessage,
+  type Part,
+} from '@google/genai';
 import {describe, expect, it} from 'vitest';
+import type {LlmResponse} from '../../src/models/llm_response.js';
 import {LiveResponseAggregator} from '../../src/utils/live_connection_utils.js';
 import {liveServerMessage} from './live_server_message_test_utils.js';
 
@@ -499,5 +505,90 @@ describe('LiveResponseAggregator', () => {
         modelVersion: 'gemini-2.5-flash',
       },
     ]);
+  });
+
+  const turn = (
+    agg: LiveResponseAggregator,
+    serverContent: NonNullable<LiveServerMessage['serverContent']>,
+  ) => Array.from(agg.processMessage(liveServerMessage({serverContent})));
+
+  const call = (id: string, args: Record<string, unknown> = {}): Part => ({
+    functionCall: {id, name: 'checkStatus', args},
+  });
+
+  const modelMsg = (parts: Part[], extra: Partial<LlmResponse> = {}) => ({
+    content: {role: 'model', parts},
+    ...extra,
+  });
+
+  it('splits mixed text and functionCall modelTurn into partial text, full text, and non-partial functionCall', () => {
+    const agg = new LiveResponseAggregator();
+    const fc = call('fc-1', {target: 'job-1'});
+    expect(
+      turn(agg, {modelTurn: {role: 'model', parts: [{text: 'Earlier '}]}}),
+    ).toHaveLength(1);
+    const res = turn(agg, {
+      modelTurn: {role: 'model', parts: [{text: 'checking'}, fc]},
+    });
+    expect(res).toEqual([
+      modelMsg([{text: 'checking'}], {partial: true}),
+      modelMsg([{text: 'Earlier checking'}], {partial: false}),
+      modelMsg([fc]),
+    ]);
+    expect('partial' in res[2]).toBe(false);
+  });
+
+  it('preserves groundingMetadata and flushes pendingGroundingMetadata once without leaking across mixed turnComplete turns', () => {
+    const agg = new LiveResponseAggregator();
+    const gm: GroundingMetadata = {
+      groundingChunks: [{web: {uri: 'https://x.test'}}],
+    };
+    const fc = call('fc-2');
+
+    expect(
+      turn(agg, {
+        modelTurn: {role: 'model', parts: [{text: 'Checking'}, fc]},
+        turnComplete: true,
+        interrupted: false,
+        groundingMetadata: gm,
+      }),
+    ).toEqual([
+      modelMsg([{text: 'Checking'}], {partial: true, interrupted: false}),
+      modelMsg([{text: 'Checking'}], {partial: false, groundingMetadata: gm}),
+      modelMsg([fc], {interrupted: false}),
+      {turnComplete: true, interrupted: false, groundingMetadata: gm},
+    ]);
+
+    turn(agg, {
+      modelTurn: {role: 'model', parts: [{text: 'First '}]},
+      groundingMetadata: gm,
+    });
+    expect(
+      turn(agg, {
+        modelTurn: {role: 'model', parts: [{text: 'second'}, fc]},
+        turnComplete: true,
+      }),
+    ).toEqual([
+      modelMsg([{text: 'second'}], {partial: true}),
+      modelMsg([{text: 'First second'}], {
+        partial: false,
+        groundingMetadata: gm,
+      }),
+      modelMsg([fc]),
+      {turnComplete: true},
+    ]);
+
+    expect(turn(agg, {groundingMetadata: gm, turnComplete: true})).toEqual([
+      {turnComplete: true, groundingMetadata: gm},
+    ]);
+    expect(turn(agg, {turnComplete: true})).toEqual([{turnComplete: true}]);
+  });
+
+  it('keeps functionCall non-partial when paired with empty text', () => {
+    const agg = new LiveResponseAggregator();
+    const fc = call('fc-3');
+    const res = turn(agg, {modelTurn: {parts: [{text: ''}, fc]}});
+    expect(res).toEqual([{content: {parts: [{text: ''}, fc]}}]);
+    expect('partial' in res[0]).toBe(false);
   });
 });

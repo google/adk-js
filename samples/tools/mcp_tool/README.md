@@ -2,8 +2,8 @@
 
 ## Overview
 
-`MCPToolset` connects to a Model Context Protocol server, discovers the tools it
-advertises, and gives an agent one `MCPTool` per remote operation. This sample
+`McpToolset` connects to a Model Context Protocol server, discovers the tools it
+advertises, and gives an agent one `McpTool` per remote operation. This sample
 spawns `mcp_server.mjs`, a local stdio MCP server sitting beside `agent.ts`, and
 exercises the whole MCP workflow without an external service:
 
@@ -11,10 +11,10 @@ exercises the whole MCP workflow without an external service:
   converts its declaration parameters into an MCP `Tool` schema with
   `genaiSchemaToJsonSchema`, alongside a `list_incidents` tool and an
   `oncall_runbook` text resource.
-- `mcp_oncall_agent` receives the full `MCPToolset` plus `LoadMcpResourceTool`
+- `mcp_oncall_agent` receives the full `McpToolset` plus `LoadMcpResourceTool`
   so it can call every server tool and load `oncall_runbook` into the prompt.
-- `status_agent` receives a second `MCPToolset` configured with `prefix: 'ops'`
-  and `toolFilter: ['ops_lookup_service_status']`.
+- `status_agent` receives a second `McpToolset` configured with
+  `toolNamePrefix: 'ops'` and `toolFilter: ['lookup_service_status']`.
 
 Set `GEMINI_API_KEY` to run the agent against the bundled stdio server, or set
 `MCP_SSE_URL` (and optionally `MCP_SSE_TOKEN`) to connect over
@@ -51,13 +51,13 @@ npm run sample -- samples/tools/mcp_tool/agent.ts
 
 ```mermaid
 graph TD
-    RootAgent["mcp_oncall_agent"] -->|all tools| MainToolset("MCPToolset")
+    RootAgent["mcp_oncall_agent"] -->|all tools| MainToolset("McpToolset")
     RootAgent -->|loads resources| ResourceTool("LoadMcpResourceTool")
     MainToolset --> LookupStatus("lookup_service_status")
     MainToolset --> ListIncidents("list_incidents")
     ResourceTool --> Runbook("oncall_runbook")
     RootAgent -->|transfers to| StatusAgent["status_agent"]
-    StatusAgent -->|prefix + toolFilter| StatusToolset("MCPToolset (ops)")
+    StatusAgent -->|toolNamePrefix + toolFilter| StatusToolset("McpToolset (ops)")
     StatusToolset --> PrefixedLookup("ops_lookup_service_status")
 ```
 
@@ -87,25 +87,56 @@ const sseParams: SseConnectionParams | undefined = process.env.MCP_SSE_URL
   : undefined;
 ```
 
-**Namespace and filter a toolset for a sub-agent.** `MCPToolset` applies
-`prefix` before `toolFilter`, so a string-array filter matches the prefixed
-name (`ops_lookup_service_status`), while `MCPTool` strips the prefix before
-calling the server.
+**Namespace and filter a toolset for a sub-agent.** `McpToolset` runs
+`toolFilter` against the server's unprefixed tool names (`getTools()` returns
+unprefixed `McpTool` instances whose `rawMcpTool` getter holds the original
+server `Tool` definition), while `LlmAgent` calls `getToolsWithPrefix()` to
+expose `ops_lookup_service_status` to `status_agent` without mutating the
+underlying tool. `McpTool` sends the unprefixed name `lookup_service_status`
+when calling the server.
 
 ```ts
-const statusToolset = new MCPToolset(
+const statusToolset = new McpToolset({
   connectionParams,
-  ['ops_lookup_service_status'],
-  'ops',
-);
+  toolFilter: ['lookup_service_status'],
+  toolNamePrefix: 'ops',
+});
 ```
+
+**Authenticate tool calls (experimental).** Pass the options object with an
+`authConfig` to send a credential with each tool call to an HTTP MCP server.
+The bundled stdio server takes no credentials, and stdio connections ignore
+authentication headers, so this sample's agent does not use it.
+
+```ts
+import {AuthCredentialTypes, McpToolset} from '@google/adk';
+
+const authToolset = new McpToolset({
+  connectionParams: {
+    type: 'StreamableHTTPConnectionParams',
+    url: 'http://localhost:8788/mcp',
+  },
+  authConfig: {
+    authScheme: {type: 'apiKey', in: 'header', name: 'X-API-Key'},
+    rawAuthCredential: {
+      authType: AuthCredentialTypes.API_KEY,
+      apiKey: process.env.MCP_API_KEY,
+    },
+    credentialKey: 'mcp-api-key',
+  },
+});
+```
+
+The options object also takes `authScheme` and `authCredential` in place of
+`authConfig`; the credential key is then derived from them unless you give
+`credentialKey`.
 
 **Load MCP server resources into the prompt.** `LoadMcpResourceTool` lists the
 server's resources before each model call and reads the ones the model requests
 via `load_mcp_resource`.
 
 ```ts
-const mcpToolset = new MCPToolset(connectionParams);
+const mcpToolset = new McpToolset(connectionParams);
 const loadMcpResource = new LoadMcpResourceTool(mcpToolset);
 ```
 
@@ -121,4 +152,4 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 ## Related Guides
 
-- [MCP tool](../../../docs/guides/tools/mcp_tool/index.md) - Connecting `MCPToolset` over stdio, Streamable HTTP, or SSE, reading MCP resources, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](../../../docs/guides/tools/mcp_tool/index.md) - Connecting `McpToolset` over stdio, Streamable HTTP, or SSE, reading MCP resources, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.

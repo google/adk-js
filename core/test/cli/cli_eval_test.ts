@@ -8,40 +8,62 @@ import {
   BaseAgent,
   BaseTool,
   Context,
+  convertEvalSetToSchema,
+  type CreateEvalSetRequest,
   createEvent,
+  DatabaseSessionService,
+  type DatabaseSessionServiceOptions,
   DEFAULT_CRITERIA,
   EVAL_SESSION_ID_PREFIX,
+  EvalCase,
   EvalCaseResult,
   EvalEntry,
   EvalResult,
+  EvalSet,
   EvalStatus,
   Event,
   getEvaluationCriteriaOrDefault,
+  getRegisteredEvalMetrics,
   getRootAgent,
+  getSessionServiceFromUri,
   InMemorySessionService,
   InputValidationError,
   INTERNAL_METADATA_PREFIX,
   InvocationContext,
+  type ListEvalResultsResponse,
+  type ListEvalSetsResponse,
+  type ListMetricsInfoResponse,
   LlmAgent,
+  loadEvalSetFromFile,
   LocalEvalSetResultsManager,
+  LocalEvalSetsManager,
+  type MetricInfo,
+  type MetricInterval,
+  type MetricValueInfo,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
   NotFoundError,
   parseAndGetEvalsToRun,
+  prettyPrintEvalResult,
+  RESPONSE_EVALUATION_SCORE_KEY,
   RESPONSE_MATCH_SCORE_KEY,
+  type RunEvalRequest,
+  type RunEvalResponse,
   runEvals,
+  Runner,
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
+import {MikroORM} from '@mikro-orm/core';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {
   createEvalSetResult,
   parseEvalSetResultJson,
-  validatePathSegment,
 } from '../../src/cli/cli_eval.js';
+import {validatePathSegment} from '../../src/cli/utils/path_validation.js';
 
 class DeterministicEvalAgent extends BaseAgent {
   constructor() {
@@ -126,6 +148,62 @@ describe('cli/cli_eval', () => {
     expect(EvalStatus.NOT_EVALUATED).toBe(3);
   });
 
+  describe('getRegisteredEvalMetrics', () => {
+    it('returns descriptors for the three registered evaluation metrics', () => {
+      const metrics: MetricInfo[] = getRegisteredEvalMetrics();
+      const closedUnitInterval: MetricInterval = {
+        minValue: 0,
+        openAtMin: false,
+        maxValue: 1,
+        openAtMax: false,
+      };
+      const expectedValueInfo: MetricValueInfo = {
+        interval: closedUnitInterval,
+      };
+      const responsePayload: ListMetricsInfoResponse = {metricsInfo: metrics};
+
+      expect(responsePayload.metricsInfo).toHaveLength(3);
+      expect(metrics.map((m) => m.metricName)).toEqual([
+        TOOL_TRAJECTORY_SCORE_KEY,
+        RESPONSE_MATCH_SCORE_KEY,
+        RESPONSE_EVALUATION_SCORE_KEY,
+      ]);
+
+      for (const metric of metrics) {
+        expect(metric.description).toEqual(expect.any(String));
+        expect((metric.description ?? '').length).toBeGreaterThan(0);
+        expect(metric.requiresThreshold).toBe(true);
+        expect(metric.metricValueInfo).toEqual(expectedValueInfo);
+      }
+    });
+
+    it('returns fresh copies so mutating a returned descriptor does not affect subsequent calls', () => {
+      const first = getRegisteredEvalMetrics();
+      const firstMetric = first[0];
+      expect(firstMetric).toBeDefined();
+      if (firstMetric) {
+        firstMetric.metricName = 'mutated-metric';
+        firstMetric.requiresThreshold = false;
+        if (firstMetric.metricValueInfo.interval) {
+          firstMetric.metricValueInfo.interval.minValue = -10;
+          firstMetric.metricValueInfo.interval.maxValue = 999;
+        }
+      }
+      first.pop();
+
+      const second = getRegisteredEvalMetrics();
+      expect(second).toHaveLength(3);
+      expect(second[0]?.metricName).toBe(TOOL_TRAJECTORY_SCORE_KEY);
+      expect(second[0]?.requiresThreshold).toBe(true);
+      expect(second[0]?.metricValueInfo.interval).toEqual({
+        minValue: 0,
+        openAtMin: false,
+        maxValue: 1,
+        openAtMax: false,
+      });
+    });
+  });
+
   describe('getEvaluationCriteriaOrDefault', () => {
     it('returns DEFAULT_CRITERIA when no config file is provided', () => {
       expect(getEvaluationCriteriaOrDefault()).toEqual(DEFAULT_CRITERIA);
@@ -150,12 +228,12 @@ describe('cli/cli_eval', () => {
       });
     });
 
-    it('throws when the config file does not contain a criteria dictionary', () => {
+    it('throws when the config file does not contain a criteria object', () => {
       const configPath = path.join(tempDir, 'bad_config.json');
       fs.writeFileSync(configPath, JSON.stringify({wrong: 123}));
 
       expect(() => getEvaluationCriteriaOrDefault(configPath)).toThrow(
-        /Expected a 'criteria' dictionary/,
+        /Expected a 'criteria' object/,
       );
     });
   });
@@ -187,6 +265,83 @@ describe('cli/cli_eval', () => {
         'd:/evals/set3.evalset.json': ['case_c'],
       });
     });
+
+    it('trims eval case IDs and omits empty or whitespace-only entries in comma-separated lists', () => {
+      const parsed = parseAndGetEvalsToRun([
+        'set1: caseA , , caseB ,   ,',
+        'set2: ,  ',
+      ]);
+
+      expect(parsed).toEqual({
+        set1: ['caseA', 'caseB'],
+        set2: [],
+      });
+    });
+
+    it('handles eval set IDs matching Object.prototype property names safely', () => {
+      const parsed = parseAndGetEvalsToRun([
+        'constructor:caseA',
+        'toString:caseB',
+        'constructor:caseC',
+      ]);
+
+      expect(parsed).toEqual({
+        constructor: ['caseA', 'caseC'],
+        toString: ['caseB'],
+      });
+    });
+  });
+
+  describe('getSessionServiceFromUri', () => {
+    it('forwards DatabaseSessionServiceOptions to DatabaseSessionService', async () => {
+      const initSpy = vi.spyOn(MikroORM, 'init');
+      try {
+        const dbOptions: DatabaseSessionServiceOptions = {
+          debug: false,
+          allowGlobalContext: true,
+          staleSession: 'reload',
+        };
+        const service = getSessionServiceFromUri(
+          'sqlite:///:memory:',
+          dbOptions,
+        );
+
+        expect(service).toBeInstanceOf(DatabaseSessionService);
+
+        const key = {
+          appName: 'evalApp',
+          userId: 'user-1',
+          sessionId: 'session-1',
+        };
+        const session = await service.createSession(key);
+        const concurrentSession = await service.getSession(key);
+        expect(concurrentSession).toBeDefined();
+        if (concurrentSession) {
+          await service.appendEvent({
+            session: concurrentSession,
+            event: createEvent({timestamp: Date.now() + 10}),
+          });
+        }
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({timestamp: Date.now() + 20}),
+          }),
+        ).resolves.toBeDefined();
+
+        expect(initSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dbName: ':memory:',
+            debug: false,
+            allowGlobalContext: true,
+          }),
+        );
+        const orm = await initSpy.mock.results[0]?.value;
+        await orm?.close();
+      } finally {
+        initSpy.mockRestore();
+      }
+    });
   });
 
   describe('getRootAgent and tryGetResetFunc', () => {
@@ -206,6 +361,21 @@ describe('cli/cli_eval', () => {
 
       const resetFn = await tryGetResetFunc(tempDir);
       expect(typeof resetFn).toBe('function');
+    });
+
+    it('prefers resetData over reset_data when both are exported', async () => {
+      const agentFile = path.join(tempDir, 'precedence_agent.js');
+      fs.writeFileSync(
+        agentFile,
+        [
+          `export function resetData() { return 'camel-reset'; }`,
+          `export function reset_data() { return 'snake-reset'; }`,
+        ].join('\n'),
+      );
+
+      const resetFn = await tryGetResetFunc(agentFile);
+      expect(typeof resetFn).toBe('function');
+      expect(await resetFn?.()).toBe('camel-reset');
     });
 
     it('throws when module does not export a BaseAgent', async () => {
@@ -371,6 +541,157 @@ describe('cli/cli_eval', () => {
       expect(results).toHaveLength(1);
       expect(interceptedOutput).toEqual({result: 'mocked_value_42'});
       expect(subLlmAgent.beforeToolCallback).toBeUndefined();
+    });
+
+    it.each([
+      ['a result key', {result: 'mocked_value_42'}],
+      ['no result key', {status: 'shipped'}],
+      ['a result key and extra keys', {result: 'x', extra: 1}],
+    ])(
+      'stubs a tool call with the declared tool response that has %s',
+      async (_label, declaredResponse) => {
+        let interceptedOutput: Record<string, unknown> | undefined;
+        const subLlmAgent = new LlmAgent({
+          name: 'sub_llm',
+          model: 'gemini-2.5-flash',
+        });
+
+        class CallbackCheckingAgent extends BaseAgent {
+          constructor() {
+            super({name: 'callback_checking_agent', subAgents: [subLlmAgent]});
+          }
+
+          protected override async *runAsyncImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            const cb = subLlmAgent.beforeToolCallback;
+            if (typeof cb === 'function') {
+              interceptedOutput = await cb({
+                tool: {name: 'lookup_item'} as BaseTool,
+                args: {id: 42},
+                context: {} as Context,
+              });
+            }
+            yield createEvent({
+              invocationId: ctx.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'done'}]},
+            });
+          }
+
+          protected override async *runLiveImpl(
+            ctx: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            yield* this.runAsyncImpl(ctx);
+          }
+        }
+
+        const structuredCase: EvalCase = {
+          evalId: 'structured_mock_case',
+          conversation: [
+            {
+              userContent: {role: 'user', parts: [{text: 'check item'}]},
+              finalResponse: {role: 'model', parts: [{text: 'done'}]},
+              intermediateData: {
+                toolUses: [{id: 'call_1', name: 'lookup_item', args: {id: 42}}],
+                toolResponses: [
+                  {
+                    id: 'call_1',
+                    name: 'lookup_item',
+                    response: declaredResponse,
+                  },
+                ],
+                intermediateResponses: [],
+              },
+            },
+          ],
+        };
+
+        for await (const _res of runEvals(
+          {structured_set: [structuredCase]},
+          new CallbackCheckingAgent(),
+        )) {
+          // Consume results.
+        }
+
+        expect(interceptedOutput).toEqual(declaredResponse);
+      },
+    );
+
+    it('uses the default app name and user ID when sessionInput leaves them empty', async () => {
+      const structuredCase: EvalCase = {
+        evalId: 'empty_session_ids',
+        conversation: [
+          {
+            userContent: {role: 'user', parts: [{text: 'hello'}]},
+            finalResponse: {role: 'model', parts: [{text: 'Echo: hello'}]},
+          },
+        ],
+        sessionInput: {appName: '', userId: '', state: {foo: 'bar'}},
+      };
+
+      const results: EvalResult[] = [];
+      for await (const res of runEvals(
+        {structured_set: [structuredCase]},
+        new DeterministicEvalAgent(),
+      )) {
+        results.push(res);
+      }
+
+      expect(results[0].session_details?.appName).toBe('EvaluationGenerator');
+      expect(results[0].user_id).toBe('test_user_id');
+      expect(results[0].session_details?.state['foo']).toBe('bar');
+    });
+
+    it('closes the runner event generator via return when next rejects', async () => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, undefined> = {
+        next: async () => {
+          throw new Error('inference stream failure');
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const runAsyncSpy = vi
+        .spyOn(Runner.prototype, 'runAsync')
+        .mockReturnValue(customGenerator);
+
+      try {
+        const evalGenerator = runEvals({
+          evalCasesByEvalSetId: {
+            failingSet: [
+              {
+                evalId: 'failingCase',
+                conversation: [
+                  {
+                    userContent: {role: 'user', parts: [{text: 'hello'}]},
+                    finalResponse: {role: 'model', parts: [{text: 'world'}]},
+                  },
+                ],
+              },
+            ],
+          },
+          rootAgent: new DeterministicEvalAgent(),
+        });
+
+        await expect(evalGenerator.next()).rejects.toThrow(
+          'inference stream failure',
+        );
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      } finally {
+        runAsyncSpy.mockRestore();
+      }
     });
   });
 
@@ -606,6 +927,1001 @@ describe('cli/cli_eval', () => {
         parseEvalSetResultJson('{"unexpected_field": "value"}'),
       ).toThrow(/missing evalSetResultId or evalSetId/);
       expect(() => parseEvalSetResultJson('not valid json {')).toThrow();
+    });
+  });
+
+  describe('convertEvalSetToSchema', () => {
+    it('converts a complete legacy eval set with tool uses, intermediate responses, and initial session', () => {
+      const evalSetId = 'test_eval_set';
+      const evalSetInJsonFormat = [
+        {
+          name: 'roll_17_sided_dice_twice',
+          data: [
+            {
+              query: 'What can you do?',
+              expected_tool_use: [],
+              expected_intermediate_agent_responses: [],
+              reference:
+                'I can roll dice of different sizes and check if a number is prime. I can also use multiple tools in parallel.\n',
+            },
+            {
+              query: 'Roll a 17 sided dice twice for me',
+              expected_tool_use: [
+                {tool_name: 'roll_die', tool_input: {sides: 17}},
+                {tool_name: 'roll_die', tool_input: {sides: 17}},
+              ],
+              expected_intermediate_agent_responses: [
+                {author: 'agent1', text: 'thought1'},
+              ],
+              reference:
+                'I have rolled a 17 sided die twice. The first roll was 13 and the second roll was 4.\n',
+            },
+          ],
+          initial_session: {
+            state: {},
+            app_name: 'hello_world',
+            user_id: 'user',
+          },
+        },
+      ];
+
+      const evalSet = convertEvalSetToSchema(evalSetId, evalSetInJsonFormat);
+
+      expect(evalSet.evalSetId).toBe(evalSetId);
+      expect(evalSet.evalCases).toHaveLength(1);
+      expect(evalSet.evalCases[0].evalId).toBe('roll_17_sided_dice_twice');
+      expect(evalSet.evalCases[0].conversation).toHaveLength(2);
+      expect(evalSet.evalCases[0].sessionInput?.appName).toBe('hello_world');
+      expect(
+        evalSet.evalCases[0].conversation[1].intermediateData?.toolUses,
+      ).toHaveLength(2);
+      expect(
+        evalSet.evalCases[0].conversation[1].intermediateData
+          ?.intermediateResponses,
+      ).toEqual([['agent1', [{text: 'thought1'}]]]);
+    });
+
+    it('converts a minimal legacy eval set with only query and reference', () => {
+      const evalSet = convertEvalSetToSchema('test_eval_set', [
+        {
+          name: 'minimal_case',
+          data: [{query: 'Hello', reference: 'World'}],
+        },
+      ]);
+
+      expect(evalSet.evalSetId).toBe('test_eval_set');
+      expect(evalSet.evalCases).toHaveLength(1);
+      expect(evalSet.evalCases[0].evalId).toBe('minimal_case');
+      expect(evalSet.evalCases[0].conversation).toHaveLength(1);
+      expect(
+        evalSet.evalCases[0].conversation[0].userContent.parts?.[0]?.text,
+      ).toBe('Hello');
+      expect(
+        evalSet.evalCases[0].conversation[0].finalResponse?.parts?.[0]?.text,
+      ).toBe('World');
+    });
+
+    it('preserves empty toolUses and intermediateResponses arrays', () => {
+      const evalSet = convertEvalSetToSchema('test_eval_set', [
+        {
+          name: 'empty_lists',
+          data: [
+            {
+              query: 'Test',
+              reference: 'Test Ref',
+              expected_tool_use: [],
+              expected_intermediate_agent_responses: [],
+            },
+          ],
+        },
+      ]);
+
+      expect(evalSet.evalSetId).toBe('test_eval_set');
+      expect(evalSet.evalCases).toHaveLength(1);
+      expect(
+        evalSet.evalCases[0].conversation[0].intermediateData?.toolUses,
+      ).toEqual([]);
+      expect(
+        evalSet.evalCases[0].conversation[0].intermediateData
+          ?.intermediateResponses,
+      ).toEqual([]);
+    });
+
+    it('omits sessionInput when initial_session is an empty object', () => {
+      const evalSet = convertEvalSetToSchema('test_eval_set', [
+        {
+          name: 'empty_session',
+          data: [{query: 'Test', reference: 'Test Ref'}],
+          initial_session: {},
+        },
+      ]);
+
+      expect(evalSet.evalSetId).toBe('test_eval_set');
+      expect(evalSet.evalCases[0].sessionInput).toBeUndefined();
+    });
+
+    it('keeps mock_tool_output as a tool response linked to its tool use by id', () => {
+      const evalSet = convertEvalSetToSchema('test_eval_set', [
+        {
+          name: 'mocked_case',
+          data: [
+            {
+              query: 'check item',
+              reference: 'done',
+              expected_tool_use: [
+                {
+                  tool_name: 'lookup_item',
+                  tool_input: {id: 42},
+                  mock_tool_output: 'mocked_value_42',
+                },
+                {tool_name: 'other_tool', tool_input: {}},
+              ],
+            },
+          ],
+        },
+      ]);
+
+      const intermediateData =
+        evalSet.evalCases[0].conversation[0].intermediateData;
+      const [mockedToolUse, plainToolUse] = intermediateData?.toolUses ?? [];
+      expect(mockedToolUse.id).toEqual(expect.any(String));
+      expect(plainToolUse.id).toBeUndefined();
+      expect(intermediateData?.toolResponses).toEqual([
+        {
+          id: mockedToolUse.id,
+          name: 'lookup_item',
+          response: {result: 'mocked_value_42'},
+        },
+      ]);
+    });
+
+    it('throws InputValidationError when legacy eval set data has invalid field types', () => {
+      const invalidFormat = [
+        {
+          name: 123,
+          data: [
+            {
+              query: 456,
+              reference: 789,
+              expected_tool_use: [{tool_name: 123, tool_input: 456}],
+              expected_intermediate_agent_responses: [{author: 123, text: 456}],
+            },
+          ],
+          initial_session: {
+            state: 'invalid',
+            app_name: 123,
+            user_id: 456,
+          },
+        },
+      ];
+
+      expect(() =>
+        convertEvalSetToSchema('test_eval_set', invalidFormat),
+      ).toThrow(InputValidationError);
+    });
+  });
+
+  describe('loadEvalSetFromFile', () => {
+    it('loads a structured EvalSet file in the new format', () => {
+      const evalSet: EvalSet = {
+        evalSetId: 'new_format_eval_set',
+        evalCases: [
+          {
+            evalId: 'new_format_case',
+            conversation: [
+              {
+                invocationId: 'inv-1',
+                userContent: {parts: [{text: 'New Format Query'}]},
+                finalResponse: {parts: [{text: 'New Format Reference'}]},
+                creationTimestamp: 100,
+              },
+            ],
+            creationTimestamp: 100,
+          },
+        ],
+        creationTimestamp: 100,
+      };
+      const filePath = path.join(tempDir, 'new_format.json');
+      fs.writeFileSync(filePath, JSON.stringify(evalSet), 'utf-8');
+
+      const loaded = loadEvalSetFromFile(filePath, 'new_format_eval_set');
+      expect(loaded).toEqual(evalSet);
+    });
+
+    it('leaves out invocationId and creationTimestamp when the file omits them', () => {
+      const filePath = path.join(tempDir, 'no_optional_fields.json');
+      fs.writeFileSync(
+        filePath,
+        JSON.stringify({
+          evalSetId: 'sparse_set',
+          evalCases: [
+            {
+              evalId: 'sparse_case',
+              conversation: [{userContent: {parts: [{text: 'Query'}]}}],
+            },
+          ],
+        }),
+        'utf-8',
+      );
+
+      const loaded = loadEvalSetFromFile(filePath, 'sparse_set');
+      expect(loaded).not.toHaveProperty('creationTimestamp');
+      expect(loaded.evalCases[0]).not.toHaveProperty('creationTimestamp');
+      expect(loaded.evalCases[0].conversation[0]).not.toHaveProperty(
+        'invocationId',
+      );
+      expect(loaded.evalCases[0].conversation[0]).not.toHaveProperty(
+        'creationTimestamp',
+      );
+    });
+
+    it('loads and converts an eval set file in the legacy array format', () => {
+      const oldFormatJson = [
+        {
+          name: 'old_format_case',
+          data: [
+            {query: 'Old Format Query', reference: 'Old Format Reference'},
+          ],
+        },
+      ];
+      const filePath = path.join(tempDir, 'old_format.json');
+      fs.writeFileSync(filePath, JSON.stringify(oldFormatJson), 'utf-8');
+
+      const loaded = loadEvalSetFromFile(filePath, 'old_format_eval_set');
+      expect(loaded.evalSetId).toBe('old_format_eval_set');
+      expect(loaded.name).toBe('old_format_eval_set');
+      expect(loaded.evalCases).toHaveLength(1);
+      expect(loaded.evalCases[0].evalId).toBe('old_format_case');
+      expect(
+        loaded.evalCases[0].conversation[0].userContent.parts?.[0]?.text,
+      ).toBe('Old Format Query');
+      expect(
+        loaded.evalCases[0].conversation[0].finalResponse?.parts?.[0]?.text,
+      ).toBe('Old Format Reference');
+    });
+
+    it('throws when the eval set file does not exist', () => {
+      expect(() =>
+        loadEvalSetFromFile(
+          path.join(tempDir, 'nonexistent_file.json'),
+          'test_eval_set',
+        ),
+      ).toThrow();
+    });
+
+    it('throws SyntaxError when the file contains invalid JSON', () => {
+      const filePath = path.join(tempDir, 'invalid.json');
+      fs.writeFileSync(filePath, 'invalid json', 'utf-8');
+
+      expect(() => loadEvalSetFromFile(filePath, 'test_eval_set')).toThrow(
+        SyntaxError,
+      );
+    });
+
+    it('throws InputValidationError when JSON matches neither EvalSet nor legacy array', () => {
+      const filePath = path.join(tempDir, 'invalid_data.json');
+      fs.writeFileSync(filePath, '{"invalid": "data"}', 'utf-8');
+
+      expect(() => loadEvalSetFromFile(filePath, 'test_eval_set')).toThrow(
+        InputValidationError,
+      );
+    });
+  });
+
+  describe('LocalEvalSetsManager', () => {
+    it('creates an eval set file and loads it back with getEvalSet', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      const created = manager.createEvalSet('test_app', 'test_eval_set');
+
+      expect(created.evalSetId).toBe('test_eval_set');
+      expect(created.evalCases).toEqual([]);
+
+      const loaded = manager.getEvalSet('test_app', 'test_eval_set');
+      expect(loaded).toEqual(created);
+    });
+
+    it('throws InputValidationError when the eval set already exists', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+      manager.addEvalCase('test_app', 'test_eval_set', {
+        evalId: 'kept_case',
+        conversation: [],
+      });
+
+      expect(() => manager.createEvalSet('test_app', 'test_eval_set')).toThrow(
+        new InputValidationError(
+          'EvalSet test_eval_set already exists for app test_app.',
+        ),
+      );
+      expect(
+        manager.getEvalCase('test_app', 'test_eval_set', 'kept_case'),
+      ).toBeDefined();
+    });
+
+    it('rewrites a legacy file as a structured EvalSet and keeps its mock tool outputs', () => {
+      const appDir = path.join(tempDir, 'test_app');
+      fs.mkdirSync(appDir, {recursive: true});
+      const legacyEntries: EvalEntry[] = [
+        {
+          name: 'legacy_case',
+          data: [
+            {
+              query: 'check item',
+              expected_tool_use: [
+                {
+                  tool_name: 'lookup_item',
+                  tool_input: {id: 42},
+                  mock_tool_output: 'mocked_value_42',
+                },
+              ],
+              expected_intermediate_agent_responses: [],
+              reference: 'done',
+            },
+          ],
+        },
+      ];
+      const filePath = path.join(appDir, 'legacy_set.evalset.json');
+      fs.writeFileSync(filePath, JSON.stringify(legacyEntries), 'utf-8');
+
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.addEvalCase('test_app', 'legacy_set', {
+        evalId: 'new_case',
+        conversation: [],
+      });
+
+      const rewritten = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      expect(Array.isArray(rewritten)).toBe(false);
+      expect(rewritten.evalSetId).toBe('legacy_set');
+      const legacyCase = manager.getEvalCase(
+        'test_app',
+        'legacy_set',
+        'legacy_case',
+      );
+      const intermediateData = legacyCase?.conversation[0].intermediateData;
+      expect(intermediateData?.toolResponses).toEqual([
+        {
+          id: intermediateData?.toolUses[0].id,
+          name: 'lookup_item',
+          response: {result: 'mocked_value_42'},
+        },
+      ]);
+    });
+
+    it('returns undefined when getEvalSet is called for a missing eval set', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      expect(manager.getEvalSet('test_app', 'test_eval_set')).toBeUndefined();
+    });
+
+    it('throws InputValidationError when creating an eval set with an invalid ID', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      expect(() => manager.createEvalSet('test_app', 'invalid-id')).toThrow(
+        InputValidationError,
+      );
+    });
+
+    it('lists eval set IDs in sorted order and ignores non-evalset files', () => {
+      const appDir = path.join(tempDir, 'test_app');
+      fs.mkdirSync(appDir, {recursive: true});
+      fs.writeFileSync(path.join(appDir, 'eval_set_2.evalset.json'), '{}');
+      fs.writeFileSync(path.join(appDir, 'eval_set_1.evalset.json'), '{}');
+      fs.writeFileSync(path.join(appDir, 'not_an_eval_set.txt'), 'hello');
+
+      const manager = new LocalEvalSetsManager(tempDir);
+      expect(manager.listEvalSets('test_app')).toEqual([
+        'eval_set_1',
+        'eval_set_2',
+      ]);
+    });
+
+    it('adds an eval case and retrieves it with getEvalCase', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+
+      const mockEvalCase: EvalCase = {
+        evalId: 'test_eval_case',
+        conversation: [],
+        creationTimestamp: 100,
+      };
+      manager.addEvalCase('test_app', 'test_eval_set', mockEvalCase);
+
+      const retrieved = manager.getEvalCase(
+        'test_app',
+        'test_eval_set',
+        'test_eval_case',
+      );
+      expect(retrieved).toEqual(mockEvalCase);
+    });
+
+    it('throws NotFoundError when adding a case to a missing eval set', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      expect(() =>
+        manager.addEvalCase('test_app', 'test_eval_set', {
+          evalId: 'test_eval_case',
+          conversation: [],
+        }),
+      ).toThrow(NotFoundError);
+    });
+
+    it('throws InputValidationError when adding a duplicate eval case ID', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+      const mockEvalCase: EvalCase = {
+        evalId: 'test_eval_case',
+        conversation: [],
+      };
+      manager.addEvalCase('test_app', 'test_eval_set', mockEvalCase);
+
+      expect(() =>
+        manager.addEvalCase('test_app', 'test_eval_set', mockEvalCase),
+      ).toThrow(
+        /Eval id `test_eval_case` already exists in `test_eval_set` eval set\./,
+      );
+    });
+
+    it('returns undefined when getEvalCase cannot find the eval set or eval case', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      expect(
+        manager.getEvalCase('test_app', 'missing_set', 'test_eval_case'),
+      ).toBeUndefined();
+
+      manager.createEvalSet('test_app', 'test_eval_set');
+      expect(
+        manager.getEvalCase('test_app', 'test_eval_set', 'missing_case'),
+      ).toBeUndefined();
+    });
+
+    it('updates an existing eval case in the eval set', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+      manager.addEvalCase('test_app', 'test_eval_set', {
+        evalId: 'test_eval_case',
+        conversation: [],
+        creationTimestamp: 456,
+      });
+      manager.addEvalCase('test_app', 'test_eval_set', {
+        evalId: 'second_eval_case',
+        conversation: [],
+        creationTimestamp: 789,
+      });
+
+      const updatedEvalCase: EvalCase = {
+        evalId: 'test_eval_case',
+        conversation: [
+          {
+            invocationId: 'inv-updated',
+            userContent: {role: 'user', parts: [{text: 'Updated query'}]},
+            finalResponse: {role: 'model', parts: [{text: 'Updated answer'}]},
+            creationTimestamp: 123,
+          },
+        ],
+        creationTimestamp: 123,
+      };
+      manager.updateEvalCase('test_app', 'test_eval_set', updatedEvalCase);
+
+      expect(
+        manager.getEvalCase('test_app', 'test_eval_set', 'test_eval_case'),
+      ).toEqual(updatedEvalCase);
+      expect(
+        manager
+          .getEvalSet('test_app', 'test_eval_set')
+          ?.evalCases.map((c) => c.evalId),
+      ).toEqual(['test_eval_case', 'second_eval_case']);
+    });
+
+    it('throws NotFoundError when updating a nonexistent eval case', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+
+      expect(() =>
+        manager.updateEvalCase('test_app', 'test_eval_set', {
+          evalId: 'missing_case',
+          conversation: [],
+        }),
+      ).toThrow(
+        /Eval Set `test_eval_set` or Eval id `missing_case` not found\./,
+      );
+    });
+
+    it('deletes an existing eval case from the eval set', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+      manager.addEvalCase('test_app', 'test_eval_set', {
+        evalId: 'test_eval_case',
+        conversation: [],
+      });
+
+      manager.deleteEvalCase('test_app', 'test_eval_set', 'test_eval_case');
+
+      expect(
+        manager.getEvalCase('test_app', 'test_eval_set', 'test_eval_case'),
+      ).toBeUndefined();
+      expect(
+        manager.getEvalSet('test_app', 'test_eval_set')?.evalCases,
+      ).toEqual([]);
+    });
+
+    it('throws NotFoundError when deleting a nonexistent eval case', () => {
+      const manager = new LocalEvalSetsManager(tempDir);
+      manager.createEvalSet('test_app', 'test_eval_set');
+
+      expect(() =>
+        manager.deleteEvalCase('test_app', 'test_eval_set', 'missing_case'),
+      ).toThrow(
+        /Eval Set `test_eval_set` or Eval id `missing_case` not found\./,
+      );
+    });
+  });
+
+  describe('evaluation API request and response types', () => {
+    it('verifies CreateEvalSetRequest, RunEvalRequest, and response type alignment with local eval managers', () => {
+      const setsManager = new LocalEvalSetsManager(tempDir);
+      const resultsManager = new LocalEvalSetResultsManager(tempDir);
+      const createRequest: CreateEvalSetRequest = {
+        evalSet: {evalSetId: 'evalSetOne', evalCases: []},
+      };
+      const createdSet = setsManager.createEvalSet(
+        'testApp',
+        createRequest.evalSet.evalSetId,
+      );
+      const listSetsResponse: ListEvalSetsResponse = {
+        evalSetIds: setsManager.listEvalSets('testApp'),
+      };
+
+      const requestWithCaseIds: RunEvalRequest = {
+        evalIds: ['case-1'],
+        evalCaseIds: ['case-1'],
+        evalMetrics: [{metric_name: TOOL_TRAJECTORY_SCORE_KEY, threshold: 1.0}],
+      };
+      const requestWithLegacyIds: RunEvalRequest = {
+        evalIds: ['case-1'],
+        evalMetrics: [{metric_name: RESPONSE_MATCH_SCORE_KEY, threshold: 0.8}],
+      };
+      const targetEvalId =
+        requestWithCaseIds.evalCaseIds?.[0] ?? requestWithLegacyIds.evalIds[0];
+      const savedResult = resultsManager.saveEvalSetResult({
+        appName: 'testApp',
+        evalSetId: createdSet.evalSetId,
+        evalCaseResults: [
+          {
+            evalSetId: createdSet.evalSetId,
+            evalId: targetEvalId,
+            finalEvalStatus: EvalStatus.PASSED,
+            overallEvalMetricResults: [],
+            evalMetricResultPerInvocation: [],
+            sessionId: 'sess-1',
+            userId: 'user-1',
+          },
+        ],
+      });
+      const loadedResult = resultsManager.getEvalSetResult(
+        'testApp',
+        savedResult.evalSetResultName,
+      );
+      const runResponse: RunEvalResponse = {
+        runEvalResults: loadedResult.evalCaseResults,
+      };
+      const listResultsResponse: ListEvalResultsResponse = {
+        evalResultIds: resultsManager.listEvalSetResults('testApp'),
+      };
+
+      expect(createdSet.evalSetId).toBe(createRequest.evalSet.evalSetId);
+      expect(listSetsResponse.evalSetIds).toEqual(['evalSetOne']);
+      expect(runResponse.runEvalResults).toHaveLength(1);
+      expect(runResponse.runEvalResults[0]?.evalId).toBe('case-1');
+      expect(runResponse.runEvalResults[0]?.finalEvalStatus).toBe(
+        EvalStatus.PASSED,
+      );
+      expect(listResultsResponse.evalResultIds).toEqual([
+        savedResult.evalSetResultId,
+      ]);
+    });
+  });
+
+  describe('prettyPrintEvalResult', () => {
+    it('prints overall status, metric lines, formatted tool calls, and aligned invocation details', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-1',
+          eval_id: 'case-1',
+          final_eval_status: EvalStatus.PASSED,
+          overall_eval_metric_results: [
+            {
+              metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+              threshold: 1,
+              score: 1,
+              eval_status: EvalStatus.PASSED,
+            },
+            {
+              metric_name: RESPONSE_MATCH_SCORE_KEY,
+              threshold: 0.8,
+              score: undefined,
+              eval_status: EvalStatus.NOT_EVALUATED,
+            },
+          ],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: 'Turn off device-2.',
+                expected_tool_use: [
+                  {
+                    tool_name: 'setDeviceInfo',
+                    tool_input: {deviceId: 'device-2', status: 'OFF'},
+                  },
+                ],
+                expected_intermediate_agent_responses: [],
+                reference: '',
+              },
+              expected_invocation: {
+                query: 'Turn off device-2.',
+                expected_tool_use: [
+                  {
+                    tool_name: 'listDevices',
+                    tool_input: {},
+                  },
+                ],
+                expected_intermediate_agent_responses: [],
+                reference: 'Done.',
+              },
+              eval_metric_results: [
+                {
+                  metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+                  threshold: 1,
+                  score: 1,
+                  eval_status: EvalStatus.PASSED,
+                },
+                {
+                  metric_name: RESPONSE_MATCH_SCORE_KEY,
+                  threshold: 0.8,
+                  score: undefined,
+                  eval_status: EvalStatus.NOT_EVALUATED,
+                },
+              ],
+            },
+          ],
+          session_id: 'sess-1',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain('Eval Set Id: eval-set-1\n');
+        expect(out).toContain('Eval Id: case-1\n');
+        expect(out).toContain('Overall Eval Status: PASSED\n');
+        expect(out).toContain(
+          'Metric: tool_trajectory_avg_score, Status: PASSED, Score: 1, Threshold: 1\n',
+        );
+        expect(out).toContain(
+          'Metric: response_match_score, Status: NOT_EVALUATED, Score: N/A, Threshold: 0.8\n',
+        );
+        const details = out.split('Invocation Details:\n')[1];
+        expect(details).toBeDefined();
+        expect(details).toContain(
+          [
+            '',
+            'Invocation 1 of 1',
+            '  prompt:                     Turn off device-2.',
+            '  expected_response:          Done.',
+            '  actual_response:            (none)',
+            '  expected_tool_calls:        listDevices()',
+            '  actual_tool_calls:          setDeviceInfo(',
+            '                                deviceId="device-2",',
+            '                                status="OFF")',
+            '  tool_trajectory_avg_score:  PASSED (1)',
+            '  response_match_score:       NOT_EVALUATED (N/A)',
+          ].join('\n'),
+        );
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('wraps long values under the value column at 80 characters', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-wrap',
+          eval_id: 'wrap-case',
+          final_eval_status: EvalStatus.PASSED,
+          overall_eval_metric_results: [],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: 'word '.repeat(30).trim(),
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'reply',
+              },
+              expected_invocation: {
+                query: 'word '.repeat(30).trim(),
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'reply',
+              },
+              eval_metric_results: [],
+            },
+          ],
+          session_id: 'sess-wrap',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const lines = stdoutChunks.join('').split('\n');
+        const promptIndex = lines.findIndex((line) =>
+          line.startsWith('  prompt:'),
+        );
+        expect(promptIndex).toBeGreaterThan(-1);
+        expect(lines[promptIndex]?.length).toBeLessThanOrEqual(30 + 80);
+        expect(
+          lines[promptIndex + 1]?.startsWith(`${' '.repeat(30)}word`),
+        ).toBe(true);
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('omits Invocation Details when per-invocation results are empty', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const emptyResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-empty',
+          eval_id: 'empty-case',
+          final_eval_status: EvalStatus.FAILED,
+          overall_eval_metric_results: [
+            {
+              metric_name: RESPONSE_MATCH_SCORE_KEY,
+              threshold: 0.8,
+              score: 0.2,
+              eval_status: EvalStatus.FAILED,
+            },
+          ],
+          eval_metric_result_per_invocation: [],
+          session_id: 'sess-empty',
+        };
+
+        prettyPrintEvalResult(emptyResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain('Overall Eval Status: FAILED\n');
+        expect(out).toContain(
+          'Metric: response_match_score, Status: FAILED, Score: 0.2, Threshold: 0.8\n',
+        );
+        expect(out).not.toContain('Invocation Details:');
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('preserves tool-call argument indentation and internal whitespace when wrapping long lines', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const longQuery = 'x'.repeat(100);
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-tool-wrap',
+          eval_id: 'tool-wrap-case',
+          final_eval_status: EvalStatus.PASSED,
+          overall_eval_metric_results: [],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: `alpha   beta   ${'gamma '.repeat(15).trim()}`,
+                expected_tool_use: [
+                  {
+                    tool_name: 'searchDocs',
+                    tool_input: {q: longQuery, limit: 5},
+                  },
+                ],
+                expected_intermediate_agent_responses: [],
+                reference: 'ok',
+              },
+              expected_invocation: {
+                query: 'q',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'ok',
+              },
+              eval_metric_results: [],
+            },
+          ],
+          session_id: 'sess-tool-wrap',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const out = stdoutChunks.join('');
+        const lines = out.split('\n');
+        const promptLine = lines.find((line) => line.startsWith('  prompt:'));
+        expect(promptLine).toContain('alpha   beta   gamma');
+
+        const toolIndex = lines.findIndex((line) =>
+          line.startsWith('  actual_tool_calls:'),
+        );
+        expect(toolIndex).toBeGreaterThan(-1);
+        const valueIndent = ' '.repeat(30);
+        const argIndent = `${valueIndent}  `;
+        expect(lines[toolIndex + 1]).toBe(`${argIndent}q="${'x'.repeat(75)}`);
+        expect(lines[toolIndex + 2]).toBe(`${argIndent}${'x'.repeat(25)}",`);
+        expect(lines[toolIndex + 3]).toBe(`${argIndent}limit=5)`);
+        expect(lines[toolIndex + 1]?.length).toBeLessThanOrEqual(30 + 80);
+        expect(out).toContain(`  expected_tool_calls:        (none)\n`);
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('omits expected fields when deserialized expected_invocation is null', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const deserializedResult: EvalCaseResult = JSON.parse(
+          JSON.stringify({
+            eval_set_id: 'eval-set-null-expected',
+            eval_id: 'null-expected-case',
+            final_eval_status: EvalStatus.PASSED,
+            overall_eval_metric_results: [],
+            eval_metric_result_per_invocation: [
+              {
+                actual_invocation: {
+                  query: 'hello',
+                  expected_tool_use: [],
+                  expected_intermediate_agent_responses: [],
+                  reference: 'world',
+                },
+                expected_invocation: null,
+                eval_metric_results: [],
+              },
+            ],
+            session_id: 'sess-null-expected',
+          }),
+        );
+
+        prettyPrintEvalResult(deserializedResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain('  prompt:                     hello\n');
+        expect(out).toContain('  actual_response:            world\n');
+        expect(out).toContain('  actual_tool_calls:          (none)\n');
+        expect(out).not.toContain('expected_response:');
+        expect(out).not.toContain('expected_tool_calls:');
+      } finally {
+        stdoutSpy.mockRestore();
+      }
+    });
+
+    it('formats numeric score 0 as 0 instead of N/A and numbers multiple invocations', () => {
+      const stdoutChunks: string[] = [];
+      const stdoutSpy = vi
+        .spyOn(process.stdout, 'write')
+        .mockImplementation((chunk: string | Uint8Array) => {
+          stdoutChunks.push(
+            typeof chunk === 'string'
+              ? chunk
+              : Buffer.from(chunk).toString('utf-8'),
+          );
+          return true;
+        });
+
+      try {
+        const evalResult: EvalCaseResult = {
+          eval_set_id: 'eval-set-zero',
+          eval_id: 'zero-score-case',
+          final_eval_status: EvalStatus.FAILED,
+          overall_eval_metric_results: [
+            {
+              metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+              threshold: 1,
+              score: 0,
+              eval_status: EvalStatus.FAILED,
+            },
+          ],
+          eval_metric_result_per_invocation: [
+            {
+              actual_invocation: {
+                query: 'first prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'first reply',
+              },
+              expected_invocation: {
+                query: 'first prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'first reply',
+              },
+              eval_metric_results: [
+                {
+                  metric_name: TOOL_TRAJECTORY_SCORE_KEY,
+                  threshold: 1,
+                  score: 0,
+                  eval_status: EvalStatus.FAILED,
+                },
+              ],
+            },
+            {
+              actual_invocation: {
+                query: 'second prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'second reply',
+              },
+              expected_invocation: {
+                query: 'second prompt',
+                expected_tool_use: [],
+                expected_intermediate_agent_responses: [],
+                reference: 'second reply',
+              },
+              eval_metric_results: [],
+            },
+          ],
+          session_id: 'sess-zero',
+        };
+
+        prettyPrintEvalResult(evalResult);
+
+        const out = stdoutChunks.join('');
+        expect(out).toContain(
+          'Metric: tool_trajectory_avg_score, Status: FAILED, Score: 0, Threshold: 1\n',
+        );
+        expect(out).toContain('  tool_trajectory_avg_score:  FAILED (0)\n');
+        expect(out).toContain('\nInvocation 1 of 2\n');
+        expect(out).toContain('\nInvocation 2 of 2\n');
+      } finally {
+        stdoutSpy.mockRestore();
+      }
     });
   });
 });
