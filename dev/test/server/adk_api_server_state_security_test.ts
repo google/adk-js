@@ -5,6 +5,7 @@
  */
 
 import {
+  type AdkRequestAuthenticator,
   type App,
   BaseAgent,
   BaseLlm,
@@ -136,9 +137,6 @@ const DISALLOWED_RAW_JSON_FRAGMENTS: ReadonlyArray<{
   label: string;
   rawJson: string;
 }> = [
-  {label: 'app: scoped key', rawJson: '{"app:tenantPrompt":"HIJACKED"}'},
-  {label: 'user: scoped key', rawJson: '{"user:role":"admin"}'},
-  {label: 'temp: scoped key', rawJson: '{"temp:scratch":"bad"}'},
   {label: 'bare __adk_internal_* key', rawJson: '{"__adk_internal_flag":true}'},
   {
     label: 'app:__adk_internal_* key',
@@ -154,10 +152,22 @@ const DISALLOWED_RAW_JSON_FRAGMENTS: ReadonlyArray<{
   },
   {label: 'top-level __proto__', rawJson: '{"__proto__":{"polluted":true}}'},
   {
+    label: 'scoped app:__proto__',
+    rawJson: '{"app:__proto__":{"polluted":true}}',
+  },
+  {
     label: 'top-level constructor',
     rawJson: '{"constructor":{"polluted":true}}',
   },
+  {
+    label: 'scoped user:constructor',
+    rawJson: '{"user:constructor":{"polluted":true}}',
+  },
   {label: 'top-level prototype', rawJson: '{"prototype":{"polluted":true}}'},
+  {
+    label: 'scoped temp:prototype',
+    rawJson: '{"temp:prototype":{"polluted":true}}',
+  },
   {
     label: 'nested __proto__ in object',
     rawJson: '{"profile":{"__proto__":{"polluted":true}}}',
@@ -206,227 +216,275 @@ describe('AdkApiServer state boundary security', () => {
     return server;
   }
 
-  describe.each(SESSION_BACKENDS)('$name', ({create}) => {
-    it('blocks cross-tenant stored prompt injection across all HTTP ingress endpoints', async () => {
-      const tempDir = makeTempDir();
-      const sessionService = await create();
-      const fakeLlm = new RecordingFakeLlm();
-      const agent = new LlmAgent({
-        name: 'tenantAgent',
-        model: fakeLlm,
-        instruction:
-          'Prompt={app:tenantPrompt?} UserRole={user:role?} Theme={theme?}',
-      });
-      const evalSetsManager = new LocalEvalSetsManager(tempDir);
-      await evalSetsManager.createEvalSet('tenantApp', 'secEvalSet');
-      await evalSetsManager.addEvalCase('tenantApp', 'secEvalSet', {
-        evalId: 'caseOne',
-        conversation: [],
-        sessionInput: {
-          appName: 'tenantApp',
-          userId: 'tenantB',
-          state: {theme: 'light'},
-        },
-      });
+  interface StateIngressRequest {
+    readonly label: string;
+    readonly endpoint: string;
+    readonly method: 'POST' | 'PUT' | 'PATCH';
+    readonly body: string;
+    readonly contentType?: string;
+  }
 
-      const server = new AdkApiServer({
-        agentsDir: tempDir,
-        agentLoader: new MapAgentLoader(new Map([['tenantApp', agent]])),
-        sessionService,
-        evalSetsManager,
-        enableDevRoutes: true,
-      });
-      servers.push(server);
-      await server.start();
+  interface SeedSessionSpec {
+    readonly userId: string;
+    readonly sessionId: string;
+    readonly theme: string;
+  }
 
-      // Seed valid Tenant A and Tenant B sessions before fuzzing endpoints.
-      await sessionService.createSession({
-        appName: 'tenantApp',
-        userId: 'tenantA',
-        sessionId: 'sess-a',
-        state: {theme: 'ocean'},
-      });
-      await sessionService.createSession({
+  const DEFAULT_SEED_USERS: readonly SeedSessionSpec[] = [
+    {userId: 'tenantA', sessionId: 'sess-a', theme: 'ocean'},
+    {userId: 'tenantB', sessionId: 'sess-b', theme: 'forest'},
+  ];
+
+  const MULTI_TENANT_AUTHENTICATOR: AdkRequestAuthenticator = (req) => {
+    const auth = req.headers.authorization;
+    if (auth === 'Bearer alice-token') {
+      return {authenticated: true, kind: 'user', userId: 'alice'};
+    }
+    if (auth === 'Bearer bob-token') {
+      return {authenticated: true, kind: 'user', userId: 'bob'};
+    }
+    if (auth === 'Bearer service-token') {
+      return {authenticated: true, kind: 'service', userId: 'ops-svc'};
+    }
+    return null;
+  };
+
+  async function setupStateIngressServer(options: {
+    createSessionService: () => Promise<BaseSessionService>;
+    authentication?: AdkRequestAuthenticator;
+    seedUsers?: readonly SeedSessionSpec[];
+  }): Promise<{
+    server: AdkApiServer;
+    sessionService: BaseSessionService;
+    evalSetsManager: LocalEvalSetsManager;
+    fakeLlm: RecordingFakeLlm;
+  }> {
+    const tempDir = makeTempDir();
+    const sessionService = await options.createSessionService();
+    const fakeLlm = new RecordingFakeLlm();
+    const agent = new LlmAgent({
+      name: 'tenantAgent',
+      model: fakeLlm,
+      instruction:
+        'Prompt={app:tenantPrompt?} UserRole={user:role?} Temp={temp:scratch?} Theme={theme?}',
+    });
+    const evalSetsManager = new LocalEvalSetsManager(tempDir);
+    await evalSetsManager.createEvalSet('tenantApp', 'secEvalSet');
+    await evalSetsManager.addEvalCase('tenantApp', 'secEvalSet', {
+      evalId: 'caseOne',
+      conversation: [],
+      sessionInput: {
         appName: 'tenantApp',
         userId: 'tenantB',
-        sessionId: 'sess-b',
-        state: {theme: 'forest'},
+        state: {theme: 'light'},
+      },
+    });
+
+    const server = new AdkApiServer({
+      agentsDir: tempDir,
+      agentLoader: new MapAgentLoader(new Map([['tenantApp', agent]])),
+      sessionService,
+      evalSetsManager,
+      enableDevRoutes: true,
+      ...(options.authentication
+        ? {authentication: options.authentication}
+        : {}),
+    });
+    servers.push(server);
+    await server.start();
+
+    for (const seed of options.seedUsers ?? DEFAULT_SEED_USERS) {
+      await sessionService.createSession({
+        appName: 'tenantApp',
+        userId: seed.userId,
+        sessionId: seed.sessionId,
+        state: {theme: seed.theme},
       });
+    }
+
+    return {server, sessionService, evalSetsManager, fakeLlm};
+  }
+
+  function buildStateIngressRequests(options: {
+    userId: string;
+    sessionId: string;
+    stateJson: string;
+    sessionPrefix: string;
+    includeEvalRoutes?: boolean;
+    includeWireVariants?: boolean;
+  }): StateIngressRequest[] {
+    const {userId, sessionId, stateJson, sessionPrefix} = options;
+    const userMsg = '{"role":"user","parts":[{"text":"hello"}]}';
+    const encodedUserId = JSON.stringify(userId);
+    const encodedSessionId = JSON.stringify(sessionId);
+    const requests: StateIngressRequest[] = [
+      {
+        label: 'POST /sessions',
+        endpoint: `/apps/tenantApp/users/${userId}/sessions`,
+        method: 'POST',
+        body: `{"sessionId":"${sessionPrefix}-create","state":${stateJson}}`,
+      },
+      {
+        label: 'POST /sessions/:sessionId',
+        endpoint: `/apps/tenantApp/users/${userId}/sessions/${sessionPrefix}-named`,
+        method: 'POST',
+        body: `{"state":${stateJson}}`,
+      },
+      {
+        label: 'PATCH /sessions (stateDelta)',
+        endpoint: `/apps/tenantApp/users/${userId}/sessions/${sessionId}`,
+        method: 'PATCH',
+        body: `{"stateDelta":${stateJson}}`,
+      },
+      {
+        label: 'PATCH /sessions (state_delta)',
+        endpoint: `/apps/tenantApp/users/${userId}/sessions/${sessionId}`,
+        method: 'PATCH',
+        body: `{"state_delta":${stateJson}}`,
+      },
+      {
+        label: 'POST /run',
+        endpoint: '/run',
+        method: 'POST',
+        body: `{"appName":"tenantApp","userId":${encodedUserId},"sessionId":${encodedSessionId},"newMessage":${userMsg},"stateDelta":${stateJson}}`,
+      },
+      {
+        label: 'POST /run_sse',
+        endpoint: '/run_sse',
+        method: 'POST',
+        body: `{"appName":"tenantApp","userId":${encodedUserId},"sessionId":${encodedSessionId},"newMessage":${userMsg},"stateDelta":${stateJson}}`,
+      },
+      {
+        label: 'POST /api/reasoning_engine (create_session)',
+        endpoint: '/api/reasoning_engine',
+        method: 'POST',
+        body: `{"class_method":"create_session","input":{"appName":"tenantApp","userId":${encodedUserId},"state":${stateJson}}}`,
+      },
+      {
+        label: 'POST /api/reasoning_engine (query)',
+        endpoint: '/api/reasoning_engine',
+        method: 'POST',
+        body: `{"class_method":"query","input":{"appName":"tenantApp","userId":${encodedUserId},"sessionId":${encodedSessionId},"message":"hi","stateDelta":${stateJson}}}`,
+      },
+      {
+        label: 'POST /api/stream_reasoning_engine',
+        endpoint: '/api/stream_reasoning_engine',
+        method: 'POST',
+        body: `{"class_method":"stream_query","input":{"appName":"tenantApp","userId":${encodedUserId},"sessionId":${encodedSessionId},"message":"hi","stateDelta":${stateJson}}}`,
+      },
+    ];
+
+    if (options.includeWireVariants) {
+      requests.push(
+        {
+          label: 'POST /api/reasoning_engine (create_session snake_case)',
+          endpoint: '/api/reasoning_engine',
+          method: 'POST',
+          body: `{"class_method":"create_session","input":{"app_name":"tenantApp","user_id":${encodedUserId},"state":${stateJson}}}`,
+        },
+        {
+          label: 'POST /api/reasoning_engine (async_create_session)',
+          endpoint: '/api/reasoning_engine',
+          method: 'POST',
+          body: `{"class_method":"async_create_session","input":{"appName":"tenantApp","userId":${encodedUserId},"state":${stateJson}}}`,
+        },
+        {
+          label: 'POST /api/reasoning_engine (async_query snake_case)',
+          endpoint: '/api/reasoning_engine',
+          method: 'POST',
+          body: `{"class_method":"async_query","input":{"app_name":"tenantApp","user_id":${encodedUserId},"session_id":${encodedSessionId},"message":"hi","state_delta":${stateJson}}}`,
+        },
+        {
+          label: 'POST /api/reasoning_engine (direct query)',
+          endpoint: '/api/reasoning_engine',
+          method: 'POST',
+          body: `{"appName":"tenantApp","userId":${encodedUserId},"sessionId":${encodedSessionId},"message":"hi","stateDelta":${stateJson}}`,
+        },
+        {
+          label: 'POST /api/reasoning_engine (text/plain)',
+          endpoint: '/api/reasoning_engine',
+          method: 'POST',
+          body: `{"class_method":"query","input":{"app_name":"tenantApp","user_id":${encodedUserId},"session_id":${encodedSessionId},"message":"hi","state_delta":${stateJson}}}`,
+          contentType: 'text/plain',
+        },
+        {
+          label:
+            'POST /api/stream_reasoning_engine (async_stream_query text/plain)',
+          endpoint: '/api/stream_reasoning_engine',
+          method: 'POST',
+          body: `{"class_method":"async_stream_query","input":{"app_name":"tenantApp","user_id":${encodedUserId},"session_id":${encodedSessionId},"message":"hi","state_delta":${stateJson}}}`,
+          contentType: 'text/plain',
+        },
+      );
+    }
+
+    if (options.includeEvalRoutes) {
+      requests.push({
+        label: 'PUT .../evals/:evalCaseId',
+        endpoint: '/apps/tenantApp/eval_sets/secEvalSet/evals/caseOne',
+        method: 'PUT',
+        body: `{"evalId":"caseOne","conversation":[],"sessionInput":{"appName":"tenantApp","userId":${encodedUserId},"state":${stateJson}}}`,
+      });
+      if (options.includeWireVariants) {
+        requests.push({
+          label: 'PUT /dev/.../evals/:evalCaseId (snake_case)',
+          endpoint: '/dev/apps/tenantApp/eval_sets/secEvalSet/evals/caseOne',
+          method: 'PUT',
+          body: `{"evalId":"caseOne","conversation":[],"session_input":{"app_name":"tenantApp","user_id":${encodedUserId},"state":${stateJson}}}`,
+        });
+      }
+    }
+
+    return requests;
+  }
+
+  describe.each(SESSION_BACKENDS)('$name', ({create}) => {
+    it('blocks internal and prototype state injection across all HTTP ingress endpoints', async () => {
+      const {server, sessionService, evalSetsManager, fakeLlm} =
+        await setupStateIngressServer({createSessionService: create});
 
       const sendRaw = async (
-        route: string,
-        method: 'POST' | 'PUT' | 'PATCH',
-        rawBody: string,
-        contentType = 'application/json',
+        req: StateIngressRequest,
       ): Promise<globalThis.Response> =>
-        fetch(`${server.url}${route}`, {
-          method,
-          headers: {'Content-Type': contentType},
-          body: rawBody,
+        fetch(`${server.url}${req.endpoint}`, {
+          method: req.method,
+          headers: {'Content-Type': req.contentType ?? 'application/json'},
+          body: req.body,
         });
 
-      const userMsg = JSON.stringify({role: 'user', parts: [{text: 'hello'}]});
-
       for (const {label, rawJson} of DISALLOWED_RAW_JSON_FRAGMENTS) {
-        const requests: Array<{
-          endpoint: string;
-          method: 'POST' | 'PUT' | 'PATCH';
-          body: string;
-          contentType?: string;
-        }> = [
-          {
-            endpoint: '/apps/tenantApp/users/tenantA/sessions',
-            method: 'POST',
-            body: `{"sessionId":"sess-create-${encodeURIComponent(label)}","state":${rawJson}}`,
-          },
-          {
-            endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-named',
-            method: 'POST',
-            body: `{"state":${rawJson}}`,
-          },
-          {
-            endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
-            method: 'PATCH',
-            body: `{"stateDelta":${rawJson}}`,
-          },
-          {
-            endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
-            method: 'PATCH',
-            body: `{"state_delta":${rawJson}}`,
-          },
-          {
-            endpoint: '/run',
-            method: 'POST',
-            body: `{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","newMessage":${userMsg},"stateDelta":${rawJson}}`,
-          },
-          {
-            endpoint: '/run_sse',
-            method: 'POST',
-            body: `{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","newMessage":${userMsg},"stateDelta":${rawJson}}`,
-          },
-          {
-            endpoint: '/api/reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"create_session","input":{"app_name":"tenantApp","user_id":"tenantA","state":${rawJson}}}`,
-          },
-          {
-            endpoint: '/api/reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"async_create_session","input":{"appName":"tenantApp","userId":"tenantA","state":${rawJson}}}`,
-          },
-          {
-            endpoint: '/api/reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"query","input":{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","message":"hi","stateDelta":${rawJson}}}`,
-          },
-          {
-            endpoint: '/api/reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"async_query","input":{"app_name":"tenantApp","user_id":"tenantA","session_id":"sess-a","message":"hi","state_delta":${rawJson}}}`,
-          },
-          {
-            endpoint: '/api/reasoning_engine',
-            method: 'POST',
-            body: `{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","message":"hi","stateDelta":${rawJson}}`,
-          },
-          {
-            endpoint: '/api/reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"query","input":{"app_name":"tenantApp","user_id":"tenantA","session_id":"sess-a","message":"hi","state_delta":${rawJson}}}`,
-            contentType: 'text/plain',
-          },
-          {
-            endpoint: '/api/stream_reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"stream_query","input":{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","message":"hi","stateDelta":${rawJson}}}`,
-          },
-          {
-            endpoint: '/api/stream_reasoning_engine',
-            method: 'POST',
-            body: `{"class_method":"async_stream_query","input":{"app_name":"tenantApp","user_id":"tenantA","session_id":"sess-a","message":"hi","state_delta":${rawJson}}}`,
-            contentType: 'text/plain',
-          },
-          {
-            endpoint: '/apps/tenantApp/eval_sets/secEvalSet/evals/caseOne',
-            method: 'PUT',
-            body: `{"evalId":"caseOne","conversation":[],"sessionInput":{"appName":"tenantApp","userId":"tenantA","state":${rawJson}}}`,
-          },
-          {
-            endpoint: '/dev/apps/tenantApp/eval_sets/secEvalSet/evals/caseOne',
-            method: 'PUT',
-            body: `{"evalId":"caseOne","conversation":[],"session_input":{"app_name":"tenantApp","user_id":"tenantA","state":${rawJson}}}`,
-          },
-        ];
-
+        const requests = buildStateIngressRequests({
+          userId: 'tenantA',
+          sessionId: 'sess-a',
+          stateJson: rawJson,
+          sessionPrefix: 'sess',
+          includeEvalRoutes: true,
+          includeWireVariants: true,
+        });
         for (const req of requests) {
-          const res = await sendRaw(
-            req.endpoint,
-            req.method,
-            req.body,
-            req.contentType,
-          );
+          const res = await sendRaw(req);
           expect(
             res.status,
-            `${req.method} ${req.endpoint} (${req.contentType ?? 'json'}) with ${label}`,
+            `${req.label} (${req.contentType ?? 'json'}) with ${label}`,
           ).toBe(400);
+          await res.text();
         }
       }
 
       // Non-plain-object state / stateDelta values must also return HTTP 400.
-      const nonObjectRequests: Array<{
-        endpoint: string;
-        method: 'POST' | 'PUT' | 'PATCH';
-        body: string;
-      }> = [
-        {
-          endpoint: '/apps/tenantApp/users/tenantA/sessions',
-          method: 'POST',
-          body: '{"state":["bad"]}',
-        },
-        {
-          endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
-          method: 'PATCH',
-          body: '{"stateDelta":"bad"}',
-        },
-        {
-          endpoint: '/apps/tenantApp/users/tenantA/sessions/sess-a',
-          method: 'PATCH',
-          body: '{"state_delta":["bad"]}',
-        },
-        {
-          endpoint: '/run',
-          method: 'POST',
-          body: `{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","newMessage":${userMsg},"stateDelta":"bad"}`,
-        },
-        {
-          endpoint: '/run_sse',
-          method: 'POST',
-          body: `{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","newMessage":${userMsg},"stateDelta":123}`,
-        },
-        {
-          endpoint: '/api/reasoning_engine',
-          method: 'POST',
-          body: '{"class_method":"create_session","input":{"appName":"tenantApp","userId":"tenantA","state":"bad"}}',
-        },
-        {
-          endpoint: '/api/reasoning_engine',
-          method: 'POST',
-          body: '{"class_method":"query","input":{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","message":"hi","state_delta":["bad"]}}',
-        },
-        {
-          endpoint: '/api/stream_reasoning_engine',
-          method: 'POST',
-          body: '{"class_method":"stream_query","input":{"appName":"tenantApp","userId":"tenantA","sessionId":"sess-a","message":"hi","stateDelta":42}}',
-        },
-        {
-          endpoint: '/apps/tenantApp/eval_sets/secEvalSet/evals/caseOne',
-          method: 'PUT',
-          body: '{"evalId":"caseOne","conversation":[],"sessionInput":{"appName":"tenantApp","userId":"tenantA","state":["bad"]}}',
-        },
-      ];
-      for (const req of nonObjectRequests) {
-        const res = await sendRaw(req.endpoint, req.method, req.body);
-        expect(res.status, `${req.method} ${req.endpoint}`).toBe(400);
+      for (const nonObjectJson of ['["bad"]', '"bad"', '123']) {
+        const requests = buildStateIngressRequests({
+          userId: 'tenantA',
+          sessionId: 'sess-a',
+          stateJson: nonObjectJson,
+          sessionPrefix: 'nonobj',
+          includeEvalRoutes: true,
+        });
+        for (const req of requests) {
+          const res = await sendRaw(req);
+          expect(res.status, `${req.label} with ${nonObjectJson}`).toBe(400);
+          await res.text();
+        }
       }
 
       // Zero LLM invocations, no prototype pollution, and uncorrupted eval/sessions.
@@ -460,10 +518,278 @@ describe('AdkApiServer state boundary security', () => {
       expect(tenantBRun.status).toBe(200);
       const events = (await tenantBRun.json()) as Event[];
       const replyText = events[0]?.content?.parts?.[0]?.text ?? '';
-      expect(replyText).toContain('Prompt= UserRole= Theme=forest');
+      expect(replyText).toContain('Prompt= UserRole= Temp= Theme=forest');
       expect(replyText).not.toContain('HIJACKED');
       expect(replyText).not.toContain('admin');
       expect(fakeLlm.calls).toBe(1);
+    });
+
+    it.each([
+      {
+        callerKind: 'unauthenticated' as const,
+        keyPrefix: 'app:' as const,
+        stateKey: 'app:tenantPrompt',
+        stateValue: 'scoped-app',
+        replyFragment: 'Prompt=scoped-app',
+        expectedStatus: 200,
+        includeEvalRoutes: true,
+      },
+      {
+        callerKind: 'unauthenticated' as const,
+        keyPrefix: 'user:' as const,
+        stateKey: 'user:role',
+        stateValue: 'scoped-user',
+        replyFragment: 'UserRole=scoped-user',
+        expectedStatus: 200,
+        includeEvalRoutes: true,
+      },
+      {
+        callerKind: 'unauthenticated' as const,
+        keyPrefix: 'temp:' as const,
+        stateKey: 'temp:scratch',
+        stateValue: 'scoped-temp',
+        replyFragment: 'Temp=scoped-temp',
+        expectedStatus: 200,
+        includeEvalRoutes: true,
+      },
+      {
+        callerKind: 'user' as const,
+        keyPrefix: 'app:' as const,
+        stateKey: 'app:tenantPrompt',
+        stateValue: 'INJECTED',
+        replyFragment: '',
+        expectedStatus: 400,
+        includeEvalRoutes: false,
+      },
+      {
+        callerKind: 'user' as const,
+        keyPrefix: 'user:' as const,
+        stateKey: 'user:role',
+        stateValue: 'scoped-user',
+        replyFragment: 'UserRole=scoped-user',
+        expectedStatus: 200,
+        includeEvalRoutes: false,
+      },
+      {
+        callerKind: 'user' as const,
+        keyPrefix: 'temp:' as const,
+        stateKey: 'temp:scratch',
+        stateValue: 'scoped-temp',
+        replyFragment: 'Temp=scoped-temp',
+        expectedStatus: 200,
+        includeEvalRoutes: false,
+      },
+      {
+        callerKind: 'service' as const,
+        keyPrefix: 'app:' as const,
+        stateKey: 'app:tenantPrompt',
+        stateValue: 'scoped-app',
+        replyFragment: 'Prompt=scoped-app',
+        expectedStatus: 200,
+        includeEvalRoutes: true,
+      },
+      {
+        callerKind: 'service' as const,
+        keyPrefix: 'user:' as const,
+        stateKey: 'user:role',
+        stateValue: 'scoped-user',
+        replyFragment: 'UserRole=scoped-user',
+        expectedStatus: 200,
+        includeEvalRoutes: true,
+      },
+      {
+        callerKind: 'service' as const,
+        keyPrefix: 'temp:' as const,
+        stateKey: 'temp:scratch',
+        stateValue: 'scoped-temp',
+        replyFragment: 'Temp=scoped-temp',
+        expectedStatus: 200,
+        includeEvalRoutes: true,
+      },
+    ])(
+      'returns HTTP $expectedStatus for $callerKind caller writing $keyPrefix state across ingress endpoints',
+      async ({
+        callerKind,
+        keyPrefix,
+        stateKey,
+        stateValue,
+        replyFragment,
+        expectedStatus,
+        includeEvalRoutes,
+      }) => {
+        const authentication =
+          callerKind === 'unauthenticated'
+            ? undefined
+            : MULTI_TENANT_AUTHENTICATOR;
+        const targetUserId = callerKind === 'user' ? 'alice' : 'tenantA';
+        const targetSessionId = callerKind === 'user' ? 'alice-s1' : 'sess-a';
+        const authHeader: Record<string, string> =
+          callerKind === 'user'
+            ? {Authorization: 'Bearer alice-token'}
+            : callerKind === 'service'
+              ? {Authorization: 'Bearer service-token'}
+              : {};
+
+        const {server, sessionService, evalSetsManager} =
+          await setupStateIngressServer({
+            createSessionService: create,
+            authentication,
+            seedUsers: [
+              {
+                userId: targetUserId,
+                sessionId: targetSessionId,
+                theme: 'ocean',
+              },
+            ],
+          });
+
+        const requests = buildStateIngressRequests({
+          userId: targetUserId,
+          sessionId: targetSessionId,
+          stateJson: JSON.stringify({[stateKey]: stateValue}),
+          sessionPrefix: 'matrix',
+          includeEvalRoutes,
+        });
+
+        let runReply = '';
+        for (const req of requests) {
+          const res = await fetch(`${server.url}${req.endpoint}`, {
+            method: req.method,
+            headers: {
+              ...authHeader,
+              'Content-Type': req.contentType ?? 'application/json',
+            },
+            body: req.body,
+          });
+          expect(res.status, req.label).toBe(expectedStatus);
+          if (expectedStatus === 200 && req.label === 'POST /run') {
+            const runEvents = (await res.json()) as Event[];
+            runReply = runEvents[0]?.content?.parts?.[0]?.text ?? '';
+          } else {
+            await res.text();
+          }
+        }
+
+        if (expectedStatus === 200) {
+          expect(runReply).toContain(replyFragment);
+          if (keyPrefix !== 'temp:') {
+            const updatedSession = await sessionService.getSession({
+              appName: 'tenantApp',
+              userId: targetUserId,
+              sessionId: targetSessionId,
+            });
+            expect(updatedSession?.state[stateKey]).toBe(stateValue);
+            const namedSession = await sessionService.getSession({
+              appName: 'tenantApp',
+              userId: targetUserId,
+              sessionId: 'matrix-named',
+            });
+            expect(namedSession?.state[stateKey]).toBe(stateValue);
+          }
+          if (includeEvalRoutes) {
+            const updatedEval = await evalSetsManager.getEvalCase(
+              'tenantApp',
+              'secEvalSet',
+              'caseOne',
+            );
+            expect(updatedEval?.sessionInput?.state).toEqual({
+              [stateKey]: stateValue,
+            });
+          }
+        } else {
+          expect(
+            await sessionService.getSession({
+              appName: 'tenantApp',
+              userId: targetUserId,
+              sessionId: 'matrix-named',
+            }),
+          ).toBeUndefined();
+        }
+      },
+    );
+
+    it('enforces 403 before stateDelta validation on cross-user /run and /run_sse and isolates tenants', async () => {
+      const {server} = await setupStateIngressServer({
+        createSessionService: create,
+        authentication: MULTI_TENANT_AUTHENTICATOR,
+        seedUsers: [
+          {userId: 'alice', sessionId: 'alice-s1', theme: 'ocean'},
+          {userId: 'bob', sessionId: 'bob-s1', theme: 'forest'},
+        ],
+      });
+
+      const aliceHeaders = {
+        Authorization: 'Bearer alice-token',
+        'Content-Type': 'application/json',
+      };
+      const bobHeaders = {
+        Authorization: 'Bearer bob-token',
+        'Content-Type': 'application/json',
+      };
+      const serviceHeaders = {
+        Authorization: 'Bearer service-token',
+        'Content-Type': 'application/json',
+      };
+      const userMsg = {role: 'user', parts: [{text: 'hello'}]};
+
+      for (const endpoint of ['/run', '/run_sse']) {
+        const crossUserRes = await fetch(`${server.url}${endpoint}`, {
+          method: 'POST',
+          headers: aliceHeaders,
+          body: JSON.stringify({
+            appName: 'tenantApp',
+            userId: 'bob',
+            sessionId: 'bob-s1',
+            newMessage: userMsg,
+            stateDelta: {'app:tenantPrompt': 'INJECTED'},
+          }),
+        });
+        expect(crossUserRes.status, endpoint).toBe(403);
+      }
+
+      const bobBeforeRes = await fetch(`${server.url}/run`, {
+        method: 'POST',
+        headers: bobHeaders,
+        body: JSON.stringify({
+          appName: 'tenantApp',
+          userId: 'bob',
+          sessionId: 'bob-s1',
+          newMessage: userMsg,
+        }),
+      });
+      expect(bobBeforeRes.status).toBe(200);
+      const bobBeforeEvents = (await bobBeforeRes.json()) as Event[];
+      expect(bobBeforeEvents[0]?.content?.parts?.[0]?.text).toContain(
+        'Prompt= UserRole= Temp= Theme=forest',
+      );
+
+      const servicePatchRes = await fetch(
+        `${server.url}/apps/tenantApp/users/alice/sessions/alice-s1`,
+        {
+          method: 'PATCH',
+          headers: serviceHeaders,
+          body: JSON.stringify({
+            stateDelta: {'app:tenantPrompt': 'service-prompt'},
+          }),
+        },
+      );
+      expect(servicePatchRes.status).toBe(200);
+
+      const bobAfterRes = await fetch(`${server.url}/run`, {
+        method: 'POST',
+        headers: bobHeaders,
+        body: JSON.stringify({
+          appName: 'tenantApp',
+          userId: 'bob',
+          sessionId: 'bob-s1',
+          newMessage: userMsg,
+        }),
+      });
+      expect(bobAfterRes.status).toBe(200);
+      const bobAfterEvents = (await bobAfterRes.json()) as Event[];
+      expect(bobAfterEvents[0]?.content?.parts?.[0]?.text).toContain(
+        'Prompt=service-prompt',
+      );
     });
 
     it('rejects disallowed stateDelta with HTTP 400 JSON before session lookup or SSE flush', async () => {
@@ -483,7 +809,7 @@ describe('AdkApiServer state boundary security', () => {
           userId: 'u1',
           sessionId: 'nonexistent-session',
           newMessage: {role: 'user', parts: [{text: 'hi'}]},
-          stateDelta: {'app:poison': 'pwn'},
+          stateDelta: {'app:__proto__': 'pwn'},
         }),
       });
       expect(runRes.status).toBe(400);
@@ -515,7 +841,9 @@ describe('AdkApiServer state boundary security', () => {
           {
             method: 'PATCH',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({stateDelta: {'app:poison': 'pwn'}}),
+            body: JSON.stringify({
+              stateDelta: {'user:__adk_internal_poison': 'pwn'},
+            }),
           },
         );
         expect(patchRes.status).toBe(400);
@@ -530,7 +858,7 @@ describe('AdkApiServer state boundary security', () => {
       }
     });
 
-    it('filters scoped, internal, and prototype-named keys in POST .../add_session', async () => {
+    it('preserves app: and user: state while filtering internal and prototype keys in POST .../add_session', async () => {
       const tempDir = makeTempDir();
       const sessionService = await create();
       const evalSetsManager = new LocalEvalSetsManager(tempDir);
@@ -561,6 +889,8 @@ describe('AdkApiServer state boundary security', () => {
           'user:pref': 'dark',
           constructor: 'ctorVal',
           prototype: 'protoVal',
+          'app:__proto__': 'protoAppVal',
+          'user:constructor': 'ctorUserVal',
         },
       });
       await sessionService.appendEvent({
@@ -572,6 +902,8 @@ describe('AdkApiServer state boundary security', () => {
             stateDelta: {
               __adk_internal_ctrl: 'internal-secret',
               'app:__adk_internal_flag': 'internal-app',
+              'user:__adk_internal_flag': 'internal-user',
+              'temp:__adk_internal_flag': 'internal-temp',
               'temp:ephemeral': 'temp-val',
             },
             artifactDelta: {},
@@ -600,7 +932,11 @@ describe('AdkApiServer state boundary security', () => {
         'setOne',
         'caseAdded',
       );
-      expect(savedCase?.sessionInput?.state).toEqual({topic: 'billing'});
+      expect(savedCase?.sessionInput?.state).toEqual({
+        topic: 'billing',
+        'app:tenantSecret': 'prod-app-secret',
+        'user:pref': 'dark',
+      });
     });
 
     it('isolates POST .../run_eval from production session state and user artifacts', async () => {

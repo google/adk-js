@@ -235,155 +235,236 @@ describe('server_auth_middleware', () => {
     expect(isA2aRequestPath('/apps/a2a')).toBe(false);
   });
 
-  it('permits only safe GET A2A agent-card discovery requests when A2A is enabled', () => {
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(true);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/A2A/testApp/${AGENT_CARD_PATH.toUpperCase()}/`},
-        true,
-      ),
-    ).toBe(true);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/team/nestedApp/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(true);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/${AGENT_CARD_PATH}`},
-        false,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'POST', path: `/a2a/testApp/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/rest/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/jsonrpc/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/%72est/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/%52est/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/%4Asonrpc/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/../${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/testApp/%2e%2e/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a//${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-    expect(
-      isPublicA2aAgentCardRequest(
-        {method: 'GET', path: `/a2a/${AGENT_CARD_PATH}`},
-        true,
-      ),
-    ).toBe(false);
-  });
+  it.each([
+    {
+      method: 'GET',
+      path: `/a2a/testApp/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/A2A/testApp/${AGENT_CARD_PATH.toUpperCase()}/`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/team/nestedApp/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/rest/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/jsonrpc/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/A2A/REST/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/%72est/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/${AGENT_CARD_PATH}`,
+      a2aEnabled: false,
+      expected: false,
+    },
+    {
+      method: 'POST',
+      path: `/a2a/testApp/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/rest/rest/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/jsonrpc/jsonrpc/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/rest/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/jsonrpc/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/%72est/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/%52est/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/%4Asonrpc/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/../${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/testApp/%2e%2e/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a//${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: `/a2a/${AGENT_CARD_PATH}`,
+      a2aEnabled: true,
+      expected: false,
+    },
+  ])(
+    'evaluates A2A agent-card exemption for $method $path (a2a=$a2aEnabled) as $expected',
+    ({method, path: reqPath, a2aEnabled, expected}) => {
+      expect(
+        isPublicA2aAgentCardRequest({method, path: reqPath}, a2aEnabled),
+      ).toBe(expected);
+    },
+  );
 
-  it('evaluates public route exemptions and traversal guards accurately', () => {
-    expect(
-      isPublicServerRoute(
-        {method: 'GET', path: '/health'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(true);
-    expect(
-      isPublicServerRoute(
-        {method: 'HEAD', path: '/health'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(true);
-    expect(
-      isPublicServerRoute(
-        {method: 'HEAD', path: '/health/'},
-        {serveDebugUI: false, a2a: false},
-      ),
-    ).toBe(true);
-    expect(
-      isPublicServerRoute(
-        {method: 'POST', path: '/health'},
-        {serveDebugUI: false, a2a: false},
-      ),
-    ).toBe(false);
-    expect(
-      isPublicServerRoute(
-        {method: 'GET', path: '/'},
-        {serveDebugUI: false, a2a: false},
-      ),
-    ).toBe(true);
-    expect(
-      isPublicServerRoute(
-        {method: 'GET', path: '/'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(false);
-    expect(
-      isPublicServerRoute(
-        {method: 'HEAD', path: '/dev-ui/main.js'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(true);
-    expect(
-      isPublicServerRoute(
-        {method: 'GET', path: '/dev-ui/../list-apps'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(false);
-    expect(
-      isPublicServerRoute(
-        {method: 'GET', path: '/dev-ui/%2e%2e/list-apps'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(false);
-    expect(
-      isPublicServerRoute(
-        {method: 'POST', path: '/dev-ui/index.html'},
-        {serveDebugUI: true, a2a: false},
-      ),
-    ).toBe(false);
-  });
+  it.each([
+    {
+      method: 'GET',
+      path: '/health',
+      serveDebugUI: true,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'HEAD',
+      path: '/health',
+      serveDebugUI: true,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'HEAD',
+      path: '/health/',
+      serveDebugUI: false,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'POST',
+      path: '/health',
+      serveDebugUI: false,
+      a2a: false,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: '/',
+      serveDebugUI: false,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'HEAD',
+      path: '/',
+      serveDebugUI: false,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: '/',
+      serveDebugUI: true,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'HEAD',
+      path: '/',
+      serveDebugUI: true,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'POST',
+      path: '/',
+      serveDebugUI: true,
+      a2a: false,
+      expected: false,
+    },
+    {
+      method: 'HEAD',
+      path: '/dev-ui/main.js',
+      serveDebugUI: true,
+      a2a: false,
+      expected: true,
+    },
+    {
+      method: 'GET',
+      path: '/dev-ui/../list-apps',
+      serveDebugUI: true,
+      a2a: false,
+      expected: false,
+    },
+    {
+      method: 'GET',
+      path: '/dev-ui/%2e%2e/list-apps',
+      serveDebugUI: true,
+      a2a: false,
+      expected: false,
+    },
+    {
+      method: 'POST',
+      path: '/dev-ui/index.html',
+      serveDebugUI: true,
+      a2a: false,
+      expected: false,
+    },
+  ])(
+    'evaluates public route $method $path (serveDebugUI=$serveDebugUI, a2a=$a2a) as $expected',
+    ({method, path: reqPath, serveDebugUI, a2a, expected}) => {
+      expect(
+        isPublicServerRoute({method, path: reqPath}, {serveDebugUI, a2a}),
+      ).toBe(expected);
+    },
+  );
 
   it('restricts routes wrapped with createServiceOnlyMiddleware to service callers', () => {
     let currentCaller: AuthenticatedCaller | undefined;
@@ -939,7 +1020,55 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
       expect(res.status).toBe(401);
     });
 
-    it('protects GET / while keeping /dev-ui static assets public and blocking traversal when serveDebugUI is true', async () => {
+    it('allows public agent-card discovery for agents named rest and jsonrpc while protecting their RPC endpoints', async () => {
+      const {server} = await startServer({
+        authToken: SECRET,
+        a2a: true,
+        agentLoader: createLoader(
+          new Map([
+            ['rest', new StaticReplyAgent()],
+            ['jsonrpc', new StaticReplyAgent()],
+          ]),
+        ),
+      });
+
+      const restCardRes = await fetch(
+        `${server.url}/a2a/rest/${AGENT_CARD_PATH}`,
+      );
+      expect(restCardRes.status).toBe(200);
+      const jsonRpcCardRes = await fetch(
+        `${server.url}/a2a/jsonrpc/${AGENT_CARD_PATH}`,
+      );
+      expect(jsonRpcCardRes.status).toBe(200);
+
+      expect(
+        (await fetch(`${server.url}/a2a/rest/rest/${AGENT_CARD_PATH}`)).status,
+      ).toBe(401);
+      expect(
+        (await sendA2aJsonRpc(server.url, '/a2a/rest/jsonrpc')).status,
+      ).toBe(401);
+      expect(
+        (await sendA2aRest(server.url, '/a2a/jsonrpc/rest/v1/message:send'))
+          .status,
+      ).toBe(401);
+
+      expect(
+        (
+          await sendA2aJsonRpc(server.url, '/a2a/rest/jsonrpc', {
+            Authorization: `Bearer ${SECRET}`,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await sendA2aRest(server.url, '/a2a/jsonrpc/rest/v1/message:send', {
+            Authorization: `Bearer ${SECRET}`,
+          })
+        ).status,
+      ).toBe(201);
+    });
+
+    it('redirects GET and HEAD / publicly while keeping /dev-ui static assets public and blocking traversal when serveDebugUI is true', async () => {
       const browserDir = path.resolve(__dirname, '../../browser');
       const createdBrowserDir = !fs.existsSync(browserDir);
       const fixtureName = `auth-ui-fixture-${process.pid}.html`;
@@ -955,9 +1084,20 @@ describe('AdkApiServer authentication, authorization, and route gating', () => {
           serveDebugUI: true,
         });
 
-        expect(
-          (await fetch(`${server.url}/`, {redirect: 'manual'})).status,
-        ).toBe(401);
+        const getRootRes = await fetch(`${server.url}/`, {redirect: 'manual'});
+        expect(getRootRes.status).toBe(302);
+        expect(getRootRes.headers.get('location')).toBe('/dev-ui/');
+
+        const headRootRes = await fetch(`${server.url}/`, {
+          method: 'HEAD',
+          redirect: 'manual',
+        });
+        expect(headRootRes.status).toBe(302);
+        expect(headRootRes.headers.get('location')).toBe('/dev-ui/');
+
+        expect((await fetch(`${server.url}/`, {method: 'POST'})).status).toBe(
+          401,
+        );
         expect((await fetch(`${server.url}/version`)).status).toBe(401);
         expect(
           (await fetch(`${server.url}/dev-ui/${fixtureName}`)).status,
