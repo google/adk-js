@@ -14,7 +14,6 @@ import {
   createEventActions,
   DebugLoggingPlugin,
   getLogger,
-  internalStateKey,
   InvocationContext,
   isDebugLoggingPlugin,
   LlmRequest,
@@ -22,7 +21,6 @@ import {
   PluginManager,
   Session,
   State,
-  tempInternalStateKey,
 } from '@google/adk';
 import {Content} from '@google/genai';
 import * as yaml from 'js-yaml';
@@ -30,6 +28,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 const SENTINEL_ACCESS_TOKEN = 'sentinel-access-token-4f7a21';
 const SENTINEL_REFRESH_TOKEN = 'sentinel-refresh-token-91cc03';

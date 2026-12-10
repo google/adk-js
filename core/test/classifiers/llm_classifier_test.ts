@@ -4,26 +4,28 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {FinishReason, GenerateContentConfig, Type} from '@google/genai';
-import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
-  BaseLlm,
-  BaseLlmConnection,
   ChoiceAnswer,
   createBinary,
   createBinaryAnswer,
   createChoice,
   createChoiceAnswer,
   createScore,
-  Gemini,
-  getClientLabels,
   isLlmClassifier,
   LlmClassifier,
+  ScoreAnswer,
+} from '@google/adk/labs/classifiers';
+import {FinishReason, GenerateContentConfig, Type} from '@google/genai';
+import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  BaseLlm,
+  BaseLlmConnection,
+  Gemini,
+  getClientLabels,
   LLMRegistry,
   LlmRequest,
   LlmResponse,
   runWithClientLabel,
-  ScoreAnswer,
 } from '../../src/index.js';
 import {classifierClientLabel} from '../../src/utils/client_labels.js';
 

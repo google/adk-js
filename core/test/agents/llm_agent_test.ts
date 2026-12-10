@@ -40,7 +40,6 @@ import {
   InMemorySessionService,
   InputValidationError,
   INTERACTIONS_REQUEST_PROCESSOR,
-  internalStateKey,
   InvocationContext,
   isDiscoveryEngineSearchTool,
   isFinalResponse,
@@ -61,15 +60,12 @@ import {
   RunAsyncToolRequest,
   Runner,
   Session,
-  SET_MODEL_RESPONSE_TOOL_NAME,
-  SetModelResponseTool,
   SingleAfterModelCallback,
   SingleAfterToolCallback,
   SingleBeforeModelCallback,
   SingleBeforeToolCallback,
   SkillToolset,
   StreamingMode,
-  tempInternalStateKey,
   ToolProcessLlmRequest,
   validateGenerateContentConfig,
   VertexAiSearchTool,
@@ -116,9 +112,17 @@ import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../src/agents/processors/r
 import {TOOL_FILTER_REQUEST_PROCESSOR} from '../../src/agents/processors/tool_filter_request_processor.js';
 import {systemInstructionIncludes} from '../../src/models/llm_request.js';
 import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
+import {
   getRegisteredGoogleSearchAgentToolFactory,
   registerGoogleSearchAgentToolFactory,
 } from '../../src/tools/google_search_tool.js';
+import {
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../../src/tools/set_model_response_tool.js';
 import {
   getRegisteredDiscoveryEngineSearchTool,
   registerDiscoveryEngineSearchTool,

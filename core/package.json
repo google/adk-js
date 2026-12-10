@@ -52,6 +52,22 @@
       "require": "./dist/cjs/artifacts/gcs_artifact_service.js",
       "default": "./dist/esm/artifacts/gcs_artifact_service.js"
     },
+    "./internal": {
+      "types": "./dist/types/internal.d.ts",
+      "import": "./dist/esm/internal.js",
+      "require": "./dist/cjs/internal.js",
+      "default": "./dist/esm/internal.js"
+    },
+    "./labs/classifiers": {
+      "browser": {
+        "types": "./dist/types/classifiers/index.d.ts",
+        "default": "./dist/web/classifiers/index.js"
+      },
+      "types": "./dist/types/classifiers/index.d.ts",
+      "import": "./dist/esm/classifiers/index.js",
+      "require": "./dist/cjs/classifiers/index.js",
+      "default": "./dist/esm/classifiers/index.js"
+    },
     "./sessions/database": {
       "types": "./dist/types/sessions/database_session_service.d.ts",
       "import": "./dist/esm/sessions/database_session_service.js",
@@ -110,7 +126,6 @@
     "adm-zip": "^0.6.1",
     "google-auth-library": "^10.3.0",
     "js-yaml": "^5.4.3",
-    "jsonpath-plus": "^10.4.0",
     "lodash-es": "^4.18.1",
     "winston": "^3.19.0",
     "zod": "^4.6.7",

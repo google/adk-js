@@ -4,12 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {isAclosing} from '@google/adk';
 import {describe, expect, it, vi} from 'vitest';
 import {
   isAsyncGenerator,
   toClosableAsyncIterable,
 } from '../../src/utils/async_generator_utils.js';
+import {isAclosing} from '../../src/utils/context_utils.js';
 
 describe('isAsyncGenerator', () => {
   it('returns true for native and custom async generators', () => {

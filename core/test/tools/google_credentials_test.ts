@@ -12,26 +12,20 @@ import {
   BaseGoogleCredentialsConfig,
   Context,
   createSession,
-  GOOGLE_TOKEN_CACHE_KEY,
   type GoogleAuthClient,
   type GoogleCredentials,
   GoogleCredentialsManager,
   type GoogleOAuthCredentials,
-  GoogleOAuthCredentialsImpl,
   GoogleOAuthRefreshError,
   InputValidationError,
-  internalStateKey,
   InvocationContext,
   isBaseGoogleCredentialsConfig,
   isGoogleAuthClient,
   isGoogleCredentialsManager,
-  isGoogleOAuthCredentialsImpl,
   isGoogleOAuthRefreshError,
-  isInternalStateKey,
   LlmAgent,
   PluginManager,
   publicSession,
-  publicState,
   State,
 } from '@google/adk';
 import {
@@ -41,6 +35,16 @@ import {
   OAuth2Client,
 } from 'google-auth-library';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  isInternalStateKey,
+  publicState,
+} from '../../src/sessions/internal_state.js';
+import {
+  GOOGLE_TOKEN_CACHE_KEY,
+  GoogleOAuthCredentialsImpl,
+  isGoogleOAuthCredentialsImpl,
+} from '../../src/tools/google_credentials.js';
 
 const {lookupMock} = vi.hoisted(() => ({
   lookupMock:
@@ -172,6 +176,25 @@ describe('GoogleCredentials', () => {
             }),
         ).toThrow(/internal state/);
       }
+    });
+
+    it('names the internal state prefix convention without referencing internalStateKey', () => {
+      let thrown: unknown;
+      try {
+        new BaseGoogleCredentialsConfig({
+          clientId: 'client-1',
+          clientSecret: 'secret-1',
+          tokenCacheKey: 'customCacheSlot',
+        });
+      } catch (error: unknown) {
+        thrown = error;
+      }
+
+      expect(thrown).toBeInstanceOf(Error);
+      const message = (thrown as Error).message;
+      expect(message).toMatch(/internal state/);
+      expect(message).toMatch(/__adk_internal_/);
+      expect(message).not.toMatch(/internalStateKey/);
     });
 
     it('rejects empty, whitespace, or prototype-polluting tokenCacheKey and externalAccessTokenKey values', () => {

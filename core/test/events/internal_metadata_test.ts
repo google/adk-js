@@ -4,12 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  createEvent,
-  createEventActions,
-  createSession,
-  INTERNAL_STATE_PREFIX,
-} from '@google/adk';
+import {createEvent, createEventActions, createSession} from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   INTERNAL_METADATA_PREFIX,
@@ -21,6 +16,7 @@ import {
   RESTORED_EVENT_KEY,
   withoutInternalMetadata,
 } from '../../src/events/internal_metadata.js';
+import {INTERNAL_STATE_PREFIX} from '../../src/sessions/internal_state.js';
 import {
   getDeltaWriteStamp,
   recordStateWrite,

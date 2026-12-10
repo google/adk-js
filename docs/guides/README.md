@@ -64,9 +64,9 @@ Few-shot example structures (`Example`), dynamic example providers (`BaseExample
 
 ### Flows
 
-The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `isContextCacheRequestProcessor`), `staticInstruction` and fenced dynamic-instruction routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
+The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `isContextCacheRequestProcessor`), `staticInstruction` and fenced dynamic-instruction routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools, deterministic stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
 
-- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
+- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
 
 ### Integrations
 
@@ -77,8 +77,8 @@ Third-party model and ecosystem integrations packaged in `@google/adk-integratio
 - [CrewAI tool](integrations/crewai/index.md) - `CrewaiTool`, `isCrewaiTool`, and adapting CrewAI tools into ADK tools.
 - [LangChain tool](integrations/langchain/index.md) - `LangchainTool`, `isLangchainTool`, and adapting LangChain structured and simple tools into ADK tools.
 - [BigQuery agent analytics](integrations/plugins/bigquery_agent_analytics_plugin/index.md) - `BigQueryAgentAnalyticsPlugin` from `@google/adk-integrations/bigquery`, logging agent events to BigQuery through the Storage Write API.
-- [Spanner toolset](integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, `getSpannerClient`, `executeSpannerSql`, `executeSpannerQuery`, `similaritySearch`, and the first-party Cloud Spanner schema inspection, read-only SQL query, parameterized custom `GoogleTool` queries, and vector similarity search tools.
-- [Bigtable toolset](integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `getBigtableAdminClient`, `getBigtableDataClient`, `executeBigtableSql`, and the first-party Cloud Bigtable instance/table metadata and GoogleSQL query tools.
+- [Spanner toolset](integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, `executeSpannerSql`, `executeSpannerQuery`, `similaritySearch`, and the first-party Cloud Spanner schema inspection, read-only SQL query, parameterized custom `GoogleTool` queries, and vector similarity search tools.
+- [Bigtable toolset](integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `executeBigtableSql`, and the first-party Cloud Bigtable instance/table metadata and GoogleSQL query tools.
 
 ### Memory
 
@@ -116,9 +116,9 @@ Conversations and their state: the events of each session, and the `app:`, `user
 
 ### Tools
 
-Function, authenticated, Google, agent, structured-output, ecosystem-adapter, Discovery Engine search, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `SetModelResponseTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
+Function, authenticated, Google, agent, structured-output, ecosystem-adapter, Discovery Engine search, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
 
-- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `SetModelResponseTool`, `AgentTool` (with `inputSchema`, `outputSchema`, and `propagateGroundingMetadata`), `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in utility tools.
+- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool` (with `inputSchema`, `outputSchema`, and `propagateGroundingMetadata`), `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in utility tools.
 
 #### Retrieval
 

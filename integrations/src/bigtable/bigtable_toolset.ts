@@ -52,8 +52,7 @@ export interface BigtableToolsetOptions {
   toolFilter?: ToolPredicate | readonly string[];
 
   /**
-   * Prefix prepended by `getToolsWithPrefix()`. Defaults to
-   * {@link DEFAULT_BIGTABLE_TOOL_NAME_PREFIX} (`'bigtable'`).
+   * Prefix prepended by `getToolsWithPrefix()`. Defaults to `'bigtable'`.
    */
   toolNamePrefix?: string;
 

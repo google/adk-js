@@ -30,7 +30,6 @@ import {
   InMemoryMemoryService,
   InMemoryRunner,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   type ListSessionsRequest,
   type ListSessionsResponse,
@@ -51,6 +50,7 @@ import {
   CodeExecutorContext,
   CONTEXT_KEY,
 } from '../../src/code_executors/code_executor_context.js';
+import {internalStateKey} from '../../src/sessions/internal_state.js';
 
 /** Parent model: on each user turn, call the child tool once, then answer. */
 class ParentLlm extends BaseLlm {

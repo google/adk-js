@@ -6,6 +6,8 @@
 
 import {inspect} from 'node:util';
 
+export {isInvocationCancellation as isSpannerInvocationCancellation} from '@google/adk/internal';
+
 /**
  * Error message returned when a Spanner tool that requires GoogleSQL is
  * invoked against a PostgreSQL-dialect database.
@@ -20,8 +22,6 @@ export interface SpannerToolErrorResult {
   status: 'ERROR';
   error_details: string;
 }
-
-const MAX_CAUSE_DEPTH = 32;
 
 /**
  * Creates an abort error matching `signal.reason` when defined, or a standard
@@ -74,45 +74,6 @@ export async function raceWithSpannerAbort<T>(
       abortSignal.removeEventListener('abort', onAbort);
     }
   }
-}
-
-/**
- * Recognizes an invocation cancellation within 32 cause levels when `signal` is
- * aborted, guarding against throwing property getters and cyclic chains.
- */
-export function isSpannerInvocationCancellation(
-  error: unknown,
-  signal?: AbortSignal,
-): boolean {
-  if (!signal?.aborted) {
-    return false;
-  }
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < MAX_CAUSE_DEPTH && !seen.has(current); depth++) {
-    if (Object.is(current, signal.reason)) {
-      return true;
-    }
-    seen.add(current);
-    if (typeof current !== 'object' || current === null) {
-      return false;
-    }
-    try {
-      if ('name' in current) {
-        const name = current.name;
-        if (name === 'AbortError' || name === 'InvocationAbortedError') {
-          return true;
-        }
-      }
-      if (!('cause' in current)) {
-        return false;
-      }
-      current = current.cause;
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 function getErrorMessage(error: unknown): string {

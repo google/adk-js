@@ -21,8 +21,8 @@ import {
   type LlmRequest,
   type LlmResponse,
   logger,
-  publicState,
 } from '@google/adk';
+import {publicState} from '@google/adk/internal';
 import {type Content} from '@google/genai';
 import {
   classifyToolResultError,

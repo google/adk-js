@@ -16,14 +16,11 @@ import {
   InputValidationError,
   InvocationContext,
   isBaseGoogleCredentialsConfig,
-  isGoogleOAuthCredentialsImpl,
-  isInternalStateKey,
   LlmAgent,
   logger,
   PluginManager,
   publicEvent,
   publicSession,
-  publicState,
   Runner,
   type Session,
   type State,
@@ -38,11 +35,15 @@ import {
   BigQueryOAuthCredentials,
   BigQueryToolset,
   getBigQueryClient,
-  type GoogleAuthLibraryCredentials,
   type GoogleOAuthCredentials,
   isBigQueryAuthClient,
   isBigQueryCredentialsConfig,
 } from '@google/adk-integrations';
+import {
+  isGoogleOAuthCredentialsImpl,
+  isInternalStateKey,
+  publicState,
+} from '@google/adk/internal';
 import {
   type Credentials,
   GoogleAuth,
@@ -50,6 +51,7 @@ import {
   OAuth2Client,
 } from 'google-auth-library';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {type GoogleAuthLibraryCredentials} from '../../src/bigquery/bigquery_credentials.js';
 
 function isSessionValue(
   value: Record<string, unknown> | Session,

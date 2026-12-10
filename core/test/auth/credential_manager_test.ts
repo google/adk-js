@@ -33,11 +33,11 @@ import {
   type OpenIdConnectWithConfig,
   ServiceAccountCredentialExchanger,
   createSession,
-  tempInternalStateKey,
 } from '@google/adk';
 import {logger} from '@google/adk/utils/logger.js';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {registerDefaultServiceAccountExchanger} from '../../src/auth/credential_manager.js';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 import {
   TEST_RSA_PRIVATE_KEY,
   createServiceAccountCredentialFixture,

@@ -12,8 +12,8 @@ import {
   type LlmRequest,
   type LlmResponse,
   logger,
-  useOneHourTtl,
 } from '@google/adk';
+import {useOneHourTtl} from '@google/adk/internal';
 import {
   type Content,
   FinishReason,

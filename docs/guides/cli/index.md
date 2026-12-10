@@ -21,7 +21,6 @@ This example initializes state placeholders with `createEmptyState`, runs one tu
 
 ```ts
 import {
-  Aclosing,
   BaseAgent,
   convertSessionToEvalInvocations,
   createEmptyState,
@@ -78,13 +77,11 @@ const session = await runner.sessionService.createSession({
   state: initialState,
 });
 
-for await (const _event of new Aclosing(
-  runner.runAsync({
-    userId: 'user-1',
-    sessionId: session.id,
-    newMessage: {role: 'user', parts: [{text: 'check status'}]},
-  }),
-)) {
+for await (const _event of runner.runAsync({
+  userId: 'user-1',
+  sessionId: session.id,
+  newMessage: {role: 'user', parts: [{text: 'check status'}]},
+})) {
   // Consume events.
 }
 
@@ -95,14 +92,12 @@ const updatedSession = await runner.sessionService.getSession({
 });
 const conversation = convertSessionToEvalInvocations(updatedSession);
 
-for await (const result of new Aclosing(
-  runEvals({
-    evalCasesByEvalSetId: {
-      demoSet: [{evalId: 'statusCase', conversation}],
-    },
-    rootAgent: agent,
-  }),
-)) {
+for await (const result of runEvals({
+  evalCasesByEvalSetId: {
+    demoSet: [{evalId: 'statusCase', conversation}],
+  },
+  rootAgent: agent,
+})) {
   process.stdout.write(
     `${result.eval_id}: ${EvalStatus[result.final_eval_status]}\n`,
   );
@@ -226,7 +221,7 @@ When authentication is active and `enableDevRoutes` is `true`, all debug trace, 
 
 `AdkApiServer` exposes `PATCH /apps/:appName/users/:userId/sessions/:sessionId` on both `adk web` and `adk api_server` (regardless of `enableDevRoutes`) to update session state without running an agent.
 
-- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed internal `__adk_internal_*` keys (bare or `app:`/`user:`/`temp:`-scoped), dangerous prototype keys (`__proto__`, `constructor`, `prototype`, bare or scoped), or nested own `__proto__` keys (checked via `assertCallerAllowedStateKeys`), return HTTP `400` before session lookup. Ordinary, `user:*`, and `temp:*` keys are allowed for all callers, while `app:*` keys are allowed only when authentication is disabled or the authenticated caller has `kind: 'service'` (returning HTTP `400` to `kind: 'user'` callers).
+- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed internal `__adk_internal_*` keys (bare or `app:`/`user:`/`temp:`-scoped), dangerous prototype keys (`__proto__`, `constructor`, `prototype`, bare or scoped), or nested own `__proto__` keys, return HTTP `400` before session lookup. Ordinary, `user:*`, and `temp:*` keys are allowed for all callers, while `app:*` keys are allowed only when authentication is disabled or the authenticated caller has `kind: 'service'` (returning HTTP `400` to `kind: 'user'` callers).
 - **Authorization, persistence, and response:** Enforces authentication (`401`) and `isUserAuthorizedForTarget(caller, userId)` (`403` before lookup), returns HTTP `404` (`{error: 'Session not found: <sessionId>'}`) when missing, appends a `p-<uuid>` user event with `actions.stateDelta`, and returns `publicSession(session)`.
 
 ### Resuming invocations over HTTP (`POST /run`, `POST /run_sse`)
@@ -275,7 +270,7 @@ Remaining limitations: `AdkApiServer` does not mount `RecordingsPlugin` or `Repl
 - **`ReplayPlugin` verification and tool execution:** `new ReplayPlugin(options?)` attaches loaded recordings at `_adk_replay_config._adk_replay_recordings`, verifies `LlmRequest` snapshots (ignoring `liveConnectConfig`, `toolsDict`, `config.httpOptions`, `config.labels`, `config.abortSignal`, `cacheConfig.createHttpOptions`, `cacheConfig.httpOptions`/`abortSignal`, empty `config`/`cacheConfig` objects, and nullish SDK fields) and strict per-agent tool call names/args/counts, skips `AgentTool` execution while invoking non-`AgentTool` tools for side effects (allowing throws only when the recorded `toolResponse.response` carries `'error'` and the throw is not an abort/cancellation), and returns deep-cloned tool responses so downstream `afterToolCallback` mutations do not alter cached recordings. Passing `(recordings, context)` directly to `new ReplayPlugin(recordings, context)` remains supported as a `@deprecated` legacy overload for `TestRunner`.
 - **Inner `AgentTool` runner isolation:** `AgentTool` strips `_adk*` state keys when initializing child sessions, so nested `AgentTool` runners do not inherit `_adk_recordings_config` or `_adk_replay_config`.
 - **Server usage with `--extra_plugins`:** `AdkApiServer` does not register `RecordingsPlugin` or `ReplayPlugin` by default. For local or CI `adk conformance` server runs, pass `--extra_plugins @google/adk-devtools#RecordingsPlugin` or `--extra_plugins @google/adk-devtools#ReplayPlugin` (or `ServerOptions.extraPlugins`).
-- **Trust-boundary guidance:** `_adk_recordings_config` and `_adk_replay_config` read filesystem paths (`dir`) from caller-writable session state, which is not blocked by `isCallerAllowedStateKey` or `assertCallerAllowedStateKeys`. Register `RecordingsPlugin` and `ReplayPlugin` (including via `--extra_plugins`) only in local or CI conformance test runners, never on shared or untrusted multi-tenant servers.
+- **Trust-boundary guidance:** `_adk_recordings_config` and `_adk_replay_config` read filesystem paths (`dir`) from caller-writable session state, which is permitted by caller state-key validation. Register `RecordingsPlugin` and `ReplayPlugin` (including via `--extra_plugins`) only in local or CI conformance test runners, never on shared or untrusted multi-tenant servers.
 
 ```bash
 # Attach RecordingsPlugin or ReplayPlugin to a local/CI conformance test server
@@ -287,7 +282,6 @@ The programmatic example below uses a deterministic `BaseLlm` stub so it runs of
 
 ```ts
 import {
-  Aclosing,
   BaseLlm,
   type BaseLlmConnection,
   closeRunners,
@@ -341,13 +335,11 @@ try {
       _adk_recordings_config: {dir: recordingsDir, user_message_index: 0},
     },
   });
-  for await (const _event of new Aclosing(
-    recordRunner.runAsync({
-      userId: 'user-1',
-      sessionId: recordSession.id,
-      newMessage: {role: 'user', parts: [{text: 'hello'}]},
-    }),
-  )) {
+  for await (const _event of recordRunner.runAsync({
+    userId: 'user-1',
+    sessionId: recordSession.id,
+    newMessage: {role: 'user', parts: [{text: 'hello'}]},
+  })) {
     // Drain recorded events.
   }
 
@@ -364,13 +356,11 @@ try {
       _adk_replay_config: {dir: recordingsDir, user_message_index: 0},
     },
   });
-  for await (const _event of new Aclosing(
-    replayRunner.runAsync({
-      userId: 'user-1',
-      sessionId: replaySession.id,
-      newMessage: {role: 'user', parts: [{text: 'hello'}]},
-    }),
-  )) {
+  for await (const _event of replayRunner.runAsync({
+    userId: 'user-1',
+    sessionId: replaySession.id,
+    newMessage: {role: 'user', parts: [{text: 'hello'}]},
+  })) {
     // Drain replayed events.
   }
 } finally {
@@ -555,11 +545,11 @@ On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `
 
 1. Calls `resetFunc()` when provided.
 2. Creates an isolated session whose id starts with `EVAL_SESSION_ID_PREFIX` (`'___eval___session___'`) and whose state is populated via `createEmptyState`.
-3. Runs every user turn in the case through a `Runner` (consuming each `runner.runAsync` stream inside `Aclosing` so `return(undefined)` runs deterministically on early exit or rejection) and converts the recorded session with `convertSessionToEvalFormat`.
+3. Runs every user turn in the case through a `Runner` (closing each `runner.runAsync` stream deterministically on early exit or rejection) and converts the recorded session with `convertSessionToEvalFormat`.
 4. Scores each requested `EvalMetric`:
    - `TOOL_TRAJECTORY_SCORE_KEY` (`'tool_trajectory_avg_score'`): `1.0` for a turn when the actual `expected_tool_use` list matches the expected list in length, `tool_name`, and deep `tool_input`; `0.0` otherwise.
    - `RESPONSE_MATCH_SCORE_KEY` (`'response_match_score'`) and `RESPONSE_EVALUATION_SCORE_KEY` (`'response_evaluation_score'`): unigram ROUGE-1 F1 score in `[0, 1]` between the expected `reference` and the actual `reference`.
-5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also wrap its generator in `Aclosing` for deterministic stream cleanup.
+5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also finalize its generator deterministically on early exit.
 
 `prettyPrintEvalResult(evalResult)` formats an `EvalCaseResult` (`EvalResult`) as wrapped vertical plain-text sections on `process.stdout` with case status, overall metric lines (`Metric: ..., Status: ..., Score: ..., Threshold: ...`), and per-invocation prompt, expected/actual responses, formatted tool calls, and metric statuses (using `(none)` for empty strings and `'N/A'` when `score` is `undefined`). Passing `--print_detailed_results` (`--print-detailed-results`) to `adk eval` prints the `Eval Run Summary` followed by `prettyPrintEvalResult` output for each case.
 

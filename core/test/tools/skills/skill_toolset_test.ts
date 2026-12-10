@@ -14,7 +14,6 @@ import {
   type Event,
   FunctionTool,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   LlmAgent,
   LlmRequest,
@@ -32,6 +31,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {internalStateKey} from '../../../src/sessions/internal_state.js';
 import {logger} from '../../../src/utils/logger.js';
 
 describe('skill_toolset', () => {

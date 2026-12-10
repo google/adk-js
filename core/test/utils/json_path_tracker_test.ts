@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {JsonPathTracker} from '@google/adk';
 import type {PartialArg} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
+  JsonPathTracker,
   UNSAFE_PROPERTY_KEYS,
   appendJsonPathKey,
   getValueByJsonPath,

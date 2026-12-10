@@ -6,7 +6,6 @@
  */
 
 import {
-  Aclosing,
   BaseArtifactService,
   BaseMemoryService,
   BaseSessionService,
@@ -44,6 +43,7 @@ import {
   VertexAiSessionService,
   walkToRootUntilFound,
 } from '@google/adk';
+import {Aclosing} from '@google/adk/internal';
 import {Argument, Command, InvalidArgumentError, Option} from 'commander';
 import dotenv from 'dotenv';
 import * as fs from 'node:fs';

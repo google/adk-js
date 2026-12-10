@@ -5,24 +5,24 @@
  */
 
 import type {GoogleAuthClient, GoogleOAuthCredentials} from '@google/adk';
-import {
-  BIGTABLE_USER_AGENT,
-  BigtableAdminClient,
-  BigtableDataClient,
-  type GetBigtableClientOptions,
-  getBigtableAdminClient,
-  getBigtableDataClient,
-  isBigtableAdminClient,
-  isBigtableDataClient,
-  version,
-} from '@google/adk-integrations';
+import {version} from '@google/adk-integrations';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import type {InternalGetBigtableClientOptions} from '../../src/bigtable/client.js';
+import {
+  type GetBigtableClientOptions,
+  type InternalGetBigtableClientOptions,
+  BIGTABLE_USER_AGENT,
+  BigtableAdminClient,
+  BigtableDataClient,
+  getBigtableAdminClient,
+  getBigtableDataClient,
+  isBigtableAdminClient,
+  isBigtableDataClient,
+} from '../../src/bigtable/client.js';
 
 const missingBigtableCause = vi.hoisted(
   () => new Error("Cannot find package '@google-cloud/bigtable'"),

@@ -8,7 +8,6 @@ import {
   BaseGoogleCredentialsConfig,
   Context,
   createSession,
-  GoogleOAuthCredentialsImpl,
   GoogleTool,
   type GoogleToolExecuteInput,
   InvocationContext,
@@ -22,6 +21,7 @@ import {Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
+import {GoogleOAuthCredentialsImpl} from '../../src/tools/google_credentials.js';
 
 function createTestToolContext(
   params: {

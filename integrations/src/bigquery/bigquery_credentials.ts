@@ -10,12 +10,14 @@ import {
   type GoogleOAuthCredentials as BaseGoogleOAuthCredentials,
   type GoogleAuthClient,
   type GoogleCredentials,
-  GoogleOAuthCredentialsImpl,
   type GoogleOAuthCredentialsOptions,
   InputValidationError,
-  internalStateKey,
   isGoogleAuthClient,
 } from '@google/adk';
+import {
+  GoogleOAuthCredentialsImpl,
+  internalStateKey,
+} from '@google/adk/internal';
 
 /**
  * ADK-internal state key used to cache serialized BigQuery OAuth credentials in
@@ -100,7 +102,7 @@ export interface GoogleAuthLibraryCredentials {
 /**
  * Credentials accepted by BigQuery tools and client helpers: an OAuth2
  * credential object (`GoogleOAuthCredentials`), a `google-auth-library` token
- * payload ({@link GoogleAuthLibraryCredentials}), or an auth client that
+ * payload (`GoogleAuthLibraryCredentials`), or an auth client that
  * produces request headers (`GoogleAuthClient`).
  *
  * @deprecated Use `GoogleCredentials` from `@google/adk` when passing
@@ -197,7 +199,8 @@ export type BigQueryOAuthCredentialsOptions = GoogleOAuthCredentialsOptions;
 /**
  * Concrete OAuth2 credentials implementation for BigQuery tools.
  *
- * @deprecated Use `GoogleOAuthCredentialsImpl` from `@google/adk` instead.
+ * @deprecated Use `GoogleOAuthCredentials` and `GoogleCredentialsManager`
+ *     from `@google/adk` instead.
  */
 export class BigQueryOAuthCredentials extends GoogleOAuthCredentialsImpl {}
 
@@ -212,7 +215,7 @@ export interface BigQueryCredentialsConfigOptions extends Omit<
    * Pre-existing Google OAuth2 credentials or `google-auth-library` client.
    * Mutually exclusive with `externalAccessTokenKey` and `scopes`. Also
    * mutually exclusive with `clientId` and `clientSecret`, except when
-   * providing a `google-auth-library` {@link GoogleAuthLibraryCredentials}
+   * providing a `google-auth-library` `GoogleAuthLibraryCredentials`
    * payload that needs `clientId` and `clientSecret` to refresh expired
    * tokens.
    */

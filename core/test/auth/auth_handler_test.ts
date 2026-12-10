@@ -11,10 +11,10 @@ import {
   AuthHandler,
   OAuth2Auth,
   State,
-  tempInternalStateKey,
 } from '@google/adk';
 import {createHash} from 'node:crypto';
 import {describe, expect, it, vi} from 'vitest';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 
 vi.mock('../../src/auth/oauth2/oauth2_credential_exchanger.js', () => ({
   OAuth2CredentialExchanger: class {

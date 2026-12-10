@@ -5,7 +5,6 @@
  */
 
 import {
-  Aclosing,
   App,
   BaseArtifactService,
   BaseCredentialService,
@@ -21,7 +20,6 @@ import {
   InMemoryMemoryService,
   InMemorySessionService,
   isApp,
-  isCallerAllowedStateKey,
   loadDotenvForAgent,
   markRestored,
   publicSession,
@@ -33,6 +31,7 @@ import {
   UserInputRequest,
   validatePathSegment,
 } from '@google/adk';
+import {Aclosing, isCallerAllowedStateKey} from '@google/adk/internal';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';

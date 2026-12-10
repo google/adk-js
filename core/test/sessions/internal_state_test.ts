@@ -4,22 +4,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  assertCallerAllowedStateKeys,
-  InputValidationError,
-  INTERNAL_STATE_PREFIX,
-  internalStateKey,
-  isCallerAllowedStateKey,
-  isInternalStateKey,
-  publicState,
-  tempInternalStateKey,
-  withoutInternalState,
-} from '@google/adk';
+import {InputValidationError} from '@google/adk';
 import {runInNewContext} from 'node:vm';
 import {afterEach, describe, expect, expectTypeOf, it, vi} from 'vitest';
 import {
+  INTERNAL_STATE_PREFIX,
+  assertCallerAllowedStateKeys,
+  internalStateKey,
+  isCallerAllowedStateKey,
   isDangerousPrototypeKey,
+  isInternalStateKey,
   isProtoStateKey,
+  publicState,
+  tempInternalStateKey,
+  withoutInternalState,
 } from '../../src/sessions/internal_state.js';
 import {logger} from '../../src/utils/logger.js';
 

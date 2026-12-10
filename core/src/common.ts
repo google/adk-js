@@ -101,10 +101,7 @@ export {
 } from './agents/loop_agent.js';
 export type {LoopAgentConfig, LoopAgentState} from './agents/loop_agent.js';
 export {ParallelAgent, isParallelAgent} from './agents/parallel_agent.js';
-export {
-  AgentTransferLlmRequestProcessor,
-  isAgentTransferLlmRequestProcessor,
-} from './agents/processors/agent_transfer_llm_request_processor.js';
+export {AgentTransferLlmRequestProcessor} from './agents/processors/agent_transfer_llm_request_processor.js';
 export {
   BaseLlmRequestProcessor,
   BaseLlmResponseProcessor,
@@ -219,75 +216,6 @@ export type {
 export {CredentialRefresherError} from './auth/refresher/base_credential_refresher.js';
 export type {BaseCredentialRefresher} from './auth/refresher/base_credential_refresher.js';
 export {CredentialRefresherRegistry} from './auth/refresher/credential_refresher_registry.js';
-export {
-  BaseClassifier,
-  isBaseClassifier,
-} from './classifiers/base_classifier.js';
-export type {
-  BaseClassifierConfig,
-  BaseClassifierParams,
-} from './classifiers/base_classifier.js';
-export {
-  ClassifierNode,
-  isClassifierNode,
-} from './classifiers/classifier_node.js';
-export type {ClassifierNodeConfig} from './classifiers/classifier_node.js';
-export {
-  GeminiDecisionsClassifier,
-  isGeminiDecisionsClassifier,
-} from './classifiers/gemini_decisions_classifier.js';
-export type {GeminiDecisionsClassifierConfig} from './classifiers/gemini_decisions_classifier.js';
-export {LlmClassifier, isLlmClassifier} from './classifiers/llm_classifier.js';
-export type {LlmClassifierConfig} from './classifiers/llm_classifier.js';
-export {
-  createBinary,
-  createBinaryAnswer,
-  createChoice,
-  createChoiceAnswer,
-  createClassifierResponse,
-  createRefusalAnswer,
-  createScore,
-  createScoreAnswer,
-  isAnswer,
-  isBinary,
-  isBinaryAnswer,
-  isChoice,
-  isChoiceAnswer,
-  isClassifierResponse,
-  isQuestion,
-  isRefusalAnswer,
-  isScore,
-  isScoreAnswer,
-  parseAnswerJson,
-  parseClassifierResponseJson,
-  parseQuestionJson,
-  serializeAnswer,
-  serializeClassifierResponse,
-  serializeQuestion,
-} from './classifiers/types.js';
-export type {
-  Answer,
-  Binary,
-  BinaryAnswer,
-  Choice,
-  ChoiceAnswer,
-  ClassifierInput,
-  ClassifierRequest,
-  ClassifierResponse,
-  CreateBinaryAnswerParams,
-  CreateBinaryParams,
-  CreateChoiceAnswerParams,
-  CreateChoiceParams,
-  CreateClassifierResponseParams,
-  CreateScoreAnswerParams,
-  CreateScoreParams,
-  JSONContent,
-  JsonValue,
-  Question,
-  RefusalAnswer,
-  Score,
-  ScoreAnswer,
-} from './classifiers/types.js';
 export {BaseCodeExecutor} from './code_executors/base_code_executor.js';
 export type {ExecuteCodeParams} from './code_executors/base_code_executor.js';
 export {BuiltInCodeExecutor} from './code_executors/built_in_code_executor.js';
@@ -425,15 +353,10 @@ export {Gemma, isGemma} from './models/gemma_llm.js';
 export type {GemmaFunctionCallModel, GemmaParams} from './models/gemma_llm.js';
 export {Gemini, geminiInitParams} from './models/google_llm.js';
 export type {GeminiParams} from './models/google_llm.js';
-export {
-  appendInstructions,
-  // @internal: exported for @google/adk-integrations only.
-  isTransientUserContent,
-} from './models/llm_request.js';
+export {appendInstructions} from './models/llm_request.js';
 export type {LlmRequest} from './models/llm_request.js';
 export {createLlmResponse} from './models/llm_response.js';
 export type {LlmResponse} from './models/llm_response.js';
-export {resolveCacheConfig, useOneHourTtl} from './models/prompt_cache.js';
 export {LLMRegistry} from './models/registry.js';
 export type {BaseLlmType} from './models/registry.js';
 export {RoutedLlm} from './models/routed_llm.js';
@@ -523,16 +446,6 @@ export type {
   ListSessionsResponse,
 } from './sessions/base_session_service.js';
 export {InMemorySessionService} from './sessions/in_memory_session_service.js';
-export {
-  INTERNAL_STATE_PREFIX,
-  assertCallerAllowedStateKeys,
-  internalStateKey,
-  isCallerAllowedStateKey,
-  isInternalStateKey,
-  publicState,
-  tempInternalStateKey,
-  withoutInternalState,
-} from './sessions/internal_state.js';
 export {createSession} from './sessions/session.js';
 export type {CompositeSessionKey, Session} from './sessions/session.js';
 export {
@@ -623,14 +536,11 @@ export type {
 export {getUserChoiceTool} from './tools/get_user_choice_tool.js';
 export {
   BaseGoogleCredentialsConfig,
-  GOOGLE_TOKEN_CACHE_KEY,
   GoogleCredentialsManager,
-  GoogleOAuthCredentialsImpl,
   GoogleOAuthRefreshError,
   isBaseGoogleCredentialsConfig,
   isGoogleAuthClient,
   isGoogleCredentialsManager,
-  isGoogleOAuthCredentialsImpl,
   isGoogleOAuthRefreshError,
 } from './tools/google_credentials.js';
 export type {
@@ -684,11 +594,6 @@ export type {
   LlamaIndexRetriever,
 } from './tools/retrieval/llama_index_retrieval.js';
 export {
-  SET_MODEL_RESPONSE_TOOL_NAME,
-  SetModelResponseTool,
-  isSetModelResponseTool,
-} from './tools/set_model_response_tool.js';
-export {
   IntentMismatchError,
   ToolConfirmation,
   isIntentMismatchError,
@@ -739,13 +644,11 @@ export type {
 } from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
-export {Aclosing, isAclosing} from './utils/context_utils.js';
 export {toGeminiSchema} from './utils/gemini_schema_util.js';
 export type {MCPToolSchema} from './utils/gemini_schema_util.js';
 export {genaiSchemaToJsonSchema} from './utils/genai_schema_to_json.js';
 export {newId, resetIdProvider, setIdProvider} from './utils/id_provider.js';
 export type {IdProvider} from './utils/id_provider.js';
-export {JsonPathTracker} from './utils/json_path_tracker.js';
 export {
   LogLevel,
   getLogger,
@@ -761,27 +664,6 @@ export {
   isGemini3xFlashLive,
   isGemini3xLive,
 } from './utils/model_name.js';
-export {
-  SAFE_ARTIFACT_SEGMENT_RE,
-  assertSafeGcpLocation,
-  assertSafeGcpProjectId,
-  assertSafeGcpResourceId,
-  assertSafeUrlSegment,
-  buildGcpResourceName,
-  buildGcsArtifactKey,
-  parseReasoningEngineResourceName,
-  parseSandboxResourceName,
-  validateGcpResourcePath,
-  validatePathSegment,
-} from './utils/resource_name_validation.js';
-export type {
-  AssertSafeGcpResourceIdOptions,
-  AssertSafeUrlSegmentOptions,
-  BuildGcsArtifactKeyParams,
-  ReasoningEngineResourceName,
-  SandboxResourceName,
-  ValidateGcpResourcePathOptions,
-} from './utils/resource_name_validation.js';
 export {toJsonSchema} from './utils/schema.js';
 export type {SchemaLike} from './utils/schema.js';
 export {

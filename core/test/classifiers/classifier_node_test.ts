@@ -4,9 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {createUserContent} from '@google/genai';
-import {describe, expect, it} from 'vitest';
-import {isClassifierContentInput} from '../../src/classifiers/types.js';
 import {
   Answer,
   BaseClassifier,
@@ -21,23 +18,28 @@ import {
   createChoice,
   createChoiceAnswer,
   createClassifierResponse,
-  createEvent,
   createRefusalAnswer,
   createScore,
   createScoreAnswer,
+  isBinaryAnswer,
+  isClassifierNode,
+  LlmClassifier,
+  Question,
+} from '@google/adk/labs/classifiers';
+import {createUserContent} from '@google/genai';
+import {describe, expect, it} from 'vitest';
+import {isClassifierContentInput} from '../../src/classifiers/types.js';
+import {
+  createEvent,
   DEFAULT_ROUTE,
   Edge,
   getClientLabels,
   InMemoryRunner,
   InputValidationError,
-  isBinaryAnswer,
-  isClassifierNode,
   isWorkflowDataError,
-  LlmClassifier,
   LlmRequest,
   LlmResponse,
   NodeSchemaValidationError,
-  Question,
   START,
   Workflow,
   WorkflowDataError,

@@ -13,7 +13,6 @@ import {
   FunctionTool,
   Gemini,
   InvocationContext,
-  isAgentTransferLlmRequestProcessor,
   LiveRequestQueue,
   LlmAgent,
   LLMRegistry,
@@ -30,7 +29,10 @@ import {
   Type,
 } from '@google/genai';
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
-import {AGENT_TRANSFER_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
+import {
+  AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+  isAgentTransferLlmRequestProcessor,
+} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
 import {BASIC_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/basic_llm_request_processor.js';
 
 const VERTEX_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';

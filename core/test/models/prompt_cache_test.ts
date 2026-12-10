@@ -8,10 +8,12 @@ import {
   type ContextCacheConfig,
   type LlmRequest,
   createContextCacheConfig,
-  resolveCacheConfig,
-  useOneHourTtl,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {
+  resolveCacheConfig,
+  useOneHourTtl,
+} from '../../src/models/prompt_cache.js';
 
 function createRequest(params: {
   cacheConfig?: ContextCacheConfig;

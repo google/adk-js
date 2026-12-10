@@ -22,7 +22,6 @@ import {
   State,
   createSession,
   logger,
-  tempInternalStateKey,
 } from '@google/adk';
 import type {Content} from '@google/genai';
 import {MikroORM} from '@mikro-orm/core';
@@ -45,6 +44,7 @@ import {
   CONTEXT_KEY,
   CodeExecutorContext,
 } from '../../../src/code_executors/code_executor_context.js';
+import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 import {base64Encode} from '../../../src/utils/env_aware_utils.js';
 
 const INPUT_FILE_KEY = tempInternalStateKey('code_executor_input_files');

@@ -4,18 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  InMemorySessionService,
-  State,
-  internalStateKey,
-  tempInternalStateKey,
-} from '@google/adk';
+import {InMemorySessionService, State} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import type {File} from '../../src/code_executors/code_execution_utils.js';
 import {
   CONTEXT_KEY,
   CodeExecutorContext,
 } from '../../src/code_executors/code_executor_context.js';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 const INPUT_FILE_KEY = tempInternalStateKey('code_executor_input_files');
 const ERROR_COUNT_KEY = tempInternalStateKey('code_executor_error_counts');

@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {INTERNAL_STATE_PREFIX, isInternalStateKey, State} from '@google/adk';
+import {State} from '@google/adk';
+import {INTERNAL_STATE_PREFIX, isInternalStateKey} from '@google/adk/internal';
 import {
   PythonJsonDepthError,
   pythonJsonDumps,

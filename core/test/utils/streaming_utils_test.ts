@@ -4,7 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {JsonPathTracker} from '@google/adk';
 import {
   Candidate,
   FinishReason,
@@ -13,6 +12,7 @@ import {
   Part,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
+import {JsonPathTracker} from '../../src/utils/json_path_tracker.js';
 import {
   GeminiStreamingResponseAggregator,
   isEmptyContentPart,

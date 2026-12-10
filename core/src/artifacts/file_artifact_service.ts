@@ -788,10 +788,10 @@ export class FileArtifactService implements BaseArtifactService {
 
 /**
  * Validates that a segment (`userId` or `sessionId`) matches
- * {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ * `SAFE_ARTIFACT_SEGMENT_RE`.
  *
  * @throws {InputValidationError} If `value` is not a non-empty string matching
- *     {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ *     `SAFE_ARTIFACT_SEGMENT_RE`.
  */
 export function assertSafeSegment(value: string, label: string): void {
   if (
