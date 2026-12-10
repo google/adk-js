@@ -12,6 +12,7 @@ import {
   CompactedEvent,
   CONTENT_REQUEST_PROCESSOR,
   createEvent,
+  createEventActions,
   createSession,
   Event,
   EventActions,
@@ -1295,5 +1296,50 @@ describe('ContentRequestProcessor', () => {
       expect(isTransientUserContent(request, staticContents[0])).toBe(false);
       expect(isTransientUserContent(request, dynamicContent)).toBe(true);
     });
+  });
+
+  it('renders actions.compaction events as native model content while preserving uncompacted history outside the range', async () => {
+    const events: Event[] = [
+      createMockEvent('early', 100, 'Early uncompacted message'),
+      createMockEvent('covered1', 200, 'Covered message 1'),
+      createMockEvent('covered2', 300, 'Covered message 2'),
+      createEvent({
+        id: 'c-range',
+        invocationId: 'inv-compact',
+        author: 'user',
+        timestamp: 350,
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 200,
+            endTimestamp: 300,
+            compactedContent: {
+              role: 'model',
+              parts: [{text: 'Range summary 200-300'}],
+            },
+          },
+        }),
+      }),
+      createMockEvent('trailing', 400, 'Trailing message'),
+    ];
+
+    const invocationContext = createMockInvocationContext(events);
+    const llmRequest: LlmRequest = {
+      contents: [],
+      toolsDict: {},
+      liveConnectConfig: {},
+    };
+
+    for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+      invocationContext,
+      llmRequest,
+    )) {
+      // Drain generator.
+    }
+
+    expect(llmRequest.contents).toEqual([
+      {role: 'user', parts: [{text: 'Early uncompacted message'}]},
+      {role: 'model', parts: [{text: 'Range summary 200-300'}]},
+      {role: 'user', parts: [{text: 'Trailing message'}]},
+    ]);
   });
 });

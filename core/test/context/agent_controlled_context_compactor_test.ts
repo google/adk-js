@@ -13,6 +13,7 @@ import {
   CompactedEvent,
   ConsolidateContextTool,
   createEvent,
+  createEventActions,
   Event,
   FunctionTool,
   getAskUserConfirmationFunctionCalls,
@@ -31,7 +32,7 @@ import {
 import {createUserContent} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';
-import {getActiveEvents} from '../../src/context/compaction_utils.js';
+import {applyCompactionRanges} from '../../src/context/compaction_utils.js';
 
 const CONSOLIDATE_CONTEXT_KEY = tempInternalStateKey('consolidate_context');
 const CONSOLIDATE_CONTEXT_DETAIL_KEY = tempInternalStateKey(
@@ -809,7 +810,7 @@ describe('AgentControlledContextCompactor', () => {
           sessionId: session.id,
         });
         expect(sessionAfterTurn2).toBeDefined();
-        const activeEventsAfterTurn2 = getActiveEvents(
+        const activeEventsAfterTurn2 = applyCompactionRanges(
           sessionAfterTurn2?.events ?? [],
         );
         expect(
@@ -1081,5 +1082,178 @@ describe('AgentControlledContextCompactor', () => {
       });
       expect(updatedSession?.events.some(isCompactedEvent)).toBe(true);
     });
+  });
+
+  function createTimedUserEvent(
+    id: string,
+    timestamp: number,
+    text: string,
+  ): Event {
+    return createEvent({
+      id,
+      invocationId: `inv-${id}`,
+      author: 'user',
+      timestamp,
+      content: {role: 'user', parts: [{text}]},
+    });
+  }
+
+  function createRangeSummaryEvent(
+    id: string,
+    startTimestamp: number,
+    endTimestamp: number,
+    text: string,
+    timestamp: number,
+  ): Event {
+    return createEvent({
+      id,
+      invocationId: `inv-${id}`,
+      author: 'user',
+      timestamp,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp,
+          endTimestamp,
+          compactedContent: {role: 'model', parts: [{text}]},
+        },
+      }),
+    });
+  }
+
+  function createConsolidateCallEvent(
+    id: string,
+    callId: string,
+    timestamp: number,
+  ): Event {
+    return createEvent({
+      id,
+      invocationId: 'test-invocation',
+      author: 'compactingAgent',
+      timestamp,
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: callId,
+              name: 'consolidate_context',
+              args: {},
+            },
+          },
+        ],
+      },
+    });
+  }
+
+  it('preserves uncompacted events before a middle actions.compaction range', async () => {
+    const summarizer = new MockSummarizer();
+    const summarizeSpy = vi.spyOn(summarizer, 'summarize');
+    const compactor = new AgentControlledContextCompactor({summarizer});
+
+    const middleRangeEvents = [
+      createTimedUserEvent('early-raw', 10, 'Early uncompacted event'),
+      createTimedUserEvent('covered-1', 20, 'Covered 1'),
+      createTimedUserEvent('covered-2', 30, 'Covered 2'),
+      createRangeSummaryEvent('range-mid', 20, 30, 'Middle summary', 35),
+      createTimedUserEvent('after-raw', 40, 'After range'),
+      createConsolidateCallEvent('consolidate-call', 'fc-consolidate-mid', 50),
+    ];
+
+    await compactor.compact(
+      createMockInvocationContext(middleRangeEvents, {
+        [CONSOLIDATE_CONTEXT_KEY]: true,
+        [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
+        [CONSOLIDATE_CONTEXT_FUNCTION_CALL_ID_KEY]: 'fc-consolidate-mid',
+      }),
+    );
+
+    expect(summarizeSpy).toHaveBeenCalledOnce();
+    expect(summarizeSpy.mock.calls[0]?.[0].map((e) => e.id)).toEqual([
+      'early-raw',
+      'range-mid',
+      'after-raw',
+    ]);
+  });
+
+  it('orders out-of-order actions.compaction ranges chronologically before summarizing', async () => {
+    const summarizer = new MockSummarizer();
+    const summarizeSpy = vi.spyOn(summarizer, 'summarize');
+    const compactor = new AgentControlledContextCompactor({summarizer});
+
+    const outOfOrderEvents = [
+      createTimedUserEvent('r1', 10, 'Turn 1'),
+      createTimedUserEvent('r2', 20, 'Turn 2'),
+      createTimedUserEvent('r3', 30, 'Turn 3'),
+      createTimedUserEvent('r4', 40, 'Turn 4'),
+      createRangeSummaryEvent('range-late', 30, 40, 'Summary 30-40', 45),
+      createRangeSummaryEvent('range-early', 10, 20, 'Summary 10-20', 46),
+      createTimedUserEvent('r5', 50, 'Turn 5'),
+      createConsolidateCallEvent('consolidate-ooo', 'fc-consolidate-ooo', 60),
+    ];
+
+    await compactor.compact(
+      createMockInvocationContext(outOfOrderEvents, {
+        [CONSOLIDATE_CONTEXT_KEY]: true,
+        [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
+        [CONSOLIDATE_CONTEXT_FUNCTION_CALL_ID_KEY]: 'fc-consolidate-ooo',
+      }),
+    );
+
+    expect(summarizeSpy).toHaveBeenCalledOnce();
+    expect(summarizeSpy.mock.calls[0]?.[0].map((e) => e.id)).toEqual([
+      'range-early',
+      'range-late',
+      'r5',
+    ]);
+  });
+
+  it('anchors synthetic detail timestamp to endTimestamp when the last event before consolidate_context is an actions.compaction summary', async () => {
+    const summarizer = new MockSummarizer();
+    const summarizeSpy = vi.spyOn(summarizer, 'summarize');
+    const compactor = new AgentControlledContextCompactor({summarizer});
+
+    const events: Event[] = [
+      createTimedUserEvent('r1', 100, 'Turn 1'),
+      createTimedUserEvent('r2', 200, 'Turn 2'),
+      createConsolidateCallEvent(
+        'consolidate-detail',
+        'fc-detail-after-summary',
+        250,
+      ),
+      createRangeSummaryEvent(
+        'range-before-call',
+        100,
+        200,
+        'Summary 100-200',
+        300,
+      ),
+    ];
+
+    await compactor.compact(
+      createMockInvocationContext(events, {
+        [CONSOLIDATE_CONTEXT_KEY]: true,
+        [CONSOLIDATE_CONTEXT_INVOCATION_ID_KEY]: 'test-invocation',
+        [CONSOLIDATE_CONTEXT_FUNCTION_CALL_ID_KEY]: 'fc-detail-after-summary',
+        [CONSOLIDATE_CONTEXT_DETAIL_KEY]: 'keep IDs',
+      }),
+    );
+
+    expect(summarizeSpy).toHaveBeenCalledOnce();
+    const passedEvents = summarizeSpy.mock.calls[0]?.[0] ?? [];
+    expect(passedEvents).toHaveLength(2);
+    expect(passedEvents[0]?.id).toBe('range-before-call');
+    expect(passedEvents[1]?.timestamp).toBe(200);
+    expect(passedEvents[1]?.content?.parts?.[0]?.text).toContain('keep IDs');
+
+    const addedSummary = events[events.length - 1];
+    expect(isCompactedEvent(addedSummary)).toBe(true);
+    if (!isCompactedEvent(addedSummary)) {
+      expect.unreachable('Expected CompactedEvent to be appended');
+    }
+    expect(addedSummary.endTime).toBe(200);
+    expect(applyCompactionRanges(events).map((e) => e.id)).toEqual([
+      addedSummary.id,
+      'consolidate-detail',
+    ]);
   });
 });

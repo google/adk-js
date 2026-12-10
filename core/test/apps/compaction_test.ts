@@ -14,9 +14,11 @@ import {
   type CompactedEvent,
   CONTENT_REQUEST_PROCESSOR,
   createEvent,
+  createEventActions,
   createEventsCompactionConfig,
   createSession,
   type Event,
+  type EventCompaction,
   InMemoryRunner,
   InvocationContext,
   isCompactedEvent,
@@ -37,7 +39,7 @@ import {
 } from '../../src/apps/compaction.js';
 import {
   applyCompactionRanges,
-  markRangeCompactedEvent,
+  isCompactionEvent,
 } from '../../src/context/compaction_utils.js';
 import {createCompactedEvent} from '../../src/events/compacted_event.js';
 import {logger} from '../../src/utils/logger.js';
@@ -119,18 +121,42 @@ function createSummaryEvent(
   endTime: number,
   summaryText: string,
 ): CompactedEvent {
-  const event = markRangeCompactedEvent(
-    createCompactedEvent({
-      author: 'user',
-      invocationId: `compacted-${startTime}-${endTime}`,
-      startTime,
-      endTime,
-      compactedContent: summaryText,
-      content: {role: 'model', parts: [{text: summaryText}]},
+  const compactedContent = {role: 'model', parts: [{text: summaryText}]};
+  const event = createCompactedEvent({
+    author: 'user',
+    invocationId: `compacted-${startTime}-${endTime}`,
+    startTime,
+    endTime,
+    compactedContent: summaryText,
+    actions: createEventActions({
+      compaction: {
+        startTimestamp: startTime,
+        endTimestamp: endTime,
+        compactedContent,
+      },
     }),
-  );
+  });
   event.timestamp = endTime;
   return event;
+}
+
+function createActionCompactionEvent(
+  startTimestamp: number,
+  endTimestamp: number,
+  summaryText: string,
+): Event {
+  return createEvent({
+    author: 'user',
+    invocationId: `action-compacted-${startTimestamp}-${endTimestamp}`,
+    timestamp: endTimestamp,
+    actions: createEventActions({
+      compaction: {
+        startTimestamp,
+        endTimestamp,
+        compactedContent: {role: 'model', parts: [{text: summaryText}]},
+      },
+    }),
+  });
 }
 
 function createCallEvent({
@@ -366,7 +392,7 @@ describe('runCompactionForSlidingWindow', () => {
     expect(
       summarizer.calls[0]?.events.map((event) => event.invocationId),
     ).toEqual(['inv-2', 'inv-3', 'inv-4', 'inv-5']);
-    expect(summarizer.calls[0]?.events.some(isCompactedEvent)).toBe(false);
+    expect(summarizer.calls[0]?.events.some(isCompactionEvent)).toBe(false);
     expect(yielded).toEqual([expectedCompacted]);
   });
 
@@ -686,25 +712,15 @@ describe('runCompactionForSlidingWindow', () => {
       events: [
         createUserEvent(10, 'inv-1', 'e1'),
         createUserEvent(20, 'inv-2', 'e2'),
-        markRangeCompactedEvent(
-          createCompactedEvent({
-            author: 'user',
-            invocationId: 'compacted-nan-start',
-            timestamp: 25,
-            startTime: Number.NaN,
-            endTime: 100,
-            compactedContent: 'Malformed NaN start summary',
-          }),
+        createActionCompactionEvent(
+          Number.NaN,
+          100,
+          'Malformed NaN start summary',
         ),
-        markRangeCompactedEvent(
-          createCompactedEvent({
-            author: 'user',
-            invocationId: 'compacted-inverted',
-            timestamp: 26,
-            startTime: 200,
-            endTime: 150,
-            compactedContent: 'Malformed inverted range summary',
-          }),
+        createActionCompactionEvent(
+          200,
+          150,
+          'Malformed inverted range summary',
         ),
       ],
     });
@@ -814,6 +830,213 @@ describe('runCompactionForSlidingWindow', () => {
       [1, 2, 3, 4, 5],
     );
   });
+
+  function createSlidingWindowHarness({
+    summarizer,
+    events,
+    compactionInterval = 1,
+    overlapSize = 0,
+    appName = 'slidingWindowTestApp',
+  }: {
+    summarizer: BaseEventsSummarizer;
+    events: Event[];
+    compactionInterval?: number;
+    overlapSize?: number;
+    appName?: string;
+  }) {
+    const app = new App({
+      name: appName,
+      rootAgent: new DummyAgent(),
+      eventsCompactionConfig: createEventsCompactionConfig({
+        summarizer,
+        compactionInterval,
+        overlapSize,
+      }),
+    });
+    const session = createSession({
+      id: `sess-${appName}`,
+      appName,
+      userId: 'user-1',
+      events,
+    });
+    return {
+      app,
+      session,
+      run: () =>
+        collectCompactedEvents(runCompactionForSlidingWindow({app, session})),
+    };
+  }
+
+  it('normalizes a custom summarizer result onto actions.compaction without adkCompactionMode', async () => {
+    const customSummarizer = new RecordingSummarizer(async (events) =>
+      createCompactedEvent({
+        author: 'user',
+        invocationId: 'custom-summary',
+        startTime: events[0].timestamp,
+        endTime: events[events.length - 1].timestamp,
+        compactedContent: 'Custom summary text',
+      }),
+    );
+    const {run} = createSlidingWindowHarness({
+      summarizer: customSummarizer,
+      events: [createUserEvent(10, 'inv-1', 'hello')],
+      appName: 'customNormalizeApp',
+    });
+
+    const yielded = await run();
+
+    expect(yielded).toHaveLength(1);
+    expect(yielded[0]?.content).toBeUndefined();
+    expect(yielded[0]?.customMetadata).toBeUndefined();
+    expect(yielded[0]?.actions.compaction).toEqual({
+      startTimestamp: 10,
+      endTimestamp: 10,
+      compactedContent: {role: 'model', parts: [{text: 'Custom summary text'}]},
+    });
+  });
+
+  it('tracks prior actions.compaction summaries without isCompacted or content', async () => {
+    const expectedCompacted = createSummaryEvent(2, 4, 'Summary 2 to 4');
+    const summarizer = new RecordingSummarizer(async () => expectedCompacted);
+    const {run} = createSlidingWindowHarness({
+      summarizer,
+      compactionInterval: 2,
+      overlapSize: 1,
+      appName: 'actionOnlyPriorApp',
+      events: [
+        createUserEvent(1, 'inv-1', 'e1'),
+        createUserEvent(2, 'inv-2', 'e2'),
+        createActionCompactionEvent(1, 2, 'Prior summary 1-2'),
+        createUserEvent(3, 'inv-3', 'e3'),
+        createUserEvent(4, 'inv-4', 'e4'),
+      ],
+    });
+
+    const yielded = await run();
+
+    expect(yielded).toEqual([expectedCompacted]);
+    expect(
+      summarizer.calls[0]?.events.map((event) => event.invocationId),
+    ).toEqual(['inv-2', 'inv-3', 'inv-4']);
+    expect(summarizer.calls[0]?.events.some(isCompactionEvent)).toBe(false);
+  });
+
+  it('defaults missing custom summarizer bounds to summarized event timestamps without superseding earlier ranges', async () => {
+    const missingStartSummarizer = new RecordingSummarizer(async () =>
+      createCompactedEvent({
+        author: 'user',
+        invocationId: 'missing-start-summary',
+        endTime: 50,
+        compactedContent: 'Window summary 25-50',
+      }),
+    );
+    const {session, run} = createSlidingWindowHarness({
+      summarizer: missingStartSummarizer,
+      compactionInterval: 2,
+      appName: 'missingStartApp',
+      events: [
+        createUserEvent(1, 'inv-1', 'e1'),
+        createUserEvent(20, 'inv-2', 'e2'),
+        createActionCompactionEvent(1, 20, 'Earlier summary 1-20'),
+        createUserEvent(25, 'inv-3', 'e3'),
+        createUserEvent(50, 'inv-4', 'e4'),
+      ],
+    });
+
+    const yielded = await run();
+
+    expect(yielded).toHaveLength(1);
+    const expectedCompaction: EventCompaction = {
+      startTimestamp: 25,
+      endTimestamp: 50,
+      compactedContent: {
+        role: 'model',
+        parts: [{text: 'Window summary 25-50'}],
+      },
+    };
+    expect(yielded[0]?.startTime).toBe(25);
+    expect(yielded[0]?.endTime).toBe(50);
+    expect(yielded[0]?.content).toBeUndefined();
+    expect(yielded[0]?.actions.compaction).toEqual(expectedCompaction);
+
+    session.events.push(yielded[0]);
+    const active = applyCompactionRanges(session.events);
+    expect(active.map((event) => event.invocationId)).toEqual([
+      'action-compacted-1-20',
+      'missing-start-summary',
+    ]);
+  });
+
+  it('skips custom summarizer output when bounds and summarized event timestamps are missing', async () => {
+    const missingStartSummarizer = new RecordingSummarizer(async () =>
+      createCompactedEvent({
+        author: 'user',
+        invocationId: 'missing-start-summary',
+        endTime: 50,
+        compactedContent: 'Window summary 25-50',
+      }),
+    );
+    const untimedEvent = JSON.parse(
+      JSON.stringify({
+        ...createUserEvent(10, 'inv-untimed', 'untimed'),
+        timestamp: undefined,
+      }),
+    ) as Event;
+    const {run} = createSlidingWindowHarness({
+      summarizer: missingStartSummarizer,
+      appName: 'untimedBoundsApp',
+      events: [untimedEvent, createUserEvent(10, 'inv-untimed', 'timed')],
+    });
+
+    expect(await run()).toEqual([]);
+    expect(missingStartSummarizer.calls).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      label: 'legacy empty compactedContent without visible content',
+      summary: createCompactedEvent({
+        author: 'user',
+        invocationId: 'empty-legacy-summary',
+        startTime: 10,
+        endTime: 20,
+        compactedContent: '',
+      }),
+    },
+    {
+      label: 'actions.compaction with thought-only parts',
+      summary: createCompactedEvent({
+        author: 'user',
+        invocationId: 'thought-only-action-summary',
+        startTime: 10,
+        endTime: 20,
+        compactedContent: '',
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 10,
+            endTimestamp: 20,
+            compactedContent: {
+              role: 'model',
+              parts: [{thought: true, text: 'reasoning only'}],
+            },
+          },
+        }),
+      }),
+    },
+  ])(
+    'skips custom summarizer output with no visible summary parts ($label)',
+    async ({summary}) => {
+      const emptySummarizer = new RecordingSummarizer(async () => summary);
+      const {run} = createSlidingWindowHarness({
+        summarizer: emptySummarizer,
+        appName: 'emptySummaryApp',
+        events: [createUserEvent(10, 'inv-1', 'hello')],
+      });
+
+      expect(await run()).toEqual([]);
+      expect(emptySummarizer.calls).toHaveLength(1);
+    },
+  );
 });
 
 describe('longestSelfContainedPrefix', () => {
@@ -894,6 +1117,85 @@ describe('longestSelfContainedPrefix', () => {
   });
 });
 
+async function runContentRequestProcessor(
+  events: Event[],
+): Promise<LlmRequest> {
+  const agent = new LlmAgent({
+    name: 'testAgent',
+    model: 'gemini-flash-latest',
+  });
+  const session = createSession({
+    id: 'sess-contents',
+    appName: 'contentsApp',
+    userId: 'user-1',
+    events,
+  });
+  const invocationContext = new InvocationContext({
+    invocationId: 'inv-contents',
+    agent,
+    session,
+    pluginManager: new PluginManager([]),
+  });
+  const llmRequest: LlmRequest = {
+    contents: [],
+    toolsDict: Object.create(null),
+    liveConnectConfig: {},
+  };
+  for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
+    invocationContext,
+    llmRequest,
+  )) {
+    // Drain processor generator.
+  }
+  return llmRequest;
+}
+
+async function runUserTurns({
+  runner,
+  sessionId,
+  messages,
+  abortSignal,
+}: {
+  runner: InMemoryRunner;
+  sessionId: string;
+  messages: readonly string[];
+  abortSignal?: AbortSignal;
+}): Promise<Event[]> {
+  const emitted: Event[] = [];
+  for (const message of messages) {
+    for await (const event of runner.runAsync({
+      userId: 'user-1',
+      sessionId,
+      newMessage: {role: 'user', parts: [{text: message}]},
+      abortSignal,
+    })) {
+      emitted.push(event);
+    }
+  }
+  return emitted;
+}
+
+function createErrorObserverPlugin(
+  name: string,
+  observedErrors: Error[],
+): BasePlugin {
+  return new (class extends BasePlugin {
+    constructor() {
+      super(name);
+    }
+
+    override async onRunErrorCallback({
+      error,
+    }: {
+      invocationContext: InvocationContext;
+      error: Error;
+    }): Promise<undefined> {
+      observedErrors.push(error);
+      return undefined;
+    }
+  })();
+}
+
 describe('range-based content assembly with compacted events', () => {
   async function extractContentTexts(events: Event[]): Promise<string[]> {
     const active = applyCompactionRanges(events);
@@ -901,33 +1203,7 @@ describe('range-based content assembly with compacted events', () => {
       (content) => content.parts?.[0]?.text ?? '',
     );
 
-    const agent = new LlmAgent({
-      name: 'testAgent',
-      model: 'gemini-flash-latest',
-    });
-    const session = createSession({
-      id: 'sess-contents',
-      appName: 'contentsApp',
-      userId: 'user-1',
-      events,
-    });
-    const invocationContext = new InvocationContext({
-      invocationId: 'inv-contents',
-      agent,
-      session,
-      pluginManager: new PluginManager([]),
-    });
-    const llmRequest: LlmRequest = {
-      contents: [],
-      toolsDict: Object.create(null),
-      liveConnectConfig: {},
-    };
-    for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
-      invocationContext,
-      llmRequest,
-    )) {
-      // Drain processor generator.
-    }
+    const llmRequest = await runContentRequestProcessor(events);
     const processorTexts = llmRequest.contents.map(
       (content) => content.parts?.[0]?.text ?? '',
     );
@@ -952,9 +1228,9 @@ describe('range-based content assembly with compacted events', () => {
     ];
 
     expect(await extractContentTexts(events)).toEqual([
-      '[Previous Context Summary]:\nSummary 1-4',
+      'Summary 1-4',
       'Event 5',
-      '[Previous Context Summary]:\nSummary 6-9',
+      'Summary 6-9',
       'Event 10',
     ]);
   });
@@ -982,7 +1258,7 @@ describe('range-based content assembly with compacted events', () => {
     ];
 
     expect(await extractContentTexts(events)).toEqual([
-      '[Previous Context Summary]:\nSummary 1-2',
+      'Summary 1-2',
       'Event 3',
     ]);
   });
@@ -999,8 +1275,8 @@ describe('range-based content assembly with compacted events', () => {
     ];
 
     expect(await extractContentTexts(events)).toEqual([
-      '[Previous Context Summary]:\nSummary 1-2',
-      '[Previous Context Summary]:\nSummary 3-4',
+      'Summary 1-2',
+      'Summary 3-4',
       'Event 5',
     ]);
   });
@@ -1015,7 +1291,7 @@ describe('range-based content assembly with compacted events', () => {
 
     expect(await extractContentTexts(events)).toEqual([
       'Event 1',
-      '[Previous Context Summary]:\nSummary 2-3',
+      'Summary 2-3',
     ]);
   });
 
@@ -1027,7 +1303,7 @@ describe('range-based content assembly with compacted events', () => {
     ];
 
     expect(await extractContentTexts(events)).toEqual([
-      '[Previous Context Summary]:\nSummary 1-2',
+      'Summary 1-2',
       'Event 3',
       'Event 4',
     ]);
@@ -1071,37 +1347,6 @@ describe('range-based content assembly with compacted events', () => {
   });
 
   it('recovers compacted single and parallel long-running tool calls when final responses arrive later', async () => {
-    async function runProcessor(events: Event[]): Promise<LlmRequest> {
-      const agent = new LlmAgent({
-        name: 'testAgent',
-        model: 'gemini-flash-latest',
-      });
-      const session = createSession({
-        id: 'sess-lro-resume',
-        appName: 'lroResumeApp',
-        userId: 'user-1',
-        events,
-      });
-      const invocationContext = new InvocationContext({
-        invocationId: 'inv-lro-resume',
-        agent,
-        session,
-        pluginManager: new PluginManager([]),
-      });
-      const llmRequest: LlmRequest = {
-        contents: [],
-        toolsDict: Object.create(null),
-        liveConnectConfig: {},
-      };
-      for await (const _ of CONTENT_REQUEST_PROCESSOR.runAsync(
-        invocationContext,
-        llmRequest,
-      )) {
-        // Drain processor generator.
-      }
-      return llmRequest;
-    }
-
     const singleLroEvents: Event[] = [
       createUserEvent(1, 'inv-1', 'Start approval'),
       createCallEvent({
@@ -1139,11 +1384,12 @@ describe('range-based content assembly with compacted events', () => {
       }),
     ];
 
-    const singleRequest = await runProcessor(singleLroEvents);
+    const singleRequest = await runContentRequestProcessor(singleLroEvents);
     expect(singleRequest.contents).toHaveLength(3);
-    expect(singleRequest.contents[0]?.parts?.[0]?.text).toBe(
-      '[Previous Context Summary]:\nTurn 1 summary',
-    );
+    expect(singleRequest.contents[0]).toEqual({
+      role: 'model',
+      parts: [{text: 'Turn 1 summary'}],
+    });
     expect(singleRequest.contents[1]?.parts?.[0]?.functionCall?.name).toBe(
       'requestApproval',
     );
@@ -1201,7 +1447,7 @@ describe('range-based content assembly with compacted events', () => {
       }),
     ];
 
-    const parallelRequest = await runProcessor(parallelEvents);
+    const parallelRequest = await runContentRequestProcessor(parallelEvents);
     expect(parallelRequest.contents).toHaveLength(3);
     expect(
       parallelRequest.contents[1]?.parts?.map((p) => p.functionCall?.name),
@@ -1261,15 +1507,11 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
       userId: 'user-1',
     });
 
-    for (const message of ['Turn 1', 'Turn 2']) {
-      for await (const _ of runner.runAsync({
-        userId: 'user-1',
-        sessionId: session.id,
-        newMessage: {role: 'user', parts: [{text: message}]},
-      })) {
-        // Drain turn events.
-      }
-    }
+    await runUserTurns({
+      runner,
+      sessionId: session.id,
+      messages: ['Turn 1', 'Turn 2'],
+    });
 
     expect(summarizer.calls).toHaveLength(1);
     const afterTurn2 = await runner.sessionService.getSession({
@@ -1282,20 +1524,26 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
     expect(compactedEvents[0]?.compactedContent).toBe(
       'Compact summary of turns 1 and 2',
     );
+    expect(compactedEvents[0]?.content).toBeUndefined();
+    expect(compactedEvents[0]?.actions.compaction).toEqual({
+      startTimestamp: summarizer.calls[0]?.events[0]?.timestamp,
+      endTimestamp: summarizer.calls[0]?.events.at(-1)?.timestamp,
+      compactedContent: {
+        role: 'model',
+        parts: [{text: 'Compact summary of turns 1 and 2'}],
+      },
+    });
+    expect(compactedEvents[0]?.customMetadata).toBeUndefined();
 
-    for await (const _ of runner.runAsync({
-      userId: 'user-1',
+    await runUserTurns({
+      runner,
       sessionId: session.id,
-      newMessage: {role: 'user', parts: [{text: 'Turn 3'}]},
-    })) {
-      // Drain turn 3 events.
-    }
+      messages: ['Turn 3'],
+    });
 
-    const thirdRequestTexts =
-      llm.requests[2]?.contents.map((c) => c.parts?.[0]?.text ?? '') ?? [];
-    expect(thirdRequestTexts).toEqual([
-      '[Previous Context Summary]:\nCompact summary of turns 1 and 2',
-      'Turn 3',
+    expect(llm.requests[2]?.contents).toEqual([
+      {role: 'model', parts: [{text: 'Compact summary of turns 1 and 2'}]},
+      {role: 'user', parts: [{text: 'Turn 3'}]},
     ]);
   });
 
@@ -1345,13 +1593,7 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
       userId: 'user-1',
     });
 
-    for await (const _ of runner.runAsync({
-      userId: 'user-1',
-      sessionId: session.id,
-      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
-    })) {
-      // Drain turn events.
-    }
+    await runUserTurns({runner, sessionId: session.id, messages: ['Hello']});
 
     expect(overrideSummarizer.calls).toHaveLength(1);
     const updated = await runner.sessionService.getSession({
@@ -1405,14 +1647,11 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
       },
     );
 
-    const emitted: Event[] = [];
-    for await (const event of runner.runAsync({
-      userId: 'user-1',
+    const emitted = await runUserTurns({
+      runner,
       sessionId: session.id,
-      newMessage: {role: 'user', parts: [{text: 'Hello'}]},
-    })) {
-      emitted.push(event);
-    }
+      messages: ['Hello'],
+    });
 
     expect(emitted).toHaveLength(1);
     expect(summarizer.calls).toHaveLength(1);
@@ -1461,26 +1700,11 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
 
   it('notifies onRunErrorCallback when post-invocation compaction throws a non-cancellation error', async () => {
     const observedErrors: Error[] = [];
-
-    class ErrorObserverPlugin extends BasePlugin {
-      constructor() {
-        super('errorObserverPlugin');
-      }
-
-      override async onRunErrorCallback({
-        error,
-      }: {
-        invocationContext: InvocationContext;
-        error: Error;
-      }): Promise<undefined> {
-        observedErrors.push(error);
-        return undefined;
-      }
-    }
-
     const runner = new InMemoryRunner({
       agent: new DummyAgent('nonLlmRoot'),
-      plugins: [new ErrorObserverPlugin()],
+      plugins: [
+        createErrorObserverPlugin('errorObserverPlugin', observedErrors),
+      ],
       eventsCompactionConfig: createEventsCompactionConfig({
         compactionInterval: 1,
         overlapSize: 0,
@@ -1491,15 +1715,9 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
       userId: 'user-1',
     });
 
-    await expect(async () => {
-      for await (const _ of runner.runAsync({
-        userId: 'user-1',
-        sessionId: session.id,
-        newMessage: {role: 'user', parts: [{text: 'Hello'}]},
-      })) {
-        // Drain turn events.
-      }
-    }).rejects.toThrow(
+    await expect(
+      runUserTurns({runner, sessionId: session.id, messages: ['Hello']}),
+    ).rejects.toThrow(
       'No LlmAgent model available for event compaction summarizer.',
     );
 
@@ -1511,23 +1729,6 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
 
   it('does not notify onRunErrorCallback when post-invocation compaction is aborted', async () => {
     const observedErrors: Error[] = [];
-
-    class ErrorObserverPlugin extends BasePlugin {
-      constructor() {
-        super('abortObserverPlugin');
-      }
-
-      override async onRunErrorCallback({
-        error,
-      }: {
-        invocationContext: InvocationContext;
-        error: Error;
-      }): Promise<undefined> {
-        observedErrors.push(error);
-        return undefined;
-      }
-    }
-
     const controller = new AbortController();
     const cancelReason = new Error('aborted during compaction');
     const summarizer = new RecordingSummarizer(async () => {
@@ -1541,7 +1742,9 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
           {content: {role: 'model', parts: [{text: 'Reply 1'}]}},
         ]),
       }),
-      plugins: [new ErrorObserverPlugin()],
+      plugins: [
+        createErrorObserverPlugin('abortObserverPlugin', observedErrors),
+      ],
       eventsCompactionConfig: createEventsCompactionConfig({
         summarizer,
         compactionInterval: 1,
@@ -1553,16 +1756,14 @@ describe('InMemoryRunner sliding-window event compaction integration', () => {
       userId: 'user-1',
     });
 
-    await expect(async () => {
-      for await (const _ of runner.runAsync({
-        userId: 'user-1',
+    await expect(
+      runUserTurns({
+        runner,
         sessionId: session.id,
-        newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        messages: ['Hello'],
         abortSignal: controller.signal,
-      })) {
-        // Drain turn events.
-      }
-    }).rejects.toBe(cancelReason);
+      }),
+    ).rejects.toBe(cancelReason);
 
     expect(observedErrors).toHaveLength(0);
   });

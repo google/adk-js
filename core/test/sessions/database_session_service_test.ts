@@ -5035,3 +5035,104 @@ describe('StaleSessionError exports', () => {
     }
   });
 });
+
+describe('DatabaseSessionService actions.compaction persistence', () => {
+  it('persists actions.compaction in snake_case and restores camelCase EventCompaction', async () => {
+    const sqliteService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    const orm = await initCapturingOrm(sqliteService);
+
+    try {
+      const session = await sqliteService.createSession({
+        appName: 'compaction-db-app',
+        userId: 'u1',
+        sessionId: 's-compaction-rt',
+      });
+      const compactionEvent = createEvent({
+        id: 'evt-compaction-1',
+        invocationId: 'inv-compaction-1',
+        author: 'user',
+        timestamp: 2500,
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 1000,
+            endTimestamp: 2000,
+            compactedContent: {
+              role: 'model',
+              parts: [
+                {text: 'Summary text'},
+                {
+                  functionCall: {
+                    id: 'fc-1',
+                    name: 'lookupItem',
+                    args: {camelArg: 'value', snake_arg: 42},
+                  },
+                },
+                {
+                  functionResponse: {
+                    id: 'fc-1',
+                    name: 'lookupItem',
+                    response: {resultPayload: true, raw_status: 'ok'},
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      });
+
+      await sqliteService.appendEvent({session, event: compactionEvent});
+
+      const rows = await orm.driver
+        .getConnection()
+        .execute<Array<{event_data: string}>>(
+          'select event_data from events where id = ?',
+          ['evt-compaction-1'],
+        );
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0].event_data)).toEqual(
+        expect.objectContaining({
+          actions: expect.objectContaining({
+            compaction: {
+              start_timestamp: 1000,
+              end_timestamp: 2000,
+              compacted_content: {
+                role: 'model',
+                parts: [
+                  {text: 'Summary text'},
+                  {
+                    function_call: {
+                      id: 'fc-1',
+                      name: 'lookupItem',
+                      args: {camelArg: 'value', snake_arg: 42},
+                    },
+                  },
+                  {
+                    function_response: {
+                      id: 'fc-1',
+                      name: 'lookupItem',
+                      response: {resultPayload: true, raw_status: 'ok'},
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        }),
+      );
+
+      const loaded = await sqliteService.getSession({
+        appName: 'compaction-db-app',
+        userId: 'u1',
+        sessionId: 's-compaction-rt',
+      });
+      expect(loaded?.events).toHaveLength(1);
+      expect(loaded?.events[0]?.actions.compaction).toEqual(
+        compactionEvent.actions.compaction,
+      );
+    } finally {
+      await orm.close(true);
+    }
+  });
+});

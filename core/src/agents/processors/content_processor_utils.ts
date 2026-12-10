@@ -6,10 +6,7 @@
 import {Content, createUserContent, Part} from '@google/genai';
 import {cloneDeep} from 'lodash-es';
 
-import {
-  CompactedEvent,
-  isCompactedEvent,
-} from '../../events/compacted_event.js';
+import {isCompactedEvent} from '../../events/compacted_event.js';
 import {
   createEvent,
   Event,
@@ -19,7 +16,12 @@ import {
 import {isSegmentPrefix} from '../../utils/branch_trie.js';
 import {isLiveArtifactPart} from '../../utils/content_utils.js';
 
-import {isEventVisibleInIsolationScope} from '../../context/compaction_utils.js';
+import {
+  hasVisibleCompactedParts,
+  isCompactionEvent,
+  isEventCompaction,
+  isEventVisibleInIsolationScope,
+} from '../../context/compaction_utils.js';
 import {
   AF_FUNCTION_CALL_ID_PREFIX,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
@@ -74,8 +76,11 @@ export function getContents(
   const filteredEvents: Event[] = [];
 
   for (const includedEvent of mergeTranscriptionEvents(includedEvents)) {
-    if (isCompactedEvent(includedEvent)) {
-      filteredEvents.push(convertCompactedEvent(includedEvent));
+    if (isCompactionEvent(includedEvent)) {
+      const converted = convertCompactedEvent(includedEvent, agentName);
+      if (converted) {
+        filteredEvents.push(converted);
+      }
       continue;
     }
 
@@ -107,10 +112,26 @@ export function getContents(
   return contents;
 }
 
+function isEventBelongsToBranch(event: Event, currentBranch?: string): boolean {
+  return (
+    !currentBranch ||
+    !event.branch ||
+    isSegmentPrefix(currentBranch, event.branch)
+  );
+}
+
+function isRenderableCompactionEvent(event: Event): boolean {
+  const compaction = event.actions?.compaction;
+  if (isEventCompaction(compaction)) {
+    return hasVisibleCompactedParts(compaction.compactedContent);
+  }
+  return isCompactedEvent(event);
+}
+
 /**
  * Whether {@link getContents} builds a content from the event: the event is
- * visible in the isolation scope, and it is a compaction summary or passes
- * {@link shouldIncludeEventInContext}.
+ * visible in the isolation scope, and it is a renderable compaction summary on
+ * a visible branch or passes {@link shouldIncludeEventInContext}.
  */
 function isEventInContents(
   event: Event,
@@ -119,8 +140,14 @@ function isEventInContents(
 ): boolean {
   return (
     isEventVisibleInIsolationScope(event, currentIsolationScope) &&
-    (isCompactedEvent(event) ||
-      shouldIncludeEventInContext(event, currentBranch, currentIsolationScope))
+    (isCompactionEvent(event)
+      ? isRenderableCompactionEvent(event) &&
+        isEventBelongsToBranch(event, currentBranch)
+      : shouldIncludeEventInContext(
+          event,
+          currentBranch,
+          currentIsolationScope,
+        ))
   );
 }
 
@@ -263,11 +290,7 @@ function shouldIncludeEventInContext(
   ) {
     return false;
   }
-  if (
-    currentBranch &&
-    event.branch &&
-    !isSegmentPrefix(currentBranch, event.branch)
-  ) {
+  if (!isEventBelongsToBranch(event, currentBranch)) {
     return false;
   }
   if (!isEventVisibleInIsolationScope(event, currentIsolationScope)) {
@@ -333,6 +356,7 @@ export function getCurrentTurnContents(
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (
+      isCompactionEvent(event) ||
       !shouldIncludeEventInContext(event, currentBranch, currentIsolationScope)
     ) {
       continue;
@@ -904,13 +928,44 @@ function safeStringify(obj: unknown): string {
 }
 
 /**
- * Formats a CompactedEvent to a user-content event for the LLM context.
+ * Formats a compaction event for LLM context: emits `actions.compaction` as
+ * native `model` content attributed to `agentName || 'model'`, falling back to
+ * legacy `CompactedEvent` user-role summary text when `actions.compaction` is
+ * absent.
  *
- * @param event The CompactedEvent to convert.
- *
- * @returns The converted event.
+ * @param event The compaction event to convert.
+ * @param agentName Current agent name for summary attribution.
+ * @returns The converted event, or `undefined` when no summary content exists.
  */
-function convertCompactedEvent(event: CompactedEvent): Event {
+function convertCompactedEvent(
+  event: Event,
+  agentName: string,
+): Event | undefined {
+  const compaction = event.actions?.compaction;
+  if (isEventCompaction(compaction)) {
+    const compactedContent = compaction.compactedContent;
+    if (!hasVisibleCompactedParts(compactedContent)) {
+      return undefined;
+    }
+    return withoutLiveArtifactParts(
+      createEvent({
+        invocationId: event.invocationId,
+        author: agentName || 'model',
+        content: compactedContent.role
+          ? compactedContent
+          : {...compactedContent, role: 'model'},
+        actions: event.actions,
+        branch: event.branch,
+        isolationScope: event.isolationScope,
+        timestamp: compaction.endTimestamp,
+      }),
+    );
+  }
+
+  if (!isCompactedEvent(event)) {
+    return undefined;
+  }
+
   const content = createUserContent(
     `[Previous Context Summary]:\n${event.compactedContent}`,
   );
@@ -920,6 +975,7 @@ function convertCompactedEvent(event: CompactedEvent): Event {
     author: 'user',
     content,
     branch: event.branch,
+    isolationScope: event.isolationScope,
     timestamp: event.timestamp,
   });
 }

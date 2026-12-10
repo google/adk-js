@@ -57,6 +57,7 @@ import {
   BaseLlm,
   BaseLlmConnection,
   createEvent,
+  createEventActions,
   createSession,
   Event,
   FunctionNode,
@@ -2007,6 +2008,48 @@ describe('recordCompaction', () => {
       'gen_ai.compaction.trigger': 'agent_controlled',
       'gen_ai.compaction.event_count': 2,
       'gen_ai.compaction.result_event_id': 'summary',
+      'gen_ai.compaction.start_timestamp': 10,
+      'gen_ai.compaction.end_timestamp': 20,
+    });
+  });
+
+  it('records compaction attributes for actions.compaction events without isCompacted', async () => {
+    const invocationContext = createInvocationContext();
+    const earlier = [
+      createEvent({id: 'e1', author: 'user', timestamp: 10}),
+      createEvent({id: 'e2', author: 'testAgent', timestamp: 20}),
+      createEvent({id: 'e3', author: 'user', timestamp: 30}),
+    ];
+    invocationContext.session.events.push(...earlier);
+
+    await recordCompaction(
+      {invocationContext, trigger: ContextCompactionTrigger.Auto},
+      async () => {
+        invocationContext.session.events.push(
+          createEvent({id: 'non-compaction', author: 'user', timestamp: 24}),
+          createEvent({
+            id: 'action-summary',
+            author: 'user',
+            timestamp: 25,
+            actions: createEventActions({
+              compaction: {
+                startTimestamp: 10,
+                endTimestamp: 20,
+                compactedContent: {role: 'model', parts: [{text: 'summary'}]},
+              },
+            }),
+          }),
+        );
+      },
+    );
+
+    expect(onlySpan('compact_events auto').attributes).toEqual({
+      'gen_ai.system': 'gemini',
+      'gen_ai.operation.name': 'compact_events',
+      'gen_ai.conversation.id': SESSION_ID,
+      'gen_ai.compaction.trigger': 'auto',
+      'gen_ai.compaction.event_count': 2,
+      'gen_ai.compaction.result_event_id': 'action-summary',
       'gen_ai.compaction.start_timestamp': 10,
       'gen_ai.compaction.end_timestamp': 20,
     });

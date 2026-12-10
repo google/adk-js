@@ -19,13 +19,14 @@ import {
   GenerateContentResponseUsageMetadata,
   GroundingMetadata,
 } from '@google/genai';
+import {isEventCompaction} from '../context/compaction_utils.js';
 import {isCompactedEvent} from '../events/compacted_event.js';
 import {experimental} from '../utils/experimental.js';
 
 import {AuthConfig} from '../auth/auth_tool.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {Event, NodeInfo, Route} from '../events/event.js';
-import {EventActions} from '../events/event_actions.js';
+import {EventActions, type EventCompaction} from '../events/event_actions.js';
 import {
   createCacheMetadata,
   type CacheMetadata,
@@ -37,6 +38,7 @@ import {
   formatUntrustedValueForError,
 } from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
+import {toCamelCase} from '../utils/object_notation_utils.js';
 import {
   assertSafeGcpLocation,
   assertSafeGcpProjectId,
@@ -91,6 +93,12 @@ const WORKFLOW_CUSTOM_METADATA_KEY = '_workflow';
 const CACHE_METADATA_CUSTOM_METADATA_KEY = '_cache_metadata';
 const CACHE_CREATION_TOKEN_COUNT_CUSTOM_METADATA_KEY =
   '_cache_creation_token_count';
+const MS_PER_SECOND = 1000;
+const MICROSECONDS_PER_SECOND = 1_000_000;
+const COMPACTED_CONTENT_SNAKE_PRESERVE_KEYS = [
+  'parts.function_call.args',
+  'parts.function_response.response',
+];
 
 /**
  * Checks if the given URI is a Vertex AI session service URI.
@@ -631,7 +639,10 @@ export class VertexAiSessionService extends BaseSessionService {
     event = trimTempDeltaState(event);
 
     const customMetadata: Record<string, unknown> = {...event.customMetadata};
-    if (isCompactedEvent(event)) {
+    const wireCompaction = toVertexCompaction(event.actions?.compaction);
+    if (wireCompaction !== undefined) {
+      customMetadata._compaction = wireCompaction;
+    } else if (isCompactedEvent(event)) {
       customMetadata._compaction = {
         startTime: event.startTime,
         endTime: event.endTime,
@@ -694,6 +705,18 @@ export class VertexAiSessionService extends BaseSessionService {
       ...event,
       content,
     };
+    if (
+      event.actions !== undefined &&
+      Object.hasOwn(event.actions, 'compaction')
+    ) {
+      const rawActions = {...event.actions};
+      if (wireCompaction !== undefined) {
+        rawActions.compaction = wireCompaction;
+      } else {
+        delete rawActions.compaction;
+      }
+      rawPayload.actions = rawActions;
+    }
     if (snakeCaseCacheMetadata !== undefined) {
       rawPayload.cacheMetadata = snakeCaseCacheMetadata;
     } else {
@@ -913,7 +936,12 @@ function toApiActions(
   if (!actions) {
     return undefined;
   }
-  const {transferToAgent, requestedAuthConfigs, ...rest} = actions;
+  const {
+    transferToAgent,
+    requestedAuthConfigs,
+    compaction: _compaction,
+    ...rest
+  } = actions;
   return {
     ...rest,
     ...(transferToAgent !== undefined ? {transferAgent: transferToAgent} : {}),
@@ -963,16 +991,128 @@ function isInvalidArgumentError(error: unknown): boolean {
   return (error as {status?: number} | null)?.status === HTTP_BAD_REQUEST;
 }
 
-interface ExtendedEventActions extends EventActions {
-  compaction?: {
-    startTime: number;
-    endTime: number;
-    compactedContent: string;
+/**
+ * Converts Unix epoch seconds from the Vertex wire format to integer
+ * milliseconds, truncating sub-millisecond microseconds identically to
+ * `new Date(rfc3339).getTime()`. Returns `undefined` for non-finite inputs.
+ */
+function vertexSecondsToMs(seconds: number): number | undefined {
+  const ms = Math.floor(
+    Math.round(seconds * MICROSECONDS_PER_SECOND) / MS_PER_SECOND,
+  );
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/**
+ * Converts an {@link EventCompaction} from milliseconds to the Vertex wire
+ * representation in Unix epoch seconds without mutating the input, or returns
+ * `undefined` when invalid or either bound is non-finite.
+ */
+function toVertexCompaction(raw: unknown): EventCompaction | undefined {
+  if (
+    !isEventCompaction(raw) ||
+    !Number.isFinite(raw.startTimestamp) ||
+    !Number.isFinite(raw.endTimestamp)
+  ) {
+    return undefined;
+  }
+  return {
+    startTimestamp: raw.startTimestamp / MS_PER_SECOND,
+    endTimestamp: raw.endTimestamp / MS_PER_SECOND,
+    compactedContent: raw.compactedContent,
+  };
+}
+
+/**
+ * Parses a Vertex wire compaction payload (camelCase or snake_case) whose
+ * bounds are in Unix epoch seconds and returns an {@link EventCompaction} in
+ * integer milliseconds, or `undefined` when invalid or non-finite.
+ */
+function fromVertexCompaction(raw: unknown): EventCompaction | undefined {
+  let candidate: EventCompaction;
+  if (isEventCompaction(raw)) {
+    candidate = raw;
+  } else if (
+    isPlainRecord(raw) &&
+    Object.hasOwn(raw, 'start_timestamp') &&
+    Object.hasOwn(raw, 'end_timestamp') &&
+    Object.hasOwn(raw, 'compacted_content')
+  ) {
+    const converted = {
+      startTimestamp: raw.start_timestamp,
+      endTimestamp: raw.end_timestamp,
+      compactedContent: toCamelCase(
+        raw.compacted_content,
+        COMPACTED_CONTENT_SNAKE_PRESERVE_KEYS,
+      ),
+    };
+    if (!isEventCompaction(converted)) {
+      return undefined;
+    }
+    candidate = converted;
+  } else {
+    return undefined;
+  }
+  const startTimestamp = vertexSecondsToMs(candidate.startTimestamp);
+  const endTimestamp = vertexSecondsToMs(candidate.endTimestamp);
+  if (startTimestamp === undefined || endTimestamp === undefined) {
+    return undefined;
+  }
+  return {
+    startTimestamp,
+    endTimestamp,
+    compactedContent: candidate.compactedContent,
+  };
+}
+
+interface LegacyStoredCompaction {
+  startTime: number;
+  endTime: number;
+  compactedContent: string;
+}
+
+function readLegacyStoredCompaction(
+  raw: unknown,
+): LegacyStoredCompaction | undefined {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw.startTime !== 'number' ||
+    !Number.isFinite(raw.startTime) ||
+    typeof raw.endTime !== 'number' ||
+    !Number.isFinite(raw.endTime)
+  ) {
+    return undefined;
+  }
+  if (typeof raw.compactedContent === 'string') {
+    return {
+      startTime: raw.startTime,
+      endTime: raw.endTime,
+      compactedContent: raw.compactedContent,
+    };
+  }
+  const contentCandidate = {
+    startTimestamp: raw.startTime,
+    endTimestamp: raw.endTime,
+    compactedContent: raw.compactedContent,
+  };
+  if (
+    !isEventCompaction(contentCandidate) ||
+    !Array.isArray(contentCandidate.compactedContent.parts)
+  ) {
+    return undefined;
+  }
+  const compactedContent = contentCandidate.compactedContent.parts
+    .filter((part) => !part.thought && typeof part.text === 'string')
+    .map((part) => part.text ?? '')
+    .join('');
+  return {
+    startTime: raw.startTime,
+    endTime: raw.endTime,
+    compactedContent,
   };
 }
 
 interface ExtendedEvent extends Event {
-  actions: ExtendedEventActions;
   isCompacted?: boolean;
   startTime?: number;
   endTime?: number;
@@ -1011,6 +1151,19 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
         delete event.cacheCreationTokenCount;
       }
     }
+    if (
+      isPlainRecord(event.actions) &&
+      Object.hasOwn(event.actions, 'compaction')
+    ) {
+      const normalizedCompaction = fromVertexCompaction(
+        event.actions.compaction,
+      );
+      if (normalizedCompaction !== undefined) {
+        event.actions.compaction = normalizedCompaction;
+      } else {
+        delete event.actions.compaction;
+      }
+    }
     return event;
   }
 
@@ -1019,11 +1172,8 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
 
   let customMetadata = eventMetadata.customMetadata as
     Record<string, unknown> | undefined;
-  let compactionData: {
-    startTime: number;
-    endTime: number;
-    compactedContent: string;
-  } | null = null;
+  let actionCompaction: EventCompaction | undefined;
+  let legacyCompaction: LegacyStoredCompaction | undefined;
   let usageMetadataData = null;
   let cacheMetadataData: CacheMetadata | undefined;
   let cacheCreationTokenCountData: number | undefined;
@@ -1031,12 +1181,12 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
 
   if (customMetadata) {
     customMetadata = {...customMetadata};
-    if (customMetadata._compaction) {
-      compactionData = customMetadata._compaction as {
-        startTime: number;
-        endTime: number;
-        compactedContent: string;
-      };
+    if (Object.hasOwn(customMetadata, '_compaction')) {
+      const rawCompaction = customMetadata._compaction;
+      actionCompaction = fromVertexCompaction(rawCompaction);
+      if (actionCompaction === undefined) {
+        legacyCompaction = readLegacyStoredCompaction(rawCompaction);
+      }
       delete customMetadata._compaction;
     }
     if (customMetadata._usage_metadata) {
@@ -1071,7 +1221,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     }
   }
 
-  const eventActions: ExtendedEventActions = {
+  const eventActions: EventActions = {
     stateDelta: toStateMap(
       actions['stateDelta'] as Record<string, unknown> | undefined,
     ),
@@ -1089,7 +1239,7 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
       (actions as Record<string, unknown>)['transferToAgent']) as
       string | undefined,
     escalate: actions['escalate'] as boolean | undefined,
-    compaction: compactionData || undefined,
+    compaction: actionCompaction,
   };
 
   const event: ExtendedEvent = {
@@ -1123,11 +1273,11 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     event.cacheCreationTokenCount = cacheCreationTokenCountData;
   }
 
-  if (compactionData) {
+  if (legacyCompaction) {
     event.isCompacted = true;
-    event.startTime = compactionData.startTime;
-    event.endTime = compactionData.endTime;
-    event.compactedContent = compactionData.compactedContent;
+    event.startTime = legacyCompaction.startTime;
+    event.endTime = legacyCompaction.endTime;
+    event.compactedContent = legacyCompaction.compactedContent;
   }
 
   if (workflowData) {

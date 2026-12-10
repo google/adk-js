@@ -8,6 +8,7 @@ import {
   BaseLlm,
   type BaseLlmConnection,
   createEvent,
+  createEventActions,
   type Event,
   isBaseEventsSummarizer,
   isCompactedEvent,
@@ -104,11 +105,23 @@ describe('LlmEventSummarizer', () => {
     expect(compacted && isCompactedEvent(compacted)).toBe(true);
     expect(compacted?.author).toBe('user');
     expect(compacted?.invocationId.length).toBeGreaterThan(0);
-    expect(compacted?.content?.role).toBe('model');
+    expect(compacted?.content).toBeUndefined();
     expect(compacted?.compactedContent).toBe('Summary text');
     expect(compacted?.startTime).toBe(100);
     expect(compacted?.endTime).toBe(200);
     expect(compacted?.usageMetadata).toEqual(usageMetadata);
+    expect(compacted?.customMetadata).toBeUndefined();
+    expect(compacted?.actions.compaction).toEqual({
+      startTimestamp: 100,
+      endTimestamp: 200,
+      compactedContent: {
+        role: 'model',
+        parts: [
+          {text: 'Internal summary plan', thought: true},
+          {text: 'Summary text'},
+        ],
+      },
+    });
 
     expect(llm.calls).toHaveLength(1);
     const call = llm.calls[0];
@@ -284,6 +297,68 @@ describe('LlmEventSummarizer', () => {
     ]);
     expect(mergedCompacted?.startTime).toBe(1000);
     expect(mergedCompacted?.endTime).toBe(6000);
+  });
+
+  it('preserves endpoints and formats prompts for events carrying actions.compaction without top-level content or isCompacted', async () => {
+    const llm = new RecordingMockLlm([
+      {content: {role: 'model', parts: [{text: 'Rolled-up summary'}]}},
+    ]);
+    const summarizer = new LlmEventSummarizer({llm});
+
+    const firstCompactionEvent = createEvent({
+      author: 'user',
+      invocationId: 'compaction-1',
+      timestamp: 5000,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 0,
+          endTimestamp: 1500,
+          compactedContent: {
+            role: 'model',
+            parts: [
+              {text: 'Hidden thought', thought: true},
+              {text: 'First action summary'},
+            ],
+          },
+        },
+      }),
+    });
+    const lastCompactionEvent = createEvent({
+      author: 'user',
+      invocationId: 'compaction-2',
+      timestamp: 9000,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 2000,
+          endTimestamp: 4200,
+          compactedContent: {
+            role: 'model',
+            parts: [{text: 'Second action summary'}],
+          },
+        },
+      }),
+    });
+
+    const compacted = await summarizer.maybeSummarizeEvents([
+      firstCompactionEvent,
+      lastCompactionEvent,
+    ]);
+
+    expect(compacted?.actions.compaction).toEqual({
+      startTimestamp: 0,
+      endTimestamp: 4200,
+      compactedContent: {
+        role: 'model',
+        parts: [{text: 'Rolled-up summary'}],
+      },
+    });
+    expect(compacted?.startTime).toBe(0);
+    expect(compacted?.endTime).toBe(4200);
+    const promptText =
+      llm.calls[0]?.request.contents[0]?.parts?.[0]?.text ?? '';
+    expect(promptText).toContain('user: First action summary');
+    expect(promptText).toContain('user: Second action summary');
+    expect(promptText).not.toContain('Hidden thought');
   });
 
   it('validates constructor options and exposes branded type guards', () => {

@@ -4,8 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getActiveEvents} from '../../context/compaction_utils.js';
-import {isCompactedEvent} from '../../events/compacted_event.js';
+import {
+  applyCompactionRanges,
+  isCompactionEvent,
+} from '../../context/compaction_utils.js';
 import type {Event} from '../../events/event.js';
 import type {CacheMetadata} from '../../models/cache_metadata.js';
 import type {LlmRequest} from '../../models/llm_request.js';
@@ -38,13 +40,13 @@ function findCacheInfoFromEvents({
     return {};
   }
 
-  const activeEvents = getActiveEvents(events, currentIsolationScope);
+  const activeEvents = applyCompactionRanges(events, currentIsolationScope);
   let cacheMetadata: CacheMetadata | undefined;
   let previousTokenCount: number | undefined;
 
   for (let i = activeEvents.length - 1; i >= 0; i--) {
     const event = activeEvents[i];
-    if (isCompactedEvent(event)) {
+    if (isCompactionEvent(event)) {
       continue;
     }
     if (event.author !== agentName) {

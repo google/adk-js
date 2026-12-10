@@ -20,6 +20,7 @@ import {
   createCacheMetadata,
   createContextCacheConfig,
   createEvent,
+  createEventActions,
   createSession,
   isContextCacheRequestProcessor,
   resolveCacheConfig,
@@ -1013,5 +1014,142 @@ describe('ContextCacheRequestProcessor', () => {
     expect(isContextCacheRequestProcessor(null)).toBe(false);
     expect(isContextCacheRequestProcessor(undefined)).toBe(false);
     expect(isContextCacheRequestProcessor({})).toBe(false);
+  });
+
+  it('preserves pre-range cacheMetadata and promptTokenCount across a middle actions.compaction range', async () => {
+    const agent = new LlmAgent({name: 'testAgent'});
+    const earlyCache = buildActiveCacheMetadata({
+      invocationsUsed: 2,
+      cacheName: 'early-cache',
+    });
+    const coveredCache = buildActiveCacheMetadata({
+      invocationsUsed: 7,
+      cacheName: 'covered-cache',
+    });
+    const summaryCache = buildActiveCacheMetadata({
+      invocationsUsed: 1,
+      cacheName: 'summary-cache',
+    });
+
+    const middleRangeContext = createContext({
+      agent,
+      contextCacheConfig: TEST_CACHE_CONFIG,
+      invocationId: 'curr-inv',
+      sessionEvents: [
+        createEvent({
+          author: 'testAgent',
+          timestamp: 1000,
+          cacheMetadata: earlyCache,
+          usageMetadata: {promptTokenCount: 1024},
+          invocationId: 'inv-1',
+        }),
+        createEvent({
+          author: 'testAgent',
+          timestamp: 2000,
+          cacheMetadata: coveredCache,
+          usageMetadata: {promptTokenCount: 2048},
+          invocationId: 'inv-2',
+        }),
+        createEvent({
+          author: 'testAgent',
+          timestamp: 3000,
+          usageMetadata: {promptTokenCount: 3072},
+          invocationId: 'inv-3',
+        }),
+        createEvent({
+          author: 'testAgent',
+          timestamp: 3500,
+          cacheMetadata: summaryCache,
+          usageMetadata: {promptTokenCount: 256},
+          invocationId: 'inv-summary',
+          actions: createEventActions({
+            compaction: {
+              startTimestamp: 2000,
+              endTimestamp: 3000,
+              compactedContent: {role: 'model', parts: [{text: 'Mid summary'}]},
+            },
+          }),
+        }),
+      ],
+    });
+    const middleRangeRequest = createRequest();
+
+    await runProcessor(middleRangeContext, middleRangeRequest);
+
+    expect(middleRangeRequest.cacheMetadata?.cacheName).toBe(
+      earlyCache.cacheName,
+    );
+    expect(middleRangeRequest.cacheMetadata?.invocationsUsed).toBe(3);
+    expect(middleRangeRequest.cacheableContentsTokenCount).toBe(1024);
+  });
+
+  it('elides covered cacheMetadata and promptTokenCount across out-of-order actions.compaction summaries', async () => {
+    const agent = new LlmAgent({name: 'testAgent'});
+    const earlyCache = buildActiveCacheMetadata({
+      invocationsUsed: 2,
+      cacheName: 'early-cache',
+    });
+    const coveredCache = buildActiveCacheMetadata({
+      invocationsUsed: 7,
+      cacheName: 'covered-cache',
+    });
+
+    const outOfOrderContext = createContext({
+      agent,
+      contextCacheConfig: TEST_CACHE_CONFIG,
+      invocationId: 'curr-inv',
+      sessionEvents: [
+        createEvent({
+          author: 'testAgent',
+          timestamp: 1000,
+          cacheMetadata: earlyCache,
+          usageMetadata: {promptTokenCount: 512},
+          invocationId: 'inv-1',
+        }),
+        createEvent({
+          author: 'testAgent',
+          timestamp: 3000,
+          cacheMetadata: coveredCache,
+          usageMetadata: {promptTokenCount: 4096},
+          invocationId: 'inv-3',
+        }),
+        createEvent({
+          author: 'user',
+          timestamp: 4500,
+          invocationId: 'inv-summary-late',
+          actions: createEventActions({
+            compaction: {
+              startTimestamp: 3000,
+              endTimestamp: 4000,
+              compactedContent: {
+                role: 'model',
+                parts: [{text: 'Later range summary'}],
+              },
+            },
+          }),
+        }),
+        createEvent({
+          author: 'user',
+          timestamp: 4600,
+          invocationId: 'inv-summary-early',
+          actions: createEventActions({
+            compaction: {
+              startTimestamp: 1000,
+              endTimestamp: 2000,
+              compactedContent: {
+                role: 'model',
+                parts: [{text: 'Earlier range summary'}],
+              },
+            },
+          }),
+        }),
+      ],
+    });
+    const outOfOrderRequest = createRequest();
+
+    await runProcessor(outOfOrderContext, outOfOrderRequest);
+
+    expect(outOfOrderRequest.cacheMetadata).toBeUndefined();
+    expect(outOfOrderRequest.cacheableContentsTokenCount).toBeUndefined();
   });
 });
