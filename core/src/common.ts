@@ -343,7 +343,7 @@ export type {
   RouteKey,
 } from './events/event.js';
 export {createEventActions} from './events/event_actions.js';
-export type {EventActions} from './events/event_actions.js';
+export type {EventActions, EventCompaction} from './events/event_actions.js';
 export {
   INTERNAL_METADATA_PREFIX,
   RESTORED_EVENT_KEY,

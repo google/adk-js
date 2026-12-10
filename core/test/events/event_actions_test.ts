@@ -9,6 +9,7 @@ import {AuthConfig} from '../../src/auth/auth_tool.js';
 import {
   createEventActions,
   EventActions,
+  type EventCompaction,
   isDefaultEventActions,
   mergeEventActions,
 } from '../../src/events/event_actions.js';
@@ -36,6 +37,7 @@ describe('createEventActions', () => {
     expect(actions.transferToAgent).toBeUndefined();
     expect(actions.escalate).toBeUndefined();
     expect(actions.setModelResponse).toBeUndefined();
+    expect(actions.compaction).toBeUndefined();
   });
 
   it('applies a partial stateDelta override', () => {
@@ -109,6 +111,16 @@ describe('isDefaultEventActions', () => {
     ['agentState has an entry', {agentState: {nodeA: {step: 1}}}],
     ['endOfAgent is true', {endOfAgent: true}],
     ['endOfAgent is explicitly false', {endOfAgent: false}],
+    [
+      'compaction is set',
+      {
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 200,
+          compactedContent: {role: 'model', parts: [{text: 'summary'}]},
+        },
+      },
+    ],
   ];
 
   it.each(nonDefaults)('returns false when %s', (_label, overrides) => {
@@ -470,5 +482,26 @@ describe('mergeEventActions', () => {
       createEventActions({setModelResponse: {step: 2}}),
     ]);
     expect(merged.setModelResponse).toEqual({step: 2});
+  });
+
+  it('uses last-writer-wins for compaction', () => {
+    const first: EventCompaction = {
+      startTimestamp: 10,
+      endTimestamp: 20,
+      compactedContent: {role: 'model', parts: [{text: 'first'}]},
+    };
+    const second: EventCompaction = {
+      startTimestamp: 100,
+      endTimestamp: 200,
+      compactedContent: {role: 'model', parts: [{text: 'second'}]},
+    };
+
+    const merged = mergeEventActions([
+      createEventActions({compaction: first}),
+      createEventActions({}),
+      createEventActions({compaction: second}),
+    ]);
+
+    expect(merged.compaction).toEqual(second);
   });
 });

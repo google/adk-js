@@ -4,16 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type {Content} from '@google/genai';
+import type {Content, Part} from '@google/genai';
 
 import {REQUEST_CREDENTIAL_FUNCTION_CALL_NAME} from '../agents/framework_function_calls.js';
-import {markRangeCompactedEvent} from '../context/compaction_utils.js';
+import {
+  getCompactionEndTimestamp,
+  getCompactionStartTimestamp,
+  isEventCompaction,
+} from '../context/compaction_utils.js';
 import {
   type CompactedEvent,
   createCompactedEvent,
   isCompactedEvent,
 } from '../events/compacted_event.js';
 import {createNewEventId, type Event} from '../events/event.js';
+import {createEventActions} from '../events/event_actions.js';
 import {type BaseLlm, isBaseLlm} from '../models/base_llm.js';
 import type {LlmRequest} from '../models/llm_request.js';
 import type {LlmResponse} from '../models/llm_response.js';
@@ -116,12 +121,50 @@ function isCredentialRequestEvent(event: Event): boolean {
   return false;
 }
 
+function appendFormattedParts(
+  formattedHistory: string[],
+  parts: readonly Part[],
+  author: string,
+  isCompaction: boolean,
+): void {
+  for (const part of parts) {
+    if (part.thought && part.text) {
+      if (!isCompaction) {
+        formattedHistory.push(`${author} (thought): ${part.text}`);
+      }
+    } else if (part.text) {
+      formattedHistory.push(`${author}: ${part.text}`);
+    }
+
+    if (part.functionCall) {
+      const args = truncateToolContent(
+        serializeToolPayload(part.functionCall.args),
+      );
+      formattedHistory.push(
+        `${author} called tool: ${part.functionCall.name ?? ''}(${args})`,
+      );
+    }
+
+    if (part.functionResponse) {
+      const response = truncateToolContent(
+        serializeToolPayload(part.functionResponse.response),
+      );
+      formattedHistory.push(
+        `Tool response from ${part.functionResponse.name ?? ''}: ${response}`,
+      );
+    }
+  }
+}
+
 /**
  * Formats a window of session events into prompt text for summarization.
  *
  * Includes text, non-compaction thoughts, and truncated tool calls and
  * responses while skipping credential-request events and thoughts on prior
- * compacted summaries.
+ * compacted summaries. Reads `actions.compaction.compactedContent` directly for
+ * {@link EventCompaction} summaries and falls back to legacy
+ * `CompactedEvent.compactedContent` when `event.content` yields no visible
+ * parts.
  *
  * @param events Chronological list of events to format.
  * @returns Newline-delimited formatted conversation history.
@@ -133,40 +176,26 @@ export function formatEventsForPrompt(events: readonly Event[]): string {
     if (isCredentialRequestEvent(event)) {
       continue;
     }
-    const isCompaction = isCompactedEvent(event);
     const author = event.author ?? 'model';
-    const parts = event.content?.parts;
+    const compaction = event.actions?.compaction;
+    if (isEventCompaction(compaction)) {
+      if (compaction.compactedContent.parts?.length) {
+        appendFormattedParts(
+          formattedHistory,
+          compaction.compactedContent.parts,
+          author,
+          true,
+        );
+      }
+      continue;
+    }
 
+    const isCompaction = isCompactedEvent(event);
+    const parts = event.content?.parts;
     const beforeCount = formattedHistory.length;
 
     if (parts?.length) {
-      for (const part of parts) {
-        if (part.thought && part.text) {
-          if (!isCompaction) {
-            formattedHistory.push(`${author} (thought): ${part.text}`);
-          }
-        } else if (part.text) {
-          formattedHistory.push(`${author}: ${part.text}`);
-        }
-
-        if (part.functionCall) {
-          const args = truncateToolContent(
-            serializeToolPayload(part.functionCall.args),
-          );
-          formattedHistory.push(
-            `${author} called tool: ${part.functionCall.name ?? ''}(${args})`,
-          );
-        }
-
-        if (part.functionResponse) {
-          const response = truncateToolContent(
-            serializeToolPayload(part.functionResponse.response),
-          );
-          formattedHistory.push(
-            `Tool response from ${part.functionResponse.name ?? ''}: ${response}`,
-          );
-        }
-      }
+      appendFormattedParts(formattedHistory, parts, author, isCompaction);
     }
 
     if (
@@ -275,7 +304,10 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
       return undefined;
     }
 
-    const compactedContent = (summaryContent.parts ?? [])
+    const summaryParts = Array.isArray(summaryContent.parts)
+      ? summaryContent.parts
+      : [];
+    const compactedContent = summaryParts
       .filter((part) => !part.thought && Boolean(part.text))
       .map((part) => part.text ?? '')
       .join('');
@@ -285,26 +317,27 @@ export class LlmEventSummarizer extends BaseEventsSummarizer {
 
     const firstEvent = events[0];
     const lastEvent = events[events.length - 1];
-    const startTime = isCompactedEvent(firstEvent)
-      ? firstEvent.startTime
-      : firstEvent.timestamp;
-    const endTime = isCompactedEvent(lastEvent)
-      ? lastEvent.endTime
-      : lastEvent.timestamp;
+    const startTime =
+      getCompactionStartTimestamp(firstEvent) ?? firstEvent.timestamp;
+    const endTime = getCompactionEndTimestamp(lastEvent) ?? lastEvent.timestamp;
 
-    return markRangeCompactedEvent(
-      createCompactedEvent({
-        author: 'user',
-        invocationId: createNewEventId(),
-        content: {
-          ...summaryContent,
-          role: 'model',
+    return createCompactedEvent({
+      author: 'user',
+      invocationId: createNewEventId(),
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: startTime,
+          endTimestamp: endTime,
+          compactedContent: {
+            ...summaryContent,
+            role: 'model',
+          },
         },
-        startTime,
-        endTime,
-        compactedContent,
-        ...(usageMetadata !== undefined ? {usageMetadata} : {}),
       }),
-    );
+      startTime,
+      endTime,
+      compactedContent,
+      ...(usageMetadata !== undefined ? {usageMetadata} : {}),
+    });
   }
 }

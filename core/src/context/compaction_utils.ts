@@ -4,56 +4,174 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  type CompactedEvent,
-  isCompactedEvent,
-} from '../events/compacted_event.js';
+import type {Content, Part} from '@google/genai';
+
+import {isCompactedEvent} from '../events/compacted_event.js';
 import {
   Event,
   getFunctionCalls,
   getFunctionResponses,
 } from '../events/event.js';
+import type {EventCompaction} from '../events/event_actions.js';
+import {isLiveArtifactPart} from '../utils/content_utils.js';
 
-const COMPACTION_MODE_METADATA_KEY = 'adkCompactionMode';
-const RANGE_COMPACTION_MODE = 'range';
+const LEGACY_COMPACTION_MODE_METADATA_KEY = 'adkCompactionMode';
+const LEGACY_RANGE_COMPACTION_MODE = 'range';
 
-/**
- * Returns whether a {@link CompactedEvent} uses range-based compaction
- * semantics (`[startTime, endTime]`) rather than cumulative prefix-cutoff
- * semantics (`(-Infinity, endTime]`).
- */
-export function isRangeCompactedEvent(event: CompactedEvent): boolean {
-  return (
-    event.customMetadata?.[COMPACTION_MODE_METADATA_KEY] ===
-    RANGE_COMPACTION_MODE
+function isValidCompactedContent(value: unknown): value is Content {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  if (
+    'role' in value &&
+    value.role !== undefined &&
+    typeof value.role !== 'string'
+  ) {
+    return false;
+  }
+  if ('parts' in value && value.parts !== undefined) {
+    if (!Array.isArray(value.parts)) {
+      return false;
+    }
+    for (const part of value.parts) {
+      if (typeof part !== 'object' || part === null || Array.isArray(part)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isVisibleCompactionPart(part: Part): boolean {
+  if (isLiveArtifactPart(part)) {
+    return false;
+  }
+  if (
+    part.functionCall ||
+    part.functionResponse ||
+    part.toolCall ||
+    part.toolResponse
+  ) {
+    return true;
+  }
+  if (part.thought) {
+    return false;
+  }
+  return Boolean(
+    (typeof part.text === 'string' && part.text.length > 0) ||
+    part.inlineData ||
+    part.fileData ||
+    part.executableCode ||
+    part.codeExecutionResult,
   );
 }
 
 /**
- * Returns a {@link CompactedEvent} marked for range-based prompt assembly,
- * without mutating the input event.
+ * Returns whether `content` is a valid `Content` payload with at least one
+ * visible part that can be emitted to the model.
+ *
+ * @param content Compaction summary content to inspect.
+ * @returns `true` when `content` contains at least one visible part.
  */
-export function markRangeCompactedEvent(event: CompactedEvent): CompactedEvent {
-  if (isRangeCompactedEvent(event)) {
-    return event;
+export function hasVisibleCompactedParts(
+  content: Content | undefined,
+): boolean {
+  if (!isValidCompactedContent(content) || !content.parts) {
+    return false;
+  }
+  return content.parts.some(isVisibleCompactionPart);
+}
+
+/**
+ * Returns whether `value` is a valid {@link EventCompaction} payload with
+ * numeric timestamp bounds and a valid `Content` `compactedContent`.
+ *
+ * @param value Value to inspect.
+ * @returns `true` when `value` matches {@link EventCompaction}.
+ */
+export function isEventCompaction(value: unknown): value is EventCompaction {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'startTimestamp' in value &&
+    typeof value.startTimestamp === 'number' &&
+    'endTimestamp' in value &&
+    typeof value.endTimestamp === 'number' &&
+    'compactedContent' in value &&
+    isValidCompactedContent(value.compactedContent)
+  );
+}
+
+/**
+ * Returns whether `event` represents a compacted summary, either via
+ * `event.actions.compaction` or legacy `isCompacted: true`.
+ *
+ * @param event Event to inspect.
+ * @returns `true` if `event` is a compaction event.
+ */
+export function isCompactionEvent(event: Event): boolean {
+  return Boolean(event.actions?.compaction) || isCompactedEvent(event);
+}
+
+interface CompactionBounds {
+  readonly startTime: number | undefined;
+  readonly endTime: number | undefined;
+  readonly isRange: boolean;
+}
+
+function getCompactionBounds(event: Event): CompactionBounds | undefined {
+  const compaction = event.actions?.compaction;
+  if (isEventCompaction(compaction)) {
+    return {
+      startTime: compaction.startTimestamp,
+      endTime: compaction.endTimestamp,
+      isRange: true,
+    };
+  }
+  if (!isCompactedEvent(event)) {
+    return undefined;
   }
   return {
-    ...event,
-    customMetadata: {
-      ...(event.customMetadata ?? {}),
-      [COMPACTION_MODE_METADATA_KEY]: RANGE_COMPACTION_MODE,
-    },
+    startTime:
+      typeof event.startTime === 'number' ? event.startTime : undefined,
+    endTime: typeof event.endTime === 'number' ? event.endTime : undefined,
+    isRange:
+      event.customMetadata?.[LEGACY_COMPACTION_MODE_METADATA_KEY] ===
+      LEGACY_RANGE_COMPACTION_MODE,
   };
 }
 
 /**
- * A non-subsumed compaction range produced by a {@link CompactedEvent}.
+ * Returns the start timestamp of a compaction event from `actions.compaction`
+ * or a legacy {@link CompactedEvent}, or `undefined` when unavailable.
+ *
+ * @param event Event to inspect.
+ * @returns Start timestamp in milliseconds, or `undefined`.
+ */
+export function getCompactionStartTimestamp(event: Event): number | undefined {
+  return getCompactionBounds(event)?.startTime;
+}
+
+/**
+ * Returns the end timestamp of a compaction event from `actions.compaction` or
+ * a legacy {@link CompactedEvent}, or `undefined` when unavailable.
+ *
+ * @param event Event to inspect.
+ * @returns End timestamp in milliseconds, or `undefined`.
+ */
+export function getCompactionEndTimestamp(event: Event): number | undefined {
+  return getCompactionBounds(event)?.endTime;
+}
+
+/**
+ * A non-subsumed compaction range produced by a compaction event.
  */
 export interface CompactionRange {
-  /** Original index of the {@link CompactedEvent} in the input event array. */
+  /** Original index of the compaction event in the input event array. */
   readonly index: number;
   /**
-   * Effective start timestamp of the compacted range (`-Infinity` for
+   * Effective start timestamp of the compacted range (`-Infinity` for legacy
    * cumulative summaries that replace all prior history up to `endTime`).
    */
   readonly startTime: number;
@@ -231,17 +349,17 @@ function recoverCompactedFunctionCalls(
 }
 
 /**
- * Returns non-subsumed {@link CompactedEvent} ranges in their original event
- * order.
+ * Returns non-subsumed compaction ranges in their original event order.
  *
- * Range-marked summaries use `[startTime, endTime]`; unmarked cumulative
- * summaries use `(-Infinity, endTime]` so they supersede earlier summaries and
- * all raw events through `endTime`. Any containing range supersedes ranges
- * contained within it, and identical ranges retain the latest event. Unscoped
- * summaries only subsume unscoped summaries, while summaries matching
- * `currentIsolationScope` subsume both scoped and unscoped summaries. Ranges
- * with `NaN` bounds are retained without superseding or being superseded by
- * comparable ranges.
+ * Events carrying `actions.compaction` (and legacy {@link CompactedEvent}s
+ * marked with `customMetadata.adkCompactionMode === 'range'`) use
+ * `[startTime, endTime]`; unmarked legacy {@link CompactedEvent} summaries use
+ * `(-Infinity, endTime]` so they supersede earlier summaries and all raw events
+ * through `endTime`. Any containing range supersedes ranges contained within
+ * it, and identical ranges retain the latest event. Unscoped summaries only
+ * subsume unscoped summaries, while summaries matching `currentIsolationScope`
+ * subsume both scoped and unscoped summaries. Ranges with `NaN` bounds are
+ * retained without superseding or being superseded by comparable ranges.
  *
  * @param events Chronological list of events to inspect.
  * @param currentIsolationScope Optional caller scope used to allow same-scope
@@ -258,18 +376,18 @@ export function getCompactionRanges(
 
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
-    if (!isCompactedEvent(event)) {
+    const bounds = getCompactionBounds(event);
+    if (bounds === undefined || bounds.endTime === undefined) {
       continue;
     }
-    const endTime = event.endTime;
-    if (typeof endTime !== 'number') {
+    const startTime = bounds.isRange
+      ? bounds.startTime
+      : Number.NEGATIVE_INFINITY;
+    if (startTime === undefined) {
       continue;
     }
-    const rangeScoped = isRangeCompactedEvent(event);
-    if (rangeScoped && typeof event.startTime !== 'number') {
-      continue;
-    }
-    const startTime = rangeScoped ? event.startTime : Number.NEGATIVE_INFINITY;
+    const endTime = bounds.endTime;
+
     const item: ScopedCompactionRange = {
       index,
       startTime,
@@ -328,10 +446,11 @@ export function getCompactionRanges(
  * Filters the events to return only the active events since the latest compaction.
  * If no compaction has occurred, returns all visible events.
  *
+ * @deprecated Use {@link applyCompactionRanges} instead.
  * @param events The full history of events.
  * @param currentIsolationScope The scope of the caller. Events tagged with a
  *   different scope are withheld.
- * @returns The active events, starting with the latest CompactedEvent if present.
+ * @returns The active events, starting with the latest compaction event if present.
  */
 export function getActiveEvents(
   events: readonly Event[],
@@ -340,27 +459,39 @@ export function getActiveEvents(
   const visibleEvents = events.filter((event) =>
     isEventVisibleInIsolationScope(event, currentIsolationScope),
   );
-  const latest = visibleEvents.filter(isCompactedEvent).pop();
-  return latest
-    ? [
-        latest,
-        ...visibleEvents.filter(
-          (e) => !isCompactedEvent(e) && e.timestamp > latest.endTime,
-        ),
-      ]
-    : visibleEvents;
+  let latest: Event | undefined;
+  let latestEndTime: number | undefined;
+  for (let i = visibleEvents.length - 1; i >= 0; i--) {
+    const endTime = getCompactionEndTimestamp(visibleEvents[i]);
+    if (endTime !== undefined) {
+      latest = visibleEvents[i];
+      latestEndTime = endTime;
+      break;
+    }
+  }
+  if (!latest || latestEndTime === undefined) {
+    return visibleEvents.filter((event) => !isCompactionEvent(event));
+  }
+  return [
+    latest,
+    ...visibleEvents.filter(
+      (e) => !isCompactionEvent(e) && e.timestamp > latestEndTime,
+    ),
+  ];
 }
 
 /**
  * Filters the events to return active events after applying compaction ranges.
  *
- * Range-marked {@link CompactedEvent}s elide raw events within `[startTime,
- * endTime]`, while unmarked cumulative summaries elide all covered history
- * through `endTime`. Unscoped summaries only elide unscoped raw events;
- * summaries matching `currentIsolationScope` elide both shared and same-scope
- * events. Any compacted `functionCall` event referenced by a surviving
- * `functionResponse` (along with compacted parallel sibling responses) is
- * re-injected before that response so tool call/response pairing stays valid.
+ * Summaries carrying `actions.compaction` (or legacy
+ * `customMetadata.adkCompactionMode === 'range'`) elide raw events within
+ * `[startTime, endTime]`, while unmarked legacy {@link CompactedEvent}
+ * summaries elide all covered history through `endTime`. Unscoped summaries
+ * only elide unscoped raw events; summaries matching `currentIsolationScope`
+ * elide both shared and same-scope events. Any compacted `functionCall` event
+ * referenced by a surviving `functionResponse` (along with compacted parallel
+ * sibling responses) is re-injected before that response so tool call/response
+ * pairing stays valid.
  *
  * @param events The full history of events.
  * @param currentIsolationScope The scope of the caller. Events tagged with a
@@ -379,7 +510,7 @@ export function applyCompactionRanges(
     currentIsolationScope,
   );
   if (compactionRanges.length === 0) {
-    return visibleEvents.filter((event) => !isCompactedEvent(event));
+    return visibleEvents.filter((event) => !isCompactionEvent(event));
   }
 
   const scopedRanges = compactionRanges.filter(
@@ -393,9 +524,12 @@ export function applyCompactionRanges(
 
   for (let index = 0; index < visibleEvents.length; index++) {
     const event = visibleEvents[index];
-    if (isCompactedEvent(event)) {
+    if (isCompactionEvent(event)) {
       if (retainedIndexes.has(index)) {
-        positioned.push({position: event.endTime, index, event});
+        const endTimestamp = getCompactionEndTimestamp(event);
+        if (endTimestamp !== undefined) {
+          positioned.push({position: endTimestamp, index, event});
+        }
       }
       continue;
     }
