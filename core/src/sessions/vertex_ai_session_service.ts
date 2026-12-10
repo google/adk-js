@@ -45,6 +45,7 @@ import {
   parseReasoningEngineResourceName,
   validateGcpResourcePath,
   validateScopedOperationName,
+  VERTEX_SESSION_ID_RE,
   type ReasoningEngineResourceName,
 } from '../utils/resource_name_validation.js';
 import {
@@ -69,7 +70,6 @@ import {createSession, Session} from './session.js';
 
 const DEFAULT_MAX_ATTEMPTS = 30;
 const MAX_NUMERIC_REASONING_ENGINE_ID_LENGTH = 128;
-const MAX_SESSION_ID_LENGTH = 256;
 const NUMERIC_ID_RE = /^\d+$/;
 const GRPC_NOT_FOUND = 5;
 const HTTP_NOT_FOUND = 404;
@@ -123,6 +123,83 @@ function toStateMap(
   state: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
   return Object.assign(Object.create(null), state);
+}
+
+const SESSION_RESOURCE_NAME_RE =
+  /^(?:projects\/([^/]+)\/locations\/([^/]+)(?:\/reasoningEngines\/([^/]+))?|reasoningEngines\/([^/]+))\/sessions\/([^/]+)$/;
+
+function validateShortSessionId(sessionId: unknown): string {
+  if (typeof sessionId !== 'string' || !VERTEX_SESSION_ID_RE.test(sessionId)) {
+    throw new InputValidationError(
+      `Invalid sessionId: must match ${VERTEX_SESSION_ID_RE.source}.`,
+    );
+  }
+  return sessionId;
+}
+
+function validateServerSessionName(rawName: string): string {
+  const slashIdx = rawName.lastIndexOf('/');
+  if (slashIdx !== -1) {
+    validateGcpResourcePath(rawName.slice(0, slashIdx));
+    return validateShortSessionId(rawName.slice(slashIdx + 1));
+  }
+  return validateShortSessionId(rawName);
+}
+
+function extractAndValidateSessionId(
+  sessionId: unknown,
+  {
+    expectedEngineId,
+    configuredProjectId,
+    configuredLocation,
+  }: {
+    expectedEngineId?: string;
+    configuredProjectId?: string;
+    configuredLocation?: string;
+  },
+): string {
+  if (typeof sessionId !== 'string' || !sessionId.includes('/')) {
+    return validateShortSessionId(sessionId);
+  }
+
+  const match = SESSION_RESOURCE_NAME_RE.exec(sessionId);
+  if (!match) {
+    throw new InputValidationError(
+      "Invalid sessionId resource name: expected a short session ID or a resource name ending in 'sessions/{sessionId}'.",
+    );
+  }
+
+  const [, rawProject, rawLocation, projectEngineId, bareEngineId, shortId] =
+    match;
+  if (rawProject !== undefined && rawLocation !== undefined) {
+    const projectId = assertSafeGcpProjectId(rawProject, 'projectId');
+    const location = assertSafeGcpLocation(rawLocation, 'location');
+    if (
+      configuredProjectId &&
+      !matchesConfiguredProject(projectId, configuredProjectId)
+    ) {
+      throw new InputValidationError(
+        `Session project '${projectId}' does not match configured project '${configuredProjectId}'.`,
+      );
+    }
+    if (configuredLocation && location !== configuredLocation) {
+      throw new InputValidationError(
+        `Session location '${location}' does not match configured location '${configuredLocation}'.`,
+      );
+    }
+  }
+
+  const rawEngineId = projectEngineId ?? bareEngineId;
+  if (rawEngineId !== undefined) {
+    const engineId = assertSafeGcpResourceId(rawEngineId, 'reasoningEngineId');
+    if (expectedEngineId && engineId !== expectedEngineId) {
+      throw new InputValidationError(
+        `Session resource name mismatch: session belongs to reasoningEngine '${engineId}', but service is configured for '${expectedEngineId}'.`,
+      );
+    }
+  }
+
+  return validateShortSessionId(shortId);
 }
 
 export interface VertexAiSessionServiceOptions {
@@ -300,8 +377,10 @@ export class VertexAiSessionService extends BaseSessionService {
     const reasoningEngineId = this.getReasoningEngineId(appName);
     const safeSessionId =
       sessionId !== undefined
-        ? assertSafeGcpResourceId(sessionId, 'sessionId', {
-            maxLength: MAX_SESSION_ID_LENGTH,
+        ? extractAndValidateSessionId(sessionId, {
+            expectedEngineId: reasoningEngineId,
+            configuredProjectId: this.projectId,
+            configuredLocation: this.location,
           })
         : undefined;
     const cleanedState = withoutInternalState(state);
@@ -364,12 +443,7 @@ export class VertexAiSessionService extends BaseSessionService {
         'Session creation response is missing a valid resource name.',
       );
     }
-    const sessionName = validateGcpResourcePath(getSessionResponse.name);
-    const id = assertSafeGcpResourceId(
-      sessionName.split('/').pop(),
-      'sessionId',
-      {maxLength: MAX_SESSION_ID_LENGTH},
-    );
+    const id = validateServerSessionName(getSessionResponse.name);
 
     return createSession({
       id,
@@ -390,8 +464,10 @@ export class VertexAiSessionService extends BaseSessionService {
     config,
   }: GetSessionRequest): Promise<Session | undefined> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId', {
-      maxLength: MAX_SESSION_ID_LENGTH,
+    const safeSessionId = extractAndValidateSessionId(sessionId, {
+      expectedEngineId: reasoningEngineId,
+      configuredProjectId: this.projectId,
+      configuredLocation: this.location,
     });
     const sessionResourceName = `reasoningEngines/${reasoningEngineId}/sessions/${safeSessionId}`;
 
@@ -429,7 +505,7 @@ export class VertexAiSessionService extends BaseSessionService {
 
       if (sessionObj.userId !== userId) {
         throw new Error(
-          `Session ${sessionId} does not belong to user ${userId}.`,
+          `Session ${safeSessionId} does not belong to user ${userId}.`,
         );
       }
 
@@ -449,7 +525,7 @@ export class VertexAiSessionService extends BaseSessionService {
       }
 
       const session = createSession({
-        id: sessionId,
+        id: safeSessionId,
         appName,
         userId,
         state: toStateMap(sessionObj.sessionState),
@@ -583,8 +659,10 @@ export class VertexAiSessionService extends BaseSessionService {
     sessionId,
   }: DeleteSessionRequest): Promise<void> {
     const reasoningEngineId = this.getReasoningEngineId(appName);
-    const safeSessionId = assertSafeGcpResourceId(sessionId, 'sessionId', {
-      maxLength: MAX_SESSION_ID_LENGTH,
+    const safeSessionId = extractAndValidateSessionId(sessionId, {
+      expectedEngineId: reasoningEngineId,
+      configuredProjectId: this.projectId,
+      configuredLocation: this.location,
     });
 
     // A session may only be deleted by the user it belongs to. getSession
@@ -623,9 +701,7 @@ export class VertexAiSessionService extends BaseSessionService {
     }
 
     const reasoningEngineId = this.getReasoningEngineId(session.appName);
-    const safeSessionId = assertSafeGcpResourceId(session.id, 'sessionId', {
-      maxLength: MAX_SESSION_ID_LENGTH,
-    });
+    const safeSessionId = validateShortSessionId(session.id);
 
     this.applyTempState({session, event});
     event = trimTempDeltaState(event);

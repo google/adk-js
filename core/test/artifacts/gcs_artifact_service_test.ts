@@ -722,36 +722,106 @@ describe('GcsArtifactService', () => {
       },
     );
 
-    it('rejects reserved sessionId user across session-scoped operations and listArtifactKeys before contacting GCS', async () => {
+    it('rejects reserved sessionId user for non-user-prefixed files across session-scoped operations before contacting GCS', async () => {
       const reservedRequest = {...validRequest, sessionId: 'user'};
+      const expectedError = new InputValidationError(
+        "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
+      );
 
       await expect(
         service.saveArtifact({...reservedRequest, artifact: {text: 'payload'}}),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.loadArtifact(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.deleteArtifact(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.listVersions(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
+      ).rejects.toThrow(expectedError);
+      await expect(service.loadArtifact(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(service.deleteArtifact(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(service.listVersions(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
       await expect(
         service.listArtifactVersions(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.getArtifactVersion(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.listArtifactKeys({
-          appName: validRequest.appName,
-          userId: validRequest.userId,
-          sessionId: 'user',
-        }),
-      ).rejects.toBeInstanceOf(InputValidationError);
+      ).rejects.toThrow(expectedError);
+      await expect(service.getArtifactVersion(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
 
       expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('allows user-scoped artifacts and single-listing listArtifactKeys when sessionId is user', async () => {
+      const userScopedRequest = {
+        ...validRequest,
+        sessionId: 'user',
+        filename: 'user:pref.txt',
+      };
+
+      await expect(
+        service.saveArtifact({
+          ...userScopedRequest,
+          artifact: {text: 'user-pref'},
+        }),
+      ).resolves.toBe(0);
+
+      const bucket = storageMock.bucket(bucketName);
+      const getFilesSpy = vi.spyOn(bucket, 'getFiles');
+
+      try {
+        expect((await service.loadArtifact(userScopedRequest))?.text).toBe(
+          'user-pref',
+        );
+        expect(await service.listVersions(userScopedRequest)).toEqual([0]);
+        expect(
+          await service.listArtifactVersions(userScopedRequest),
+        ).toHaveLength(1);
+        expect(
+          (await service.getArtifactVersion(userScopedRequest))?.version,
+        ).toBe(0);
+        getFilesSpy.mockClear();
+        expect(
+          await service.listArtifactKeys({
+            appName: validRequest.appName,
+            userId: validRequest.userId,
+            sessionId: 'user',
+          }),
+        ).toEqual(['user:pref.txt']);
+        expect(getFilesSpy).toHaveBeenCalledTimes(1);
+        expect(getFilesSpy).toHaveBeenLastCalledWith({
+          prefix: `${validRequest.appName}/${validRequest.userId}/user/`,
+        });
+
+        await service.deleteArtifact(userScopedRequest);
+        expect(await service.loadArtifact(userScopedRequest)).toBeUndefined();
+      } finally {
+        getFilesSpy.mockRestore();
+      }
+    });
+
+    it('accepts +, :, Unicode, spaces, and non-traversal leading dots in appName, userId, and sessionId', async () => {
+      const request = {
+        appName: 'app:v1+prod',
+        userId: 'alice+work@example.com',
+        sessionId: '.hidden session José',
+        filename: 'notes.txt',
+      };
+
+      const version = await service.saveArtifact({
+        ...request,
+        artifact: {text: 'hello unicode'},
+      });
+
+      expect(version).toBe(0);
+      expect((await service.loadArtifact(request))?.text).toBe('hello unicode');
+      expect(
+        await service.listArtifactKeys({
+          appName: request.appName,
+          userId: request.userId,
+          sessionId: request.sessionId,
+        }),
+      ).toEqual(['notes.txt']);
+      await service.deleteArtifact(request);
+      expect(await service.loadArtifact(request)).toBeUndefined();
     });
 
     it.each([-1, 1.5])(

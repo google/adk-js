@@ -6,12 +6,11 @@
 
 import type {Bucket, File, StorageOptions} from '@google-cloud/storage';
 import {createPartFromBase64, createPartFromText, Part} from '@google/genai';
-import {InputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
 import {
+  assertSafeArtifactSegment,
   buildGcsArtifactKey,
-  SAFE_ARTIFACT_SEGMENT_RE,
 } from '../utils/resource_name_validation.js';
 
 import {
@@ -204,8 +203,12 @@ export class GcsArtifactService implements BaseArtifactService {
     const appName = assertSafeArtifactSegment(request.appName, 'appName');
     const userId = assertSafeArtifactSegment(request.userId, 'userId');
     const usernamePrefix = `${appName}/${userId}/user/`;
+    const sessionId =
+      request.sessionId !== undefined
+        ? assertSafeArtifactSegment(request.sessionId, 'sessionId')
+        : undefined;
 
-    if (request.sessionId === undefined) {
+    if (sessionId === undefined || sessionId === 'user') {
       const bucket = await this.getBucket();
       const [userSessionFiles] = await bucket.getFiles({
         prefix: usernamePrefix,
@@ -217,12 +220,6 @@ export class GcsArtifactService implements BaseArtifactService {
       ).sort((a, b) => a.localeCompare(b));
     }
 
-    const sessionId = assertSafeArtifactSegment(request.sessionId, 'sessionId');
-    if (sessionId === 'user') {
-      throw new InputValidationError(
-        "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
-      );
-    }
     const sessionPrefix = `${appName}/${userId}/${sessionId}/`;
     const bucket = await this.getBucket();
     const [[sessionFiles], [userSessionFiles]] = await Promise.all([
@@ -350,15 +347,6 @@ export class GcsArtifactService implements BaseArtifactService {
       return undefined;
     }
   }
-}
-
-function assertSafeArtifactSegment(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !SAFE_ARTIFACT_SEGMENT_RE.test(value)) {
-    throw new InputValidationError(
-      `Invalid ${label}: value contains disallowed characters.`,
-    );
-  }
-  return value;
 }
 
 /**
