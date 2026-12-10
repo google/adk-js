@@ -26,6 +26,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest';
+import {isEvent} from '../../src/events/event.js';
 import {
   isFastForwardable,
   reconstructNodeStates,
@@ -2060,6 +2061,161 @@ describe('VertexAiSessionService', () => {
 
       expect(session.state['attempts']).toBe(2);
       expect(session.state[`${State.TEMP_PREFIX}scratch`]).toBe('newTemp');
+    });
+
+    it.each([
+      {
+        label: 'frozen actions with plain delta',
+        mode: 'freeze' as const,
+        stateDelta: {normalKey: 'persisted'} as Record<string, unknown>,
+        expectCloned: false,
+      },
+      {
+        label: 'deeply frozen event with temp: stripped',
+        mode: 'deep-freeze' as const,
+        stateDelta: {
+          [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          normalKey: 'persisted',
+        } as Record<string, unknown>,
+        expectCloned: true,
+      },
+      {
+        label: 'non-writable stateDelta descriptor with temp: stripped',
+        mode: 'non-writable' as const,
+        stateDelta: {
+          [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          normalKey: 'persisted',
+        } as Record<string, unknown>,
+        expectCloned: true,
+      },
+    ])(
+      'appends event and strips temp: keys from API payload for $label',
+      async ({mode, stateDelta, expectCloned}) => {
+        const session = createSession({
+          id: 'frozen-vertex-session',
+          appName: '12345',
+          userId: 'testUser',
+          state: {},
+          events: [],
+          lastUpdateTime: 1000,
+        });
+        const deltaCopy = {...stateDelta};
+        const event = createEvent({
+          id: 'evt-frozen-vertex',
+          invocationId: 'inv-frozen',
+          author: 'model',
+          timestamp: 2000,
+          actions: {stateDelta: deltaCopy},
+        });
+        if (mode === 'freeze') {
+          Object.freeze(event.actions);
+        } else if (mode === 'deep-freeze') {
+          Object.freeze(event.actions.stateDelta);
+          Object.freeze(event.actions);
+          Object.freeze(event);
+        } else {
+          Object.defineProperty(event.actions, 'stateDelta', {
+            value: deltaCopy,
+            writable: false,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+
+        const returned = await service.appendEvent({session, event});
+
+        expect(mockClient.events.append).toHaveBeenCalledTimes(1);
+        const sent = mockClient.events.append.mock.calls[0]?.[0];
+        expect(sent?.config.actions?.stateDelta).toEqual({
+          normalKey: 'persisted',
+        });
+        expect(
+          (sent?.config.rawEvent as {actions?: {stateDelta?: unknown}})?.actions
+            ?.stateDelta,
+        ).toEqual({normalKey: 'persisted'});
+        expect(session.events).toEqual([returned]);
+        expect(session.lastUpdateTime).toBe(2000);
+        expect(session.state).toEqual(stateDelta);
+        if (expectCloned) {
+          expect(returned).not.toBe(event);
+          expect(isEvent(returned)).toBe(true);
+          expect(returned.actions.stateDelta).toEqual({normalKey: 'persisted'});
+          expect(event.actions.stateDelta).toEqual(stateDelta);
+        } else {
+          expect(returned).toBe(event);
+        }
+      },
+    );
+
+    it('preserves write-order stamps for frozen event.actions with temp: keys', async () => {
+      const session = createSession({
+        id: 'frozen-stamp-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set(`${State.TEMP_PREFIX}scratch`, 'oldTemp');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('attempts', 2);
+      newerState.set(`${State.TEMP_PREFIX}scratch`, 'newTemp');
+
+      const olderEvent = createEvent({
+        id: 'evt-frozen-older-stamp',
+        invocationId: 'inv-stamp',
+        author: 'model',
+        timestamp: 2000,
+        actions: {stateDelta: olderDelta},
+      });
+      Object.freeze(olderEvent.actions);
+
+      await service.appendEvent({session, event: olderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state[`${State.TEMP_PREFIX}scratch`]).toBe('newTemp');
+    });
+
+    it('does not call the API or leave temp: keys in session.state when trimming throws', async () => {
+      const session = createSession({
+        id: 'throw-vertex-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {existing: 'value'},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const delta: Record<string, unknown> = {
+        [`${State.TEMP_PREFIX}leak`]: 'nope',
+        normalKey: 'persisted',
+      };
+      const event = createEvent({
+        id: 'evt-throw-vertex',
+        invocationId: 'inv-throw',
+        author: 'model',
+        timestamp: 2000,
+      });
+      Object.defineProperty(event.actions, 'stateDelta', {
+        get: () => delta,
+        set: () => {
+          throw new Error('setter rejected');
+        },
+        enumerable: true,
+        configurable: true,
+      });
+
+      await expect(service.appendEvent({session, event})).rejects.toThrow(
+        'setter rejected',
+      );
+      expect(mockClient.events.append).not.toHaveBeenCalled();
+      expect(session.state).toEqual({existing: 'value'});
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(1000);
     });
 
     it('handles events whose actions omit requestedAuthConfigs at runtime', async () => {

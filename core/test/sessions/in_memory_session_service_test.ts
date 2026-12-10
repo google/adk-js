@@ -13,6 +13,7 @@ import {
   mergeStates,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {isEvent} from '../../src/events/event.js';
 import {isInMemoryConnectionString} from '../../src/sessions/in_memory_session_service.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -955,6 +956,158 @@ describe('InMemorySessionService', () => {
         sessionId: session.id,
       });
       expect(stored?.state).toEqual({kept: 'value'});
+    });
+
+    it.each([
+      {
+        label: 'frozen actions with empty default delta',
+        mode: 'freeze' as const,
+        stateDelta: {} as Record<string, unknown>,
+        expectCloned: false,
+        expectedStoredState: {} as Record<string, unknown>,
+      },
+      {
+        label: 'frozen actions with plain delta',
+        mode: 'freeze' as const,
+        stateDelta: {k: 'v1'} as Record<string, unknown>,
+        expectCloned: false,
+        expectedStoredState: {k: 'v1'} as Record<string, unknown>,
+      },
+      {
+        label: 'deeply frozen event with temp:, app:, user:, and session keys',
+        mode: 'deep-freeze' as const,
+        stateDelta: {
+          [`${State.TEMP_PREFIX}ephemeral`]: 't1',
+          [`${State.APP_PREFIX}theme`]: 'dark',
+          [`${State.USER_PREFIX}lang`]: 'en',
+          k: 'v1',
+        } as Record<string, unknown>,
+        expectCloned: true,
+        expectedStoredState: {
+          [`${State.APP_PREFIX}theme`]: 'dark',
+          [`${State.USER_PREFIX}lang`]: 'en',
+          k: 'v1',
+        } as Record<string, unknown>,
+      },
+      {
+        label: 'non-writable stateDelta descriptor with temp: stripped',
+        mode: 'non-writable' as const,
+        stateDelta: {
+          [`${State.TEMP_PREFIX}ephemeral`]: 't1',
+          k: 'v1',
+        } as Record<string, unknown>,
+        expectCloned: true,
+        expectedStoredState: {k: 'v1'} as Record<string, unknown>,
+      },
+      {
+        label: 'getter-only stateDelta with temp: stripped',
+        mode: 'getter' as const,
+        stateDelta: {
+          [`${State.TEMP_PREFIX}ephemeral`]: 't1',
+          k: 'v1',
+        } as Record<string, unknown>,
+        expectCloned: true,
+        expectedStoredState: {k: 'v1'} as Record<string, unknown>,
+      },
+    ])(
+      'appends event and keeps stored state free of temp: keys for $label',
+      async ({mode, stateDelta, expectCloned, expectedStoredState}) => {
+        const session = await service.createSession({
+          appName: 'frozen-app',
+          userId: 'user-1',
+        });
+        const deltaCopy = {...stateDelta};
+        const event = createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({stateDelta: deltaCopy}),
+        });
+        if (mode === 'freeze') {
+          Object.freeze(event.actions);
+        } else if (mode === 'deep-freeze') {
+          Object.freeze(event.actions.stateDelta);
+          Object.freeze(event.actions);
+          Object.freeze(event);
+        } else if (mode === 'non-writable') {
+          Object.defineProperty(event.actions, 'stateDelta', {
+            value: deltaCopy,
+            writable: false,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          Object.defineProperty(event.actions, 'stateDelta', {
+            get: () => deltaCopy,
+            enumerable: true,
+            configurable: true,
+          });
+        }
+
+        const returned = await service.appendEvent({session, event});
+
+        expect(session.events).toEqual([returned]);
+        expect(session.state).toEqual(stateDelta);
+        if (expectCloned) {
+          expect(returned).not.toBe(event);
+          expect(isEvent(returned)).toBe(true);
+          expect(returned.actions.stateDelta).toEqual(expectedStoredState);
+          expect(
+            Object.hasOwn(
+              returned.actions.stateDelta,
+              `${State.TEMP_PREFIX}ephemeral`,
+            ),
+          ).toBe(false);
+          expect(event.actions.stateDelta).toEqual(stateDelta);
+        } else {
+          expect(returned).toBe(event);
+        }
+
+        const stored = await service.getSession({
+          appName: 'frozen-app',
+          userId: 'user-1',
+          sessionId: session.id,
+        });
+        expect(stored?.events).toHaveLength(1);
+        expect(stored?.events[0].actions.stateDelta).toEqual(
+          expectedStoredState,
+        );
+        expect(stored?.state).toEqual(expectedStoredState);
+        expect(
+          Object.hasOwn(stored?.state ?? {}, `${State.TEMP_PREFIX}ephemeral`),
+        ).toBe(false);
+      },
+    );
+
+    it('does not leave temp: keys in session.state if trimming throws', async () => {
+      const session = await service.createSession({
+        appName: 'throw-app',
+        userId: 'user-1',
+      });
+      const delta: Record<string, unknown> = {
+        [`${State.TEMP_PREFIX}leak`]: 'nope',
+        kept: 'v1',
+      };
+      const event = createEvent({timestamp: Date.now()});
+      Object.defineProperty(event.actions, 'stateDelta', {
+        get: () => delta,
+        set: () => {
+          throw new Error('setter rejected');
+        },
+        enumerable: true,
+        configurable: true,
+      });
+
+      await expect(service.appendEvent({session, event})).rejects.toThrow(
+        'setter rejected',
+      );
+      expect(session.state).toEqual({});
+      expect(session.events).toEqual([]);
+      const stored = await service.getSession({
+        appName: 'throw-app',
+        userId: 'user-1',
+        sessionId: session.id,
+      });
+      expect(stored?.state).toEqual({});
+      expect(stored?.events).toEqual([]);
     });
 
     it('handles non-existent app/user/session gracefully', async () => {

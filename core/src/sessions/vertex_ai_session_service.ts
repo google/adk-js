@@ -58,6 +58,7 @@ import {
   BaseSessionService,
   CreateSessionRequest,
   DeleteSessionRequest,
+  eventWithStateDelta,
   GetSessionRequest,
   ListSessionsRequest,
   ListSessionsResponse,
@@ -627,8 +628,12 @@ export class VertexAiSessionService extends BaseSessionService {
       maxLength: MAX_SESSION_ID_LENGTH,
     });
 
-    this.applyTempState({session, event});
+    const originalStateDelta = event.actions?.stateDelta;
     event = trimTempDeltaState(event);
+    this.applyTempState({
+      session,
+      event: eventWithStateDelta(event, originalStateDelta),
+    });
 
     const customMetadata: Record<string, unknown> = {...event.customMetadata};
     if (isCompactedEvent(event)) {

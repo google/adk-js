@@ -172,10 +172,15 @@ export abstract class BaseSessionService {
       return event;
     }
 
-    // Apply the delta before trimming its temp: keys, so they stay in the
-    // in-memory session for the rest of the invocation, as in adk-python
-    this.applyTempState({session, event});
+    // Trim before applying temp: keys so a failed trim never leaves temp: keys
+    // in session.state, while keeping them visible for the rest of the
+    // invocation as in adk-python.
+    const originalStateDelta = event.actions?.stateDelta;
     event = trimTempDeltaState(event);
+    this.applyTempState({
+      session,
+      event: eventWithStateDelta(event, originalStateDelta),
+    });
     return this.commitEventToSession({session, event});
   }
 
@@ -248,7 +253,55 @@ export function upsertSessionEvent(session: Session, event: Event): void {
 }
 
 /**
+ * Returns whether assigning `target[key] = value` is permitted without throwing
+ * a `TypeError` due to a non-writable, getter-only, or non-extensible object.
+ */
+export function isPropertyWritable(target: object, key: string): boolean {
+  let current: object | null = target;
+  while (current !== null) {
+    const desc = Object.getOwnPropertyDescriptor(current, key);
+    if (desc) {
+      if ('writable' in desc) {
+        return (
+          Boolean(desc.writable) &&
+          (current === target || Object.isExtensible(target))
+        );
+      }
+      return desc.set !== undefined;
+    }
+    current = Object.getPrototypeOf(current);
+  }
+  return Object.isExtensible(target);
+}
+
+/**
+ * Builds the event argument passed to `applyTempState` after
+ * `trimTempDeltaState` has succeeded, restoring `stateDelta` when trimming
+ * replaced `event.actions.stateDelta` in place or cloned `event`.
+ */
+export function eventWithStateDelta(
+  event: Event,
+  stateDelta: Record<string, unknown> | undefined,
+): Event {
+  if (stateDelta === undefined || event.actions?.stateDelta === stateDelta) {
+    return event;
+  }
+  return {
+    ...event,
+    actions: {
+      ...event.actions,
+      stateDelta,
+    },
+  };
+}
+
+/**
  * Removes temporary state delta keys from the event.
+ *
+ * Returns `event` unchanged when `stateDelta` is already a plain object with no
+ * `temp:` keys. When trimming is needed and `event.actions.stateDelta` is not
+ * writable (for example on frozen actions), returns a shallow copy of the event
+ * with the trimmed `stateDelta` without mutating the caller's object.
  */
 export function trimTempDeltaState(event: Event): Event {
   if (!event.actions || !event.actions.stateDelta) {
@@ -256,6 +309,13 @@ export function trimTempDeltaState(event: Event): Event {
   }
 
   const stateDelta = event.actions.stateDelta;
+  const hasTempKeys = Object.keys(stateDelta).some((key) =>
+    key.startsWith(State.TEMP_PREFIX),
+  );
+  if (!hasTempKeys && Object.getPrototypeOf(stateDelta) === Object.prototype) {
+    return event;
+  }
+
   const filteredStateDelta: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(stateDelta)) {
     if (!key.startsWith(State.TEMP_PREFIX)) {
@@ -266,8 +326,19 @@ export function trimTempDeltaState(event: Event): Event {
   // The rebuilt map is a different object, so the write order recorded against
   // the old one has to come with it or the commit loses its ordering.
   carryDeltaStamps(stateDelta, filteredStateDelta);
-  event.actions.stateDelta = filteredStateDelta;
-  return event;
+
+  if (isPropertyWritable(event.actions, 'stateDelta')) {
+    event.actions.stateDelta = filteredStateDelta;
+    return event;
+  }
+
+  return {
+    ...event,
+    actions: {
+      ...event.actions,
+      stateDelta: filteredStateDelta,
+    },
+  };
 }
 
 /**
