@@ -10,12 +10,13 @@ import {
   isGemini3xFlashLive,
   isGemini3xLive,
 } from '@google/adk';
-import {describe, expect, it} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   extractModelName,
   getGeminiMajorVersion,
   isGemini1Model,
   isGeminiModel,
+  isGeminiModelIdCheckDisabled,
 } from '../../src/utils/model_name.js';
 
 const MODEL_PATH_PREFIX =
@@ -377,4 +378,28 @@ describe('model name predicates together', () => {
     expect(isGemini1Model(path)).toBe(isGemini1Model(model));
     expect(isGemini2OrAbove(path)).toBe(isGemini2OrAbove(model));
   });
+});
+
+describe('isGeminiModelIdCheckDisabled', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(['1', 'true', 'TRUE', 'yes', 'on', ' On '])(
+    'bypasses the check when ADK_DISABLE_GEMINI_MODEL_ID_CHECK is %j',
+    (value) => {
+      vi.stubEnv('ADK_DISABLE_GEMINI_MODEL_ID_CHECK', value);
+
+      expect(isGeminiModelIdCheckDisabled()).toBe(true);
+    },
+  );
+
+  it.each([undefined, '', '0', 'false', 'no', 'off'])(
+    'keeps the check when ADK_DISABLE_GEMINI_MODEL_ID_CHECK is %j',
+    (value) => {
+      vi.stubEnv('ADK_DISABLE_GEMINI_MODEL_ID_CHECK', value);
+
+      expect(isGeminiModelIdCheckDisabled()).toBe(false);
+    },
+  );
 });

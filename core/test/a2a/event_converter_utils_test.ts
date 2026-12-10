@@ -12,8 +12,13 @@ import {
   TaskArtifactUpdateEvent,
   TaskStatusUpdateEvent,
 } from '@a2a-js/sdk';
-import {createEvent, createEventActions} from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  createEvent,
+  createEventActions,
+} from '@google/adk';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   A2AEvent,
   createMessage,
@@ -23,6 +28,7 @@ import {
 } from '../../src/a2a/a2a_event.js';
 import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
+import {logger} from '../../src/utils/logger.js';
 
 vi.mock('../../src/utils/env_aware_utils.js', async (importOriginal) => {
   const actual =
@@ -117,6 +123,10 @@ function createArtifactUpdate(
 }
 
 describe('event_converter_utils', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   describe('toA2AMessage', () => {
     it('converts a simple user event to an A2A message', () => {
       vi.mocked(envAwareUtils.randomUUID).mockReturnValue('test-uuid-1');
@@ -241,6 +251,68 @@ describe('event_converter_utils', () => {
           'adk_author': 'agent_1',
         },
       });
+    });
+
+    it('applies custom GenAIPartToA2APartConverter and marks long-running calls', () => {
+      vi.mocked(envAwareUtils.randomUUID).mockReturnValue('test-uuid-5');
+      const event = createEvent({
+        invocationId: 'inv5',
+        author: 'agent-1',
+        longRunningToolIds: ['call-1'],
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'drop'},
+            {text: 'expand'},
+            {functionCall: {id: 'call-1', name: 'approve', args: {}}},
+          ],
+        },
+      });
+      const partConverter: GenAIPartToA2APartConverter = (part) => {
+        if (part.text === 'drop') {
+          return undefined;
+        }
+        if (part.text === 'expand') {
+          return [createTextPart('chunk-a'), createTextPart('chunk-b')];
+        }
+        return {
+          content: {
+            $case: 'data',
+            value: {id: part.functionCall?.id, name: part.functionCall?.name},
+          },
+          filename: '',
+          mediaType: '',
+          metadata: {adk_type: 'function_call'},
+        };
+      };
+
+      const message = toA2AMessage(event, {
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+        partConverter,
+      });
+
+      expect(message.parts).toEqual([
+        {
+          content: {$case: 'text', value: 'chunk-a'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'text', value: 'chunk-b'},
+          filename: '',
+          mediaType: '',
+          metadata: undefined,
+        },
+        {
+          content: {$case: 'data', value: {id: 'call-1', name: 'approve'}},
+          filename: '',
+          mediaType: '',
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
     });
   });
 
@@ -439,6 +511,144 @@ describe('event_converter_utils', () => {
           toAdkEvent(message, 'inv1', 'agent1')?.longRunningToolIds,
         ).toEqual([]);
       });
+
+      it('applies custom A2APartToGenAIPartConverter returning single, multiple, or undefined parts', () => {
+        const partConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.content?.$case !== 'text') {
+            return undefined;
+          }
+          if (part.content.value === 'skip') {
+            return undefined;
+          }
+          if (part.content.value === 'split') {
+            return [{text: 'part-a'}, {text: 'part-b'}];
+          }
+          return {text: `mapped:${part.content.value}`};
+        };
+        const message: Message = createMessage({
+          messageId: 'msg-custom',
+          role: Role.ROLE_AGENT,
+          parts: [
+            createTextPart('skip'),
+            createTextPart('split'),
+            createTextPart('tail'),
+          ],
+        });
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.content?.parts).toEqual([
+          {text: 'part-a'},
+          {text: 'part-b'},
+          {text: 'mapped:tail'},
+        ]);
+      });
+
+      it('leaves message content undefined when custom converter skips all parts', () => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = () => undefined;
+        const message: Message = createMessage({
+          messageId: 'msg-skipped',
+          role: Role.ROLE_AGENT,
+          parts: [createTextPart('filtered')],
+        });
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.content).toBeUndefined();
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      });
+
+      it('logs and skips failing parts while preserving remaining valid parts in a message', () => {
+        const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.content?.$case === 'text' && part.content.value === 'boom') {
+            throw new Error('Conversion failed');
+          }
+          return {text: 'survived'};
+        };
+        const message: Message = createMessage({
+          messageId: 'msg-partial-err',
+          role: Role.ROLE_AGENT,
+          parts: [createTextPart('boom'), createTextPart('ok')],
+        });
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.content?.parts).toEqual([{text: 'survived'}]);
+        expect(errorSpy).toHaveBeenCalledTimes(1);
+        expect(errorSpy.mock.calls[0]?.[0]).toContain('Conversion failed');
+      });
+
+      it('extracts longRunningToolIds from custom converter outputs and ignores missing IDs or failed conversions', () => {
+        vi.spyOn(logger, 'error').mockImplementation(() => {});
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = (part) => {
+          if (
+            part.content?.$case === 'text' &&
+            part.content.value === 'multi'
+          ) {
+            return [
+              {functionCall: {id: 'call-1', name: 'approve', args: {}}},
+              {functionCall: {name: 'missingId', args: {}}},
+            ];
+          }
+          if (
+            part.content?.$case === 'text' &&
+            part.content.value === 'throw'
+          ) {
+            throw new Error('part error');
+          }
+          return undefined;
+        };
+        const message: Message = createMessage({
+          messageId: 'msg-lr-custom',
+          role: Role.ROLE_AGENT,
+          parts: [
+            {
+              ...createTextPart('multi'),
+              metadata: {adk_is_long_running: true},
+            },
+            {
+              ...createTextPart('throw'),
+              metadata: {adk_is_long_running: true},
+            },
+            {
+              ...createTextPart('none'),
+              metadata: {adk_is_long_running: true},
+            },
+          ],
+        });
+
+        const event = toAdkEvent(
+          message,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+
+        expect(event?.longRunningToolIds).toEqual(['call-1']);
+        expect(event?.content?.parts).toHaveLength(2);
+      });
     });
 
     describe('TaskStatusUpdateEvent', () => {
@@ -560,6 +770,76 @@ describe('event_converter_utils', () => {
 
         expect(toAdkEvent(nonFinalUpdate, 'inv1', 'agent1')).toBeUndefined();
       });
+
+      it('applies custom A2APartToGenAIPartConverter on working and final status updates', () => {
+        const workingUpdate: TaskStatusUpdateEvent = {
+          taskId: 'task1',
+          contextId: 'context1',
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_WORKING,
+            message: createMessage({
+              messageId: 'msg1',
+              role: Role.ROLE_AGENT,
+              parts: [createTextPart('raw')],
+            }),
+            timestamp: undefined,
+          },
+        };
+        const workingEvent = toAdkEvent(
+          workingUpdate,
+          'inv1',
+          'agent1',
+          undefined,
+          () => [{text: 'a'}, {text: 'b'}],
+        );
+        expect(workingEvent?.content?.parts).toEqual([
+          {text: 'a'},
+          {text: 'b'},
+        ]);
+
+        const finalCompletedUpdate: TaskStatusUpdateEvent = {
+          ...workingUpdate,
+          status: {
+            ...workingUpdate.status!,
+            state: TaskState.TASK_STATE_COMPLETED,
+          },
+          metadata: {adk_escalate: true},
+        };
+        const filteredFinalEvent = toAdkEvent(
+          finalCompletedUpdate,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(filteredFinalEvent).toBeDefined();
+        expect(filteredFinalEvent?.content).toBeUndefined();
+        expect(filteredFinalEvent?.turnComplete).toBe(true);
+        expect(filteredFinalEvent?.actions.escalate).toBe(true);
+
+        const finalFailedUpdate: TaskStatusUpdateEvent = {
+          ...workingUpdate,
+          status: {
+            state: TaskState.TASK_STATE_FAILED,
+            message: createMessage({
+              messageId: 'msg-fail',
+              role: Role.ROLE_AGENT,
+              parts: [createTextPart('fatal failure')],
+            }),
+            timestamp: undefined,
+          },
+        };
+        const failedEvent = toAdkEvent(
+          finalFailedUpdate,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(failedEvent?.errorMessage).toBe('fatal failure');
+        expect(failedEvent?.content).toBeUndefined();
+      });
     });
 
     describe('TaskArtifactUpdateEvent', () => {
@@ -636,6 +916,102 @@ describe('event_converter_utils', () => {
         expect(event!.content?.parts).toEqual([
           {functionCall: {id: 'testTool', name: 'testTool', args: {}}},
         ]);
+      });
+
+      it('returns undefined for artifact update when custom converter skips all parts', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const artifactUpdate: TaskArtifactUpdateEvent = {
+          taskId: 'task1',
+          contextId: 'context1',
+          append: false,
+          lastChunk: false,
+          metadata: undefined,
+          artifact: {
+            artifactId: 'art1',
+            name: '',
+            description: '',
+            extensions: [],
+            metadata: undefined,
+            parts: [createTextPart('skip-me')],
+          },
+        };
+
+        expect(
+          toAdkEvent(
+            artifactUpdate,
+            'inv1',
+            'agent1',
+            undefined,
+            () => undefined,
+          ),
+        ).toBeUndefined();
+      });
+
+      it('emits closing event without content when lastChunk is true and custom converter skips all parts', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const nonAppendClosing: TaskArtifactUpdateEvent = {
+          taskId: 'task1',
+          contextId: 'context1',
+          append: false,
+          lastChunk: true,
+          metadata: {adk_escalate: true},
+          artifact: {
+            artifactId: 'art1',
+            name: '',
+            description: '',
+            extensions: [],
+            metadata: undefined,
+            parts: [createTextPart('skip-me')],
+          },
+        };
+
+        const nonAppendEvent = toAdkEvent(
+          nonAppendClosing,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(nonAppendEvent).toBeDefined();
+        expect(nonAppendEvent?.content).toBeUndefined();
+        expect(nonAppendEvent?.partial).toBe(false);
+        expect(nonAppendEvent?.actions.escalate).toBe(true);
+
+        const appendClosing: TaskArtifactUpdateEvent = {
+          ...nonAppendClosing,
+          append: true,
+          lastChunk: true,
+        };
+        const appendEvent = toAdkEvent(
+          appendClosing,
+          'inv1',
+          'agent1',
+          undefined,
+          () => undefined,
+        );
+        expect(appendEvent).toBeDefined();
+        expect(appendEvent?.content).toBeUndefined();
+        expect(appendEvent?.partial).toBe(true);
+
+        const emptyLastChunk: TaskArtifactUpdateEvent = {
+          taskId: 'task1',
+          contextId: 'context1',
+          append: false,
+          lastChunk: true,
+          metadata: undefined,
+          artifact: {
+            artifactId: 'art1',
+            name: '',
+            description: '',
+            extensions: [],
+            metadata: undefined,
+            parts: [],
+          },
+        };
+        const emptyClosingEvent = toAdkEvent(emptyLastChunk, 'inv1', 'agent1');
+        expect(emptyClosingEvent).toBeDefined();
+        expect(emptyClosingEvent?.content).toBeUndefined();
+        expect(emptyClosingEvent?.partial).toBe(false);
       });
     });
 
@@ -898,6 +1274,183 @@ describe('event_converter_utils', () => {
           {text: 'Answer', thought: false},
         ]);
         expect(event?.actions.skipSummarization).toBeUndefined();
+      });
+
+      it('applies custom A2APartToGenAIPartConverter across task artifacts, status message, and history fallback', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const partConverter: A2APartToGenAIPartConverter = (part) =>
+          part.content?.$case === 'text'
+            ? {text: `custom:${part.content.value}`}
+            : undefined;
+        const taskWithArtifactsAndStatus: Task = {
+          id: 'task1',
+          contextId: 'context1',
+          artifacts: [
+            {
+              artifactId: 'art1',
+              name: '',
+              description: '',
+              extensions: [],
+              metadata: undefined,
+              parts: [createTextPart('artifact')],
+            },
+          ],
+          history: [],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: createHistoryMessage(Role.ROLE_AGENT, 'status'),
+            timestamp: undefined,
+          },
+        };
+
+        const combined = toAdkEvent(
+          taskWithArtifactsAndStatus,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+        expect(combined?.content?.parts).toEqual([
+          {text: 'custom:artifact'},
+          {text: 'custom:status'},
+        ]);
+
+        const taskWithHistoryOnly: Task = {
+          id: 'task2',
+          contextId: 'context1',
+          artifacts: [],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'history')],
+        };
+        const fromHistory = toAdkEvent(
+          taskWithHistoryOnly,
+          'inv1',
+          'agent1',
+          undefined,
+          partConverter,
+        );
+        expect(fromHistory?.content?.parts).toEqual([{text: 'custom:history'}]);
+
+        expect(
+          toAdkEvent(
+            taskWithArtifactsAndStatus,
+            'inv1',
+            'agent1',
+            undefined,
+            () => undefined,
+          ),
+        ).toBeUndefined();
+      });
+
+      it('does not fall back to task history when custom converter filters out all artifact or status message parts', () => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const seenTexts: string[] = [];
+        const filteringConverter: A2APartToGenAIPartConverter = (part) => {
+          if (part.content?.$case === 'text') {
+            seenTexts.push(part.content.value);
+            if (part.content.value.startsWith('filtered:')) {
+              return undefined;
+            }
+            return {text: part.content.value};
+          }
+          return undefined;
+        };
+
+        const taskWithFilteredArtifact: Task = {
+          id: 'task-artifact-filtered',
+          contextId: 'context1',
+          artifacts: [
+            {
+              artifactId: 'art1',
+              name: '',
+              description: '',
+              extensions: [],
+              metadata: undefined,
+              parts: [createTextPart('filtered:artifact')],
+            },
+          ],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'stale-history')],
+        };
+        expect(
+          toAdkEvent(
+            taskWithFilteredArtifact,
+            'inv1',
+            'agent1',
+            undefined,
+            filteringConverter,
+          ),
+        ).toBeUndefined();
+        expect(seenTexts).toEqual(['filtered:artifact']);
+
+        seenTexts.length = 0;
+        const taskWithFilteredStatus: Task = {
+          id: 'task-status-filtered',
+          contextId: 'context1',
+          artifacts: [],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: createHistoryMessage(Role.ROLE_AGENT, 'filtered:status'),
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'stale-history')],
+        };
+        expect(
+          toAdkEvent(
+            taskWithFilteredStatus,
+            'inv1',
+            'agent1',
+            undefined,
+            filteringConverter,
+          ),
+        ).toBeUndefined();
+        expect(seenTexts).toEqual(['filtered:status']);
+
+        seenTexts.length = 0;
+        const taskWithEmptyArtifactParts: Task = {
+          id: 'task-empty-artifact',
+          contextId: 'context1',
+          artifacts: [
+            {
+              artifactId: 'art-empty',
+              name: '',
+              description: '',
+              extensions: [],
+              metadata: undefined,
+              parts: [],
+            },
+          ],
+          metadata: undefined,
+          status: {
+            state: TaskState.TASK_STATE_COMPLETED,
+            message: undefined,
+            timestamp: undefined,
+          },
+          history: [createHistoryMessage(Role.ROLE_AGENT, 'kept-history')],
+        };
+        const historyFallbackEvent = toAdkEvent(
+          taskWithEmptyArtifactParts,
+          'inv1',
+          'agent1',
+          undefined,
+          filteringConverter,
+        );
+        expect(historyFallbackEvent?.content?.parts).toEqual([
+          {text: 'kept-history'},
+        ]);
+        expect(seenTexts).toEqual(['kept-history']);
       });
     });
   });

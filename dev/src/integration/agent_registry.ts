@@ -11,7 +11,7 @@ import {
   EXIT_LOOP,
   LlmAgent,
   LoopAgent,
-  MCPToolset,
+  McpToolset,
   ParallelAgent,
   SequentialAgent,
 } from '@google/adk';
@@ -182,7 +182,7 @@ export class AgentRegistry {
               args.stdioConnectionParams.type = 'StdioConnectionParams';
             }
 
-            const toolset = new MCPToolset(
+            const toolset = new McpToolset(
               args.stdioConnectionParams!,
               args.toolFilter,
             );

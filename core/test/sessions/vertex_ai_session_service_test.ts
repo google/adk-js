@@ -6,8 +6,12 @@
 
 import {Sessions} from '@google-cloud/vertexai/build/src/genai/sessions.js';
 import {
+  type AuthConfig,
+  AuthSchemeType,
+  createCacheMetadata,
   createEvent,
   createSession,
+  InputValidationError,
   isCompactedEvent,
   State,
   VertexAiSessionService,
@@ -290,6 +294,63 @@ describe('VertexAiSessionService', () => {
       });
     });
 
+    it('strips bare and scoped ADK-internal keys in createSession while appendEvent preserves them', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        state: {
+          foo: 'bar',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {sessionState: {foo: 'bar'}},
+      });
+
+      const session = createSession({
+        id: 'session-internal',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-internal',
+          author: 'model',
+          actions: {
+            stateDelta: {
+              __adk_internal_checkpoint: 'saved',
+              'app:__adk_internal_flag': true,
+            },
+            artifactDelta: {},
+            requestedAuthConfigs: {},
+            requestedToolConfirmations: {},
+          },
+        }),
+      });
+
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({
+            actions: expect.objectContaining({
+              stateDelta: {
+                __adk_internal_checkpoint: 'saved',
+                'app:__adk_internal_flag': true,
+              },
+            }),
+          }),
+        }),
+      );
+      expect(session.state['__adk_internal_checkpoint']).toBe('saved');
+    });
+
     it('passes sessionId in config if provided', async () => {
       await service.createSession({
         appName: '12345',
@@ -308,11 +369,11 @@ describe('VertexAiSessionService', () => {
 
     it('throws error if session creation operation times out', async () => {
       mockClient.createInternal.mockResolvedValue({
-        name: 'operation-123',
+        name: 'operations/operation-123',
         done: false,
       });
       mockClient.getSessionOperationInternal.mockResolvedValue({
-        name: 'operation-123',
+        name: 'operations/operation-123',
         done: false,
       });
 
@@ -325,7 +386,7 @@ describe('VertexAiSessionService', () => {
 
       await Promise.all([
         expect(createPromise).rejects.toThrow(
-          'Session creation operation operation-123 did not complete in time.',
+          'Session creation operation operations/operation-123 did not complete in time.',
         ),
         vi.runAllTimersAsync(),
       ]);
@@ -392,6 +453,37 @@ describe('VertexAiSessionService', () => {
       );
       expect(mockClient.createInternal).not.toHaveBeenCalled();
     });
+
+    it.each([
+      ['only temp: keys', {[`${State.TEMP_PREFIX}scratch`]: 'ephemeral'}],
+      ['only __adk_internal_* keys', {__adk_internal_checkpoint: 'hidden'}],
+      [
+        'mixed temp: and __adk_internal_* keys',
+        {
+          [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          'app:__adk_internal_flag': true,
+        },
+      ],
+      ['an empty state object', {}],
+    ])(
+      'omits sessionState from create config when state contains %s',
+      async (_label, initialState) => {
+        await service.createSession({
+          appName: '12345',
+          userId: 'testUser',
+          state: initialState,
+        });
+
+        expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+        const sent = mockClient.createInternal.mock.calls[0]?.[0];
+        expect(sent).toEqual({
+          name: 'reasoningEngines/12345',
+          userId: 'testUser',
+          config: {},
+        });
+        expect('sessionState' in sent.config).toBe(false);
+      },
+    );
   });
 
   describe('getSession', () => {
@@ -830,6 +922,157 @@ describe('VertexAiSessionService', () => {
       ).rejects.toThrow('Permission Denied');
       expect(loggerSpy).toHaveBeenCalled();
     });
+
+    it('applies afterTimestamp filter when afterTimestamp is 0', async () => {
+      await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+        config: {afterTimestamp: 0},
+      });
+
+      expect(mockClient.events.listInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345/sessions/my-session-id',
+        config: {filter: 'timestamp>="1970-01-01T00:00:00.000Z"'},
+      });
+    });
+
+    it('falls back to top-level actions, content, and eventMetadata when rawEvent is empty', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/p/locations/l/sessions/s/events/evt-fallback',
+            invocationId: 'inv-fallback',
+            author: 'model',
+            timestamp: '2026-04-09T13:00:00Z',
+            content: {role: 'model', parts: [{text: 'structured content'}]},
+            actions: {
+              stateDelta: {structuredKey: 'structuredValue'},
+              transferAgent: 'specialistAgent',
+              skipSummarization: true,
+              requestedAuthConfigs: {
+                authCall: {
+                  authScheme: {type: AuthSchemeType.API_KEY},
+                  credentialKey: 'cred-fallback',
+                },
+              },
+            },
+            eventMetadata: {
+              partial: false,
+              turnComplete: true,
+              interrupted: false,
+              branch: 'fallbackBranch',
+              longRunningToolIds: ['tool-1'],
+              customMetadata: {source: 'structured'},
+            },
+            errorCode: 'ERR-1',
+            errorMessage: 'structured error',
+            rawEvent: {},
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session?.events).toHaveLength(1);
+      const restored = session?.events[0];
+      expect(restored?.id).toBe('evt-fallback');
+      expect(restored?.content).toEqual({
+        role: 'model',
+        parts: [{text: 'structured content'}],
+      });
+      expect(restored?.actions.stateDelta).toEqual({
+        structuredKey: 'structuredValue',
+      });
+      expect(restored?.actions.transferToAgent).toBe('specialistAgent');
+      expect(restored?.actions.skipSummarization).toBe(true);
+      expect(restored?.actions.requestedAuthConfigs).toEqual({
+        authCall: {
+          authScheme: {type: AuthSchemeType.API_KEY},
+          credentialKey: 'cred-fallback',
+        },
+      });
+      expect(restored?.branch).toBe('fallbackBranch');
+      expect(restored?.longRunningToolIds).toEqual(['tool-1']);
+      expect(restored?.customMetadata).toEqual({source: 'structured'});
+      expect(restored?.errorCode).toBe('ERR-1');
+      expect(restored?.errorMessage).toBe('structured error');
+    });
+
+    it('preserves non-empty rawEvent.id and falls back to resource name suffix when rawEvent.id is missing', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/p/locations/l/sessions/s/events/server-id-1',
+            invocationId: 'inv-1',
+            author: 'model',
+            timestamp: '2026-04-09T13:00:00Z',
+            rawEvent: {
+              id: 'client-id-1',
+              invocationId: 'inv-1',
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'with client id'}]},
+              actions: {
+                stateDelta: {},
+                artifactDelta: {},
+                requestedAuthConfigs: {},
+                requestedToolConfirmations: {},
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/server-id-2',
+            invocationId: 'inv-2',
+            author: 'model',
+            timestamp: '2026-04-09T13:01:00Z',
+            rawEvent: {
+              invocationId: 'inv-2',
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'without client id'}]},
+              actions: {
+                stateDelta: {},
+                artifactDelta: {},
+                requestedAuthConfigs: {},
+                requestedToolConfirmations: {},
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/server-id-3',
+            invocationId: 'inv-3',
+            author: 'model',
+            timestamp: '2026-04-09T13:02:00Z',
+            rawEvent: {
+              id: '',
+              invocationId: 'inv-3',
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'with empty client id'}]},
+              actions: {
+                stateDelta: {},
+                artifactDelta: {},
+                requestedAuthConfigs: {},
+                requestedToolConfirmations: {},
+              },
+            },
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'my-session-id',
+      });
+
+      expect(session?.events).toHaveLength(3);
+      expect(session?.events[0]?.id).toBe('client-id-1');
+      expect(session?.events[1]?.id).toBe('server-id-2');
+      expect(session?.events[2]?.id).toBe('server-id-3');
+    });
   });
 
   describe('listSessions', () => {
@@ -991,6 +1234,46 @@ describe('VertexAiSessionService', () => {
       expect(result.limit).toBe(3);
       expect(result.totalItems).toBe(3);
       expect(result.totalPages).toBe(1);
+    });
+
+    it('passes pageToken and preserves user_id filter across paginated listSessions requests in order', async () => {
+      mockClient.listInternal
+        .mockResolvedValueOnce({
+          sessions: [
+            {
+              name: 'projects/p/locations/l/sessions/page-1',
+              userId: 'pagedUser',
+            },
+          ],
+          nextPageToken: 'next-page-token',
+        })
+        .mockResolvedValueOnce({
+          sessions: [
+            {
+              name: 'projects/p/locations/l/sessions/page-2',
+              userId: 'pagedUser',
+            },
+          ],
+        });
+
+      const result = await service.listSessions({
+        appName: '12345',
+        userId: 'pagedUser',
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledTimes(2);
+      expect(mockClient.listInternal).toHaveBeenNthCalledWith(1, {
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id="pagedUser"'},
+      });
+      expect(mockClient.listInternal).toHaveBeenNthCalledWith(2, {
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id="pagedUser"', pageToken: 'next-page-token'},
+      });
+      expect(result.sessions.map((session) => session.id)).toEqual([
+        'page-1',
+        'page-2',
+      ]);
     });
 
     it('order asc sorts sessions by lastUpdateTime ascending', async () => {
@@ -1164,6 +1447,20 @@ describe('VertexAiSessionService', () => {
       });
 
       expect(result.sessions.map((s) => s.id)).toEqual(['s2', 's3']);
+    });
+
+    it('sends an empty user_id filter when userId is an empty string', async () => {
+      mockClient.listInternal.mockResolvedValue({sessions: []});
+
+      await service.listSessions({
+        appName: '12345',
+        userId: '',
+      });
+
+      expect(mockClient.listInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        config: {filter: 'user_id=""'},
+      });
     });
   });
 
@@ -1645,6 +1942,301 @@ describe('VertexAiSessionService', () => {
         expect(mockClient.events.append).toHaveBeenCalledTimes(1);
       });
     });
+
+    it('skips partial events without updating lastUpdateTime, state, events, or calling the API', async () => {
+      const session = createSession({
+        id: 'partial-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {existing: 'value'},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const partialEvent = createEvent({
+        invocationId: 'inv-partial',
+        author: 'model',
+        timestamp: 2000,
+        partial: true,
+        content: {role: 'model', parts: [{text: 'streaming chunk'}]},
+        actions: {
+          stateDelta: {
+            newKey: 'newValue',
+            [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          },
+        },
+      });
+
+      const returned = await service.appendEvent({
+        session,
+        event: partialEvent,
+      });
+
+      expect(returned).toBe(partialEvent);
+      expect(mockClient.events.append).not.toHaveBeenCalled();
+      expect(session.lastUpdateTime).toBe(1000);
+      expect(session.events).toEqual([]);
+      expect(session.state).toEqual({existing: 'value'});
+      expect(Object.hasOwn(session.state, `${State.TEMP_PREFIX}scratch`)).toBe(
+        false,
+      );
+    });
+
+    it('retains temp state while leaving persisted state, events, and lastUpdateTime unchanged on remote failure, then commits once on retry', async () => {
+      const session = createSession({
+        id: 'retry-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {existing: 'value'},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const event = createEvent({
+        id: 'evt-retry-1',
+        invocationId: 'inv-retry',
+        author: 'model',
+        timestamp: 2000,
+        actions: {
+          stateDelta: {
+            normalKey: 'persisted',
+            [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+          },
+        },
+      });
+      mockClient.events.append
+        .mockRejectedValueOnce(new Error('network failure'))
+        .mockResolvedValueOnce({});
+
+      await expect(service.appendEvent({session, event})).rejects.toThrow(
+        'network failure',
+      );
+
+      expect(session.state).toEqual({
+        existing: 'value',
+        [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+      });
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(1000);
+      expect(event.actions.stateDelta).toEqual({normalKey: 'persisted'});
+
+      await service.appendEvent({session, event});
+
+      expect(mockClient.events.append).toHaveBeenCalledTimes(2);
+      expect(session.state).toEqual({
+        existing: 'value',
+        [`${State.TEMP_PREFIX}scratch`]: 'ephemeral',
+        normalKey: 'persisted',
+      });
+      expect(session.events).toEqual([event]);
+      expect(session.lastUpdateTime).toBe(2000);
+    });
+
+    it('preserves write-order stamps across temp application, trimming, and post-RPC commit', async () => {
+      const session = createSession({
+        id: 'stamp-session',
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set(`${State.TEMP_PREFIX}scratch`, 'oldTemp');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('attempts', 2);
+      newerState.set(`${State.TEMP_PREFIX}scratch`, 'newTemp');
+
+      const olderEvent = createEvent({
+        id: 'evt-older-stamp',
+        invocationId: 'inv-stamp',
+        author: 'model',
+        timestamp: 2000,
+        actions: {stateDelta: olderDelta},
+      });
+      await service.appendEvent({session, event: olderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state[`${State.TEMP_PREFIX}scratch`]).toBe('newTemp');
+    });
+
+    it('handles events whose actions omit requestedAuthConfigs at runtime', async () => {
+      const session = createSession({
+        id: 'missing-auth-configs-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: 1000,
+      });
+      const event = createEvent({
+        id: 'evt-no-auth-prop',
+        invocationId: 'inv-no-auth-prop',
+        author: 'model',
+        timestamp: 2000,
+      });
+      Reflect.deleteProperty(event.actions, 'requestedAuthConfigs');
+
+      await service.appendEvent({session, event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent?.config.actions).toBeDefined();
+      expect('requestedAuthConfigs' in (sent?.config.actions ?? {})).toBe(
+        false,
+      );
+    });
+
+    it.each([
+      ['via rawEvent', false],
+      ['via 400 fallback without rawEvent', true],
+    ])(
+      'round-trips full event fields and normalizes requestedAuthConfigs %s',
+      async (_label, simulate400Fallback) => {
+        const loggerSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        try {
+          if (simulate400Fallback) {
+            mockClient.events.append
+              .mockRejectedValueOnce(
+                new ApiError({message: 'Unknown name rawEvent', status: 400}),
+              )
+              .mockResolvedValueOnce({});
+          }
+
+          const session = createSession({
+            id: 'roundtrip-session',
+            appName: '12345',
+            userId: 'testUser',
+            events: [],
+            lastUpdateTime: 1000,
+          });
+          const authConfig: AuthConfig = {
+            authScheme: {
+              type: AuthSchemeType.OAUTH2,
+              flows: {
+                implicit: {
+                  authorizationUrl: 'https://example.com/auth',
+                  scopes: {},
+                },
+              },
+            },
+            rawAuthCredential: undefined,
+            credentialKey: 'cred-test-auth',
+          };
+          const eventToAppend = createEvent({
+            id: 'evt-roundtrip-1',
+            invocationId: 'newInvocation',
+            author: 'model',
+            timestamp: 1734005533000,
+            content: {role: 'model', parts: [{text: 'new content'}]},
+            actions: {
+              transferToAgent: 'anotherAgent',
+              stateDelta: {newKey: 'newValue'},
+              skipSummarization: true,
+              requestedAuthConfigs: {
+                testAuth: authConfig,
+              },
+            },
+            errorCode: '1',
+            errorMessage: 'test error',
+            branch: 'testBranch',
+            customMetadata: {custom: 'data'},
+            longRunningToolIds: ['tool-2'],
+          });
+
+          await service.appendEvent({session, event: eventToAppend});
+
+          expect(mockClient.events.append).toHaveBeenCalledTimes(
+            simulate400Fallback ? 2 : 1,
+          );
+          const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+          if (simulate400Fallback) {
+            expect(sent?.config.rawEvent).toBeUndefined();
+          } else {
+            expect(sent?.config.rawEvent).toBeDefined();
+          }
+          const sentAuthConfig =
+            sent?.config.actions.requestedAuthConfigs['testAuth'];
+          expect(sentAuthConfig).toEqual({
+            authScheme: {
+              type: AuthSchemeType.OAUTH2,
+              flows: {
+                implicit: {
+                  authorizationUrl: 'https://example.com/auth',
+                  scopes: {},
+                },
+              },
+            },
+            credentialKey: 'cred-test-auth',
+          });
+          expect(Object.hasOwn(sentAuthConfig, 'rawAuthCredential')).toBe(
+            false,
+          );
+          expect(Object.hasOwn(authConfig, 'rawAuthCredential')).toBe(true);
+
+          const storedApiEvent: unknown = JSON.parse(
+            JSON.stringify({
+              name: 'projects/p/locations/l/reasoningEngines/12345/sessions/roundtrip-session/events/server-1000',
+              author: sent?.author,
+              invocationId: sent?.invocationId,
+              timestamp: sent?.timestamp,
+              content: sent?.config.content,
+              actions: sent?.config.actions,
+              eventMetadata: sent?.config.eventMetadata,
+              errorCode: sent?.config.errorCode,
+              errorMessage: sent?.config.errorMessage,
+              ...(simulate400Fallback ? {} : {rawEvent: sent?.config.rawEvent}),
+            }),
+          );
+          mockClient.events.listInternal.mockResolvedValue({
+            sessionEvents: [storedApiEvent],
+          });
+
+          const retrievedSession = await service.getSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: 'roundtrip-session',
+          });
+
+          expect(retrievedSession?.events).toHaveLength(1);
+          const restored = retrievedSession?.events[0];
+          expect(restored?.id).toBe(
+            simulate400Fallback ? 'server-1000' : 'evt-roundtrip-1',
+          );
+          expect(restored?.invocationId).toBe('newInvocation');
+          expect(restored?.author).toBe('model');
+          expect(restored?.timestamp).toBe(1734005533000);
+          expect(restored?.content).toEqual({
+            role: 'model',
+            parts: [{text: 'new content'}],
+          });
+          expect(restored?.actions.transferToAgent).toBe('anotherAgent');
+          expect(restored?.actions.stateDelta).toEqual({newKey: 'newValue'});
+          expect(restored?.actions.skipSummarization).toBe(true);
+          expect(restored?.actions.requestedAuthConfigs).toEqual({
+            testAuth: {
+              authScheme: {
+                type: AuthSchemeType.OAUTH2,
+                flows: {
+                  implicit: {
+                    authorizationUrl: 'https://example.com/auth',
+                    scopes: {},
+                  },
+                },
+              },
+              credentialKey: 'cred-test-auth',
+            },
+          });
+          expect(restored?.errorCode).toBe('1');
+          expect(restored?.errorMessage).toBe('test error');
+          expect(restored?.branch).toBe('testBranch');
+          expect(restored?.customMetadata).toEqual({custom: 'data'});
+          expect(restored?.longRunningToolIds).toEqual(['tool-2']);
+        } finally {
+          loggerSpy.mockRestore();
+        }
+      },
+    );
   });
 
   describe('workflow event fields', () => {
@@ -1857,6 +2449,656 @@ describe('VertexAiSessionService', () => {
     });
   });
 
+  describe('cacheMetadata and cacheCreationTokenCount persistence', () => {
+    const cacheSession = () =>
+      createSession({
+        id: 'cache-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: Date.now(),
+      });
+
+    const overTheWire = <T>(value: T): T =>
+      JSON.parse(JSON.stringify(value)) as T;
+
+    const readBack = async (options: {includeRawEvent: boolean}) => {
+      const sent = mockClient.events.append.mock.calls.at(-1)![0];
+      const apiEvent = overTheWire({
+        name: 'reasoningEngines/12345/sessions/cache-session/events/e1',
+        author: sent.author,
+        invocationId: sent.invocationId,
+        timestamp: sent.timestamp,
+        content: sent.config.content,
+        actions: sent.config.actions,
+        eventMetadata: sent.config.eventMetadata,
+        ...(options.includeRawEvent ? {rawEvent: sent.config.rawEvent} : {}),
+      });
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [apiEvent],
+      });
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'cache-session',
+      });
+      return {sent, apiEvent, event: session!.events[0]};
+    };
+
+    it('writes snake_case cacheMetadata and cacheCreationTokenCount without mutating caller objects', async () => {
+      const cacheMetadata = createCacheMetadata({
+        cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+        expireTime: 2000,
+        fingerprint: 'fp-active',
+        invocationsUsed: 0,
+        contentsCount: 0,
+        createdAt: 1000,
+      });
+      const customMetadata = {tenant: 'acme'};
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-1',
+        cacheMetadata,
+        cacheCreationTokenCount: 1500,
+        customMetadata,
+      });
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)![0];
+      expect(sent.config.rawEvent.cacheMetadata).toEqual({
+        cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+        expire_time: 2000,
+        fingerprint: 'fp-active',
+        invocations_used: 0,
+        contents_count: 0,
+        created_at: 1000,
+      });
+      expect(sent.config.rawEvent.cacheCreationTokenCount).toBe(1500);
+      expect(sent.config.eventMetadata.customMetadata).toEqual({
+        tenant: 'acme',
+        _cache_metadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          fingerprint: 'fp-active',
+          invocations_used: 0,
+          contents_count: 0,
+          created_at: 1000,
+        },
+        _cache_creation_token_count: 1500,
+      });
+      expect(event.cacheMetadata).toEqual({
+        cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+        expireTime: 2000,
+        fingerprint: 'fp-active',
+        invocationsUsed: 0,
+        contentsCount: 0,
+        createdAt: 1000,
+      });
+      expect(Object.isFrozen(event.cacheMetadata)).toBe(true);
+      expect(event.customMetadata).toEqual({tenant: 'acme'});
+    });
+
+    it('preserves zero cacheCreationTokenCount in rawEvent and customMetadata', async () => {
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-1',
+        cacheMetadata: createCacheMetadata({
+          fingerprint: 'fp-zero',
+          contentsCount: 2,
+        }),
+        cacheCreationTokenCount: 0,
+      });
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const {sent, event: fromRaw} = await readBack({includeRawEvent: true});
+      expect(sent.config.rawEvent.cacheCreationTokenCount).toBe(0);
+      expect(
+        sent.config.eventMetadata.customMetadata._cache_creation_token_count,
+      ).toBe(0);
+      expect(fromRaw.cacheCreationTokenCount).toBe(0);
+      expect(fromRaw.cacheMetadata).toEqual({
+        fingerprint: 'fp-zero',
+        contentsCount: 2,
+      });
+    });
+
+    it('omits cache customMetadata keys when cacheMetadata and cacheCreationTokenCount are undefined', async () => {
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-1',
+        content: {role: 'model', parts: [{text: 'hi'}]},
+      });
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)![0];
+      expect(sent.config.eventMetadata.customMetadata).toBeUndefined();
+      expect('cacheMetadata' in sent.config.rawEvent).toBe(false);
+      expect('cacheCreationTokenCount' in sent.config.rawEvent).toBe(false);
+    });
+
+    it.each([
+      {
+        label: 'snake_case active cacheMetadata',
+        rawCacheMetadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          fingerprint: 'fp-active',
+          invocations_used: 0,
+          contents_count: 3,
+          created_at: 1000,
+        },
+        cacheCreationTokenCount: 1500,
+        expectedCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-active',
+          invocationsUsed: 0,
+          contentsCount: 3,
+          createdAt: 1000,
+        },
+      },
+      {
+        label: 'snake_case fingerprint-only cacheMetadata with null optionals',
+        rawCacheMetadata: {
+          cache_name: null,
+          expire_time: null,
+          fingerprint: 'fp-nulls',
+          invocations_used: null,
+          contents_count: 0,
+          created_at: null,
+        },
+        cacheCreationTokenCount: 0,
+        expectedCacheMetadata: {
+          fingerprint: 'fp-nulls',
+          contentsCount: 0,
+        },
+      },
+      {
+        label: 'camelCase cacheMetadata in rawEvent',
+        rawCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/789',
+          expireTime: 3000,
+          fingerprint: 'fp-camel',
+          invocationsUsed: 2,
+          contentsCount: 4,
+        },
+        cacheCreationTokenCount: 250,
+        expectedCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/789',
+          expireTime: 3000,
+          fingerprint: 'fp-camel',
+          invocationsUsed: 2,
+          contentsCount: 4,
+        },
+      },
+    ])(
+      'normalizes $label on rawEvent read',
+      async ({
+        rawCacheMetadata,
+        cacheCreationTokenCount,
+        expectedCacheMetadata,
+      }) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e1',
+              author: 'agent',
+              invocationId: 'inv-1',
+              timestamp: '2026-04-09T13:00:00Z',
+              rawEvent: {
+                id: 'e1',
+                invocationId: 'inv-1',
+                author: 'agent',
+                actions: {
+                  stateDelta: {},
+                  artifactDelta: {},
+                  requestedAuthConfigs: {},
+                  requestedToolConfirmations: {},
+                },
+                timestamp: 1620000000000,
+                cacheMetadata: rawCacheMetadata,
+                cacheCreationTokenCount,
+              },
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'cache-session',
+        });
+
+        expect(session?.events[0].cacheMetadata).toEqual(expectedCacheMetadata);
+        expect(session?.events[0].cacheCreationTokenCount).toBe(
+          cacheCreationTokenCount,
+        );
+      },
+    );
+
+    it('restores active, fingerprint-only, and zero-count cache fields across 400 rawEvent fallback', async () => {
+      const loggerSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        mockClient.events.append
+          .mockRejectedValueOnce(
+            new ApiError({message: 'Unknown name rawEvent', status: 400}),
+          )
+          .mockResolvedValueOnce({});
+
+        const activeMetadata = createCacheMetadata({
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-active',
+          invocationsUsed: 2,
+          contentsCount: 5,
+        });
+        await service.appendEvent({
+          session: cacheSession(),
+          event: createEvent({
+            timestamp: 1620000000000,
+            author: 'agent',
+            invocationId: 'inv-1',
+            cacheMetadata: activeMetadata,
+            cacheCreationTokenCount: 0,
+            customMetadata: {tenant: 'acme'},
+          }),
+        });
+
+        const {event: restoredActive} = await readBack({
+          includeRawEvent: false,
+        });
+        expect(restoredActive.cacheMetadata).toEqual({
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-active',
+          invocationsUsed: 2,
+          contentsCount: 5,
+        });
+        expect(restoredActive.cacheCreationTokenCount).toBe(0);
+        expect(restoredActive.customMetadata).toEqual({tenant: 'acme'});
+
+        mockClient.events.append.mockResolvedValue({});
+        await service.appendEvent({
+          session: cacheSession(),
+          event: createEvent({
+            timestamp: 1620000001000,
+            author: 'agent',
+            invocationId: 'inv-2',
+            cacheMetadata: createCacheMetadata({
+              fingerprint: 'fp-only',
+              contentsCount: 1,
+            }),
+            cacheCreationTokenCount: 1500,
+          }),
+        });
+
+        const {event: restoredFingerprint} = await readBack({
+          includeRawEvent: false,
+        });
+        expect(restoredFingerprint.cacheMetadata).toEqual({
+          fingerprint: 'fp-only',
+          contentsCount: 1,
+        });
+        expect(restoredFingerprint.cacheCreationTokenCount).toBe(1500);
+        expect(restoredFingerprint.customMetadata).toBeUndefined();
+      } finally {
+        loggerSpy.mockRestore();
+      }
+    });
+
+    it('drops invalid _cache_creation_token_count and collapses empty customMetadata without mutating API response', async () => {
+      const apiCustomMetadata = {
+        _cache_metadata: {
+          fingerprint: 'fp-1',
+          contents_count: 2,
+          cache_name: null,
+          expire_time: null,
+          invocations_used: null,
+        },
+        _cache_creation_token_count: 'not-a-number',
+      };
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'reasoningEngines/12345/sessions/cache-session/events/e1',
+            author: 'agent',
+            invocationId: 'inv-1',
+            timestamp: '2026-04-09T13:00:00Z',
+            eventMetadata: {customMetadata: apiCustomMetadata},
+          },
+        ],
+      });
+
+      const session = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'cache-session',
+      });
+
+      const restored = session!.events[0];
+      expect(restored.cacheMetadata).toEqual({
+        fingerprint: 'fp-1',
+        contentsCount: 2,
+      });
+      expect(Object.isFrozen(restored.cacheMetadata)).toBe(true);
+      expect(restored.cacheCreationTokenCount).toBeUndefined();
+      expect(restored.customMetadata).toBeUndefined();
+      expect(apiCustomMetadata._cache_creation_token_count).toBe(
+        'not-a-number',
+      );
+    });
+
+    it('drops non-finite and invalid cacheCreationTokenCount in appendEvent', async () => {
+      for (const badCount of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5]) {
+        await service.appendEvent({
+          session: cacheSession(),
+          event: createEvent({
+            timestamp: 1620000000000,
+            author: 'agent',
+            invocationId: 'inv-bad-count',
+            cacheCreationTokenCount: badCount,
+          }),
+        });
+
+        const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+        expect(sent?.config.eventMetadata.customMetadata).toBeUndefined();
+        expect('cacheCreationTokenCount' in (sent?.config.rawEvent ?? {})).toBe(
+          false,
+        );
+      }
+    });
+
+    it.each([
+      ['null', null],
+      ['string', '100'],
+      ['negative integer', -1],
+      ['float', 1.5],
+      ['boolean', true],
+    ])(
+      'drops invalid persisted cacheCreationTokenCount (%s) on both rawEvent and fallback paths',
+      async (_label, badCount) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-raw',
+              author: 'agent',
+              invocationId: 'inv-1',
+              timestamp: '2026-04-09T13:00:00Z',
+              rawEvent: {
+                id: 'e-raw',
+                invocationId: 'inv-1',
+                author: 'agent',
+                actions: {
+                  stateDelta: {},
+                  artifactDelta: {},
+                  requestedAuthConfigs: {},
+                  requestedToolConfirmations: {},
+                },
+                timestamp: 1620000000000,
+                cacheCreationTokenCount: badCount,
+              },
+            },
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-fallback',
+              author: 'agent',
+              invocationId: 'inv-2',
+              timestamp: '2026-04-09T13:00:01Z',
+              eventMetadata: {
+                customMetadata: {_cache_creation_token_count: badCount},
+              },
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'cache-session',
+        });
+
+        expect(session?.events[0].cacheCreationTokenCount).toBeUndefined();
+        expect('cacheCreationTokenCount' in (session?.events[0] ?? {})).toBe(
+          false,
+        );
+        expect(session?.events[1].cacheCreationTokenCount).toBeUndefined();
+        expect('cacheCreationTokenCount' in (session?.events[1] ?? {})).toBe(
+          false,
+        );
+        expect(session?.events[1].customMetadata).toBeUndefined();
+      },
+    );
+
+    it('handles runtime null cacheMetadata and cacheCreationTokenCount in appendEvent without throwing', async () => {
+      const deserializedEvent = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-null',
+        content: {role: 'model', parts: [{text: 'hi'}]},
+      });
+      Object.assign(deserializedEvent, {
+        cacheMetadata: null,
+        cacheCreationTokenCount: null,
+      });
+
+      await service.appendEvent({
+        session: cacheSession(),
+        event: deserializedEvent,
+      });
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent).toBeDefined();
+      expect(sent.config.eventMetadata.customMetadata).toBeUndefined();
+      expect('cacheMetadata' in sent.config.rawEvent).toBe(false);
+      expect('cacheCreationTokenCount' in sent.config.rawEvent).toBe(false);
+    });
+
+    it('strips explicit null optional fields when normalizing cacheMetadata in appendEvent', async () => {
+      const runtimeCacheMetadata = {
+        cacheName: null,
+        expireTime: null,
+        invocationsUsed: null,
+        createdAt: null,
+        fingerprint: 'fp-null-optionals',
+        contentsCount: 2,
+      };
+      const event = createEvent({
+        timestamp: 1620000000000,
+        author: 'agent',
+        invocationId: 'inv-null-optionals',
+      });
+      Object.assign(event, {cacheMetadata: runtimeCacheMetadata});
+
+      await service.appendEvent({session: cacheSession(), event});
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent?.config.eventMetadata.customMetadata).toEqual({
+        _cache_metadata: {
+          fingerprint: 'fp-null-optionals',
+          contents_count: 2,
+        },
+      });
+      expect(sent?.config.rawEvent.cacheMetadata).toEqual({
+        fingerprint: 'fp-null-optionals',
+        contents_count: 2,
+      });
+      expect(runtimeCacheMetadata.cacheName).toBeNull();
+    });
+
+    it.each([
+      {
+        label: 'NaN expireTime',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: Number.NaN,
+          invocationsUsed: 1,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+      {
+        label: 'Infinity expireTime',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: Number.POSITIVE_INFINITY,
+          invocationsUsed: 1,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+      {
+        label: 'partial active fields missing invocationsUsed',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: 2000,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+      {
+        label: 'negative contentsCount',
+        badCacheMetadata: {
+          fingerprint: 'fp-bad',
+          contentsCount: -1,
+        },
+      },
+      {
+        label: 'fractional contentsCount',
+        badCacheMetadata: {
+          fingerprint: 'fp-bad',
+          contentsCount: 1.5,
+        },
+      },
+      {
+        label: 'active cacheName with null optional fields',
+        badCacheMetadata: {
+          cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+          expireTime: null,
+          invocationsUsed: null,
+          fingerprint: 'fp-bad',
+          contentsCount: 2,
+        },
+      },
+    ])(
+      'drops malformed runtime cacheMetadata ($label) in appendEvent',
+      async ({badCacheMetadata}) => {
+        const event = createEvent({
+          timestamp: 1620000000000,
+          author: 'agent',
+          invocationId: 'inv-bad-cache',
+        });
+        Object.assign(event, {cacheMetadata: badCacheMetadata});
+
+        await service.appendEvent({session: cacheSession(), event});
+
+        const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+        expect(sent?.config.eventMetadata.customMetadata).toBeUndefined();
+        expect('cacheMetadata' in (sent?.config.rawEvent ?? {})).toBe(false);
+      },
+    );
+
+    it.each([
+      {
+        label: 'partial active fields missing invocationsUsed',
+        badCacheMetadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+      {
+        label: 'whitespace-only cacheName',
+        badCacheMetadata: {
+          cache_name: '   ',
+          expire_time: 2000,
+          invocations_used: 1,
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+      {
+        label: 'negative invocationsUsed',
+        badCacheMetadata: {
+          cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+          expire_time: 2000,
+          invocations_used: -1,
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+      {
+        label: 'fractional contentsCount',
+        badCacheMetadata: {
+          fingerprint: 'fp-bad',
+          contents_count: 1.5,
+        },
+      },
+      {
+        label: 'wrong-typed optional active fields',
+        badCacheMetadata: {
+          cache_name: 123,
+          expire_time: 'later',
+          invocations_used: 'once',
+          fingerprint: 'fp-bad',
+          contents_count: 2,
+        },
+      },
+    ])(
+      'drops malformed persisted cacheMetadata ($label) on both rawEvent and fallback paths',
+      async ({badCacheMetadata}) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-raw',
+              author: 'agent',
+              invocationId: 'inv-1',
+              timestamp: '2026-04-09T13:00:00Z',
+              rawEvent: {
+                id: 'e-raw',
+                invocationId: 'inv-1',
+                author: 'agent',
+                actions: {
+                  stateDelta: {},
+                  artifactDelta: {},
+                  requestedAuthConfigs: {},
+                  requestedToolConfirmations: {},
+                },
+                timestamp: 1620000000000,
+                cacheMetadata: badCacheMetadata,
+              },
+            },
+            {
+              name: 'reasoningEngines/12345/sessions/cache-session/events/e-fallback',
+              author: 'agent',
+              invocationId: 'inv-2',
+              timestamp: '2026-04-09T13:00:01Z',
+              eventMetadata: {
+                customMetadata: {_cache_metadata: badCacheMetadata},
+              },
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'cache-session',
+        });
+
+        expect(session?.events[0].cacheMetadata).toBeUndefined();
+        expect('cacheMetadata' in (session?.events[0] ?? {})).toBe(false);
+        expect(session?.events[1].cacheMetadata).toBeUndefined();
+        expect(session?.events[1].customMetadata).toBeUndefined();
+      },
+    );
+  });
+
   describe('legacy read path', () => {
     it('restores transferToAgent from a legacy transferToAgent key', async () => {
       // Sessions written by earlier adk-js versions stored ADK's own
@@ -2047,6 +3289,484 @@ describe('VertexAiSessionService', () => {
       expect(
         Object.getPrototypeOf(session!.events[0].actions.stateDelta),
       ).toBeNull();
+    });
+  });
+
+  describe('resource name and identifier validation', () => {
+    it.each([
+      'projects/p/locations/l/reasoningEngines/123',
+      '../other',
+      'id?x=1',
+      'id#frag',
+      'id:action',
+      'id.dot',
+      '',
+    ])('rejects invalid agentEngineId %j in constructor', (badEngineId) => {
+      expect(
+        () =>
+          new VertexAiSessionService({
+            sessions: mockClient as unknown as Sessions,
+            agentEngineId: badEngineId,
+          }),
+      ).toThrow(InputValidationError);
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid projectId and location in constructor before creating Client', () => {
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: '../bad-project',
+            location: 'us-central1',
+          }),
+      ).toThrow(InputValidationError);
+
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: 'valid-project',
+            location: 'evil.example#',
+          }),
+      ).toThrow(InputValidationError);
+
+      expect(clientConstructor).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'projects/a?b/locations/c\\d/reasoningEngines/123',
+      'projects/a[b/locations/us-central1/reasoningEngines/123',
+      'projects/../locations/us-central1/reasoningEngines/123',
+      '1'.repeat(129),
+    ])(
+      'rejects regex-range bypass or invalid appName %j with InputValidationError',
+      async (badAppName) => {
+        await expect(
+          service.createSession({appName: badAppName, userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+        expect(mockClient.createInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects non-string appName values including Symbol and null-prototype objects with InputValidationError', async () => {
+      const nullProto = Object.create(null);
+      for (const badAppName of [Symbol('app'), nullProto, null, 123]) {
+        await expect(
+          service.createSession({
+            appName: badAppName as unknown as string,
+            userId: 'testUser',
+          }),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.createInternal).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      '../other',
+      'foo?bar',
+      'foo#bar',
+      'foo:bar',
+      '..',
+      '.',
+      '',
+      's'.repeat(257),
+    ])(
+      'rejects invalid sessionId %j in getSession, deleteSession, and appendEvent without API calls or state mutation',
+      async (badSessionId) => {
+        const loggerSpy = vi
+          .spyOn(logger, 'error')
+          .mockImplementation(() => {});
+        try {
+          await expect(
+            service.getSession({
+              appName: '12345',
+              userId: 'testUser',
+              sessionId: badSessionId,
+            }),
+          ).rejects.toThrow(InputValidationError);
+          expect(mockClient.get).not.toHaveBeenCalled();
+          expect(mockClient.events.listInternal).not.toHaveBeenCalled();
+          expect(loggerSpy).not.toHaveBeenCalled();
+
+          await expect(
+            service.deleteSession({
+              appName: '12345',
+              userId: 'testUser',
+              sessionId: badSessionId,
+            }),
+          ).rejects.toThrow(InputValidationError);
+          expect(mockClient.delete).not.toHaveBeenCalled();
+
+          const session = createSession({
+            id: badSessionId,
+            appName: '12345',
+            userId: 'testUser',
+            state: {},
+            events: [],
+            lastUpdateTime: 100,
+          });
+          const event = createEvent({
+            invocationId: 'inv-1',
+            author: 'user',
+            timestamp: 999,
+          });
+          await expect(service.appendEvent({session, event})).rejects.toThrow(
+            InputValidationError,
+          );
+          expect(mockClient.events.append).not.toHaveBeenCalled();
+          expect(session.events).toHaveLength(0);
+          expect(session.lastUpdateTime).toBe(100);
+        } finally {
+          loggerSpy.mockRestore();
+        }
+      },
+    );
+
+    it.each(['../operations/1', 'ops?x=1', 'ops#frag', 'ops:cancel', ''])(
+      'rejects malicious LRO operationName %j before polling getSessionOperationInternal',
+      async (badOperationName) => {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOperationName,
+          done: false,
+        });
+
+        await expect(
+          service.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+        expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('enforces configured projectId and location on full appName resource names', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      await expect(
+        scopedService.createSession({
+          appName:
+            'projects/my-project/locations/europe-west4/reasoningEngines/999',
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+
+      await expect(
+        scopedService.createSession({
+          appName:
+            'projects/other-project/locations/us-central1/reasoningEngines/999',
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(mockClient.createInternal).not.toHaveBeenCalled();
+
+      // Numeric project number is permitted when configured projectId is a string ID.
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/op-1',
+        done: true,
+        response: {
+          name: 'projects/123456789/locations/us-central1/reasoningEngines/999/sessions/sess-1',
+          sessionState: {},
+        },
+      });
+      await scopedService.createSession({
+        appName:
+          'projects/123456789/locations/us-central1/reasoningEngines/999',
+        userId: 'testUser',
+      });
+      expect(mockClient.createInternal).toHaveBeenCalledWith(
+        expect.objectContaining({name: 'reasoningEngines/999'}),
+      );
+
+      // Numeric configured projectId rejects a non-matching string project ID.
+      const numericService = new VertexAiSessionService({
+        projectId: '123456789',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+      await expect(
+        numericService.createSession({
+          appName:
+            'projects/my-project/locations/us-central1/reasoningEngines/999',
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it('truncates, escapes control chars, and guards throwing getters when formatting invalid appName errors', async () => {
+      const longControlName = `bad\r\n\u001b[31m\u202e${'a'.repeat(100)}`;
+      let caught: unknown;
+      try {
+        await service.createSession({
+          appName: longControlName,
+          userId: 'testUser',
+        });
+      } catch (err: unknown) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(InputValidationError);
+      const msg = (caught as Error).message;
+      expect(msg).not.toContain('\r');
+      expect(msg).not.toContain('\n');
+      expect(msg).not.toContain('\u001b');
+      expect(msg).not.toContain('\u202e');
+      expect(msg).toContain('...');
+      expect(msg).not.toContain('a'.repeat(80));
+
+      const hostileObject = {};
+      Object.defineProperty(hostileObject, 'constructor', {
+        get() {
+          throw new Error('getter exploded');
+        },
+      });
+      await expect(
+        service.createSession({
+          appName: hostileObject as unknown as string,
+          userId: 'testUser',
+        }),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it.each([
+      '../other',
+      'foo?bar',
+      'foo#bar',
+      'foo:bar',
+      '..',
+      '.',
+      '',
+      's'.repeat(257),
+    ])(
+      'rejects invalid caller-supplied sessionId %j in createSession without calling createInternal',
+      async (badSessionId) => {
+        await expect(
+          service.createSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionId,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        expect(mockClient.createInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts 256-character sessionId across createSession, getSession, deleteSession, and appendEvent', async () => {
+      const longSessionId = 's'.repeat(256);
+      mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+        done: true,
+        response: {
+          name: `projects/p/locations/l/sessions/${longSessionId}`,
+          sessionState: {},
+        },
+      });
+      const created = await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(created.id).toBe(longSessionId);
+
+      const fetched = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(fetched?.id).toBe(longSessionId);
+
+      await service.deleteSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(mockClient.delete).toHaveBeenCalledWith({
+        name: `reasoningEngines/12345/sessions/${longSessionId}`,
+      });
+
+      const session = createSession({
+        id: longSessionId,
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-long-session',
+          author: 'user',
+        }),
+      });
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: `reasoningEngines/12345/sessions/${longSessionId}`,
+        }),
+      );
+    });
+
+    it('rejects createSession LRO error, missing response name, and invalid response session id', async () => {
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/err-op',
+        done: true,
+        error: {code: 7, message: 'session quota exceeded'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow('session quota exceeded');
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/err-op-json',
+        done: true,
+        error: {code: 7, reason: 'QUOTA_EXCEEDED'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow('{"code":7,"reason":"QUOTA_EXCEEDED"}');
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/missing-name',
+        done: true,
+        response: {},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/bad-response-name',
+        done: true,
+        response: {name: 'projects/p/locations/l/sessions/bad?x=1'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/too-long-response-name',
+        done: true,
+        response: {
+          name: `projects/p/locations/l/sessions/${'s'.repeat(257)}`,
+        },
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+    });
+
+    it('enforces project, location, and operations suffix when createSession LRO operationName starts with projects/', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      for (const badOp of [
+        'projects/other-project/locations/us-central1/operations/op-1',
+        'projects/my-project/locations/europe-west4/operations/op-1',
+        'projects/my-project/locations/us-central1/sessions/sess-1',
+        'projects/my-project/locations/us-central1/operations',
+      ]) {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOp,
+          done: false,
+        });
+        await expect(
+          scopedService.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: 'projects/123456789/locations/us-central1/reasoningEngines/12345/operations/op-1',
+          done: false,
+        });
+        const promise = scopedService.createSession({
+          appName: '12345',
+          userId: 'testUser',
+        });
+        await vi.runAllTimersAsync();
+        const created = await promise;
+        expect(created.id).toBe('test-id');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('rejects non-conforming relative LRO paths and cross-engine LRO operationNames before polling', async () => {
+      const scopedService = new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+
+      for (const badOp of [
+        'operation-123',
+        'operations/a/b',
+        'locations/us-central1/operations/op-1',
+        'reasoningEngines/12345/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/endpoints/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/foo/operations/op-1',
+        'projects/my-project/locations/us-central1/foo/reasoningEngines/99999/operations/op-1',
+        'projects/my-project/locations/us-central1/reasoningEngines/12345/extra/operations/op-1',
+      ]) {
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: badOp,
+          done: false,
+        });
+        await expect(
+          scopedService.createSession({appName: '12345', userId: 'testUser'}),
+        ).rejects.toThrow(InputValidationError);
+      }
+      expect(mockClient.getSessionOperationInternal).not.toHaveBeenCalled();
+
+      vi.useFakeTimers();
+      try {
+        for (const validOp of [
+          'operations/op-1.2_3',
+          'projects/my-project/locations/us-central1/operations/op-1',
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/operations/op-1',
+          'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/s1/operations/op-1',
+        ]) {
+          mockClient.createInternal.mockResolvedValueOnce({
+            name: validOp,
+            done: false,
+          });
+          const promise = scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+          });
+          await vi.runAllTimersAsync();
+          const created = await promise;
+          expect(created.id).toBe('test-id');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockClient.getSessionOperationInternal).toHaveBeenCalledTimes(4);
+    });
+
+    it('rejects explicit empty projectId or location even when env vars are set', () => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-project');
+      vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'us-central1');
+
+      expect(
+        () =>
+          new VertexAiSessionService({projectId: '', location: 'us-central1'}),
+      ).toThrow(InputValidationError);
+      expect(
+        () =>
+          new VertexAiSessionService({projectId: 'my-project', location: ''}),
+      ).toThrow(InputValidationError);
+      expect(
+        () =>
+          new VertexAiSessionService({
+            projectId: '',
+            sessions: mockClient as unknown as Sessions,
+          }),
+      ).toThrow(InputValidationError);
+      expect(clientConstructor).not.toHaveBeenCalled();
     });
   });
 });

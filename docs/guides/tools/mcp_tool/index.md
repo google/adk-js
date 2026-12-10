@@ -1,7 +1,7 @@
 # MCP tool
 
-`MCPToolset` connects to a Model Context Protocol server, discovers the tools it
-advertises, and gives an agent one `MCPTool` per remote tool. The rest of
+`McpToolset` connects to a Model Context Protocol server, discovers the tools it
+advertises, and gives an agent one `McpTool` per remote tool. The rest of
 `core/src/tools/mcp/` and the schema utilities re-exported alongside it handle
 the transport session, server resources, and the bidirectional conversion
 between Gemini function declarations and MCP JSON Schemas.
@@ -12,10 +12,10 @@ A tool server that speaks the Model Context Protocol already publishes its tool
 names, descriptions, and JSON Schema parameters over the wire. Wrapping each
 remote operation in a hand-written `FunctionTool` duplicates the schema in your
 application and requires a code change whenever the server adds or updates a
-tool. `MCPToolset` queries the server at runtime through `MCPSessionManager` and
-builds the `MCPTool` wrappers automatically.
+tool. `McpToolset` queries the server at runtime through `MCPSessionManager` and
+builds the `McpTool` wrappers automatically.
 
-Reach for `MCPToolset` when the target service is an MCP server reached over
+Reach for `McpToolset` when the target service is an MCP server reached over
 standard input and output, Streamable HTTP, or HTTP with Server-Sent Events.
 When the service is an ordinary HTTP API with an OpenAPI v3 specification, use
 [OpenAPIToolset](../openapi_tool/index.md) instead. When you are building an MCP
@@ -24,24 +24,24 @@ JSON Schema, use `genaiSchemaToJsonSchema` or `toJsonSchema`.
 
 | Symbol                                     | You touch it when                                                                      |
 | :----------------------------------------- | :------------------------------------------------------------------------------------- |
-| `MCPToolset`                               | You want an agent to discover and call tools from an MCP server.                       |
+| `McpToolset`                               | You want an agent to discover and call tools from an MCP server.                       |
 | `StdioConnectionParams`                    | The MCP server runs as a local child process over `stdin` and `stdout`.                |
 | `StreamableHTTPConnectionParams`           | The MCP server exposes a Streamable HTTP endpoint.                                     |
 | `SseConnectionParams` / `SseServerParams`  | The MCP server exposes an HTTP+SSE endpoint.                                           |
 | `LoadMcpResourceTool`                      | You want the agent to list and read MCP server resources into the prompt context.      |
-| `MCPTool`                                  | You are wrapping a single MCP `Tool` definition directly rather than listing a server. |
-| `MCPSessionManager`                        | You are managing MCP client sessions or building `MCPTool` instances yourself.         |
+| `McpTool`                                  | You are wrapping a single MCP `Tool` definition directly rather than listing a server. |
+| `MCPSessionManager`                        | You are managing MCP client sessions or building `McpTool` instances yourself.         |
 | `genaiSchemaToJsonSchema` / `toJsonSchema` | You need the JSON Schema equivalent of a Gemini `Schema` or `SchemaLike`.              |
 | `toGeminiSchema`                           | You need the Gemini `Schema` equivalent of an MCP or JSON Schema object.               |
 
 ## Get started
 
-Give `MCPToolset` a connection configuration and pass the toolset in the
+Give `McpToolset` a connection configuration and pass the toolset in the
 agent's `tools` array. The example below launches a local MCP server script over
 standard input and output and hands every tool it advertises to an `LlmAgent`.
 
 ```ts
-import {LlmAgent, MCPToolset} from '@google/adk';
+import {LlmAgent, McpToolset} from '@google/adk';
 import type {StdioConnectionParams} from '@google/adk';
 
 const connectionParams: StdioConnectionParams = {
@@ -52,7 +52,7 @@ const connectionParams: StdioConnectionParams = {
   },
 };
 
-const mcpToolset = new MCPToolset(connectionParams);
+const mcpToolset = new McpToolset(connectionParams);
 
 export const rootAgent = new LlmAgent({
   name: 'mcp_assistant',
@@ -69,7 +69,7 @@ When the MCP server runs over HTTP instead of a child process, pass
 `SseConnectionParams` for the HTTP+SSE transport.
 
 ```ts
-import {MCPToolset} from '@google/adk';
+import {McpToolset} from '@google/adk';
 import type {
   SseConnectionParams,
   StreamableHTTPConnectionParams,
@@ -86,13 +86,13 @@ const sseParams: SseConnectionParams = {
   headers: {Authorization: 'Bearer demo-token'},
 };
 
-const streamableToolset = new MCPToolset(streamableParams);
-const sseToolset = new MCPToolset(sseParams);
+const streamableToolset = new McpToolset(streamableParams);
+const sseToolset = new McpToolset(sseParams);
 ```
 
 ## How it works
 
-Unlike a static specification parser, `MCPToolset` does no network or process
+Unlike a static specification parser, `McpToolset` does no network or process
 I/O in its constructor. Discovery and execution happen on demand across short
 sessions managed by `MCPSessionManager`.
 
@@ -102,15 +102,19 @@ imports `@modelcontextprotocol/sdk`, opens a client connection using the
 configured transport, calls `listTools()`, and closes the discovery session in a
 `finally` block.
 
-**2. Each remote definition becomes an `MCPTool`.** `MCPToolset` wraps each
-entry from `listTools()` in an `MCPTool`. If the toolset was constructed with a
-`prefix`, the wrapper's exposed name becomes `${prefix}_${tool.name}` so two
-MCP servers on the same agent do not collide, while `MCPTool` retains the
-unprefixed `originalName` for the wire call. `MCPToolset` then applies
-`toolFilter` to the wrapped list before returning it.
+**2. Each remote definition becomes an `McpTool`.** `McpToolset` wraps each
+entry from `listTools()` in an `McpTool` and exposes the wrapped `Tool`
+definition on `tool.rawMcpTool`. If the toolset was constructed with
+`toolNamePrefix`, `getTools()` and `toolFilter` keep the unprefixed names and
+`rawMcpTool` keeps the uncloned server `Tool` reference, while
+`BaseToolset.getToolsWithPrefix()` (which `LlmAgent` calls) returns non-mutating
+proxies named `${toolNamePrefix}_${tool.name}`. If the toolset was instead
+constructed with the older `prefix` option, `getTools()` passes a shallow clone
+renamed to `${prefix}_${tool.name}` before applying `toolFilter`. In both cases,
+`McpTool` retains the unprefixed `originalName` for the wire call.
 
 **3. Declarations are translated to Gemini schemas.** When the agent builds its
-`LlmRequest`, each `MCPTool` converts `inputSchema` and `outputSchema` into
+`LlmRequest`, each `McpTool` converts `inputSchema` and `outputSchema` into
 `@google/genai` `Schema` objects through `toGeminiSchema`. JSON Schema type
 strings become Gemini `Type` enum values, nullable unions such as
 `['string', 'null']` or `anyOf` branches containing `{type: 'null'}` become
@@ -118,7 +122,7 @@ strings become Gemini `Type` enum values, nullable unions such as
 `integer` or `number`, `'date-time'` and `'enum'` on `string`) are preserved
 while unsupported formats are dropped.
 
-**4. Each tool call runs in its own session.** `MCPTool` extends
+**4. Each tool call runs in its own session.** `McpTool` extends
 `BaseAuthenticatedTool`. When the model invokes it, `runAsync` first resolves a
 credential if the tool has an `authConfig` (see
 [Authenticating tool calls](#authenticating-tool-calls)); without one it goes
@@ -133,32 +137,40 @@ manager.
 
 ## Configuration options
 
-### MCPToolset
+### McpToolset
 
-`MCPToolset` takes an `MCPToolsetOptions` object,
-`new MCPToolset({connectionParams, toolFilter, prefix, authConfig})`, or the
-positional arguments `new MCPToolset(connectionParams, toolFilter, prefix)`.
-Only the options object accepts the authentication options.
+`McpToolset` takes an `McpToolsetOptions` object,
+`new McpToolset({connectionParams, toolFilter, toolNamePrefix, prefix, authConfig})`,
+or the positional arguments `new McpToolset(connectionParams, toolFilter, prefix)`.
+Only the options object accepts `toolNamePrefix` and the authentication options.
+The legacy names `MCPToolset`, `MCPToolsetOptions`, `MCPTool`, and
+`MCPToolOptions` remain exported as `@deprecated` aliases to the same symbols.
 
-| Option             | Type                        | Default     | Description                                                                                                    |
-| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------- |
-| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.  |
-| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                           |
-| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` to the tool name exposed to the model.                                                   |
-| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `MCPTool`; applies to tool calls only.    |
-| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `MCPTool`.                     |
-| `authCredential`   | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                    |
-| `credentialKey`    | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`. |
+| Option             | Type                        | Default     | Description                                                                                                         |
+| :----------------- | :-------------------------- | :---------- | :------------------------------------------------------------------------------------------------------------------ |
+| `connectionParams` | `MCPConnectionParams`       | required    | Transport parameters for `StdioConnectionParams`, `StreamableHTTPConnectionParams`, or `SseConnectionParams`.       |
+| `toolFilter`       | `ToolPredicate \| string[]` | `[]`        | Selects which discovered tools `getTools()` returns.                                                                |
+| `toolNamePrefix`   | `string`                    | `undefined` | Prepends `${toolNamePrefix}_` via `BaseToolset.getToolsWithPrefix()` without changing `getTools()` or `toolFilter`. |
+| `prefix`           | `string`                    | `undefined` | Prepends `${prefix}_` inside `getTools()` before `toolFilter` runs.                                                 |
+| `authConfig`       | `AuthConfig`                | `undefined` | Experimental. Authentication configuration given to every discovered `McpTool`; applies to tool calls only.         |
+| `authScheme`       | `AuthScheme`                | `undefined` | Experimental. Alternative to `authConfig`: the auth scheme for every discovered `McpTool`.                          |
+| `authCredential`   | `AuthCredential`            | `undefined` | The raw credential for `authScheme`. Requires `authScheme`.                                                         |
+| `credentialKey`    | `string`                    | derived     | The credential service key for `authScheme`. Defaults to a key derived from `authScheme` and `authCredential`.      |
 
 `toolFilter` accepts either a list of tool names or a `(tool, readonlyContext?) => boolean`
-predicate. A `string[]` filter matches against the tool's exposed name, which
-includes `${prefix}_` when `prefix` is set, and runs whether or not `getTools()`
-receives a `ReadonlyContext`. A `ToolPredicate` receives an optional `ReadonlyContext`. An
-empty array disables filtering and returns every tool.
+predicate. An empty array disables filtering and returns every tool.
 
-`prefix` namespaces the tool names the model sees without changing the name sent
-to the MCP server. Because a string-array `toolFilter` runs after prefixing, list
-the prefixed names in `toolFilter` when you combine both options.
+Prefer `toolNamePrefix` over `prefix`: `toolNamePrefix` keeps `getTools()` and
+`toolFilter` matching on the server's unprefixed tool names, preserves exact
+object identity on `tool.rawMcpTool`, and applies `${toolNamePrefix}_` when
+`LlmAgent` (or your code) calls `getToolsWithPrefix()`. Avoid setting both
+`prefix` and `toolNamePrefix` together, because `getToolsWithPrefix()` applies
+`toolNamePrefix` on top of names already prefixed by `prefix`. When using the
+older `prefix` option with a string-array `toolFilter`, list the prefixed names
+in `toolFilter` because `prefix` runs before filtering. Each `McpTool` exposes
+the `@modelcontextprotocol/sdk` `Tool` definition it was constructed with via
+the read-only `rawMcpTool` getter (including on proxies returned by
+`getToolsWithPrefix()`).
 
 ### StdioConnectionParams
 
@@ -221,13 +233,13 @@ and `headers`.
 
 ### Loading MCP server resources into the prompt
 
-MCP servers can advertise named resources alongside tools. `MCPToolset` exposes
+MCP servers can advertise named resources alongside tools. `McpToolset` exposes
 `listResources()`, `getResourceInfo(name)`, and `readResource(name)` for manual
 access, and `LoadMcpResourceTool` packages that flow into a tool the model can
 call on its own.
 
 ```ts
-import {LlmAgent, LoadMcpResourceTool, MCPToolset} from '@google/adk';
+import {LlmAgent, LoadMcpResourceTool, McpToolset} from '@google/adk';
 import type {StdioConnectionParams} from '@google/adk';
 
 const connectionParams: StdioConnectionParams = {
@@ -235,7 +247,7 @@ const connectionParams: StdioConnectionParams = {
   serverParams: {command: 'node', args: ['mcp_server.mjs']},
 };
 
-const mcpToolset = new MCPToolset(connectionParams);
+const mcpToolset = new McpToolset(connectionParams);
 const loadMcpResource = new LoadMcpResourceTool(mcpToolset);
 
 export const rootAgent = new LlmAgent({
@@ -256,8 +268,8 @@ appends system instructions naming them and telling the model to call
 
 ### Authenticating tool calls
 
-Authentication is experimental. Give `MCPToolset` an `authConfig` to send a
-credential with each tool call. Every `MCPTool` that `getTools()` returns
+Authentication is experimental. Give `McpToolset` an `authConfig` to send a
+credential with each tool call. Every `McpTool` that `getTools()` returns
 carries the same `authConfig`, and resolves the credential through the
 `BaseAuthenticatedTool` flow before it opens the session for the call. If no
 credential is available yet, for example before the user completes an OAuth2
@@ -269,9 +281,9 @@ HTTP server. An API key, like other simple credentials, goes in
 `rawAuthCredential` and needs no exchange.
 
 ```ts
-import {AuthCredentialTypes, MCPToolset} from '@google/adk';
+import {AuthCredentialTypes, McpToolset} from '@google/adk';
 
-const apiKeyToolset = new MCPToolset({
+const apiKeyToolset = new McpToolset({
   connectionParams: {
     type: 'StreamableHTTPConnectionParams',
     url: 'http://localhost:8788/mcp',
@@ -291,9 +303,9 @@ For OAuth2, give the scheme and the client credentials. The client runs the
 consent flow; ADK exchanges the authorization code and sends the access token.
 
 ```ts
-import {AuthCredentialTypes, MCPToolset} from '@google/adk';
+import {AuthCredentialTypes, McpToolset} from '@google/adk';
 
-const oauthToolset = new MCPToolset({
+const oauthToolset = new McpToolset({
   connectionParams: {
     type: 'SseConnectionParams',
     url: 'https://mcp.example.com/sse',
@@ -331,9 +343,9 @@ like), so the key stays the same before and after the user signs in. Giving
 `credentialKey` without `authScheme`.
 
 ```ts
-import {AuthCredentialTypes, MCPToolset} from '@google/adk';
+import {AuthCredentialTypes, McpToolset} from '@google/adk';
 
-const schemeToolset = new MCPToolset({
+const schemeToolset = new McpToolset({
   connectionParams: {
     type: 'StreamableHTTPConnectionParams',
     url: 'http://localhost:8788/mcp',
@@ -346,7 +358,7 @@ const schemeToolset = new MCPToolset({
 });
 ```
 
-`MCPTool` turns the resolved credential into HTTP headers:
+`McpTool` turns the resolved credential into HTTP headers:
 
 | Credential                                     | Headers sent                                                       |
 | :--------------------------------------------- | :----------------------------------------------------------------- |
@@ -364,10 +376,11 @@ The headers are added on top of the connection's own headers
 header is never sent twice in different casings, and the authentication header
 wins. The ADK tracking headers are still merged in.
 
-`MCPTool` also takes an `MCPToolOptions` object,
-`new MCPTool({mcpTool, mcpSessionManager, originalName, authConfig})`, when you
+`McpTool` also takes an `McpToolOptions` object,
+`new McpTool({mcpTool, mcpSessionManager, originalName, authConfig})`, when you
 build tools yourself. It accepts the same `authScheme`, `authCredential` and
-`credentialKey` options as `MCPToolset`.
+`credentialKey` options as `McpToolset`, and exposes `tool.rawMcpTool` to read
+back the MCP `Tool` definition it was constructed with.
 
 ### Exposing an ADK tool schema from an MCP server
 
@@ -434,8 +447,8 @@ throws an error naming the missing package. Schema helpers such as
 `genaiSchemaToJsonSchema`, `toJsonSchema`, and `toGeminiSchema` run without the
 MCP SDK package installed at runtime.
 
-**Per-operation sessions.** `MCPToolset.getTools()`, `listResources()`,
-`getResourceInfo()`, `readResource()`, and `MCPTool.runAsync()` each open a
+**Per-operation sessions.** `McpToolset.getTools()`, `listResources()`,
+`getResourceInfo()`, `readResource()`, and `McpTool.runAsync()` each open a
 client session and close it in a `finally` block. In `readResource(name)`,
 resolving the resource name to a URI via `getResourceInfo(name)` and reading the
 resource contents open two sequential sessions. A stdio MCP server therefore
@@ -443,7 +456,7 @@ starts a fresh subprocess for each discovery or tool call unless the server is
 hosted externally over Streamable HTTP or SSE.
 
 **Authentication is experimental and covers tool calls only.**
-`MCPToolset.getTools()`, `listResources()`, `getResourceInfo()`, and
+`McpToolset.getTools()`, `listResources()`, `getResourceInfo()`, and
 `readResource()` send no authentication headers, so configure discovery
 credentials on the connection parameters. Stdio connections ignore the
 authentication headers. API keys are supported only in a header.

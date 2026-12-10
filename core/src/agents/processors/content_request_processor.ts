@@ -4,11 +4,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getActiveEvents} from '../../context/compaction_utils.js';
+import type {Content} from '@google/genai';
+import {applyCompactionRanges} from '../../context/compaction_utils.js';
 import {Event} from '../../events/event.js';
 import {BaseLlm, isBaseLlm} from '../../models/base_llm.js';
 import {isGemini} from '../../models/google_llm.js';
-import {LlmRequest} from '../../models/llm_request.js';
+import {
+  getStaticInstructionPrefixState,
+  LlmRequest,
+  markTransientUserContents,
+} from '../../models/llm_request.js';
 import {BaseAgent} from '../base_agent.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
@@ -70,13 +75,69 @@ function shouldPreserveFunctionCallIds(
 }
 
 /**
+ * Inserts instruction-related contents into `llmRequest.contents`.
+ *
+ * Non-text static instruction contents are pinned at index `0` on the first
+ * insertion to keep the request prefix stable for context caching. Dynamic or
+ * subsequent instruction contents are placed before the trailing continuous
+ * batch of ordinary user contents, after any non-user content or
+ * `functionResponse` content, and never ahead of an already-placed static
+ * prefix.
+ */
+export function addInstructionsToUserContent(
+  llmRequest: LlmRequest,
+  instructionContents: readonly Content[],
+): void {
+  if (instructionContents.length === 0) {
+    return;
+  }
+
+  const prefixState = getStaticInstructionPrefixState(llmRequest);
+  if (
+    prefixState?.hasStaticPrefix &&
+    prefixState.staticPrefixEndIndex === undefined
+  ) {
+    llmRequest.contents.splice(0, 0, ...instructionContents);
+    prefixState.staticPrefixEndIndex = instructionContents.length;
+    return;
+  }
+
+  let insertIndex = llmRequest.contents.length;
+  for (let i = llmRequest.contents.length - 1; i >= 0; i--) {
+    const content = llmRequest.contents[i];
+    if (content.role !== 'user') {
+      insertIndex = i + 1;
+      break;
+    }
+    if (content.parts?.some((part) => Boolean(part.functionResponse))) {
+      insertIndex = i + 1;
+      break;
+    }
+    insertIndex = i;
+  }
+
+  if (
+    prefixState?.hasStaticPrefix &&
+    prefixState.staticPrefixEndIndex !== undefined
+  ) {
+    insertIndex = Math.max(insertIndex, prefixState.staticPrefixEndIndex);
+  }
+
+  llmRequest.contents.splice(insertIndex, 0, ...instructionContents);
+  markTransientUserContents(llmRequest, instructionContents);
+}
+
+/**
  * Populates {@link LlmRequest.contents} from the session event history.
  *
- * When a {@link CompactedEvent} exists in the session, only the most recent
- * compacted event and the raw events that follow it are included, eliding
- * earlier history. The extent of context included depends on the agent's
- * `includeContents` setting: `'default'` sends the full visible history while
- * any other value sends only the current-turn context.
+ * When one or more {@link CompactedEvent}s exist in the session, non-subsumed
+ * compacted summaries are included in chronological order: range-based
+ * summaries elide raw events within `[startTime, endTime]`, cumulative
+ * summaries elide all covered history through `endTime`, and any compacted
+ * `functionCall` referenced by a surviving `functionResponse` is recovered. The extent of context
+ * included depends on the agent's `includeContents` setting: `'default'` sends
+ * the full visible history while any other value sends only the current-turn
+ * context.
  */
 export class ContentRequestProcessor implements BaseLlmRequestProcessor {
   /**
@@ -96,7 +157,9 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
       return;
     }
 
-    const events = getActiveEvents(
+    const instructionRelatedContents = llmRequest.contents;
+
+    const events = applyCompactionRanges(
       invocationContext.session.events,
       invocationContext.isolationScope,
     );
@@ -124,6 +187,8 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
         preserveFunctionCallIds,
       );
     }
+
+    addInstructionsToUserContent(llmRequest, instructionRelatedContents);
 
     return;
   }

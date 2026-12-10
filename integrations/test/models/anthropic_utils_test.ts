@@ -6,23 +6,43 @@
 
 import type {Anthropic} from '@anthropic-ai/sdk';
 import {logger} from '@google/adk';
-import {FinishReason, Type} from '@google/genai';
+import {
+  FinishReason,
+  Language,
+  type Part,
+  type Schema,
+  Type,
+} from '@google/genai';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 import {
+  type AnthropicUsageLike,
+  applyCacheBreakpoints,
   buildAnthropicThinkingParam,
+  buildAnthropicUsageMetadata,
+  buildFinalAnthropicResponse,
   ClaudeRole,
   contentBlockToPart,
   contentToMessageParam,
   createAnthropicClient,
   createDirectAnthropicClient,
+  extractNumericUsageCounts,
   extractSystemInstructionText,
+  extractThinkingTokenCount,
   functionDeclarationToToolParam,
+  isTruncatingStopReason,
   messageToGenerateContentResponse,
+  parseToolUseArgsJson,
   partToMessageBlock,
+  REFUSED_TOOL_USE_ERROR_MESSAGE,
+  toCacheControl,
   toClaudeRole,
   toGoogleGenaiFinishReason,
   ToolUseIdSanitizer,
+  TRUNCATED_TOOL_USE_ERROR_MESSAGE,
 } from '../../src/models/anthropic_utils.js';
 
 const {mockAnthropicVertexCtor, mockImportState} = vi.hoisted(() => {
@@ -41,6 +61,9 @@ const {mockAnthropicCtor, mockAnthropicSdkState} = vi.hoisted(() => {
     shouldFailImport: boolean;
     ctorError?: Error;
     credentials?: unknown;
+    authStateFactory?: (client: {
+      credentials?: unknown;
+    }) => {resolution?: Promise<unknown> | null; error?: unknown} | undefined;
   } = {
     shouldFailImport: false,
   };
@@ -50,6 +73,7 @@ const {mockAnthropicCtor, mockAnthropicSdkState} = vi.hoisted(() => {
       apiKey?: string | null;
       authToken?: string | null;
       credentials?: unknown;
+      _authState?: {resolution?: Promise<unknown> | null; error?: unknown};
     },
     options: unknown,
   ) {
@@ -60,6 +84,9 @@ const {mockAnthropicCtor, mockAnthropicSdkState} = vi.hoisted(() => {
     this.apiKey = process.env['ANTHROPIC_API_KEY'] || null;
     this.authToken = process.env['ANTHROPIC_AUTH_TOKEN'] || null;
     this.credentials = anthropicSdkState.credentials ?? null;
+    if (anthropicSdkState.authStateFactory) {
+      this._authState = anthropicSdkState.authStateFactory(this);
+    }
   });
   return {
     mockAnthropicCtor: anthropicCtorFn,
@@ -429,6 +456,215 @@ describe('Claude conversion helpers', () => {
         'toolu_fallback_0',
       );
     });
+
+    it('preserves 128-character valid tool IDs and remaps 129-character IDs consistently', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const maxValidId = 'a'.repeat(128);
+      const overlongId = 'b'.repeat(129);
+
+      expect(sanitizer.sanitize(maxValidId, 'lookup', true)).toBe(maxValidId);
+      expect(sanitizer.sanitize(maxValidId, 'lookup', false)).toBe(maxValidId);
+
+      expect(sanitizer.sanitize(overlongId, 'lookup', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', false)).toBe(
+        'toolu_fallback_0',
+      );
+    });
+
+    it('avoids colliding fallback IDs with incoming valid toolu_fallback_N IDs', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const overlongId = 'b'.repeat(129);
+
+      expect(sanitizer.sanitize('toolu_fallback_0', 'lookup', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'lookup', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize(overlongId, 'lookup', false)).toBe(
+        'toolu_fallback_1',
+      );
+    });
+
+    it('remaps an incoming literal toolu_fallback_0 consistently when an invalid ID minted it first', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize('bad id!', 'lookupTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'searchTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('bad id!', 'lookupTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'searchTool', false)).toBe(
+        'toolu_fallback_1',
+      );
+    });
+
+    it('remaps an incoming literal toolu_fallback_0 when missing IDs minted it first without corrupting unpaired queues', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+
+      expect(sanitizer.sanitize(undefined, 'lookupTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(sanitizer.sanitize('', 'searchTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'literalTool', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(sanitizer.sanitize('toolu_fallback_0', 'literalTool', false)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(sanitizer.sanitize('', 'searchTool', false)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(sanitizer.sanitize(undefined, 'lookupTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+
+      const emptyFirst = new ToolUseIdSanitizer();
+      expect(emptyFirst.sanitize('', 'lookupTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(emptyFirst.sanitize('toolu_fallback_0', 'literalTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(
+        emptyFirst.sanitize('toolu_fallback_0', 'literalTool', false),
+      ).toBe('toolu_fallback_1');
+      expect(emptyFirst.sanitize('', 'lookupTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+    });
+
+    it('resolves chained fallback collisions and skips pre-existing valid fallback IDs', () => {
+      const chained = new ToolUseIdSanitizer();
+
+      expect(chained.sanitize('bad id!', 'toolA', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(chained.sanitize('toolu_fallback_0', 'toolB', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(chained.sanitize('toolu_fallback_1', 'toolC', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(chained.sanitize('toolu_fallback_0', 'toolB', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(chained.sanitize('toolu_fallback_0', 'toolB', false)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(chained.sanitize('toolu_fallback_1', 'toolC', false)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(chained.sanitize('bad id!', 'toolA', false)).toBe(
+        'toolu_fallback_0',
+      );
+
+      const mixed = new ToolUseIdSanitizer();
+      expect(mixed.sanitize('toolu_fallback_1', 'validTool', true)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(mixed.sanitize('bad id!', 'invalidTool', true)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(mixed.sanitize('toolu_fallback_0', 'literalTool', true)).toBe(
+        'toolu_fallback_2',
+      );
+      expect(mixed.sanitize('toolu_fallback_1', 'validTool', false)).toBe(
+        'toolu_fallback_1',
+      );
+      expect(mixed.sanitize('bad id!', 'invalidTool', false)).toBe(
+        'toolu_fallback_0',
+      );
+      expect(mixed.sanitize('toolu_fallback_0', 'literalTool', false)).toBe(
+        'toolu_fallback_2',
+      );
+    });
+
+    it('produces unique tool_use IDs and matching tool_result IDs in contentToMessageParam across mixed fallback collisions', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const assistantMessage = contentToMessageParam(
+        {
+          role: 'model',
+          parts: [
+            {functionCall: {id: 'bad id!', name: 'toolAlpha', args: {}}},
+            {functionCall: {name: 'toolBeta', args: {}}},
+            {
+              functionCall: {
+                id: 'toolu_fallback_0',
+                name: 'toolGamma',
+                args: {},
+              },
+            },
+          ],
+        },
+        sanitizer,
+      );
+      const userMessage = contentToMessageParam(
+        {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'toolu_fallback_0',
+                name: 'toolGamma',
+                response: {result: 'gamma'},
+              },
+            },
+            {
+              functionResponse: {
+                name: 'toolBeta',
+                response: {result: 'beta'},
+              },
+            },
+            {
+              functionResponse: {
+                id: 'bad id!',
+                name: 'toolAlpha',
+                response: {result: 'alpha'},
+              },
+            },
+          ],
+        },
+        sanitizer,
+      );
+
+      const assistantBlocks = Array.isArray(assistantMessage.content)
+        ? assistantMessage.content
+        : [];
+      const userBlocks = Array.isArray(userMessage.content)
+        ? userMessage.content
+        : [];
+      const toolUseIds = assistantBlocks.flatMap((block) =>
+        block.type === 'tool_use' ? [block.id] : [],
+      );
+      const toolResultIds = userBlocks.flatMap((block) =>
+        block.type === 'tool_result' ? [block.tool_use_id] : [],
+      );
+
+      expect(toolUseIds).toEqual([
+        'toolu_fallback_0',
+        'toolu_fallback_1',
+        'toolu_fallback_2',
+      ]);
+      expect(new Set(toolUseIds).size).toBe(3);
+      expect(toolResultIds).toEqual([
+        'toolu_fallback_2',
+        'toolu_fallback_1',
+        'toolu_fallback_0',
+      ]);
+      expect(new Set(toolResultIds)).toEqual(new Set(toolUseIds));
+    });
   });
 
   describe('partToMessageBlock', () => {
@@ -499,6 +735,70 @@ describe('Claude conversion helpers', () => {
           is_error: false,
         });
       }
+    });
+
+    it('preserves valid 128-character tool IDs and remaps 129-character IDs across paired functionCall and functionResponse blocks', () => {
+      const sanitizer = new ToolUseIdSanitizer();
+      const maxValidId = 'a'.repeat(128);
+      const overlongId = 'b'.repeat(129);
+
+      expect(
+        partToMessageBlock(
+          {functionCall: {id: maxValidId, name: 'lookup', args: {}}},
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_use',
+        id: maxValidId,
+        name: 'lookup',
+        input: {},
+      });
+      expect(
+        partToMessageBlock(
+          {
+            functionResponse: {
+              id: maxValidId,
+              name: 'lookup',
+              response: {result: 'ok'},
+            },
+          },
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: maxValidId,
+        content: 'ok',
+        is_error: false,
+      });
+
+      expect(
+        partToMessageBlock(
+          {functionCall: {id: overlongId, name: 'lookup', args: {}}},
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_use',
+        id: 'toolu_fallback_0',
+        name: 'lookup',
+        input: {},
+      });
+      expect(
+        partToMessageBlock(
+          {
+            functionResponse: {
+              id: overlongId,
+              name: 'lookup',
+              response: {result: 'ok'},
+            },
+          },
+          sanitizer,
+        ),
+      ).toEqual({
+        type: 'tool_result',
+        tool_use_id: 'toolu_fallback_0',
+        content: 'ok',
+        is_error: false,
+      });
     });
 
     it('sanitizes invalid or missing tool use IDs consistently across a shared ToolUseIdSanitizer', () => {
@@ -738,6 +1038,10 @@ describe('Claude conversion helpers', () => {
       [{result: 'failed', is_error: true}, true],
       [{result: 'failed', isError: true}, true],
       [{error: 'Permission denied'}, true],
+      [{is_error: false, error: 'Permission denied'}, true],
+      [{isError: false, error: 'Permission denied'}, true],
+      [{is_error: false, isError: true}, true],
+      [{is_error: false, isError: false, error: ''}, false],
     ])(
       'sets is_error on tool_result blocks from response %j to %s',
       (responsePayload, expectedIsError) => {
@@ -863,6 +1167,33 @@ describe('Claude conversion helpers', () => {
       });
     });
 
+    it('preserves signed empty-text thinking blocks across contentBlockToPart and partToMessageBlock round-trips', () => {
+      const part = contentBlockToPart({
+        type: 'thinking',
+        thinking: '',
+        signature: 'empty_thinking_sig',
+      });
+      expect(part).toEqual({
+        text: '',
+        thought: true,
+        thoughtSignature: 'empty_thinking_sig',
+      });
+      expect(partToMessageBlock(part)).toEqual({
+        type: 'thinking',
+        thinking: '',
+        signature: 'empty_thinking_sig',
+      });
+    });
+
+    it('throws for unsigned empty-text thought parts in partToMessageBlock', () => {
+      expect(() => partToMessageBlock({thought: true, text: ''})).toThrow(
+        'Part kind "thought" is not supported by Claude.',
+      );
+      expect(() =>
+        partToMessageBlock({thought: true, text: '', thoughtSignature: ''}),
+      ).toThrow('Part kind "thought" is not supported by Claude.');
+    });
+
     it('returns an empty text block and warns for a part that carries only a thoughtSignature', () => {
       const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
       try {
@@ -959,7 +1290,48 @@ describe('Claude conversion helpers', () => {
         type: 'text',
         text: 'Code:```python\nprint(1)\n```',
       });
+      expect(
+        partToMessageBlock({
+          executableCode: {language: Language.PYTHON, code: 'print(1)'},
+        }),
+      ).toEqual({
+        type: 'text',
+        text: 'Code:```python\nprint(1)\n```',
+      });
+      expect(
+        partToMessageBlock({
+          executableCode: {
+            language: Language.LANGUAGE_UNSPECIFIED,
+            code: 'print(1)',
+          },
+        }),
+      ).toEqual({
+        type: 'text',
+        text: 'Code:```python\nprint(1)\n```',
+      });
     });
+
+    // `@google/genai` types `ExecutableCode.language` strictly as the `Language`
+    // enum (`LANGUAGE_UNSPECIFIED` | `PYTHON`), so construct non-enum runtime
+    // payloads via `unknown` without misleading `as Language` casts.
+    const createExecutableCodePart = (language: string, code: string): Part =>
+      ({executableCode: {language, code}}) as unknown as Part;
+
+    it.each<[string, string, string]>([
+      ['JAVASCRIPT', 'console.log(1)', 'javascript'],
+      ['javascript', 'console.log(1)', 'javascript'],
+      ['BASH', 'echo hi', 'bash'],
+    ])(
+      'uses the lowercased explicit executableCode language %s in the code fence',
+      (language, code, expectedFenceLanguage) => {
+        expect(
+          partToMessageBlock(createExecutableCodePart(language, code)),
+        ).toEqual({
+          type: 'text',
+          text: `Code:\`\`\`${expectedFenceLanguage}\n${code}\n\`\`\``,
+        });
+      },
+    );
 
     it('converts an executableCode part without code into an empty fenced block', () => {
       expect(partToMessageBlock({executableCode: {}})).toEqual({
@@ -1235,6 +1607,34 @@ describe('Claude conversion helpers', () => {
       });
     });
 
+    it('preserves signed empty-text thinking parts and skips unsigned empty-text thinking parts on assistant turns', () => {
+      const signedPart = contentBlockToPart({
+        type: 'thinking',
+        thinking: '',
+        signature: 'sig_empty',
+      });
+
+      expect(
+        contentToMessageParam({
+          role: 'model',
+          parts: [signedPart, {thought: true, text: ''}],
+        }),
+      ).toEqual({
+        role: 'assistant',
+        content: [{type: 'thinking', thinking: '', signature: 'sig_empty'}],
+      });
+
+      expect(
+        contentToMessageParam({
+          role: 'model',
+          parts: [{thought: true, text: ''}],
+        }),
+      ).toEqual({
+        role: 'assistant',
+        content: [],
+      });
+    });
+
     it('forwards the provided ToolUseIdSanitizer across all parts in the content', () => {
       const sanitizer = new ToolUseIdSanitizer();
       const assistantMessage = contentToMessageParam(
@@ -1452,6 +1852,7 @@ describe('Claude conversion helpers', () => {
           ],
         },
         finishReason: FinishReason.STOP,
+        modelVersion: 'claude-sonnet-4-6@default',
         usageMetadata: {
           promptTokenCount: 42,
           candidatesTokenCount: 18,
@@ -1657,6 +2058,547 @@ describe('Claude conversion helpers', () => {
         expect(response.finishReason).toBe(expectedFinishReason);
       },
     );
+
+    it('sets modelVersion when message.model is non-empty and omits it when empty', () => {
+      const withModel = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({model: 'claude-sonnet-4-20250514'}),
+      );
+      expect(withModel.modelVersion).toBe('claude-sonnet-4-20250514');
+
+      const withoutModel = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({model: ''}),
+      );
+      expect(withoutModel.modelVersion).toBeUndefined();
+      expect('modelVersion' in withoutModel).toBe(false);
+    });
+
+    it('accounts for cache_read and cache_creation tokens in promptTokenCount and LlmResponse', () => {
+      const message = createSampleAnthropicMessage({
+        usage: {
+          input_tokens: 10,
+          output_tokens: 20,
+          cache_creation_input_tokens: 15,
+          cache_read_input_tokens: 75,
+          cache_creation: null,
+          inference_geo: null,
+          output_tokens_details: null,
+          server_tool_use: null,
+          service_tier: null,
+          speed: null,
+        },
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.usageMetadata).toEqual({
+        promptTokenCount: 100,
+        candidatesTokenCount: 20,
+        totalTokenCount: 120,
+        cachedContentTokenCount: 75,
+      });
+      expect(response.cacheCreationTokenCount).toBe(15);
+    });
+
+    it('preserves zero cache counts and omits null cache counts', () => {
+      const zeroCounts = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({
+          usage: {
+            input_tokens: 12,
+            output_tokens: 5,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+      );
+      expect(zeroCounts.usageMetadata?.cachedContentTokenCount).toBe(0);
+      expect(zeroCounts.cacheCreationTokenCount).toBe(0);
+
+      const nullCounts = messageToGenerateContentResponse(
+        createSampleAnthropicMessage({
+          usage: {
+            input_tokens: 12,
+            output_tokens: 5,
+            cache_creation_input_tokens: null,
+            cache_read_input_tokens: null,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        }),
+      );
+      expect(
+        'cachedContentTokenCount' in (nullCounts.usageMetadata ?? {}),
+      ).toBe(false);
+      expect('cacheCreationTokenCount' in nullCounts).toBe(false);
+    });
+
+    it.each(['max_tokens', 'model_context_window_exceeded'] as const)(
+      'sets errorCode and preserves preceding text when %s truncates tool_use',
+      (stopReason) => {
+        const message = createSampleAnthropicMessage({
+          stop_reason: stopReason,
+          content: [
+            {type: 'text', text: 'Partial explanation', citations: null},
+            {
+              type: 'tool_use',
+              id: 'toolu_truncated',
+              name: 'writeFile',
+              input: {path: '/tmp/incomplete'},
+              caller: {type: 'direct'},
+            },
+          ],
+          usage: {
+            input_tokens: 5,
+            output_tokens: 2,
+            cache_creation_input_tokens: 7,
+            cache_read_input_tokens: 0,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        });
+
+        const response = messageToGenerateContentResponse(message);
+        expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorCode).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorMessage).toBe(TRUNCATED_TOOL_USE_ERROR_MESSAGE);
+        expect(response.cacheCreationTokenCount).toBe(7);
+        expect(response.content?.parts).toEqual([
+          {text: 'Partial explanation'},
+        ]);
+      },
+    );
+
+    it.each(['max_tokens', 'model_context_window_exceeded'] as const)(
+      'omits content and preserves usage when %s truncates a lone tool_use block',
+      (stopReason) => {
+        const message = createSampleAnthropicMessage({
+          stop_reason: stopReason,
+          content: [
+            {type: 'text', text: '   ', citations: null},
+            {
+              type: 'tool_use',
+              id: 'toolu_truncated',
+              name: 'writeFile',
+              input: {path: '/tmp/incomplete'},
+              caller: {type: 'direct'},
+            },
+          ],
+          usage: {
+            input_tokens: 5,
+            output_tokens: 2,
+            cache_creation_input_tokens: 7,
+            cache_read_input_tokens: 3,
+            cache_creation: null,
+            inference_geo: null,
+            output_tokens_details: null,
+            server_tool_use: null,
+            service_tier: null,
+            speed: null,
+          },
+        });
+
+        const response = messageToGenerateContentResponse(message);
+        expect(response.content).toBeUndefined();
+        expect('content' in response).toBe(false);
+        expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorCode).toBe(FinishReason.MAX_TOKENS);
+        expect(response.errorMessage).toBe(TRUNCATED_TOOL_USE_ERROR_MESSAGE);
+        expect(response.cacheCreationTokenCount).toBe(7);
+        expect(response.usageMetadata).toEqual({
+          promptTokenCount: 15,
+          candidatesTokenCount: 2,
+          totalTokenCount: 17,
+          cachedContentTokenCount: 3,
+        });
+      },
+    );
+
+    it.each<[Anthropic.StopReason | null | string, FinishReason]>([
+      ['refusal', FinishReason.SAFETY],
+      ['max_tokens', FinishReason.MAX_TOKENS],
+      ['model_context_window_exceeded', FinishReason.MAX_TOKENS],
+      ['unknown_reason', FinishReason.FINISH_REASON_UNSPECIFIED],
+      [null, FinishReason.FINISH_REASON_UNSPECIFIED],
+    ])(
+      'sets errorCode and omits content on empty non-STOP response (%s)',
+      (stopReason, expectedFinishReason) => {
+        const message = createSampleAnthropicMessage({
+          stop_reason: stopReason as Anthropic.StopReason | null,
+          content: [{type: 'text', text: '\n  ', citations: null}],
+        });
+
+        const response = messageToGenerateContentResponse(message);
+        expect(response.content).toBeUndefined();
+        expect('content' in response).toBe(false);
+        expect(response.finishReason).toBe(expectedFinishReason);
+        expect(response.errorCode).toBe(expectedFinishReason);
+        expect(response.errorMessage).toBe(
+          `Claude stopped with ${expectedFinishReason} (${String(stopReason)}) and no content.`,
+        );
+      },
+    );
+
+    it('keeps thinking parts while setting errorCode on max_tokens with only thinking and empty text', () => {
+      const message = createSampleAnthropicMessage({
+        stop_reason: 'max_tokens',
+        content: [
+          {type: 'thinking', thinking: 'Reason.', signature: 'sig'},
+          {type: 'redacted_thinking', data: 'hidden'},
+          {type: 'text', text: '', citations: null},
+        ],
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.content?.parts).toEqual([
+        {text: 'Reason.', thought: true, thoughtSignature: 'sig'},
+        {thought: true, thoughtSignature: 'hidden'},
+      ]);
+      expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(response.errorCode).toBe(FinishReason.MAX_TOKENS);
+      expect(response.errorMessage).toBe(
+        'Claude stopped with MAX_TOKENS (max_tokens) and no content.',
+      );
+    });
+
+    it('omits content without setting an error on empty end_turn responses', () => {
+      const message = createSampleAnthropicMessage({
+        stop_reason: 'end_turn',
+        content: [],
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.content).toBeUndefined();
+      expect('content' in response).toBe(false);
+      expect(response.finishReason).toBe(FinishReason.STOP);
+      expect(response.errorCode).toBeUndefined();
+      expect(response.errorMessage).toBeUndefined();
+    });
+
+    it('keeps a preceding complete tool_use block when max_tokens truncates trailing text', () => {
+      const message = createSampleAnthropicMessage({
+        stop_reason: 'max_tokens',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_complete',
+            name: 'getWeather',
+            input: {city: 'Paris'},
+            caller: {type: 'direct'},
+          },
+          {
+            type: 'text',
+            text: 'Checking the forecast for',
+            citations: null,
+          },
+        ],
+      });
+
+      const response = messageToGenerateContentResponse(message);
+      expect(response.finishReason).toBe(FinishReason.MAX_TOKENS);
+      expect(response.errorCode).toBeUndefined();
+      expect(response.errorMessage).toBeUndefined();
+      expect(response.content?.parts).toEqual([
+        {
+          functionCall: {
+            id: 'toolu_complete',
+            name: 'getWeather',
+            args: {city: 'Paris'},
+          },
+        },
+        {text: 'Checking the forecast for'},
+      ]);
+    });
+
+    it('omits tool_use blocks and sets SAFETY errorCode on non-streaming refusal responses', () => {
+      const toolOnlyMessage = createSampleAnthropicMessage({
+        stop_reason: 'refusal',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_refused',
+            name: 'writeFile',
+            input: {path: '/tmp/blocked'},
+            caller: {type: 'direct'},
+          },
+        ],
+        usage: {
+          input_tokens: 10,
+          output_tokens: 4,
+          cache_creation_input_tokens: 6,
+          cache_read_input_tokens: 2,
+          cache_creation: null,
+          inference_geo: null,
+          output_tokens_details: null,
+          server_tool_use: null,
+          service_tier: null,
+          speed: null,
+        },
+      });
+
+      const toolOnlyResponse =
+        messageToGenerateContentResponse(toolOnlyMessage);
+      expect(toolOnlyResponse.content).toBeUndefined();
+      expect('content' in toolOnlyResponse).toBe(false);
+      expect(toolOnlyResponse.finishReason).toBe(FinishReason.SAFETY);
+      expect(toolOnlyResponse.errorCode).toBe(FinishReason.SAFETY);
+      expect(toolOnlyResponse.errorMessage).toBe(
+        REFUSED_TOOL_USE_ERROR_MESSAGE,
+      );
+      expect(toolOnlyResponse.cacheCreationTokenCount).toBe(6);
+      expect(toolOnlyResponse.usageMetadata).toEqual({
+        promptTokenCount: 18,
+        candidatesTokenCount: 4,
+        totalTokenCount: 22,
+        cachedContentTokenCount: 2,
+      });
+
+      const textAndToolMessage = createSampleAnthropicMessage({
+        stop_reason: 'refusal',
+        content: [
+          {type: 'text', text: 'Cannot complete that action.', citations: null},
+          {
+            type: 'tool_use',
+            id: 'toolu_refused_with_text',
+            name: 'writeFile',
+            input: {path: '/tmp/blocked'},
+            caller: {type: 'direct'},
+          },
+        ],
+      });
+
+      const textAndToolResponse =
+        messageToGenerateContentResponse(textAndToolMessage);
+      expect(textAndToolResponse.finishReason).toBe(FinishReason.SAFETY);
+      expect(textAndToolResponse.errorCode).toBe(FinishReason.SAFETY);
+      expect(textAndToolResponse.errorMessage).toBe(
+        REFUSED_TOOL_USE_ERROR_MESSAGE,
+      );
+      expect(textAndToolResponse.content?.parts).toEqual([
+        {text: 'Cannot complete that action.'},
+      ]);
+
+      const textOnlyMessage = createSampleAnthropicMessage({
+        stop_reason: 'refusal',
+        content: [
+          {type: 'text', text: 'I cannot assist with that.', citations: null},
+        ],
+      });
+
+      const textOnlyResponse =
+        messageToGenerateContentResponse(textOnlyMessage);
+      expect(textOnlyResponse.finishReason).toBe(FinishReason.SAFETY);
+      expect(textOnlyResponse.errorCode).toBeUndefined();
+      expect(textOnlyResponse.errorMessage).toBeUndefined();
+      expect(textOnlyResponse.content?.parts).toEqual([
+        {text: 'I cannot assist with that.'},
+      ]);
+    });
+  });
+
+  describe('extractThinkingTokenCount', () => {
+    it('clamps thinking tokens by output_tokens and handles nullish values', () => {
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 100,
+          output_tokens_details: {thinking_tokens: 60},
+        }),
+      ).toBe(60);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 20,
+          output_tokens_details: {thinking_tokens: 50},
+        }),
+      ).toBe(20);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 20,
+          output_tokens_details: {thinking_tokens: 0},
+        }),
+      ).toBe(0);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: null,
+          output_tokens_details: {thinking_tokens: 15},
+        }),
+      ).toBe(15);
+      expect(
+        extractThinkingTokenCount({
+          output_tokens: 20,
+          output_tokens_details: null,
+        }),
+      ).toBeUndefined();
+      expect(extractThinkingTokenCount(null)).toBeUndefined();
+    });
+  });
+
+  describe('extractNumericUsageCounts and buildAnthropicUsageMetadata', () => {
+    it('extracts numeric counts and builds disjoint usage metadata', () => {
+      const usage: AnthropicUsageLike = {
+        input_tokens: 10,
+        output_tokens: 100,
+        cache_read_input_tokens: 75,
+        cache_creation_input_tokens: 15,
+        output_tokens_details: {thinking_tokens: 60},
+      };
+
+      expect(extractNumericUsageCounts(usage)).toEqual({
+        uncachedInputTokens: 10,
+        outputTokens: 100,
+        cachedInputTokens: 75,
+        cacheCreationTokens: 15,
+        thinkingTokens: 60,
+      });
+
+      expect(buildAnthropicUsageMetadata(usage)).toEqual({
+        usageMetadata: {
+          promptTokenCount: 100,
+          candidatesTokenCount: 40,
+          totalTokenCount: 110 + 90,
+          cachedContentTokenCount: 75,
+          thoughtsTokenCount: 60,
+        },
+        cacheCreationTokenCount: 15,
+      });
+    });
+
+    it('defaults missing usage counts to zero while omitting optional fields', () => {
+      expect(buildAnthropicUsageMetadata(undefined)).toEqual({
+        usageMetadata: {
+          promptTokenCount: 0,
+          candidatesTokenCount: 0,
+          totalTokenCount: 0,
+        },
+      });
+    });
+  });
+
+  describe('isTruncatingStopReason', () => {
+    it('identifies truncating stop reasons only', () => {
+      expect(isTruncatingStopReason('max_tokens')).toBe(true);
+      expect(isTruncatingStopReason('model_context_window_exceeded')).toBe(
+        true,
+      );
+      expect(isTruncatingStopReason('end_turn')).toBe(false);
+      expect(isTruncatingStopReason('tool_use')).toBe(false);
+      expect(isTruncatingStopReason('refusal')).toBe(false);
+      expect(isTruncatingStopReason(null)).toBe(false);
+      expect(isTruncatingStopReason(undefined)).toBe(false);
+    });
+  });
+
+  describe('parseToolUseArgsJson', () => {
+    it('returns an empty object for empty or whitespace-only JSON', () => {
+      expect(parseToolUseArgsJson('getWeather', '')).toEqual({});
+      expect(parseToolUseArgsJson('getWeather', '  \n\t ')).toEqual({});
+    });
+
+    it('parses a valid JSON object string', () => {
+      expect(
+        parseToolUseArgsJson('getWeather', '{"city": "Paris", "days": 2}'),
+      ).toEqual({city: 'Paris', days: 2});
+    });
+
+    it('throws with SyntaxError cause for malformed JSON', () => {
+      let caught: unknown;
+      try {
+        parseToolUseArgsJson('getWeather', '{"city":');
+      } catch (err: unknown) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const error = caught as Error;
+      expect(error.message).toBe(
+        'Invalid JSON arguments for tool "getWeather".',
+      );
+      expect(error.cause).toBeInstanceOf(SyntaxError);
+    });
+
+    it.each(['[1, 2]', '"hello"', '42', 'null', 'true'])(
+      'throws when parsed JSON value (%s) is not a plain object',
+      (rawJson) => {
+        expect(() => parseToolUseArgsJson('searchDocs', rawJson)).toThrow(
+          'ToolUseBlock input for "searchDocs" must be a JSON object.',
+        );
+      },
+    );
+  });
+
+  describe('buildFinalAnthropicResponse', () => {
+    it('preserves partial flag and visible content on non-STOP turns without setting empty error', () => {
+      const response = buildFinalAnthropicResponse({
+        parts: [{text: 'Partial answer'}],
+        stopReason: 'max_tokens',
+        usage: {input_tokens: 4, output_tokens: 3},
+        modelVersion: 'claude-sonnet-5-5',
+        partial: false,
+      });
+
+      expect(response).toEqual({
+        content: {role: 'model', parts: [{text: 'Partial answer'}]},
+        finishReason: FinishReason.MAX_TOKENS,
+        usageMetadata: {
+          promptTokenCount: 4,
+          candidatesTokenCount: 3,
+          totalTokenCount: 7,
+        },
+        modelVersion: 'claude-sonnet-5-5',
+        partial: false,
+      });
+    });
+
+    it('attaches streamErrorMessage ahead of empty-response errors on non-STOP turns', () => {
+      const responseWithText = buildFinalAnthropicResponse({
+        parts: [{text: 'Partial answer'}],
+        stopReason: 'refusal',
+        usage: {input_tokens: 4, output_tokens: 3},
+        modelVersion: 'claude-sonnet-5-5',
+        streamErrorMessage:
+          'Claude stopped with SAFETY (refusal), so tool calls were not returned.',
+        partial: false,
+      });
+
+      expect(responseWithText.finishReason).toBe(FinishReason.SAFETY);
+      expect(responseWithText.errorCode).toBe(FinishReason.SAFETY);
+      expect(responseWithText.errorMessage).toBe(
+        'Claude stopped with SAFETY (refusal), so tool calls were not returned.',
+      );
+      expect(responseWithText.content?.parts).toEqual([
+        {text: 'Partial answer'},
+      ]);
+
+      const responseWithoutParts = buildFinalAnthropicResponse({
+        parts: [],
+        stopReason: undefined,
+        usage: {input_tokens: 4, output_tokens: 0},
+        modelVersion: 'claude-sonnet-5-5',
+        streamErrorMessage:
+          'The stream ended unexpectedly before completion, so tool calls were not returned.',
+        partial: false,
+      });
+
+      expect(responseWithoutParts.content).toBeUndefined();
+      expect(responseWithoutParts.finishReason).toBe(
+        FinishReason.FINISH_REASON_UNSPECIFIED,
+      );
+      expect(responseWithoutParts.errorCode).toBe(
+        FinishReason.FINISH_REASON_UNSPECIFIED,
+      );
+      expect(responseWithoutParts.errorMessage).toBe(
+        'The stream ended unexpectedly before completion, so tool calls were not returned.',
+      );
+    });
   });
 
   describe('functionDeclarationToToolParam', () => {
@@ -1795,6 +2737,503 @@ describe('Claude conversion helpers', () => {
         }),
       ).toThrow('FunctionDeclaration must have a name.');
     });
+
+    it('omits required when parameters has only optional properties', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            location: {
+              type: Type.STRING,
+              description: 'City and state.',
+            },
+          },
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            location: {
+              type: 'string',
+              description: 'City and state.',
+            },
+          },
+        },
+      });
+      expect('required' in tool.input_schema).toBe(false);
+    });
+
+    it('omits empty top-level required arrays from parameters', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            location: {type: Type.STRING},
+          },
+          required: [],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'getWeather',
+        description: 'Gets weather information for a location.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            location: {type: 'string'},
+          },
+        },
+      });
+      expect('required' in tool.input_schema).toBe(false);
+    });
+
+    it('preserves mixed required and optional parameters on parameters', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'submitOrder',
+        description: 'Submits a product order.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            productId: {type: Type.STRING, description: 'The product ID'},
+            quantity: {type: Type.INTEGER, description: 'The order quantity'},
+            notes: {type: Type.STRING, description: 'Optional order notes'},
+          },
+          required: ['productId', 'quantity'],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'submitOrder',
+        description: 'Submits a product order.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            productId: {type: 'string', description: 'The product ID'},
+            quantity: {type: 'integer', description: 'The order quantity'},
+            notes: {type: 'string', description: 'Optional order notes'},
+          },
+          required: ['productId', 'quantity'],
+        },
+      });
+    });
+
+    it('preserves required arrays inside nested array items', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'createPlaylist',
+        description: 'Creates a playlist from a list of songs.',
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            playlistName: {
+              type: Type.STRING,
+              description: 'The name for the new playlist',
+            },
+            songs: {
+              type: Type.ARRAY,
+              description: 'Songs to add to the playlist',
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: {type: Type.STRING},
+                  artist: {type: Type.STRING},
+                },
+                required: ['title', 'artist'],
+              },
+            },
+          },
+          required: ['playlistName', 'songs'],
+        },
+      });
+
+      expect(tool).toEqual({
+        name: 'createPlaylist',
+        description: 'Creates a playlist from a list of songs.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            playlistName: {
+              type: 'string',
+              description: 'The name for the new playlist',
+            },
+            songs: {
+              type: 'array',
+              description: 'Songs to add to the playlist',
+              items: {
+                type: 'object',
+                properties: {
+                  title: {type: 'string'},
+                  artist: {type: 'string'},
+                },
+                required: ['title', 'artist'],
+              },
+            },
+          },
+          required: ['playlistName', 'songs'],
+        },
+      });
+    });
+
+    it('recursively lowercases type values in parametersJsonSchema across JSON Schema keywords without mutating input or literals', () => {
+      const rawJsonSchema = {
+        type: 'OBJECT',
+        $defs: {
+          tag: {type: 'STRING'},
+        },
+        definitions: {
+          score: {type: ['NUMBER', 'NULL']},
+        },
+        properties: {
+          type: {
+            type: 'STRING',
+            enum: ['PRIMARY', 'SECONDARY'],
+            const: 'PRIMARY',
+            default: {type: 'PRESERVE_DEFAULT'},
+          },
+          tupleField: {
+            type: 'ARRAY',
+            prefixItems: [{type: 'STRING'}, {type: 'INTEGER'}],
+            additionalItems: {type: 'BOOLEAN'},
+            contains: {type: 'NUMBER'},
+            unevaluatedItems: {type: 'STRING'},
+          },
+          composed: {
+            allOf: [{type: 'OBJECT'}],
+            anyOf: [{type: 'STRING'}, {type: 'NULL'}],
+            oneOf: [{type: 'INTEGER'}],
+            not: {type: 'BOOLEAN'},
+          },
+          conditional: {
+            if: {properties: {kind: {type: 'STRING'}}},
+            then: {properties: {value: {type: 'NUMBER'}}},
+            else: {properties: {value: {type: 'STRING'}}},
+          },
+          mapped: {
+            type: 'OBJECT',
+            patternProperties: {'^x-': {type: 'STRING'}},
+            propertyNames: {type: 'STRING'},
+            additionalProperties: {type: 'INTEGER'},
+            unevaluatedProperties: {type: 'BOOLEAN'},
+            dependencies: {
+              extra: {properties: {detail: {type: 'STRING'}}},
+              legacy: ['other'],
+            },
+            dependentSchemas: {
+              mode: {properties: {flag: {type: 'BOOLEAN'}}},
+            },
+          },
+        },
+      };
+      const snapshot = structuredClone(rawJsonSchema);
+
+      const tool = functionDeclarationToToolParam({
+        name: 'complexJsonSchemaTool',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(rawJsonSchema).toEqual(snapshot);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        $defs: {
+          tag: {type: 'string'},
+        },
+        definitions: {
+          score: {type: ['number', 'null']},
+        },
+        properties: {
+          type: {
+            type: 'string',
+            enum: ['PRIMARY', 'SECONDARY'],
+            const: 'PRIMARY',
+            default: {type: 'PRESERVE_DEFAULT'},
+          },
+          tupleField: {
+            type: 'array',
+            prefixItems: [{type: 'string'}, {type: 'integer'}],
+            additionalItems: {type: 'boolean'},
+            contains: {type: 'number'},
+            unevaluatedItems: {type: 'string'},
+          },
+          composed: {
+            allOf: [{type: 'object'}],
+            anyOf: [{type: 'string'}, {type: 'null'}],
+            oneOf: [{type: 'integer'}],
+            not: {type: 'boolean'},
+          },
+          conditional: {
+            if: {properties: {kind: {type: 'string'}}},
+            then: {properties: {value: {type: 'number'}}},
+            else: {properties: {value: {type: 'string'}}},
+          },
+          mapped: {
+            type: 'object',
+            patternProperties: {'^x-': {type: 'string'}},
+            propertyNames: {type: 'string'},
+            additionalProperties: {type: 'integer'},
+            unevaluatedProperties: {type: 'boolean'},
+            dependencies: {
+              extra: {properties: {detail: {type: 'string'}}},
+              legacy: ['other'],
+            },
+            dependentSchemas: {
+              mode: {properties: {flag: {type: 'boolean'}}},
+            },
+          },
+        },
+      });
+    });
+
+    it('lowercases nested additionalProperties on parameters without mutating caller input', () => {
+      const parameters: Schema & {additionalProperties: {type: Type}} = {
+        type: Type.OBJECT,
+        properties: {
+          label: {type: Type.STRING},
+        },
+        additionalProperties: {type: Type.STRING},
+      };
+      const snapshot = structuredClone(parameters);
+
+      const tool = functionDeclarationToToolParam({
+        name: 'updateMetadata',
+        parameters,
+      });
+
+      expect(parameters).toEqual(snapshot);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          label: {type: 'string'},
+        },
+        additionalProperties: {type: 'string'},
+      });
+    });
+
+    it('handles cyclic parametersJsonSchema graphs without infinite recursion', () => {
+      const cyclicProperties: Record<string, unknown> = {};
+      const cyclicSchema: Record<string, unknown> = {
+        type: 'OBJECT',
+        properties: cyclicProperties,
+      };
+      cyclicProperties['child'] = cyclicSchema;
+
+      const tool = functionDeclarationToToolParam({
+        name: 'traverseTree',
+        parametersJsonSchema: cyclicSchema,
+      });
+
+      expect(cyclicSchema['type']).toBe('OBJECT');
+      expect(tool.input_schema['type']).toBe('object');
+      const properties = tool.input_schema['properties'];
+      const childNode =
+        typeof properties === 'object' && properties !== null
+          ? Reflect.get(properties, 'child')
+          : undefined;
+      expect(childNode).toEqual(
+        expect.objectContaining({
+          type: 'object',
+          properties,
+        }),
+      );
+    });
+
+    it('defaults properties to an empty object when parametersJsonSchema is empty', () => {
+      const tool = functionDeclarationToToolParam({
+        name: 'pingServer',
+        description: 'Pings the server.',
+        parametersJsonSchema: {},
+      });
+
+      expect(tool).toEqual({
+        name: 'pingServer',
+        description: 'Pings the server.',
+        input_schema: {
+          type: 'object',
+          properties: {},
+        },
+      });
+    });
+
+    it('clones parametersJsonSchema containing non-clonable functions or symbols without throwing', () => {
+      const marker = Symbol('schemaMarker');
+      const rawJsonSchema: Record<string, unknown> = {
+        type: 'OBJECT',
+        properties: {
+          query: {
+            type: 'STRING',
+            validate: () => true,
+            marker,
+          },
+        },
+        required: ['query'],
+      };
+
+      const tool = functionDeclarationToToolParam({
+        name: 'searchItems',
+        description: 'Searches items.',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(rawJsonSchema['type']).toBe('OBJECT');
+      expect(tool).toEqual({
+        name: 'searchItems',
+        description: 'Searches items.',
+        input_schema: {
+          type: 'object',
+          properties: {
+            query: {type: 'string'},
+          },
+          required: ['query'],
+        },
+      });
+    });
+
+    it('clones parameters with non-clonable functions or symbols in pass-through subschemas without throwing', () => {
+      const validator = () => true;
+      const parameters: Schema & {
+        additionalProperties: {type: Type; validate: () => boolean};
+      } = {
+        type: Type.OBJECT,
+        properties: {
+          label: {type: Type.STRING},
+        },
+        additionalProperties: {
+          type: Type.STRING,
+          validate: validator,
+        },
+      };
+
+      const tool = functionDeclarationToToolParam({
+        name: 'updateTags',
+        parameters,
+      });
+
+      expect(parameters.additionalProperties.type).toBe(Type.STRING);
+      expect(parameters.additionalProperties.validate).toBe(validator);
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          label: {type: 'string'},
+        },
+        additionalProperties: {type: 'string'},
+      });
+    });
+
+    it('preserves a __proto__ schema property alongside a symbol and function without mutating prototypes', () => {
+      const marker = Symbol('schemaMarker');
+      const properties: Record<string, unknown> = JSON.parse(
+        '{"__proto__":{"type":"STRING","extra":{"polluted":true}},"query":{"type":"STRING"}}',
+      );
+      properties['query'] = {
+        type: 'STRING',
+        validate: () => true,
+        marker,
+      };
+      const rawJsonSchema: Record<string, unknown> = JSON.parse(
+        '{"__proto__":{"polluted":true},"type":"OBJECT"}',
+      );
+      rawJsonSchema['properties'] = properties;
+      rawJsonSchema['required'] = ['query'];
+
+      const tool = functionDeclarationToToolParam({
+        name: 'searchProtoItems',
+        description: 'Searches items including prototype-named properties.',
+        parametersJsonSchema: rawJsonSchema,
+      });
+
+      expect(Object.getPrototypeOf(tool.input_schema)).toBe(Object.prototype);
+      expect(Object.hasOwn(tool.input_schema, '__proto__')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(tool.input_schema, '__proto__'),
+      ).toEqual({
+        value: {polluted: true},
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect('polluted' in tool.input_schema).toBe(false);
+
+      const outputProperties = tool.input_schema.properties;
+      if (typeof outputProperties !== 'object' || outputProperties === null) {
+        throw new Error('Expected input_schema.properties to be an object');
+      }
+      expect(Object.getPrototypeOf(outputProperties)).toBe(Object.prototype);
+      expect(Object.hasOwn(outputProperties, '__proto__')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(outputProperties, '__proto__'),
+      ).toEqual({
+        value: {
+          type: 'string',
+          extra: {polluted: true},
+        },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect('polluted' in outputProperties).toBe(false);
+      expect(Reflect.get(outputProperties, 'query')).toEqual({type: 'string'});
+      expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    });
+
+    it('ignores inherited prototype schema keywords when lowercasing schema types', () => {
+      const leakedDefs = {entry: {type: 'STRING'}};
+      const leakedItems = {type: 'STRING'};
+      const leakedAllOf = [{type: 'STRING'}];
+
+      Object.defineProperty(Object.prototype, 'type', {
+        value: 'ARRAY',
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(Object.prototype, '$defs', {
+        value: leakedDefs,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(Object.prototype, 'items', {
+        value: leakedItems,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(Object.prototype, 'allOf', {
+        value: leakedAllOf,
+        configurable: true,
+        writable: true,
+      });
+
+      let tool: Anthropic.Tool;
+      try {
+        tool = functionDeclarationToToolParam({
+          name: 'plainTool',
+          parametersJsonSchema: {
+            properties: {
+              nested: {description: 'A plain field without type or children.'},
+            },
+          },
+        });
+      } finally {
+        Reflect.deleteProperty(Object.prototype, 'type');
+        Reflect.deleteProperty(Object.prototype, '$defs');
+        Reflect.deleteProperty(Object.prototype, 'items');
+        Reflect.deleteProperty(Object.prototype, 'allOf');
+      }
+
+      expect(tool.input_schema).toEqual({
+        type: 'object',
+        properties: {
+          nested: {description: 'A plain field without type or children.'},
+        },
+      });
+      expect(leakedDefs).toEqual({entry: {type: 'STRING'}});
+      expect(leakedItems).toEqual({type: 'STRING'});
+      expect(leakedAllOf).toEqual([{type: 'STRING'}]);
+    });
   });
 
   describe('createAnthropicClient', () => {
@@ -1890,6 +3329,7 @@ describe('Claude conversion helpers', () => {
       mockAnthropicSdkState.shouldFailImport = false;
       mockAnthropicSdkState.ctorError = undefined;
       mockAnthropicSdkState.credentials = undefined;
+      mockAnthropicSdkState.authStateFactory = undefined;
       vi.stubEnv('ANTHROPIC_API_KEY', '');
       vi.stubEnv('ANTHROPIC_AUTH_TOKEN', '');
     });
@@ -1929,6 +3369,38 @@ describe('Claude conversion helpers', () => {
       expect(mockAnthropicCtor).toHaveBeenCalledTimes(1);
     });
 
+    it('awaits async _authState.resolution before checking credentials', async () => {
+      const provider = vi.fn();
+      mockAnthropicSdkState.authStateFactory = (client) => ({
+        resolution: Promise.resolve().then(() => {
+          client.credentials = provider;
+        }),
+        error: null,
+      });
+
+      const client = await createDirectAnthropicClient();
+
+      expect(client.credentials).toBe(provider);
+    });
+
+    it('surfaces async _authState.error instead of masking it', async () => {
+      const profileError = new Error(
+        'ANTHROPIC_PROFILE names the profile "missing", but it does not exist.',
+      );
+      mockAnthropicSdkState.authStateFactory = () => {
+        const authState: {
+          resolution?: Promise<unknown> | null;
+          error?: unknown;
+        } = {error: null};
+        authState.resolution = Promise.resolve().then(() => {
+          authState.error = profileError;
+        });
+        return authState;
+      };
+
+      await expect(createDirectAnthropicClient()).rejects.toBe(profileError);
+    });
+
     it('throws a credential error naming ANTHROPIC_API_KEY and Claude when no credential is resolved', async () => {
       await expect(createDirectAnthropicClient()).rejects.toThrow(
         'No Anthropic credential was found for AnthropicLlm. ' +
@@ -1936,19 +3408,44 @@ describe('Claude conversion helpers', () => {
           'or use Claude to call Claude models on Vertex AI.',
       );
       expect(mockAnthropicCtor).toHaveBeenCalledTimes(1);
-    });
 
-    it('throws a credential error that preserves cause when the Anthropic constructor throws', async () => {
-      const sdkError = new Error('SDK credential resolution failed');
-      mockAnthropicSdkState.ctorError = sdkError;
+      mockAnthropicSdkState.authStateFactory = () => ({
+        resolution: Promise.resolve(),
+        error: null,
+      });
 
-      await expect(createDirectAnthropicClient()).rejects.toMatchObject({
-        message:
-          'No Anthropic credential was found for AnthropicLlm. ' +
+      await expect(createDirectAnthropicClient()).rejects.toThrow(
+        'No Anthropic credential was found for AnthropicLlm. ' +
           'Set ANTHROPIC_API_KEY (for example, `export ANTHROPIC_API_KEY=<your-key>`), ' +
           'or use Claude to call Claude models on Vertex AI.',
-        cause: sdkError,
-      });
+      );
+    });
+
+    it('rethrows Anthropic constructor errors directly without masking them', async () => {
+      const browserError = new Error(
+        "It looks like you're running in a browser-like environment.\n\n" +
+          'This is disabled by default, as it risks exposing your secret API credentials to attackers.\n' +
+          'If you understand the risks and have appropriate mitigations in place,\n' +
+          'you can set the `dangerouslyAllowBrowser` option to `true`, e.g.,\n\n' +
+          'new Anthropic({ apiKey, dangerouslyAllowBrowser: true });\n',
+      );
+      mockAnthropicSdkState.ctorError = browserError;
+
+      await expect(createDirectAnthropicClient()).rejects.toBe(browserError);
+
+      const conflictingOptionsError = new TypeError(
+        'Pass at most one of apiKey, authToken, credentials, or none',
+      );
+      mockAnthropicSdkState.ctorError = conflictingOptionsError;
+
+      await expect(createDirectAnthropicClient()).rejects.toBe(
+        conflictingOptionsError,
+      );
+
+      const genericError = new Error('Unexpected constructor failure');
+      mockAnthropicSdkState.ctorError = genericError;
+
+      await expect(createDirectAnthropicClient()).rejects.toBe(genericError);
     });
 
     it('throws an installation error that keeps the cause when the Anthropic export is missing', async () => {
@@ -1960,6 +3457,445 @@ describe('Claude conversion helpers', () => {
           'Install it with: npm install @anthropic-ai/sdk',
         cause: expect.any(Error),
       });
+    });
+  });
+
+  describe('createDirectAnthropicClient with real @anthropic-ai/sdk', () => {
+    let tempConfigDir: string;
+
+    beforeEach(() => {
+      tempConfigDir = mkdtempSync(join(tmpdir(), 'adk-anthropic-test-'));
+      vi.stubEnv('ANTHROPIC_API_KEY', '');
+      vi.stubEnv('ANTHROPIC_AUTH_TOKEN', '');
+      vi.stubEnv('ANTHROPIC_PROFILE', '');
+      vi.stubEnv('ANTHROPIC_CONFIG_DIR', tempConfigDir);
+      vi.stubEnv('ANTHROPIC_FEDERATION_RULE_ID', '');
+      vi.stubEnv('ANTHROPIC_ORGANIZATION_ID', '');
+      vi.resetModules();
+      vi.doMock('@anthropic-ai/sdk', async () =>
+        vi.importActual('@anthropic-ai/sdk'),
+      );
+    });
+
+    afterEach(() => {
+      vi.doUnmock('@anthropic-ai/sdk');
+      vi.resetModules();
+      vi.unstubAllEnvs();
+      rmSync(tempConfigDir, {recursive: true, force: true});
+    });
+
+    it('resolves credentials asynchronously when ANTHROPIC_PROFILE points to a valid profile', async () => {
+      const configsDir = join(tempConfigDir, 'configs');
+      mkdirSync(configsDir, {recursive: true});
+      writeFileSync(
+        join(configsDir, 'test-profile.json'),
+        JSON.stringify({
+          authentication: {
+            type: 'user_oauth',
+          },
+        }),
+      );
+      vi.stubEnv('ANTHROPIC_PROFILE', 'test-profile');
+
+      const utils = await import('../../src/models/anthropic_utils.js');
+      const client = await utils.createDirectAnthropicClient();
+
+      expect(client.apiKey).toBeNull();
+      expect(client.authToken).toBeNull();
+      expect(typeof client.credentials).toBe('function');
+    });
+
+    it('surfaces the SDK profile error when ANTHROPIC_PROFILE does not exist', async () => {
+      vi.stubEnv('ANTHROPIC_PROFILE', 'missing-profile');
+
+      const utils = await import('../../src/models/anthropic_utils.js');
+
+      await expect(utils.createDirectAnthropicClient()).rejects.toThrow(
+        'ANTHROPIC_PROFILE names the profile "missing-profile"',
+      );
+    });
+
+    it('throws the missing credential error when no env var or profile is configured', async () => {
+      const utils = await import('../../src/models/anthropic_utils.js');
+
+      await expect(utils.createDirectAnthropicClient()).rejects.toThrow(
+        'No Anthropic credential was found for AnthropicLlm.',
+      );
+    });
+  });
+
+  describe('toCacheControl', () => {
+    it.each([300, 1800, 3599])(
+      'omits ttl for ttlSeconds=%i so Claude uses its default 5-minute cache',
+      (ttlSeconds) => {
+        const result = toCacheControl({ttlSeconds});
+
+        expect(result).toEqual({type: 'ephemeral'});
+        expect('ttl' in result).toBe(false);
+      },
+    );
+
+    it('omits ttl when using default ContextCacheConfig', () => {
+      const result = toCacheControl({});
+
+      expect(result).toEqual({type: 'ephemeral'});
+      expect('ttl' in result).toBe(false);
+    });
+
+    it.each([3600, 7200, 86400])(
+      'sets 1h ttl when ttlSeconds=%i is at least one hour',
+      (ttlSeconds) => {
+        expect(toCacheControl({ttlSeconds})).toEqual({
+          type: 'ephemeral',
+          ttl: '1h',
+        });
+      },
+    );
+  });
+
+  describe('applyCacheBreakpoints', () => {
+    const sampleTools: Anthropic.Tool[] = [
+      {
+        name: 'firstTool',
+        description: 'First tool.',
+        input_schema: {type: 'object', properties: {}},
+      },
+      {
+        name: 'secondTool',
+        description: 'Second tool.',
+        input_schema: {type: 'object', properties: {}},
+      },
+    ];
+
+    it('marks the last tool, converts system to a cached block, and marks the last cacheable message block', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'First question'}]},
+        {role: 'assistant', content: [{type: 'text', text: 'First answer'}]},
+        {role: 'user', content: [{type: 'text', text: 'Follow-up'}]},
+      ];
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {ttlSeconds: 1800},
+        system: 'You are a helpful assistant.',
+        messages,
+        tools: sampleTools,
+      });
+
+      expect(result.system).toEqual([
+        {
+          type: 'text',
+          text: 'You are a helpful assistant.',
+          cache_control: {type: 'ephemeral'},
+        },
+      ]);
+      expect(result.tools).toEqual([
+        sampleTools[0],
+        {...sampleTools[1], cache_control: {type: 'ephemeral'}},
+      ]);
+      expect(result.messages).toEqual([
+        messages[0],
+        messages[1],
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Follow-up',
+              cache_control: {type: 'ephemeral'},
+            },
+          ],
+        },
+      ]);
+    });
+
+    it('attaches 1h cache_control across all three tiers when ttlSeconds is at least 3600', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Hello'}]},
+      ];
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {ttlSeconds: 3600},
+        system: 'System prompt.',
+        messages,
+        tools: [sampleTools[0]],
+      });
+
+      const expected = {type: 'ephemeral', ttl: '1h'};
+      expect(result.system).toEqual([
+        {type: 'text', text: 'System prompt.', cache_control: expected},
+      ]);
+      expect(result.tools?.[0]?.cache_control).toEqual(expected);
+      expect(result.messages[0]).toEqual({
+        role: 'user',
+        content: [{type: 'text', text: 'Hello', cache_control: expected}],
+      });
+    });
+
+    it.each([undefined, ''])(
+      'normalizes system=%j to undefined while still marking tools and messages',
+      (system) => {
+        const messages: Anthropic.MessageParam[] = [
+          {role: 'user', content: [{type: 'text', text: 'Hello'}]},
+        ];
+
+        const result = applyCacheBreakpoints({
+          cacheConfig: {},
+          system,
+          messages,
+          tools: sampleTools,
+        });
+
+        expect(result.system).toBeUndefined();
+        expect(result.tools?.[1]?.cache_control).toEqual({type: 'ephemeral'});
+        expect(result.messages[0]).toEqual({
+          role: 'user',
+          content: [
+            {type: 'text', text: 'Hello', cache_control: {type: 'ephemeral'}},
+          ],
+        });
+      },
+    );
+
+    it('preserves undefined or empty tools while marking system and messages', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Hello'}]},
+      ];
+
+      const withoutTools = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages,
+        tools: undefined,
+      });
+      expect(withoutTools.tools).toBeUndefined();
+      expect(withoutTools.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+
+      const withEmptyTools = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages,
+        tools: [],
+      });
+      expect(withEmptyTools.tools).toEqual([]);
+      expect(withEmptyTools.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+    });
+
+    it('handles empty messages, reasoning-only messages, and string-content messages without throwing', () => {
+      const emptyResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages: [],
+        tools: sampleTools,
+      });
+      expect(emptyResult.messages).toEqual([]);
+      expect(emptyResult.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+      expect(emptyResult.tools?.[1]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+
+      const reasoningOnlyMessages: Anthropic.MessageParam[] = [
+        {
+          role: 'assistant',
+          content: [
+            {type: 'thinking', thinking: 'Reasoning...', signature: 'sig-1'},
+            {type: 'redacted_thinking', data: 'opaque-1'},
+          ],
+        },
+        {role: 'user', content: 'plain string content'},
+        {role: 'system', content: []},
+      ];
+      const noCacheableResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        system: 'System prompt.',
+        messages: reasoningOnlyMessages,
+        tools: sampleTools,
+      });
+      expect(noCacheableResult.messages).toEqual(reasoningOnlyMessages);
+      expect(noCacheableResult.system?.[0]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+      expect(noCacheableResult.tools?.[1]?.cache_control).toEqual({
+        type: 'ephemeral',
+      });
+    });
+
+    it('skips thinking and redacted_thinking blocks within and across turns', () => {
+      const withinTurn: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Question'}]},
+        {
+          role: 'assistant',
+          content: [
+            {type: 'text', text: 'Answer'},
+            {type: 'thinking', thinking: 'Reasoning', signature: 'sig-1'},
+            {type: 'redacted_thinking', data: 'opaque-1'},
+          ],
+        },
+      ];
+      const withinResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        messages: withinTurn,
+      });
+      expect(withinResult.messages[1]).toEqual({
+        role: 'assistant',
+        content: [
+          {type: 'text', text: 'Answer', cache_control: {type: 'ephemeral'}},
+          {type: 'thinking', thinking: 'Reasoning', signature: 'sig-1'},
+          {type: 'redacted_thinking', data: 'opaque-1'},
+        ],
+      });
+
+      const acrossTurns: Anthropic.MessageParam[] = [
+        {role: 'user', content: [{type: 'text', text: 'Question'}]},
+        {
+          role: 'assistant',
+          content: [
+            {type: 'thinking', thinking: 'Only thinking', signature: 'sig-2'},
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [{type: 'redacted_thinking', data: 'opaque-2'}],
+        },
+        {role: 'user', content: 'string-only turn'},
+      ];
+      const acrossResult = applyCacheBreakpoints({
+        cacheConfig: {},
+        messages: acrossTurns,
+      });
+      expect(acrossResult.messages[0]).toEqual({
+        role: 'user',
+        content: [
+          {type: 'text', text: 'Question', cache_control: {type: 'ephemeral'}},
+        ],
+      });
+      expect(acrossResult.messages[1]).toEqual(acrossTurns[1]);
+      expect(acrossResult.messages[2]).toEqual(acrossTurns[2]);
+      expect(acrossResult.messages[3]).toEqual(acrossTurns[3]);
+    });
+
+    it('marks the last block of a system-role message with array content', () => {
+      const messages: Anthropic.MessageParam[] = [
+        {
+          role: 'system',
+          content: [
+            {type: 'text', text: 'First system note'},
+            {type: 'text', text: 'Second system note'},
+          ],
+        },
+      ];
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {},
+        messages,
+      });
+
+      expect(result.messages).toEqual([
+        {
+          role: 'system',
+          content: [
+            {type: 'text', text: 'First system note'},
+            {
+              type: 'text',
+              text: 'Second system note',
+              cache_control: {type: 'ephemeral'},
+            },
+          ],
+        },
+      ]);
+    });
+
+    it.each<{label: string; block: Anthropic.ContentBlockParam}>([
+      {label: 'text', block: {type: 'text', text: 'Hello'}},
+      {
+        label: 'tool_use',
+        block: {
+          type: 'tool_use',
+          id: 'toolu-1',
+          name: 'getWeather',
+          input: {city: 'Paris'},
+        },
+      },
+      {
+        label: 'tool_result',
+        block: {
+          type: 'tool_result',
+          tool_use_id: 'toolu-1',
+          content: 'Sunny',
+        },
+      },
+      {
+        label: 'image',
+        block: {
+          type: 'image',
+          source: {type: 'base64', media_type: 'image/png', data: 'aGVsbG8='},
+        },
+      },
+      {
+        label: 'document',
+        block: {
+          type: 'document',
+          source: {
+            type: 'base64',
+            media_type: 'application/pdf',
+            data: 'JVBERi0=',
+          },
+        },
+      },
+    ])(
+      'marks $label content blocks via the uncacheable denylist',
+      ({block}) => {
+        const result = applyCacheBreakpoints({
+          cacheConfig: {},
+          messages: [{role: 'user', content: [block]}],
+        });
+
+        expect(result.messages[0]).toEqual({
+          role: 'user',
+          content: [{...block, cache_control: {type: 'ephemeral'}}],
+        });
+      },
+    );
+
+    it('does not mutate caller-owned tools, messages, or content blocks', () => {
+      const tools: Anthropic.Tool[] = [
+        {
+          name: 'getWeather',
+          description: 'Weather lookup.',
+          input_schema: {type: 'object', properties: {}},
+        },
+      ];
+      const textBlock: Anthropic.TextBlockParam = {type: 'text', text: 'Hi'};
+      const contentBlocks: Anthropic.ContentBlockParam[] = [textBlock];
+      const message: Anthropic.MessageParam = {
+        role: 'user',
+        content: contentBlocks,
+      };
+      const messages: Anthropic.MessageParam[] = [message];
+      const toolsSnapshot = structuredClone(tools);
+      const messagesSnapshot = structuredClone(messages);
+
+      const result = applyCacheBreakpoints({
+        cacheConfig: {ttlSeconds: 3600},
+        system: 'Be concise.',
+        messages,
+        tools,
+      });
+
+      expect(tools).toEqual(toolsSnapshot);
+      expect(messages).toEqual(messagesSnapshot);
+      expect('cache_control' in tools[0]).toBe(false);
+      expect('cache_control' in textBlock).toBe(false);
+      expect(result.tools).not.toBe(tools);
+      expect(result.tools?.[0]).not.toBe(tools[0]);
+      expect(result.messages).not.toBe(messages);
+      expect(result.messages[0]).not.toBe(message);
+      expect(result.messages[0].content).not.toBe(contentBlocks);
     });
   });
 

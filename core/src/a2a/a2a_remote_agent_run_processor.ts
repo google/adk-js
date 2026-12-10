@@ -14,6 +14,8 @@ import {
 } from '@google/genai';
 import {InvocationContext, requireAgent} from '../agents/invocation_context.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
+import {createEventActions} from '../events/event_actions.js';
+import {defineStateProperty} from '../sessions/internal_state.js';
 import {
   A2AEvent,
   a2aEventToJson,
@@ -38,6 +40,7 @@ interface ArtifactAggregation {
   grounding?: GroundingMetadata;
   customMeta?: Record<string, unknown>;
   usage?: GenerateContentResponseUsageMetadata;
+  escalate?: boolean;
 }
 
 /**
@@ -88,6 +91,32 @@ export class A2ARemoteAgentRunProcessor {
 
     const artifactId = a2aEvent.artifact?.artifactId ?? '';
 
+    // An update without parts or citations never starts an aggregation and is
+    // never emitted as a partial event, so a peer chunk whose parts are all
+    // empty or filtered out adds no empty event to the session.
+    if (!adkEvent.content?.parts?.length && !adkEvent.citationMetadata) {
+      if (!a2aEvent.append) {
+        this.removeAggregation(artifactId);
+      }
+      if (!a2aEvent.lastChunk) {
+        return [];
+      }
+      const buffered = this.aggregations.get(artifactId);
+      if (buffered) {
+        this.updateAggregation(buffered, adkEvent);
+        this.removeAggregation(artifactId);
+        return [this.buildNonPartialAggregation(context, buffered)];
+      }
+      // No aggregate can carry the closing chunk. Its remaining metadata
+      // describes content that is absent, but `escalate` drives the caller's
+      // control flow and must still reach it.
+      if (adkEvent.actions?.escalate) {
+        adkEvent.partial = false;
+        return [adkEvent];
+      }
+      return [];
+    }
+
     if (!a2aEvent.append) {
       this.removeAggregation(artifactId);
       if (a2aEvent.lastChunk) {
@@ -123,7 +152,10 @@ export class A2ARemoteAgentRunProcessor {
     return [adkEvent, this.buildNonPartialAggregation(context, aggregation)];
   }
 
-  private removeAggregation(artifactId: string) {
+  /**
+   * Removes any buffered partial aggregation for `artifactId`.
+   */
+  removeAggregation(artifactId: string): void {
     this.aggregations.delete(artifactId);
     this.aggregationOrder = this.aggregationOrder.filter(
       (id) => id !== artifactId,
@@ -156,10 +188,11 @@ export class A2ARemoteAgentRunProcessor {
     }
 
     if (event.customMetadata) {
-      if (!agg.customMeta) {
-        agg.customMeta = {};
+      const customMeta: Record<string, unknown> = agg.customMeta ?? {};
+      agg.customMeta = customMeta;
+      for (const [key, value] of Object.entries(event.customMetadata)) {
+        defineStateProperty(customMeta, key, value);
       }
-      Object.assign(agg.customMeta, event.customMetadata);
     }
 
     if (event.groundingMetadata) {
@@ -168,6 +201,10 @@ export class A2ARemoteAgentRunProcessor {
 
     if (event.usageMetadata) {
       agg.usage = event.usageMetadata;
+    }
+
+    if (event.actions?.escalate) {
+      agg.escalate = true;
     }
   }
 
@@ -182,6 +219,7 @@ export class A2ARemoteAgentRunProcessor {
       invocationId: context.invocationId,
       content:
         agg.parts.length > 0 ? createModelContent([...agg.parts]) : undefined,
+      actions: agg.escalate ? createEventActions({escalate: true}) : undefined,
       customMetadata: agg.customMeta,
       groundingMetadata: agg.grounding,
       citationMetadata: agg.citations,
@@ -232,7 +270,11 @@ export class A2ARemoteAgentRunProcessor {
     for (const [k, v] of Object.entries(toAdd)) {
       if (v === undefined || v === null) continue;
       // Use prefixed keys to avoid collisions
-      event.customMetadata[`${A2A_METADATA_KEY_PREFIX}${k}`] = v;
+      defineStateProperty(
+        event.customMetadata,
+        `${A2A_METADATA_KEY_PREFIX}${k}`,
+        v,
+      );
     }
   }
 }

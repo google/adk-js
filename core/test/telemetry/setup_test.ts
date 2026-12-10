@@ -90,6 +90,18 @@ describe('maybeSetOtelProviders', () => {
         'should set up logs provider when OTEL_EXPORTER_OTLP_LOGS_ENDPOINT is set',
     },
     {
+      envVars: {
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: 'some-endpoint',
+        OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: 'some-endpoint',
+        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: 'some-endpoint',
+      },
+      shouldSetupTrace: true,
+      shouldSetupMetrics: true,
+      shouldSetupLogs: true,
+      description:
+        'should set up all providers when trace, metrics, and logs endpoints are set',
+    },
+    {
       envVars: {OTEL_EXPORTER_OTLP_ENDPOINT: 'some-endpoint'},
       shouldSetupTrace: true,
       shouldSetupMetrics: true,

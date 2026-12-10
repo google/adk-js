@@ -6,8 +6,10 @@
 
 import {Part, Role, Task, TaskState} from '@a2a-js/sdk';
 import {
+  type A2APartToGenAIPartConverter,
   Event as AdkEvent,
   ExecutorContext,
+  type GenAIPartToA2APartConverter,
   createEvent,
   createEventActions,
 } from '@google/adk';
@@ -303,6 +305,48 @@ describe('event_processor_utils', () => {
 
       expect(result.status?.state).toBe(TaskState.TASK_STATE_FAILED);
     });
+
+    it('forwards options.partConverter when building paused status update parts', () => {
+      const partConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        content: {
+          $case: 'data',
+          value: {
+            id: part.functionCall?.id,
+            name: part.functionCall?.name,
+            custom: true,
+          },
+        },
+        filename: '',
+        mediaType: '',
+        metadata: {adk_type: 'function_call'},
+      }));
+      const events: AdkEvent[] = [
+        createEvent({
+          longRunningToolIds: ['call-1'],
+          content: {
+            parts: [{functionCall: {id: 'call-1', name: 'askUser', args: {}}}],
+          },
+        }),
+      ];
+
+      const result = getFinalTaskStatusUpdate(events, mockContext, {
+        partConverter,
+      });
+
+      expect(partConverter).toHaveBeenCalledTimes(1);
+      expect(result.status?.state).toBe(TaskState.TASK_STATE_INPUT_REQUIRED);
+      expect(result.status?.message?.parts).toEqual([
+        {
+          content: {
+            $case: 'data',
+            value: {id: 'call-1', name: 'askUser', custom: true},
+          },
+          filename: '',
+          mediaType: '',
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
+    });
   });
 
   describe('getUnansweredRequestEvent', () => {
@@ -571,6 +615,82 @@ describe('event_processor_utils', () => {
           contentless,
         ]),
       ).toBeUndefined();
+    });
+
+    it('forwards a2aPartConverter and genAIPartConverter when validating unanswered requests', () => {
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>(() => ({
+        functionCall: {id: 'custom-call', name: 'askUser', args: {}},
+      }));
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        content: {
+          $case: 'data',
+          value: {id: part.functionCall?.id, customOutgoing: true},
+        },
+        filename: '',
+        mediaType: '',
+        metadata: {adk_type: 'function_call'},
+      }));
+      const task: Task = {
+        id: 'task-1',
+        contextId: 'ctx-1',
+        artifacts: [],
+        history: [],
+        metadata: undefined,
+        status: {
+          state: TaskState.TASK_STATE_INPUT_REQUIRED,
+          message: {
+            messageId: 'msg-1',
+            role: Role.ROLE_AGENT,
+            parts: [
+              {
+                content: {$case: 'text', value: 'custom-encoded-request'},
+                filename: '',
+                mediaType: '',
+                metadata: undefined,
+              },
+            ],
+            contextId: 'ctx-1',
+            taskId: 'task-1',
+            extensions: [],
+            referenceTaskIds: [],
+            metadata: undefined,
+          },
+          timestamp: undefined,
+        },
+      };
+
+      const result = getUnansweredRequestEvent({
+        taskId: 'task-1',
+        contextId: 'ctx-1',
+        task,
+        sessionEvents: [],
+        genAIContent: {parts: [{text: 'unrelated'}]} as GenAIContent,
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      expect(a2aPartConverter).toHaveBeenCalledTimes(1);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(1);
+      expect(result?.status?.message?.parts).toEqual([
+        {
+          content: {
+            $case: 'data',
+            value: {id: 'custom-call', customOutgoing: true},
+          },
+          filename: '',
+          mediaType: '',
+          metadata: {adk_type: 'function_call'},
+        },
+        {
+          content: {
+            $case: 'text',
+            value: 'No input provided for function call id custom-call',
+          },
+          filename: '',
+          mediaType: '',
+          metadata: {validation_error: true},
+        },
+      ]);
     });
   });
 });

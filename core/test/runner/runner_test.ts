@@ -7,13 +7,18 @@
 import {
   App,
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
   BasePlugin,
   BaseTool,
   BaseToolset,
+  type ContextCacheConfig,
+  createContextCacheConfig,
   createEvent,
   createResumabilityConfig,
   determineAgentForResumption,
   Event,
+  formatCacheTtlString,
   InMemoryArtifactService,
   InMemoryCredentialService,
   InMemoryRunner,
@@ -22,15 +27,26 @@ import {
   InvocationContext,
   isParallelWorker,
   isRoutableLlmAgent,
+  LiveRequestQueue,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
+  node,
   ParallelWorker,
+  type ResolvedContextCacheConfig,
   RESTORED_EVENT_KEY,
+  RunnableRoot,
   Runner,
   ScopedArtifactService,
   SessionArtifactService,
   Workflow,
 } from '@google/adk';
-import {Content, FunctionCall, FunctionResponse} from '@google/genai';
+import {
+  Content,
+  FunctionCall,
+  FunctionResponse,
+  type Part,
+} from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {buildAbortEvents} from '../../src/events/abort_events.js';
 import {logger} from '../../src/utils/logger.js';
@@ -649,6 +665,32 @@ describe('Runner.determineAgentForResumption', () => {
     expect(result.name).toBe('sub_agent1');
   });
 
+  it('returns false from isRoutableLlmAgent for a non-LLM BaseAgent and its LLM child', () => {
+    class CustomBaseAgent extends BaseAgent {
+      protected override async *runAsyncImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {}
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {}
+    }
+
+    const customParent = new CustomBaseAgent({name: 'customParent'});
+    const llmChild = new LlmAgent({
+      name: 'llmChild',
+      model: 'gemini-flash-latest',
+      parentAgent: customParent,
+    });
+    customParent.subAgents.push(llmChild);
+
+    expect(isRoutableLlmAgent(customParent)).toBe(false);
+    expect(isRoutableLlmAgent(llmChild)).toBe(false);
+  });
+
   it('does not route to a non-transferable agent through a synthetic abort response', async () => {
     const session = await sessionService.createSession({
       appName: TEST_APP_ID,
@@ -1049,6 +1091,70 @@ describe('Runner.determineAgentForResumption', () => {
       );
       warn.mockRestore();
     });
+
+    it('skips agentState and endOfAgent checkpoint events in Case 2 routing', async () => {
+      const session = await sessionWith('sessionCheckpointSkip', [
+        createEvent({
+          invocationId: 'inv1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'route me'}]},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'sub_agent1',
+          content: {role: 'model', parts: [{text: 'sub agent reply'}]},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'root_agent',
+          actions: {endOfAgent: true},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'root_agent',
+          actions: {agentState: {step: 'checkpoint'}},
+        }),
+      ]);
+
+      const result = determineAgentForResumption(
+        session,
+        rootAgent,
+        createResumabilityConfig({isResumable: true}),
+      );
+      expect(result).toBe(subAgent1);
+    });
+
+    it('keeps content-bearing events that carry agentState during Case 2 routing', async () => {
+      const session = await sessionWith('sessionContentAgentState', [
+        createEvent({
+          invocationId: 'inv1',
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'start'}]},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'sub_agent1',
+          content: {
+            role: 'model',
+            parts: [{functionCall: {id: 'fc-1', name: 'askUser', args: {}}}],
+          },
+          longRunningToolIds: ['fc-1'],
+          actions: {agentState: {input: {prompt: 'start'}}},
+        }),
+        createEvent({
+          invocationId: 'inv1',
+          author: 'root_agent',
+          actions: {endOfAgent: true},
+        }),
+      ]);
+
+      const result = determineAgentForResumption(
+        session,
+        rootAgent,
+        createResumabilityConfig({isResumable: true}),
+      );
+      expect(result).toBe(subAgent1);
+    });
   });
 });
 
@@ -1263,6 +1369,374 @@ describe('Runner with plugins', () => {
     expect(session!.events[1].author).toBe('test_agent');
     expect(session!.events[2].errorCode).toBe('INVOCATION_ABORTED');
   });
+
+  it.each<{
+    name: string;
+    isLive: boolean;
+    createRoot: (onRun: () => void) => RunnableRoot;
+  }>([
+    {
+      name: 'a BaseAgent root in runAsync',
+      isLive: false,
+      createRoot: (onRun) =>
+        new (class extends BaseAgent {
+          protected override async *runAsyncImpl(
+            context: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            onRun();
+            yield createEvent({
+              invocationId: context.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'Agent response'}]},
+            });
+          }
+          protected override async *runLiveImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {}
+        })({name: 'baseRoot'}),
+    },
+    {
+      name: 'an LlmAgent root in runAsync',
+      isLive: false,
+      createRoot: (onRun) =>
+        new (class extends LlmAgent {
+          constructor() {
+            super({name: 'llmRoot', model: 'gemini-flash-latest'});
+          }
+          protected override async *runAsyncImpl(
+            context: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            onRun();
+            yield createEvent({
+              invocationId: context.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'LLM response'}]},
+            });
+          }
+        })(),
+    },
+    {
+      name: 'a Workflow root in runAsync',
+      isLive: false,
+      createRoot: (onRun) =>
+        new Workflow({
+          name: 'workflowRoot',
+          edges: [
+            [
+              'START',
+              node(
+                () => {
+                  onRun();
+                  return 'workflow output';
+                },
+                {name: 'workflowStep'},
+              ),
+            ],
+          ],
+        }),
+    },
+    {
+      name: 'a BaseAgent root in runLive',
+      isLive: true,
+      createRoot: (onRun) =>
+        new (class extends BaseAgent {
+          protected override async *runAsyncImpl(): AsyncGenerator<
+            Event,
+            void,
+            void
+          > {}
+          protected override async *runLiveImpl(
+            context: InvocationContext,
+          ): AsyncGenerator<Event, void, void> {
+            onRun();
+            yield createEvent({
+              invocationId: context.invocationId,
+              author: this.name,
+              content: {role: 'model', parts: [{text: 'Live response'}]},
+            });
+          }
+        })({name: 'liveRoot'}),
+    },
+  ])(
+    'processes beforeRunCallback early-exit events through onEventCallback for $name',
+    async ({isLive, createRoot}) => {
+      const runSpy = vi.fn();
+      const earlyExitPlugin = new (class extends BasePlugin {
+        constructor() {
+          super('earlyExitPlugin');
+        }
+        override async beforeRunCallback(): Promise<Content | undefined> {
+          return {
+            role: 'model',
+            parts: [{text: 'Blocked by beforeRunCallback'}],
+          };
+        }
+        override async onEventCallback({
+          event,
+        }: {
+          invocationContext: InvocationContext;
+          event: Event;
+        }): Promise<Event | undefined> {
+          return createEvent({
+            invocationId: '',
+            author: '',
+            content: {
+              role: event.content?.role,
+              parts: [{text: 'Replaced by onEventCallback'}],
+            },
+            customMetadata: {pluginKey: 'pluginValue'},
+          });
+        }
+      })();
+
+      const localRunner = new Runner({
+        app: new App({
+          name: 'earlyExitApp',
+          rootAgent: createRoot(runSpy),
+          plugins: [earlyExitPlugin],
+        }),
+        sessionService,
+        artifactService,
+      });
+      const createdSession = await sessionService.createSession({
+        appName: 'earlyExitApp',
+        userId: 'user-1',
+        sessionId: 'session-early-exit',
+      });
+
+      const queue = new LiveRequestQueue();
+      queue.close();
+      const stream = isLive
+        ? localRunner.runLive({
+            userId: 'user-1',
+            sessionId: createdSession.id,
+            liveRequestQueue: queue,
+          })
+        : localRunner.runAsync({
+            userId: 'user-1',
+            sessionId: createdSession.id,
+            newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+          });
+
+      const events: Event[] = [];
+      for await (const event of stream) {
+        events.push(event);
+      }
+
+      expect(runSpy).not.toHaveBeenCalled();
+      expect(events).toHaveLength(1);
+      const streamedEvent = events[0];
+      expect(streamedEvent.author).toBe('model');
+      expect(streamedEvent.invocationId).not.toBe('');
+      expect(streamedEvent.content).toEqual({
+        role: 'model',
+        parts: [{text: 'Replaced by onEventCallback'}],
+      });
+      expect(streamedEvent.customMetadata).toEqual({pluginKey: 'pluginValue'});
+
+      const persistedSession = await sessionService.getSession({
+        appName: 'earlyExitApp',
+        userId: 'user-1',
+        sessionId: createdSession.id,
+      });
+      expect(persistedSession?.events).toHaveLength(isLive ? 1 : 2);
+      const lastPersisted = persistedSession?.events.at(-1);
+      expect(lastPersisted).toEqual(streamedEvent);
+      expect(lastPersisted?.id).toBe(streamedEvent.id);
+      expect(lastPersisted?.timestamp).toBe(streamedEvent.timestamp);
+      expect(lastPersisted?.invocationId).toBe(streamedEvent.invocationId);
+      expect(lastPersisted?.author).toBe('model');
+      expect(lastPersisted?.content).toEqual(streamedEvent.content);
+      expect(lastPersisted?.customMetadata).toEqual(
+        streamedEvent.customMetadata,
+      );
+    },
+  );
+
+  it('preserves partial state across onEventCallback replacements and skips persisting partial output events', async () => {
+    // (a) When onEventCallback marks a non-partial early-exit or agent event as
+    // partial: true, Runner yields the partial event without appending it.
+    for (const earlyExit of [true, false]) {
+      const localSessionService = new InMemorySessionService();
+      const appendSpy = vi.spyOn(localSessionService, 'appendEvent');
+      const markPartialPlugin = new (class extends BasePlugin {
+        constructor() {
+          super('markPartialPlugin');
+        }
+        override async beforeRunCallback(): Promise<Content | undefined> {
+          return earlyExit
+            ? {role: 'model', parts: [{text: 'Early exit source'}]}
+            : undefined;
+        }
+        override async onEventCallback({
+          event,
+        }: {
+          invocationContext: InvocationContext;
+          event: Event;
+        }): Promise<Event | undefined> {
+          return createEvent({
+            partial: true,
+            content: {
+              role: event.content?.role,
+              parts: [{text: 'Marked partial by callback'}],
+            },
+          });
+        }
+      })();
+      const sourceAgent = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(
+          context: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'Agent source'}]},
+          });
+        }
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      })({name: 'sourceAgent'});
+      const localRunner = new Runner({
+        appName: 'partialApp',
+        agent: sourceAgent,
+        sessionService: localSessionService,
+        plugins: [markPartialPlugin],
+      });
+      const created = await localSessionService.createSession({
+        appName: 'partialApp',
+        userId: 'user-1',
+        sessionId: 'session-mark-partial',
+      });
+
+      try {
+        const emitted: Event[] = [];
+        for await (const event of localRunner.runAsync({
+          userId: 'user-1',
+          sessionId: created.id,
+          newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+        })) {
+          emitted.push(event);
+        }
+
+        expect(emitted).toHaveLength(1);
+        expect(emitted[0].partial).toBe(true);
+        expect(emitted[0].content).toEqual({
+          role: 'model',
+          parts: [{text: 'Marked partial by callback'}],
+        });
+        expect(appendSpy.mock.calls.map(([req]) => req.event.author)).toEqual([
+          'user',
+        ]);
+        const stored = await localSessionService.getSession({
+          appName: 'partialApp',
+          userId: 'user-1',
+          sessionId: created.id,
+        });
+        expect(stored?.events.map((e) => e.author)).toEqual(['user']);
+      } finally {
+        appendSpy.mockRestore();
+      }
+    }
+
+    // (b) When an agent yields a partial: true event and onEventCallback
+    // returns a replacement Event omitting partial, outputEvent.partial stays
+    // true and is not persisted; non-partial replacements omit partial cleanly.
+    const streamingSessionService = new InMemorySessionService();
+    const streamingAppendSpy = vi.spyOn(streamingSessionService, 'appendEvent');
+    const replaceContentPlugin = new (class extends BasePlugin {
+      constructor() {
+        super('replaceContentPlugin');
+      }
+      override async onEventCallback({
+        event,
+      }: {
+        invocationContext: InvocationContext;
+        event: Event;
+      }): Promise<Event | undefined> {
+        const sourceText = event.content?.parts?.[0]?.text ?? '';
+        return createEvent({
+          content: {
+            role: 'model',
+            parts: [{text: `replaced:${sourceText}`}],
+          },
+        });
+      }
+    })();
+    const streamingAgent = new (class extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          partial: true,
+          content: {role: 'model', parts: [{text: 'chunk'}]},
+        });
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'complete'}]},
+        });
+      }
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {}
+    })({name: 'streamingAgent'});
+    const streamingRunner = new Runner({
+      appName: 'partialApp',
+      agent: streamingAgent,
+      sessionService: streamingSessionService,
+      plugins: [replaceContentPlugin],
+    });
+    const streamingSession = await streamingSessionService.createSession({
+      appName: 'partialApp',
+      userId: 'user-1',
+      sessionId: 'session-preserve-partial',
+    });
+
+    try {
+      const streamedEvents: Event[] = [];
+      for await (const event of streamingRunner.runAsync({
+        userId: 'user-1',
+        sessionId: streamingSession.id,
+        newMessage: {role: 'user', parts: [{text: 'Hello'}]},
+      })) {
+        streamedEvents.push(event);
+      }
+
+      expect(streamedEvents).toHaveLength(2);
+      expect(streamedEvents[0].partial).toBe(true);
+      expect(streamedEvents[0].content).toEqual({
+        role: 'model',
+        parts: [{text: 'replaced:chunk'}],
+      });
+      expect('partial' in streamedEvents[1]).toBe(false);
+      expect(streamedEvents[1].content).toEqual({
+        role: 'model',
+        parts: [{text: 'replaced:complete'}],
+      });
+      expect(
+        streamingAppendSpy.mock.calls.map(([req]) => req.event.author),
+      ).toEqual(['user', 'streamingAgent']);
+
+      const storedStreaming = await streamingSessionService.getSession({
+        appName: 'partialApp',
+        userId: 'user-1',
+        sessionId: streamingSession.id,
+      });
+      expect(storedStreaming?.events).toHaveLength(2);
+      expect(storedStreaming?.events[1]).toEqual(streamedEvents[1]);
+    } finally {
+      streamingAppendSpy.mockRestore();
+    }
+  });
 });
 
 describe('Runner error handling', () => {
@@ -1319,6 +1793,19 @@ describe('Runner error handling', () => {
     expect(error).not.toBeNull();
     expect(error?.message).toContain(
       'appName must be provided in runner constructor',
+    );
+  });
+
+  it('throws when neither agent nor app is provided to Runner constructor', () => {
+    expect(
+      () =>
+        new Runner({
+          appName: 'missingAgentApp',
+          sessionService,
+          artifactService,
+        }),
+    ).toThrow(
+      'agent must be provided in runner constructor (or via app.rootAgent)',
     );
   });
 
@@ -1750,7 +2237,7 @@ describe('Runner artifact saving (`saveInputBlobsAsArtifacts`)', () => {
     });
   });
 
-  it('testSaveArtifacts_modelAccessibleUri_attachesFileData', async () => {
+  it('attaches fileData when the saved artifact has a model-accessible URI', async () => {
     const session = await sessionService.createSession({
       appName: TEST_APP_ID,
       userId: TEST_USER_ID,
@@ -1805,7 +2292,7 @@ describe('Runner artifact saving (`saveInputBlobsAsArtifacts`)', () => {
     ]);
   });
 
-  it('testSaveArtifacts_nonAccessibleUri_onlyAttachesPlaceholder', async () => {
+  it('attaches only the text placeholder when the artifact URI is not model-accessible', async () => {
     const session = await sessionService.createSession({
       appName: TEST_APP_ID,
       userId: TEST_USER_ID,
@@ -1852,7 +2339,7 @@ describe('Runner artifact saving (`saveInputBlobsAsArtifacts`)', () => {
     ]);
   });
 
-  it('testSaveArtifacts_immutability_doesNotMutateInput', async () => {
+  it('does not mutate the input message when saving input blobs as artifacts', async () => {
     const session = await sessionService.createSession({
       appName: TEST_APP_ID,
       userId: TEST_USER_ID,
@@ -1888,7 +2375,7 @@ describe('Runner artifact saving (`saveInputBlobsAsArtifacts`)', () => {
     expect(newMessage.parts![0].text).toBeUndefined();
   });
 
-  it('testSaveArtifacts_displayNameResolution', async () => {
+  it('resolves explicit and generated display names when saving artifacts', async () => {
     const session = await sessionService.createSession({
       appName: TEST_APP_ID,
       userId: TEST_USER_ID,
@@ -1943,7 +2430,7 @@ describe('Runner artifact saving (`saveInputBlobsAsArtifacts`)', () => {
     expect(parts[3].fileData?.displayName).toMatch(/artifact_.+_1/);
   });
 
-  it('testSaveArtifacts_errorResiliency_retainsOriginalPart', async () => {
+  it('retains the original inlineData part when saving an artifact fails', async () => {
     const session = await sessionService.createSession({
       appName: TEST_APP_ID,
       userId: TEST_USER_ID,
@@ -2646,5 +3133,1115 @@ describe('Runner credentialService', () => {
     expect(capturedInvocationContext?.credentialService).toBe(
       credentialService,
     );
+  });
+});
+
+describe('Runner caller stateDelta sanitization', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('preserves app:, user:, temp:, and benign keys while stripping ADK-internal and bare/scoped __proto__ keys', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new MockLlmAgent('state_sanitizer_agent'),
+      sessionService,
+    });
+    await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+    });
+
+    let stateSeenByAgent: Record<string, unknown> | undefined;
+    runner.pluginManager.registerPlugin(
+      new (class extends BasePlugin {
+        constructor() {
+          super('capture_state_plugin');
+        }
+        override async beforeRunCallback({
+          invocationContext,
+        }: {
+          invocationContext: InvocationContext;
+        }) {
+          stateSeenByAgent = {...invocationContext.session.state};
+          return undefined;
+        }
+      })(),
+    );
+
+    const stateDelta = Object.assign(
+      JSON.parse(
+        '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true},"user:__proto__":{"polluted":true},"temp:__proto__":{"polluted":true}}',
+      ) as Record<string, unknown>,
+      {
+        theme: 'dark',
+        'app:featureFlag': true,
+        'user:lang': 'en',
+        'temp:scratch': 'ephemeral',
+        constructor: 'sessionCtor',
+        prototype: 'sessionProto',
+        __adk_internal_flag: true,
+        'app:__adk_internal_flag': true,
+        'user:__adk_internal_flag': true,
+        'temp:__adk_internal_flag': true,
+      },
+    );
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+      stateDelta,
+    })) {
+      // consume events
+    }
+
+    const updated = await sessionService.getSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+    });
+
+    expect(stateSeenByAgent).toEqual({
+      theme: 'dark',
+      'app:featureFlag': true,
+      'user:lang': 'en',
+      'temp:scratch': 'ephemeral',
+      constructor: 'sessionCtor',
+      prototype: 'sessionProto',
+    });
+    expect(updated?.state).toEqual({
+      theme: 'dark',
+      'app:featureFlag': true,
+      'user:lang': 'en',
+      constructor: 'sessionCtor',
+      prototype: 'sessionProto',
+    });
+    expect(updated?.events[0].actions.stateDelta).toEqual({
+      theme: 'dark',
+      'app:featureFlag': true,
+      'user:lang': 'en',
+      constructor: 'sessionCtor',
+      prototype: 'sessionProto',
+    });
+    expect([Object.prototype, null]).toContain(
+      Object.getPrototypeOf(updated?.state),
+    );
+    expect(updated?.state['polluted']).toBeUndefined();
+    expect('polluted' in {}).toBe(false);
+    expect(Object.prototype.constructor).toBe(Object);
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warning = String(warnSpy.mock.calls[0]?.[0]);
+    for (const key of [
+      '__proto__',
+      'app:__proto__',
+      'user:__proto__',
+      'temp:__proto__',
+      '__adk_internal_flag',
+      'app:__adk_internal_flag',
+      'user:__adk_internal_flag',
+      'temp:__adk_internal_flag',
+    ]) {
+      expect(warning).toContain(JSON.stringify(key));
+    }
+    for (const keptKey of [
+      'app:featureFlag',
+      'user:lang',
+      'temp:scratch',
+      'constructor',
+      'prototype',
+    ]) {
+      expect(warning).not.toContain(keptKey);
+    }
+  });
+
+  it('batches and bounds dropped caller stateDelta warnings to one log entry per call', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new MockLlmAgent('bounded_warn_agent'),
+      sessionService,
+    });
+    await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+    });
+
+    const stateDelta: Record<string, unknown> = {kept: 'ok'};
+    for (let i = 0; i < 25; i++) {
+      stateDelta[`__adk_internal_k${String(i).padStart(2, '0')}`] = i;
+    }
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+      stateDelta,
+    })) {
+      // consume events
+    }
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warning = String(warnSpy.mock.calls[0]?.[0]);
+    expect(warning).toContain('25 disallowed caller stateDelta');
+    expect(warning).toContain('(+5 more, 25 total)');
+    expect(warning).toContain(JSON.stringify('__adk_internal_k00'));
+    expect(warning).not.toContain(JSON.stringify('__adk_internal_k24'));
+  });
+
+  it('leaves user event actions empty when every stateDelta key is stripped', async () => {
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const appendSpy = vi.spyOn(sessionService, 'appendEvent');
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new MockLlmAgent('all_stripped_agent'),
+      sessionService,
+    });
+    await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+      stateDelta: Object.assign(
+        JSON.parse('{"__proto__":{"polluted":true}}') as Record<
+          string,
+          unknown
+        >,
+        {
+          'app:__adk_internal_secret': 'nope',
+          __adk_internal_secret: 'nope',
+        },
+      ),
+    })) {
+      // consume events
+    }
+
+    const userEvent = appendSpy.mock.calls[0]?.[0].event;
+    expect(userEvent?.author).toBe('user');
+    expect(userEvent?.actions.stateDelta).toEqual({});
+    const updated = await sessionService.getSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: TEST_SESSION_ID,
+    });
+    expect(updated?.state).toEqual({});
+  });
+
+  it('preserves app:, user:, and temp: keys in runEphemeral while stripping ADK-internal and __proto__ keys', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new MockLlmAgent('ephemeral_delta_agent'),
+      sessionService,
+    });
+
+    const seenStates: Array<Record<string, unknown>> = [];
+    runner.pluginManager.registerPlugin(
+      new (class extends BasePlugin {
+        constructor() {
+          super('capture_ephemeral_state');
+        }
+        override async beforeRunCallback({
+          invocationContext,
+        }: {
+          invocationContext: InvocationContext;
+        }) {
+          seenStates.push({...invocationContext.session.state});
+          return undefined;
+        }
+      })(),
+    );
+
+    for await (const _ of runner.runEphemeral({
+      userId: TEST_USER_ID,
+      newMessage: {role: 'user', parts: [{text: 'first'}]},
+      stateDelta: Object.assign(
+        JSON.parse(
+          '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true}}',
+        ) as Record<string, unknown>,
+        {
+          'app:allowed': 'yes',
+          __adk_internal_blocked: 'no',
+          'app:__adk_internal_blocked': 'no',
+          'temp:scratch': 'yes',
+          'user:pref': 'yes',
+        },
+      ),
+    })) {
+      // consume events
+    }
+
+    expect(seenStates).toEqual([
+      {
+        'app:allowed': 'yes',
+        'temp:scratch': 'yes',
+        'user:pref': 'yes',
+      },
+    ]);
+    expect('polluted' in {}).toBe(false);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warning = String(warnSpy.mock.calls[0]?.[0]);
+    for (const key of [
+      '__proto__',
+      'app:__proto__',
+      '__adk_internal_blocked',
+      'app:__adk_internal_blocked',
+    ]) {
+      expect(warning).toContain(JSON.stringify(key));
+    }
+  });
+});
+
+describe('Runner async generator cleanup', () => {
+  it.each(['runAsync', 'runLive'] as const)(
+    'calls return(undefined) on agent generator when next() rejects in %s',
+    async (mode) => {
+      const returnSpy = vi.fn(
+        async (): Promise<IteratorResult<Event, void>> => ({
+          value: undefined,
+          done: true,
+        }),
+      );
+      const customGenerator: AsyncGenerator<Event, void, void> = {
+        next: async () => {
+          throw new Error(`runner ${mode} next boom`);
+        },
+        return: returnSpy,
+        throw: async (error: unknown) => {
+          throw error;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+
+      const agent = new (class extends BaseAgent {
+        protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        override runAsync(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+        override runLive(): AsyncGenerator<Event, void, void> {
+          return customGenerator;
+        }
+      })({name: 'rejectingRootAgent'});
+
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        appName: TEST_APP_ID,
+        agent,
+        sessionService,
+      });
+      const session = await sessionService.createSession({
+        appName: TEST_APP_ID,
+        userId: TEST_USER_ID,
+        sessionId: 'sess-runner-next-reject',
+      });
+
+      const stream =
+        mode === 'runAsync'
+          ? runner.runAsync({
+              userId: TEST_USER_ID,
+              sessionId: session.id,
+              newMessage: {role: 'user', parts: [{text: 'hello'}]},
+            })
+          : runner.runLive({
+              userId: TEST_USER_ID,
+              sessionId: session.id,
+              liveRequestQueue: new LiveRequestQueue(),
+            });
+
+      await expect(
+        (async () => {
+          for await (const _ of stream) {
+            // Unreachable because next() rejects.
+          }
+        })(),
+      ).rejects.toThrow(`runner ${mode} next boom`);
+
+      expect(returnSpy).toHaveBeenCalledTimes(1);
+      expect(returnSpy).toHaveBeenCalledWith(undefined);
+    },
+  );
+
+  it('executes workflow node agent finally cleanup when onEventCallback throws', async () => {
+    let stepFinalized = false;
+
+    class CleanupStepAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        try {
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {role: 'model', parts: [{text: 'step-1'}]},
+          });
+          yield createEvent({
+            invocationId: context.invocationId,
+            author: this.name,
+            branch: context.branch,
+            content: {role: 'model', parts: [{text: 'step-2'}]},
+          });
+        } finally {
+          stepFinalized = true;
+        }
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    const failingEventPlugin = new (class extends BasePlugin {
+      constructor() {
+        super('failingEventPlugin');
+      }
+      override async onEventCallback(): Promise<Event | undefined> {
+        throw new Error('onEventCallback boom');
+      }
+    })();
+
+    const workflow = new Workflow({
+      name: 'cleanupWorkflow',
+      edges: [['START', new CleanupStepAgent({name: 'cleanupStep'})]],
+    });
+
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: workflow,
+      sessionService,
+      plugins: [failingEventPlugin],
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-workflow-cleanup',
+    });
+
+    await expect(
+      (async () => {
+        for await (const _ of runner.runAsync({
+          userId: TEST_USER_ID,
+          sessionId: session.id,
+          newMessage: {role: 'user', parts: [{text: 'start'}]},
+        })) {
+          // Throws on first event in onEventCallback.
+        }
+      })(),
+    ).rejects.toThrow('onEventCallback boom');
+
+    expect(stepFinalized).toBe(true);
+  });
+});
+
+describe('Runner contextCacheConfig', () => {
+  it('propagates contextCacheConfig from App and direct RunnerConfig into runAsync and runLive', async () => {
+    const capturedAsyncConfigs: Array<ContextCacheConfig | undefined> = [];
+    const capturedLiveConfigs: Array<ContextCacheConfig | undefined> = [];
+
+    class CacheCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedAsyncConfigs.push(context.contextCacheConfig);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedLiveConfigs.push(context.contextCacheConfig);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const appConfig = {ttlSeconds: 3600, minTokens: 1024, cacheIntervals: 5};
+    const app = new App({
+      name: 'cachedRunnerApp',
+      rootAgent: new CacheCapturingAgent({name: 'cacheAgent'}),
+      contextCacheConfig: appConfig,
+    });
+    const appRunner = new Runner({
+      app,
+      sessionService,
+      contextCacheConfig: {ttlSeconds: 60},
+    });
+
+    const expectedAppConfig = createContextCacheConfig(appConfig);
+    expect(appRunner.contextCacheConfig).toEqual(expectedAppConfig);
+    expect(Object.isFrozen(appRunner.contextCacheConfig)).toBe(true);
+
+    const session = await sessionService.createSession({
+      appName: 'cachedRunnerApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-cache-app',
+    });
+
+    for await (const _ of appRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+
+    for await (const _ of appRunner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncConfigs).toEqual([expectedAppConfig]);
+    expect(capturedLiveConfigs).toEqual([expectedAppConfig]);
+
+    const directConfig = {ttlSeconds: 900, minTokens: 512};
+    const directRunner = new Runner({
+      appName: 'directCachedApp',
+      agent: new CacheCapturingAgent({name: 'directCacheAgent'}),
+      sessionService,
+      contextCacheConfig: directConfig,
+    });
+    const expectedDirectConfig = createContextCacheConfig(directConfig);
+    expect(directRunner.contextCacheConfig).toEqual(expectedDirectConfig);
+
+    const directSession = await sessionService.createSession({
+      appName: 'directCachedApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-cache-direct',
+    });
+    for await (const _ of directRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: directSession.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+    for await (const _ of directRunner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: directSession.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncConfigs[1]).toEqual(expectedDirectConfig);
+    expect(capturedLiveConfigs[1]).toEqual(expectedDirectConfig);
+  });
+
+  it('rejects invalid contextCacheConfig passed to Runner', () => {
+    expect(
+      () =>
+        new Runner({
+          appName: TEST_APP_ID,
+          agent: new MockLlmAgent('invalidCacheRunnerAgent'),
+          sessionService: new InMemorySessionService(),
+          contextCacheConfig: {ttlSeconds: 0},
+        }),
+    ).toThrow(RangeError);
+  });
+
+  it('extracts contextCacheConfig fields from App', () => {
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 15,
+      ttlSeconds: 3600,
+      minTokens: 1024,
+    });
+    const app = new App({
+      name: 'extractCacheApp',
+      rootAgent: new MockLlmAgent('rootAgent'),
+      contextCacheConfig: cacheConfig,
+    });
+
+    const runner = new Runner({
+      app,
+      sessionService: new InMemorySessionService(),
+      artifactService: new InMemoryArtifactService(),
+    });
+
+    expect(runner.contextCacheConfig).toBe(cacheConfig);
+    expect(runner.contextCacheConfig?.cacheIntervals).toBe(15);
+    expect(runner.contextCacheConfig?.ttlSeconds).toBe(3600);
+    expect(runner.contextCacheConfig?.minTokens).toBe(1024);
+  });
+
+  it('leaves contextCacheConfig undefined when App omits it, sets it to undefined, or when constructed without App', () => {
+    const sessionService = new InMemorySessionService();
+    const omittedRunner = new Runner({
+      app: new App({
+        name: 'omittedCacheApp',
+        rootAgent: new MockLlmAgent('omittedAgent'),
+      }),
+      sessionService,
+    });
+    const explicitUndefinedRunner = new Runner({
+      app: new App({
+        name: 'explicitUndefinedCacheApp',
+        rootAgent: new MockLlmAgent('explicitUndefinedAgent'),
+        contextCacheConfig: undefined,
+      }),
+      sessionService,
+    });
+    const noAppRunner = new Runner({
+      appName: 'noAppCache',
+      agent: new MockLlmAgent('noAppAgent'),
+      sessionService,
+    });
+
+    expect(omittedRunner.contextCacheConfig).toBeUndefined();
+    expect(explicitUndefinedRunner.contextCacheConfig).toBeUndefined();
+    expect(noAppRunner.contextCacheConfig).toBeUndefined();
+  });
+
+  it('extracts appName, agent, contextCacheConfig, resumabilityConfig, and plugins from App and defaults them without App', () => {
+    const rootAgent = new MockLlmAgent('combinedAgent');
+    const cacheConfig = createContextCacheConfig({cacheIntervals: 25});
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const plugin = new MockPlugin();
+    const sessionService = new InMemorySessionService();
+    const app = new App({
+      name: 'orderTestApp',
+      rootAgent,
+      plugins: [plugin],
+      contextCacheConfig: cacheConfig,
+      resumabilityConfig,
+    });
+
+    const appRunner = new Runner({app, sessionService});
+    expect(appRunner.appName).toBe('orderTestApp');
+    expect(appRunner.agent).toBe(rootAgent);
+    expect(appRunner.contextCacheConfig).toBe(cacheConfig);
+    expect(appRunner.resumabilityConfig).toBe(resumabilityConfig);
+    expect(appRunner.pluginManager.getPlugins()).toEqual([plugin]);
+
+    const directRunner = new Runner({
+      appName: 'directTestApp',
+      agent: rootAgent,
+      sessionService,
+    });
+    expect(directRunner.appName).toBe('directTestApp');
+    expect(directRunner.agent).toBe(rootAgent);
+    expect(directRunner.contextCacheConfig).toBeUndefined();
+    expect(directRunner.resumabilityConfig).toBeUndefined();
+    expect(directRunner.pluginManager.getPlugins()).toEqual([]);
+  });
+
+  it('preserves default createContextCacheConfig values extracted from App', () => {
+    const cacheConfig = createContextCacheConfig();
+    const runner = new Runner({
+      app: new App({
+        name: 'defaultCacheApp',
+        rootAgent: new MockLlmAgent('defaultCacheAgent'),
+        contextCacheConfig: cacheConfig,
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    expect(runner.contextCacheConfig).toBe(cacheConfig);
+    expect(runner.contextCacheConfig?.cacheIntervals).toBe(10);
+    expect(runner.contextCacheConfig?.ttlSeconds).toBe(1800);
+    expect(runner.contextCacheConfig?.minTokens).toBe(0);
+  });
+
+  it('preserves production-like contextCacheConfig values and formats TTL string', () => {
+    const productionConfig = createContextCacheConfig({
+      cacheIntervals: 30,
+      ttlSeconds: 14400,
+      minTokens: 4096,
+    });
+    const runner = new Runner({
+      app: new App({
+        name: 'productionApp',
+        rootAgent: new MockLlmAgent('productionAgent'),
+        contextCacheConfig: productionConfig,
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    const resolved: ResolvedContextCacheConfig | undefined =
+      runner.contextCacheConfig;
+    expect(resolved?.cacheIntervals).toBe(30);
+    expect(resolved?.ttlSeconds).toBe(14400);
+    expect(resolved?.minTokens).toBe(4096);
+    expect(resolved ? formatCacheTtlString(resolved) : undefined).toBe(
+      '14400s',
+    );
+  });
+
+  it('propagates contextCacheConfig from App through LlmAgent onto LlmRequest.cacheConfig', async () => {
+    const capturedRequests: LlmRequest[] = [];
+
+    class CapturingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        capturedRequests.push(llmRequest);
+        yield {
+          content: {role: 'model', parts: [{text: 'cached reply'}]},
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connection not used.');
+      }
+    }
+
+    const cacheConfig = createContextCacheConfig({
+      cacheIntervals: 20,
+      ttlSeconds: 7200,
+      minTokens: 2048,
+    });
+    const agent = new LlmAgent({
+      name: 'llmCacheAgent',
+      model: new CapturingLlm(),
+    });
+    const app = new App({
+      name: 'llmCacheApp',
+      rootAgent: agent,
+      contextCacheConfig: cacheConfig,
+    });
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({app, sessionService});
+    const session = await sessionService.createSession({
+      appName: 'llmCacheApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-llm-cache-request',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+
+    expect(capturedRequests).toHaveLength(1);
+    expect(capturedRequests[0]?.cacheConfig).toEqual(cacheConfig);
+  });
+
+  it.each<{label: string; config: ContextCacheConfig}>([
+    {label: 'cacheIntervals below 1', config: {cacheIntervals: 0}},
+    {label: 'negative ttlSeconds', config: {ttlSeconds: -1}},
+    {label: 'non-integer minTokens', config: {minTokens: 1.5}},
+    {label: 'NaN cacheIntervals', config: {cacheIntervals: Number.NaN}},
+  ])(
+    'throws RangeError when Runner receives invalid contextCacheConfig ($label)',
+    ({config}) => {
+      expect(
+        () =>
+          new Runner({
+            appName: TEST_APP_ID,
+            agent: new MockLlmAgent('invalidBoundsRunnerAgent'),
+            sessionService: new InMemorySessionService(),
+            contextCacheConfig: config,
+          }),
+      ).toThrow(RangeError);
+    },
+  );
+
+  it('propagates resumabilityConfig onto InvocationContext in runAsync and runLive', async () => {
+    const capturedAsyncResumability: Array<boolean | undefined> = [];
+    const capturedLiveResumability: Array<boolean | undefined> = [];
+
+    class ResumabilityCapturingAgent extends BaseAgent {
+      protected override async *runAsyncImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedAsyncResumability.push(context.resumabilityConfig?.isResumable);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'async ok'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(
+        context: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        capturedLiveResumability.push(context.resumabilityConfig?.isResumable);
+        yield createEvent({
+          invocationId: context.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'live ok'}]},
+        });
+      }
+    }
+
+    const sessionService = new InMemorySessionService();
+    const resumabilityConfig = createResumabilityConfig({isResumable: true});
+    const app = new App({
+      name: 'resumableRunnerApp',
+      rootAgent: new ResumabilityCapturingAgent({name: 'resumableAgent'}),
+      resumabilityConfig,
+    });
+    const runner = new Runner({app, sessionService});
+    const session = await sessionService.createSession({
+      appName: 'resumableRunnerApp',
+      userId: TEST_USER_ID,
+      sessionId: 'sess-resumable-runner',
+    });
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'hello'}]},
+    })) {
+      // consume events
+    }
+    for await (const _ of runner.runLive({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      liveRequestQueue: new LiveRequestQueue(),
+    })) {
+      // consume events
+    }
+
+    expect(capturedAsyncResumability).toEqual([true]);
+    expect(capturedLiveResumability).toEqual([true]);
+  });
+});
+
+describe('Runner inbound message role normalization', () => {
+  it('normalizes omitted role on a frozen newMessage without mutating the caller object', async () => {
+    const sessionService = new InMemorySessionService();
+    let capturedUserRole: string | undefined;
+    const capturePlugin = new (class extends BasePlugin {
+      constructor() {
+        super('captureRolePlugin');
+      }
+      override async onUserMessageCallback({
+        invocationContext,
+      }: {
+        invocationContext: InvocationContext;
+        userMessage: Content;
+      }) {
+        capturedUserRole = invocationContext.userContent?.role;
+        return undefined;
+      }
+    })();
+
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new MockLlmAgent('frozenRoleAgent'),
+      sessionService,
+      plugins: [capturePlugin],
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-frozen-message',
+    });
+
+    const parts: Part[] = [{text: 'hello frozen'}];
+    Object.freeze(parts);
+    const frozenMessage: Content = Object.freeze({parts});
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: frozenMessage,
+    })) {
+      // consume events
+    }
+
+    expect(frozenMessage.role).toBeUndefined();
+    expect(capturedUserRole).toBe('user');
+    const updated = await sessionService.getSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+    });
+    expect(updated?.events[0]?.content?.role).toBe('user');
+  });
+
+  it('normalizes non-user role on newMessage without mutating the caller object', async () => {
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new MockLlmAgent('modelRoleAgent'),
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-model-role-message',
+    });
+
+    const callerMessage: Content = {
+      role: 'model',
+      parts: [{text: 'hello from model role'}],
+    };
+
+    for await (const _ of runner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: callerMessage,
+    })) {
+      // consume events
+    }
+
+    expect(callerMessage.role).toBe('model');
+    const updated = await sessionService.getSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+    });
+    expect(updated?.events[0]?.content?.role).toBe('user');
+  });
+});
+
+describe('Runner saveInputBlobsAsArtifacts deprecation warning', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('logs deprecation warning once per Runner instance when artifactService and saveInputBlobsAsArtifacts are set', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const artifactService = new InMemoryArtifactService();
+    const agent = new MockLlmAgent('warnAgent');
+
+    const firstRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+      artifactService,
+    });
+    const secondRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+      artifactService,
+    });
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-deprecation-warn',
+    });
+
+    for (let turn = 0; turn < 2; turn++) {
+      for await (const _ of firstRunner.runAsync({
+        userId: TEST_USER_ID,
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: `turn ${turn}`}]},
+        runConfig: {saveInputBlobsAsArtifacts: true},
+      })) {
+        // consume events
+      }
+    }
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "The 'saveInputBlobsAsArtifacts' option in RunConfig is deprecated. Use SaveFilesAsArtifactsPlugin instead for better control and flexibility.",
+    );
+
+    for await (const _ of secondRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'second runner turn'}]},
+      runConfig: {saveInputBlobsAsArtifacts: true},
+    })) {
+      // consume events
+    }
+
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not log deprecation warning when artifactService is omitted or saveInputBlobsAsArtifacts is false', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const sessionService = new InMemorySessionService();
+    const agent = new MockLlmAgent('noWarnAgent');
+    const session = await sessionService.createSession({
+      appName: TEST_APP_ID,
+      userId: TEST_USER_ID,
+      sessionId: 'sess-no-deprecation-warn',
+    });
+
+    const runnerWithoutArtifactService = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+    });
+    for await (const _ of runnerWithoutArtifactService.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'no artifact service'}]},
+      runConfig: {saveInputBlobsAsArtifacts: true},
+    })) {
+      // consume events
+    }
+
+    const runnerWithDisabledFlag = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+      artifactService: new InMemoryArtifactService(),
+    });
+    for await (const _ of runnerWithDisabledFlag.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'flag disabled'}]},
+      runConfig: {saveInputBlobsAsArtifacts: false},
+    })) {
+      // consume events
+    }
+
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('Runner AsyncDisposable cleanup', () => {
+  it('closes reachable toolsets when disposed with await using and Symbol.asyncDispose', async () => {
+    const toolset = new MockCleanupToolset();
+    const sessionService = new InMemorySessionService();
+    const agent = new LlmAgent({
+      name: 'disposableAgent',
+      model: 'gemini-flash-latest',
+      tools: [toolset],
+    });
+
+    {
+      await using runner = new Runner({
+        appName: TEST_APP_ID,
+        agent,
+        sessionService,
+      });
+      const disposable: AsyncDisposable = runner;
+      expect(disposable).toBe(runner);
+      expect(toolset.closeSpy).not.toHaveBeenCalled();
+    }
+
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+
+    const directRunner = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+    });
+    await directRunner[Symbol.asyncDispose]();
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes reachable toolsets when disposed via Symbol.for("Symbol.asyncDispose")', async () => {
+    const toolset = new MockCleanupToolset();
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({
+        name: 'fallbackDisposeAgent',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    const fallbackDisposeSymbol = Symbol.for('Symbol.asyncDispose');
+    const disposer: unknown = Reflect.get(runner, fallbackDisposeSymbol);
+    expect(typeof disposer).toBe('function');
+    if (typeof disposer === 'function') {
+      await disposer.call(runner);
+    }
+
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('defines Symbol.asyncDispose on Runner.prototype and preserves subclass override via super', async () => {
+    const toolset = new MockCleanupToolset();
+    const callOrder: string[] = [];
+
+    class CustomRunner extends Runner {
+      override async [Symbol.asyncDispose](): Promise<void> {
+        callOrder.push('subclass-before');
+        await super[Symbol.asyncDispose]();
+        callOrder.push('subclass-after');
+      }
+    }
+
+    const runner = new CustomRunner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({
+        name: 'subclassDisposeAgent',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    expect(Object.hasOwn(runner, Symbol.asyncDispose)).toBe(false);
+
+    await runner[Symbol.asyncDispose]();
+
+    expect(callOrder).toEqual(['subclass-before', 'subclass-after']);
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves subclass Symbol.asyncDispose override when invoked via Symbol.for("Symbol.asyncDispose")', async () => {
+    const toolset = new MockCleanupToolset();
+    const callOrder: string[] = [];
+
+    class CustomRunner extends Runner {
+      override async [Symbol.asyncDispose](): Promise<void> {
+        callOrder.push('override');
+        await super[Symbol.asyncDispose]();
+      }
+    }
+
+    const runner = new CustomRunner({
+      appName: TEST_APP_ID,
+      agent: new LlmAgent({
+        name: 'fallbackSubclassAgent',
+        model: 'gemini-flash-latest',
+        tools: [toolset],
+      }),
+      sessionService: new InMemorySessionService(),
+    });
+
+    const fallbackDisposeSymbol = Symbol.for('Symbol.asyncDispose');
+    const disposer: unknown = Reflect.get(runner, fallbackDisposeSymbol);
+    expect(typeof disposer).toBe('function');
+    if (typeof disposer === 'function') {
+      await disposer.call(runner);
+    }
+
+    expect(callOrder).toEqual(['override']);
+    expect(toolset.closeSpy).toHaveBeenCalledTimes(1);
   });
 });

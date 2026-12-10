@@ -6,10 +6,12 @@
 
 import {
   AsyncQueue,
+  BaseAgent,
   BaseLlm,
   BaseLlmConnection,
   BasePlugin,
   BaseTool,
+  createEvent,
   Event,
   FunctionTool,
   getFunctionCalls,
@@ -23,6 +25,7 @@ import {
   LlmRequest,
   LlmResponse,
   RunAsyncToolRequest,
+  type RunConfig,
   Runner,
   SequentialAgent,
 } from '@google/adk';
@@ -35,6 +38,7 @@ import {
 } from '@google/genai';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod';
+import {logger} from '../../src/utils/logger.js';
 
 const TEST_APP_ID = 'test_app_id';
 const TEST_USER_ID = 'test_user_id';
@@ -1388,6 +1392,206 @@ describe('Runner.runLive', () => {
     expect(liveConfig?.outputAudioTranscription).toEqual({});
   });
 
+  it.each<{
+    name: string;
+    runConfig: RunConfig;
+    expectedOutput: Record<string, unknown> | undefined;
+    expectedInput: Record<string, unknown> | undefined;
+  }>([
+    {
+      name: 'explicit undefined opt-out for both directions',
+      runConfig: {
+        responseModalities: [Modality.AUDIO],
+        outputAudioTranscription: undefined,
+        inputAudioTranscription: undefined,
+      },
+      expectedOutput: undefined,
+      expectedInput: undefined,
+    },
+    {
+      name: 'runtime JSON null opt-out for both directions',
+      runConfig: JSON.parse(
+        '{"responseModalities":["AUDIO"],"outputAudioTranscription":null,"inputAudioTranscription":null}',
+      ),
+      expectedOutput: undefined,
+      expectedInput: undefined,
+    },
+    {
+      name: 'input-only opt-out with omitted responseModalities',
+      runConfig: {
+        inputAudioTranscription: undefined,
+      },
+      expectedOutput: {},
+      expectedInput: undefined,
+    },
+    {
+      name: 'output-only opt-out with default AUDIO modality',
+      runConfig: {
+        outputAudioTranscription: undefined,
+      },
+      expectedOutput: undefined,
+      expectedInput: {},
+    },
+  ])(
+    'preserves $name and warns when the root agent has sub-agents',
+    async ({runConfig, expectedOutput, expectedInput}) => {
+      const parentLlm = new FakeLiveLlm([{turnComplete: true}]);
+      const childLlm = new FakeLiveLlm([{turnComplete: true}]);
+      const child = new LlmAgent({name: 'child', model: childLlm});
+      const parent = new LlmAgent({
+        name: 'parent',
+        model: parentLlm,
+        subAgents: [child],
+      });
+      const runner = new Runner({
+        appName: TEST_APP_ID,
+        agent: parent,
+        sessionService,
+        artifactService,
+      });
+
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const snapshot = {...runConfig};
+        const queue = new LiveRequestQueue();
+        queue.close();
+        for await (const _ of runner.runLive({
+          userId: TEST_USER_ID,
+          sessionId: TEST_SESSION_ID,
+          liveRequestQueue: queue,
+          runConfig,
+        })) {
+          // drain
+        }
+
+        expect(runConfig).toEqual(snapshot);
+        const liveConfig = parentLlm.llmRequestSeen?.liveConnectConfig;
+        expect(liveConfig?.outputAudioTranscription).toEqual(expectedOutput);
+        expect(liveConfig?.inputAudioTranscription).toEqual(expectedInput);
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('agent transfer'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it('preserves explicit undefined and runtime null opt-outs without warning when the root agent has no sub-agents', async () => {
+    const llm = new FakeLiveLlm([
+      [{turnComplete: true}],
+      [{turnComplete: true}],
+    ]);
+    const agent = new LlmAgent({name: 'solo', model: llm});
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent,
+      sessionService,
+      artifactService,
+    });
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const jsonNullConfig: RunConfig = JSON.parse(
+        '{"responseModalities":["AUDIO"],"outputAudioTranscription":null,"inputAudioTranscription":null}',
+      );
+      for (const runConfig of [
+        {
+          responseModalities: [Modality.AUDIO],
+          outputAudioTranscription: undefined,
+          inputAudioTranscription: undefined,
+        },
+        jsonNullConfig,
+      ]) {
+        const queue = new LiveRequestQueue();
+        queue.close();
+        for await (const _ of runner.runLive({
+          userId: TEST_USER_ID,
+          sessionId: TEST_SESSION_ID,
+          liveRequestQueue: queue,
+          runConfig,
+        })) {
+          // drain
+        }
+      }
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      for (const req of llm.llmRequestsSeen) {
+        expect(req.liveConnectConfig?.outputAudioTranscription).toBeUndefined();
+        expect(req.liveConnectConfig?.inputAudioTranscription).toBeUndefined();
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('omits default outputAudioTranscription on TEXT-only live runs without warning while preserving explicit configs', async () => {
+    const parentLlm = new FakeLiveLlm([
+      [{turnComplete: true}],
+      [{turnComplete: true}],
+    ]);
+    const child = new LlmAgent({
+      name: 'child',
+      model: new FakeLiveLlm([{turnComplete: true}]),
+    });
+    const parent = new LlmAgent({
+      name: 'parent',
+      model: parentLlm,
+      subAgents: [child],
+    });
+    const runner = new Runner({
+      appName: TEST_APP_ID,
+      agent: parent,
+      sessionService,
+      artifactService,
+    });
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const defaultTextQueue = new LiveRequestQueue();
+      defaultTextQueue.close();
+      for await (const _ of runner.runLive({
+        userId: TEST_USER_ID,
+        sessionId: TEST_SESSION_ID,
+        liveRequestQueue: defaultTextQueue,
+        runConfig: {responseModalities: [Modality.TEXT]},
+      })) {
+        // drain
+      }
+
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(
+        parentLlm.llmRequestsSeen[0]?.liveConnectConfig
+          ?.outputAudioTranscription,
+      ).toBeUndefined();
+      expect(
+        parentLlm.llmRequestsSeen[0]?.liveConnectConfig
+          ?.inputAudioTranscription,
+      ).toEqual({});
+
+      const explicitTextQueue = new LiveRequestQueue();
+      explicitTextQueue.close();
+      for await (const _ of runner.runLive({
+        userId: TEST_USER_ID,
+        sessionId: TEST_SESSION_ID,
+        liveRequestQueue: explicitTextQueue,
+        runConfig: {
+          responseModalities: [Modality.TEXT],
+          outputAudioTranscription: {},
+        },
+      })) {
+        // drain
+      }
+
+      expect(
+        parentLlm.llmRequestsSeen[1]?.liveConnectConfig
+          ?.outputAudioTranscription,
+      ).toEqual({});
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
   it('dispatches only the highest-priority field when multiple fields are set on a LiveRequest', async () => {
     const llm = new FakeLiveLlm([{turnComplete: true}]);
     const agent = new LlmAgent({name: 'agent', model: llm});
@@ -1954,6 +2158,136 @@ describe('Runner.runLive', () => {
       capturedContext?.activeStreamingTools?.['monitor_stock_price']?.task,
     ).toBeUndefined();
   });
+
+  it.each([
+    {replaceEvent: false, finalMedia: false, earlyExit: false},
+    {replaceEvent: false, finalMedia: false, earlyExit: true},
+    {replaceEvent: false, finalMedia: true, earlyExit: false},
+    {replaceEvent: false, finalMedia: true, earlyExit: true},
+    {replaceEvent: true, finalMedia: false, earlyExit: false},
+    {replaceEvent: true, finalMedia: false, earlyExit: true},
+    {replaceEvent: true, finalMedia: true, earlyExit: false},
+    {replaceEvent: true, finalMedia: true, earlyExit: true},
+  ])(
+    'filters inline media after onEventCallback and preserves event identity (replaceEvent=$replaceEvent, finalMedia=$finalMedia, earlyExit=$earlyExit)',
+    async ({replaceEvent, finalMedia, earlyExit}) => {
+      const buildContent = (media: boolean): Content => ({
+        role: 'model',
+        parts: [
+          media
+            ? {inlineData: {data: 'AAA=', mimeType: 'audio/pcm'}}
+            : {text: 'transcript'},
+        ],
+      });
+
+      const runLiveSpy = vi.fn();
+      let sourceSnapshot:
+        | {id: string; invocationId: string; timestamp: number; author?: string}
+        | undefined;
+
+      const mediaAgent = new (class extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          runLiveSpy();
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: buildContent(!finalMedia),
+          });
+        }
+      })({name: 'mediaAgent'});
+
+      const transformPlugin = new (class extends BasePlugin {
+        constructor() {
+          super('transformPlugin');
+        }
+        override async beforeRunCallback(): Promise<Content | undefined> {
+          return earlyExit ? buildContent(!finalMedia) : undefined;
+        }
+        override async onEventCallback({
+          event,
+        }: {
+          invocationContext: InvocationContext;
+          event: Event;
+        }): Promise<Event | undefined> {
+          sourceSnapshot = {
+            id: event.id,
+            invocationId: event.invocationId,
+            timestamp: event.timestamp,
+            author: event.author,
+          };
+          if (replaceEvent) {
+            return createEvent({
+              content: buildContent(finalMedia),
+            });
+          }
+          event.content = buildContent(finalMedia);
+          return undefined;
+        }
+      })();
+
+      const localSessionService = new InMemorySessionService();
+      const createdSession = await localSessionService.createSession({
+        appName: 'liveMediaApp',
+        userId: 'user-1',
+        sessionId: 'session-live-media',
+      });
+      const runner = new Runner({
+        appName: 'liveMediaApp',
+        agent: mediaAgent,
+        sessionService: localSessionService,
+        plugins: [transformPlugin],
+      });
+
+      const queue = new LiveRequestQueue();
+      queue.close();
+      const events: Event[] = [];
+      try {
+        for await (const event of runner.runLive({
+          userId: 'user-1',
+          sessionId: createdSession.id,
+          liveRequestQueue: queue,
+        })) {
+          events.push(event);
+        }
+      } finally {
+        await runner.close();
+      }
+
+      expect(runLiveSpy).toHaveBeenCalledTimes(earlyExit ? 0 : 1);
+      expect(events).toHaveLength(1);
+      expect(events[0].id).toBe(sourceSnapshot?.id);
+      expect(events[0].invocationId).toBe(sourceSnapshot?.invocationId);
+      expect(events[0].invocationId).not.toBe('');
+      expect(events[0].timestamp).toBe(sourceSnapshot?.timestamp);
+      expect(events[0].author).toBe(earlyExit ? 'model' : 'mediaAgent');
+      expect(events[0].content).toEqual(buildContent(finalMedia));
+
+      const storedSession = await localSessionService.getSession({
+        appName: 'liveMediaApp',
+        userId: 'user-1',
+        sessionId: createdSession.id,
+      });
+      if (finalMedia) {
+        expect(storedSession?.events).toEqual([]);
+      } else {
+        expect(storedSession?.events).toHaveLength(1);
+        expect(storedSession?.events[0]).toMatchObject({
+          id: events[0].id,
+          invocationId: events[0].invocationId,
+          timestamp: events[0].timestamp,
+          author: events[0].author,
+          content: events[0].content,
+        });
+      }
+    },
+  );
 });
 
 /**

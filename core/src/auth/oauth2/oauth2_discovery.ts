@@ -5,10 +5,41 @@
  */
 
 import {z} from 'zod';
+import {InputValidationError} from '../../errors/input_validation_error.js';
+import {formatError} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
+import {
+  MAX_HOSTNAME_LENGTH,
+  assertSafeOutboundUrl,
+  hasAuthorityBackslash,
+  hasControlChar,
+  isCloudMetadataHostname,
+} from '../../utils/resource_name_validation.js';
+import {
+  isInternalDomainHostname,
+  isIpAddress,
+  isLocalhostHostname,
+  isNonGlobalAddress,
+  normalizeHost,
+  stripTrailingDots,
+} from '../../utils/ssrf_guard.js';
+
+/** Deadline for OAuth2 metadata discovery HTTP requests, in milliseconds. */
+const DISCOVERY_FETCH_TIMEOUT_MS = 5_000;
 
 /**
  * Represents the OAuth2 authorization server metadata per RFC8414.
+ */
+export interface AuthorizationServerMetadata {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  scopes_supported?: string[];
+  registration_endpoint?: string;
+}
+
+/**
+ * Zod schema for validating OAuth2 authorization server metadata per RFC8414.
  */
 export const AuthorizationServerMetadataSchema = z.object({
   issuer: z.string(),
@@ -16,23 +47,121 @@ export const AuthorizationServerMetadataSchema = z.object({
   token_endpoint: z.string(),
   scopes_supported: z.array(z.string()).optional(),
   registration_endpoint: z.string().optional(),
-});
-
-export type AuthorizationServerMetadata = z.infer<
-  typeof AuthorizationServerMetadataSchema
->;
+}) satisfies z.ZodType<AuthorizationServerMetadata>;
 
 /**
  * Represents the OAuth2 protected resource metadata per RFC9728.
  */
+export interface ProtectedResourceMetadata {
+  resource: string;
+  authorization_servers: string[];
+}
+
+/**
+ * Zod schema for validating OAuth2 protected resource metadata per RFC9728.
+ */
 export const ProtectedResourceMetadataSchema = z.object({
   resource: z.string(),
   authorization_servers: z.array(z.string()).default([]),
-});
+}) satisfies z.ZodType<ProtectedResourceMetadata, unknown>;
 
-export type ProtectedResourceMetadata = z.infer<
-  typeof ProtectedResourceMetadataSchema
->;
+/**
+ * Validates an OAuth2 discovery metadata endpoint URL with
+ * `assertSafeOutboundUrl(..., {requireHttps: true, allowUnresolvedInBrowser: true})`.
+ *
+ * Returns the canonical `URL.href`, `''` when `value` is blank and
+ * `allowEmpty` is `true`, or `undefined` when validation fails.
+ */
+export async function validateDiscoveredEndpointUrl({
+  fieldName,
+  value,
+  allowEmpty = false,
+}: {
+  fieldName: string;
+  value: string | undefined;
+  allowEmpty?: boolean;
+}): Promise<string | undefined> {
+  if (typeof value !== 'string') {
+    if (allowEmpty) {
+      return '';
+    }
+    logger.warn(`Missing or invalid discovered ${fieldName}.`);
+    return undefined;
+  }
+  if (hasControlChar(value)) {
+    logger.warn(
+      `Unsafe discovered ${fieldName}: control characters are not allowed.`,
+    );
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    if (allowEmpty) {
+      return '';
+    }
+    logger.warn(`Missing discovered ${fieldName}.`);
+    return undefined;
+  }
+  try {
+    const parsed = await assertSafeOutboundUrl(trimmed, {
+      requireHttps: true,
+      allowUnresolvedInBrowser: true,
+    });
+    return parsed.href;
+  } catch (e: unknown) {
+    if (e instanceof InputValidationError) {
+      logger.warn(`Unsafe discovered ${fieldName}: ${e.message}`);
+      return undefined;
+    }
+    throw e;
+  }
+}
+
+async function validateAuthServerMetadataEndpoints(
+  metadata: AuthorizationServerMetadata,
+): Promise<AuthorizationServerMetadata | undefined> {
+  const authorizationEndpoint = await validateDiscoveredEndpointUrl({
+    fieldName: 'authorization_endpoint',
+    value: metadata.authorization_endpoint,
+    allowEmpty: true,
+  });
+  if (authorizationEndpoint === undefined) {
+    return undefined;
+  }
+
+  const tokenEndpoint = await validateDiscoveredEndpointUrl({
+    fieldName: 'token_endpoint',
+    value: metadata.token_endpoint,
+    allowEmpty: true,
+  });
+  if (tokenEndpoint === undefined) {
+    return undefined;
+  }
+
+  if (metadata.registration_endpoint === undefined) {
+    return {
+      ...metadata,
+      authorization_endpoint: authorizationEndpoint,
+      token_endpoint: tokenEndpoint,
+    };
+  }
+
+  const registrationEndpoint = await validateDiscoveredEndpointUrl({
+    fieldName: 'registration_endpoint',
+    value: metadata.registration_endpoint,
+    allowEmpty: true,
+  });
+  if (registrationEndpoint === undefined) {
+    return undefined;
+  }
+
+  return {
+    ...metadata,
+    authorization_endpoint: authorizationEndpoint,
+    token_endpoint: tokenEndpoint,
+    registration_endpoint: registrationEndpoint,
+  };
+}
 
 /**
  * Implements Metadata discovery for OAuth2 following RFC8414 and RFC9728.
@@ -44,21 +173,22 @@ export class OAuth2DiscoveryManager {
   async discoverAuthServerMetadata(
     issuerUrl: string,
   ): Promise<AuthorizationServerMetadata | undefined> {
-    if (!validateDiscoveryUrl(issuerUrl)) {
-      return undefined;
-    }
-
-    let baseUrl: string;
-    let path: string;
-
+    let url: URL;
     try {
-      const url = new URL(issuerUrl);
-      baseUrl = `${url.protocol}//${url.host}`;
-      path = url.pathname;
-    } catch (e) {
-      logger.warn(`Failed to parse issuerUrl ${issuerUrl}: ${e}`);
-      return undefined;
+      url = await assertSafeOutboundUrl(issuerUrl, {
+        requireHttps: true,
+        allowUnresolvedInBrowser: true,
+      });
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        logger.warn(`Unsafe discovery URL for issuerUrl: ${e.message}`);
+        return undefined;
+      }
+      throw e;
     }
+
+    const baseUrl = `${url.protocol}//${url.host}`;
+    const path = url.pathname;
 
     const endpointsToTry: string[] = [];
 
@@ -82,10 +212,11 @@ export class OAuth2DiscoveryManager {
           headers: {
             Accept: 'application/json',
           },
-          // Never follow redirects: validateDiscoveryUrl only checks the
+          // Never follow redirects: assertSafeOutboundUrl only checks the
           // initial URL, so following a 3xx would let a validated host
           // redirect discovery to a private/cloud-metadata address (CWE-918).
           redirect: 'error',
+          signal: AbortSignal.timeout(DISCOVERY_FETCH_TIMEOUT_MS),
         });
 
         if (!response.ok) {
@@ -97,16 +228,23 @@ export class OAuth2DiscoveryManager {
 
         // Validate issuer to defend against MIX-UP attacks
         if (
-          metadata.issuer.replace(/\/$/, '') === issuerUrl.replace(/\/$/, '')
+          metadata.issuer.replace(/\/+$/, '') !== issuerUrl.replace(/\/+$/, '')
         ) {
-          return metadata;
-        } else {
           logger.warn(
             `Issuer in metadata ${metadata.issuer} does not match issuerUrl ${issuerUrl}`,
           );
+          continue;
         }
-      } catch (e) {
-        logger.debug(`Failed to fetch metadata from ${endpoint}: ${e}`);
+
+        const validatedMetadata =
+          await validateAuthServerMetadataEndpoints(metadata);
+        if (validatedMetadata) {
+          return validatedMetadata;
+        }
+      } catch (e: unknown) {
+        logger.debug(
+          `Failed to fetch metadata from ${endpoint}: ${formatError(e)}`,
+        );
       }
     }
 
@@ -119,21 +257,22 @@ export class OAuth2DiscoveryManager {
   async discoverResourceMetadata(
     resourceUrl: string,
   ): Promise<ProtectedResourceMetadata | undefined> {
-    if (!validateDiscoveryUrl(resourceUrl)) {
-      return undefined;
-    }
-
-    let baseUrl: string;
-    let path: string;
-
+    let url: URL;
     try {
-      const url = new URL(resourceUrl);
-      baseUrl = `${url.protocol}//${url.host}`;
-      path = url.pathname;
-    } catch (e) {
-      logger.warn(`Failed to parse resourceUrl ${resourceUrl}: ${e}`);
-      return undefined;
+      url = await assertSafeOutboundUrl(resourceUrl, {
+        requireHttps: true,
+        allowUnresolvedInBrowser: true,
+      });
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        logger.warn(`Unsafe discovery URL for resourceUrl: ${e.message}`);
+        return undefined;
+      }
+      throw e;
     }
+
+    const baseUrl = `${url.protocol}//${url.host}`;
+    const path = url.pathname;
 
     let wellKnownEndpoint: string;
     if (path && path !== '/') {
@@ -148,10 +287,11 @@ export class OAuth2DiscoveryManager {
         headers: {
           Accept: 'application/json',
         },
-        // Never follow redirects: validateDiscoveryUrl only checks the
+        // Never follow redirects: assertSafeOutboundUrl only checks the
         // initial URL, so following a 3xx would let a validated host
         // redirect discovery to a private/cloud-metadata address (CWE-918).
         redirect: 'error',
+        signal: AbortSignal.timeout(DISCOVERY_FETCH_TIMEOUT_MS),
       });
 
       if (!response.ok) {
@@ -162,7 +302,8 @@ export class OAuth2DiscoveryManager {
       const metadata = ProtectedResourceMetadataSchema.parse(data);
 
       if (
-        metadata.resource.replace(/\/$/, '') === resourceUrl.replace(/\/$/, '')
+        metadata.resource.replace(/\/+$/, '') ===
+        resourceUrl.replace(/\/+$/, '')
       ) {
         return metadata;
       } else {
@@ -170,8 +311,10 @@ export class OAuth2DiscoveryManager {
           `Resource in metadata ${metadata.resource} does not match resourceUrl ${resourceUrl}`,
         );
       }
-    } catch (e) {
-      logger.debug(`Failed to fetch metadata from ${wellKnownEndpoint}: ${e}`);
+    } catch (e: unknown) {
+      logger.debug(
+        `Failed to fetch metadata from ${wellKnownEndpoint}: ${formatError(e)}`,
+      );
     }
 
     return undefined;
@@ -179,16 +322,18 @@ export class OAuth2DiscoveryManager {
 }
 
 /**
- * Normalises the hostname returned by the WHATWG URL parser so that
- * IPv4-mapped IPv6 addresses (e.g. [::ffff:7f00:1]) are converted to
- * their canonical dotted-decimal IPv4 form (127.0.0.1) before any
- * blocklist checks are applied.
+ * Normalises the hostname returned by the WHATWG URL parser by stripping
+ * trailing dots (e.g. `localhost.` -> `localhost`) and converting IPv4-mapped
+ * IPv6 addresses (e.g. `[::ffff:7f00:1]`) to their canonical dotted-decimal
+ * IPv4 form (`127.0.0.1`) before any blocklist checks are applied.
  *
- * Without this step an attacker can bypass every IPv4 block by encoding
- * the address as its IPv4-mapped IPv6 equivalent (CWE-918).
+ * Without these steps an attacker can bypass hostname or IPv4 blocklists using
+ * fully qualified trailing-dot DNS names or IPv4-mapped IPv6 equivalents
+ * (CWE-918).
  */
 export function normaliseHostname(raw: string): string {
-  const stripped = raw.replace(/^\[|\]$/g, '');
+  const withoutTrailingDots = stripTrailingDots(raw);
+  const stripped = withoutTrailingDots.replace(/^\[|\]$/g, '');
   const m = stripped.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
   if (m) {
     const hi = parseInt(m[1], 16);
@@ -196,63 +341,73 @@ export function normaliseHostname(raw: string): string {
     return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff].join('.');
   }
   const mDot = stripped.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mDot) return mDot[1];
-  return raw;
+  if (mDot) {
+    return mDot[1];
+  }
+  return withoutTrailingDots;
 }
+
+/**
+ * Validates that an OAuth2 discovery URL uses HTTPS, carries no control
+ * characters, authority backslashes, or embedded credentials, and does not
+ * target localhost, cloud metadata endpoints, `.local`/`.internal` hostnames,
+ * or non-global IP literals.
+ */
 export function validateDiscoveryUrl(urlStr: string): boolean {
   try {
+    if (typeof urlStr !== 'string') {
+      logger.warn('Failed to parse discovery URL.');
+      return false;
+    }
+    if (hasControlChar(urlStr)) {
+      logger.warn('Unsafe discovery URL: control characters are not allowed.');
+      return false;
+    }
+    if (hasAuthorityBackslash(urlStr.trim())) {
+      logger.warn(
+        'Unsafe discovery URL: authority must not contain backslashes.',
+      );
+      return false;
+    }
+
     const url = new URL(urlStr);
     if (url.protocol !== 'https:') {
       logger.warn(`Unsafe protocol for discovery URL: ${url.protocol}`);
       return false;
     }
+    if (url.username || url.password) {
+      logger.warn(
+        'Unsafe discovery URL: embedded credentials are not allowed.',
+      );
+      return false;
+    }
 
     const host = normaliseHostname(url.hostname.toLowerCase());
+    if (!host) {
+      logger.warn('Unsafe host for discovery URL: empty hostname');
+      return false;
+    }
+    if (url.hostname.length > MAX_HOSTNAME_LENGTH) {
+      logger.warn(
+        'Unsafe host for discovery URL: hostname exceeds maximum length',
+      );
+      return false;
+    }
 
-    // Block localhost, cloud metadata, and common private IP ranges
+    const addr = normalizeHost(host);
     if (
-      host === 'localhost' ||
-      host === 'metadata.google.internal' ||
-      host === 'metadata.goog' ||
-      host.startsWith('127.') ||
-      host === '[::1]' ||
-      host === '[::]' ||
-      host === '0.0.0.0' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      host.startsWith('169.254.')
+      isLocalhostHostname(host) ||
+      isCloudMetadataHostname(host) ||
+      isInternalDomainHostname(host) ||
+      (isIpAddress(addr) && isNonGlobalAddress(addr))
     ) {
       logger.warn(`Unsafe host for discovery URL: ${host}`);
       return false;
     }
 
-    // Check for 172.16.x.x - 172.31.x.x
-    const match = host.match(/^172\.(\d+)\./);
-    if (match) {
-      const secondOctet = parseInt(match[1], 10);
-      if (secondOctet >= 16 && secondOctet <= 31) {
-        logger.warn(`Unsafe host for discovery URL: ${host}`);
-        return false;
-      }
-    }
-
-    // RFC 6598: CGNAT shared space 100.64.0.0/10
-    const cgnatMatch = host.match(/^100\.(\d+)\./);
-    if (cgnatMatch) {
-      const secondOctet = parseInt(cgnatMatch[1], 10);
-      if (secondOctet >= 64 && secondOctet <= 127) {
-        logger.warn(`Unsafe host for discovery URL: ${host}`);
-        return false;
-      }
-    }
-    // Block IPv6 ULA (fc00::/7) and link-local (fe80::/10).
-    if (/^\[(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/i.test(url.hostname)) {
-      logger.warn(`Unsafe host for discovery URL: ${url.hostname}`);
-      return false;
-    }
     return true;
-  } catch (e) {
-    logger.warn(`Failed to parse URL for validation ${urlStr}: ${e}`);
+  } catch {
+    logger.warn('Failed to parse discovery URL.');
     return false;
   }
 }

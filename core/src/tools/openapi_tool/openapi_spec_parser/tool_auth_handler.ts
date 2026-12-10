@@ -18,6 +18,7 @@ import {
   ExchangeResult,
 } from '../../../auth/exchanger/base_credential_exchanger.js';
 import {OAuth2CredentialRefresher} from '../../../auth/oauth2/oauth2_credential_refresher.js';
+import {internalStateKey} from '../../../sessions/internal_state.js';
 import {formatError} from '../../../utils/error_utils.js';
 import {experimental} from '../../../utils/experimental.js';
 import {stableHash} from '../../../utils/hash_utils.js';
@@ -75,12 +76,13 @@ export class ToolContextCredentialStore {
   constructor(private readonly context: Context) {}
 
   /**
-   * Returns the state key that holds the credential exchanged for this scheme
-   * and credential pair.
+   * Returns the internal session state key that holds the credential exchanged
+   * for this scheme and credential pair.
    *
-   * Both operands are hashed into the key, so two tools configured with
-   * different schemes, or with different credentials under one scheme, never
-   * share a slot.
+   * Both operands are hashed into the key under the reserved `__adk_internal_`
+   * prefix, so two tools configured with different schemes or credentials never
+   * share a slot, caller ingress cannot pre-seed it, and `publicSession`
+   * redacts it on egress.
    *
    * The key deliberately carries no `temp:` prefix. Session state is a copy and
    * only the delta is persisted, and `temp:` is cleared at the end of a run,
@@ -96,7 +98,9 @@ export class ToolContextCredentialStore {
     const credentialName = authCredential
       ? `${authCredential.authType}_${stableHash(authCredential)}`
       : '';
-    return `${schemeName}_${credentialName}_existing_exchanged_credential`;
+    return internalStateKey(
+      `tool_cred_${schemeName}_${credentialName}_existing_exchanged_credential`,
+    );
   }
 
   /**
@@ -127,14 +131,25 @@ export class ToolContextCredentialStore {
     return stored;
   }
 
+  /**
+   * Persists a deep clone of `credential` into session state under `key`,
+   * omitting `oauth2.clientSecret` so client secrets are not written to
+   * session state.
+   */
   storeCredential(key: string, credential: AuthCredential) {
     // Use State.set so the credential is recorded in the state delta and
     // persisted to the session. A plain assignment (`state[key] = ...`) sets
     // an own property on the State instance that is never committed, so the
     // exchanged credential would be re-created on every tool invocation.
     // The JSON round trip drops `undefined` members and detaches the stored
-    // value from the caller's object.
-    this.context.state.set(key, JSON.parse(JSON.stringify(credential)));
+    // value from the caller's object. Strip `oauth2.clientSecret` so client
+    // secrets are not persisted into session state; refresh rehydrates it from
+    // the tool's configured credential.
+    const sanitized = JSON.parse(JSON.stringify(credential)) as AuthCredential;
+    if (sanitized.oauth2) {
+      delete sanitized.oauth2.clientSecret;
+    }
+    this.context.state.set(key, sanitized);
   }
 
   /**

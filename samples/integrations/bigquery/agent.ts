@@ -5,12 +5,13 @@
  */
 
 /**
- * BigQuery Toolset (`BigQueryToolset`, `BigQueryTool`, `BigQueryCredentialsConfig`, `BigQueryToolConfig`)
+ * BigQuery Toolset (`BigQueryToolset`, `GoogleTool`, `BigQueryCredentialsConfig`, `BigQueryToolConfig`)
  * ../../../docs/guides/integrations/bigquery/index.md
  *
- * An `LlmAgent` equipped with `BigQueryToolset` and a custom `BigQueryTool`
- * from `@google/adk-integrations` for inspecting BigQuery datasets and tables
- * and running SQL queries with configured write modes.
+ * An `LlmAgent` equipped with `BigQueryToolset` from `@google/adk-integrations`
+ * and a custom `GoogleTool` from `@google/adk` for inspecting BigQuery datasets
+ * and tables, running and dry-running SQL queries, forecasting time series, and
+ * analyzing metric contributions.
  *
  * Prerequisites:
  *   npm install @google-cloud/bigquery
@@ -24,10 +25,9 @@
  * Try "List datasets in project bigquery-public-data."
  */
 
-import {LlmAgent} from '@google/adk';
+import {GoogleTool, LlmAgent} from '@google/adk';
 import {
   BigQueryCredentialsConfig,
-  BigQueryTool,
   BigQueryToolConfig,
   BigQueryToolset,
   WriteMode,
@@ -41,7 +41,9 @@ export const credentialsConfig = new BigQueryCredentialsConfig({
 });
 
 export const toolConfig = new BigQueryToolConfig({
-  writeMode: WriteMode.BLOCKED,
+  writeMode: WriteMode.PROTECTED,
+  maxQueryResultRows: 50,
+  applicationName: 'bigquery-data-assistant',
 });
 
 export const bigQueryToolset = new BigQueryToolset({
@@ -53,11 +55,14 @@ export const bigQueryToolset = new BigQueryToolset({
     'list_table_ids',
     'get_table_info',
     'execute_sql',
+    'forecast',
+    'analyze_contribution',
+    'ask_data_insights',
   ],
 });
 
-export const summarizeBigQueryTargetTool = new BigQueryTool({
-  name: 'summarize_bigquery_target',
+export const summarizeBigQueryTargetTool = new GoogleTool({
+  name: 'summarizeBigQueryTarget',
   description:
     'Formats a fully-qualified BigQuery table identifier for a project, dataset, and table.',
   parameters: z.object({
@@ -66,20 +71,23 @@ export const summarizeBigQueryTargetTool = new BigQueryTool({
     tableId: z.string().describe('BigQuery table ID.'),
   }),
   credentialsConfig,
-  toolConfig,
-  execute: async ({projectId, datasetId, tableId, credentials}) => ({
+  toolSettings: toolConfig,
+  execute: async ({projectId, datasetId, tableId, credentials, settings}) => ({
     fullTableId: `${projectId}.${datasetId}.${tableId}`,
     authenticated: credentials !== undefined,
+    writeMode: settings?.writeMode,
   }),
 });
 
 export const rootAgent = new LlmAgent({
-  name: 'bigquery_data_assistant',
+  name: 'bigqueryDataAssistant',
   model: 'gemini-flash-latest',
   description:
-    'Explores BigQuery datasets and tables and runs SQL queries using BigQueryToolset.',
+    'Explores BigQuery datasets and tables, runs and dry-runs SQL queries, forecasts time series, and analyzes metric contributions using BigQueryToolset.',
   instruction:
     'You are a BigQuery data assistant. Use the BigQuery metadata tools to ' +
-    'inspect datasets and tables before running SQL queries with execute_sql.',
+    'inspect datasets and tables before validating or running SQL queries with ' +
+    'execute_sql (including dry_run), forecasting time series with forecast, ' +
+    'or analyzing metric changes with analyze_contribution.',
   tools: [bigQueryToolset, summarizeBigQueryTargetTool],
 });

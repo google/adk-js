@@ -7,6 +7,7 @@
 import {type BigQuery, type Query} from '@google-cloud/bigquery';
 import {type managedwriter} from '@google-cloud/bigquery-storage';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {BatchProcessor} from '../../src/bigquery_analytics/batch_processor.js';
 import {
   type BigQueryLoggerConfig,
   resolveLoggerConfig,
@@ -258,5 +259,35 @@ describe('WriterLifecycle', () => {
       queue_full: 1,
       shutdown_timeout: 2,
     });
+  });
+
+  it('aggregates prototype-key drop reasons while preserving Object.prototype', async () => {
+    const batchDropStats: Record<string, number> = Object.fromEntries([
+      ['constructor', 2],
+      ['toString', 1],
+      ['__proto__', 3],
+    ]);
+    vi.spyOn(BatchProcessor.prototype, 'getDropStats').mockReturnValue(
+      batchDropStats,
+    );
+
+    const writer = lifecycle({bigQuery: fakeBigQuery().bigQuery});
+    try {
+      await expect(writer.ensureStarted()).resolves.toBe('ok');
+      writer.countLocalDrop('constructor', 1);
+
+      const stats = writer.getDropStats();
+
+      expect(Object.getPrototypeOf(stats)).toBe(Object.prototype);
+      expect(Object.hasOwn(stats, 'constructor')).toBe(true);
+      expect(stats['constructor']).toBe(3);
+      expect(Object.hasOwn(stats, 'toString')).toBe(true);
+      expect(stats['toString']).toBe(1);
+      expect(Object.hasOwn(stats, '__proto__')).toBe(true);
+      expect(stats['__proto__']).toBe(3);
+      expect(Object.hasOwn(stats, 'valueOf')).toBe(false);
+    } finally {
+      await writer.shutdown({onReleased});
+    }
   });
 });

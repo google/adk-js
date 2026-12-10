@@ -6,8 +6,13 @@
 
 import type {Bucket, File, StorageOptions} from '@google-cloud/storage';
 import {createPartFromBase64, createPartFromText, Part} from '@google/genai';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
+import {
+  buildGcsArtifactKey,
+  SAFE_ARTIFACT_SEGMENT_RE,
+} from '../utils/resource_name_validation.js';
 
 import {
   ArtifactVersion,
@@ -49,9 +54,15 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 
   async saveArtifact(request: SaveArtifactRequest): Promise<number> {
+    buildGcsArtifactKey({
+      appName: request.appName,
+      userId: request.userId,
+      sessionId: request.sessionId,
+      filename: request.filename,
+    });
     if (
       !request.artifact.inlineData &&
-      !request.artifact.text &&
+      request.artifact.text == null &&
       !request.artifact.fileData
     ) {
       throw new Error('Artifact must have either inlineData or text content.');
@@ -61,8 +72,11 @@ export class GcsArtifactService implements BaseArtifactService {
     const version = versions.length > 0 ? Math.max(...versions) + 1 : 0;
     const bucket = await this.getBucket();
     const file = bucket.file(
-      getFileName({
-        ...request,
+      buildGcsArtifactKey({
+        appName: request.appName,
+        userId: request.userId,
+        sessionId: request.sessionId,
+        filename: request.filename,
         version,
       }),
     );
@@ -83,7 +97,7 @@ export class GcsArtifactService implements BaseArtifactService {
       );
 
       return version;
-    } else if (request.artifact.text !== undefined) {
+    } else if (request.artifact.text != null) {
       await file.save(request.artifact.text, {
         contentType: 'text/plain',
         metadata: {
@@ -112,24 +126,33 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 
   async loadArtifact(request: LoadArtifactRequest): Promise<Part | undefined> {
+    const validatedKey = buildGcsArtifactKey({
+      appName: request.appName,
+      userId: request.userId,
+      sessionId: request.sessionId,
+      filename: request.filename,
+      version: request.version,
+    });
+
     try {
-      let version = request.version;
-      if (version === undefined) {
+      let objectKey = validatedKey;
+      if (request.version === undefined) {
         const versions = await this.listVersions(request);
 
         if (versions.length === 0) {
           return undefined;
         }
 
-        version = Math.max(...versions);
+        objectKey = buildGcsArtifactKey({
+          appName: request.appName,
+          userId: request.userId,
+          sessionId: request.sessionId,
+          filename: request.filename,
+          version: Math.max(...versions),
+        });
       }
 
-      const file = (await this.getBucket()).file(
-        getFileName({
-          ...request,
-          version,
-        }),
-      );
+      const file = (await this.getBucket()).file(objectKey);
       const [metadata] = await file.getMetadata();
       const customMeta = (metadata.metadata ?? {}) as Record<string, unknown>;
       const fileUri = customMeta[GCS_FILE_URI_METADATA_KEY] as
@@ -178,8 +201,29 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 
   async listArtifactKeys(request: ListArtifactKeysRequest): Promise<string[]> {
-    const sessionPrefix = `${request.appName}/${request.userId}/${request.sessionId}/`;
-    const usernamePrefix = `${request.appName}/${request.userId}/user/`;
+    const appName = assertSafeArtifactSegment(request.appName, 'appName');
+    const userId = assertSafeArtifactSegment(request.userId, 'userId');
+    const usernamePrefix = `${appName}/${userId}/user/`;
+
+    if (request.sessionId === undefined) {
+      const bucket = await this.getBucket();
+      const [userSessionFiles] = await bucket.getFiles({
+        prefix: usernamePrefix,
+      });
+      return extractArtifactKeys(
+        userSessionFiles,
+        usernamePrefix,
+        'user:',
+      ).sort((a, b) => a.localeCompare(b));
+    }
+
+    const sessionId = assertSafeArtifactSegment(request.sessionId, 'sessionId');
+    if (sessionId === 'user') {
+      throw new InputValidationError(
+        "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
+      );
+    }
+    const sessionPrefix = `${appName}/${userId}/${sessionId}/`;
     const bucket = await this.getBucket();
     const [[sessionFiles], [userSessionFiles]] = await Promise.all([
       bucket.getFiles({prefix: sessionPrefix}),
@@ -199,8 +243,11 @@ export class GcsArtifactService implements BaseArtifactService {
     await Promise.all(
       versions.map((version) => {
         const file = bucket.file(
-          getFileName({
-            ...request,
+          buildGcsArtifactKey({
+            appName: request.appName,
+            userId: request.userId,
+            sessionId: request.sessionId,
+            filename: request.filename,
             version,
           }),
         );
@@ -213,7 +260,12 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 
   async listVersions(request: ListVersionsRequest): Promise<number[]> {
-    const prefix = getFileName(request);
+    const prefix = buildGcsArtifactKey({
+      appName: request.appName,
+      userId: request.userId,
+      sessionId: request.sessionId,
+      filename: request.filename,
+    });
     // We need to add a trailing slash to prefix to ensure we only get children
     const searchPrefix = prefix + '/';
     const bucket = await this.getBucket();
@@ -254,22 +306,33 @@ export class GcsArtifactService implements BaseArtifactService {
   async getArtifactVersion(
     request: LoadArtifactRequest,
   ): Promise<ArtifactVersion | undefined> {
+    const validatedKey = buildGcsArtifactKey({
+      appName: request.appName,
+      userId: request.userId,
+      sessionId: request.sessionId,
+      filename: request.filename,
+      version: request.version,
+    });
+
     try {
       let version = request.version;
+      let objectKey = validatedKey;
       if (version === undefined) {
         const versions = await this.listVersions(request);
         if (versions.length === 0) {
           return undefined;
         }
         version = Math.max(...versions);
+        objectKey = buildGcsArtifactKey({
+          appName: request.appName,
+          userId: request.userId,
+          sessionId: request.sessionId,
+          filename: request.filename,
+          version,
+        });
       }
 
-      const file = (await this.getBucket()).file(
-        getFileName({
-          ...request,
-          version,
-        }),
-      );
+      const file = (await this.getBucket()).file(objectKey);
 
       const [metadata] = await file.getMetadata();
 
@@ -289,21 +352,13 @@ export class GcsArtifactService implements BaseArtifactService {
   }
 }
 
-function getFileName({
-  appName,
-  userId,
-  sessionId,
-  filename,
-  version,
-}: LoadArtifactRequest): string {
-  const isUser = filename.startsWith('user:');
-  const cleanFilename = isUser ? filename.substring(5) : filename;
-
-  const prefix = isUser
-    ? `${appName}/${userId}/user/${cleanFilename}`
-    : `${appName}/${userId}/${sessionId}/${cleanFilename}`;
-
-  return version !== undefined ? `${prefix}/${version}` : prefix;
+function assertSafeArtifactSegment(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !SAFE_ARTIFACT_SEGMENT_RE.test(value)) {
+    throw new InputValidationError(
+      `Invalid ${label}: value contains disallowed characters.`,
+    );
+  }
+  return value;
 }
 
 /**

@@ -4,11 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
 import {
   AuthCredential,
   AuthCredentialTypes,
   AuthScheme,
   credentialToParam,
+  InputValidationError,
   INTERNAL_AUTH_PREFIX,
   OpenIdConfig,
   openidRecordToSchemeCredential,
@@ -20,6 +23,20 @@ import {
   tokenToSchemeCredential,
 } from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+const OPENID_DISCOVERY_URL =
+  'https://accounts.example/.well-known/openid-configuration';
 
 const BEARER_JWT_SCHEME = {
   type: 'http',
@@ -260,6 +277,8 @@ describe('auth helpers', () => {
 
   describe('openidUrlToSchemeCredential', () => {
     beforeEach(() => {
+      lookupMock.mockReset();
+      lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
       vi.stubGlobal('fetch', vi.fn());
     });
 
@@ -277,7 +296,7 @@ describe('auth helpers', () => {
       );
 
       const [scheme, credential] = await openidUrlToSchemeCredential(
-        'openid_url',
+        OPENID_DISCOVERY_URL,
         SCOPES,
         OPENID_CREDENTIAL_RECORD,
       );
@@ -290,7 +309,8 @@ describe('auth helpers', () => {
       expect(credential.oauth2?.clientSecret).toBe('client_secret');
       expect(credential.oauth2?.redirectUri).toBe('redirect_uri');
       expect(fetch).toHaveBeenCalledTimes(1);
-      expect(vi.mocked(fetch).mock.calls[0][0]).toBe('openid_url');
+      expect(vi.mocked(fetch).mock.calls[0][0]).toBe(OPENID_DISCOVERY_URL);
+      expect(vi.mocked(fetch).mock.calls[0][1]?.redirect).toBe('error');
       expect(vi.mocked(fetch).mock.calls[0][1]?.signal).toBeDefined();
     });
 
@@ -304,23 +324,25 @@ describe('auth helpers', () => {
       );
 
       const [scheme] = await openidUrlToSchemeCredential(
-        'openid_url',
+        OPENID_DISCOVERY_URL,
         SCOPES,
         OPENID_CREDENTIAL_RECORD,
       );
 
-      expect(scheme.openIdConnectUrl).toBe('openid_url');
+      expect(scheme.openIdConnectUrl).toBe(OPENID_DISCOVERY_URL);
     });
 
     it('throws when the discovery request rejects', async () => {
       vi.mocked(fetch).mockRejectedValue(new Error('Test Error'));
 
       await expect(
-        openidUrlToSchemeCredential('openid_url', [], {
+        openidUrlToSchemeCredential(OPENID_DISCOVERY_URL, [], {
           client_id: 'client_id',
           client_secret: 'client_secret',
         }),
-      ).rejects.toThrow('Failed to fetch OpenID configuration from openid_url');
+      ).rejects.toThrow(
+        `Failed to fetch OpenID configuration from ${OPENID_DISCOVERY_URL}`,
+      );
     });
 
     it('throws when the discovery response body is not valid JSON', async () => {
@@ -329,12 +351,12 @@ describe('auth helpers', () => {
       );
 
       await expect(
-        openidUrlToSchemeCredential('openid_url', [], {
+        openidUrlToSchemeCredential(OPENID_DISCOVERY_URL, [], {
           client_id: 'client_id',
           client_secret: 'client_secret',
         }),
       ).rejects.toThrow(
-        'Invalid JSON response from OpenID configuration endpoint openid_url',
+        `Invalid JSON response from OpenID configuration endpoint ${OPENID_DISCOVERY_URL}`,
       );
     });
   });
@@ -694,6 +716,8 @@ describe('openidRecordToSchemeCredential', () => {
 
 describe('openidUrlToSchemeCredential', () => {
   beforeEach(() => {
+    lookupMock.mockReset();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
     vi.stubGlobal('fetch', vi.fn());
   });
 
@@ -705,9 +729,9 @@ describe('openidUrlToSchemeCredential', () => {
     vi.mocked(fetch).mockResolvedValue(new Response('', {status: 500}));
 
     await expect(
-      openidUrlToSchemeCredential('openid_url', [], CREDENTIAL_RECORD),
+      openidUrlToSchemeCredential(OPENID_DISCOVERY_URL, [], CREDENTIAL_RECORD),
     ).rejects.toThrow(
-      'Failed to fetch OpenID configuration from openid_url: responded with status 500',
+      `Failed to fetch OpenID configuration from ${OPENID_DISCOVERY_URL}: responded with status 500`,
     );
   });
 
@@ -715,10 +739,73 @@ describe('openidUrlToSchemeCredential', () => {
     vi.mocked(fetch).mockResolvedValue(new Response('[1, 2]', {status: 200}));
 
     await expect(
-      openidUrlToSchemeCredential('openid_url', [], CREDENTIAL_RECORD),
+      openidUrlToSchemeCredential(OPENID_DISCOVERY_URL, [], CREDENTIAL_RECORD),
     ).rejects.toThrow(
-      'Invalid JSON response from OpenID configuration endpoint openid_url',
+      `Invalid JSON response from OpenID configuration endpoint ${OPENID_DISCOVERY_URL}`,
     );
+  });
+
+  it.each([
+    'http://accounts.example/.well-known/openid-configuration',
+    'https://169.254.169.254/computeMetadata/v1/',
+    'http://169.254.169.254/latest/meta-data/',
+    'https://localhost/.well-known/openid-configuration',
+    'http://localhost/.well-known/openid-configuration',
+    'https://service.local/.well-known/openid-configuration',
+    'https://intranet.internal/.well-known/openid-configuration',
+    'https://10.0.0.1/.well-known/openid-configuration',
+    'https://127.0.0.1/.well-known/openid-configuration',
+    'https://[::1]/.well-known/openid-configuration',
+  ])('rejects SSRF or non-HTTPS discovery URL %j before fetch', async (url) => {
+    await expect(
+      openidUrlToSchemeCredential(url, [], CREDENTIAL_RECORD),
+    ).rejects.toThrow(InputValidationError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+    'rejects discovery URL resolving to non-global IP %j before fetch',
+    async (ip) => {
+      lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+
+      await expect(
+        openidUrlToSchemeCredential(
+          OPENID_DISCOVERY_URL,
+          [],
+          CREDENTIAL_RECORD,
+        ),
+      ).rejects.toThrow(InputValidationError);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows hostname-based HTTPS OpenID discovery in non-Node browsers without Node DNS', async () => {
+    lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+    vi.mocked(fetch).mockResolvedValue(
+      jsonResponse({
+        authorization_endpoint: 'https://accounts.example/auth',
+        token_endpoint: 'https://accounts.example/token',
+      }),
+    );
+
+    const originalProcess = globalThis.process;
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('process', {env: {}});
+    let schemes;
+    try {
+      schemes = await openidUrlToSchemeCredential(
+        OPENID_DISCOVERY_URL,
+        [],
+        OPENID_CREDENTIAL_RECORD,
+      );
+    } finally {
+      vi.stubGlobal('process', originalProcess);
+    }
+
+    expect(schemes[0].authorizationEndpoint).toBe(
+      'https://accounts.example/auth',
+    );
+    expect(lookupMock).not.toHaveBeenCalled();
   });
 });
 

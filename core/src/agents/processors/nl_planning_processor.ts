@@ -7,10 +7,18 @@
 import {Content, Part} from '@google/genai';
 
 import {createEvent, Event} from '../../events/event.js';
-import {appendInstructions, LlmRequest} from '../../models/llm_request.js';
+import {
+  appendInstructions,
+  isTransientUserContent,
+  LlmRequest,
+  markTransientUserContents,
+} from '../../models/llm_request.js';
 import {LlmResponse} from '../../models/llm_response.js';
 import {BasePlanner, isBasePlanner} from '../../planners/base_planner.js';
-import {isBuiltInPlanner} from '../../planners/built_in_planner.js';
+import {
+  BuiltInPlanner,
+  isBuiltInPlanner,
+} from '../../planners/built_in_planner.js';
 import {Context} from '../context.js';
 import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent} from '../llm_agent.js';
@@ -48,20 +56,44 @@ function removeThought(part: Part): Part {
  * The request contents can share part objects with the session's stored
  * events, so the parts are copied rather than changed in place.
  */
-function removeThoughtFromContents(contents: Content[]): Content[] {
-  return contents.map((content) =>
-    content.parts
-      ? {...content, parts: content.parts.map(removeThought)}
-      : content,
+function removeThoughtFromContents(llmRequest: LlmRequest): Content[] {
+  return llmRequest.contents.map((content) => {
+    if (!content.parts) {
+      return content;
+    }
+    const copied: Content = {
+      ...content,
+      parts: content.parts.map(removeThought),
+    };
+    if (isTransientUserContent(llmRequest, content)) {
+      markTransientUserContents(llmRequest, [copied]);
+    }
+    return copied;
+  });
+}
+
+/**
+ * Returns whether `planner` uses response rewriting (`processPlanningResponse`).
+ *
+ * Un-overridden `BuiltInPlanner` instances return `undefined` without needing
+ * a response-processing pass because the model marks `thought` parts itself.
+ */
+function isResponseRewritingPlanner(planner: BasePlanner): boolean {
+  return !(
+    isBuiltInPlanner(planner) &&
+    planner.processPlanningResponse ===
+      BuiltInPlanner.prototype.processPlanningResponse
   );
 }
 
 /**
  * Prepares the LLM request for the agent's planner.
  *
- * Applies a `BuiltInPlanner`'s thinking config, appends the planner's
- * planning instruction, and clears the `thought` flag on every request part
- * so that earlier planning output goes back to the model as plain text.
+ * Applies a `BuiltInPlanner`'s thinking config while leaving its contents and
+ * system instructions untouched. For other `BasePlanner` implementations,
+ * appends the planner's planning instruction and clears the `thought` flag on
+ * every request part so that earlier planning output goes back to the model as
+ * plain text.
  */
 export class NlPlanningRequestProcessor extends BaseLlmRequestProcessor {
   // eslint-disable-next-line require-yield -- this processor only mutates the request and has no event to emit
@@ -76,17 +108,17 @@ export class NlPlanningRequestProcessor extends BaseLlmRequestProcessor {
 
     if (isBuiltInPlanner(planner)) {
       planner.applyThinkingConfig(llmRequest);
-    }
+    } else {
+      const planningInstruction = planner.buildPlanningInstruction(
+        new ReadonlyContext(invocationContext),
+        llmRequest,
+      );
+      if (planningInstruction) {
+        appendInstructions(llmRequest, [planningInstruction]);
+      }
 
-    const planningInstruction = planner.buildPlanningInstruction(
-      new ReadonlyContext(invocationContext),
-      llmRequest,
-    );
-    if (planningInstruction) {
-      appendInstructions(llmRequest, [planningInstruction]);
+      llmRequest.contents = removeThoughtFromContents(llmRequest);
     }
-
-    llmRequest.contents = removeThoughtFromContents(llmRequest.contents);
   }
 }
 
@@ -94,7 +126,8 @@ export class NlPlanningRequestProcessor extends BaseLlmRequestProcessor {
  * Replaces the LLM response parts with the planner's processed parts and emits
  * a state-update event when the planner modifies session state.
  *
- * Partial responses are processed too.
+ * Skips un-overridden `BuiltInPlanner` instances. Partial responses are
+ * processed too.
  */
 export class NlPlanningResponseProcessor extends BaseLlmResponseProcessor {
   override async *runAsync(
@@ -102,7 +135,11 @@ export class NlPlanningResponseProcessor extends BaseLlmResponseProcessor {
     llmResponse: LlmResponse,
   ): AsyncGenerator<Event, void, void> {
     const planner = getPlanner(invocationContext);
-    if (!planner || !llmResponse.content?.parts?.length) {
+    if (
+      !planner ||
+      !llmResponse.content?.parts?.length ||
+      !isResponseRewritingPlanner(planner)
+    ) {
       return;
     }
 

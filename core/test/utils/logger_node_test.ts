@@ -163,4 +163,17 @@ describe('WinstonLogger', () => {
       ),
     );
   });
+
+  it('reports isLevelEnabled against the configured level', () => {
+    setLogLevel(LogLevel.WARN);
+    const activeLogger = getLogger();
+
+    expect(activeLogger.isLevelEnabled?.(LogLevel.DEBUG)).toBe(false);
+    expect(activeLogger.isLevelEnabled?.(LogLevel.INFO)).toBe(false);
+    expect(activeLogger.isLevelEnabled?.(LogLevel.WARN)).toBe(true);
+    expect(activeLogger.isLevelEnabled?.(LogLevel.ERROR)).toBe(true);
+
+    setLogLevel(LogLevel.DEBUG);
+    expect(activeLogger.isLevelEnabled?.(LogLevel.DEBUG)).toBe(true);
+  });
 });

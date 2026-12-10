@@ -4,14 +4,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
+import {statSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {afterEach, beforeEach, describe, expect, it, Mock, vi} from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  Mock,
+  vi,
+} from 'vitest';
 import {
   deployToAgentEngine,
   DeployToAgentEngineOptions,
 } from '../../src/cli/deploy/cli_deploy_agent_engine.js';
+import {WITH_UI_WARNING_MESSAGE} from '../../src/cli/deploy/deploy_utils.js';
+import {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+} from '../../src/server/adk_api_server.js';
 import {AgentLoader} from '../../src/utils/agent_loader.js';
 import {
   createTempDir,
@@ -21,20 +38,39 @@ import {
   saveToFile,
   tryToFindFileRecursively,
 } from '../../src/utils/file_utils.js';
+import {
+  createSpawnChild,
+  getGcloudSubcommandArgs as getGcloudSubcommandArgsBase,
+  IS_WIN32,
+  toExpectedGcloudArgs as toExpectedGcloudArgsBase,
+} from './deploy_test_utils.js';
 declare global {
   var fsMockTempFolder: string | undefined;
   var fsMockReaddir: Mock | undefined;
 }
 
+let fakeWinSdkRoot = '';
+let fakeWinPython = '';
+let fakeWinGcloudPy = '';
+
+function getExpectedGcloudCmd(): string {
+  return IS_WIN32 ? fakeWinPython : 'gcloud';
+}
+
+function toExpectedGcloudArgs(subcommandArgs: readonly string[]): string[] {
+  return toExpectedGcloudArgsBase(subcommandArgs, fakeWinGcloudPy);
+}
+
+function getGcloudSubcommandArgs(callArgs: readonly string[]): string[] {
+  return getGcloudSubcommandArgsBase(callArgs, fakeWinGcloudPy);
+}
+
 const mockReaddir = vi.hoisted(() => vi.fn().mockResolvedValue(['file1.js']));
 
-type Callback = (error: Error | null, result?: unknown) => void;
-
-const execMock = vi.fn();
-const spawnMock = vi.fn();
+const spawnMock =
+  vi.fn<(cmd: string, args: string[], opts: unknown) => unknown>();
 
 vi.mock('node:child_process', () => ({
-  exec: (cmd: string, callback: Callback) => execMock(cmd, callback),
   spawn: (cmd: string, args: string[], opts: unknown) =>
     spawnMock(cmd, args, opts),
 }));
@@ -150,9 +186,37 @@ describe('deployToAgentEngine', () => {
   let tempFolder: string;
   let defaultOptions: DeployToAgentEngineOptions;
 
+  beforeAll(async () => {
+    if (!IS_WIN32) {
+      return;
+    }
+    fakeWinSdkRoot = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), 'adk-fake-gcloud-sdk-')),
+    );
+    fakeWinPython = path.join(
+      fakeWinSdkRoot,
+      'platform',
+      'bundledpython',
+      'python.exe',
+    );
+    fakeWinGcloudPy = path.join(fakeWinSdkRoot, 'lib', 'gcloud.py');
+    await fs.mkdir(path.dirname(fakeWinPython), {recursive: true});
+    await fs.mkdir(path.dirname(fakeWinGcloudPy), {recursive: true});
+    await fs.mkdir(path.join(fakeWinSdkRoot, 'bin'), {recursive: true});
+    await fs.writeFile(fakeWinPython, '');
+    await fs.writeFile(fakeWinGcloudPy, '');
+    await fs.writeFile(path.join(fakeWinSdkRoot, 'bin', 'gcloud.cmd'), '');
+  });
+
+  afterAll(async () => {
+    if (fakeWinSdkRoot) {
+      await fs.rm(fakeWinSdkRoot, {recursive: true, force: true});
+    }
+  });
+
   beforeEach(async () => {
     tempFolder = path.join(
-      os.tmpdir(),
+      await fs.realpath(os.tmpdir()),
       'adk-agent-engine-test-' + Math.random().toString(36).substring(2),
     );
     defaultOptions = {
@@ -168,6 +232,13 @@ describe('deployToAgentEngine', () => {
       repository: 'agent-engine-repo',
     };
     vi.clearAllMocks();
+
+    if (IS_WIN32) {
+      vi.stubEnv('PATH', path.join(fakeWinSdkRoot, 'bin'));
+      vi.stubEnv('CLOUDSDK_PYTHON', '');
+      vi.stubEnv('CLOUDSDK_PYTHON_ARGS', '');
+      vi.stubEnv('CLOUDSDK_PYTHON_SITEPACKAGES', '');
+    }
 
     mockReaddir.mockResolvedValue(['file1.js']);
     vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -195,22 +266,18 @@ describe('deployToAgentEngine', () => {
       };
     });
 
-    execMock.mockImplementation((cmd: string, callback: Callback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(null, {stdout: 'gcloud-project\n'});
-      } else if (cmd.includes('config get-value run/region')) {
-        callback(null, {stdout: 'gcloud-region\n'});
-      } else {
-        callback(null, {stdout: ''});
-      }
-    });
-
-    spawnMock.mockReturnValue({
-      on: vi.fn((event: string, cb: (code: number) => void) => {
-        if (event === 'close') {
-          process.nextTick(() => cb(0));
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (subArgs[0] === 'config' && subArgs[1] === 'get-value') {
+        if (subArgs[2] === 'project') {
+          return createSpawnChild({stdout: 'gcloud-project\n'});
         }
-      }),
+        if (subArgs[2] === 'run/region') {
+          return createSpawnChild({stdout: 'gcloud-region\n'});
+        }
+        return createSpawnChild({stdout: ''});
+      }
+      return createSpawnChild();
     });
 
     mockCreateInternal.mockResolvedValue({
@@ -247,17 +314,19 @@ describe('deployToAgentEngine', () => {
     await deployToAgentEngine(defaultOptions);
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        'builds',
-        'submit',
-        '--tag',
-        'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
-        tempFolder,
-        '--project',
-        'test-project',
-        '--suppress-logs',
-      ]),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          'builds',
+          'submit',
+          '--tag',
+          'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
+          tempFolder,
+          '--project',
+          'test-project',
+          '--suppress-logs',
+        ]),
+      ),
       expect.any(Object),
     );
 
@@ -266,6 +335,7 @@ describe('deployToAgentEngine', () => {
         displayName: 'test-agent',
         description: undefined,
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
@@ -300,8 +370,8 @@ describe('deployToAgentEngine', () => {
   });
 
   it('should create a private temp folder when none is supplied', async () => {
-    const createdTempFolder = await fs.mkdtemp(
-      path.join(os.tmpdir(), 'agent_engine_deploy_src-'),
+    const createdTempFolder = await fs.realpath(
+      await fs.mkdtemp(path.join(os.tmpdir(), 'agent_engine_deploy_src-')),
     );
     globalThis.fsMockTempFolder = createdTempFolder;
     (createTempDir as Mock).mockResolvedValue(createdTempFolder);
@@ -310,8 +380,10 @@ describe('deployToAgentEngine', () => {
 
     expect(createTempDir).toHaveBeenCalledWith('agent_engine_deploy_src');
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining(['builds', 'submit', createdTempFolder]),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs(['builds', 'submit', createdTempFolder]),
+      ),
       expect.any(Object),
     );
     expect(isFolderExists).not.toHaveBeenCalled();
@@ -362,17 +434,19 @@ describe('deployToAgentEngine', () => {
     await deployToAgentEngine(optionsWithAll);
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        'builds',
-        'submit',
-        '--tag',
-        'us-central1-docker.pkg.dev/test-project/custom-repo/agent-engine-agent:latest',
-        tempFolder,
-        '--project',
-        'test-project',
-        '--suppress-logs',
-      ]),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          'builds',
+          'submit',
+          '--tag',
+          'us-central1-docker.pkg.dev/test-project/custom-repo/agent-engine-agent:latest',
+          tempFolder,
+          '--project',
+          'test-project',
+          '--suppress-logs',
+        ]),
+      ),
       expect.any(Object),
     );
 
@@ -381,6 +455,7 @@ describe('deployToAgentEngine', () => {
         displayName: 'custom-display-name',
         description: 'custom-description',
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/custom-repo/agent-engine-agent:latest',
@@ -427,8 +502,10 @@ describe('deployToAgentEngine', () => {
     });
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining(['--gcs-log-dir', 'gs://custom-bucket/logs']),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs(['--gcs-log-dir', 'gs://custom-bucket/logs']),
+      ),
       expect.any(Object),
     );
   });
@@ -437,11 +514,13 @@ describe('deployToAgentEngine', () => {
     await deployToAgentEngine(defaultOptions);
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        '--gcs-log-dir',
-        'gs://test-project_cloudbuild/logs',
-      ]),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          '--gcs-log-dir',
+          'gs://test-project_cloudbuild/logs',
+        ]),
+      ),
       expect.any(Object),
     );
   });
@@ -455,13 +534,15 @@ describe('deployToAgentEngine', () => {
 
     await deployToAgentEngine(optionsWithoutProjectRegion);
 
-    expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('config get-value project'),
-      expect.any(Function),
+    expect(spawnMock).toHaveBeenCalledWith(
+      getExpectedGcloudCmd(),
+      toExpectedGcloudArgs(['config', 'get-value', 'project']),
+      {stdio: ['ignore', 'pipe', 'pipe'], shell: false},
     );
-    expect(execMock).toHaveBeenCalledWith(
-      expect.stringContaining('config get-value run/region'),
-      expect.any(Function),
+    expect(spawnMock).toHaveBeenCalledWith(
+      getExpectedGcloudCmd(),
+      toExpectedGcloudArgs(['config', 'get-value', 'run/region']),
+      {stdio: ['ignore', 'pipe', 'pipe'], shell: false},
     );
 
     expect(mockCreateInternal).toHaveBeenCalledWith(
@@ -485,17 +566,19 @@ describe('deployToAgentEngine', () => {
     });
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        'builds',
-        'submit',
-        '--tag',
-        'us-central1-docker.pkg.dev/test-project/custom-repo/agent-engine-agent:latest',
-        tempFolder,
-        '--project',
-        'test-project',
-        '--suppress-logs',
-      ]),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          'builds',
+          'submit',
+          '--tag',
+          'us-central1-docker.pkg.dev/test-project/custom-repo/agent-engine-agent:latest',
+          tempFolder,
+          '--project',
+          'test-project',
+          '--suppress-logs',
+        ]),
+      ),
       expect.any(Object),
     );
 
@@ -519,14 +602,15 @@ describe('deployToAgentEngine', () => {
       region: '',
     };
 
-    execMock.mockImplementation((cmd: string, callback: Callback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(null, {stdout: 'gcloud-project\n'});
-      } else if (cmd.includes('config get-value run/region')) {
-        callback(null, {stdout: ''});
-      } else {
-        callback(null, {stdout: ''});
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (subArgs[0] === 'config' && subArgs[1] === 'get-value') {
+        if (subArgs[2] === 'project') {
+          return createSpawnChild({stdout: 'gcloud-project\n'});
+        }
+        return createSpawnChild({stdout: ''});
       }
+      return createSpawnChild();
     });
 
     await expect(deployToAgentEngine(optionsWithoutRegion)).rejects.toThrow(
@@ -543,17 +627,19 @@ describe('deployToAgentEngine', () => {
     });
 
     expect(spawnMock).toHaveBeenCalledWith(
-      'gcloud',
-      expect.arrayContaining([
-        'builds',
-        'submit',
-        '--tag',
-        'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
-        tempFolder,
-        '--project',
-        'test-project',
-        '--suppress-logs',
-      ]),
+      getExpectedGcloudCmd(),
+      expect.arrayContaining(
+        toExpectedGcloudArgs([
+          'builds',
+          'submit',
+          '--tag',
+          'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
+          tempFolder,
+          '--project',
+          'test-project',
+          '--suppress-logs',
+        ]),
+      ),
       expect.any(Object),
     );
   });
@@ -581,12 +667,17 @@ describe('deployToAgentEngine', () => {
       project: '',
     };
 
-    execMock.mockImplementation((cmd: string, callback: Callback) => {
-      if (cmd.includes('config get-value project')) {
-        callback(null, {stdout: '(unset)\n'});
-      } else if (cmd.includes('config get-value run/region')) {
-        callback(null, {stdout: 'gcloud-region\n'});
+    spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+      const subArgs = getGcloudSubcommandArgs(args);
+      if (subArgs[0] === 'config' && subArgs[1] === 'get-value') {
+        if (subArgs[2] === 'project') {
+          return createSpawnChild({stdout: '(unset)\n'});
+        }
+        if (subArgs[2] === 'run/region') {
+          return createSpawnChild({stdout: 'gcloud-region\n'});
+        }
       }
+      return createSpawnChild();
     });
 
     await expect(deployToAgentEngine(optionsWithoutProject)).rejects.toThrow(
@@ -622,13 +713,7 @@ describe('deployToAgentEngine', () => {
   });
 
   it('should handle spawn failures during build', async () => {
-    spawnMock.mockReturnValue({
-      on: vi.fn((event: string, cb: (code: number) => void) => {
-        if (event === 'close') {
-          process.nextTick(() => cb(1));
-        }
-      }),
-    });
+    spawnMock.mockReturnValue(createSpawnChild({exitCode: 1}));
 
     await expect(deployToAgentEngine(defaultOptions)).rejects.toThrow(
       'Command failed with exit code 1',
@@ -694,13 +779,14 @@ describe('deployToAgentEngine', () => {
         displayName: 'test-agent',
         description: undefined,
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
           },
           deploymentSpec: {},
         },
-        updateMask: 'display_name,spec.container_spec',
+        updateMask: 'display_name,spec.agent_framework,spec.container_spec',
       },
     });
     expect(mockCreateInternal).not.toHaveBeenCalled();
@@ -733,13 +819,14 @@ describe('deployToAgentEngine', () => {
         displayName: 'test-agent',
         description: undefined,
         spec: {
+          agentFramework: 'google-adk',
           containerSpec: {
             imageUri:
               'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-agent:latest',
           },
           deploymentSpec: {},
         },
-        updateMask: 'display_name,spec.container_spec',
+        updateMask: 'display_name,spec.agent_framework,spec.container_spec',
       },
     });
     expect(mockCreateInternal).not.toHaveBeenCalled();
@@ -756,7 +843,8 @@ describe('deployToAgentEngine', () => {
       name: 'projects/test-project/locations/us-central1/reasoningEngines/12345',
       config: expect.objectContaining({
         description: 'new-description',
-        updateMask: 'display_name,description,spec.container_spec',
+        updateMask:
+          'display_name,description,spec.agent_framework,spec.container_spec',
       }),
     });
   });
@@ -770,7 +858,7 @@ describe('deployToAgentEngine', () => {
 
     const {config} = mockUpdateInternal.mock.calls[0][0];
     expect(config).not.toHaveProperty('displayName');
-    expect(config.updateMask).toBe('spec.container_spec');
+    expect(config.updateMask).toBe('spec.agent_framework,spec.container_spec');
   });
 
   it('should send the display name on create when none is provided', async () => {
@@ -791,7 +879,7 @@ describe('deployToAgentEngine', () => {
     const {config} = mockUpdateInternal.mock.calls[0][0];
     expect(config.spec.deploymentSpec).toEqual({minInstances: 0});
     expect(config.updateMask).toBe(
-      'display_name,spec.container_spec,spec.deployment_spec.min_instances',
+      'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances',
     );
   });
 
@@ -805,7 +893,7 @@ describe('deployToAgentEngine', () => {
     const {config} = mockUpdateInternal.mock.calls[0][0];
     expect(config.spec.deploymentSpec).toEqual({minInstances: 3});
     expect(config.updateMask).toBe(
-      'display_name,spec.container_spec,spec.deployment_spec.min_instances',
+      'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances',
     );
   });
 
@@ -819,7 +907,7 @@ describe('deployToAgentEngine', () => {
     const {config} = mockUpdateInternal.mock.calls[0][0];
     expect(config.spec.deploymentSpec).toEqual({maxInstances: 8});
     expect(config.updateMask).toBe(
-      'display_name,spec.container_spec,spec.deployment_spec.max_instances',
+      'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.max_instances',
     );
   });
 
@@ -838,7 +926,34 @@ describe('deployToAgentEngine', () => {
       maxInstances: 5,
     });
     expect(config.updateMask).toBe(
-      'display_name,description,spec.container_spec,spec.deployment_spec.min_instances,spec.deployment_spec.max_instances',
+      'display_name,description,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances,spec.deployment_spec.max_instances',
+    );
+  });
+
+  it('sets spec.agentFramework to google-adk when creating a Reasoning Engine', async () => {
+    await deployToAgentEngine(defaultOptions);
+
+    const callArg = mockCreateInternal.mock.calls[0]?.[0];
+    expect(callArg?.config?.spec?.agentFramework).toBe('google-adk');
+    expect(callArg?.config).not.toHaveProperty('agentFramework');
+  });
+
+  it('sets spec.agentFramework to google-adk and includes spec.agent_framework in updateMask when updating a Reasoning Engine', async () => {
+    await deployToAgentEngine({
+      ...defaultOptions,
+      agentEngineId: '12345',
+    });
+
+    const callArg = mockUpdateInternal.mock.calls[0]?.[0];
+    expect(callArg?.config?.spec?.agentFramework).toBe('google-adk');
+    expect(callArg?.config).not.toHaveProperty('agentFramework');
+    const maskFields: string[] =
+      typeof callArg?.config?.updateMask === 'string'
+        ? callArg.config.updateMask.split(',')
+        : [];
+    expect(maskFields).toContain('spec.agent_framework');
+    expect(maskFields.indexOf('spec.agent_framework')).toBeLessThan(
+      maskFields.indexOf('spec.container_spec'),
     );
   });
 
@@ -949,7 +1064,9 @@ describe('deployToAgentEngine', () => {
     let agentDir: string;
 
     beforeEach(async () => {
-      agentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-agent-dir-'));
+      agentDir = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'adk-agent-dir-')),
+      );
       defaultOptions.agentPath = agentDir;
       vi.spyOn(console, 'warn').mockImplementation(() => {});
     });
@@ -1111,17 +1228,19 @@ describe('deployToAgentEngine', () => {
       await deployToAgentEngine(optionsWithoutProjectOrRegion);
 
       expect(spawnMock).toHaveBeenCalledWith(
-        'gcloud',
-        expect.arrayContaining([
-          'builds',
-          'submit',
-          '--tag',
-          expect.stringContaining(
-            'europe-west1-docker.pkg.dev/env-project-123/agent-engine-repo/agent-engine-',
-          ),
-          '--project',
-          'env-project-123',
-        ]),
+        getExpectedGcloudCmd(),
+        expect.arrayContaining(
+          toExpectedGcloudArgs([
+            'builds',
+            'submit',
+            '--tag',
+            expect.stringContaining(
+              'europe-west1-docker.pkg.dev/env-project-123/agent-engine-repo/agent-engine-',
+            ),
+            '--project',
+            'env-project-123',
+          ]),
+        ),
         expect.anything(),
       );
       expect(console.info).toHaveBeenCalledWith(
@@ -1154,17 +1273,19 @@ describe('deployToAgentEngine', () => {
         'Ignoring GOOGLE_CLOUD_LOCATION in .env as `--region` was explicitly passed and takes precedence',
       );
       expect(spawnMock).toHaveBeenCalledWith(
-        'gcloud',
-        expect.arrayContaining([
-          'builds',
-          'submit',
-          '--tag',
-          expect.stringContaining(
-            'us-east4-docker.pkg.dev/cli-project/agent-engine-repo/agent-engine-',
-          ),
-          '--project',
-          'cli-project',
-        ]),
+        getExpectedGcloudCmd(),
+        expect.arrayContaining(
+          toExpectedGcloudArgs([
+            'builds',
+            'submit',
+            '--tag',
+            expect.stringContaining(
+              'us-east4-docker.pkg.dev/cli-project/agent-engine-repo/agent-engine-',
+            ),
+            '--project',
+            'cli-project',
+          ]),
+        ),
         expect.anything(),
       );
     });
@@ -1265,6 +1386,1140 @@ describe('deployToAgentEngine', () => {
         'spec.deployment_spec.secret_env',
       );
       expect(getDockerfileContent()).toContain('--otel_to_cloud');
+    });
+
+    it('deploys by default without auth env vars', async () => {
+      await deployToAgentEngine(defaultOptions);
+
+      expect(mockCreateInternal).toHaveBeenCalledTimes(1);
+      expect(getCreatedEnv()).toBeUndefined();
+    });
+
+    it('forwards ADK_AUTH_TOKEN from .env', async () => {
+      await writeDotenv(`${AUTH_TOKEN_ENV_VAR}=agent-engine-token\n`);
+
+      await deployToAgentEngine(defaultOptions);
+
+      expect(getCreatedEnv()).toEqual([
+        {name: AUTH_TOKEN_ENV_VAR, value: 'agent-engine-token'},
+      ]);
+    });
+
+    it('forwards ADK_AUTH_TOKEN from options.env', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: {[AUTH_TOKEN_ENV_VAR]: 'caller-auth-token'},
+      });
+
+      expect(getCreatedEnv()).toEqual([
+        {name: AUTH_TOKEN_ENV_VAR, value: 'caller-auth-token'},
+      ]);
+    });
+
+    it.each([
+      {
+        label: 'whitespace-only ADK_AUTH_TOKEN',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: '   ',
+      },
+      {
+        label: 'ADK_AUTH_TOKEN with internal space',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok with spaces',
+      },
+      {
+        label: 'ADK_AUTH_TOKEN with newline',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok\nEXTRA=1',
+      },
+      {
+        label: 'ADK_AUTH_TOKEN with non-ASCII character',
+        envVar: AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok-café',
+      },
+      {
+        label: 'whitespace-only ADK_A2A_AUTH_TOKEN',
+        envVar: A2A_AUTH_TOKEN_ENV_VAR,
+        value: ' \t ',
+      },
+      {
+        label: 'ADK_A2A_AUTH_TOKEN with control character',
+        envVar: A2A_AUTH_TOKEN_ENV_VAR,
+        value: 'ae-tok\x00tail',
+      },
+    ])(
+      'rejects invalid $label in options.env before staging without echoing the raw token',
+      async ({envVar, value}) => {
+        let errorMessage = '';
+        try {
+          await deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: undefined,
+            env: {[envVar]: value},
+          });
+        } catch (error: unknown) {
+          if (error instanceof Error) {
+            errorMessage = error.message;
+          }
+        }
+
+        expect(errorMessage).toContain(`Invalid ${envVar}`);
+        expect(errorMessage).not.toContain('ae-tok');
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects whitespace-only ADK_AUTH_TOKEN in .env before staging', async () => {
+      await writeDotenv(`${AUTH_TOKEN_ENV_VAR}="   "\n`);
+
+      await expect(
+        deployToAgentEngine({...defaultOptions, tempFolder: undefined}),
+      ).rejects.toThrow(`Invalid ${AUTH_TOKEN_ENV_VAR}`);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(mockCreateInternal).not.toHaveBeenCalled();
+    });
+
+    it('forwards enableDevRoutes to the Dockerfile', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        enableDevRoutes: true,
+      });
+
+      const dockerfile = getDockerfileContent();
+      expect(dockerfile).toContain('--enable_dev_routes');
+    });
+
+    it('warns when deploying with the Web UI enabled', async () => {
+      await deployToAgentEngine({...defaultOptions, withUi: true});
+
+      expect(console.warn).toHaveBeenCalledWith(WITH_UI_WARNING_MESSAGE);
+    });
+
+    it('preserves __proto__ as an ordinary env entry without dropping it for array and record env inputs', async () => {
+      const recordWithProto: Record<string, string> = JSON.parse(
+        '{"__proto__":"from-record","SAFE_VAR":"ok"}',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: recordWithProto,
+      });
+      expect(getCreatedEnv()).toEqual([
+        {name: '__proto__', value: 'from-record'},
+        {name: 'SAFE_VAR', value: 'ok'},
+      ]);
+
+      mockCreateInternal.mockClear();
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: [
+          {name: '__proto__', value: 'from-array'},
+          {name: 'ARRAY_VAR', value: 'yes'},
+        ],
+      });
+      expect(getCreatedEnv()).toEqual([
+        {name: '__proto__', value: 'from-array'},
+        {name: 'ARRAY_VAR', value: 'yes'},
+      ]);
+    });
+  });
+
+  describe('input and resource validation', () => {
+    it.each([
+      {label: 'dot appName', overrides: {appName: '.'}},
+      {label: 'dot-dot appName', overrides: {appName: '..'}},
+      {label: 'traversal appName', overrides: {appName: '../evil'}},
+      {
+        label: 'traversal derived from agentPath',
+        overrides: {agentPath: '..', appName: undefined},
+      },
+    ])(
+      'rejects $label before staging or spawning gcloud',
+      async ({overrides}) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: undefined,
+            ...overrides,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+        expect(mockUpdateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects non-traversal invalid Dockerfile token appName before AgentLoader or staging', async () => {
+      await expect(
+        deployToAgentEngine({
+          ...defaultOptions,
+          appName: 'bad app\nRUN id',
+          tempFolder: undefined,
+        }),
+      ).rejects.toThrow(/Invalid appName/);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(mockCreateInternal).not.toHaveBeenCalled();
+    });
+
+    it('uses options.appName when provided instead of deriving from agentPath', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        appName: 'custom-engine-app',
+      });
+
+      expect(spawnMock).toHaveBeenCalledWith(
+        getExpectedGcloudCmd(),
+        expect.arrayContaining(
+          toExpectedGcloudArgs([
+            '--tag',
+            'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-custom-engine-app:latest',
+          ]),
+        ),
+        expect.any(Object),
+      );
+    });
+
+    it.each(['../evil', 'bad/project', 'proj:id', 'bad..proj', '.'])(
+      'rejects malformed project %j before staging or calling Vertex AI',
+      async (project) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            project,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['../evil', 'us/central1', 'us.central1', '.'])(
+      'rejects malformed region %j before staging or calling Vertex AI',
+      async (region) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            region,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '../evil',
+      'repo/sub',
+      '-flag',
+      'repo;rm',
+      'repo.dot',
+      'a'.repeat(64),
+    ])(
+      'rejects malformed repository %j before AgentLoader, staging, or gcloud',
+      async (repository) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            repository,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      '../evil',
+      'bucket/sub',
+      'gs://custom-bucket',
+      'bucket..name',
+      'UPPER_BUCKET',
+      'ab',
+      '-flag',
+      'bucket;rm',
+      'a'.repeat(64),
+    ])(
+      'rejects malformed stagingBucket %j before AgentLoader, staging, or gcloud',
+      async (stagingBucket) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            stagingBucket,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts a valid dot-separated GCS stagingBucket name', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        stagingBucket: 'my.staging-bucket_1',
+      });
+
+      expect(spawnMock).toHaveBeenCalledWith(
+        getExpectedGcloudCmd(),
+        expect.arrayContaining(
+          toExpectedGcloudArgs([
+            '--gcs-log-dir',
+            'gs://my.staging-bucket_1/logs',
+          ]),
+        ),
+        expect.any(Object),
+      );
+    });
+
+    it.each([
+      '',
+      'abc',
+      '123/../456',
+      'projects/p/locations/l/datasets/123',
+      'projects/p/locations/l/reasoningEngines/abc',
+      'projects/../locations/us-central1/reasoningEngines/123',
+    ])(
+      'rejects malformed agentEngineId %j before staging, Cloud Build, or updateInternal',
+      async (agentEngineId) => {
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            agentEngineId,
+            tempFolder: undefined,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+        expect(mockUpdateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {label: 'traversal path', operationName: 'operations/../secret'},
+      {label: 'query injection', operationName: 'operations/op?x=1'},
+      {label: 'missing operation name', operationName: undefined},
+    ])(
+      'rejects malformed LRO operationName ($label) before polling getAgentOperationInternal',
+      async ({operationName}) => {
+        mockCreateInternal.mockResolvedValue({
+          name: operationName,
+          done: false,
+        });
+
+        await expect(
+          deployToAgentEngine(defaultOptions),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(mockGetAgentOperationInternal).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('agent engine config file support', () => {
+    let agentDir: string;
+
+    beforeEach(async () => {
+      agentDir = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'adk-agent-config-deploy-')),
+      );
+      defaultOptions.agentPath = agentDir;
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+
+    afterEach(async () => {
+      await fs.rm(agentDir, {recursive: true, force: true});
+    });
+
+    it('fails before staging or running Cloud Build when explicit agentEngineConfigFile is missing', async () => {
+      const missingConfig = path.join(agentDir, 'missing_config.json');
+
+      await expect(
+        deployToAgentEngine({
+          ...defaultOptions,
+          tempFolder: undefined,
+          agentEngineConfigFile: missingConfig,
+        }),
+      ).rejects.toThrow(`Agent Engine config file not found: ${missingConfig}`);
+
+      expect(AgentLoader).not.toHaveBeenCalled();
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+      expect(mockCreateInternal).not.toHaveBeenCalled();
+    });
+
+    it('loads .agent_engine_config.json from agentDir when agentEngineConfigFile is omitted', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({
+          display_name: 'Config Agent',
+          description: 'From config',
+          labels: {env: 'staging'},
+          encryption_spec: {
+            kms_key_name:
+              'projects/p/locations/us-central1/keyRings/r/cryptoKeys/k',
+          },
+          service_account: 'sa@proj.iam.gserviceaccount.com',
+          container_concurrency: 4,
+          min_instances: 2,
+          max_instances: 6,
+          resource_limits: {cpu: '2', memory: '4Gi'},
+          psc_interface_config: {
+            network_attachment:
+              'projects/p/regions/us-central1/networkAttachments/n',
+          },
+          env_vars: {CONFIG_KEY: 'config-val'},
+        }),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        displayName: undefined,
+      });
+
+      expect(mockCreateInternal).toHaveBeenCalledWith({
+        config: {
+          displayName: 'Config Agent',
+          description: 'From config',
+          labels: {env: 'staging'},
+          encryptionSpec: {
+            kmsKeyName:
+              'projects/p/locations/us-central1/keyRings/r/cryptoKeys/k',
+          },
+          spec: {
+            agentFramework: 'google-adk',
+            serviceAccount: 'sa@proj.iam.gserviceaccount.com',
+            containerSpec: {
+              imageUri: expect.stringContaining(
+                'us-central1-docker.pkg.dev/test-project/agent-engine-repo/agent-engine-',
+              ),
+            },
+            deploymentSpec: {
+              containerConcurrency: 4,
+              minInstances: 2,
+              maxInstances: 6,
+              resourceLimits: {cpu: '2', memory: '4Gi'},
+              pscInterfaceConfig: {
+                networkAttachment:
+                  'projects/p/regions/us-central1/networkAttachments/n',
+              },
+              env: [{name: 'CONFIG_KEY', value: 'config-val'}],
+            },
+          },
+        },
+      });
+    });
+
+    it('prefers explicit agentEngineConfigFile over .agent_engine_config.json in agentDir', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({display_name: 'Default Config'}),
+        'utf-8',
+      );
+      const explicitConfig = path.join(agentDir, 'custom.json');
+      await fs.writeFile(
+        explicitConfig,
+        JSON.stringify({display_name: 'Explicit Config'}),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        displayName: undefined,
+        agentEngineConfigFile: explicitConfig,
+      });
+
+      expect(mockCreateInternal.mock.calls[0]?.[0]?.config?.displayName).toBe(
+        'Explicit Config',
+      );
+    });
+
+    it.each([
+      {
+        name: 'uses config displayName when CLI displayName is undefined',
+        cliDisplayName: undefined,
+        configDisplayName: 'Name From Config',
+        expectedDisplayName: 'Name From Config',
+      },
+      {
+        name: 'uses config displayName when CLI displayName is empty string',
+        cliDisplayName: '',
+        configDisplayName: 'Name From Config',
+        expectedDisplayName: 'Name From Config',
+      },
+      {
+        name: 'CLI displayName overrides config displayName',
+        cliDisplayName: 'Name From CLI',
+        configDisplayName: 'Name From Config',
+        expectedDisplayName: 'Name From CLI',
+      },
+      {
+        name: 'falls back to appName when config displayName is empty string',
+        cliDisplayName: undefined,
+        configDisplayName: '',
+        expectedDisplayName: undefined,
+      },
+    ])(
+      '$name',
+      async ({cliDisplayName, configDisplayName, expectedDisplayName}) => {
+        await fs.writeFile(
+          path.join(agentDir, '.agent_engine_config.json'),
+          JSON.stringify({display_name: configDisplayName}),
+          'utf-8',
+        );
+
+        await deployToAgentEngine({
+          ...defaultOptions,
+          displayName: cliDisplayName,
+        });
+
+        expect(mockCreateInternal.mock.calls[0]?.[0]?.config?.displayName).toBe(
+          expectedDisplayName ?? path.basename(agentDir),
+        );
+      },
+    );
+
+    it('omits empty config displayName on update while forwarding config fields in updateMask', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({
+          display_name: '',
+          container_concurrency: 6,
+          resource_limits: {cpu: '4', memory: '8Gi'},
+          labels: {tier: 'prod'},
+        }),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        displayName: undefined,
+        agentEngineId: '12345',
+      });
+
+      const callArg = mockUpdateInternal.mock.calls[0]?.[0];
+      expect(callArg?.config).not.toHaveProperty('displayName');
+      expect(callArg?.config?.labels).toEqual({tier: 'prod'});
+      expect(callArg?.config?.spec?.deploymentSpec).toEqual({
+        containerConcurrency: 6,
+        resourceLimits: {cpu: '4', memory: '8Gi'},
+      });
+      expect(callArg?.config?.updateMask).toBe(
+        'labels,spec.agent_framework,spec.container_spec,spec.deployment_spec.container_concurrency,spec.deployment_spec.resource_limits',
+      );
+    });
+
+    it('omits immutable encryptionSpec and encryption_spec updateMask when updating an existing Reasoning Engine', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({
+          encryption_spec: {
+            kms_key_name:
+              'projects/p/locations/us-central1/keyRings/r/cryptoKeys/k',
+          },
+          labels: {tier: 'prod'},
+          container_concurrency: 6,
+        }),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        displayName: undefined,
+        agentEngineId: '12345',
+      });
+
+      const callArg = mockUpdateInternal.mock.calls[0]?.[0];
+      expect(callArg?.config).not.toHaveProperty('encryptionSpec');
+      expect(callArg?.config?.labels).toEqual({tier: 'prod'});
+      expect(callArg?.config?.updateMask).toBe(
+        'labels,spec.agent_framework,spec.container_spec,spec.deployment_spec.container_concurrency',
+      );
+      expect(callArg?.config?.updateMask.split(',')).not.toContain(
+        'encryption_spec',
+      );
+      expect(console.info).toHaveBeenCalledWith(
+        'Ignoring encryptionSpec in Agent Engine config on update as encryptionSpec is immutable after creation.',
+      );
+    });
+
+    it('omits empty encryptionSpec and pscInterfaceConfig objects on create and update', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({
+          encryption_spec: {kms_key_name: ''},
+          psc_interface_config: {},
+        }),
+        'utf-8',
+      );
+
+      await deployToAgentEngine(defaultOptions);
+      const createConfig = mockCreateInternal.mock.calls[0]?.[0]?.config;
+      expect(createConfig).not.toHaveProperty('encryptionSpec');
+      expect(createConfig?.spec?.deploymentSpec).not.toHaveProperty(
+        'pscInterfaceConfig',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        displayName: undefined,
+        agentEngineId: '12345',
+      });
+      const updateConfig = mockUpdateInternal.mock.calls[0]?.[0]?.config;
+      expect(updateConfig).not.toHaveProperty('encryptionSpec');
+      expect(updateConfig?.spec?.deploymentSpec).not.toHaveProperty(
+        'pscInterfaceConfig',
+      );
+      expect(updateConfig?.updateMask).toBe(
+        'spec.agent_framework,spec.container_spec',
+      );
+    });
+
+    it('merges env with caller > .env > config precedence and logs sorted overridden names without secrets', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({
+          env_vars: {
+            CONFIG_ONLY: 'from-config',
+            Z_SHARED: 'config-secret-z',
+            A_SHARED: 'config-secret-a',
+            GOOGLE_CLOUD_PROJECT: 'ignored-config-project',
+          },
+        }),
+        'utf-8',
+      );
+      await fs.writeFile(
+        path.join(agentDir, '.env'),
+        'Z_SHARED=dotenv-secret-z\nA_SHARED=dotenv-secret-a\nDOTENV_ONLY=dotenv-secret-only\n',
+        'utf-8',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        env: {A_SHARED: 'caller-secret-a', CALLER_ONLY: 'caller-val'},
+      });
+
+      expect(
+        mockCreateInternal.mock.calls[0]?.[0]?.config?.spec?.deploymentSpec
+          ?.env,
+      ).toEqual([
+        {name: 'CONFIG_ONLY', value: 'from-config'},
+        {name: 'Z_SHARED', value: 'dotenv-secret-z'},
+        {name: 'A_SHARED', value: 'caller-secret-a'},
+        {name: 'DOTENV_ONLY', value: 'dotenv-secret-only'},
+        {name: 'CALLER_ONLY', value: 'caller-val'},
+      ]);
+
+      const infoMessages = (console.info as Mock).mock.calls.map((c) =>
+        c.join(' '),
+      );
+      expect(infoMessages).toContain(
+        'Overriding env vars in Agent Engine config: A_SHARED, Z_SHARED',
+      );
+      const allLogs = [
+        ...infoMessages,
+        ...(console.warn as Mock).mock.calls.map((c) => c.join(' ')),
+      ].join('\n');
+      expect(allLogs).not.toContain('secret');
+    });
+
+    it('attributes GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY from config file when .env and caller omit it', async () => {
+      const configPath = path.join(agentDir, '.agent_engine_config.json');
+      await fs.writeFile(
+        configPath,
+        JSON.stringify({
+          env_vars: {GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY: '1'},
+        }),
+        'utf-8',
+      );
+
+      await deployToAgentEngine(defaultOptions);
+
+      expect(console.info).toHaveBeenCalledWith(
+        `\`--otel_to_cloud\` is set to true by GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY in ${configPath}`,
+      );
+    });
+
+    it('warns when otelToCloud overrides GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY in config file', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({
+          env_vars: {GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY: 'false'},
+        }),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({...defaultOptions, otelToCloud: true});
+
+      expect(console.warn).toHaveBeenCalledWith(
+        'Ignoring GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY in Agent Engine config as `--otel_to_cloud` was explicitly passed and takes precedence',
+      );
+      expect(
+        mockCreateInternal.mock.calls[0]?.[0]?.config?.spec?.deploymentSpec
+          ?.env,
+      ).toEqual([
+        {name: 'GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY', value: 'true'},
+        {name: 'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS', value: 'false'},
+      ]);
+    });
+
+    it('rejects out-of-range CLI minInstances before staging or calling gcloud', async () => {
+      await expect(
+        deployToAgentEngine({
+          ...defaultOptions,
+          tempFolder: undefined,
+          minInstances: -1,
+        }),
+      ).rejects.toThrow(RangeError);
+
+      expect(createTempDir).not.toHaveBeenCalled();
+      expect(spawnMock).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        name: 'CLI minInstances above default maxInstances on create',
+        overrides: {minInstances: 20},
+        config: undefined,
+      },
+      {
+        name: 'config minInstances above default maxInstances on create',
+        overrides: {},
+        config: {min_instances: 20},
+      },
+      {
+        name: 'CLI minInstances above config maxInstances on create',
+        overrides: {minInstances: 8},
+        config: {max_instances: 5},
+      },
+      {
+        name: 'config minInstances above CLI maxInstances on update',
+        overrides: {agentEngineId: '12345', maxInstances: 4},
+        config: {min_instances: 6},
+      },
+    ])(
+      'rejects $name with RangeError before staging or calling gcloud',
+      async ({overrides, config}) => {
+        if (config) {
+          await fs.writeFile(
+            path.join(agentDir, '.agent_engine_config.json'),
+            JSON.stringify(config),
+            'utf-8',
+          );
+        }
+
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: undefined,
+            ...overrides,
+          }),
+        ).rejects.toThrow(RangeError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+        expect(mockUpdateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows update with minInstances above create default when maxInstances is omitted', async () => {
+      await deployToAgentEngine({
+        ...defaultOptions,
+        agentEngineId: '12345',
+        minInstances: 20,
+      });
+
+      const callArg = mockUpdateInternal.mock.calls[0]?.[0];
+      expect(callArg?.config?.spec?.deploymentSpec).toEqual({minInstances: 20});
+      expect(callArg?.config?.updateMask).toBe(
+        'display_name,spec.agent_framework,spec.container_spec,spec.deployment_spec.min_instances',
+      );
+    });
+
+    it('allows CLI maxInstances override to raise a smaller config maxInstances above config minInstances', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({min_instances: 15, max_instances: 5}),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        maxInstances: 20,
+      });
+
+      expect(
+        mockCreateInternal.mock.calls[0]?.[0]?.config?.spec?.deploymentSpec,
+      ).toMatchObject({
+        minInstances: 15,
+        maxInstances: 20,
+      });
+    });
+
+    it.each(['', '   '])(
+      'rejects explicit blank agentEngineConfigFile (%j) before staging or calling gcloud',
+      async (emptyPath) => {
+        await fs.writeFile(
+          path.join(agentDir, '.agent_engine_config.json'),
+          JSON.stringify({display_name: 'Fallback Config'}),
+          'utf-8',
+        );
+
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: undefined,
+            agentEngineConfigFile: emptyPath,
+          }),
+        ).rejects.toThrow(InputValidationError);
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+        expect(mockCreateInternal).not.toHaveBeenCalled();
+      },
+    );
+
+    it('keeps default resourceLimits on create and omits resourceLimits on update when config sets empty resourceLimits', async () => {
+      await fs.writeFile(
+        path.join(agentDir, '.agent_engine_config.json'),
+        JSON.stringify({resourceLimits: {}}),
+        'utf-8',
+      );
+
+      await deployToAgentEngine({...defaultOptions});
+
+      expect(
+        mockCreateInternal.mock.calls[0]?.[0]?.config?.spec?.deploymentSpec
+          ?.resourceLimits,
+      ).toEqual({cpu: '1', memory: '2Gi'});
+
+      await deployToAgentEngine({
+        ...defaultOptions,
+        agentEngineId: '12345',
+      });
+
+      const updateCall = mockUpdateInternal.mock.calls[0]?.[0];
+      expect(
+        updateCall?.config?.spec?.deploymentSpec?.resourceLimits,
+      ).toBeUndefined();
+      expect(updateCall?.config?.updateMask).not.toContain(
+        'spec.deployment_spec.resource_limits',
+      );
+    });
+  });
+
+  describe('tempFolder safety guard', () => {
+    it.each([
+      {
+        label: 'current working directory',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: process.cwd(),
+      },
+      {
+        label: 'agentDir when agentPath is a file',
+        agentPath: '/workspace/agents/agent.ts',
+        isAgentFile: true,
+        tempFolder: '/workspace/agents',
+      },
+      {
+        label: 'empty string resolving to cwd',
+        agentPath: '/workspace/agents/my-agent',
+        isAgentFile: false,
+        tempFolder: '',
+      },
+    ])(
+      'rejects unsafe --temp_folder ($label) before AgentLoader or fs.rm',
+      async ({agentPath, isAgentFile, tempFolder: dangerousTempFolder}) => {
+        // node:fs/promises wraps real fs.rm in this file; intercept fs.rm so a
+        // broken guard can never touch host directories.
+        const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+        try {
+          (isFile as Mock).mockResolvedValue(isAgentFile);
+          (isFolderExists as Mock).mockResolvedValue(true);
+
+          await expect(
+            deployToAgentEngine({
+              ...defaultOptions,
+              agentPath,
+              appName: 'my-agent',
+              tempFolder: dangerousTempFolder,
+            }),
+          ).rejects.toBeInstanceOf(InputValidationError);
+
+          expect(AgentLoader).not.toHaveBeenCalled();
+          expect(createTempDir).not.toHaveBeenCalled();
+          expect(isFolderExists).not.toHaveBeenCalled();
+          expect(rmSpy).not.toHaveBeenCalled();
+          expect(spawnMock).not.toHaveBeenCalled();
+          expect(mockCreateInternal).not.toHaveBeenCalled();
+        } finally {
+          rmSpy.mockRestore();
+        }
+      },
+    );
+
+    it('accepts a normal pre-existing staging directory outside protected targets', async () => {
+      const stagingParent = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'adk-ae-safe-staging-')),
+      );
+      const customStaging = path.join(stagingParent, 'staging');
+      await fs.mkdir(customStaging, {recursive: true});
+      globalThis.fsMockTempFolder = customStaging;
+      (isFolderExists as Mock).mockResolvedValue(true);
+      const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+      try {
+        await deployToAgentEngine({
+          ...defaultOptions,
+          tempFolder: customStaging,
+        });
+
+        expect(spawnMock).toHaveBeenCalledTimes(1);
+        expect(rmSpy).toHaveBeenCalledWith(customStaging, {
+          recursive: true,
+          force: true,
+        });
+      } finally {
+        rmSpy.mockRestore();
+        await fs.rm(stagingParent, {recursive: true, force: true});
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'rejects real symlink/.. and symlink/../<target> before AgentLoader or fs.rm',
+      async () => {
+        const stagingRoot = await fs.realpath(
+          await fs.mkdtemp(path.join(os.tmpdir(), 'adk-ae-symlink-staging-')),
+        );
+        const victimRoot = await fs.realpath(
+          await fs.mkdtemp(path.join(os.tmpdir(), 'adk-ae-symlink-victim-')),
+        );
+        const victimProject = path.join(victimRoot, 'project');
+        const victimFile = path.join(victimRoot, 'important.txt');
+        const symlinkPath = path.join(stagingRoot, 'link');
+        await fs.mkdir(victimProject, {recursive: true});
+        await fs.writeFile(victimFile, 'keep-me');
+        await fs.symlink(victimProject, symlinkPath);
+        const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+        try {
+          (isFolderExists as Mock).mockResolvedValue(true);
+          for (const dangerousTempFolder of [
+            `${symlinkPath}/..`,
+            `${symlinkPath}/../important.txt`,
+          ]) {
+            await expect(
+              deployToAgentEngine({
+                ...defaultOptions,
+                tempFolder: dangerousTempFolder,
+              }),
+            ).rejects.toThrow(/symbolic link/);
+          }
+
+          expect(AgentLoader).not.toHaveBeenCalled();
+          expect(isFolderExists).not.toHaveBeenCalled();
+          expect(rmSpy).not.toHaveBeenCalled();
+          expect(spawnMock).not.toHaveBeenCalled();
+          expect(mockCreateInternal).not.toHaveBeenCalled();
+        } finally {
+          rmSpy.mockRestore();
+          await fs.rm(stagingRoot, {recursive: true, force: true});
+          await fs.rm(victimRoot, {recursive: true, force: true});
+        }
+      },
+    );
+
+    it('rejects a symlink --temp_folder target across all platforms before AgentLoader or fs.rm', async () => {
+      const symlinkStat = Object.assign(statSync(process.execPath), {
+        isDirectory: () => false,
+        isSymbolicLink: () => true,
+      });
+      const linkPath = path.resolve(os.tmpdir(), 'adk-ae-mock-symlink', 'link');
+      const lstatSpy = vi
+        .spyOn(fs, 'lstat')
+        .mockImplementation(async (targetPath) => {
+          if (String(targetPath) === linkPath) {
+            return symlinkStat;
+          }
+          return statSync(os.tmpdir());
+        });
+      const realpathSpy = vi
+        .spyOn(fs, 'realpath')
+        .mockImplementation(async (targetPath) =>
+          path.resolve(String(targetPath)),
+        );
+      const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+      try {
+        (isFolderExists as Mock).mockResolvedValue(true);
+        await expect(
+          deployToAgentEngine({
+            ...defaultOptions,
+            tempFolder: linkPath,
+          }),
+        ).rejects.toThrow(/existing non-directory file/);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(isFolderExists).not.toHaveBeenCalled();
+        expect(rmSpy).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      } finally {
+        lstatSpy.mockRestore();
+        realpathSpy.mockRestore();
+        rmSpy.mockRestore();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'rejects mocked symlink/.. and symlink/../<target> on POSIX',
+      async () => {
+        const dirStat = statSync(os.tmpdir());
+        const symlinkStat = Object.assign(statSync(process.execPath), {
+          isDirectory: () => false,
+          isSymbolicLink: () => true,
+        });
+        const stagingRoot = path.resolve(os.tmpdir(), 'adk-ae-mock-symlink');
+        const linkPath = path.join(stagingRoot, 'link');
+        const victimRoot = path.resolve(os.tmpdir(), 'adk-ae-mock-victim');
+        const victimProject = path.join(victimRoot, 'project');
+        const lstatSpy = vi
+          .spyOn(fs, 'lstat')
+          .mockImplementation(async (targetPath) => {
+            if (String(targetPath) === linkPath) {
+              return symlinkStat;
+            }
+            return dirStat;
+          });
+        const readlinkSpy = vi
+          .spyOn(fs, 'readlink')
+          .mockImplementation(async (targetPath) => {
+            if (String(targetPath) === linkPath) {
+              return victimProject;
+            }
+            throw Object.assign(new Error('EINVAL'), {code: 'EINVAL'});
+          });
+        const realpathSpy = vi
+          .spyOn(fs, 'realpath')
+          .mockImplementation(async (targetPath) => {
+            const candidate = String(targetPath);
+            if (candidate === linkPath) {
+              return victimProject;
+            }
+            if (
+              candidate === `${linkPath}${path.sep}..` ||
+              candidate === path.join(victimProject, '..')
+            ) {
+              return victimRoot;
+            }
+            if (
+              candidate === `${linkPath}${path.sep}..${path.sep}target` ||
+              candidate === path.join(victimRoot, 'target')
+            ) {
+              return path.join(victimRoot, 'target');
+            }
+            return path.resolve(candidate);
+          });
+        const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+        try {
+          (isFolderExists as Mock).mockResolvedValue(true);
+          for (const dangerousTempFolder of [
+            `${linkPath}${path.sep}..`,
+            `${linkPath}${path.sep}..${path.sep}target`,
+          ]) {
+            await expect(
+              deployToAgentEngine({
+                ...defaultOptions,
+                tempFolder: dangerousTempFolder,
+              }),
+            ).rejects.toThrow(/symbolic link/);
+          }
+
+          expect(AgentLoader).not.toHaveBeenCalled();
+          expect(isFolderExists).not.toHaveBeenCalled();
+          expect(rmSpy).not.toHaveBeenCalled();
+          expect(spawnMock).not.toHaveBeenCalled();
+        } finally {
+          lstatSpy.mockRestore();
+          readlinkSpy.mockRestore();
+          realpathSpy.mockRestore();
+          rmSpy.mockRestore();
+        }
+      },
+    );
+
+    it('passes the resolved tempFolder path to isFolderExists, fs.rm, fs.mkdir, gcloud, and finally when .. collapses safely', async () => {
+      const stagingParent = await fs.realpath(
+        await fs.mkdtemp(path.join(os.tmpdir(), 'adk-ae-safe-dotdot-')),
+      );
+      const customStaging = path.join(stagingParent, 'staging');
+      const subDir = path.join(customStaging, 'sub');
+      await fs.mkdir(subDir, {recursive: true});
+      globalThis.fsMockTempFolder = customStaging;
+      (isFolderExists as Mock).mockResolvedValue(true);
+      const rmSpy = vi.spyOn(fs, 'rm').mockResolvedValue(undefined);
+      const mkdirSpy = vi.spyOn(fs, 'mkdir');
+      try {
+        await deployToAgentEngine({
+          ...defaultOptions,
+          tempFolder: `${subDir}${path.sep}..`,
+        });
+
+        expect(isFolderExists).toHaveBeenCalledWith(customStaging);
+        expect(rmSpy).toHaveBeenNthCalledWith(1, customStaging, {
+          recursive: true,
+          force: true,
+        });
+        expect(mkdirSpy).toHaveBeenCalledWith(customStaging, {
+          recursive: true,
+        });
+        expect(spawnMock).toHaveBeenCalledWith(
+          getExpectedGcloudCmd(),
+          expect.arrayContaining(
+            toExpectedGcloudArgs([
+              'builds',
+              'submit',
+              '--tag',
+              expect.any(String),
+              customStaging,
+            ]),
+          ),
+          expect.any(Object),
+        );
+        expect(rmSpy).toHaveBeenNthCalledWith(2, customStaging, {
+          recursive: true,
+          force: true,
+        });
+      } finally {
+        rmSpy.mockRestore();
+        await fs.rm(stagingParent, {recursive: true, force: true});
+      }
     });
   });
 });

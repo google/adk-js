@@ -76,17 +76,112 @@ enum DataPartType {
 }
 
 /**
+ * Converts a single A2A `Part` into one or more GenAI `Part` values, or
+ * `undefined` to omit the part. Unhandled part kinds can be delegated to
+ * {@link toGenAIPart}.
+ */
+export type A2APartToGenAIPartConverter = (
+  a2aPart: A2APart,
+) => GenAIPart | readonly GenAIPart[] | undefined;
+
+/**
+ * Converts a single GenAI `Part` into one or more A2A `Part` values, or
+ * `undefined` to omit the part. Unhandled part kinds can be delegated to
+ * {@link toA2APart}.
+ */
+export type GenAIPartToA2APartConverter = (
+  part: GenAIPart,
+) => A2APart | readonly A2APart[] | undefined;
+
+function isPartArray<T>(value: T | readonly T[]): value is readonly T[] {
+  return Array.isArray(value);
+}
+
+/**
+ * Normalizes a single converted part, part array, or `undefined` into a flat
+ * array of non-nullish parts.
+ */
+export function normalizeConvertedParts<T extends object>(
+  converted: T | readonly T[] | undefined,
+): T[] {
+  if (converted === undefined || converted === null) {
+    return [];
+  }
+  if (isPartArray(converted)) {
+    return converted.filter(
+      (item): item is T => item !== undefined && item !== null,
+    );
+  }
+  return [converted];
+}
+
+function withLongRunningToolMetadata(
+  a2aPart: A2APart,
+  longRunningToolIDs: readonly string[],
+): A2APart {
+  if (a2aPart.content?.$case !== 'data') {
+    return a2aPart;
+  }
+
+  const dataType = a2aPart.metadata?.[A2AMetadataKeys.DATA_PART_TYPE];
+  if (
+    dataType !== DataPartType.FUNCTION_CALL &&
+    dataType !== DataPartType.FUNCTION_RESPONSE
+  ) {
+    return a2aPart;
+  }
+
+  const partId = (a2aPart.content?.value as Record<string, unknown>)?.['id'];
+  if (
+    !partId ||
+    typeof partId !== 'string' ||
+    !longRunningToolIDs.includes(partId)
+  ) {
+    return a2aPart;
+  }
+
+  return {
+    ...a2aPart,
+    metadata: {
+      ...a2aPart.metadata,
+      [A2AMetadataKeys.IS_LONG_RUNNING]: true,
+    },
+  };
+}
+
+/**
  * Converts an array of GenAI Parts to A2A Parts.
  *
  * @param parts - The GenAI parts to convert. Defaults to an empty array.
  * @param longRunningToolIDs - IDs of function calls that are long-running.
+ * @param partConverter - Optional converter from a GenAI `Part` to one or more
+ *   A2A `Part` values. Defaults to {@link toA2APart}.
  * @returns An array of A2A parts.
  */
 export function toA2AParts(
-  parts: GenAIPart[] = [],
-  longRunningToolIDs: string[] = [],
+  parts: readonly GenAIPart[] = [],
+  longRunningToolIDs: readonly string[] = [],
+  partConverter: GenAIPartToA2APartConverter = toA2APart,
 ): A2APart[] {
-  return parts.map((part) => toA2APart(part, longRunningToolIDs));
+  const result: A2APart[] = [];
+
+  for (const part of parts) {
+    if (partConverter === toA2APart) {
+      result.push(toA2APart(part, longRunningToolIDs));
+      continue;
+    }
+
+    const convertedParts = normalizeConvertedParts(partConverter(part));
+    if (longRunningToolIDs.length === 0) {
+      result.push(...convertedParts);
+    } else {
+      for (const a2aPart of convertedParts) {
+        result.push(withLongRunningToolMetadata(a2aPart, longRunningToolIDs));
+      }
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -98,7 +193,7 @@ export function toA2AParts(
  */
 export function toA2APart(
   part: GenAIPart,
-  longRunningToolIDs?: string[],
+  longRunningToolIDs?: readonly string[],
 ): A2APart {
   if (part.text !== undefined && part.text !== null) {
     return toA2ATextPart(part);
@@ -167,7 +262,7 @@ export function toA2AFilePart(part: GenAIPart): A2APart {
  */
 export function toA2ADataPart(
   part: GenAIPart,
-  longRunningToolIDs: string[] = [],
+  longRunningToolIDs: readonly string[] = [],
 ): A2APart {
   let dataPartType: DataPartType;
   let data:
@@ -229,10 +324,21 @@ export function toA2ADataPart(
  * Converts an A2A Message to a GenAI Content object.
  *
  * @param a2aMessage - The A2A message to convert.
+ * @param partConverter - Optional converter from an A2A `Part` to one or more
+ *   GenAI `Part` values. Defaults to {@link toGenAIPart}.
  * @returns A GenAI user or model content object based on the message role.
  */
-export function toGenAIContent(a2aMessage: Message): GenAIContent {
-  const parts = toGenAIParts(a2aMessage.parts);
+export function toGenAIContent(
+  a2aMessage: Message,
+  partConverter: A2APartToGenAIPartConverter = toGenAIPart,
+): GenAIContent {
+  const parts = toGenAIParts(a2aMessage.parts ?? [], partConverter);
+  if (parts.length === 0) {
+    return {
+      role: a2aMessage.role === Role.ROLE_USER ? 'user' : 'model',
+      parts: [],
+    };
+  }
 
   return a2aMessage.role === Role.ROLE_USER
     ? createUserContent(parts)
@@ -243,10 +349,21 @@ export function toGenAIContent(a2aMessage: Message): GenAIContent {
  * Converts an array of A2A Parts to GenAI Parts.
  *
  * @param a2aParts - The A2A parts to convert.
+ * @param partConverter - Optional converter from an A2A `Part` to one or more
+ *   GenAI `Part` values. Defaults to {@link toGenAIPart}.
  * @returns An array of GenAI parts.
  */
-export function toGenAIParts(a2aParts: A2APart[]): GenAIPart[] {
-  return a2aParts.map((a2aPart) => toGenAIPart(a2aPart));
+export function toGenAIParts(
+  a2aParts: readonly A2APart[],
+  partConverter: A2APartToGenAIPartConverter = toGenAIPart,
+): GenAIPart[] {
+  const result: GenAIPart[] = [];
+
+  for (const a2aPart of a2aParts) {
+    result.push(...normalizeConvertedParts(partConverter(a2aPart)));
+  }
+
+  return result;
 }
 
 /**

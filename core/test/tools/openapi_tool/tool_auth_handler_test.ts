@@ -11,17 +11,21 @@ import {
   AuthScheme,
   BaseCredentialExchanger,
   Context,
+  createEvent,
+  createEventActions,
   createSession,
   CredentialExchangeError,
   ExchangeResult,
   InMemorySessionService,
   InvocationContext,
   isAuthCredential,
+  isInternalStateKey,
   LlmAgent,
   OAuth2BearerExchanger,
   OAuth2CredentialRefresher,
   OpenIdConnectWithConfig,
   PluginManager,
+  publicSession,
   ToolAuthHandler,
   ToolContextCredentialStore,
 } from '@google/adk';
@@ -29,6 +33,10 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {State} from '../../../src/sessions/state.js';
 import {AutoAuthCredentialExchanger} from '../../../src/tools/openapi_tool/auth/credential_exchangers/auto_auth_credential_exchanger.js';
 import {logger} from '../../../src/utils/logger.js';
+
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{address: '93.184.216.34', family: 4}],
+}));
 
 const API_KEY_SCHEME: AuthScheme = {
   type: 'apiKey',
@@ -669,14 +677,17 @@ describe('ToolContextCredentialStore', () => {
   it('leaves out the segment for an operand it was not given', () => {
     const {store} = storeOverNewContext();
 
-    expect(store.getCredentialKey()).toBe('__existing_exchanged_credential');
+    expect(store.getCredentialKey()).toBe(
+      '__adk_internal_tool_cred___existing_exchanged_credential',
+    );
+    expect(isInternalStateKey(store.getCredentialKey())).toBe(true);
     // Scheme only: the scheme segment is filled and the credential one is not.
     expect(store.getCredentialKey(API_KEY_SCHEME)).toMatch(
-      /^apiKey_[0-9a-f]+__existing_exchanged_credential$/,
+      /^__adk_internal_tool_cred_apiKey_[0-9a-f]+__existing_exchanged_credential$/,
     );
     // Credential only: the other way round.
     expect(store.getCredentialKey(undefined, OAUTH2_CREDENTIAL)).toMatch(
-      /^_oauth2_[0-9a-f]+_existing_exchanged_credential$/,
+      /^__adk_internal_tool_cred__oauth2_[0-9a-f]+_existing_exchanged_credential$/,
     );
   });
 
@@ -743,6 +754,67 @@ describe('ToolContextCredentialStore', () => {
     context.state.set(store.getCredentialKey(API_KEY_SCHEME), null);
 
     expect(store.getCredential(API_KEY_SCHEME)).toBeUndefined();
+  });
+
+  it('cannot be pre-seeded by caller createSession state and is redacted by publicSession', async () => {
+    const sessionService = new InMemorySessionService();
+    const key = cacheKeyFor(OAUTH2_SCHEME, OAUTH2_CREDENTIAL);
+    const legacyKey = key.replace(/^__adk_internal_tool_cred_/, '');
+    expect(isInternalStateKey(key)).toBe(true);
+
+    const session = await sessionService.createSession({
+      appName: 'test',
+      userId: 'u',
+      state: {
+        visibleKey: 'keep-me',
+        [legacyKey]: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'legacy-forged'}},
+        },
+        [key]: {
+          authType: AuthCredentialTypes.HTTP,
+          http: {scheme: 'bearer', credentials: {token: 'internal-forged'}},
+        },
+      },
+    });
+
+    const context = new Context({
+      functionCallId: 'test-fc-id',
+      invocationContext: new InvocationContext({
+        invocationId: 'test-invocation',
+        agent: new LlmAgent({name: 'test', model: 'gemini-flash-latest'}),
+        session,
+        pluginManager: new PluginManager([]),
+        sessionService,
+      }),
+    });
+    const store = new ToolContextCredentialStore(context);
+
+    expect(
+      store.getCredential(OAUTH2_SCHEME, OAUTH2_CREDENTIAL),
+    ).toBeUndefined();
+
+    store.storeCredential(key, {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        accessToken: 'real-openapi-token',
+        refreshToken: 'real-openapi-refresh',
+      },
+    });
+    await sessionService.appendEvent({
+      session,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({stateDelta: context.actions.stateDelta}),
+      }),
+    });
+
+    const sanitized = publicSession(session);
+    expect(sanitized.state['visibleKey']).toBe('keep-me');
+    expect(sanitized.state[key]).toBeUndefined();
+    expect(sanitized.events[0]?.actions.stateDelta[key]).toBeUndefined();
+    expect(JSON.stringify(sanitized)).not.toContain('real-openapi-token');
+    expect(JSON.stringify(sanitized)).not.toContain('real-openapi-refresh');
   });
 });
 
@@ -1049,11 +1121,25 @@ describe('ToolAuthHandler OpenID Connect', () => {
     });
     const result = await handler.prepareAuthCredentials();
 
+    const expectedStoredCredential: AuthCredential = {
+      authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+      oauth2: {
+        clientId: 'client-id',
+        accessToken: 'existing-token',
+        refreshToken: 'refresh-token',
+      },
+    };
     expect(isRefreshNeededSpy).toHaveBeenCalledExactlyOnceWith(
-      existingCredential,
+      expectedStoredCredential,
     );
     expect(refreshSpy).toHaveBeenCalledExactlyOnceWith(
-      existingCredential,
+      {
+        ...expectedStoredCredential,
+        oauth2: {
+          ...expectedStoredCredential.oauth2,
+          clientSecret: credential.oauth2?.clientSecret,
+        },
+      },
       scheme,
     );
     expect(result.state).toBe('done');
@@ -1064,6 +1150,41 @@ describe('ToolAuthHandler OpenID Connect', () => {
 
     isRefreshNeededSpy.mockRestore();
     refreshSpy.mockRestore();
+  });
+
+  it('omits oauth2.clientSecret from session state in storeCredential without mutating caller input', () => {
+    const context = createToolContext();
+    const credentialStore = new ToolContextCredentialStore(context);
+    const input: AuthCredential = {
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'client-id',
+        clientSecret: 'super-secret-value',
+        accessToken: 'access-token',
+        refreshToken: 'refresh-token',
+      },
+    };
+    const key = credentialStore.getCredentialKey(
+      OAUTH2_SCHEME,
+      OAUTH2_CREDENTIAL,
+    );
+
+    credentialStore.storeCredential(key, input);
+
+    expect(input.oauth2?.clientSecret).toBe('super-secret-value');
+    const stored = credentialStore.getCredential(
+      OAUTH2_SCHEME,
+      OAUTH2_CREDENTIAL,
+    );
+    expect(stored).toEqual({
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'client-id',
+        accessToken: 'access-token',
+        refreshToken: 'refresh-token',
+      },
+    });
+    expect(stored?.oauth2).not.toHaveProperty('clientSecret');
   });
 
   it('persists the refreshed OAuth2 credential back to the store', async () => {
@@ -1313,9 +1434,22 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     expect(first.authCredential?.http?.credentials.token).toBe(
       'first-access-token',
     );
-    expect(
-      credentialStore.getCredential(AUTH_CODE_SCHEME, AUTH_CODE_CREDENTIAL),
-    ).toEqual(redeemed);
+    const initiallyStored = credentialStore.getCredential(
+      AUTH_CODE_SCHEME,
+      AUTH_CODE_CREDENTIAL,
+    );
+    expect(initiallyStored).toEqual({
+      authType: AuthCredentialTypes.OAUTH2,
+      oauth2: {
+        clientId: 'client-id',
+        redirectUri: 'https://example.com/callback',
+        accessToken: 'first-access-token',
+        refreshToken: 'refresh-token',
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    expect(initiallyStored?.oauth2).not.toHaveProperty('clientSecret');
+    expect(redeemed.oauth2?.clientSecret).toBe('client-secret');
     expect(fetchMock).not.toHaveBeenCalled();
 
     vi.setSystemTime(new Date('2026-01-01T02:00:00Z'));
@@ -1329,6 +1463,7 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     const body = tokenRequestBody(fetchMock, 0);
     expect(body.get('grant_type')).toBe('refresh_token');
     expect(body.get('refresh_token')).toBe('refresh-token');
+    expect(body.get('client_secret')).toBe('client-secret');
     const stored = credentialStore.getCredential(
       AUTH_CODE_SCHEME,
       AUTH_CODE_CREDENTIAL,
@@ -1336,6 +1471,7 @@ describe('ToolAuthHandler OAuth2 across turns', () => {
     expect(stored?.oauth2?.accessToken).toBe('second-access-token');
     expect(stored?.oauth2?.refreshToken).toBe('refresh-token');
     expect(stored?.oauth2?.expiresAt).toBe(Date.now() + 3_600_000);
+    expect(stored?.oauth2).not.toHaveProperty('clientSecret');
   });
 
   it('refreshes with the configured client credentials when the store omits them', async () => {

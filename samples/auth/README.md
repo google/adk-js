@@ -1,6 +1,6 @@
-# Auth Sample (`AuthHandler`, `AuthSchemeType`, `AutoAuthCredentialExchanger` and `SessionStateCredentialService`)
+# Auth Sample (`AuthHandler`, `AuthSchemeType`, `ExtendedOAuth2`, `OAuth2DiscoveryManager`, `AutoAuthCredentialExchanger`, and `SessionStateCredentialService`)
 
-This sample shows how an OAuth2 authorization-code config becomes an auth request, and how an access token becomes the HTTP bearer credential a request carries. It runs offline and calls no model.
+This sample shows how an OAuth2 authorization-code config becomes an auth request, how an access token becomes the HTTP bearer credential a request carries, and how `ExtendedOAuth2` and `OAuth2DiscoveryManager` validate metadata discovery URLs. It runs offline and calls no model or network endpoint.
 
 ## Overview
 
@@ -11,7 +11,8 @@ This sample shows how an OAuth2 authorization-code config becomes an auth reques
 - `AutoAuthCredentialExchanger` lists its registered exchangers. It turns an OAuth2 credential that holds an access token into an HTTP bearer credential with `wasExchanged: true`, and returns the credential with `wasExchanged: false` when there is no token yet.
 - `generateAuthToken` does the same conversion directly.
 - `CredentialManager` returns `undefined` before an auth response is available, then loads the credential from the session auth response and persists it to `InMemoryCredentialService`.
-- `SessionStateCredentialService` saves a placeholder credential in session state under its `credentialKey` and loads it back. Session state is not secure storage, so use it only where that is acceptable.
+- `SessionStateCredentialService` saves a placeholder credential in session state under `__adk_internal_cred_<credentialKey>` and loads it back. Session state is not secure storage, so use it only where that is acceptable.
+- `ExtendedOAuth2` and `OAuth2DiscoveryManager` validate discovery URLs offline (rejecting non-HTTPS issuers and `localhost` resource URLs before any `fetch` call), and `CredentialManager.getAuthCredential` throws when an `ExtendedOAuth2` flow is missing endpoints and auto-discovery fails.
 
 The access token is a placeholder string, and the reply shows it only in redacted form.
 

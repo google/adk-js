@@ -12,8 +12,15 @@ import {RemoteA2AAgent} from '../../a2a/a2a_remote_agent.js';
 import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
+import {InputValidationError} from '../../errors/input_validation_error.js';
 import {StreamableHTTPConnectionParams} from '../../tools/mcp/mcp_session_manager.js';
 import {logger} from '../../utils/logger.js';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  validateGcpResourcePath,
+} from '../../utils/resource_name_validation.js';
 import {AgentRegistrySingleMCPToolset} from './agent_registry_mcp_toolset.js';
 import {cleanName, isGoogleApi} from './helpers.js';
 import {
@@ -44,6 +51,33 @@ const TRANSPORT_MAPPING: Record<string, TransportProtocol> = {
 };
 
 /**
+ * Validates an Agent Registry absolute (`projects/...`) or relative resource
+ * path against traversal, delimiter injection, and GCP identifier rules.
+ */
+function validateRegistryPath(path: string): string {
+  const safePath = validateGcpResourcePath(path);
+  const segments = safePath.split('/');
+  if (segments[0] === 'projects') {
+    if (segments.length < 5 || segments[2] !== 'locations') {
+      throw new InputValidationError(
+        "Agent Registry resource path starting with 'projects/' must match 'projects/{projectId}/locations/{location}/...'.",
+      );
+    }
+    assertSafeGcpProjectId(segments[1], 'projectId');
+    assertSafeGcpLocation(segments[3], 'location');
+    for (let i = 4; i < segments.length; i++) {
+      assertSafeGcpResourceId(segments[i], 'path', {allowDot: true});
+    }
+    return safePath;
+  }
+
+  for (const segment of segments) {
+    assertSafeGcpResourceId(segment, 'path', {allowDot: true});
+  }
+  return safePath;
+}
+
+/**
  * Client for interacting with the Google Cloud Agent Registry service.
  *
  * Unlike a standard REST client library, this class provides higher-level
@@ -68,10 +102,10 @@ export class AgentRegistry {
     headerProvider?: (context: ReadonlyContext) => Record<string, string>;
   }) {
     if (!options.projectId || !options.location) {
-      throw new Error('project_id and location must be provided');
+      throw new Error('projectId and location must be provided');
     }
-    this.projectId = options.projectId;
-    this.location = options.location;
+    this.projectId = assertSafeGcpProjectId(options.projectId, 'projectId');
+    this.location = assertSafeGcpLocation(options.location, 'location');
     this.basePath = `projects/${this.projectId}/locations/${this.location}`;
     this.headerProvider = options.headerProvider;
 
@@ -135,12 +169,13 @@ export class AgentRegistry {
     path: string,
     params?: Record<string, string>,
   ): Promise<T> {
+    const safePath = validateRegistryPath(path);
     let url: string;
     // Support absolute resource paths (starting with projects/) or relative paths (resolved inside base path)
-    if (path.startsWith('projects/')) {
-      url = `${AGENT_REGISTRY_BASE_URL}/${path}`;
+    if (safePath.startsWith('projects/')) {
+      url = `${AGENT_REGISTRY_BASE_URL}/${safePath}`;
     } else {
-      url = `${AGENT_REGISTRY_BASE_URL}/${this.basePath}/${path}`;
+      url = `${AGENT_REGISTRY_BASE_URL}/${this.basePath}/${safePath}`;
     }
 
     if (params && Object.keys(params).length > 0) {
@@ -153,6 +188,7 @@ export class AgentRegistry {
       const res = await fetch(url, {
         method: 'GET',
         headers,
+        redirect: 'error',
       });
       if (!res.ok) {
         const text = await res.text();
@@ -204,9 +240,11 @@ export class AgentRegistry {
       const protocolVersion = p.protocolVersion;
       const interfaces = p.interfaces || [];
       for (const i of interfaces) {
-        const mappedBinding = i.protocolBinding
-          ? TRANSPORT_MAPPING[i.protocolBinding]
-          : undefined;
+        const mappedBinding =
+          i.protocolBinding &&
+          Object.hasOwn(TRANSPORT_MAPPING, i.protocolBinding)
+            ? TRANSPORT_MAPPING[i.protocolBinding]
+            : undefined;
         if (
           filters?.protocolBinding &&
           mappedBinding !== filters.protocolBinding
@@ -243,7 +281,8 @@ export class AgentRegistry {
   }
 
   async getMcpServer(name: string): Promise<McpServer> {
-    return this.makeRequest<McpServer>(name);
+    const safeName = validateRegistryPath(name);
+    return this.makeRequest<McpServer>(safeName);
   }
 
   async getMcpToolset(
@@ -354,7 +393,8 @@ export class AgentRegistry {
   }
 
   async getEndpoint(name: string): Promise<Endpoint> {
-    return this.makeRequest<Endpoint>(name);
+    const safeName = validateRegistryPath(name);
+    return this.makeRequest<Endpoint>(safeName);
   }
 
   async getModelName(endpointName: string): Promise<string> {
@@ -397,7 +437,8 @@ export class AgentRegistry {
   }
 
   async getAgentInfo(name: string): Promise<AgentInfo> {
-    return this.makeRequest<AgentInfo>(name);
+    const safeName = validateRegistryPath(name);
+    return this.makeRequest<AgentInfo>(safeName);
   }
 
   async getRemoteA2AAgent(

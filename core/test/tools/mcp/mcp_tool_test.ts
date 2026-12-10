@@ -18,7 +18,11 @@ import {
   isBaseTool,
   MCPSessionManager,
   MCPTool,
+  McpTool,
   MCPToolOptions,
+  McpToolOptions,
+  PluginManager,
+  tempInternalStateKey,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -490,7 +494,7 @@ describe('MCPTool', () => {
       vi.spyOn(logger, 'error').mockImplementation(() => {});
       const toolContext = createToolContext({
         state: {
-          'temp:mcp-oauth2-key': {
+          [tempInternalStateKey('auth_mcp-oauth2-key')]: {
             authType: AuthCredentialTypes.OAUTH2,
             oauth2: {clientId: 'client-id'},
             http: {scheme: 'bearer', credentials: {token: 'unrelated-token'}},
@@ -563,7 +567,7 @@ describe('MCPTool', () => {
       const {sessionManager, mcpSessionManager} = createMocks();
       const toolContext = createToolContext({
         state: {
-          'temp:mcp-test-key': {
+          [tempInternalStateKey('auth_mcp-test-key')]: {
             authType: AuthCredentialTypes.HTTP,
             http: {scheme: 'bearer', additionalHeaders: {'X-Tenant': 't-1'}},
           },
@@ -910,6 +914,151 @@ describe('MCPTool', () => {
 
       expect(() => new MCPTool(missingTool)).toThrow(
         'MCPTool needs an MCP tool definition with a name.',
+      );
+    });
+  });
+
+  describe('McpTool primary export and MCPTool alias', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('exports McpTool as the primary constructor and keeps MCPTool as an identical alias', async () => {
+      const mcpToolDefinition: Tool = {
+        name: 'echoTool',
+        description: 'Echoes text input.',
+        inputSchema: {
+          type: 'object',
+          properties: {message: {type: 'string'}},
+        },
+      };
+      const session = new Client({name: 'test-client', version: '1.0.0'});
+      const callTool = vi
+        .spyOn(session, 'callTool')
+        .mockResolvedValue({content: [{type: 'text', text: 'echoed'}]});
+      const mcpSessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+      vi.spyOn(mcpSessionManager, 'createSession').mockResolvedValue(session);
+      vi.spyOn(mcpSessionManager, 'closeSession').mockResolvedValue(undefined);
+      vi.spyOn(mcpSessionManager, 'getRequestOptions').mockReturnValue({});
+
+      const options: McpToolOptions = {
+        mcpTool: mcpToolDefinition,
+        mcpSessionManager,
+      };
+      const primaryTool: McpTool = new McpTool(options);
+      const legacyTool: MCPTool = new MCPTool(options);
+
+      expect(MCPTool).toBe(McpTool);
+      expect(primaryTool.constructor.name).toBe('McpTool');
+      expect(primaryTool).toBeInstanceOf(McpTool);
+      expect(primaryTool).toBeInstanceOf(MCPTool);
+      expect(legacyTool).toBeInstanceOf(McpTool);
+      expect(legacyTool).toBeInstanceOf(MCPTool);
+      expect(primaryTool._getDeclaration()).toMatchObject({
+        name: 'echoTool',
+        description: 'Echoes text input.',
+      });
+
+      const sessionObj = createSession({
+        id: 'sess-mcp-primary',
+        appName: 'app-mcp',
+        userId: 'user-mcp',
+      });
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-mcp-primary',
+          session: sessionObj,
+          pluginManager: new PluginManager(),
+        }),
+      });
+      const result = await primaryTool.runAsync({
+        args: {message: 'hello'},
+        toolContext,
+      });
+
+      expect(result).toEqual({content: [{type: 'text', text: 'echoed'}]});
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'echoTool', arguments: {message: 'hello'}},
+        undefined,
+        {},
+      );
+    });
+  });
+
+  describe('rawMcpTool', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('returns the underlying MCP tool definition', () => {
+      const mcpToolDefinition: Tool = {
+        name: 'lookupItem',
+        description: 'Looks up an item.',
+        inputSchema: {
+          type: 'object',
+          properties: {id: {type: 'string'}},
+          required: ['id'],
+        },
+      };
+      const sessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+
+      const tool = new McpTool({
+        mcpTool: mcpToolDefinition,
+        mcpSessionManager: sessionManager,
+      });
+
+      expect(tool.rawMcpTool).toBe(mcpToolDefinition);
+    });
+
+    it('returns the underlying MCP tool definition when originalName differs from mcpTool.name', async () => {
+      const prefixedDefinition: Tool = {
+        name: 'ops_lookupItem',
+        description: 'Looks up an item.',
+        inputSchema: {type: 'object', properties: {}},
+      };
+      const session = new Client({name: 'test-client', version: '1.0.0'});
+      const callTool = vi
+        .spyOn(session, 'callTool')
+        .mockResolvedValue({content: []});
+      const sessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+      vi.spyOn(sessionManager, 'createSession').mockResolvedValue(session);
+      vi.spyOn(sessionManager, 'closeSession').mockResolvedValue(undefined);
+      vi.spyOn(sessionManager, 'getRequestOptions').mockReturnValue({});
+
+      const tool = new McpTool({
+        mcpTool: prefixedDefinition,
+        mcpSessionManager: sessionManager,
+        originalName: 'lookupItem',
+      });
+
+      expect(tool.rawMcpTool).toBe(prefixedDefinition);
+
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-raw-mcp-tool',
+          session: createSession({
+            id: 'sess-raw-mcp-tool',
+            appName: 'app-mcp',
+            userId: 'user-mcp',
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      await tool.runAsync({args: {}, toolContext});
+
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'lookupItem', arguments: {}},
+        undefined,
+        {},
       );
     });
   });

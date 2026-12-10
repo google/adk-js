@@ -7,14 +7,19 @@
 import {
   App,
   BaseAgent,
+  BaseLlm,
+  type BaseLlmConnection,
   BasePlugin,
   BaseTool,
   BaseToolset,
+  createContextCacheConfig,
   createEvent,
   Event,
   InMemoryRunner,
   InvocationContext,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
 } from '@google/adk';
 import {describe, expect, it, vi} from 'vitest';
 
@@ -201,5 +206,117 @@ describe('InMemoryRunner', () => {
     }
 
     expect(closeSpy).toHaveBeenCalled();
+  });
+
+  it('propagates contextCacheConfig from App or constructor option and prefers App', async () => {
+    const capturedRequests: LlmRequest[] = [];
+
+    class CapturingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        capturedRequests.push(llmRequest);
+        yield {
+          content: {role: 'model', parts: [{text: 'cached reply'}]},
+        };
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('Live connection not used.');
+      }
+    }
+
+    const directAgent = new LlmAgent({
+      name: 'directCacheAgent',
+      model: new CapturingLlm(),
+    });
+    const directRunner = new InMemoryRunner({
+      agent: directAgent,
+      contextCacheConfig: {ttlSeconds: 900, minTokens: 256},
+    });
+    expect(directRunner.contextCacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 900, minTokens: 256}),
+    );
+
+    const directSession = await directRunner.sessionService.createSession({
+      appName: directRunner.appName,
+      userId: TEST_USER_ID,
+    });
+    for await (const _ of directRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: directSession.id,
+      newMessage: {role: 'user', parts: [{text: TEST_MESSAGE}]},
+    })) {
+      // consume events
+    }
+    expect(capturedRequests[0]?.cacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 900, minTokens: 256}),
+    );
+
+    const appAgent = new LlmAgent({
+      name: 'appCacheAgent',
+      model: new CapturingLlm(),
+    });
+    const app = new App({
+      name: 'cachedInMemoryApp',
+      rootAgent: appAgent,
+      contextCacheConfig: {ttlSeconds: 3600, minTokens: 1024},
+    });
+    const appRunner = new InMemoryRunner({
+      app,
+      contextCacheConfig: {ttlSeconds: 60},
+    });
+
+    expect(appRunner.contextCacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 3600, minTokens: 1024}),
+    );
+
+    const appSession = await appRunner.sessionService.createSession({
+      appName: appRunner.appName,
+      userId: TEST_USER_ID,
+    });
+    for await (const _ of appRunner.runAsync({
+      userId: TEST_USER_ID,
+      sessionId: appSession.id,
+      newMessage: {role: 'user', parts: [{text: TEST_MESSAGE}]},
+    })) {
+      // consume events
+    }
+    expect(capturedRequests[1]?.cacheConfig).toEqual(
+      createContextCacheConfig({ttlSeconds: 3600, minTokens: 1024}),
+    );
+  });
+
+  it('closes reachable toolsets when disposed with await using', async () => {
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+
+    class DisposableToolset extends BaseToolset {
+      constructor() {
+        super([]);
+      }
+      override async getTools(): Promise<BaseTool[]> {
+        return [];
+      }
+      override async close(): Promise<void> {
+        await closeSpy();
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'disposableInMemoryAgent',
+      tools: [new DisposableToolset()],
+    });
+
+    {
+      await using runner = new InMemoryRunner({agent});
+      expect(runner.agent).toBe(agent);
+      expect(closeSpy).not.toHaveBeenCalled();
+    }
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

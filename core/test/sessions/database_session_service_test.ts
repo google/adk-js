@@ -14,19 +14,90 @@ import {
   StaleSessionError,
   State,
 } from '@google/adk';
-import {MikroORM} from '@mikro-orm/core';
+import {LockMode, MikroORM} from '@mikro-orm/core';
 import {SqliteDriver} from '@mikro-orm/sqlite';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {isDatabaseConnectionString} from '../../src/sessions/database_session_service.js';
 import {validateDatabaseSchemaVersion} from '../../src/sessions/db/operations.js';
 import {
+  ENTITIES,
   StorageEvent,
   StorageMetadata,
   StorageSession,
+  StorageUserState,
 } from '../../src/sessions/db/schema.js';
+import {
+  getDeltaWriteStamp,
+  getStateWriteStamp,
+  recordStateWrite,
+} from '../../src/sessions/state_write_order.js';
+
+type CapturedMikroOrm = Awaited<ReturnType<typeof MikroORM.init>>;
+
+async function initCapturingOrm(
+  sessionService: DatabaseSessionService,
+): Promise<CapturedMikroOrm> {
+  const originalInit = MikroORM.init.bind(MikroORM);
+  let capturedOrm: CapturedMikroOrm | undefined;
+  const initSpy = vi
+    .spyOn(MikroORM, 'init')
+    .mockImplementation(async (options) => {
+      const orm = await originalInit(options);
+      capturedOrm = orm;
+      return orm;
+    });
+  try {
+    await sessionService.init();
+  } catch (error) {
+    await capturedOrm?.close(true);
+    throw error;
+  } finally {
+    initSpy.mockRestore();
+  }
+  if (!capturedOrm) {
+    throw new Error('Expected MikroORM.init to capture an ORM instance.');
+  }
+  return capturedOrm;
+}
+
+async function withTxFlushSpy<T>(
+  orm: CapturedMikroOrm,
+  onAfterFlush: () => void,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let called = false;
+  const origFork = orm.em.fork.bind(orm.em);
+  const forkSpy = vi.spyOn(orm.em, 'fork').mockImplementation((...args) => {
+    const em = origFork(...args);
+    const origTransactional = em.transactional.bind(em);
+    vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+      origTransactional(async (txEm) => {
+        const origFlush = txEm.flush.bind(txEm);
+        vi.spyOn(txEm, 'flush').mockImplementation(async () => {
+          await origFlush();
+          if (!called) {
+            called = true;
+            onAfterFlush();
+          }
+        });
+        return cb(txEm);
+      }, options),
+    );
+    return em;
+  });
+  try {
+    return await fn();
+  } finally {
+    forkSpy.mockRestore();
+  }
+}
 
 describe('DatabaseSessionService', () => {
   let service: DatabaseSessionService;
+  let suiteOrm: CapturedMikroOrm;
 
   beforeEach(async () => {
     service = new DatabaseSessionService({
@@ -34,15 +105,11 @@ describe('DatabaseSessionService', () => {
       driver: SqliteDriver,
       allowGlobalContext: true, // simplified for tests
     });
-    await service.init();
+    suiteOrm = await initCapturingOrm(service);
   });
 
   afterEach(async () => {
-    // MikroORM closing
-    const orm = (service as unknown as {orm: MikroORM}).orm;
-    if (orm) {
-      await orm.close();
-    }
+    await suiteOrm?.close();
   });
 
   it('should create a session', async () => {
@@ -73,6 +140,1717 @@ describe('DatabaseSessionService', () => {
     expect(session.id).toBe('test-session-id-2');
     expect(session.state['foo']).toBe('bar');
     expect(session.state[`${State.TEMP_PREFIX}temp`]).toBeUndefined();
+  });
+
+  it('persists customMetadata and full event fields across appendEvent and getSession', async () => {
+    const session = await service.createSession({
+      appName: 'metadata-app',
+      userId: 'user-1',
+    });
+
+    const event = createEvent({
+      invocationId: 'inv-full-fields',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'hello'}]},
+      longRunningToolIds: ['tool-1', 'tool-2'],
+      partial: false,
+      turnComplete: true,
+      errorCode: 'ERROR_CODE',
+      errorMessage: 'error message',
+      interrupted: true,
+      groundingMetadata: {webSearchQueries: ['query-1']},
+      customMetadata: {
+        customKey: 'customValue',
+        nested_key: {trace_id: 'trace-123'},
+      },
+    });
+    await service.appendEvent({session, event});
+
+    const retrieved = await service.getSession({
+      appName: 'metadata-app',
+      userId: 'user-1',
+      sessionId: session.id,
+    });
+
+    expect(retrieved?.events).toHaveLength(1);
+    expect(retrieved?.events[0]).toEqual({
+      id: event.id,
+      invocationId: 'inv-full-fields',
+      author: 'user',
+      actions: event.actions,
+      timestamp: event.timestamp,
+      content: {role: 'user', parts: [{text: 'hello'}]},
+      longRunningToolIds: ['tool-1', 'tool-2'],
+      partial: false,
+      turnComplete: true,
+      errorCode: 'ERROR_CODE',
+      errorMessage: 'error message',
+      interrupted: true,
+      groundingMetadata: {webSearchQueries: ['query-1']},
+      customMetadata: {
+        customKey: 'customValue',
+        nested_key: {trace_id: 'trace-123'},
+      },
+    });
+  });
+
+  describe('internal state boundaries and __proto__ hardening', () => {
+    it('strips bare and scoped ADK-internal keys in createSession while preserving them in appendEvent', async () => {
+      const session = await service.createSession({
+        appName: 'internal-app',
+        userId: 'u1',
+        sessionId: 's1',
+        state: {
+          kept: 'yes',
+          __adk_internal_bare: 'dropped',
+          'app:__adk_internal_app': 'dropped',
+          'user:__adk_internal_user': 'dropped',
+          'temp:__adk_internal_temp': 'dropped',
+        },
+      });
+
+      expect(session.state).toEqual({kept: 'yes'});
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              __adk_internal_bare: 'persisted',
+              'app:__adk_internal_app': 'app-persisted',
+              'user:__adk_internal_user': 'user-persisted',
+              'temp:__adk_internal_temp': 'ephemeral',
+            },
+          }),
+        }),
+      });
+
+      expect(session.state['temp:__adk_internal_temp']).toBe('ephemeral');
+
+      const reloaded = await service.getSession({
+        appName: 'internal-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(reloaded?.state).toEqual({
+        kept: 'yes',
+        __adk_internal_bare: 'persisted',
+        'app:__adk_internal_app': 'app-persisted',
+        'user:__adk_internal_user': 'user-persisted',
+      });
+    });
+
+    it('strips __proto__, app:__proto__, and user:__proto__ from state and stored eventData while preserving write-order stamps', async () => {
+      const initialState = JSON.parse(
+        '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true},"user:__proto__":{"polluted":true},"safe":"init"}',
+      ) as Record<string, unknown>;
+
+      const session = await service.createSession({
+        appName: 'proto-app',
+        userId: 'u1',
+        sessionId: 's1',
+        state: initialState,
+      });
+
+      expect(session.state).toEqual({safe: 'init'});
+      expect([Object.prototype, null]).toContain(
+        Object.getPrototypeOf(session.state),
+      );
+      expect(session.state['polluted']).toBeUndefined();
+      expect('polluted' in session.state).toBe(false);
+      expect(Object.hasOwn(session.state, '__proto__')).toBe(false);
+      expect(Object.hasOwn(session.state, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(session.state, 'user:__proto__')).toBe(false);
+
+      const delta = JSON.parse(
+        '{"__proto__":{"polluted":true},"app:__proto__":{"polluted":true},"user:__proto__":{"polluted":true},"safe":"updated"}',
+      ) as Record<string, unknown>;
+      recordStateWrite(session.state, delta, 'safe');
+      const expectedStamp = getDeltaWriteStamp(delta, 'safe');
+
+      const event = createEvent({
+        timestamp: Date.now(),
+        actions: createEventActions({stateDelta: delta}),
+      });
+      await service.appendEvent({session, event});
+
+      expect(getDeltaWriteStamp(event.actions.stateDelta, 'safe')).toBe(
+        expectedStamp,
+      );
+      expect([Object.prototype, null]).toContain(
+        Object.getPrototypeOf(session.state),
+      );
+      expect(session.state['polluted']).toBeUndefined();
+
+      const reloaded = await service.getSession({
+        appName: 'proto-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(reloaded).toBeDefined();
+      if (!reloaded) {
+        throw new Error('Expected session to be reloaded');
+      }
+      expect(reloaded.state).toEqual({safe: 'updated'});
+      expect([Object.prototype, null]).toContain(
+        Object.getPrototypeOf(reloaded.state),
+      );
+      expect(reloaded.state['polluted']).toBeUndefined();
+      expect(Object.hasOwn(reloaded.state, '__proto__')).toBe(false);
+      expect(Object.hasOwn(reloaded.state, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(reloaded.state, 'user:__proto__')).toBe(false);
+
+      const persistedDelta = reloaded.events[0]?.actions.stateDelta;
+      expect(persistedDelta).toBeDefined();
+      if (!persistedDelta) {
+        throw new Error('Expected persisted event stateDelta to be defined');
+      }
+      expect(persistedDelta).toEqual({safe: 'updated'});
+      expect([Object.prototype, null]).toContain(
+        Object.getPrototypeOf(persistedDelta),
+      );
+      expect(persistedDelta['polluted']).toBeUndefined();
+      expect(Object.hasOwn(persistedDelta, '__proto__')).toBe(false);
+      expect(Object.hasOwn(persistedDelta, 'app:__proto__')).toBe(false);
+      expect(Object.hasOwn(persistedDelta, 'user:__proto__')).toBe(false);
+    });
+
+    it('skips stale stamped deltas without rolling back live or stored state and preserves write-order stamps', async () => {
+      const session = await service.createSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+        state: {
+          attempts: 0,
+          'app:version': 'v0',
+          'user:tier': 'basic',
+        },
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set('app:version', 'v1');
+      olderState.set('user:tier', 'silver');
+      olderState.set('temp:scratch', 'old-temp');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('attempts', 2);
+      newerState.set('app:version', 'v2');
+      newerState.set('user:tier', 'gold');
+      newerState.set('temp:scratch', 'new-temp');
+
+      const newerStamp = getStateWriteStamp(session.state, 'attempts');
+      expect(newerStamp).toBeDefined();
+
+      // Commit the older stamped event first: storage persists A's commit
+      // while live session.state preserves B's newer uncommitted writes.
+      const olderEvent = createEvent({
+        id: 'evt-older',
+        invocationId: 'inv-1',
+        timestamp: session.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDelta}),
+      });
+      await service.appendEvent({session, event: olderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+
+      const afterOlderStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterOlderStored?.state['attempts']).toBe(1);
+      expect(afterOlderStored?.state['app:version']).toBe('v1');
+      expect(afterOlderStored?.state['user:tier']).toBe('silver');
+
+      // An unrelated intermediate commit keeps both the uncommitted live
+      // values/stamps and the committed storage values.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-mid',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {unrelated: 'ok'}}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+
+      const afterMidStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterMidStored?.state['attempts']).toBe(1);
+      expect(afterMidStored?.state['app:version']).toBe('v1');
+      expect(afterMidStored?.state['user:tier']).toBe('silver');
+      expect(afterMidStored?.state['unrelated']).toBe('ok');
+
+      // Committing the newer stamped event updates storage to B's values.
+      const newerEvent = createEvent({
+        id: 'evt-newer',
+        invocationId: 'inv-1',
+        timestamp: session.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: newerDelta}),
+      });
+      await service.appendEvent({session, event: newerEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+
+      const afterNewerStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterNewerStored?.state['attempts']).toBe(2);
+      expect(afterNewerStored?.state['app:version']).toBe('v2');
+      expect(afterNewerStored?.state['user:tier']).toBe('gold');
+      expect(afterNewerStored?.state['unrelated']).toBe('ok');
+
+      // A late older commit arriving after B committed must be rejected in
+      // both live session.state and storage.
+      const lateOlderEvent = createEvent({
+        id: 'evt-late-older',
+        invocationId: 'inv-1',
+        timestamp: session.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDelta}),
+      });
+      await service.appendEvent({session, event: lateOlderEvent});
+
+      expect(session.state['attempts']).toBe(2);
+      expect(session.state['app:version']).toBe('v2');
+      expect(session.state['user:tier']).toBe('gold');
+      expect(session.state['temp:scratch']).toBe('new-temp');
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(newerStamp);
+
+      const afterLateOlderStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterLateOlderStored?.state['attempts']).toBe(2);
+      expect(afterLateOlderStored?.state['app:version']).toBe('v2');
+      expect(afterLateOlderStored?.state['user:tier']).toBe('gold');
+
+      // Unstamped deltas still apply unconditionally and prevent earlier
+      // stamped events from rolling them back afterwards.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-unstamped',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({
+            stateDelta: {attempts: 99, 'app:version': 'v99'},
+          }),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['app:version']).toBe('v99');
+      const finalStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(finalStored?.state['attempts']).toBe(99);
+      expect(finalStored?.state['app:version']).toBe('v99');
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-newer-after-unstamped',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: newerDelta}),
+        }),
+      });
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['app:version']).toBe('v99');
+      const afterLateNewerStored = await service.getSession({
+        appName: 'write-order-app',
+        userId: 'u1',
+        sessionId: 's-order',
+      });
+      expect(afterLateNewerStored?.state['attempts']).toBe(99);
+      expect(afterLateNewerStored?.state['app:version']).toBe('v99');
+    });
+
+    it.each([
+      {label: 'when key has no prior stamp', hasPriorStamp: false},
+      {
+        label: 'when key has a pre-existing committed stamp',
+        hasPriorStamp: true,
+      },
+    ])(
+      'preserves a concurrent State.set write during txEm.flush() on an unstamped appendEvent ($label)',
+      async ({hasPriorStamp}) => {
+        const key = {
+          appName: 'concurrentFlushApp',
+          userId: 'user-1',
+          sessionId: 'sess-concurrent-flush',
+        };
+        const session = await service.createSession({
+          ...key,
+          state: {k: 'v0', sibling: 'initial'},
+        });
+
+        if (hasPriorStamp) {
+          const priorDelta: Record<string, unknown> = {};
+          new State(session.state, priorDelta).set('k', 'v0-stamped');
+          await service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-prior-stamped',
+              invocationId: 'inv-0',
+              timestamp: session.lastUpdateTime + 500,
+              actions: createEventActions({stateDelta: priorDelta}),
+            }),
+          });
+        }
+
+        const concurrentDelta: Record<string, unknown> = {};
+        await withTxFlushSpy(
+          suiteOrm,
+          () => new State(session.state, concurrentDelta).set('k', 'v2'),
+          () =>
+            service.appendEvent({
+              session,
+              event: createEvent({
+                id: 'evt-unstamped-flush',
+                invocationId: 'inv-1',
+                timestamp: session.lastUpdateTime + 1000,
+                actions: createEventActions({
+                  stateDelta: {k: 'v1', sibling: 'updated'},
+                }),
+              }),
+            }),
+        );
+
+        expect(session.state['k']).toBe('v2');
+        expect(session.state['sibling']).toBe('updated');
+        expect(getStateWriteStamp(session.state, 'k')).toBe(
+          getDeltaWriteStamp(concurrentDelta, 'k'),
+        );
+
+        const storedBeforeConcurrent = await service.getSession(key);
+        expect(storedBeforeConcurrent?.state['k']).toBe('v1');
+        expect(storedBeforeConcurrent?.state['sibling']).toBe('updated');
+
+        await service.appendEvent({
+          session,
+          event: createEvent({
+            id: 'evt-concurrent-commit',
+            invocationId: 'inv-2',
+            timestamp: session.lastUpdateTime + 2000,
+            actions: createEventActions({stateDelta: concurrentDelta}),
+          }),
+        });
+
+        expect(session.state['k']).toBe('v2');
+        const storedFinal = await service.getSession(key);
+        expect(storedFinal?.state['k']).toBe('v2');
+        expect(storedFinal?.state['sibling']).toBe('updated');
+      },
+    );
+
+    it('preserves a concurrent State.set write during init() on an unstamped appendEvent', async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-db-concurrent-init-'),
+      );
+      const dbPath = path.join(tmpDir, 'sessions.sqlite');
+      let seedOrm: CapturedMikroOrm | undefined;
+      let lazyOrm: CapturedMikroOrm | undefined;
+
+      try {
+        const seedService = new DatabaseSessionService({
+          dbName: dbPath,
+          driver: SqliteDriver,
+          allowGlobalContext: true,
+        });
+        seedOrm = await initCapturingOrm(seedService);
+        const created = await seedService.createSession({
+          appName: 'concurrentInitApp',
+          userId: 'user-1',
+          sessionId: 'sess-concurrent-init',
+          state: {k: 'v0'},
+        });
+        await seedOrm.close();
+        seedOrm = undefined;
+
+        const lazyService = new DatabaseSessionService({
+          dbName: dbPath,
+          driver: SqliteDriver,
+          allowGlobalContext: true,
+        });
+        const session = createSession({
+          id: created.id,
+          appName: created.appName,
+          userId: created.userId,
+          state: {...created.state},
+          events: [],
+          lastUpdateTime: created.lastUpdateTime,
+        });
+        const concurrentDelta: Record<string, unknown> = {};
+        const origInit = MikroORM.init.bind(MikroORM);
+        const initSpy = vi
+          .spyOn(MikroORM, 'init')
+          .mockImplementation(async (options) => {
+            const orm = await origInit(options);
+            lazyOrm ??= orm;
+            new State(session.state, concurrentDelta).set('k', 'v2');
+            return orm;
+          });
+
+        try {
+          await lazyService.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-unstamped-during-init',
+              invocationId: 'inv-1',
+              timestamp: session.lastUpdateTime + 1000,
+              actions: createEventActions({stateDelta: {k: 'v1'}}),
+            }),
+          });
+        } finally {
+          initSpy.mockRestore();
+        }
+
+        expect(session.state['k']).toBe('v2');
+        await lazyService.appendEvent({
+          session,
+          event: createEvent({
+            id: 'evt-concurrent-after-init',
+            invocationId: 'inv-2',
+            timestamp: session.lastUpdateTime + 2000,
+            actions: createEventActions({stateDelta: concurrentDelta}),
+          }),
+        });
+        const stored = await lazyService.getSession({
+          appName: 'concurrentInitApp',
+          userId: 'user-1',
+          sessionId: 'sess-concurrent-init',
+        });
+        expect(stored?.state['k']).toBe('v2');
+      } finally {
+        await Promise.allSettled([seedOrm?.close(), lazyOrm?.close()]);
+        await removeTempDir(tmpDir);
+      }
+    });
+
+    it('applies an unstamped commit over an uncommitted older stamped delta and rejects that older delta afterwards', async () => {
+      const key = {
+        appName: 'unstampedOverwriteApp',
+        userId: 'user-1',
+        sessionId: 'sess-unstamped-overwrite',
+      };
+      const session = await service.createSession({
+        ...key,
+        state: {attempts: 0},
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      new State(session.state, olderDelta).set('attempts', 1);
+      const olderStamp = getDeltaWriteStamp(olderDelta, 'attempts');
+      expect(olderStamp).toBeDefined();
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-unstamped-override',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {attempts: 50}}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(50);
+      expect(getStateWriteStamp(session.state, 'attempts')).toBeGreaterThan(
+        olderStamp as number,
+      );
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-late-older-after-unstamped',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 2000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+
+      expect(session.state['attempts']).toBe(50);
+      expect((await service.getSession(key))?.state['attempts']).toBe(50);
+    });
+
+    it('rejects a prior uncommitted stamped delta after an unstamped append preserves a newer concurrent State.set write', async () => {
+      const key = {
+        appName: 'supersededDeltaApp',
+        userId: 'user-1',
+        sessionId: 'sess-superseded-delta',
+      };
+      const session = await service.createSession({
+        ...key,
+        state: {attempts: 0, 'app:version': 'v0', 'user:tier': 'basic'},
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('attempts', 1);
+      olderState.set('app:version', 'v1');
+      olderState.set('user:tier', 'silver');
+
+      const concurrentDelta: Record<string, unknown> = {};
+      await withTxFlushSpy(
+        suiteOrm,
+        () => {
+          const concurrentState = new State(session.state, concurrentDelta);
+          concurrentState.set('attempts', 99);
+          concurrentState.set('app:version', 'v99');
+          concurrentState.set('user:tier', 'platinum');
+        },
+        () =>
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-unstamped-superseding',
+              invocationId: 'inv-1',
+              timestamp: session.lastUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {
+                  attempts: 50,
+                  'app:version': 'v50',
+                  'user:tier': 'gold',
+                },
+              }),
+            }),
+          }),
+      );
+
+      const expectedConcurrent = {
+        attempts: 99,
+        'app:version': 'v99',
+        'user:tier': 'platinum',
+      };
+      const expectedStoredUnstamped = {
+        attempts: 50,
+        'app:version': 'v50',
+        'user:tier': 'gold',
+      };
+
+      expect(session.state).toMatchObject(expectedConcurrent);
+      for (const stateKey of Object.keys(expectedConcurrent)) {
+        expect(getStateWriteStamp(session.state, stateKey)).toBe(
+          getDeltaWriteStamp(concurrentDelta, stateKey),
+        );
+      }
+      expect((await service.getSession(key))?.state).toMatchObject(
+        expectedStoredUnstamped,
+      );
+
+      // Appending olderDelta before concurrentDelta commits must not roll
+      // storage back from 50/v50/gold to 1/v1/silver.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-older-before-concurrent',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 2000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+
+      expect(session.state).toMatchObject(expectedConcurrent);
+      for (const stateKey of Object.keys(expectedConcurrent)) {
+        expect(getStateWriteStamp(session.state, stateKey)).toBe(
+          getDeltaWriteStamp(concurrentDelta, stateKey),
+        );
+      }
+      expect((await service.getSession(key))?.state).toMatchObject(
+        expectedStoredUnstamped,
+      );
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-concurrent-commit-after-older',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 3000,
+          actions: createEventActions({stateDelta: concurrentDelta}),
+        }),
+      });
+
+      expect(session.state).toMatchObject(expectedConcurrent);
+      expect((await service.getSession(key))?.state).toMatchObject(
+        expectedConcurrent,
+      );
+    });
+
+    it.each([
+      {
+        label: 'stale session',
+        failureMode: 'staleSession' as const,
+        expectedError: StaleSessionError,
+      },
+      {
+        label: 'flush failure',
+        failureMode: 'flushFailure' as const,
+        expectedError: 'simulated flush failure',
+      },
+      {
+        label: 'commit failure',
+        failureMode: 'commitFailure' as const,
+        expectedError: 'simulated commit failure',
+      },
+    ])(
+      'does not apply temp: state entries or strip event.actions.stateDelta when appendEvent fails on $label',
+      async ({failureMode, expectedError}) => {
+        const key = {
+          appName: 'tempIsolationApp',
+          userId: 'user-1',
+          sessionId: `sess-temp-${failureMode}`,
+        };
+        const session = await service.createSession({
+          ...key,
+          state: {kept: 'init'},
+        });
+        const initialUpdateTime = session.lastUpdateTime;
+
+        const failedEvent = createEvent({
+          id: `evt-temp-fail-${failureMode}`,
+          invocationId: 'inv-1',
+          timestamp: initialUpdateTime + 1000,
+          actions: createEventActions({
+            stateDelta: {
+              'temp:ephemeral': 'should-not-apply',
+              kept: 'failed',
+            },
+          }),
+        });
+
+        if (failureMode === 'staleSession') {
+          const otherHandle = await service.getSession(key);
+          if (!otherHandle) {
+            throw new Error('Expected otherHandle session');
+          }
+          await service.appendEvent({
+            session: otherHandle,
+            event: createEvent({
+              id: 'evt-other-advance-temp',
+              invocationId: 'inv-other',
+              timestamp: initialUpdateTime + 500,
+              actions: createEventActions({stateDelta: {other: 'yes'}}),
+            }),
+          });
+          await expect(
+            service.appendEvent({session, event: failedEvent}),
+          ).rejects.toThrow(expectedError);
+        } else if (failureMode === 'flushFailure') {
+          await withTxFlushSpy(
+            suiteOrm,
+            () => {
+              throw new Error('simulated flush failure');
+            },
+            () =>
+              expect(
+                service.appendEvent({session, event: failedEvent}),
+              ).rejects.toThrow(expectedError),
+          );
+        } else {
+          const commitSpy = vi
+            .spyOn(suiteOrm.em.getConnection(), 'commit')
+            .mockRejectedValueOnce(new Error('simulated commit failure'));
+          try {
+            await expect(
+              service.appendEvent({session, event: failedEvent}),
+            ).rejects.toThrow(expectedError);
+          } finally {
+            commitSpy.mockRestore();
+          }
+        }
+
+        expect(Object.hasOwn(session.state, 'temp:ephemeral')).toBe(false);
+        expect(session.state['kept']).toBe('init');
+        expect(failedEvent.actions.stateDelta['temp:ephemeral']).toBe(
+          'should-not-apply',
+        );
+
+        const retrySession =
+          failureMode === 'staleSession'
+            ? await service.getSession(key)
+            : session;
+        if (!retrySession) {
+          throw new Error('Expected retrySession to be defined');
+        }
+
+        await service.appendEvent({
+          session: retrySession,
+          event: failedEvent,
+        });
+
+        expect(retrySession.state['temp:ephemeral']).toBe('should-not-apply');
+        expect(retrySession.state['kept']).toBe('failed');
+        expect(
+          Object.hasOwn(failedEvent.actions.stateDelta, 'temp:ephemeral'),
+        ).toBe(false);
+
+        const storedAfterRetry = await service.getSession(key);
+        expect(storedAfterRetry?.state['kept']).toBe('failed');
+        expect(
+          Object.hasOwn(storedAfterRetry?.state ?? {}, 'temp:ephemeral'),
+        ).toBe(false);
+      },
+    );
+
+    it.each([
+      {
+        label: 'frozen actions with plain delta',
+        freezeActions: true,
+        stateDelta: {k: 'v1'} as Record<string, unknown>,
+        expectCloned: false,
+      },
+      {
+        label: 'frozen actions with temp: and __proto__ keys stripped',
+        freezeActions: true,
+        stateDelta: JSON.parse(
+          '{"__proto__":{"polluted":true},"temp:ephemeral":"t1","k":"v1"}',
+        ) as Record<string, unknown>,
+        expectCloned: true,
+      },
+      {
+        label: 'non-writable stateDelta descriptor with temp: stripped',
+        freezeActions: false,
+        stateDelta: {'temp:ephemeral': 't1', k: 'v1'} as Record<
+          string,
+          unknown
+        >,
+        expectCloned: true,
+      },
+    ])(
+      'completes post-commit updates and keeps session in sync for $label',
+      async ({freezeActions, stateDelta, expectCloned}) => {
+        const key = {
+          appName: 'frozenActionsApp',
+          userId: 'user-1',
+          sessionId: 'sess-frozen-actions',
+        };
+        const session = await service.createSession(key);
+        const event = createEvent({
+          id: 'evt-frozen-1',
+          invocationId: 'inv-1',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta}),
+        });
+        if (freezeActions) {
+          Object.freeze(event.actions);
+        } else {
+          Object.defineProperty(event.actions, 'stateDelta', {
+            value: stateDelta,
+            writable: false,
+            configurable: true,
+          });
+        }
+
+        const returned = await service.appendEvent({session, event});
+
+        expect(session.lastUpdateTime).toBe(event.timestamp);
+        expect(session.events).toEqual([returned]);
+        expect(session.state['k']).toBe('v1');
+        if (expectCloned) {
+          expect(returned).not.toBe(event);
+          expect(returned.actions.stateDelta).toEqual({k: 'v1'});
+          expect(
+            Object.hasOwn(returned.actions.stateDelta, 'temp:ephemeral'),
+          ).toBe(false);
+          expect(Object.hasOwn(returned.actions.stateDelta, '__proto__')).toBe(
+            false,
+          );
+          expect(session.state['temp:ephemeral']).toBe('t1');
+          expect(event.actions.stateDelta).toEqual(stateDelta);
+        } else {
+          expect(returned).toBe(event);
+        }
+
+        const followUp = createEvent({
+          id: 'evt-frozen-followup',
+          invocationId: 'inv-2',
+          timestamp: session.lastUpdateTime + 1000,
+          actions: createEventActions({stateDelta: {next: 'ok'}}),
+        });
+        await expect(
+          service.appendEvent({session, event: followUp}),
+        ).resolves.toBe(followUp);
+
+        const stored = await service.getSession(key);
+        expect(stored?.events.map((e) => e.id)).toEqual([
+          event.id,
+          followUp.id,
+        ]);
+        expect(stored?.state).toEqual({k: 'v1', next: 'ok'});
+      },
+    );
+
+    it('updates a manually constructed Session with a custom-prototype state object in place without mutating its prototype', async () => {
+      const key = {
+        appName: 'customProtoStateApp',
+        userId: 'user-1',
+        sessionId: 'sess-custom-proto',
+      };
+      const created = await service.createSession({
+        ...key,
+        state: {existing: 'init'},
+      });
+
+      const proto = {inherited: 'from-proto'};
+      const customState = Object.create(proto) as Record<string, unknown>;
+      customState['existing'] = 'init';
+      const manualSession = createSession({
+        id: created.id,
+        appName: created.appName,
+        userId: created.userId,
+        state: customState,
+        events: [],
+        lastUpdateTime: created.lastUpdateTime,
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      new State(manualSession.state, olderDelta).set('count', 1);
+      const newerDelta: Record<string, unknown> = {};
+      new State(manualSession.state, newerDelta).set('count', 2);
+
+      const t0 = manualSession.lastUpdateTime;
+      await service.appendEvent({
+        session: manualSession,
+        event: createEvent({
+          id: 'evt-custom-proto-newer',
+          invocationId: 'inv-1',
+          timestamp: t0 + 1000,
+          actions: createEventActions({stateDelta: newerDelta}),
+        }),
+      });
+      await service.appendEvent({
+        session: manualSession,
+        event: createEvent({
+          id: 'evt-custom-proto-older',
+          invocationId: 'inv-1',
+          timestamp: t0 + 2000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+      await service.appendEvent({
+        session: manualSession,
+        event: createEvent({
+          id: 'evt-custom-proto-scopes',
+          invocationId: 'inv-2',
+          timestamp: t0 + 3000,
+          actions: createEventActions({
+            stateDelta: {
+              'temp:draft': 'ephemeral',
+              'app:flag': true,
+              'user:pref': 'dark',
+              inherited: 'shadowed',
+            },
+          }),
+        }),
+      });
+
+      expect(Object.getPrototypeOf(manualSession.state)).toBe(proto);
+      expect(proto.inherited).toBe('from-proto');
+      expect(Object.hasOwn(manualSession.state, 'inherited')).toBe(true);
+      expect(manualSession.state).toMatchObject({
+        count: 2,
+        'temp:draft': 'ephemeral',
+        'app:flag': true,
+        'user:pref': 'dark',
+        inherited: 'shadowed',
+      });
+
+      const stored = await service.getSession(key);
+      expect(stored?.state).toEqual({
+        existing: 'init',
+        count: 2,
+        'app:flag': true,
+        'user:pref': 'dark',
+        inherited: 'shadowed',
+      });
+      expect(Object.hasOwn(stored?.state ?? {}, 'temp:draft')).toBe(false);
+    });
+
+    it.each(['unstamped', 'stamped'] as const)(
+      'preserves concurrent State.set writes to temp: keys during txEm.flush() on a %s appendEvent',
+      async (deltaKind) => {
+        const session = await service.createSession({
+          appName: 'tempConcurrentApp',
+          userId: 'user-1',
+          sessionId: `sess-temp-concurrent-${deltaKind}`,
+        });
+
+        const stateDelta: Record<string, unknown> = {kept: 'yes'};
+        if (deltaKind === 'stamped') {
+          new State(session.state, stateDelta).set('temp:draft', 'v1');
+        } else {
+          stateDelta['temp:draft'] = 'v1';
+        }
+
+        const concurrentDelta: Record<string, unknown> = {};
+        await withTxFlushSpy(
+          suiteOrm,
+          () =>
+            new State(session.state, concurrentDelta).set('temp:draft', 'v2'),
+          () =>
+            service.appendEvent({
+              session,
+              event: createEvent({
+                id: `evt-temp-flush-${deltaKind}`,
+                invocationId: 'inv-1',
+                timestamp: session.lastUpdateTime + 1000,
+                actions: createEventActions({stateDelta}),
+              }),
+            }),
+        );
+
+        expect(session.state['temp:draft']).toBe('v2');
+        expect(session.state['kept']).toBe('yes');
+        expect(getStateWriteStamp(session.state, 'temp:draft')).toBe(
+          getDeltaWriteStamp(concurrentDelta, 'temp:draft'),
+        );
+      },
+    );
+
+    it('serializes concurrent Promise.all appendEvent calls on the same Session and publishes stamps and revision markers before the next append', async () => {
+      const key = {
+        appName: 'concurrentPromiseAllApp',
+        userId: 'user-1',
+        sessionId: 'sess-promise-all',
+      };
+      const session = await service.createSession({
+        ...key,
+        state: {attempts: 0, 'temp:draft': 'init'},
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      new State(session.state, olderDelta).set('attempts', 1);
+      const newerDelta: Record<string, unknown> = {};
+      new State(session.state, newerDelta).set('attempts', 2);
+
+      let activeTransactions = 0;
+      let maxConcurrentTransactions = 0;
+      const origFork = suiteOrm.em.fork.bind(suiteOrm.em);
+      const forkSpy = vi
+        .spyOn(suiteOrm.em, 'fork')
+        .mockImplementation((...args) => {
+          const em = origFork(...args);
+          const origTransactional = em.transactional.bind(em);
+          vi.spyOn(em, 'transactional').mockImplementation(
+            async (cb, options) => {
+              activeTransactions++;
+              maxConcurrentTransactions = Math.max(
+                maxConcurrentTransactions,
+                activeTransactions,
+              );
+              try {
+                const result = await origTransactional(cb, options);
+                // Yield a macrotask turn after DB commit before returning to
+                // appendEvent so an unserialized sibling would enter before
+                // markers and stamps are published.
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                return result;
+              } finally {
+                activeTransactions--;
+              }
+            },
+          );
+          return em;
+        });
+
+      const t0 = session.lastUpdateTime;
+      const evtNewer = createEvent({
+        id: 'evt-pa-newer',
+        invocationId: 'inv-1',
+        timestamp: t0 + 1000,
+        actions: createEventActions({stateDelta: newerDelta}),
+      });
+      const evtOlder = createEvent({
+        id: 'evt-pa-older',
+        invocationId: 'inv-1',
+        timestamp: t0 + 2000,
+        actions: createEventActions({stateDelta: olderDelta}),
+      });
+      const evtTempFirst = createEvent({
+        id: 'evt-pa-temp-1',
+        invocationId: 'inv-2',
+        timestamp: t0 + 3000,
+        actions: createEventActions({
+          stateDelta: {sibling: 'ok', 'temp:draft': 't1'},
+        }),
+      });
+      const evtTempSecond = createEvent({
+        id: 'evt-pa-temp-2',
+        invocationId: 'inv-2',
+        timestamp: t0 + 4000,
+        actions: createEventActions({stateDelta: {'temp:draft': 't2'}}),
+      });
+
+      try {
+        await Promise.all([
+          service.appendEvent({session, event: evtNewer}),
+          service.appendEvent({session, event: evtOlder}),
+          service.appendEvent({session, event: evtTempFirst}),
+          service.appendEvent({session, event: evtTempSecond}),
+        ]);
+      } finally {
+        forkSpy.mockRestore();
+      }
+
+      const expectedIds = [
+        evtNewer.id,
+        evtOlder.id,
+        evtTempFirst.id,
+        evtTempSecond.id,
+      ];
+      expect(maxConcurrentTransactions).toBe(1);
+      expect(session.events.map((e) => e.id)).toEqual(expectedIds);
+      expect(session.lastUpdateTime).toBe(evtTempSecond.timestamp);
+      expect(session.state).toMatchObject({
+        attempts: 2,
+        sibling: 'ok',
+        'temp:draft': 't2',
+      });
+
+      const stored = await service.getSession(key);
+      expect(stored?.events.map((e) => e.id)).toEqual(expectedIds);
+      expect(stored?.state).toMatchObject({attempts: 2, sibling: 'ok'});
+
+      const followUp = createEvent({
+        id: 'evt-pa-followup',
+        invocationId: 'inv-3',
+        timestamp: t0 + 5000,
+        actions: createEventActions({stateDelta: {finalized: true}}),
+      });
+      await expect(
+        service.appendEvent({session, event: followUp}),
+      ).resolves.toBe(followUp);
+      expect(session.state['finalized']).toBe(true);
+    });
+
+    it('preserves a State.set write issued while a queued Promise.all unstamped appendEvent is waiting on the session lock', async () => {
+      const key = {
+        appName: 'queuedSnapshotApp',
+        userId: 'user-1',
+        sessionId: 'sess-queued-snapshot',
+      };
+      const session = await service.createSession({
+        ...key,
+        state: {k: 'v0'},
+      });
+
+      const t0 = session.lastUpdateTime;
+      const blockerAppend = service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-queued-blocker',
+          invocationId: 'inv-0',
+          timestamp: t0 + 500,
+          actions: createEventActions({stateDelta: {blocker: 'yes'}}),
+        }),
+      });
+      const queuedUnstampedAppend = service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-queued-unstamped',
+          invocationId: 'inv-1',
+          timestamp: t0 + 1000,
+          actions: createEventActions({stateDelta: {k: 'v1'}}),
+        }),
+      });
+
+      const concurrentDelta: Record<string, unknown> = {};
+      new State(session.state, concurrentDelta).set('k', 'v2');
+
+      const concurrentAppend = service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-queued-concurrent',
+          invocationId: 'inv-2',
+          timestamp: t0 + 2000,
+          actions: createEventActions({stateDelta: concurrentDelta}),
+        }),
+      });
+
+      await Promise.all([
+        blockerAppend,
+        queuedUnstampedAppend,
+        concurrentAppend,
+      ]);
+
+      expect(session.state['blocker']).toBe('yes');
+      expect(session.state['k']).toBe('v2');
+      const stored = await service.getSession(key);
+      expect(stored?.state['blocker']).toBe('yes');
+      expect(stored?.state['k']).toBe('v2');
+    });
+
+    it('does not apply in-memory state, stamps, events, or lastUpdateTime when transaction COMMIT fails', async () => {
+      const session = await service.createSession({
+        appName: 'commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-commit-rollback',
+        state: {attempts: 0},
+      });
+      const initialUpdateTime = session.lastUpdateTime;
+
+      const pendingDelta: Record<string, unknown> = {};
+      new State(session.state, pendingDelta).set('attempts', 1);
+      const pendingStamp = getStateWriteStamp(session.state, 'attempts');
+      if (pendingStamp === undefined) {
+        throw new Error('Expected pendingStamp to be defined');
+      }
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      let failOnce = true;
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('simulated commit failure');
+          }
+          return origCommit(trx, eventBroadcaster, loggerContext);
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-commit-fail',
+              invocationId: 'inv-1',
+              timestamp: initialUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {attempts: 2, addedOnFail: 'yes'},
+              }),
+            }),
+          }),
+        ).rejects.toThrow('simulated commit failure');
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      expect(session.state['attempts']).toBe(1);
+      expect(Object.hasOwn(session.state, 'addedOnFail')).toBe(false);
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(pendingStamp);
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(initialUpdateTime);
+
+      // Committed stamps were never recorded, so pendingDelta still commits.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-after-failed-commit',
+          invocationId: 'inv-1',
+          timestamp: initialUpdateTime + 2000,
+          actions: createEventActions({stateDelta: pendingDelta}),
+        }),
+      });
+      const stored = await service.getSession({
+        appName: 'commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-commit-rollback',
+      });
+      expect(stored?.state['attempts']).toBe(1);
+    });
+
+    it('preserves concurrent State.set writes and stamps when appendEvent fails on StaleSessionError or txEm.flush()', async () => {
+      await service.createSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        sessionId: 's-stale-fail',
+        state: {existing: 'init'},
+      });
+      const otherHandle = await service.getSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        sessionId: 's-stale-fail',
+      });
+      if (!otherHandle) {
+        throw new Error('Expected otherHandle session');
+      }
+      const initialStaleUpdateTime = otherHandle.lastUpdateTime;
+      await service.appendEvent({
+        session: otherHandle,
+        event: createEvent({
+          id: 'evt-other-advance',
+          invocationId: 'inv-other',
+          timestamp: initialStaleUpdateTime + 500,
+          actions: createEventActions({stateDelta: {fromOther: 'db'}}),
+        }),
+      });
+
+      // Markerless stale handle forces sessionMatchesStorageRevision (StorageEvent
+      // lookup) to run before throwing StaleSessionError.
+      const staleSession = createSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        id: 's-stale-fail',
+        state: {existing: 'init'},
+        events: [],
+        lastUpdateTime: initialStaleUpdateTime,
+      });
+
+      const olderStaleDelta: Record<string, unknown> = {};
+      new State(staleSession.state, olderStaleDelta).set('existing', 'older');
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const origFork = orm.em.fork.bind(orm.em);
+      const concurrentStaleDelta: Record<string, unknown> = {};
+      let injectedBeforeStale = false;
+      let staleBrandNewStamp: number | undefined;
+      let staleExistingStamp: number | undefined;
+
+      const staleForkSpy = vi
+        .spyOn(orm.em, 'fork')
+        .mockImplementation((...args) => {
+          const em = origFork(...args);
+          const origTransactional = em.transactional.bind(em);
+          vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+            origTransactional(async (txEm) => {
+              const origFindOne = txEm.findOne.bind(txEm);
+              vi.spyOn(txEm, 'findOne').mockImplementation(
+                async (entityName, where, opts) => {
+                  const res = await origFindOne(entityName, where, opts);
+                  if (!injectedBeforeStale && entityName === StorageEvent) {
+                    injectedBeforeStale = true;
+                    const concurrentState = new State(
+                      staleSession.state,
+                      concurrentStaleDelta,
+                    );
+                    concurrentState.set('brandNew', 'live-stale-new');
+                    concurrentState.set('existing', 'live-stale-newer');
+                    staleBrandNewStamp = getStateWriteStamp(
+                      staleSession.state,
+                      'brandNew',
+                    );
+                    staleExistingStamp = getStateWriteStamp(
+                      staleSession.state,
+                      'existing',
+                    );
+                  }
+                  return res;
+                },
+              );
+              return cb(txEm);
+            }, options),
+          );
+          return em;
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session: staleSession,
+            event: createEvent({
+              id: 'evt-stale-fail',
+              invocationId: 'inv-1',
+              timestamp: initialStaleUpdateTime + 1000,
+              actions: createEventActions({stateDelta: olderStaleDelta}),
+            }),
+          }),
+        ).rejects.toThrow(StaleSessionError);
+      } finally {
+        staleForkSpy.mockRestore();
+      }
+
+      expect(staleSession.state['brandNew']).toBe('live-stale-new');
+      expect(staleSession.state['existing']).toBe('live-stale-newer');
+      expect(getStateWriteStamp(staleSession.state, 'brandNew')).toBe(
+        staleBrandNewStamp,
+      );
+      expect(getStateWriteStamp(staleSession.state, 'existing')).toBe(
+        staleExistingStamp,
+      );
+      expect(staleSession.lastUpdateTime).toBe(initialStaleUpdateTime);
+      expect(staleSession.events).toEqual([]);
+
+      // Test txEm.flush() failure with concurrent State.set during flush.
+      const flushSession = await service.createSession({
+        appName: 'concurrent-failure-app',
+        userId: 'u1',
+        sessionId: 's-flush-fail',
+        state: {existing: 'init'},
+      });
+      const initialFlushUpdateTime = flushSession.lastUpdateTime;
+
+      const olderFlushDelta: Record<string, unknown> = {};
+      new State(flushSession.state, olderFlushDelta).set('existing', 'older');
+
+      const concurrentFlushDelta: Record<string, unknown> = {};
+      let flushBrandNewStamp: number | undefined;
+      let flushExistingStamp: number | undefined;
+
+      const flushForkSpy = vi
+        .spyOn(orm.em, 'fork')
+        .mockImplementation((...args) => {
+          const em = origFork(...args);
+          const origTransactional = em.transactional.bind(em);
+          vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+            origTransactional(async (txEm) => {
+              vi.spyOn(txEm, 'flush').mockImplementation(async () => {
+                const concurrentState = new State(
+                  flushSession.state,
+                  concurrentFlushDelta,
+                );
+                concurrentState.set('brandNew', 'live-flush-new');
+                concurrentState.set('existing', 'live-flush-newer');
+                flushBrandNewStamp = getStateWriteStamp(
+                  flushSession.state,
+                  'brandNew',
+                );
+                flushExistingStamp = getStateWriteStamp(
+                  flushSession.state,
+                  'existing',
+                );
+                throw new Error('simulated flush failure');
+              });
+              return cb(txEm);
+            }, options),
+          );
+          return em;
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session: flushSession,
+            event: createEvent({
+              id: 'evt-flush-fail',
+              invocationId: 'inv-1',
+              timestamp: initialFlushUpdateTime + 1000,
+              actions: createEventActions({stateDelta: olderFlushDelta}),
+            }),
+          }),
+        ).rejects.toThrow('simulated flush failure');
+      } finally {
+        flushForkSpy.mockRestore();
+      }
+
+      expect(flushSession.state['brandNew']).toBe('live-flush-new');
+      expect(flushSession.state['existing']).toBe('live-flush-newer');
+      expect(getStateWriteStamp(flushSession.state, 'brandNew')).toBe(
+        flushBrandNewStamp,
+      );
+      expect(getStateWriteStamp(flushSession.state, 'existing')).toBe(
+        flushExistingStamp,
+      );
+      expect(flushSession.lastUpdateTime).toBe(initialFlushUpdateTime);
+      expect(flushSession.events).toEqual([]);
+
+      // Verify subsequent commits preserve the concurrent writes and stamps:
+      // brandNew must not be deleted and olderFlushDelta must not roll back existing.
+      await service.appendEvent({
+        session: flushSession,
+        event: createEvent({
+          id: 'evt-after-flush-fail-unrelated',
+          invocationId: 'inv-2',
+          timestamp: initialFlushUpdateTime + 2000,
+          actions: createEventActions({stateDelta: {unrelated: 'ok'}}),
+        }),
+      });
+      expect(flushSession.state['brandNew']).toBe('live-flush-new');
+      expect(flushSession.state['existing']).toBe('live-flush-newer');
+
+      await service.appendEvent({
+        session: flushSession,
+        event: createEvent({
+          id: 'evt-after-flush-fail-older',
+          invocationId: 'inv-2',
+          timestamp: initialFlushUpdateTime + 3000,
+          actions: createEventActions({stateDelta: olderFlushDelta}),
+        }),
+      });
+      expect(flushSession.state['existing']).toBe('live-flush-newer');
+    });
+
+    it('preserves concurrent State.set writes and stamps when transaction COMMIT fails without applying failed writes', async () => {
+      const session = await service.createSession({
+        appName: 'concurrent-commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-commit-rollback',
+        state: {attempts: 0, keepBefore: 'before'},
+      });
+      const initialUpdateTime = session.lastUpdateTime;
+
+      const pendingDelta: Record<string, unknown> = {};
+      new State(session.state, pendingDelta).set('attempts', 1);
+
+      const orm = (service as unknown as {orm: MikroORM}).orm;
+      const connection = orm.em.getConnection();
+      const origCommit = connection.commit.bind(connection);
+      const concurrentDelta: Record<string, unknown> = {};
+      let concurrentNewStamp: number | undefined;
+      let concurrentAttemptsStamp: number | undefined;
+      let concurrentOverlapNewStamp: number | undefined;
+      let failOnce = true;
+
+      const commitSpy = vi
+        .spyOn(connection, 'commit')
+        .mockImplementation(async (trx, eventBroadcaster, loggerContext) => {
+          if (failOnce) {
+            failOnce = false;
+            const concurrentState = new State(session.state, concurrentDelta);
+            concurrentState.set('concurrentNew', 'keep-new');
+            concurrentState.set('attempts', 99);
+            concurrentState.set('addedOnFail', 'concurrent-wins');
+            concurrentNewStamp = getStateWriteStamp(
+              session.state,
+              'concurrentNew',
+            );
+            concurrentAttemptsStamp = getStateWriteStamp(
+              session.state,
+              'attempts',
+            );
+            concurrentOverlapNewStamp = getStateWriteStamp(
+              session.state,
+              'addedOnFail',
+            );
+            throw new Error('simulated commit failure');
+          }
+          return origCommit(trx, eventBroadcaster, loggerContext);
+        });
+
+      try {
+        await expect(
+          service.appendEvent({
+            session,
+            event: createEvent({
+              id: 'evt-concurrent-commit-fail',
+              invocationId: 'inv-1',
+              timestamp: initialUpdateTime + 1000,
+              actions: createEventActions({
+                stateDelta: {
+                  attempts: 2,
+                  addedOnFail: 'failed-value',
+                  failedOnly: 'should-revert',
+                  keepBefore: 'failed-overwrite',
+                },
+              }),
+            }),
+          }),
+        ).rejects.toThrow('simulated commit failure');
+      } finally {
+        commitSpy.mockRestore();
+      }
+
+      // Concurrent writes during COMMIT and their stamps remain intact.
+      expect(session.state['concurrentNew']).toBe('keep-new');
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['addedOnFail']).toBe('concurrent-wins');
+      expect(getStateWriteStamp(session.state, 'concurrentNew')).toBe(
+        concurrentNewStamp,
+      );
+      expect(getStateWriteStamp(session.state, 'attempts')).toBe(
+        concurrentAttemptsStamp,
+      );
+      expect(getStateWriteStamp(session.state, 'addedOnFail')).toBe(
+        concurrentOverlapNewStamp,
+      );
+
+      // Untouched keys from the failed commit are never applied.
+      expect(Object.hasOwn(session.state, 'failedOnly')).toBe(false);
+      expect(getStateWriteStamp(session.state, 'failedOnly')).toBeUndefined();
+      expect(session.state['keepBefore']).toBe('before');
+      expect(getStateWriteStamp(session.state, 'keepBefore')).toBeUndefined();
+      expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(initialUpdateTime);
+
+      // Committed stamps were never recorded so pendingDelta can still write
+      // to storage without rolling back live session.state (99), and
+      // concurrentNew remains intact across a subsequent appendEvent.
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-after-concurrent-commit-fail-pending',
+          invocationId: 'inv-1',
+          timestamp: initialUpdateTime + 2000,
+          actions: createEventActions({stateDelta: pendingDelta}),
+        }),
+      });
+      expect(session.state['concurrentNew']).toBe('keep-new');
+      expect(session.state['attempts']).toBe(99);
+      expect(session.state['addedOnFail']).toBe('concurrent-wins');
+      const storedAfterPending = await service.getSession({
+        appName: 'concurrent-commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-commit-rollback',
+      });
+      expect(storedAfterPending?.state['attempts']).toBe(1);
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-after-concurrent-commit-fail-concurrent',
+          invocationId: 'inv-2',
+          timestamp: initialUpdateTime + 3000,
+          actions: createEventActions({stateDelta: concurrentDelta}),
+        }),
+      });
+      const storedAfterConcurrent = await service.getSession({
+        appName: 'concurrent-commit-rollback-app',
+        userId: 'u1',
+        sessionId: 's-concurrent-commit-rollback',
+      });
+      expect(storedAfterConcurrent?.state['concurrentNew']).toBe('keep-new');
+      expect(storedAfterConcurrent?.state['attempts']).toBe(99);
+      expect(storedAfterConcurrent?.state['addedOnFail']).toBe(
+        'concurrent-wins',
+      );
+    });
+
+    it('preserves legitimate constructor and prototype keys across createSession and appendEvent', async () => {
+      const session = await service.createSession({
+        appName: 'ctor-app',
+        userId: 'u1',
+        sessionId: 's1',
+        state: {
+          constructor: 'sessionCtor',
+          prototype: 'sessionProto',
+          'app:constructor': 'appCtor',
+          'user:prototype': 'userProto',
+        },
+      });
+
+      expect(session.state).toEqual({
+        constructor: 'sessionCtor',
+        prototype: 'sessionProto',
+        'app:constructor': 'appCtor',
+        'user:prototype': 'userProto',
+      });
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          timestamp: Date.now(),
+          actions: createEventActions({
+            stateDelta: {
+              constructor: 'sessionCtor2',
+              'app:prototype': 'appProto2',
+              'user:constructor': 'userCtor2',
+            },
+          }),
+        }),
+      });
+
+      const reloaded = await service.getSession({
+        appName: 'ctor-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      expect(reloaded?.state).toEqual({
+        constructor: 'sessionCtor2',
+        prototype: 'sessionProto',
+        'app:constructor': 'appCtor',
+        'app:prototype': 'appProto2',
+        'user:prototype': 'userProto',
+        'user:constructor': 'userCtor2',
+      });
+      expect(Object.prototype.constructor).toBe(Object);
+    });
+
+    it('isolates user state in listSessions for __proto__ and toString userIds', async () => {
+      const tmpDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), 'adk-db-list-isolation-'),
+      );
+      const dbPath = path.join(tmpDir, 'sessions.sqlite');
+      const fileService = new DatabaseSessionService({
+        dbName: dbPath,
+        driver: SqliteDriver,
+        allowGlobalContext: true,
+      });
+      const origInit = MikroORM.init.bind(MikroORM);
+      let fileOrm: {close(): Promise<void>} | undefined;
+      const initSpy = vi
+        .spyOn(MikroORM, 'init')
+        .mockImplementation(async (...args) => {
+          const orm = await origInit(...args);
+          fileOrm ??= orm;
+          return orm;
+        });
+      let inspectorOrm: MikroORM | undefined;
+
+      try {
+        await fileService.init();
+        initSpy.mockRestore();
+        await fileService.createSession({
+          appName: 'list-isolation-app',
+          userId: '__proto__',
+          sessionId: 'proto-sess',
+          state: {
+            'user:secret': 'proto-secret',
+            'user:victim': {leaked: true},
+          },
+        });
+        await fileService.createSession({
+          appName: 'list-isolation-app',
+          userId: 'toString',
+          sessionId: 'tostring-sess',
+          state: {normal: 'v'},
+        });
+        await fileService.createSession({
+          appName: 'list-isolation-app',
+          userId: 'victim',
+          sessionId: 'victim-sess',
+          state: {normal: 'victim-val'},
+        });
+
+        // Remove the StorageUserState rows for victim and toString so that a
+        // plain-object userStateMap re-parented by userId '__proto__' would
+        // resolve userStateMap['victim'] to {leaked: true} via the prototype
+        // and merge 'user:leaked': true into victim's session state.
+        inspectorOrm = await MikroORM.init({
+          dbName: dbPath,
+          driver: SqliteDriver,
+          entities: ENTITIES,
+          allowGlobalContext: true,
+        });
+        await inspectorOrm.em.nativeDelete(StorageUserState, {
+          appName: 'list-isolation-app',
+          userId: {$in: ['victim', 'toString']},
+        });
+
+        const response = await fileService.listSessions({
+          appName: 'list-isolation-app',
+        });
+
+        const byUser = new Map(response.sessions.map((s) => [s.userId, s]));
+        expect(byUser.get('__proto__')?.state).toEqual({
+          'user:secret': 'proto-secret',
+          'user:victim': {leaked: true},
+        });
+        expect(byUser.get('toString')?.state).toEqual({normal: 'v'});
+        expect(byUser.get('victim')?.state).toEqual({normal: 'victim-val'});
+        expect(byUser.get('victim')?.state['user:leaked']).toBeUndefined();
+      } finally {
+        initSpy.mockRestore();
+        await inspectorOrm?.close();
+        await fileOrm?.close();
+        await fs.rm(tmpDir, {recursive: true, force: true});
+      }
+    });
   });
 
   it('should get a session', async () => {
@@ -1286,6 +3064,79 @@ describe('DatabaseSessionService', () => {
       });
       expect(loadedSession?.events).toEqual([]);
     });
+
+    it('should update an existing event in place without converting omitted fields to null', async () => {
+      const session = await service.createSession({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 's-update-existing',
+      });
+      const initialEvent = createEvent({
+        id: 'evt-1',
+        invocationId: 'inv-1',
+        content: {
+          role: 'user',
+          parts: [{text: 'initial'}],
+        },
+        timestamp: 1000,
+      });
+      await service.appendEvent({session, event: initialEvent});
+
+      const updatedEvent = createEvent({
+        id: 'evt-1',
+        invocationId: 'inv-1',
+        content: {
+          role: 'user',
+          parts: [{text: 'updated'}],
+        },
+        customMetadata: {
+          retryCount: 1,
+          nullableValue: null,
+        },
+        timestamp: 2000,
+      });
+      await service.appendEvent({session, event: updatedEvent});
+
+      const loadedSession = await service.getSession({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: session.id,
+      });
+      expect(loadedSession?.events).toHaveLength(1);
+      expect(loadedSession?.events[0].content?.parts?.[0]).toEqual({
+        text: 'updated',
+      });
+      expect(loadedSession?.events[0].timestamp).toBe(2000);
+      expect(loadedSession?.events[0].customMetadata).toEqual({
+        retryCount: 1,
+        nullableValue: null,
+      });
+      expect(loadedSession?.events[0].author).toBeUndefined();
+      expect('author' in (loadedSession?.events[0] ?? {})).toBe(false);
+      expect(loadedSession?.events[0].branch).toBeUndefined();
+      expect('branch' in (loadedSession?.events[0] ?? {})).toBe(false);
+
+      // A subsequent new event must still succeed with accurate revision counts.
+      const followUpEvent = createEvent({
+        id: 'evt-2',
+        invocationId: 'inv-2',
+        content: {
+          role: 'model',
+          parts: [{text: 'done'}],
+        },
+        timestamp: 3000,
+      });
+      await expect(
+        service.appendEvent({session, event: followUpEvent}),
+      ).resolves.toBe(followUpEvent);
+
+      const reloaded = await service.getSession({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: session.id,
+      });
+      expect(reloaded?.events.map((e) => e.id)).toEqual(['evt-1', 'evt-2']);
+    });
   });
 });
 
@@ -1318,6 +3169,7 @@ describe('DatabaseSessionService entities', () => {
 describe('DatabaseSessionService stale-session reload', () => {
   const key = {appName: 'test-app', userId: 'test-user', sessionId: 's1'};
   let service: DatabaseSessionService;
+  let suiteOrm: CapturedMikroOrm;
 
   beforeEach(async () => {
     service = new DatabaseSessionService({
@@ -1326,11 +3178,12 @@ describe('DatabaseSessionService stale-session reload', () => {
       allowGlobalContext: true,
       staleSession: 'reload',
     });
+    suiteOrm = await initCapturingOrm(service);
     await service.createSession({...key, state: {count: 0}});
   });
 
   afterEach(async () => {
-    await (service as unknown as {orm?: MikroORM}).orm?.close();
+    await suiteOrm?.close();
   });
 
   it('reloads stored events and state into a stale copy before appending', async () => {
@@ -1378,6 +3231,260 @@ describe('DatabaseSessionService stale-session reload', () => {
       eventB.id,
     ]);
     expect(stored.state).toEqual(copyB.state);
+  });
+
+  it('reloads stored values for already-committed stamped keys while preserving uncommitted live writes', async () => {
+    const copyA = await service.getSession(key);
+    const copyB = await service.getSession(key);
+    expect(copyA).toBeDefined();
+    expect(copyB).toBeDefined();
+    if (!copyA || !copyB) {
+      throw new Error('Expected sessions copyA and copyB to be loaded');
+    }
+
+    // Create an older stamped delta on copyB first, then supersede and commit
+    // a newer stamped delta on copyB for `count`.
+    const olderDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, olderDeltaB).set('count', 1);
+
+    const committedDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, committedDeltaB).set('count', 2);
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-committed',
+        invocationId: 'inv-b',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: committedDeltaB}),
+      }),
+    });
+
+    // Another writer concurrently updates `count` in storage.
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-concurrent',
+        invocationId: 'inv-a',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {count: 99}}),
+      }),
+    });
+
+    // copyB also holds an uncommitted local write on `pending` that has not
+    // been appended yet.
+    const pendingDeltaB: Record<string, unknown> = {};
+    new State(copyB.state, pendingDeltaB).set('pending', 'local');
+
+    // Appending an unrelated event on stale copyB must reload `count` to 99
+    // because `count`'s write stamp is already committed, while preserving the
+    // uncommitted `pending` write.
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-unrelated',
+        invocationId: 'inv-b',
+        timestamp: copyA.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: {fromB: 'yes'}}),
+      }),
+    });
+
+    expect(copyB.state['count']).toBe(99);
+    expect(copyB.state['pending']).toBe('local');
+    expect(copyB.state['fromB']).toBe('yes');
+
+    // The write-order stamp for `count` remains intact so a late commit of
+    // `olderDeltaB` cannot roll `count` back to 1.
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-late-older',
+        invocationId: 'inv-b',
+        timestamp: copyB.lastUpdateTime + 1000,
+        actions: createEventActions({stateDelta: olderDeltaB}),
+      }),
+    });
+
+    expect(copyB.state['count']).toBe(99);
+    const storedAfter = await service.getSession(key);
+    expect(storedAfter?.state['count']).toBe(99);
+  });
+
+  it('reloads newer stored values after a clean unstamped commit while preserving concurrent live writes during flush', async () => {
+    const copyA = await service.getSession(key);
+    const copyB = await service.getSession(key);
+    if (!copyA || !copyB) {
+      throw new Error('Expected sessions copyA and copyB to be loaded');
+    }
+
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-clean-unstamped',
+        invocationId: 'inv-a',
+        timestamp: copyA.lastUpdateTime + 500,
+        actions: createEventActions({stateDelta: {count: 50}}),
+      }),
+    });
+    expect(copyA.state['count']).toBe(50);
+
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-remote-88',
+        invocationId: 'inv-b',
+        timestamp: copyA.lastUpdateTime + 500,
+        actions: createEventActions({stateDelta: {count: 88}}),
+      }),
+    });
+
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-reload-88',
+        invocationId: 'inv-a',
+        timestamp: copyB.lastUpdateTime + 500,
+        actions: createEventActions({stateDelta: {fromA: 'reload-1'}}),
+      }),
+    });
+    expect(copyA.state['count']).toBe(88);
+    expect(copyA.state['fromA']).toBe('reload-1');
+
+    const concurrentDelta: Record<string, unknown> = {};
+    await withTxFlushSpy(
+      suiteOrm,
+      () => new State(copyA.state, concurrentDelta).set('count', 77),
+      () =>
+        service.appendEvent({
+          session: copyA,
+          event: createEvent({
+            id: 'evt-a-unstamped-race',
+            invocationId: 'inv-a',
+            timestamp: copyA.lastUpdateTime + 500,
+            actions: createEventActions({stateDelta: {count: 60}}),
+          }),
+        }),
+    );
+    expect(copyA.state['count']).toBe(77);
+
+    await service.appendEvent({
+      session: copyB,
+      event: createEvent({
+        id: 'evt-b-remote-99',
+        invocationId: 'inv-b',
+        timestamp: copyA.lastUpdateTime + 500,
+        actions: createEventActions({stateDelta: {count: 99}}),
+      }),
+    });
+
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-reload-preserves-77',
+        invocationId: 'inv-a',
+        timestamp: copyB.lastUpdateTime + 500,
+        actions: createEventActions({stateDelta: {fromA2: 'reload-2'}}),
+      }),
+    });
+    expect(copyA.state['count']).toBe(77);
+    expect(copyA.state['fromA2']).toBe('reload-2');
+
+    await service.appendEvent({
+      session: copyA,
+      event: createEvent({
+        id: 'evt-a-commit-concurrent-77',
+        invocationId: 'inv-a',
+        timestamp: copyA.lastUpdateTime + 500,
+        actions: createEventActions({stateDelta: concurrentDelta}),
+      }),
+    });
+    expect(copyA.state['count']).toBe(77);
+    expect((await service.getSession(key))?.state['count']).toBe(77);
+  });
+
+  it('holds the per-session lock across staleSession reload until events and state finish updating', async () => {
+    const copyA = await service.getSession(key);
+    const copyB = await service.getSession(key);
+    if (!copyA || !copyB) {
+      throw new Error('Expected sessions copyA and copyB to be loaded');
+    }
+
+    const remoteEvent = createEvent({
+      id: 'evt-remote-before-pa',
+      invocationId: 'inv-remote',
+      timestamp: copyB.lastUpdateTime + 500,
+      actions: createEventActions({stateDelta: {count: 10, remote: 'yes'}}),
+    });
+    await service.appendEvent({session: copyB, event: remoteEvent});
+
+    const olderDelta: Record<string, unknown> = {};
+    new State(copyA.state, olderDelta).set('count', 1);
+    const newerDelta: Record<string, unknown> = {};
+    new State(copyA.state, newerDelta).set('count', 2);
+
+    let txCount = 0;
+    let txCountDuringReload = -1;
+    const origFork = suiteOrm.em.fork.bind(suiteOrm.em);
+    const forkSpy = vi
+      .spyOn(suiteOrm.em, 'fork')
+      .mockImplementation((...args) => {
+        const em = origFork(...args);
+        const origTransactional = em.transactional.bind(em);
+        vi.spyOn(em, 'transactional').mockImplementation((cb, options) => {
+          txCount++;
+          return origTransactional(cb, options);
+        });
+        const origFind = em.find.bind(em);
+        vi.spyOn(em, 'find').mockImplementation(
+          async (entityName, where, options) => {
+            const result = await origFind(entityName, where, options);
+            // Yield a macrotask turn during stale event reload to verify the
+            // queued Promise.all sibling has not entered em.transactional yet.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            txCountDuringReload = txCount;
+            return result;
+          },
+        );
+        return em;
+      });
+
+    const evtNewer = createEvent({
+      id: 'evt-pa-reload-newer',
+      invocationId: 'inv-a',
+      timestamp: copyB.lastUpdateTime + 1000,
+      actions: createEventActions({stateDelta: newerDelta}),
+    });
+    const evtOlder = createEvent({
+      id: 'evt-pa-reload-older',
+      invocationId: 'inv-a',
+      timestamp: copyB.lastUpdateTime + 2000,
+      actions: createEventActions({stateDelta: olderDelta}),
+    });
+
+    try {
+      await Promise.all([
+        service.appendEvent({session: copyA, event: evtNewer}),
+        service.appendEvent({session: copyA, event: evtOlder}),
+      ]);
+    } finally {
+      forkSpy.mockRestore();
+    }
+
+    expect(txCountDuringReload).toBe(1);
+    expect(txCount).toBe(2);
+    expect(copyA.events.map((e) => e.id)).toEqual([
+      remoteEvent.id,
+      evtNewer.id,
+      evtOlder.id,
+    ]);
+    expect(copyA.state).toMatchObject({count: 2, remote: 'yes'});
+
+    const stored = await service.getSession(key);
+    expect(stored?.events.map((e) => e.id)).toEqual([
+      remoteEvent.id,
+      evtNewer.id,
+      evtOlder.id,
+    ]);
+    expect(stored?.state).toMatchObject({count: 2, remote: 'yes'});
   });
 });
 
@@ -1635,9 +3742,11 @@ describe('DatabaseSessionService storage revision', () => {
     });
     const storageEvent = em.create(StorageEvent, {
       id: concurrentEarly.id,
-      appName: key.appName,
-      userId: key.userId,
-      sessionId: key.sessionId,
+      session: em.getReference(StorageSession, [
+        key.sessionId,
+        key.appName,
+        key.userId,
+      ]),
       invocationId: concurrentEarly.invocationId,
       timestamp: new Date(concurrentEarly.timestamp),
       eventData: concurrentEarly,
@@ -1671,9 +3780,11 @@ describe('DatabaseSessionService storage revision', () => {
       storageEvents.push(
         em.create(StorageEvent, {
           id: event.id,
-          appName: key.appName,
-          userId: key.userId,
-          sessionId: key.sessionId,
+          session: em.getReference(StorageSession, [
+            key.sessionId,
+            key.appName,
+            key.userId,
+          ]),
           invocationId: event.invocationId,
           timestamp: new Date(event.timestamp),
           eventData: event,
@@ -1719,9 +3830,11 @@ describe('DatabaseSessionService storage revision', () => {
     });
     const extraStorageEvent = em.create(StorageEvent, {
       id: concurrentEvent.id,
-      appName: key.appName,
-      userId: key.userId,
-      sessionId: key.sessionId,
+      session: em.getReference(StorageSession, [
+        key.sessionId,
+        key.appName,
+        key.userId,
+      ]),
       invocationId: concurrentEvent.invocationId,
       timestamp: new Date(concurrentEvent.timestamp),
       eventData: concurrentEvent,
@@ -1825,6 +3938,32 @@ describe('DatabaseSessionService storage revision', () => {
   });
 });
 
+function isLockedFileError(error: unknown): boolean {
+  if (!(error instanceof Error) || !('code' in error)) {
+    return false;
+  }
+  return (
+    error.code === 'EBUSY' ||
+    error.code === 'EPERM' ||
+    error.code === 'ENOTEMPTY'
+  );
+}
+
+async function removeTempDir(tmpDir: string): Promise<void> {
+  try {
+    await fs.rm(tmpDir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 100,
+    });
+  } catch (error: unknown) {
+    if (!isLockedFileError(error)) {
+      throw error;
+    }
+  }
+}
+
 describe('DatabaseSessionService with sqlite:///:memory:', () => {
   const services: DatabaseSessionService[] = [];
 
@@ -1924,6 +4063,924 @@ describe('DatabaseSessionService with sqlite:///:memory:', () => {
       ownEvent.id,
     ]);
   });
+
+  it.each([
+    {
+      label: 'options object with SqliteDriver',
+      createService: (
+        onCreateConnection: (connection: unknown) => Promise<void>,
+      ) =>
+        new DatabaseSessionService({
+          dbName: ':memory:',
+          driver: SqliteDriver,
+          allowGlobalContext: true,
+          onCreateConnection,
+        }),
+    },
+    {
+      label: 'sqlite:// URI string',
+      createService: (
+        onCreateConnection: (connection: unknown) => Promise<void>,
+      ) =>
+        new DatabaseSessionService('sqlite://:memory:', {
+          allowGlobalContext: true,
+          onCreateConnection,
+        }),
+    },
+  ])(
+    'enforces SQLite foreign keys on created connections and sessions/events schema for $label',
+    async ({createService}) => {
+      const originalInit = MikroORM.init.bind(MikroORM);
+      let capturedOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+      let capturedOnCreateConnection:
+        ((connection: unknown) => Promise<void>) | undefined;
+      const executedSql: string[] = [];
+      const initSpy = vi
+        .spyOn(MikroORM, 'init')
+        .mockImplementation(async (options) => {
+          capturedOnCreateConnection = options?.onCreateConnection;
+          const orm = await originalInit(options);
+          capturedOrm = orm;
+          const connection = orm.driver.getConnection();
+          const originalExecute = connection.execute.bind(connection);
+          vi.spyOn(connection, 'execute').mockImplementation(
+            (query, params, method, ctx) => {
+              executedSql.push(query);
+              return originalExecute(query, params, method, ctx);
+            },
+          );
+          return orm;
+        });
+
+      const hookEvents: string[] = [];
+      const onCreateConnection = vi.fn(async (_connection: unknown) => {
+        hookEvents.push('caller-hook');
+      });
+      const customService = createService(onCreateConnection);
+      services.push(customService);
+
+      try {
+        await customService.init();
+      } finally {
+        initSpy.mockRestore();
+      }
+
+      expect(onCreateConnection).toHaveBeenCalledTimes(1);
+      expect(executedSql).toContain('PRAGMA foreign_keys = ON');
+      expect(capturedOrm).toBeDefined();
+      expect(capturedOnCreateConnection).toBeDefined();
+
+      // Verify a new connection runs PRAGMA foreign_keys = ON before the caller hook.
+      const pooledConnection = {
+        executeQuery: vi.fn(async (compiled: {sql: string}) => {
+          hookEvents.push(compiled.sql);
+          return {rows: []};
+        }),
+      };
+      await capturedOnCreateConnection?.(pooledConnection);
+      expect(hookEvents).toEqual([
+        'caller-hook',
+        'PRAGMA foreign_keys = ON',
+        'caller-hook',
+      ]);
+
+      const connection = capturedOrm?.driver.getConnection();
+      const pragmaRows = await connection?.execute('PRAGMA foreign_keys');
+      expect(pragmaRows).toEqual([{foreign_keys: 1}]);
+
+      const fkRows = (await connection?.execute(
+        "PRAGMA foreign_key_list('events')",
+      )) as Array<{table: string; from: string; to: string; on_delete: string}>;
+      expect(fkRows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            table: 'sessions',
+            from: 'session_id',
+            to: 'id',
+            on_delete: 'CASCADE',
+          }),
+          expect.objectContaining({
+            table: 'sessions',
+            from: 'app_name',
+            to: 'app_name',
+            on_delete: 'CASCADE',
+          }),
+          expect.objectContaining({
+            table: 'sessions',
+            from: 'user_id',
+            to: 'user_id',
+            on_delete: 'CASCADE',
+          }),
+        ]),
+      );
+
+      // Orphan events referencing a missing session must be rejected by the FK.
+      await expect(
+        connection?.execute(
+          "INSERT INTO events (id, app_name, user_id, session_id, invocation_id, timestamp, event_data) VALUES ('e-orphan', 'app', 'user', 'missing', 'inv', 0, '{}')",
+        ),
+      ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+
+      // Real sessions -> events cascade when deleting the parent row directly.
+      const session = await customService.createSession({
+        appName: 'fk-app',
+        userId: 'fk-user',
+        sessionId: 'fk-sess',
+      });
+      await customService.appendEvent({
+        session,
+        event: createEvent({id: 'fk-evt', invocationId: 'inv-fk'}),
+      });
+      await connection?.execute(
+        "DELETE FROM sessions WHERE app_name = 'fk-app' AND user_id = 'fk-user' AND id = 'fk-sess'",
+      );
+      const remainingEvents = (await connection?.execute(
+        "SELECT id FROM events WHERE session_id = 'fk-sess'",
+      )) as Array<{id: string}>;
+      expect(remainingEvents).toEqual([]);
+    },
+  );
+
+  it('deletes events before sessions transactionally in deleteSession against a non-cascading FK schema', async () => {
+    const tmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'adk-db-non-cascade-fk-'),
+    );
+    const dbPath = path.join(tmpDir, 'non_cascade.sqlite');
+
+    let setupOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+    let fileOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+    try {
+      setupOrm = await MikroORM.init({
+        dbName: dbPath,
+        driver: SqliteDriver,
+        entities: ENTITIES,
+        allowGlobalContext: true,
+      });
+      const setupConn = setupOrm.driver.getConnection();
+      await setupConn.execute('PRAGMA foreign_keys = ON');
+      await setupConn.execute(
+        'CREATE TABLE `adk_internal_metadata` (`key` text not null, `value` text not null, primary key (`key`))',
+      );
+      await setupConn.execute(
+        'CREATE TABLE `app_states` (`app_name` text not null, `state` json not null, `update_time` datetime not null, primary key (`app_name`))',
+      );
+      await setupConn.execute(
+        'CREATE TABLE `user_states` (`app_name` text not null, `user_id` text not null, `state` json not null, `update_time` datetime not null, primary key (`app_name`, `user_id`))',
+      );
+      await setupConn.execute(
+        'CREATE TABLE `sessions` (`id` text not null, `app_name` text not null, `user_id` text not null, `state` json not null, `create_time` datetime not null, `update_time` datetime not null, primary key (`id`, `app_name`, `user_id`))',
+      );
+      await setupConn.execute(
+        'CREATE TABLE `events` (`id` text not null, `app_name` text not null, `user_id` text not null, `session_id` text not null, `invocation_id` text not null, `timestamp` datetime not null, `event_data` json not null, primary key (`id`, `app_name`, `user_id`, `session_id`), foreign key (`app_name`, `user_id`, `session_id`) references `sessions` (`app_name`, `user_id`, `id`))',
+      );
+      await setupOrm.close(true);
+      setupOrm = undefined;
+
+      const fileService = new DatabaseSessionService({
+        dbName: dbPath,
+        driver: SqliteDriver,
+        allowGlobalContext: true,
+      });
+      fileOrm = await initCapturingOrm(fileService);
+      const session = await fileService.createSession({
+        appName: 'non-cascade-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+      await fileService.appendEvent({
+        session,
+        event: createEvent({id: 'e1', invocationId: 'inv-1'}),
+      });
+
+      // Verify deleting the parent row first fails under PRAGMA foreign_keys = ON.
+      await expect(
+        fileOrm.em.fork().nativeDelete(StorageSession, {
+          appName: 'non-cascade-app',
+          userId: 'u1',
+          id: 's1',
+        }),
+      ).rejects.toThrow(/FOREIGN KEY constraint failed/);
+
+      await expect(
+        fileService.deleteSession({
+          appName: 'non-cascade-app',
+          userId: 'u1',
+          sessionId: 's1',
+        }),
+      ).resolves.toBeUndefined();
+
+      expect(
+        await fileService.getSession({
+          appName: 'non-cascade-app',
+          userId: 'u1',
+          sessionId: 's1',
+        }),
+      ).toBeUndefined();
+      expect(
+        await fileOrm.em.fork().count(StorageEvent, {
+          appName: 'non-cascade-app',
+          userId: 'u1',
+          sessionId: 's1',
+        }),
+      ).toBe(0);
+    } finally {
+      await Promise.allSettled([setupOrm?.close(true), fileOrm?.close(true)]);
+      await removeTempDir(tmpDir);
+    }
+  });
+
+  it('rolls back event deletion in deleteSession when deleting the session fails', async () => {
+    const txService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    services.push(txService);
+    const orm = await initCapturingOrm(txService);
+    const session = await txService.createSession({
+      appName: 'tx-app',
+      userId: 'u1',
+      sessionId: 's1',
+    });
+    await txService.appendEvent({
+      session,
+      event: createEvent({id: 'e1', invocationId: 'inv-1'}),
+    });
+
+    const origFork = orm.em.fork.bind(orm.em);
+    const forkSpy = vi.spyOn(orm.em, 'fork').mockImplementation((...args) => {
+      const em = origFork(...args);
+      const origTransactional = em.transactional.bind(em);
+      vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+        origTransactional(async (txEm) => {
+          const origNativeDelete = txEm.nativeDelete.bind(txEm);
+          vi.spyOn(txEm, 'nativeDelete').mockImplementation(
+            async (entityName, where, opts) => {
+              if (entityName === StorageSession) {
+                throw new Error('simulated delete failure');
+              }
+              return origNativeDelete(entityName, where, opts);
+            },
+          );
+          return cb(txEm);
+        }, options),
+      );
+      return em;
+    });
+
+    try {
+      await expect(
+        txService.deleteSession({
+          appName: 'tx-app',
+          userId: 'u1',
+          sessionId: 's1',
+        }),
+      ).rejects.toThrow('simulated delete failure');
+    } finally {
+      forkSpy.mockRestore();
+    }
+
+    const loaded = await txService.getSession({
+      appName: 'tx-app',
+      userId: 'u1',
+      sessionId: 's1',
+    });
+    expect(loaded?.events.map((e) => e.id)).toEqual(['e1']);
+  });
+
+  it('acquires a pessimistic write lock on StorageSession before deleting events in deleteSession', async () => {
+    const lockService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    services.push(lockService);
+    const orm = await initCapturingOrm(lockService);
+    const session = await lockService.createSession({
+      appName: 'lock-app',
+      userId: 'u1',
+      sessionId: 's1',
+    });
+    await lockService.appendEvent({
+      session,
+      event: createEvent({id: 'e1', invocationId: 'inv-1'}),
+    });
+
+    const callOrder: string[] = [];
+    const origFork = orm.em.fork.bind(orm.em);
+    const forkSpy = vi.spyOn(orm.em, 'fork').mockImplementation((...args) => {
+      const em = origFork(...args);
+      const origTransactional = em.transactional.bind(em);
+      vi.spyOn(em, 'transactional').mockImplementation((cb, options) =>
+        origTransactional(async (txEm) => {
+          const origFindOne = txEm.findOne.bind(txEm);
+          vi.spyOn(txEm, 'findOne').mockImplementation(
+            async (entityName, where, opts) => {
+              if (
+                entityName === StorageSession &&
+                opts?.lockMode === LockMode.PESSIMISTIC_WRITE
+              ) {
+                callOrder.push('lock:StorageSession');
+              }
+              return origFindOne(entityName, where, opts);
+            },
+          );
+          const origNativeDelete = txEm.nativeDelete.bind(txEm);
+          vi.spyOn(txEm, 'nativeDelete').mockImplementation(
+            async (entityName, where, opts) => {
+              if (entityName === StorageEvent) {
+                callOrder.push('delete:StorageEvent');
+              } else if (entityName === StorageSession) {
+                callOrder.push('delete:StorageSession');
+              }
+              return origNativeDelete(entityName, where, opts);
+            },
+          );
+          return cb(txEm);
+        }, options),
+      );
+      return em;
+    });
+
+    try {
+      await lockService.deleteSession({
+        appName: 'lock-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+    } finally {
+      forkSpy.mockRestore();
+    }
+
+    expect(callOrder).toEqual([
+      'lock:StorageSession',
+      'delete:StorageEvent',
+      'delete:StorageSession',
+    ]);
+    expect(
+      await lockService.getSession({
+        appName: 'lock-app',
+        userId: 'u1',
+        sessionId: 's1',
+      }),
+    ).toBeUndefined();
+  });
+
+  it('does not emit a redundant session update when committing deleteSession on SQLite', async () => {
+    const deleteService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    services.push(deleteService);
+    const orm = await initCapturingOrm(deleteService);
+    const session = await deleteService.createSession({
+      appName: 'delete-app',
+      userId: 'u1',
+      sessionId: 's1',
+    });
+    await deleteService.appendEvent({
+      session,
+      event: createEvent({id: 'e1', invocationId: 'inv-1'}),
+    });
+
+    const executedSql: string[] = [];
+    const connection = orm.driver.getConnection();
+    const origExecute = connection.execute.bind(connection);
+    const executeSpy = vi
+      .spyOn(connection, 'execute')
+      .mockImplementation(async (query, params, method, ctx) => {
+        executedSql.push(query);
+        return origExecute(query, params, method, ctx);
+      });
+
+    try {
+      await deleteService.deleteSession({
+        appName: 'delete-app',
+        userId: 'u1',
+        sessionId: 's1',
+      });
+    } finally {
+      executeSpy.mockRestore();
+    }
+
+    const sessionUpdates = executedSql.filter((sql) =>
+      /^update\s+[`"[]?sessions[`"\]]?/i.test(sql.trim()),
+    );
+    expect(sessionUpdates).toEqual([]);
+  });
+
+  it('preserves the updated raw events.timestamp column on SQLite when updating an existing event without a revision marker', async () => {
+    const sqliteService = new DatabaseSessionService('sqlite://:memory:', {
+      allowGlobalContext: true,
+    });
+    services.push(sqliteService);
+    const orm = await initCapturingOrm(sqliteService);
+
+    const initialTimeMs = Date.parse('2026-01-01T00:00:01.000Z');
+    const updatedTimeMs = Date.parse('2026-01-01T00:00:05.000Z');
+    const createdSession = await sqliteService.createSession({
+      appName: 'sqlite-ts-app',
+      userId: 'u1',
+      sessionId: 's1',
+    });
+    const initialEvent = createEvent({
+      id: 'evt-1',
+      invocationId: 'inv-1',
+      content: {role: 'user', parts: [{text: 'initial'}]},
+      timestamp: initialTimeMs,
+    });
+    await sqliteService.appendEvent({
+      session: createdSession,
+      event: initialEvent,
+    });
+
+    // Detached session without a revision marker and an older lastUpdateTime
+    // forces sessionMatchesStorageRevision to inspect stored events.
+    const detachedSession = createSession({
+      id: 's1',
+      appName: 'sqlite-ts-app',
+      userId: 'u1',
+      state: {},
+      events: [initialEvent],
+      lastUpdateTime: initialTimeMs - 1000,
+    });
+    const updatedEvent = createEvent({
+      id: 'evt-1',
+      invocationId: 'inv-1',
+      content: {role: 'user', parts: [{text: 'updated'}]},
+      timestamp: updatedTimeMs,
+    });
+
+    await sqliteService.appendEvent({
+      session: detachedSession,
+      event: updatedEvent,
+    });
+
+    const rows = await orm.driver
+      .getConnection()
+      .execute<Array<{timestamp: number | string | Date; event_data: string}>>(
+        'select timestamp, event_data from events where id = ?',
+        ['evt-1'],
+      );
+    expect(rows).toHaveLength(1);
+    const rawTimestamp = rows[0].timestamp;
+    const rawTimestampMs =
+      rawTimestamp instanceof Date
+        ? rawTimestamp.getTime()
+        : typeof rawTimestamp === 'number'
+          ? rawTimestamp
+          : Date.parse(rawTimestamp);
+    expect(rawTimestampMs).toBe(updatedTimeMs);
+    expect(JSON.parse(rows[0].event_data)).toEqual(
+      expect.objectContaining({timestamp: updatedTimeMs}),
+    );
+  });
+
+  it('does not wrap onCreateConnection with SQLite pragmas for non-SQLite drivers', async () => {
+    const {PostgreSqlDriver} = await vi.importActual<
+      typeof import('@mikro-orm/postgresql')
+    >('@mikro-orm/postgresql');
+    const userHook = vi.fn(async () => {});
+    const stopAfterInit = new Error('stop after MikroORM.init');
+    const initSpy = vi
+      .spyOn(MikroORM, 'init')
+      .mockRejectedValueOnce(stopAfterInit);
+
+    const pgService = new DatabaseSessionService({
+      driver: PostgreSqlDriver,
+      dbName: 'adk',
+      onCreateConnection: userHook,
+    });
+    try {
+      await expect(pgService.init()).rejects.toThrow(stopAfterInit);
+      expect(initSpy).toHaveBeenCalledTimes(1);
+      expect(initSpy.mock.calls[0]?.[0]?.onCreateConnection).toBe(userHook);
+    } finally {
+      initSpy.mockRestore();
+    }
+  });
+
+  it('initializes cleanly when MikroORM returns a minimal mock without a driver', async () => {
+    const originalInit = MikroORM.init.bind(MikroORM);
+    let createdOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+    let originalDriverDescriptor: PropertyDescriptor | undefined;
+    const initSpy = vi
+      .spyOn(MikroORM, 'init')
+      .mockImplementation(async (options) => {
+        const orm = await originalInit(options);
+        createdOrm = orm;
+        await orm.schema.create();
+        vi.spyOn(orm.getMetadata(), 'getAll').mockReturnValue(new Map());
+        originalDriverDescriptor = Object.getOwnPropertyDescriptor(
+          orm,
+          'driver',
+        );
+        Object.defineProperty(orm, 'driver', {
+          value: undefined,
+          configurable: true,
+        });
+        return orm;
+      });
+
+    const minimalService = new DatabaseSessionService('sqlite://:memory:');
+    try {
+      await expect(minimalService.init()).resolves.toBeUndefined();
+    } finally {
+      initSpy.mockRestore();
+      if (createdOrm) {
+        if (originalDriverDescriptor) {
+          Object.defineProperty(createdOrm, 'driver', originalDriverDescriptor);
+        } else {
+          Reflect.deleteProperty(createdOrm, 'driver');
+        }
+        await createdOrm.close();
+      }
+    }
+  });
+});
+
+describe('DatabaseSessionService MSSQL query compilation', () => {
+  it('compiles scalar WHERE predicates without unbound aliases when updating an existing event on MsSqlDriver', async () => {
+    const {MsSqlDriver} =
+      await vi.importActual<typeof import('@mikro-orm/mssql')>(
+        '@mikro-orm/mssql',
+      );
+    const originalInit = MikroORM.init.bind(MikroORM);
+    let capturedOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+    const executedQueries: Array<{sql: string; params: readonly unknown[]}> =
+      [];
+    const initialTime = new Date('2026-01-01T00:00:01.000Z');
+    const updatedTimeMs = Date.parse('2026-01-01T00:00:02.000Z');
+
+    const initSpy = vi
+      .spyOn(MikroORM, 'init')
+      .mockImplementation(async (options) => {
+        const orm = await originalInit(options);
+        capturedOrm = orm;
+        vi.spyOn(orm.schema, 'ensureDatabase').mockResolvedValue(true);
+        vi.spyOn(orm.schema, 'create').mockResolvedValue();
+
+        const connection = orm.driver.getConnection();
+        vi.spyOn(connection, 'transactional').mockImplementation((cb) =>
+          cb({}),
+        );
+        vi.spyOn(connection, 'execute').mockImplementation(
+          async (query, params = [], method) => {
+            const sql = query;
+            executedQueries.push({sql, params});
+
+            if (sql.includes('sys.tables')) {
+              return [
+                'adk_internal_metadata',
+                'app_states',
+                'events',
+                'sessions',
+                'user_states',
+              ].map((tableName) => ({
+                table_name: tableName,
+                schema_name: 'dbo',
+              }));
+            }
+            if (sql.includes('[adk_internal_metadata]')) {
+              const row = {key: 'schema_version', value: '1'};
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [sessions]')) {
+              const row = {
+                id: 's1',
+                app_name: 'test-app',
+                user_id: 'test-user',
+                state: '{}',
+                create_time: initialTime,
+                update_time: initialTime,
+              };
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [app_states]')) {
+              const row = {
+                app_name: 'test-app',
+                state: '{}',
+                update_time: initialTime,
+              };
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [user_states]')) {
+              const row = {
+                app_name: 'test-app',
+                user_id: 'test-user',
+                state: '{}',
+                update_time: initialTime,
+              };
+              return method === 'get' ? row : [row];
+            }
+            if (
+              /^select count\(\*\)/i.test(sql) &&
+              sql.includes('from [events]')
+            ) {
+              const row = {count: 1};
+              return method === 'get' ? row : [row];
+            }
+            if (/^select\b/i.test(sql) && sql.includes('from [events]')) {
+              const row = {
+                id: 'evt-1',
+                session_id: 's1',
+                app_name: 'test-app',
+                user_id: 'test-user',
+                invocation_id: 'inv-1',
+                timestamp: initialTime,
+                event_data: JSON.stringify({
+                  id: 'evt-1',
+                  invocation_id: 'inv-1',
+                  actions: {},
+                  timestamp: initialTime.getTime(),
+                }),
+              };
+              return method === 'get' ? row : [row];
+            }
+            return {affectedRows: 1, insertId: 0, row: {}, rows: []};
+          },
+        );
+        return orm;
+      });
+
+    const mssqlService = new DatabaseSessionService({
+      driver: MsSqlDriver,
+      dbName: 'adk',
+      allowGlobalContext: true,
+    });
+    const session = createSession({
+      id: 's1',
+      appName: 'test-app',
+      userId: 'test-user',
+      state: {},
+      events: [
+        createEvent({
+          id: 'evt-1',
+          invocationId: 'inv-1',
+          timestamp: initialTime.getTime(),
+        }),
+      ],
+      lastUpdateTime: initialTime.getTime(),
+    });
+    const updatedEvent = createEvent({
+      id: 'evt-1',
+      invocationId: 'inv-1',
+      content: {
+        role: 'user',
+        parts: [{text: 'updated on mssql'}],
+      },
+      customMetadata: {
+        retryCount: 2,
+      },
+      timestamp: updatedTimeMs,
+    });
+
+    try {
+      await mssqlService.appendEvent({session, event: updatedEvent});
+
+      const eventUpdates = executedQueries.filter((entry) =>
+        /^update \[events\]/i.test(entry.sql),
+      );
+      expect(eventUpdates).toHaveLength(1);
+
+      const [{sql: updateSql, params: updateParams}] = eventUpdates;
+      expect(updateSql).not.toMatch(/\[[a-z]\d+\]\./i);
+      expect(updateSql).toContain(
+        'where [id] = ? and [app_name] = ? and [user_id] = ? and [session_id] = ?',
+      );
+      const unwrappedParams = updateParams.map((param) =>
+        typeof param === 'object' && param !== null && 'value' in param
+          ? param.value
+          : param,
+      );
+      expect(unwrappedParams.slice(-4)).toEqual([
+        'evt-1',
+        'test-app',
+        'test-user',
+        's1',
+      ]);
+
+      const serializedEventParam = unwrappedParams.find(
+        (param): param is string =>
+          typeof param === 'string' && param.includes('updated on mssql'),
+      );
+      expect(serializedEventParam).toBeDefined();
+      const parsedEventData: unknown = JSON.parse(serializedEventParam ?? '{}');
+      expect(parsedEventData).toEqual(
+        expect.objectContaining({
+          custom_metadata: {retryCount: 2},
+        }),
+      );
+      expect(parsedEventData).not.toHaveProperty('author');
+      expect(parsedEventData).not.toHaveProperty('branch');
+    } finally {
+      initSpy.mockRestore();
+      await capturedOrm?.close(true);
+    }
+  });
+
+  it.each([
+    {
+      name: 'updating an existing event',
+      existingEventCount: 1,
+      knownEventCount: 1,
+      eventId: 'evt-1',
+      expectedEventUpdateCount: 1,
+    },
+    {
+      name: 'inserting a new event',
+      existingEventCount: 0,
+      knownEventCount: 1,
+      eventId: 'evt-2',
+      expectedEventUpdateCount: 0,
+    },
+    {
+      name: 'inserting a new event with more than 500 known events',
+      existingEventCount: 0,
+      knownEventCount: 501,
+      eventId: 'evt-502',
+      expectedEventUpdateCount: 0,
+    },
+  ])(
+    'emits no unbound alias in update [events] when sessionMatchesStorageRevision runs while $name on MsSqlDriver',
+    async ({
+      existingEventCount,
+      knownEventCount,
+      eventId,
+      expectedEventUpdateCount,
+    }) => {
+      const {MsSqlDriver} =
+        await vi.importActual<typeof import('@mikro-orm/mssql')>(
+          '@mikro-orm/mssql',
+        );
+      const originalInit = MikroORM.init.bind(MikroORM);
+      let capturedOrm: Awaited<ReturnType<typeof MikroORM.init>> | undefined;
+      const executedQueries: Array<{sql: string; params: readonly unknown[]}> =
+        [];
+      const initialTime = new Date('2026-01-01T00:00:05.000Z');
+      const olderTimeMs = Date.parse('2026-01-01T00:00:01.000Z');
+      const updatedTimeMs = Date.parse('2026-01-01T00:00:06.000Z');
+      const knownEvents = Array.from({length: knownEventCount}, (_, index) =>
+        createEvent({
+          id: `evt-${index + 1}`,
+          invocationId: 'inv-1',
+          timestamp: initialTime.getTime(),
+        }),
+      );
+      const latestEventId = knownEvents[knownEvents.length - 1].id;
+
+      const initSpy = vi
+        .spyOn(MikroORM, 'init')
+        .mockImplementation(async (options) => {
+          const orm = await originalInit(options);
+          capturedOrm = orm;
+          vi.spyOn(orm.schema, 'ensureDatabase').mockResolvedValue(true);
+          vi.spyOn(orm.schema, 'create').mockResolvedValue();
+
+          const connection = orm.driver.getConnection();
+          vi.spyOn(connection, 'transactional').mockImplementation((cb) =>
+            cb({}),
+          );
+          vi.spyOn(connection, 'execute').mockImplementation(
+            async (query, params = [], method) => {
+              const sql = query;
+              executedQueries.push({sql, params});
+
+              if (sql.includes('sys.tables')) {
+                return [
+                  'adk_internal_metadata',
+                  'app_states',
+                  'events',
+                  'sessions',
+                  'user_states',
+                ].map((tableName) => ({
+                  table_name: tableName,
+                  schema_name: 'dbo',
+                }));
+              }
+              if (sql.includes('[adk_internal_metadata]')) {
+                const row = {key: 'schema_version', value: '1'};
+                return method === 'get' ? row : [row];
+              }
+              if (/^select\b/i.test(sql) && sql.includes('from [sessions]')) {
+                const row = {
+                  id: 's1',
+                  app_name: 'test-app',
+                  user_id: 'test-user',
+                  state: '{}',
+                  create_time: initialTime,
+                  update_time: initialTime,
+                };
+                return method === 'get' ? row : [row];
+              }
+              if (/^select\b/i.test(sql) && sql.includes('from [app_states]')) {
+                const row = {
+                  app_name: 'test-app',
+                  state: '{}',
+                  update_time: initialTime,
+                };
+                return method === 'get' ? row : [row];
+              }
+              if (
+                /^select\b/i.test(sql) &&
+                sql.includes('from [user_states]')
+              ) {
+                const row = {
+                  app_name: 'test-app',
+                  user_id: 'test-user',
+                  state: '{}',
+                  update_time: initialTime,
+                };
+                return method === 'get' ? row : [row];
+              }
+              if (
+                /^select count\(\*\)/i.test(sql) &&
+                sql.includes('from [events]')
+              ) {
+                const count = /\bnot in\b/i.test(sql) ? 0 : existingEventCount;
+                const row = {count};
+                return method === 'get' ? row : [row];
+              }
+              if (/^select\b/i.test(sql) && sql.includes('from [events]')) {
+                const latestRow = {
+                  id: latestEventId,
+                  session_id: 's1',
+                  app_name: 'test-app',
+                  user_id: 'test-user',
+                  invocation_id: 'inv-1',
+                  timestamp: initialTime,
+                  event_data: JSON.stringify({
+                    id: latestEventId,
+                    invocation_id: 'inv-1',
+                    actions: {},
+                    timestamp: initialTime.getTime(),
+                  }),
+                };
+                if (
+                  method === 'get' ||
+                  /\border by\b/i.test(sql) ||
+                  /\btop\s*\(\s*1\s*\)/i.test(sql) ||
+                  /\bfetch next 1\b/i.test(sql)
+                ) {
+                  return method === 'get' ? latestRow : [latestRow];
+                }
+                return knownEvents.map((knownEvent) => ({
+                  id: knownEvent.id,
+                  session_id: 's1',
+                  app_name: 'test-app',
+                  user_id: 'test-user',
+                }));
+              }
+              return {affectedRows: 1, insertId: 0, row: {}, rows: []};
+            },
+          );
+          return orm;
+        });
+
+      const mssqlService = new DatabaseSessionService({
+        driver: MsSqlDriver,
+        dbName: 'adk',
+        allowGlobalContext: true,
+      });
+      const session = createSession({
+        id: 's1',
+        appName: 'test-app',
+        userId: 'test-user',
+        state: {},
+        events: knownEvents,
+        lastUpdateTime: olderTimeMs,
+      });
+      const event = createEvent({
+        id: eventId,
+        invocationId: 'inv-2',
+        content: {
+          role: 'user',
+          parts: [{text: `mssql revision check ${eventId}`}],
+        },
+        timestamp: updatedTimeMs,
+      });
+
+      try {
+        await mssqlService.appendEvent({session, event});
+
+        const revisionSelects = executedQueries.filter(
+          (entry) =>
+            /^select\b/i.test(entry.sql) &&
+            entry.sql.includes('from [events]') &&
+            !/^select count\(\*\)/i.test(entry.sql),
+        );
+        expect(revisionSelects.length).toBeGreaterThanOrEqual(
+          knownEventCount > 500 ? 2 : 1,
+        );
+
+        const eventUpdates = executedQueries.filter((entry) =>
+          /^update \[events\]/i.test(entry.sql),
+        );
+        for (const {sql} of eventUpdates) {
+          expect(sql).not.toMatch(/\[[a-z]\d+\]\./i);
+        }
+        expect(eventUpdates).toHaveLength(expectedEventUpdateCount);
+      } finally {
+        initSpy.mockRestore();
+        await capturedOrm?.close(true);
+      }
+    },
+  );
 });
 
 describe('isDatabaseConnectionString', () => {

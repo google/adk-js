@@ -15,6 +15,7 @@ import {
   BaseLlmConnection,
   BasePlugin,
   BaseTool,
+  BaseToolset,
   BeforeToolCallback,
   ComputerUseTool,
   Context,
@@ -25,6 +26,7 @@ import {
   functionsExportedForTestingOnly,
   FunctionTool,
   getFunctionCalls,
+  getFunctionResponses,
   InMemorySessionService,
   InvocationContext,
   isToolNotFound,
@@ -37,11 +39,13 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Runner,
   Session,
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
   ToolConfirmation,
 } from '@google/adk';
-import {Content, FunctionCall, FunctionResponse} from '@google/genai';
+import {Content, FunctionCall, FunctionResponse, Type} from '@google/genai';
 import {context, SpanStatusCode, trace} from '@opentelemetry/api';
 import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
 import {
@@ -61,6 +65,10 @@ import {
   handleFunctionCallsAsync,
   mergeParallelFunctionResponseEvents,
 } from '../../src/agents/functions.js';
+import {
+  getDeltaWriteStamp,
+  getStateWriteStamp,
+} from '../../src/sessions/state_write_order.js';
 import {logger} from '../../src/utils/logger.js';
 import {Task} from '../../src/utils/task.js';
 
@@ -112,6 +120,22 @@ class ThrowingTool extends BaseTool {
   ): Promise<unknown> {
     throw this.thrownValue;
   }
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function createDeferred<T = void>(): Deferred<T> {
+  let resolve: (value: T) => void = () => {};
+  let reject: (reason?: unknown) => void = () => {};
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return {promise, resolve, reject};
 }
 
 // Plugin for testing
@@ -1533,6 +1557,100 @@ describe('mergeParallelFunctionResponseEvents', () => {
     const merged = mergeParallelFunctionResponseEvents([event]);
     expect(merged).toBe(event);
   });
+
+  it('preserves the base event invocationId when merging events with different invocationIds', () => {
+    const baseEvent = createEvent({
+      invocationId: 'inv-base-123',
+      author: 'testAgent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'firstTool',
+              response: {result: 'first'},
+              id: 'fc-123',
+            },
+          },
+        ],
+      },
+    });
+    const otherEvent = createEvent({
+      invocationId: 'inv-other-456',
+      author: 'testAgent',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'secondTool',
+              response: {result: 'second'},
+              id: 'fc-456',
+            },
+          },
+        ],
+      },
+    });
+
+    const merged = mergeParallelFunctionResponseEvents([baseEvent, otherEvent]);
+
+    expect(merged.invocationId).toBe('inv-base-123');
+    expect(
+      merged.content?.parts?.map((part) => part.functionResponse?.id),
+    ).toEqual(['fc-123', 'fc-456']);
+  });
+
+  it('preserves author and branch from the base event when merging multiple events', () => {
+    const baseEvent = createEvent({
+      invocationId: 'inv-base-123',
+      author: 'baseAgent',
+      branch: 'main-branch',
+      timestamp: 1000,
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'firstTool',
+              response: {result: 'first'},
+              id: 'fc-123',
+            },
+          },
+        ],
+      },
+    });
+    const otherEvent = createEvent({
+      invocationId: 'inv-other-456',
+      author: 'otherAgent',
+      branch: 'other-branch',
+      timestamp: 2000,
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'secondTool',
+              response: {result: 'second'},
+              id: 'fc-456',
+            },
+          },
+        ],
+      },
+    });
+
+    const merged = mergeParallelFunctionResponseEvents([baseEvent, otherEvent]);
+
+    expect(merged).toEqual(
+      expect.objectContaining({
+        invocationId: 'inv-base-123',
+        author: 'baseAgent',
+        branch: 'main-branch',
+        timestamp: 1000,
+      }),
+    );
+    expect(merged.content?.role).toBe('user');
+    expect(merged.content?.parts).toHaveLength(2);
+  });
 });
 
 describe('findEventByFunctionCallId', () => {
@@ -1754,6 +1872,102 @@ describe('findMatchingFunctionCall', () => {
     });
 
     expect(findMatchingFunctionCall([callA, callB, bothResponses])).toBe(callB);
+  });
+
+  it('matches an explicit functionResponseEvent against earlier calls when later events exist', () => {
+    const call1 = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent1',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-1', name: 'tool1', args: {}}}],
+      },
+    });
+    const targetResponse = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-1',
+              name: 'tool1',
+              response: {result: 'first'},
+            },
+          },
+        ],
+      },
+    });
+    const call2 = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent2',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-2', name: 'tool2', args: {}}}],
+      },
+    });
+    const trailingResponse = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-2',
+              name: 'tool2',
+              response: {result: 'second'},
+            },
+          },
+        ],
+      },
+    });
+
+    const events = [call1, targetResponse, call2, trailingResponse];
+    expect(findMatchingFunctionCall(events, targetResponse)).toBe(call1);
+    expect(
+      findMatchingFunctionCall([targetResponse, call1], targetResponse),
+    ).toBeUndefined();
+  });
+
+  it('searches the whole events array when the target functionResponseEvent is not in events and returns undefined when it has no responses', () => {
+    const callEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'agent1',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {id: 'fc-external', name: 'extTool', args: {}}}],
+      },
+    });
+    const externalResponse = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-external',
+              name: 'extTool',
+              response: {result: 'ok'},
+            },
+          },
+        ],
+      },
+    });
+    const plainTextEvent = createEvent({
+      invocationId: 'inv-1',
+      author: 'user',
+      content: {role: 'user', parts: [{text: 'plain follow-up'}]},
+    });
+
+    expect(findMatchingFunctionCall([callEvent], externalResponse)).toBe(
+      callEvent,
+    );
+    expect(
+      findMatchingFunctionCall([callEvent, externalResponse], plainTextEvent),
+    ).toBeUndefined();
   });
 });
 
@@ -2613,6 +2827,679 @@ describe('handleFunctionCallsLive and processFunctionLiveHelper', () => {
       asyncResult?.content?.parts?.[0]?.functionResponse?.response,
     );
   });
+
+  it('awaits return(undefined) once before rejecting when tool._callLive next() rejects', async () => {
+    const ctx = createLiveInvocationContext();
+    const returnStarted = createDeferred();
+    const returnGate = createDeferred();
+    let returnCount = 0;
+    let returnResolved = false;
+    const nextError = new Error('live next rejection');
+
+    const streamTool = new FunctionTool({
+      name: 'failingNextStream',
+      description: 'Streams and fails on next',
+      parameters: z.object({}),
+      execute: async function* () {
+        yield 'unused';
+      },
+    });
+    const customGenerator: AsyncGenerator<unknown, void, unknown> = {
+      next: async () => {
+        throw nextError;
+      },
+      return: async (value) => {
+        returnCount += 1;
+        expect(value).toBeUndefined();
+        returnStarted.resolve();
+        await returnGate.promise;
+        returnResolved = true;
+        return {value: undefined, done: true};
+      },
+      throw: async (err) => {
+        throw err;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+
+    const callLiveSpy = vi
+      .spyOn(streamTool, '_callLive')
+      .mockReturnValue(customGenerator);
+    try {
+      await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'liveTestAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-next-err',
+                  name: 'failingNextStream',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {failingNextStream: streamTool},
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      const task = ctx.activeStreamingTools?.['failingNextStream']?.task;
+      expect(task).toBeDefined();
+      await returnStarted.promise;
+      expect(returnCount).toBe(1);
+      expect(returnResolved).toBe(false);
+      expect(task?.done()).toBe(false);
+
+      returnGate.resolve();
+      await expect(task?.promise).rejects.toBe(nextError);
+      expect(returnResolved).toBe(true);
+      expect(returnCount).toBe(1);
+    } finally {
+      returnGate.resolve();
+      callLiveSpy.mockRestore();
+    }
+  });
+
+  it('awaits return(undefined) before rejecting when liveRequestQueue.sendContent throws', async () => {
+    const ctx = createLiveInvocationContext();
+    const queue = ctx.liveRequestQueue;
+    if (!queue) {
+      throw new Error('Expected liveRequestQueue to be defined.');
+    }
+    const returnStarted = createDeferred();
+    const returnGate = createDeferred();
+    let returnCount = 0;
+    let returnResolved = false;
+    let yielded = false;
+    const sendError = new Error('sendContent failed');
+
+    const streamTool = new FunctionTool({
+      name: 'sendFailureStream',
+      description: 'Yields once before sendContent throws',
+      parameters: z.object({}),
+      execute: async function* () {
+        yield 'unused';
+      },
+    });
+    const customGenerator: AsyncGenerator<unknown, void, unknown> = {
+      next: async () => {
+        if (!yielded) {
+          yielded = true;
+          return {value: 'tick-1', done: false};
+        }
+        return {value: undefined, done: true};
+      },
+      return: async (value) => {
+        returnCount += 1;
+        expect(value).toBeUndefined();
+        returnStarted.resolve();
+        await returnGate.promise;
+        returnResolved = true;
+        return {value: undefined, done: true};
+      },
+      throw: async (err) => {
+        throw err;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+
+    const callLiveSpy = vi
+      .spyOn(streamTool, '_callLive')
+      .mockReturnValue(customGenerator);
+    const sendSpy = vi.spyOn(queue, 'sendContent').mockImplementation(() => {
+      throw sendError;
+    });
+    try {
+      await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'liveTestAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-send-err',
+                  name: 'sendFailureStream',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {sendFailureStream: streamTool},
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      const task = ctx.activeStreamingTools?.['sendFailureStream']?.task;
+      expect(task).toBeDefined();
+      await returnStarted.promise;
+      expect(returnCount).toBe(1);
+      expect(returnResolved).toBe(false);
+      expect(task?.done()).toBe(false);
+
+      returnGate.resolve();
+      await expect(task?.promise).rejects.toBe(sendError);
+      expect(returnResolved).toBe(true);
+      expect(returnCount).toBe(1);
+    } finally {
+      returnGate.resolve();
+      sendSpy.mockRestore();
+      callLiveSpy.mockRestore();
+    }
+  });
+
+  it('preserves primary errors over secondary close rejections and propagates close errors on normal completion', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    try {
+      // 1. Primary next() error is preserved even when generator return() rejects.
+      const ctxNext = createLiveInvocationContext();
+      const primaryNextError = new Error('primary next failure');
+      const closeError = new Error('secondary close failure');
+      const nextFailTool = new FunctionTool({
+        name: 'nextFailTool',
+        description: 'Fails on next and return',
+        parameters: z.object({}),
+        execute: async function* () {
+          yield 'unused';
+        },
+      });
+      const nextFailGen: AsyncGenerator<unknown, void, unknown> = {
+        next: async () => {
+          throw primaryNextError;
+        },
+        return: async () => {
+          throw closeError;
+        },
+        throw: async (err) => {
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const nextSpy = vi
+        .spyOn(nextFailTool, '_callLive')
+        .mockReturnValue(nextFailGen);
+      try {
+        await handleFunctionCallsLive({
+          invocationContext: ctxNext,
+          functionCallEvent: createEvent({
+            invocationId: ctxNext.invocationId,
+            author: 'liveTestAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-primary-next',
+                    name: 'nextFailTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          toolsDict: {nextFailTool},
+          beforeToolCallbacks: [],
+          afterToolCallbacks: [],
+        });
+        await expect(
+          ctxNext.activeStreamingTools?.['nextFailTool']?.task?.promise,
+        ).rejects.toBe(primaryNextError);
+      } finally {
+        nextSpy.mockRestore();
+      }
+
+      // 2. Primary sendContent() error is preserved and close failure logs with [function].
+      debugSpy.mockClear();
+      const ctxSend = createLiveInvocationContext();
+      const sendQueue = ctxSend.liveRequestQueue;
+      if (!sendQueue) {
+        throw new Error('Expected liveRequestQueue to be defined.');
+      }
+      const primarySendError = new Error('primary send failure');
+      let yieldedOnce = false;
+      const sendFailTool = new FunctionTool({
+        name: 'sendFailTool',
+        description: 'Yields once, then sendContent and return both fail',
+        parameters: z.object({}),
+        execute: async function* () {
+          yield 'unused';
+        },
+      });
+      const sendFailGen: AsyncGenerator<unknown, void, unknown> = {
+        next: async () => {
+          if (!yieldedOnce) {
+            yieldedOnce = true;
+            return {value: 'tick-1', done: false};
+          }
+          return {value: undefined, done: true};
+        },
+        return: async () => {
+          throw closeError;
+        },
+        throw: async (err) => {
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const sendCallSpy = vi
+        .spyOn(sendFailTool, '_callLive')
+        .mockReturnValue(sendFailGen);
+      const sendMockSpy = vi
+        .spyOn(sendQueue, 'sendContent')
+        .mockImplementation(() => {
+          throw primarySendError;
+        });
+      try {
+        await handleFunctionCallsLive({
+          invocationContext: ctxSend,
+          functionCallEvent: createEvent({
+            invocationId: ctxSend.invocationId,
+            author: 'liveTestAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-primary-send',
+                    name: 'sendFailTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          toolsDict: {sendFailTool},
+          beforeToolCallbacks: [],
+          afterToolCallbacks: [],
+        });
+        await expect(
+          ctxSend.activeStreamingTools?.['sendFailTool']?.task?.promise,
+        ).rejects.toBe(primarySendError);
+        expect(debugSpy).toHaveBeenCalledWith(
+          '[function] Error closing streaming tool generator after primary error:',
+          'secondary close failure',
+        );
+      } finally {
+        sendMockSpy.mockRestore();
+        sendCallSpy.mockRestore();
+      }
+
+      // 3. Close rejection propagates when next() completes without error.
+      const ctxDone = createLiveInvocationContext();
+      const doneFailTool = new FunctionTool({
+        name: 'doneFailTool',
+        description: 'Completes cleanly then fails on return',
+        parameters: z.object({}),
+        execute: async function* () {
+          yield 'unused';
+        },
+      });
+      const doneFailGen: AsyncGenerator<unknown, void, unknown> = {
+        next: async () => ({value: undefined, done: true}),
+        return: async () => {
+          throw closeError;
+        },
+        throw: async (err) => {
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const doneSpy = vi
+        .spyOn(doneFailTool, '_callLive')
+        .mockReturnValue(doneFailGen);
+      try {
+        await handleFunctionCallsLive({
+          invocationContext: ctxDone,
+          functionCallEvent: createEvent({
+            invocationId: ctxDone.invocationId,
+            author: 'liveTestAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-done-close',
+                    name: 'doneFailTool',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          toolsDict: {doneFailTool},
+          beforeToolCallbacks: [],
+          afterToolCallbacks: [],
+        });
+        await expect(
+          ctxDone.activeStreamingTools?.['doneFailTool']?.task?.promise,
+        ).rejects.toBe(closeError);
+      } finally {
+        doneSpy.mockRestore();
+      }
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('settles stop_streaming immediately on abort, runs finally cleanup once unblocked, suppresses post-cancel yields, and logs aborted close rejections with [function]', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    try {
+      // 1. Real async generator suspended on a deterministic deferred promise.
+      const ctx = createLiveInvocationContext();
+      const suspended = createDeferred();
+      const cleanupDone = createDeferred();
+      let cleanupRan = false;
+      const streamTool = new FunctionTool({
+        name: 'deferredTickerStream',
+        description: 'Yields once, suspends, and runs finally cleanup',
+        parameters: z.object({}),
+        execute: async function* () {
+          try {
+            yield 'tick-1';
+            await suspended.promise;
+            yield 'tick-2';
+          } finally {
+            cleanupRan = true;
+            cleanupDone.resolve();
+          }
+        },
+      });
+      const stopStreamingTool = new FunctionTool({
+        name: 'stop_streaming',
+        description: 'Stops a streaming tool',
+        parameters: z.object({function_name: z.string()}),
+        execute: async () => ({}),
+      });
+
+      await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'liveTestAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-deferred-start',
+                  name: 'deferredTickerStream',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          deferredTickerStream: streamTool,
+          stop_streaming: stopStreamingTool,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      const firstTick = await ctx.liveRequestQueue?.get();
+      expect(firstTick?.content?.parts?.[0]?.text).toBe(
+        'Function deferredTickerStream returned: tick-1',
+      );
+      const task = ctx.activeStreamingTools?.['deferredTickerStream']?.task;
+      expect(task?.done()).toBe(false);
+
+      const stopEvent = await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'liveTestAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-deferred-stop',
+                  name: 'stop_streaming',
+                  args: {function_name: 'deferredTickerStream'},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          deferredTickerStream: streamTool,
+          stop_streaming: stopStreamingTool,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      expect(
+        stopEvent?.content?.parts?.[0]?.functionResponse?.response,
+      ).toEqual({
+        status: 'Successfully stopped streaming function deferredTickerStream',
+      });
+      expect(task?.done()).toBe(true);
+      expect(cleanupRan).toBe(false);
+
+      suspended.resolve();
+      await cleanupDone.promise;
+      expect(cleanupRan).toBe(true);
+      ctx.liveRequestQueue?.close();
+      await expect(ctx.liveRequestQueue?.get()).resolves.toEqual({close: true});
+
+      // 2. Aborted generator close failure logs with [function] prefix without throwing.
+      debugSpy.mockClear();
+      const abortErrCtx = createLiveInvocationContext();
+      const nextGate = createDeferred();
+      const closeAttempted = createDeferred();
+      let nextStep = 0;
+      const abortCloseFailTool = new FunctionTool({
+        name: 'abortCloseFailStream',
+        description: 'Yields once, pends, then rejects on return',
+        parameters: z.object({}),
+        execute: async function* () {
+          yield 'unused';
+        },
+      });
+      const abortCloseFailGen: AsyncGenerator<unknown, void, unknown> = {
+        next: async () => {
+          if (nextStep === 0) {
+            nextStep = 1;
+            return {value: 'tick-1', done: false};
+          }
+          await nextGate.promise;
+          return {value: 'late-yield', done: false};
+        },
+        return: async () => {
+          closeAttempted.resolve();
+          throw new Error('aborted close failure');
+        },
+        throw: async (err) => {
+          throw err;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+      };
+      const abortSpy = vi
+        .spyOn(abortCloseFailTool, '_callLive')
+        .mockReturnValue(abortCloseFailGen);
+      try {
+        await handleFunctionCallsLive({
+          invocationContext: abortErrCtx,
+          functionCallEvent: createEvent({
+            invocationId: abortErrCtx.invocationId,
+            author: 'liveTestAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-abort-close-start',
+                    name: 'abortCloseFailStream',
+                    args: {},
+                  },
+                },
+              ],
+            },
+          }),
+          toolsDict: {
+            abortCloseFailStream: abortCloseFailTool,
+            stop_streaming: stopStreamingTool,
+          },
+          beforeToolCallbacks: [],
+          afterToolCallbacks: [],
+        });
+
+        await abortErrCtx.liveRequestQueue?.get();
+        await handleFunctionCallsLive({
+          invocationContext: abortErrCtx,
+          functionCallEvent: createEvent({
+            invocationId: abortErrCtx.invocationId,
+            author: 'liveTestAgent',
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    id: 'fc-abort-close-stop',
+                    name: 'stop_streaming',
+                    args: {function_name: 'abortCloseFailStream'},
+                  },
+                },
+              ],
+            },
+          }),
+          toolsDict: {
+            abortCloseFailStream: abortCloseFailTool,
+            stop_streaming: stopStreamingTool,
+          },
+          beforeToolCallbacks: [],
+          afterToolCallbacks: [],
+        });
+
+        nextGate.resolve();
+        await closeAttempted.promise;
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        expect(debugSpy).toHaveBeenCalledWith(
+          '[function] Error closing aborted streaming tool generator:',
+          'aborted close failure',
+        );
+      } finally {
+        nextGate.resolve();
+        abortSpy.mockRestore();
+      }
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('does not emit unhandledRejection when a raced next() promise rejects after stop_streaming aborts', async () => {
+    const unhandledReasons: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledReasons.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    const pending = createDeferred();
+    const ctx = createLiveInvocationContext();
+    const streamTool = new FunctionTool({
+      name: 'lateRejectStream',
+      description: 'Yields once then awaits a promise that rejects post-abort',
+      parameters: z.object({}),
+      execute: async function* () {
+        yield 'tick-1';
+        await pending.promise;
+      },
+    });
+    const stopStreamingTool = new FunctionTool({
+      name: 'stop_streaming',
+      description: 'Stops a streaming tool',
+      parameters: z.object({function_name: z.string()}),
+      execute: async () => ({}),
+    });
+
+    try {
+      await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'liveTestAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-late-reject-start',
+                  name: 'lateRejectStream',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          lateRejectStream: streamTool,
+          stop_streaming: stopStreamingTool,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      await ctx.liveRequestQueue?.get();
+      await handleFunctionCallsLive({
+        invocationContext: ctx,
+        functionCallEvent: createEvent({
+          invocationId: ctx.invocationId,
+          author: 'liveTestAgent',
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-late-reject-stop',
+                  name: 'stop_streaming',
+                  args: {function_name: 'lateRejectStream'},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          lateRejectStream: streamTool,
+          stop_streaming: stopStreamingTool,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      pending.reject(new Error('late rejection after abort'));
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      expect(unhandledReasons).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
 
 describe('OAuth2 credential request and response flows', () => {
@@ -2878,7 +3765,7 @@ describe('async tool callbacks on LlmAgent', () => {
     });
   }
 
-  it('test_async_before_tool_callback', async () => {
+  it('returns short-circuited response from async beforeToolCallback', async () => {
     const mockResp = {test: 'before_tool_callback'};
     const resultEvent = await invokeToolWithCallbacks({
       beforeToolCallback: async () => mockResp,
@@ -2890,7 +3777,7 @@ describe('async tool callbacks on LlmAgent', () => {
     ).toEqual(mockResp);
   });
 
-  it('test_async_after_tool_callback', async () => {
+  it('returns overridden response from async afterToolCallback', async () => {
     const mockResp = {test: 'after_tool_callback'};
     const resultEvent = await invokeToolWithCallbacks({
       afterToolCallback: async () => mockResp,
@@ -3036,6 +3923,32 @@ describe('computer use function responses', () => {
     expect(functionResponse.response).toEqual({url: 'https://example.com'});
     expect(functionResponse.parts).toEqual([
       {inlineData: {data: 'AQID', mimeType: 'image/png'}},
+    ]);
+  });
+
+  it('sends {image: {data, mimetype}} as an inline image part', async () => {
+    const image = {data: 'AQID', mimetype: 'image/png'};
+
+    const functionResponse = await respond(
+      computerUseTool({image, url: 'https://example.com'}),
+    );
+
+    expect(functionResponse.response).toEqual({url: 'https://example.com'});
+    expect(functionResponse.parts).toEqual([
+      {inlineData: {data: 'AQID', mimeType: 'image/png'}},
+    ]);
+  });
+
+  it('sends {image: {data, mimeType}} as an inline image part', async () => {
+    const image = {data: 'AQID', mimeType: 'image/jpeg'};
+
+    const functionResponse = await respond(
+      computerUseTool({image, url: 'https://example.com'}),
+    );
+
+    expect(functionResponse.response).toEqual({url: 'https://example.com'});
+    expect(functionResponse.parts).toEqual([
+      {inlineData: {data: 'AQID', mimeType: 'image/jpeg'}},
     ]);
   });
 
@@ -3376,5 +4289,2195 @@ describe('parallel tool state merging and multi-tool EUC resumption', () => {
     expect(finalMergedParts?.[1]?.functionResponse?.response).toEqual({
       result: 2,
     });
+  });
+});
+
+describe('functionCall.args deep cloning', () => {
+  function createCloneTestContext(
+    agent: LlmAgent,
+    plugins: BasePlugin[] = [],
+  ): InvocationContext {
+    return new InvocationContext({
+      invocationId: 'inv-args-clone',
+      agent,
+      session: createSession({
+        id: 'sess-args-clone',
+        userId: 'user-args-clone',
+        appName: 'app-args-clone',
+      }),
+      liveRequestQueue: new LiveRequestQueue(),
+      pluginManager: new PluginManager(plugins),
+    });
+  }
+
+  function isNestedClonePayload(value: unknown): value is {
+    nestedObject: {inner: {value: string}};
+    items: string[];
+  } {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      'nestedObject' in value &&
+      'items' in value &&
+      Array.isArray(value.items)
+    );
+  }
+
+  it('passes a distinct copy of functionCall.args to tools and callbacks in async and live modes', async () => {
+    const receivedRefs: unknown[] = [];
+    const inspectTool = new FunctionTool({
+      name: 'inspectTool',
+      description: 'captures the args object reference',
+      parameters: {type: Type.OBJECT},
+      execute: async (input) => {
+        receivedRefs.push(input);
+        return {result: 'ok'};
+      },
+    });
+    const beforeCallback: SingleBeforeToolCallback = async ({args}) => {
+      receivedRefs.push(args);
+      return undefined;
+    };
+    const afterCallback: SingleAfterToolCallback = async ({args}) => {
+      receivedRefs.push(args);
+      return undefined;
+    };
+    const agent = new LlmAgent({
+      name: 'cloneAgent',
+      model: 'gemini-flash-latest',
+      tools: [inspectTool],
+    });
+    const invocationContext = createCloneTestContext(agent);
+    const originalArgs: Record<string, unknown> = {
+      param1: 'value1',
+      param2: 42,
+    };
+    const functionCall: FunctionCall = {
+      id: 'fc-clone-1',
+      name: inspectTool.name,
+      args: originalArgs,
+    };
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      content: {role: 'model', parts: [{functionCall}]},
+    });
+
+    const asyncResult = await handleFunctionCallsAsync({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[inspectTool.name]: inspectTool},
+      beforeToolCallbacks: [beforeCallback],
+      afterToolCallbacks: [afterCallback],
+    });
+    const liveResult = await handleFunctionCallsLive({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[inspectTool.name]: inspectTool},
+      beforeToolCallbacks: [beforeCallback],
+      afterToolCallbacks: [afterCallback],
+    });
+
+    expect(asyncResult).not.toBeNull();
+    expect(liveResult).not.toBeNull();
+    expect(receivedRefs).toHaveLength(6);
+    for (const ref of receivedRefs) {
+      expect(ref).toEqual(originalArgs);
+      expect(ref).not.toBe(originalArgs);
+    }
+    expect(functionCall.args).toEqual({param1: 'value1', param2: 42});
+  });
+
+  it('defaults undefined functionCall.args to an empty object in async and live modes', async () => {
+    const simpleTool = new FunctionTool({
+      name: 'simpleTool',
+      description: 'handles empty args',
+      parameters: {type: Type.OBJECT},
+      execute: async (input) => ({
+        receivedKeys:
+          typeof input === 'object' && input !== null ? Object.keys(input) : [],
+      }),
+    });
+    const agent = new LlmAgent({
+      name: 'cloneAgent',
+      model: 'gemini-flash-latest',
+      tools: [simpleTool],
+    });
+    const invocationContext = createCloneTestContext(agent);
+    const functionCall: FunctionCall = {
+      id: 'fc-undef-args',
+      name: simpleTool.name,
+      args: undefined,
+    };
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      content: {role: 'model', parts: [{functionCall}]},
+    });
+
+    const asyncResult = await handleFunctionCallsAsync({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[simpleTool.name]: simpleTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    const liveResult = await handleFunctionCallsLive({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[simpleTool.name]: simpleTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    expect(
+      asyncResult?.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({
+      receivedKeys: [],
+    });
+    expect(liveResult?.content?.parts?.[0]?.functionResponse?.response).toEqual(
+      {
+        receivedKeys: [],
+      },
+    );
+    expect(functionCall.args).toBeUndefined();
+  });
+
+  it('preserves top-level functionCall.args when a callback or tool mutates the copied args', async () => {
+    const echoTool = new FunctionTool({
+      name: 'echoTool',
+      description: 'echoes and mutates top-level args',
+      parameters: {type: Type.OBJECT},
+      execute: async (input) => {
+        if (
+          typeof input === 'object' &&
+          input !== null &&
+          'textParam' in input &&
+          'countParam' in input
+        ) {
+          const receivedArgs = {
+            textParam: input.textParam,
+            countParam: input.countParam,
+          };
+          input.textParam = 'mutatedInTool';
+          return {result: 'ok', receivedArgs};
+        }
+        return {result: 'unexpected'};
+      },
+    });
+    const beforeCallback: SingleBeforeToolCallback = async ({args}) => {
+      args['mutatedByBefore'] = true;
+      return undefined;
+    };
+    const afterCallback: SingleAfterToolCallback = async ({args}) => {
+      args['mutatedByAfter'] = true;
+      return undefined;
+    };
+    const agent = new LlmAgent({
+      name: 'cloneAgent',
+      model: 'gemini-flash-latest',
+      tools: [echoTool],
+    });
+    const invocationContext = createCloneTestContext(agent);
+    const originalArgs = {textParam: 'originalValue', countParam: 123};
+    const functionCall: FunctionCall = {
+      id: 'fc-top-level',
+      name: echoTool.name,
+      args: originalArgs,
+    };
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      content: {role: 'model', parts: [{functionCall}]},
+    });
+
+    const asyncResult = await handleFunctionCallsAsync({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[echoTool.name]: echoTool},
+      beforeToolCallbacks: [beforeCallback],
+      afterToolCallbacks: [afterCallback],
+    });
+
+    expect(functionCall.args).toEqual({
+      textParam: 'originalValue',
+      countParam: 123,
+    });
+    expect(
+      asyncResult?.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({
+      result: 'ok',
+      receivedArgs: {textParam: 'originalValue', countParam: 123},
+    });
+  });
+
+  it('deep-clones functionCall.args before plugin callbacks and unresolvable tool error handlers', async () => {
+    class MutatingArgsPlugin extends BasePlugin {
+      constructor() {
+        super('mutatingArgsPlugin');
+      }
+
+      override async beforeToolCallback({
+        toolArgs,
+      }: {
+        tool: BaseTool;
+        toolArgs: Record<string, unknown>;
+        toolContext: Context;
+      }): Promise<Record<string, unknown> | undefined> {
+        if (isNestedClonePayload(toolArgs)) {
+          toolArgs.nestedObject.inner.value = 'mutatedByPluginBefore';
+          toolArgs.items.push('beforeItem');
+        }
+        return undefined;
+      }
+
+      override async afterToolCallback({
+        toolArgs,
+      }: {
+        tool: BaseTool;
+        toolArgs: Record<string, unknown>;
+        toolContext: Context;
+        result: Record<string, unknown>;
+      }): Promise<Record<string, unknown> | undefined> {
+        if (isNestedClonePayload(toolArgs)) {
+          toolArgs.nestedObject.inner.value = 'mutatedByPluginAfter';
+          toolArgs.items.push('afterItem');
+        }
+        return undefined;
+      }
+
+      override async onToolErrorCallback({
+        toolArgs,
+      }: {
+        tool: BaseTool;
+        toolArgs: Record<string, unknown>;
+        toolContext: Context;
+        error: Error;
+      }): Promise<Record<string, unknown> | undefined> {
+        if (isNestedClonePayload(toolArgs)) {
+          toolArgs.nestedObject.inner.value = 'mutatedByOnToolError';
+          toolArgs.items.push('errorItem');
+        }
+        return {handled: true};
+      }
+    }
+
+    const okTool = new FunctionTool({
+      name: 'okTool',
+      description: 'returns ok',
+      parameters: {type: Type.OBJECT},
+      execute: async () => ({status: 'ok'}),
+    });
+    const agent = new LlmAgent({
+      name: 'cloneAgent',
+      model: 'gemini-flash-latest',
+      tools: [okTool],
+    });
+    const invocationContext = createCloneTestContext(agent, [
+      new MutatingArgsPlugin(),
+    ]);
+    const resolvedNested = {inner: {value: 'original'}};
+    const resolvedItems = ['item1'];
+    const resolvedCall: FunctionCall = {
+      id: 'fc-plugin-resolved',
+      name: okTool.name,
+      args: {nestedObject: resolvedNested, items: resolvedItems},
+    };
+    const missingNested = {inner: {value: 'originalMissing'}};
+    const missingItems = ['missing1'];
+    const missingCall: FunctionCall = {
+      id: 'fc-plugin-missing',
+      name: 'missingTool',
+      args: {nestedObject: missingNested, items: missingItems},
+    };
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      content: {
+        role: 'model',
+        parts: [{functionCall: resolvedCall}, {functionCall: missingCall}],
+      },
+    });
+
+    const result = await handleFunctionCallsAsync({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[okTool.name]: okTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    expect(result).not.toBeNull();
+    expect(result?.content?.parts?.[0]?.functionResponse?.response).toEqual({
+      status: 'ok',
+    });
+    expect(result?.content?.parts?.[1]?.functionResponse?.response).toEqual({
+      handled: true,
+    });
+    expect(resolvedCall.args).toEqual({
+      nestedObject: {inner: {value: 'original'}},
+      items: ['item1'],
+    });
+    expect(missingCall.args).toEqual({
+      nestedObject: {inner: {value: 'originalMissing'}},
+      items: ['missing1'],
+    });
+    expect(resolvedNested.inner.value).toBe('original');
+    expect(resolvedItems).toEqual(['item1']);
+    expect(missingNested.inner.value).toBe('originalMissing');
+    expect(missingItems).toEqual(['missing1']);
+  });
+
+  it('deep-clones nested objects and arrays so in-place mutations do not affect functionCall.args', async () => {
+    const mutatingTool = new FunctionTool({
+      name: 'mutatingTool',
+      description: 'mutates nested structures in place',
+      parameters: {type: Type.OBJECT},
+      execute: async (input) => {
+        if (isNestedClonePayload(input)) {
+          input.nestedObject.inner.value = 'modified';
+          input.items.push('newItem');
+          return {
+            result: 'ok',
+            receivedNested: input.nestedObject,
+            receivedItems: input.items,
+          };
+        }
+        return {result: 'unexpected'};
+      },
+    });
+    const agent = new LlmAgent({
+      name: 'cloneAgent',
+      model: 'gemini-flash-latest',
+      tools: [mutatingTool],
+    });
+    const invocationContext = createCloneTestContext(agent);
+    const originalNested = {inner: {value: 'original'}};
+    const originalItems = ['item1', 'item2'];
+    const originalArgs = {
+      nestedObject: originalNested,
+      items: originalItems,
+    };
+    const functionCall: FunctionCall = {
+      id: 'fc-deep-copy',
+      name: mutatingTool.name,
+      args: originalArgs,
+    };
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      content: {role: 'model', parts: [{functionCall}]},
+    });
+
+    const asyncResult = await handleFunctionCallsAsync({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[mutatingTool.name]: mutatingTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    const liveResult = await handleFunctionCallsLive({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {[mutatingTool.name]: mutatingTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    expect(functionCall.args).toEqual({
+      nestedObject: {inner: {value: 'original'}},
+      items: ['item1', 'item2'],
+    });
+    expect(originalNested.inner.value).toBe('original');
+    expect(originalItems).toEqual(['item1', 'item2']);
+    expect(
+      asyncResult?.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({
+      result: 'ok',
+      receivedNested: {inner: {value: 'modified'}},
+      receivedItems: ['item1', 'item2', 'newItem'],
+    });
+    expect(liveResult?.content?.parts?.[0]?.functionResponse?.response).toEqual(
+      {
+        result: 'ok',
+        receivedNested: {inner: {value: 'modified'}},
+        receivedItems: ['item1', 'item2', 'newItem'],
+      },
+    );
+  });
+});
+
+describe('concurrent parallel function-call execution and state ordering', () => {
+  interface RunParallelTurnOptions {
+    tools: BaseTool[];
+    functionCalls: FunctionCall[];
+    initialState?: Record<string, unknown>;
+  }
+
+  async function runParallelTurn({
+    tools,
+    functionCalls,
+    initialState,
+  }: RunParallelTurnOptions): Promise<{
+    events: Event[];
+    storedState: Record<string, unknown>;
+  }> {
+    const appName = 'parallel-exec-app';
+    const userId = 'user-1';
+    const mockLlm = new RecordingResponsesLlm([
+      {
+        content: {
+          role: 'model',
+          parts: functionCalls.map((functionCall) => ({functionCall})),
+        },
+      },
+      {content: {role: 'model', parts: [{text: 'done'}]}},
+    ]);
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: mockLlm,
+      tools,
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({
+      appName,
+      userId,
+      state: initialState,
+    });
+    const runner = new Runner({
+      appName,
+      agent,
+      sessionService,
+    });
+
+    const events: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'run tools'}]},
+    })) {
+      events.push(event);
+    }
+
+    const storedSession = await sessionService.getSession({
+      appName,
+      userId,
+      sessionId: session.id,
+    });
+    return {
+      events,
+      storedState: storedSession?.state ?? {},
+    };
+  }
+
+  it('returns null when no function calls match the filter', async () => {
+    const agent = new LlmAgent({
+      name: 'filterAgent',
+      model: 'gemini-flash-latest',
+      tools: [testTool],
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-empty-filter',
+      agent,
+      session: createSession({
+        id: 'sess-empty-filter',
+        appName: 'parallel-exec-app',
+        userId: 'user-1',
+      }),
+      pluginManager: new PluginManager(),
+    });
+
+    const emptyResult = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [],
+      toolsDict: {testTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    const filteredOutResult = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [{id: 'fc-1', name: 'testTool', args: {}}],
+      toolsDict: {testTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      filters: new Set(['fc-other']),
+    });
+
+    expect(emptyResult).toBeNull();
+    expect(filteredOutResult).toBeNull();
+  });
+
+  it('starts multiple async tool calls concurrently in Runner.runAsync and merges responses in call order', async () => {
+    const executionLog: string[] = [];
+
+    const slowTool1 = new FunctionTool({
+      name: 'slowTool1',
+      description: 'first async tool finishing second',
+      parameters: z.object({}),
+      execute: async () => {
+        executionLog.push('start1');
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        executionLog.push('end1');
+        return {result: 'firstResult'};
+      },
+    });
+    const slowTool2 = new FunctionTool({
+      name: 'slowTool2',
+      description: 'second async tool finishing first',
+      parameters: z.object({}),
+      execute: async () => {
+        executionLog.push('start2');
+        await Promise.resolve();
+        executionLog.push('end2');
+        return {result: 'secondResult'};
+      },
+    });
+
+    const {events} = await runParallelTurn({
+      tools: [slowTool1, slowTool2],
+      functionCalls: [
+        {id: 'fc-1', name: 'slowTool1', args: {}},
+        {id: 'fc-2', name: 'slowTool2', args: {}},
+      ],
+    });
+
+    const lastStart = Math.max(
+      executionLog.indexOf('start1'),
+      executionLog.indexOf('start2'),
+    );
+    const firstEnd = Math.min(
+      executionLog.indexOf('end1'),
+      executionLog.indexOf('end2'),
+    );
+    expect(lastStart).toBeGreaterThanOrEqual(0);
+    expect(lastStart).toBeLessThan(firstEnd);
+    expect(executionLog).toEqual(['start1', 'start2', 'end2', 'end1']);
+
+    expect(events).toHaveLength(3);
+    const responses = getFunctionResponses(events[1]);
+    expect(responses).toEqual([
+      {id: 'fc-1', name: 'slowTool1', response: {result: 'firstResult'}},
+      {id: 'fc-2', name: 'slowTool2', response: {result: 'secondResult'}},
+    ]);
+  });
+
+  it('starts multiple async tool calls concurrently in handleFunctionCallsLive and merges responses in call order', async () => {
+    const executionLog: string[] = [];
+
+    const slowLiveTool1 = new FunctionTool({
+      name: 'slowLiveTool1',
+      description: 'first live async tool finishing second',
+      parameters: z.object({}),
+      execute: async () => {
+        executionLog.push('start1');
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+        executionLog.push('end1');
+        return {result: 'liveFirst'};
+      },
+    });
+    const slowLiveTool2 = new FunctionTool({
+      name: 'slowLiveTool2',
+      description: 'second live async tool finishing first',
+      parameters: z.object({}),
+      execute: async () => {
+        executionLog.push('start2');
+        await Promise.resolve();
+        executionLog.push('end2');
+        return {result: 'liveSecond'};
+      },
+    });
+
+    const agent = new LlmAgent({
+      name: 'liveParallelAgent',
+      model: 'gemini-flash-latest',
+      tools: [slowLiveTool1, slowLiveTool2],
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-live-parallel',
+      agent,
+      session: createSession({
+        id: 'sess-live-parallel',
+        appName: 'parallel-exec-app',
+        userId: 'user-1',
+      }),
+      liveRequestQueue: new LiveRequestQueue(),
+      pluginManager: new PluginManager(),
+    });
+    const functionCallEvent = createEvent({
+      invocationId: invocationContext.invocationId,
+      author: agent.name,
+      content: {
+        role: 'model',
+        parts: [
+          {functionCall: {id: 'fc-live-1', name: 'slowLiveTool1', args: {}}},
+          {functionCall: {id: 'fc-live-2', name: 'slowLiveTool2', args: {}}},
+        ],
+      },
+    });
+
+    const mergedEvent = await handleFunctionCallsLive({
+      invocationContext,
+      functionCallEvent,
+      toolsDict: {slowLiveTool1, slowLiveTool2},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    const lastStart = Math.max(
+      executionLog.indexOf('start1'),
+      executionLog.indexOf('start2'),
+    );
+    const firstEnd = Math.min(
+      executionLog.indexOf('end1'),
+      executionLog.indexOf('end2'),
+    );
+    expect(lastStart).toBeGreaterThanOrEqual(0);
+    expect(lastStart).toBeLessThan(firstEnd);
+    expect(executionLog).toEqual(['start1', 'start2', 'end2', 'end1']);
+
+    expect(mergedEvent).not.toBeNull();
+    expect(mergedEvent ? getFunctionResponses(mergedEvent) : []).toEqual([
+      {id: 'fc-live-1', name: 'slowLiveTool1', response: {result: 'liveFirst'}},
+      {
+        id: 'fc-live-2',
+        name: 'slowLiveTool2',
+        response: {result: 'liveSecond'},
+      },
+    ]);
+  });
+
+  it('merges state updates from parallel synchronous tools on toolContext.state', async () => {
+    const stateSnapshots: Array<[string, Record<string, unknown>]> = [];
+
+    const modifyState1 = new FunctionTool({
+      name: 'modifyState1',
+      description: 'increments counter and records first flag',
+      parameters: z.object({}),
+      execute: (_args, toolContext) => {
+        if (!toolContext) {
+          return {result: 'missingContext'};
+        }
+        stateSnapshots.push(['tool1Start', {...toolContext.state.toRecord()}]);
+        const current = toolContext.state.get<number>('counter') ?? 0;
+        toolContext.state.set('counter', current + 1);
+        toolContext.state.set('tool1Executed', true);
+        stateSnapshots.push(['tool1End', {...toolContext.state.toRecord()}]);
+        return {result: 'modified1'};
+      },
+    });
+    const modifyState2 = new FunctionTool({
+      name: 'modifyState2',
+      description: 'increments counter and records second flag',
+      parameters: z.object({}),
+      execute: (_args, toolContext) => {
+        if (!toolContext) {
+          return {result: 'missingContext'};
+        }
+        stateSnapshots.push(['tool2Start', {...toolContext.state.toRecord()}]);
+        const current = toolContext.state.get<number>('counter') ?? 0;
+        toolContext.state.set('counter', current + 1);
+        toolContext.state.set('tool2Executed', true);
+        stateSnapshots.push(['tool2End', {...toolContext.state.toRecord()}]);
+        return {result: 'modified2'};
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [modifyState1, modifyState2],
+      functionCalls: [
+        {id: 'fc-1', name: 'modifyState1', args: {}},
+        {id: 'fc-2', name: 'modifyState2', args: {}},
+      ],
+    });
+
+    expect(events[1]?.actions.stateDelta).toEqual({
+      counter: 2,
+      tool1Executed: true,
+      tool2Executed: true,
+    });
+    expect(storedState).toEqual({
+      counter: 2,
+      tool1Executed: true,
+      tool2Executed: true,
+    });
+    expect(stateSnapshots.map(([stage]) => stage)).toEqual([
+      'tool1Start',
+      'tool1End',
+      'tool2Start',
+      'tool2End',
+    ]);
+  });
+
+  it('blocks a sibling yielding async tool until a synchronous tool finishes', async () => {
+    const executionOrder: string[] = [];
+
+    const blockingSyncTool = new FunctionTool({
+      name: 'blockingSyncTool',
+      description: 'performs synchronous CPU work',
+      parameters: z.object({}),
+      execute: () => {
+        executionOrder.push('syncA');
+        let acc = 0;
+        for (let i = 0; i < 10_000; i++) {
+          acc += i;
+        }
+        executionOrder.push('syncB');
+        return {result: acc > 0 ? 'syncDone' : 'empty'};
+      },
+    });
+    const yieldingAsyncTool = new FunctionTool({
+      name: 'yieldingAsyncTool',
+      description: 'yields control across microtasks',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('asyncC');
+        await Promise.resolve();
+        executionOrder.push('asyncD');
+        return {result: 'asyncDone'};
+      },
+    });
+
+    await runParallelTurn({
+      tools: [blockingSyncTool, yieldingAsyncTool],
+      functionCalls: [
+        {id: 'fc-1', name: 'blockingSyncTool', args: {}},
+        {id: 'fc-2', name: 'yieldingAsyncTool', args: {}},
+      ],
+    });
+
+    expect(executionOrder).toEqual(['syncA', 'syncB', 'asyncC', 'asyncD']);
+  });
+
+  it('blocks a sibling yielding async tool until a non-yielding async tool finishes', async () => {
+    const executionOrder: string[] = [];
+
+    const nonYieldingAsyncTool = new FunctionTool({
+      name: 'nonYieldingAsyncTool',
+      description: 'async function with no await points',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('nonYieldA');
+        let acc = 0;
+        for (let i = 0; i < 10_000; i++) {
+          acc += i;
+        }
+        executionOrder.push('nonYieldB');
+        return {result: acc > 0 ? 'nonYieldDone' : 'empty'};
+      },
+    });
+    const yieldingAsyncTool = new FunctionTool({
+      name: 'yieldingAsyncTool',
+      description: 'async function that yields control',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('yieldC');
+        await Promise.resolve();
+        executionOrder.push('yieldD');
+        return {result: 'yieldDone'};
+      },
+    });
+
+    await runParallelTurn({
+      tools: [nonYieldingAsyncTool, yieldingAsyncTool],
+      functionCalls: [
+        {id: 'fc-1', name: 'nonYieldingAsyncTool', args: {}},
+        {id: 'fc-2', name: 'yieldingAsyncTool', args: {}},
+      ],
+    });
+
+    expect(executionOrder).toEqual([
+      'nonYieldA',
+      'nonYieldB',
+      'yieldC',
+      'yieldD',
+    ]);
+  });
+
+  it('interleaves two yielding async tools on the event loop', async () => {
+    const executionOrder: string[] = [];
+
+    const yieldingTool1 = new FunctionTool({
+      name: 'yieldingTool1',
+      description: 'first yielding async tool',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('func1A');
+        await Promise.resolve();
+        executionOrder.push('func1B');
+        return {result: 'func1Done'};
+      },
+    });
+    const yieldingTool2 = new FunctionTool({
+      name: 'yieldingTool2',
+      description: 'second yielding async tool',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('func2C');
+        await Promise.resolve();
+        executionOrder.push('func2D');
+        return {result: 'func2Done'};
+      },
+    });
+
+    await runParallelTurn({
+      tools: [yieldingTool1, yieldingTool2],
+      functionCalls: [
+        {id: 'fc-1', name: 'yieldingTool1', args: {}},
+        {id: 'fc-2', name: 'yieldingTool2', args: {}},
+      ],
+    });
+
+    expect(executionOrder).toEqual(['func1A', 'func2C', 'func1B', 'func2D']);
+  });
+
+  it('runs synchronous, non-yielding async, and yielding async tools in expected event-loop order', async () => {
+    const executionOrder: string[] = [];
+
+    const syncTool = new FunctionTool({
+      name: 'syncTool',
+      description: 'synchronous tool',
+      parameters: z.object({}),
+      execute: () => {
+        executionOrder.push('syncA');
+        executionOrder.push('syncB');
+        return {result: 'syncDone'};
+      },
+    });
+    const nonYieldingAsyncTool = new FunctionTool({
+      name: 'nonYieldingAsyncTool',
+      description: 'non-yielding async tool',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('nonYieldC');
+        executionOrder.push('nonYieldD');
+        return {result: 'nonYieldDone'};
+      },
+    });
+    const yieldingAsyncTool = new FunctionTool({
+      name: 'yieldingAsyncTool',
+      description: 'yielding async tool',
+      parameters: z.object({}),
+      execute: async () => {
+        executionOrder.push('yieldE');
+        await Promise.resolve();
+        executionOrder.push('yieldF');
+        return {result: 'yieldDone'};
+      },
+    });
+
+    await runParallelTurn({
+      tools: [syncTool, nonYieldingAsyncTool, yieldingAsyncTool],
+      functionCalls: [
+        {id: 'fc-1', name: 'syncTool', args: {}},
+        {id: 'fc-2', name: 'nonYieldingAsyncTool', args: {}},
+        {id: 'fc-3', name: 'yieldingAsyncTool', args: {}},
+      ],
+    });
+
+    expect(executionOrder).toEqual([
+      'syncA',
+      'syncB',
+      'nonYieldC',
+      'nonYieldD',
+      'yieldE',
+      'yieldF',
+    ]);
+  });
+
+  it('retains every item when parallel array appends on toolContext.state finish out of call order', async () => {
+    let markSecondWritten: (() => void) | undefined;
+    const secondWritten = new Promise<void>((resolve) => {
+      markSecondWritten = resolve;
+    });
+
+    const appendItem = new FunctionTool({
+      name: 'appendItem',
+      description: 'appends an item to state array',
+      parameters: z.object({item: z.string()}),
+      execute: async ({item}, toolContext) => {
+        if (item === 'a') {
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              secondWritten,
+              new Promise<void>((resolve) => {
+                fallbackTimer = setTimeout(resolve, 50);
+              }),
+            ]);
+          } finally {
+            clearTimeout(fallbackTimer);
+          }
+        }
+        const existing = toolContext?.state.get<string[]>('items') ?? [];
+        toolContext?.state.set('items', [...existing, item]);
+        markSecondWritten?.();
+        return null;
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [appendItem],
+      functionCalls: [
+        {id: 'fc-a', name: 'appendItem', args: {item: 'a'}},
+        {id: 'fc-b', name: 'appendItem', args: {item: 'b'}},
+      ],
+    });
+
+    expect(events[1]?.actions.stateDelta['items']).toEqual(['b', 'a']);
+    expect(storedState['items']).toEqual(['b', 'a']);
+  });
+
+  it('stores no duplicates when parallel array appends on toolContext.state finish in call order', async () => {
+    const appendItem = new FunctionTool({
+      name: 'appendItem',
+      description: 'appends an item to state array in order',
+      parameters: z.object({item: z.string()}),
+      execute: async ({item}, toolContext) => {
+        const existing = toolContext?.state.get<string[]>('items') ?? [];
+        toolContext?.state.set('items', [...existing, item]);
+        return null;
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [appendItem],
+      functionCalls: [
+        {id: 'fc-a', name: 'appendItem', args: {item: 'a'}},
+        {id: 'fc-b', name: 'appendItem', args: {item: 'b'}},
+      ],
+    });
+
+    expect(events[1]?.actions.stateDelta['items']).toEqual(['a', 'b']);
+    expect(storedState['items']).toEqual(['a', 'b']);
+  });
+
+  it('retains the latest nested array when parallel deep-cloned object writes finish out of call order', async () => {
+    interface DocState {
+      entities: Array<{name: string; labels: string[]}>;
+    }
+
+    let markSecondWritten: (() => void) | undefined;
+    const secondWritten = new Promise<void>((resolve) => {
+      markSecondWritten = resolve;
+    });
+
+    const addLabel = new FunctionTool({
+      name: 'addLabel',
+      description: 'adds a label to a deep-cloned document entity',
+      parameters: z.object({label: z.string()}),
+      execute: async ({label}, toolContext) => {
+        if (label === 'a') {
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              secondWritten,
+              new Promise<void>((resolve) => {
+                fallbackTimer = setTimeout(resolve, 50);
+              }),
+            ]);
+          } finally {
+            clearTimeout(fallbackTimer);
+          }
+        }
+        const currentDoc = toolContext?.state.get<DocState>('doc');
+        if (currentDoc) {
+          const clonedDoc = structuredClone(currentDoc);
+          clonedDoc.entities[0]?.labels.push(label);
+          toolContext?.state.set('doc', clonedDoc);
+        }
+        markSecondWritten?.();
+        return null;
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [addLabel],
+      functionCalls: [
+        {id: 'fc-a', name: 'addLabel', args: {label: 'a'}},
+        {id: 'fc-b', name: 'addLabel', args: {label: 'b'}},
+      ],
+      initialState: {
+        doc: {entities: [{name: 'e1', labels: []}]},
+      },
+    });
+
+    const expectedDoc: DocState = {
+      entities: [{name: 'e1', labels: ['b', 'a']}],
+    };
+    expect(events[1]?.actions.stateDelta['doc']).toEqual(expectedDoc);
+    expect(storedState['doc']).toEqual(expectedDoc);
+  });
+
+  it('retains separate keys written in parallel to the same plain-object state entry', async () => {
+    const saveDraft = new FunctionTool({
+      name: 'saveDraft',
+      description: 'writes a draft key into state',
+      parameters: z.object({draftId: z.string()}),
+      execute: async ({draftId}, toolContext) => {
+        toolContext?.state.set('drafts', {[draftId]: 'body'});
+        return null;
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [saveDraft],
+      functionCalls: [
+        {id: 'fc-a', name: 'saveDraft', args: {draftId: 'a'}},
+        {id: 'fc-b', name: 'saveDraft', args: {draftId: 'b'}},
+      ],
+    });
+
+    expect(events[1]?.actions.stateDelta['drafts']).toEqual({
+      a: 'body',
+      b: 'body',
+    });
+    expect(storedState['drafts']).toEqual({
+      a: 'body',
+      b: 'body',
+    });
+  });
+
+  it('keeps call-order precedence for direct writes to toolContext.actions.stateDelta that bypass toolContext.state', async () => {
+    const setItemsDirect = new FunctionTool({
+      name: 'setItemsDirect',
+      description: 'writes array directly to actions.stateDelta',
+      parameters: z.object({item: z.string()}),
+      execute: async ({item}, toolContext) => {
+        if (toolContext) {
+          toolContext.actions.stateDelta['items'] = [item];
+        }
+        return null;
+      },
+    });
+    const setDoneDirect = new FunctionTool({
+      name: 'setDoneDirect',
+      description: 'writes scalar directly to actions.stateDelta',
+      parameters: z.object({doneFlag: z.string()}),
+      execute: async ({doneFlag}, toolContext) => {
+        if (toolContext) {
+          toolContext.actions.stateDelta['done'] = doneFlag === 'yes';
+        }
+        return null;
+      },
+    });
+
+    const arrayRun = await runParallelTurn({
+      tools: [setItemsDirect],
+      functionCalls: [
+        {id: 'fc-a', name: 'setItemsDirect', args: {item: 'a'}},
+        {id: 'fc-b', name: 'setItemsDirect', args: {item: 'b'}},
+      ],
+      initialState: {items: ['old']},
+    });
+    expect(arrayRun.events[1]?.actions.stateDelta['items']).toEqual(['b']);
+    expect(arrayRun.storedState['items']).toEqual(['b']);
+
+    const scalarRun = await runParallelTurn({
+      tools: [setDoneDirect],
+      functionCalls: [
+        {id: 'fc-no', name: 'setDoneDirect', args: {doneFlag: 'no'}},
+        {id: 'fc-yes', name: 'setDoneDirect', args: {doneFlag: 'yes'}},
+      ],
+      initialState: {done: false},
+    });
+    expect(scalarRun.events[1]?.actions.stateDelta['done']).toBe(true);
+    expect(scalarRun.storedState['done']).toBe(true);
+  });
+
+  it('preserves a newly started streaming Task when stop_streaming awaits cancellation in parallel', async () => {
+    let releaseNewStream: (() => void) | undefined;
+    const monitorFeed = new FunctionTool({
+      name: 'monitorFeed',
+      description: 'streams feed updates until released',
+      parameters: z.object({feedId: z.string()}),
+      execute: async function* ({feedId}) {
+        yield `feed:${feedId}`;
+        await new Promise<void>((resolve) => {
+          releaseNewStream = resolve;
+        });
+      },
+    });
+    const stopStreaming = new FunctionTool({
+      name: 'stop_streaming',
+      description: 'stops an active streaming tool',
+      parameters: z.object({function_name: z.string()}),
+      execute: async () => ({}),
+    });
+
+    const previousTask = new Task<void>(async (abortSignal) => {
+      await new Promise<void>((resolve) => {
+        if (abortSignal.aborted) {
+          queueMicrotask(resolve);
+          return;
+        }
+        abortSignal.addEventListener('abort', () => queueMicrotask(resolve), {
+          once: true,
+        });
+      });
+    });
+
+    const agent = new LlmAgent({
+      name: 'liveStreamGuardAgent',
+      model: 'gemini-flash-latest',
+      tools: [monitorFeed, stopStreaming],
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-stop-restart',
+      agent,
+      session: createSession({
+        id: 'sess-stop-restart',
+        appName: 'parallel-exec-app',
+        userId: 'user-1',
+      }),
+      liveRequestQueue,
+      activeStreamingTools: {
+        monitorFeed: new ActiveStreamingTool({task: previousTask}),
+      },
+      pluginManager: new PluginManager(),
+    });
+
+    try {
+      const mergedEvent = await handleFunctionCallsLive({
+        invocationContext,
+        functionCallEvent: createEvent({
+          invocationId: invocationContext.invocationId,
+          author: agent.name,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-stop',
+                  name: 'stop_streaming',
+                  args: {function_name: 'monitorFeed'},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-restart',
+                  name: 'monitorFeed',
+                  args: {feedId: 'feed-2'},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          monitorFeed,
+          stop_streaming: stopStreaming,
+        },
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      const currentTask =
+        invocationContext.activeStreamingTools?.['monitorFeed']?.task;
+      expect(previousTask.done()).toBe(true);
+      expect(currentTask).toBeDefined();
+      expect(currentTask).not.toBe(previousTask);
+      expect(currentTask?.done()).toBe(false);
+      expect(mergedEvent ? getFunctionResponses(mergedEvent) : []).toEqual([
+        {
+          id: 'fc-stop',
+          name: 'stop_streaming',
+          response: {
+            status: 'Successfully stopped streaming function monitorFeed',
+          },
+        },
+        {
+          id: 'fc-restart',
+          name: 'monitorFeed',
+          response: {
+            status:
+              'The function is running asynchronously and the results are pending.',
+          },
+        },
+      ]);
+    } finally {
+      releaseNewStream?.();
+      invocationContext.activeStreamingTools?.['monitorFeed']?.task?.cancel();
+      await invocationContext.activeStreamingTools?.['monitorFeed']?.task
+        ?.promise;
+      liveRequestQueue.close();
+    }
+  });
+
+  it('retains the highest-stamped scalar value when parallel async tools update toolContext.state out of call order', async () => {
+    let markSecondWritten: (() => void) | undefined;
+    const secondWritten = new Promise<void>((resolve) => {
+      markSecondWritten = resolve;
+    });
+
+    const incrementCounter = new FunctionTool({
+      name: 'incrementCounter',
+      description: 'increments a shared scalar counter in state',
+      parameters: z.object({stepTag: z.string()}),
+      execute: async ({stepTag}, toolContext) => {
+        if (stepTag === 'slowFirst') {
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              secondWritten,
+              new Promise<void>((resolve) => {
+                fallbackTimer = setTimeout(resolve, 50);
+              }),
+            ]);
+          } finally {
+            clearTimeout(fallbackTimer);
+          }
+        }
+        const current = toolContext?.state.get<number>('counter') ?? 0;
+        toolContext?.state.set('counter', current + 1);
+        markSecondWritten?.();
+        return {stepTag};
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [incrementCounter],
+      functionCalls: [
+        {
+          id: 'fc-slow',
+          name: 'incrementCounter',
+          args: {stepTag: 'slowFirst'},
+        },
+        {
+          id: 'fc-fast',
+          name: 'incrementCounter',
+          args: {stepTag: 'fastSecond'},
+        },
+      ],
+      initialState: {counter: 0},
+    });
+
+    const mergedDelta = events[1]?.actions.stateDelta ?? {};
+    expect(mergedDelta['counter']).toBe(2);
+    expect(storedState['counter']).toBe(2);
+    expect(getDeltaWriteStamp(mergedDelta, 'counter')).toBeTypeOf('number');
+    expect(getDeltaWriteStamp(mergedDelta, 'unstampedKey')).toBeUndefined();
+
+    const session = createSession({
+      id: 'sess-stamp-check',
+      appName: 'parallel-exec-app',
+      userId: 'user-1',
+    });
+    expect(getStateWriteStamp(session.state, 'counter')).toBeUndefined();
+    const ctx = new InvocationContext({
+      invocationId: 'inv-stamp-check',
+      agent: new LlmAgent({
+        name: 'stampCheckAgent',
+        model: 'gemini-flash-latest',
+        tools: [incrementCounter],
+      }),
+      session,
+      pluginManager: new PluginManager(),
+    });
+    const toolCtx = new Context({invocationContext: ctx});
+    toolCtx.state.set('counter', 7);
+    expect(getStateWriteStamp(session.state, 'counter')).toBe(
+      getDeltaWriteStamp(toolCtx.actions.stateDelta, 'counter'),
+    );
+
+    const setStampedThenDirect = new FunctionTool({
+      name: 'setStampedThenDirect',
+      description: 'writes either via state or directly to stateDelta',
+      parameters: z.object({mode: z.enum(['stamped', 'direct'])}),
+      execute: async ({mode}, currentToolContext) => {
+        if (mode === 'stamped') {
+          currentToolContext?.state.set('counter', 10);
+        } else if (currentToolContext) {
+          currentToolContext.actions.stateDelta['counter'] = 99;
+        }
+        return {mode};
+      },
+    });
+
+    const mixedRun = await runParallelTurn({
+      tools: [setStampedThenDirect],
+      functionCalls: [
+        {
+          id: 'fc-stamped',
+          name: 'setStampedThenDirect',
+          args: {mode: 'stamped'},
+        },
+        {
+          id: 'fc-direct',
+          name: 'setStampedThenDirect',
+          args: {mode: 'direct'},
+        },
+      ],
+    });
+
+    const mixedDelta = mixedRun.events[1]?.actions.stateDelta ?? {};
+    expect(mixedDelta['counter']).toBe(99);
+    expect(mixedRun.storedState['counter']).toBe(99);
+    expect(getDeltaWriteStamp(mixedDelta, 'counter')).toBeUndefined();
+  });
+
+  it('restores the latest stamped state write when an intermediate unstamped stateDelta write is overwritten by a later stamped call', async () => {
+    let markOlderWritten: (() => void) | undefined;
+    const olderWritten = new Promise<void>((resolve) => {
+      markOlderWritten = resolve;
+    });
+    let invocationSession: Session | undefined;
+
+    const mixedThreeWayTool = new FunctionTool({
+      name: 'mixedThreeWayTool',
+      description:
+        'writes scalar, array, and plain-object keys across stamped and unstamped paths',
+      parameters: z.object({
+        callRole: z.enum(['latestStamped', 'unstampedMiddle', 'olderStamped']),
+      }),
+      execute: async ({callRole}, toolContext) => {
+        if (!toolContext) {
+          return {callRole};
+        }
+        invocationSession = toolContext.invocationContext.session;
+        if (callRole === 'latestStamped') {
+          let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              olderWritten,
+              new Promise<void>((resolve) => {
+                fallbackTimer = setTimeout(resolve, 50);
+              }),
+            ]);
+          } finally {
+            clearTimeout(fallbackTimer);
+          }
+          toolContext.state.set('score', 2);
+          const existingItems = toolContext.state.get<string[]>('items') ?? [];
+          toolContext.state.set('items', [...existingItems, 'a']);
+          const existingDoc = toolContext.state.get<{tags: string[]}>('doc');
+          toolContext.state.set('doc', {
+            tags: [...(existingDoc?.tags ?? []), 'a'],
+          });
+          toolContext.state.set('scalarOverPlain', 'latest');
+          toolContext.state.set('config', {shared: 'fromFirst', firstOnly: 1});
+          return {callRole};
+        }
+
+        if (callRole === 'unstampedMiddle') {
+          toolContext.actions.stateDelta['score'] = 50;
+          toolContext.actions.stateDelta['items'] = ['direct'];
+          toolContext.actions.stateDelta['doc'] = ['directDoc'];
+          toolContext.actions.stateDelta['scalarOverPlain'] = {direct: true};
+          toolContext.actions.stateDelta['config'] = {
+            shared: 'directOverride',
+          };
+          return {callRole};
+        }
+
+        toolContext.state.set('score', 1);
+        toolContext.state.set('items', ['c']);
+        toolContext.state.set('doc', {tags: ['c']});
+        toolContext.state.set('scalarOverPlain', 'older');
+        toolContext.state.set('config', {thirdOnly: 3});
+        markOlderWritten?.();
+        return {callRole};
+      },
+    });
+
+    const {events, storedState} = await runParallelTurn({
+      tools: [mixedThreeWayTool],
+      functionCalls: [
+        {
+          id: 'fc-1',
+          name: 'mixedThreeWayTool',
+          args: {callRole: 'latestStamped'},
+        },
+        {
+          id: 'fc-2',
+          name: 'mixedThreeWayTool',
+          args: {callRole: 'unstampedMiddle'},
+        },
+        {
+          id: 'fc-3',
+          name: 'mixedThreeWayTool',
+          args: {callRole: 'olderStamped'},
+        },
+      ],
+    });
+
+    const mergedDelta = events[1]?.actions.stateDelta ?? {};
+    const liveState = invocationSession?.state ?? {};
+
+    expect(mergedDelta['score']).toBe(2);
+    expect(liveState['score']).toBe(2);
+    expect(storedState['score']).toBe(2);
+    expect(getDeltaWriteStamp(mergedDelta, 'score')).toBe(
+      getStateWriteStamp(liveState, 'score'),
+    );
+
+    expect(mergedDelta['items']).toEqual(['c', 'a']);
+    expect(liveState['items']).toEqual(['c', 'a']);
+    expect(storedState['items']).toEqual(['c', 'a']);
+
+    expect(mergedDelta['doc']).toEqual({tags: ['c', 'a']});
+    expect(liveState['doc']).toEqual({tags: ['c', 'a']});
+    expect(storedState['doc']).toEqual({tags: ['c', 'a']});
+
+    expect(mergedDelta['scalarOverPlain']).toBe('latest');
+    expect(liveState['scalarOverPlain']).toBe('latest');
+    expect(storedState['scalarOverPlain']).toBe('latest');
+
+    const expectedConfig = {
+      shared: 'directOverride',
+      firstOnly: 1,
+      thirdOnly: 3,
+    };
+    expect(mergedDelta['config']).toEqual(expectedConfig);
+    expect(liveState['config']).toEqual(expectedConfig);
+    expect(storedState['config']).toEqual(expectedConfig);
+  });
+
+  it('ignores inherited Object.prototype keys in plain object maps during function call handling', async () => {
+    expect(
+      getLongRunningFunctionCalls(
+        [{id: 'fc-proto', name: 'toString', args: {}}],
+        {testTool},
+      ).size,
+    ).toBe(0);
+
+    let seenConfirmation: unknown = 'unset';
+    let seenResumeInputs: Record<string, unknown> | undefined;
+    const inspectContextTool = new FunctionTool({
+      name: 'inspectContextTool',
+      description: 'captures confirmation and resume inputs from toolContext',
+      parameters: z.object({}),
+      execute: (_args, toolContext) => {
+        seenConfirmation = toolContext?.toolConfirmation;
+        seenResumeInputs = toolContext?.resumeInputs;
+        return {ok: true};
+      },
+    });
+    const stopStreaming = new FunctionTool({
+      name: 'stop_streaming',
+      description: 'stops an active streaming tool',
+      parameters: z.object({function_name: z.string()}),
+      execute: async () => ({}),
+    });
+
+    const agent = new LlmAgent({
+      name: 'protoGuardAgent',
+      model: 'gemini-flash-latest',
+      tools: [inspectContextTool, stopStreaming],
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'inv-proto-guard',
+      agent,
+      session: createSession({
+        id: 'sess-proto-guard',
+        appName: 'parallel-exec-app',
+        userId: 'user-1',
+      }),
+      activeStreamingTools: {},
+      pluginManager: new PluginManager(),
+    });
+
+    const responseEvent = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [
+        {id: 'constructor', name: 'inspectContextTool', args: {}},
+      ],
+      toolsDict: {inspectContextTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+      toolConfirmationDict: {},
+      resumeInputsDict: {},
+    });
+
+    expect(responseEvent).not.toBeNull();
+    expect(seenConfirmation).toBeUndefined();
+    expect(seenResumeInputs).toEqual({});
+
+    const stopProtoEvent = await handleFunctionCallsLive({
+      invocationContext,
+      functionCallEvent: createEvent({
+        invocationId: invocationContext.invocationId,
+        author: agent.name,
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-stop-proto',
+                name: 'stop_streaming',
+                args: {function_name: 'constructor'},
+              },
+            },
+          ],
+        },
+      }),
+      toolsDict: {stop_streaming: stopStreaming},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    expect(stopProtoEvent ? getFunctionResponses(stopProtoEvent) : []).toEqual([
+      {
+        id: 'fc-stop-proto',
+        name: 'stop_streaming',
+        response: {
+          status: 'No active streaming function named constructor found',
+        },
+      },
+    ]);
+  });
+
+  it('awaits in-flight sibling tools before rejecting when a tool callback throws in a parallel batch', async () => {
+    // 1. Direct `handleFunctionCallsAsync` call: rejects with the first
+    //    callback error only after the in-flight sibling tool settles.
+    let markDirectSiblingInFlight: (() => void) | undefined;
+    const directSiblingInFlight = new Promise<void>((resolve) => {
+      markDirectSiblingInFlight = resolve;
+    });
+    let releaseDirectSibling: (() => void) | undefined;
+    const allowDirectSiblingToFinish = new Promise<void>((resolve) => {
+      releaseDirectSibling = resolve;
+    });
+    let directSiblingFinished = false;
+
+    const directSiblingTool = new FunctionTool({
+      name: 'directSiblingTool',
+      description: 'updates session state after awaiting an async step',
+      parameters: z.object({}),
+      execute: async (_args, toolContext) => {
+        markDirectSiblingInFlight?.();
+        await allowDirectSiblingToFinish;
+        toolContext?.state.set('directSiblingWrite', 'settledBeforeRejection');
+        directSiblingFinished = true;
+        return {result: 'siblingDone'};
+      },
+    });
+    const directFailingBeforeTool = new FunctionTool({
+      name: 'directFailingBeforeTool',
+      description: 'never executes because beforeToolCallback throws',
+      parameters: z.object({}),
+      execute: async () => ({result: 'unreachable'}),
+    });
+    const directFailingAfterTool = new FunctionTool({
+      name: 'directFailingAfterTool',
+      description: 'executes before afterToolCallback throws',
+      parameters: z.object({}),
+      execute: () => ({result: 'fastDone'}),
+    });
+
+    const directAgent = new LlmAgent({
+      name: 'directCallbackRejectionAgent',
+      model: 'gemini-flash-latest',
+      tools: [
+        directSiblingTool,
+        directFailingBeforeTool,
+        directFailingAfterTool,
+      ],
+    });
+    const directSession = createSession({
+      id: 'sess-direct-reject',
+      appName: 'parallel-exec-app',
+      userId: 'user-1',
+    });
+    const directContext = new InvocationContext({
+      invocationId: 'inv-direct-reject',
+      agent: directAgent,
+      session: directSession,
+      pluginManager: new PluginManager(),
+    });
+
+    let caughtError: unknown;
+    let stateAtRejection: Record<string, unknown> = {};
+    try {
+      await handleFunctionCallsAsync({
+        invocationContext: directContext,
+        functionCallEvent: createEvent({
+          invocationId: directContext.invocationId,
+          author: directAgent.name,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                functionCall: {
+                  id: 'fc-direct-1',
+                  name: 'directSiblingTool',
+                  args: {},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-direct-2',
+                  name: 'directFailingBeforeTool',
+                  args: {},
+                },
+              },
+              {
+                functionCall: {
+                  id: 'fc-direct-3',
+                  name: 'directFailingAfterTool',
+                  args: {},
+                },
+              },
+            ],
+          },
+        }),
+        toolsDict: {
+          directSiblingTool,
+          directFailingBeforeTool,
+          directFailingAfterTool,
+        },
+        beforeToolCallbacks: [
+          async ({tool}) => {
+            if (tool.name === 'directFailingBeforeTool') {
+              await directSiblingInFlight;
+              setTimeout(() => {
+                releaseDirectSibling?.();
+              }, 0);
+              throw new Error('Before-tool callback failed.');
+            }
+            return undefined;
+          },
+        ],
+        afterToolCallbacks: [
+          async ({tool}) => {
+            if (tool.name === 'directFailingAfterTool') {
+              await directSiblingInFlight;
+              throw new Error('After-tool callback failed.');
+            }
+            return undefined;
+          },
+        ],
+      });
+    } catch (e: unknown) {
+      caughtError = e;
+      stateAtRejection = {...directSession.state};
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect(caughtError instanceof Error ? caughtError.message : '').toBe(
+      'Before-tool callback failed.',
+    );
+    expect(directSiblingFinished).toBe(true);
+    expect(stateAtRejection).toEqual({
+      directSiblingWrite: 'settledBeforeRejection',
+    });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(directSession.state).toEqual(stateAtRejection);
+
+    // 2. Full `Runner.runAsync` lifecycle: `BaseToolset.close()` in `Runner`'s
+    //    `finally` runs only after the sibling async tool finishes.
+    class TrackingToolset extends BaseToolset {
+      closed = false;
+
+      constructor(private readonly resolveTools: () => BaseTool[]) {
+        super();
+      }
+
+      override async getTools(): Promise<BaseTool[]> {
+        return this.resolveTools();
+      }
+
+      override async close(): Promise<void> {
+        this.closed = true;
+      }
+    }
+
+    let markRunnerSiblingInFlight: (() => void) | undefined;
+    const runnerSiblingInFlight = new Promise<void>((resolve) => {
+      markRunnerSiblingInFlight = resolve;
+    });
+    let releaseRunnerSibling: (() => void) | undefined;
+    const allowRunnerSiblingToFinish = new Promise<void>((resolve) => {
+      releaseRunnerSibling = resolve;
+    });
+
+    let runnerSiblingFinished = false;
+    let toolsetClosedDuringSibling = false;
+    let runnerInvocationState: Record<string, unknown> | undefined;
+    const trackingToolset = new TrackingToolset(() => [
+      siblingAsyncTool,
+      failingBeforeTool,
+    ]);
+
+    const siblingAsyncTool = new FunctionTool({
+      name: 'siblingAsyncTool',
+      description: 'updates session state before runner tears down toolsets',
+      parameters: z.object({}),
+      execute: async (_args, toolContext) => {
+        runnerInvocationState = toolContext?.invocationContext.session.state;
+        markRunnerSiblingInFlight?.();
+        await allowRunnerSiblingToFinish;
+        toolsetClosedDuringSibling = trackingToolset.closed;
+        toolContext?.state.set('siblingWrite', 'settledBeforeClose');
+        runnerSiblingFinished = true;
+        return {result: 'siblingDone'};
+      },
+    });
+    const failingBeforeTool = new FunctionTool({
+      name: 'failingBeforeTool',
+      description: 'never executes because beforeToolCallback throws',
+      parameters: z.object({}),
+      execute: async () => ({result: 'unreachable'}),
+    });
+
+    const appName = 'parallel-exec-app';
+    const userId = 'user-1';
+    const mockLlm = new RecordingResponsesLlm([
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {functionCall: {id: 'fc-1', name: 'siblingAsyncTool', args: {}}},
+            {functionCall: {id: 'fc-2', name: 'failingBeforeTool', args: {}}},
+          ],
+        },
+      },
+    ]);
+    const agent = new LlmAgent({
+      name: 'callbackRejectionAgent',
+      model: mockLlm,
+      tools: [trackingToolset],
+      beforeToolCallback: async ({tool}) => {
+        if (tool.name === 'failingBeforeTool') {
+          await runnerSiblingInFlight;
+          setTimeout(() => {
+            releaseRunnerSibling?.();
+          }, 0);
+          throw new Error('Runner before-tool callback failed.');
+        }
+        return undefined;
+      },
+    });
+
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({appName, userId});
+    const runner = new Runner({appName, agent, sessionService});
+
+    const emittedEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'run parallel tools'}]},
+    })) {
+      emittedEvents.push(event);
+    }
+    const stateAfterRun = {...runnerInvocationState};
+
+    expect(emittedEvents.at(-1)?.errorMessage).toBe(
+      'Runner before-tool callback failed.',
+    );
+    expect(runnerSiblingFinished).toBe(true);
+    expect(toolsetClosedDuringSibling).toBe(false);
+    expect(trackingToolset.closed).toBe(true);
+    expect(stateAfterRun).toEqual({
+      siblingWrite: 'settledBeforeClose',
+    });
+
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(runnerInvocationState).toEqual(stateAfterRun);
+  });
+
+  describe('setModelResponse coordination', () => {
+    function buildInvocationContext(agentName = 'structuredAgent') {
+      const agent = new LlmAgent({name: agentName, model: 'gemini-2.5-flash'});
+      return new InvocationContext({
+        invocationId: 'inv-set-model-resp',
+        agent,
+        session: createSession({id: 'sess-smr', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      });
+    }
+
+    it('clears setModelResponse when afterToolCallback overrides the response without updating setModelResponse', async () => {
+      const setResponseTool = new SetModelResponseTool(
+        z.object({answer: z.string()}),
+      );
+      const toolsDict = {[SET_MODEL_RESPONSE_TOOL_NAME]: setResponseTool};
+
+      const overriddenEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-1',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'initial'},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [async () => ({error: 'overridden by callback'})],
+      });
+
+      expect(overriddenEvent).not.toBeNull();
+      expect(overriddenEvent?.actions.setModelResponse).toBeUndefined();
+
+      const updatedByCallbackEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-2',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'initial'},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [
+          async ({context}) => {
+            context.actions.setModelResponse = {answer: 'replacement'};
+            return {answer: 'replacement'};
+          },
+        ],
+      });
+
+      expect(updatedByCallbackEvent?.actions.setModelResponse).toEqual({
+        answer: 'replacement',
+      });
+    });
+
+    it('clears merged setModelResponse if any parallel set_model_response call fails while preserving parallel regular tools', async () => {
+      const setResponseTool = new SetModelResponseTool(
+        z.object({answer: z.string()}),
+      );
+      const lookupTool = new FunctionTool({
+        name: 'lookupTool',
+        description: 'Looks up auxiliary info',
+        execute: async () => ({found: true}),
+      });
+      const toolsDict = {
+        [SET_MODEL_RESPONSE_TOOL_NAME]: setResponseTool,
+        lookupTool,
+      };
+
+      const mixedValidEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-set-ok',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'done'},
+          },
+          {
+            id: 'fc-lookup',
+            name: 'lookupTool',
+            args: {},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+      expect(mixedValidEvent?.actions.setModelResponse).toEqual({
+        answer: 'done',
+      });
+
+      const partialFailureEvent = await handleFunctionCallList({
+        invocationContext: buildInvocationContext(),
+        functionCalls: [
+          {
+            id: 'fc-set-ok-1',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 'valid'},
+          },
+          {
+            id: 'fc-set-bad-2',
+            name: SET_MODEL_RESPONSE_TOOL_NAME,
+            args: {answer: 123},
+          },
+        ],
+        toolsDict,
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+      expect(partialFailureEvent?.actions.setModelResponse).toBeUndefined();
+    });
+  });
+});
+
+describe('sequential FunctionTool execution in Runner.runAsync', () => {
+  it('accumulates conversation history across three sequential FunctionTool calls in Runner.runAsync', async () => {
+    const capturedRequestContents: Content[][] = [];
+    const responses: LlmResponse[] = [
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-seq-1',
+                name: 'increaseByOne',
+                args: {x: 1},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-seq-2',
+                name: 'increaseByOne',
+                args: {x: 2},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionCall: {
+                id: 'fc-seq-3',
+                name: 'increaseByOne',
+                args: {x: 3},
+              },
+            },
+          ],
+        },
+      },
+      {
+        content: {
+          role: 'model',
+          parts: [{text: 'response-1'}],
+        },
+      },
+    ];
+
+    class SequentialCapturingLlm extends BaseLlm {
+      private callIndex = 0;
+
+      constructor() {
+        super({model: 'gemini-flash-latest'});
+      }
+
+      override async *generateContentAsync(
+        request: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void, void> {
+        capturedRequestContents.push(structuredClone(request.contents));
+        const next = responses[this.callIndex++];
+        if (next) {
+          yield next;
+        }
+      }
+
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('connect is not used in sequential tests');
+      }
+    }
+
+    let functionCalled = 0;
+    const increaseByOneTool = new FunctionTool({
+      name: 'increaseByOne',
+      description: 'Increments x by one.',
+      parameters: z.object({x: z.number()}),
+      execute: ({x}) => {
+        functionCalled += 1;
+        return {result: x + 1};
+      },
+    });
+
+    const appName = 'sequential-test-app';
+    const userId = 'user-1';
+    const agent = new LlmAgent({
+      name: 'rootAgent',
+      model: new SequentialCapturingLlm(),
+      tools: [increaseByOneTool],
+    });
+    const sessionService = new InMemorySessionService();
+    const session = await sessionService.createSession({appName, userId});
+    const runner = new Runner({appName, agent, sessionService});
+
+    const emittedEvents: Event[] = [];
+    for await (const event of runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text: 'test'}]},
+    })) {
+      emittedEvents.push(event);
+    }
+
+    expect(emittedEvents).toHaveLength(7);
+    expect(
+      emittedEvents.map((event) => ({
+        author: event.author,
+        parts: event.content?.parts,
+      })),
+    ).toEqual([
+      {
+        author: 'rootAgent',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-seq-1',
+              name: 'increaseByOne',
+              args: {x: 1},
+            },
+          },
+        ],
+      },
+      {
+        author: 'rootAgent',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-seq-1',
+              name: 'increaseByOne',
+              response: {result: 2},
+            },
+          },
+        ],
+      },
+      {
+        author: 'rootAgent',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-seq-2',
+              name: 'increaseByOne',
+              args: {x: 2},
+            },
+          },
+        ],
+      },
+      {
+        author: 'rootAgent',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-seq-2',
+              name: 'increaseByOne',
+              response: {result: 3},
+            },
+          },
+        ],
+      },
+      {
+        author: 'rootAgent',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-seq-3',
+              name: 'increaseByOne',
+              args: {x: 3},
+            },
+          },
+        ],
+      },
+      {
+        author: 'rootAgent',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-seq-3',
+              name: 'increaseByOne',
+              response: {result: 4},
+            },
+          },
+        ],
+      },
+      {
+        author: 'rootAgent',
+        parts: [{text: 'response-1'}],
+      },
+    ]);
+
+    expect(capturedRequestContents).toHaveLength(4);
+    expect(capturedRequestContents[0]).toHaveLength(1);
+    expect(capturedRequestContents[1]).toHaveLength(3);
+    expect(capturedRequestContents[2]).toHaveLength(5);
+    expect(capturedRequestContents[3]).toHaveLength(7);
+    expect(
+      capturedRequestContents[3].map((content) => ({
+        role: content.role,
+        parts: content.parts,
+      })),
+    ).toEqual([
+      {role: 'user', parts: [{text: 'test'}]},
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-seq-1',
+              name: 'increaseByOne',
+              args: {x: 1},
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-seq-1',
+              name: 'increaseByOne',
+              response: {result: 2},
+            },
+          },
+        ],
+      },
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-seq-2',
+              name: 'increaseByOne',
+              args: {x: 2},
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-seq-2',
+              name: 'increaseByOne',
+              response: {result: 3},
+            },
+          },
+        ],
+      },
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-seq-3',
+              name: 'increaseByOne',
+              args: {x: 3},
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'fc-seq-3',
+              name: 'increaseByOne',
+              response: {result: 4},
+            },
+          },
+        ],
+      },
+    ]);
+    expect(functionCalled).toBe(3);
   });
 });

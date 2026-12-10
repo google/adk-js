@@ -4,10 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
 import {Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {
+  dereferenceSchema,
   openApiSchemaToGeminiSchema,
+  resolveJsonPointer,
   toGeminiSchema,
 } from '../../src/utils/gemini_schema_util.js';
 
@@ -781,6 +784,929 @@ describe('toGeminiSchema', () => {
       anyOf: [{type: Type.OBJECT, properties: {}}, {type: Type.STRING}],
     });
   });
+
+  it('defines __proto__, constructor, and toString properties without mutating prototypes', () => {
+    const input: MCPToolSchema = JSON.parse(
+      '{"type": "object", "properties": {"__proto__": {"type": "object", "properties": {"polluted": {"type": "boolean"}}}, "constructor": {"type": "string"}, "toString": {"type": "number"}}}',
+    );
+
+    const schema = toGeminiSchema(input);
+    const properties = schema?.properties;
+    if (!properties) {
+      throw new Error('Expected converted schema to include properties');
+    }
+
+    expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+    expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(properties, '__proto__')).toEqual({
+      value: {
+        type: Type.OBJECT,
+        properties: {polluted: {type: Type.BOOLEAN}},
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    expect('polluted' in properties).toBe(false);
+    expect(Object.hasOwn(properties, 'constructor')).toBe(true);
+    expect(properties['constructor']).toEqual({type: Type.STRING});
+    expect(Object.hasOwn(properties, 'toString')).toBe(true);
+    expect(properties['toString']).toEqual({type: Type.NUMBER});
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+
+  it('ignores inherited enumerable keys on properties', () => {
+    const inheritedProto = {inheritedProp: {type: 'string'}};
+    const properties: Record<string, unknown> = Object.create(inheritedProto);
+    properties['ownProp'] = {type: 'number'};
+
+    const schema = toGeminiSchema({type: 'object', properties});
+    const convertedProperties = schema?.properties;
+    if (!convertedProperties) {
+      throw new Error('Expected converted schema to include properties');
+    }
+
+    expect(Object.keys(convertedProperties)).toEqual(['ownProp']);
+    expect(Object.hasOwn(convertedProperties, 'inheritedProp')).toBe(false);
+    expect(convertedProperties['ownProp']).toEqual({type: Type.NUMBER});
+  });
+
+  it('resolves nested $defs and $ref pointers while preserving sibling overrides', () => {
+    const input = {
+      $defs: {
+        DeviceEnum: {
+          enum: ['GLOBAL', 'desktop', 'mobile'],
+          title: 'DeviceEnum',
+          type: 'string',
+        },
+        DomainPayload: {
+          properties: {
+            adDomain: {
+              description: 'List of one or many domains.',
+              items: {type: 'string'},
+              title: 'Addomain',
+              type: 'array',
+            },
+            device: {
+              $ref: '#/$defs/DeviceEnum',
+              default: 'GLOBAL',
+              description:
+                'Filter by device. All devices are returned by default.',
+            },
+          },
+          required: ['adDomain'],
+          title: 'DomainPayload',
+          type: 'object',
+        },
+      },
+      properties: {payload: {$ref: '#/$defs/DomainPayload'}},
+      required: ['payload'],
+      title: 'queryDomainsArguments',
+      type: 'object' as const,
+    };
+    const schema = toGeminiSchema(input);
+
+    expect(schema?.type).toBe(Type.OBJECT);
+    const payload = schema?.properties?.['payload'];
+    expect(payload?.type).toBe(Type.OBJECT);
+    expect(payload?.properties?.['adDomain']?.type).toBe(Type.ARRAY);
+    expect(payload?.properties?.['adDomain']?.items?.type).toBe(Type.STRING);
+    expect(payload?.properties?.['device']?.type).toBe(Type.STRING);
+    expect(payload?.properties?.['device']?.enum).toEqual([
+      'GLOBAL',
+      'desktop',
+      'mobile',
+    ]);
+    expect(payload?.properties?.['device']?.description).toBe(
+      'Filter by device. All devices are returned by default.',
+    );
+    expect(payload?.required).toEqual(['adDomain']);
+  });
+
+  it('resolves Draft-07 definitions and gives $defs precedence over definitions', () => {
+    const draft07Schema = toGeminiSchema({
+      $schema: 'http://json-schema.org/draft-07/schema#',
+      definitions: {
+        DeviceEnum: {
+          enum: ['GLOBAL', 'desktop', 'mobile'],
+          type: 'string',
+        },
+        DomainPayload: {
+          properties: {
+            adDomain: {
+              items: {type: 'string'},
+              type: 'array',
+            },
+            device: {
+              $ref: '#/definitions/DeviceEnum',
+              default: 'GLOBAL',
+            },
+          },
+          required: ['adDomain'],
+          type: 'object',
+        },
+      },
+      properties: {payload: {$ref: '#/definitions/DomainPayload'}},
+      required: ['payload'],
+      type: 'object',
+    });
+
+    expect(draft07Schema?.type).toBe(Type.OBJECT);
+    expect(draft07Schema?.properties?.['payload']?.type).toBe(Type.OBJECT);
+    expect(
+      draft07Schema?.properties?.['payload']?.properties?.['device']?.enum,
+    ).toEqual(['GLOBAL', 'desktop', 'mobile']);
+
+    const precedenceSchema = toGeminiSchema({
+      type: 'object',
+      definitions: {SharedValue: {type: 'integer'}},
+      $defs: {SharedValue: {type: 'string'}},
+      properties: {
+        value: {$ref: '#/$defs/SharedValue'},
+      },
+    });
+    expect(precedenceSchema?.properties?.['value']?.type).toBe(Type.STRING);
+  });
+
+  it('resolves JSON Pointers, sibling overrides, array indices, root refs, and fallback definitions', () => {
+    const pointerSchema = toGeminiSchema({
+      type: 'object',
+      properties: {
+        a: {$ref: '#/properties/b', description: 'override description'},
+        b: {type: 'string', description: 'original description'},
+        choice: {$ref: '#/properties/unionProp/anyOf/0'},
+        unionProp: {anyOf: [{type: 'string'}, {type: 'integer'}]},
+      },
+    });
+    expect(pointerSchema?.properties?.['a']?.type).toBe(Type.STRING);
+    expect(pointerSchema?.properties?.['a']?.description).toBe(
+      'override description',
+    );
+    expect(pointerSchema?.properties?.['choice']?.type).toBe(Type.STRING);
+
+    const precedenceOverDefs = toGeminiSchema({
+      type: 'object',
+      $defs: {b: {type: 'integer'}},
+      properties: {
+        a: {$ref: '#/properties/b'},
+        b: {type: 'string'},
+      },
+    });
+    expect(precedenceOverDefs?.properties?.['a']?.type).toBe(Type.STRING);
+
+    const rootRefSchema = toGeminiSchema({
+      type: 'object',
+      properties: {
+        child: {$ref: '#'},
+      },
+    });
+    expect(rootRefSchema?.type).toBe(Type.OBJECT);
+    expect(
+      rootRefSchema?.properties?.['child']?.properties?.['child']?.description,
+    ).toContain('Circular ref to #');
+
+    const fallbackComponents = toGeminiSchema({
+      type: 'object',
+      $defs: {Bar: {type: 'string'}},
+      properties: {
+        fromDefinitions: {$ref: '#/definitions/Bar'},
+        fromComponents: {$ref: '#/components/schemas/Bar'},
+      },
+    });
+    expect(fallbackComponents?.properties?.['fromDefinitions']?.type).toBe(
+      Type.STRING,
+    );
+    expect(fallbackComponents?.properties?.['fromComponents']?.type).toBe(
+      Type.STRING,
+    );
+  });
+
+  it('breaks direct, multi-step, and pointer cycles while preserving reused non-circular refs', () => {
+    const directCycle = toGeminiSchema({
+      $defs: {
+        Node: {
+          type: 'object',
+          properties: {
+            name: {type: 'string'},
+            parent: {$ref: '#/$defs/Node'},
+          },
+        },
+      },
+      properties: {tree: {$ref: '#/$defs/Node'}},
+      type: 'object',
+    });
+    expect(directCycle?.properties?.['tree']?.properties?.['name']?.type).toBe(
+      Type.STRING,
+    );
+    expect(
+      directCycle?.properties?.['tree']?.properties?.['parent']?.type,
+    ).toBe(Type.OBJECT);
+    expect(
+      directCycle?.properties?.['tree']?.properties?.['parent']?.description,
+    ).toBe('Circular ref to Node');
+
+    const multiStepCycle = toGeminiSchema({
+      $defs: {
+        Value: {
+          anyOf: [{type: 'string'}, {$ref: '#/$defs/Struct'}],
+        },
+        Struct: {
+          type: 'object',
+          properties: {
+            fields: {
+              type: 'object',
+              properties: {
+                nestedValues: {
+                  type: 'array',
+                  items: {$ref: '#/$defs/Value'},
+                },
+              },
+            },
+          },
+        },
+      },
+      properties: {root: {$ref: '#/$defs/Value'}},
+      type: 'object',
+    });
+    const rootProp = multiStepCycle?.properties?.['root'];
+    expect(rootProp?.anyOf).toHaveLength(2);
+    expect(rootProp?.anyOf?.[0]?.type).toBe(Type.STRING);
+    expect(
+      rootProp?.anyOf?.[1]?.properties?.['fields']?.properties?.['nestedValues']
+        ?.items?.type,
+    ).toBe(Type.OBJECT);
+
+    const pointerCycle = toGeminiSchema({
+      type: 'object',
+      properties: {
+        a: {$ref: '#/properties/b'},
+        b: {$ref: '#/properties/a'},
+      },
+    });
+    expect(pointerCycle?.properties?.['a']?.description).toContain(
+      'Circular ref',
+    );
+
+    const reusedNonCircular = toGeminiSchema({
+      $defs: {
+        CommonType: {type: 'string'},
+        ObjectA: {
+          type: 'object',
+          properties: {propA: {$ref: '#/$defs/CommonType'}},
+        },
+        ObjectB: {
+          type: 'object',
+          properties: {propB: {$ref: '#/$defs/CommonType'}},
+        },
+      },
+      properties: {
+        a: {$ref: '#/$defs/ObjectA'},
+        b: {$ref: '#/$defs/ObjectB'},
+      },
+      type: 'object',
+    });
+    expect(
+      reusedNonCircular?.properties?.['a']?.properties?.['propA']?.type,
+    ).toBe(Type.STRING);
+    expect(
+      reusedNonCircular?.properties?.['b']?.properties?.['propB']?.type,
+    ).toBe(Type.STRING);
+  });
+
+  it('leaves non-object JSON Pointer targets and dangling refs unresolved without prototype leakage', () => {
+    const nonObjectTarget = dereferenceSchema({
+      type: 'object',
+      $defs: {type: {type: 'number'}},
+      properties: {
+        a: {$ref: '#/properties/b/type'},
+        b: {type: 'string'},
+        protoRef: {$ref: '#/__proto__'},
+        ctorRef: {$ref: '#/constructor'},
+      },
+    });
+    const properties = nonObjectTarget['properties'] as Record<string, unknown>;
+    expect(properties['a']).toEqual({$ref: '#/properties/b/type'});
+    expect(properties['protoRef']).toEqual({$ref: '#/__proto__'});
+    expect(properties['ctorRef']).toEqual({$ref: '#/constructor'});
+
+    const withOwnProtoDef = JSON.parse(
+      '{"type":"object","$defs":{"Node":{"type":"object","__proto__":{"polluted":true}}},"properties":{"node":{"$ref":"#/$defs/Node"}}}',
+    ) as Record<string, unknown>;
+    const dereferencedProto = dereferenceSchema(withOwnProtoDef);
+    const nodeProp = (
+      dereferencedProto['properties'] as Record<string, unknown>
+    )['node'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(nodeProp)).toBe(Object.prototype);
+    expect(Object.hasOwn(nodeProp, '__proto__')).toBe(true);
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+  });
+
+  it('rejects 25-level diamond $defs DAGs with InputValidationError across all entry points', () => {
+    const defs: Record<string, unknown> = {
+      L25: {type: 'string'},
+    };
+    for (let i = 24; i >= 0; i -= 1) {
+      defs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+    const diamondSchema = {
+      type: 'object' as const,
+      $defs: defs,
+      properties: {
+        root: {$ref: '#/$defs/L0'},
+      },
+    };
+
+    expect(() => dereferenceSchema(diamondSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(diamondSchema)).toThrow(InputValidationError);
+    expect(() => openApiSchemaToGeminiSchema(diamondSchema)).toThrow(
+      InputValidationError,
+    );
+  });
+
+  it('skips root $defs and definitions traversal while keeping nested properties.$defs and properties.definitions', () => {
+    const diamondDefs: Record<string, unknown> = {
+      Tag: {type: 'string'},
+      L25: {type: 'string'},
+    };
+    for (let i = 24; i >= 0; i -= 1) {
+      diamondDefs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+
+    const schemaWithUnreferencedDiamond = {
+      type: 'object' as const,
+      $defs: diamondDefs,
+      definitions: {
+        LegacyDiamond: {$ref: '#/$defs/L0'},
+      },
+      properties: {
+        $defs: {$ref: '#/$defs/Tag'},
+        definitions: {type: 'number'},
+        self: {$ref: '#'},
+      },
+    };
+
+    const dereferenced = dereferenceSchema(schemaWithUnreferencedDiamond);
+    expect(Object.hasOwn(dereferenced, '$defs')).toBe(false);
+    expect(Object.hasOwn(dereferenced, 'definitions')).toBe(false);
+    const properties = dereferenced['properties'] as Record<string, unknown>;
+    expect(properties['$defs']).toEqual({type: 'string'});
+    expect(properties['definitions']).toEqual({type: 'number'});
+    const selfProps = (properties['self'] as Record<string, unknown>)[
+      'properties'
+    ] as Record<string, unknown>;
+    expect(selfProps['$defs']).toEqual({type: 'string'});
+    expect((selfProps['self'] as Record<string, unknown>)['description']).toBe(
+      'Circular ref to #',
+    );
+  });
+
+  it('rejects deep $ref chains, deep nested schemas, and in-memory JS cycles while allowing moderate chains', () => {
+    const deepDefs: Record<string, unknown> = {
+      Node140: {type: 'string'},
+    };
+    for (let i = 139; i >= 0; i -= 1) {
+      deepDefs[`Node${i}`] = {$ref: `#/$defs/Node${i + 1}`};
+    }
+    const deepRefSchema = {
+      type: 'object' as const,
+      $defs: deepDefs,
+      properties: {value: {$ref: '#/$defs/Node0'}},
+    };
+
+    expect(() => dereferenceSchema(deepRefSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(deepRefSchema)).toThrow(InputValidationError);
+    expect(() => openApiSchemaToGeminiSchema(deepRefSchema)).toThrow(
+      InputValidationError,
+    );
+
+    let deepItemsSchema: Record<string, unknown> = {type: 'string'};
+    for (let i = 0; i < 140; i += 1) {
+      deepItemsSchema = {type: 'array', items: deepItemsSchema};
+    }
+    expect(() => dereferenceSchema(deepItemsSchema)).toThrow(
+      InputValidationError,
+    );
+
+    const cyclicObject: Record<string, unknown> = {type: 'object'};
+    cyclicObject['properties'] = {self: cyclicObject};
+    expect(() => dereferenceSchema(cyclicObject)).toThrow(InputValidationError);
+
+    const validDefs: Record<string, unknown> = {
+      Leaf20: {type: 'string'},
+    };
+    for (let i = 19; i >= 0; i -= 1) {
+      validDefs[`Leaf${i}`] = {$ref: `#/$defs/Leaf${i + 1}`};
+    }
+    const validChainResult = toGeminiSchema({
+      type: 'object' as const,
+      $defs: validDefs,
+      properties: {value: {$ref: '#/$defs/Leaf0'}},
+    });
+    expect(validChainResult?.properties?.['value']?.type).toBe(Type.STRING);
+  });
+
+  it('restricts defs fallback to local fragment refs so external URIs do not match local $defs', () => {
+    const dereferenced = dereferenceSchema({
+      type: 'object',
+      $defs: {
+        User: {
+          type: 'object',
+          properties: {id: {type: 'string'}},
+        },
+      },
+      properties: {
+        externalUrl: {$ref: 'https://example.com/User'},
+        externalFragment: {$ref: 'schemas.json#/$defs/User'},
+        bareRef: {$ref: 'User'},
+        localComponent: {$ref: '#/components/schemas/User'},
+      },
+    });
+    const properties = dereferenced['properties'] as Record<string, unknown>;
+    expect(properties['externalUrl']).toEqual({
+      $ref: 'https://example.com/User',
+    });
+    expect(properties['externalFragment']).toEqual({
+      $ref: 'schemas.json#/$defs/User',
+    });
+    expect(properties['bareRef']).toEqual({$ref: 'User'});
+    expect(properties['localComponent']).toEqual({
+      type: 'object',
+      properties: {id: {type: 'string'}},
+    });
+  });
+
+  it('rejects diamond and fan-out $ref expansions carrying large enums or data payloads', () => {
+    const largeEnum = Array.from({length: 500}, (_, index) => `item-${index}`);
+    const diamondDefs: Record<string, unknown> = {
+      L10: {type: 'string', enum: largeEnum},
+    };
+    for (let i = 9; i >= 0; i -= 1) {
+      diamondDefs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+    const diamondEnumSchema = {
+      type: 'object' as const,
+      $defs: diamondDefs,
+      properties: {root: {$ref: '#/$defs/L0'}},
+    };
+
+    expect(() => dereferenceSchema(diamondEnumSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(diamondEnumSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => openApiSchemaToGeminiSchema(diamondEnumSchema)).toThrow(
+      InputValidationError,
+    );
+
+    const fanOutProperties: Record<string, unknown> = {};
+    for (let i = 0; i < 2_000; i += 1) {
+      fanOutProperties[`field${i}`] = {$ref: '#/$defs/LargeEnum'};
+    }
+    const fanOutEnumSchema = {
+      type: 'object' as const,
+      $defs: {
+        LargeEnum: {type: 'string', enum: largeEnum},
+      },
+      properties: fanOutProperties,
+    };
+
+    expect(() => dereferenceSchema(fanOutEnumSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(fanOutEnumSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => openApiSchemaToGeminiSchema(fanOutEnumSchema)).toThrow(
+      InputValidationError,
+    );
+
+    const cyclicDefault: Record<string, unknown> = {};
+    cyclicDefault['self'] = cyclicDefault;
+    expect(() =>
+      dereferenceSchema({
+        type: 'object',
+        $defs: {
+          WithCyclicDefault: {
+            type: 'object',
+            default: cyclicDefault,
+          },
+        },
+        properties: {item: {$ref: '#/$defs/WithCyclicDefault'}},
+      }),
+    ).toThrow(InputValidationError);
+
+    const rootCyclicDefaultResult = dereferenceSchema({
+      type: 'object',
+      default: cyclicDefault,
+      properties: {name: {type: 'string'}},
+    });
+    expect(rootCyclicDefaultResult['default']).toBe(cyclicDefault);
+  });
+
+  it('rejects wide primitive-key $defs expanded via fan-out refs or diamond DAGs', () => {
+    const wideLeaf: Record<string, unknown> = {type: 'object'};
+    for (let i = 0; i < 2_000; i += 1) {
+      wideLeaf[`k${i}`] = i;
+    }
+    const wideFanOutProperties: Record<string, unknown> = {};
+    for (let i = 0; i < 10; i += 1) {
+      wideFanOutProperties[`f${i}`] = {$ref: '#/$defs/Big'};
+    }
+    const wideFanOutSchema = {
+      type: 'object' as const,
+      $defs: {Big: wideLeaf},
+      properties: wideFanOutProperties,
+    };
+
+    expect(() => dereferenceSchema(wideFanOutSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(wideFanOutSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => openApiSchemaToGeminiSchema(wideFanOutSchema)).toThrow(
+      InputValidationError,
+    );
+
+    const diamondLeaf: Record<string, unknown> = {type: 'object'};
+    for (let i = 0; i < 50; i += 1) {
+      diamondLeaf[`k${i}`] = i;
+    }
+    const wideDiamondDefs: Record<string, unknown> = {L10: diamondLeaf};
+    for (let i = 9; i >= 0; i -= 1) {
+      wideDiamondDefs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+    const wideDiamondSchema = {
+      type: 'object' as const,
+      $defs: wideDiamondDefs,
+      properties: {root: {$ref: '#/$defs/L0'}},
+    };
+
+    expect(() => dereferenceSchema(wideDiamondSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(wideDiamondSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => openApiSchemaToGeminiSchema(wideDiamondSchema)).toThrow(
+      InputValidationError,
+    );
+
+    const chainDefs: Record<string, unknown> = {
+      End: {type: 'string'},
+    };
+    for (let i = 99; i >= 0; i -= 1) {
+      chainDefs[`Step${i}`] = {
+        $ref: i === 99 ? '#/$defs/End' : `#/$defs/Step${i + 1}`,
+      };
+    }
+    const chainFanOutProperties: Record<string, unknown> = {};
+    for (let i = 0; i < 150; i += 1) {
+      chainFanOutProperties[`f${i}`] = {$ref: '#/$defs/Step0'};
+    }
+    expect(() =>
+      dereferenceSchema({
+        type: 'object',
+        $defs: chainDefs,
+        properties: chainFanOutProperties,
+      }),
+    ).toThrow(InputValidationError);
+  });
+
+  it('rejects wide $ref chains into cycles while allowing small cyclic chains', () => {
+    const wideCycleDefs: Record<string, unknown> = {};
+    const step0: Record<string, unknown> = {$ref: '#/$defs/Step1'};
+    for (let i = 0; i < 4_900; i += 1) {
+      step0[`k${i}`] = i;
+    }
+    wideCycleDefs['Step0'] = step0;
+    for (let i = 1; i < 120; i += 1) {
+      wideCycleDefs[`Step${i}`] = {
+        $ref: i === 119 ? '#/$defs/Step0' : `#/$defs/Step${i + 1}`,
+      };
+    }
+    const wideChainCycleSchema = {
+      type: 'object' as const,
+      $defs: wideCycleDefs,
+      properties: {root: {$ref: '#/$defs/Step0'}},
+    };
+
+    const startWide = performance.now();
+    expect(() => dereferenceSchema(wideChainCycleSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(wideChainCycleSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => openApiSchemaToGeminiSchema(wideChainCycleSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(performance.now() - startWide).toBeLessThan(1_000);
+
+    const fanOutWideProperties: Record<string, unknown> = {};
+    for (let i = 0; i < 40; i += 1) {
+      fanOutWideProperties[`p${i}`] = {$ref: '#/$defs/Step0'};
+    }
+    const fanOutWideChainCycleSchema = {
+      type: 'object' as const,
+      $defs: wideCycleDefs,
+      properties: fanOutWideProperties,
+    };
+    const startFanOut = performance.now();
+    expect(() => dereferenceSchema(fanOutWideChainCycleSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(fanOutWideChainCycleSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() =>
+      openApiSchemaToGeminiSchema(fanOutWideChainCycleSchema),
+    ).toThrow(InputValidationError);
+    expect(performance.now() - startFanOut).toBeLessThan(1_000);
+
+    const callerWideRef: Record<string, unknown> = {$ref: '#/$defs/Hop0'};
+    for (let i = 0; i < 4_900; i += 1) {
+      callerWideRef[`k${i}`] = i;
+    }
+    const bareCycleDefs: Record<string, unknown> = {};
+    for (let i = 0; i < 120; i += 1) {
+      bareCycleDefs[`Hop${i}`] = {
+        $ref: i === 119 ? '#/$defs/Hop0' : `#/$defs/Hop${i + 1}`,
+      };
+    }
+    expect(() =>
+      dereferenceSchema({
+        type: 'object',
+        $defs: bareCycleDefs,
+        properties: {root: callerWideRef},
+      }),
+    ).toThrow(InputValidationError);
+
+    const overlappingDefs: Record<string, unknown> = {};
+    for (let step = 0; step < 3; step += 1) {
+      const def: Record<string, unknown> = {
+        $ref: step === 2 ? '#/$defs/Overlap0' : `#/$defs/Overlap${step + 1}`,
+      };
+      for (let i = 0; i < 2_500; i += 1) {
+        def[`k${i}`] = step;
+      }
+      overlappingDefs[`Overlap${step}`] = def;
+    }
+    expect(() =>
+      dereferenceSchema({
+        type: 'object',
+        $defs: overlappingDefs,
+        properties: {root: {$ref: '#/$defs/Overlap0'}},
+      }),
+    ).toThrow(InputValidationError);
+
+    const smallCycleResult = dereferenceSchema({
+      type: 'object',
+      $defs: {
+        Small0: {$ref: '#/$defs/Small1', description: 'step 0'},
+        Small1: {$ref: '#/$defs/Small0', title: 'step 1'},
+      },
+      properties: {root: {$ref: '#/$defs/Small0'}},
+    });
+    expect(
+      (smallCycleResult['properties'] as Record<string, unknown>)['root'],
+    ).toEqual({
+      type: 'object',
+      description: 'Circular ref to Small0',
+    });
+  });
+
+  it('converts large literal enums, many properties, and dangling refs without hitting expansion bounds', () => {
+    const hugeEnum = Array.from({length: 10_005}, (_, index) => `c-${index}`);
+    const largeEnumSchema = {
+      type: 'object' as const,
+      properties: {
+        lang: {type: 'string', enum: hugeEnum},
+      },
+    };
+
+    const dereferencedLargeEnum = dereferenceSchema(largeEnumSchema);
+    expect(
+      (
+        (dereferencedLargeEnum['properties'] as Record<string, unknown>)[
+          'lang'
+        ] as Record<string, unknown>
+      )['enum'],
+    ).toHaveLength(10_005);
+
+    const convertedMcpLargeEnum = toGeminiSchema(largeEnumSchema);
+    expect(convertedMcpLargeEnum?.properties?.['lang']?.type).toBe(Type.STRING);
+    expect(convertedMcpLargeEnum?.properties?.['lang']?.enum).toHaveLength(
+      10_005,
+    );
+
+    const convertedOpenApiLargeEnum =
+      openApiSchemaToGeminiSchema(largeEnumSchema);
+    expect(convertedOpenApiLargeEnum?.properties?.['lang']?.type).toBe(
+      Type.STRING,
+    );
+    expect(convertedOpenApiLargeEnum?.properties?.['lang']?.enum).toHaveLength(
+      10_005,
+    );
+
+    const manySmallEnumsProps: Record<string, unknown> = {};
+    for (let i = 0; i < 2_500; i += 1) {
+      manySmallEnumsProps[`field${i}`] = {
+        type: 'string',
+        enum: ['a', 'b', 'c', 'd', 'e'],
+      };
+    }
+    const manySmallEnumsResult = toGeminiSchema({
+      type: 'object',
+      properties: manySmallEnumsProps,
+    });
+    expect(manySmallEnumsResult?.properties?.['field2499']?.enum).toHaveLength(
+      5,
+    );
+
+    const danglingWithHugeEnum = dereferenceSchema({
+      type: 'object',
+      properties: {
+        externalWithHugeEnum: {
+          $ref: 'https://example.com/external',
+          enum: Array.from({length: 12_000}, (_, index) => `v-${index}`),
+        },
+      },
+    });
+    const externalProp = (
+      danglingWithHugeEnum['properties'] as Record<string, unknown>
+    )['externalWithHugeEnum'] as Record<string, unknown>;
+    expect(externalProp['$ref']).toBe('https://example.com/external');
+    expect(externalProp['enum']).toHaveLength(12_000);
+  });
+
+  it('allows large flat schemas with many primitive leaf keywords without exhausting the node budget', () => {
+    const properties: Record<string, unknown> = {};
+    for (let i = 0; i < 3_000; i += 1) {
+      properties[`field${i}`] = {
+        type: 'string',
+        description: `Field ${i} description`,
+        format: 'date-time',
+        minLength: 1,
+        maxLength: 64,
+        nullable: true,
+      };
+    }
+    const flatSchema = {
+      type: 'object' as const,
+      properties,
+    };
+
+    const convertedOpenApi = openApiSchemaToGeminiSchema(flatSchema);
+    expect(convertedOpenApi?.type).toBe(Type.OBJECT);
+    expect(convertedOpenApi?.properties?.['field2999']).toEqual({
+      type: Type.STRING,
+      description: 'Field 2999 description',
+      format: 'date-time',
+      minLength: '1',
+      maxLength: '64',
+      nullable: true,
+    });
+
+    const convertedMcp = toGeminiSchema(flatSchema);
+    expect(convertedMcp?.type).toBe(Type.OBJECT);
+    expect(convertedMcp?.properties?.['field0']?.type).toBe(Type.STRING);
+  });
+
+  it('bounds long unresolvable and deep-path JSON Pointers across diamond $defs DAGs', () => {
+    const longUnresolvableRef = `#/${'x/'.repeat(50_000)}zz`;
+    const tenLevelDefs: Record<string, unknown> = {
+      D: {$ref: longUnresolvableRef},
+      L10: {$ref: '#/$defs/D'},
+    };
+    for (let i = 9; i >= 0; i -= 1) {
+      tenLevelDefs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+    const tenLevelSchema = {
+      type: 'object' as const,
+      $defs: tenLevelDefs,
+      properties: {root: {$ref: '#/$defs/L0'}},
+    };
+
+    const startTenLevel = performance.now();
+    const mcpResult = toGeminiSchema(tenLevelSchema);
+    const openApiResult = openApiSchemaToGeminiSchema(tenLevelSchema);
+    const elapsedTenLevelMs = performance.now() - startTenLevel;
+
+    expect(mcpResult?.type).toBe(Type.OBJECT);
+    expect(openApiResult?.type).toBe(Type.OBJECT);
+    expect(elapsedTenLevelMs).toBeLessThan(1_000);
+
+    const elevenLevelDefs: Record<string, unknown> = {
+      D: {$ref: longUnresolvableRef},
+      L11: {$ref: '#/$defs/D'},
+    };
+    for (let i = 10; i >= 0; i -= 1) {
+      elevenLevelDefs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+    const elevenLevelSchema = {
+      type: 'object' as const,
+      $defs: elevenLevelDefs,
+      properties: {root: {$ref: '#/$defs/L0'}},
+    };
+
+    const startElevenLevel = performance.now();
+    expect(() => dereferenceSchema(elevenLevelSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => toGeminiSchema(elevenLevelSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(() => openApiSchemaToGeminiSchema(elevenLevelSchema)).toThrow(
+      InputValidationError,
+    );
+    expect(performance.now() - startElevenLevel).toBeLessThan(1_000);
+
+    const cyclicTarget: Record<string, unknown> = {};
+    cyclicTarget['a'] = cyclicTarget;
+    const memoizedDefs: Record<string, unknown> = {
+      cycleHolder: {a: cyclicTarget},
+      D: {$ref: `#/$defs/cycleHolder/${'a/'.repeat(50_000)}zz`},
+      Encoded: {$ref: `#/${'%20'.repeat(50_000)}`},
+      L9: {anyOf: [{$ref: '#/$defs/D'}, {$ref: '#/$defs/Encoded'}]},
+    };
+    for (let i = 8; i >= 0; i -= 1) {
+      memoizedDefs[`L${i}`] = {
+        anyOf: [{$ref: `#/$defs/L${i + 1}`}, {$ref: `#/$defs/L${i + 1}`}],
+      };
+    }
+    const memoizedSchema = {
+      type: 'object' as const,
+      $defs: memoizedDefs,
+      properties: {root: {$ref: '#/$defs/L0'}},
+    };
+
+    const startMemoized = performance.now();
+    const memoizedResult = toGeminiSchema(memoizedSchema);
+    const elapsedMemoizedMs = performance.now() - startMemoized;
+    expect(memoizedResult?.type).toBe(Type.OBJECT);
+    expect(elapsedMemoizedMs).toBeLessThan(1_000);
+  });
+});
+
+describe('resolveJsonPointer', () => {
+  it('resolves root pointers, escaped keys, and percent-encoded segments', () => {
+    const root = {type: 'object', properties: {a: {type: 'string'}}};
+    expect(resolveJsonPointer('#', root)).toEqual(root);
+
+    const escapedRoot = {'a/b': {'c~d': {type: 'string'}}};
+    expect(resolveJsonPointer('#/a~1b/c~0d', escapedRoot)).toEqual({
+      type: 'string',
+    });
+
+    const encodedRoot = {'a b': {'c%d': {'e/f': {type: 'string'}}}};
+    expect(resolveJsonPointer('#/a%20b/c%25d/e%2Ff', encodedRoot)).toEqual({
+      type: 'string',
+    });
+    expect(resolveJsonPointer('#/%ZZ', encodedRoot)).toBeUndefined();
+  });
+
+  it('resolves valid array indices and rejects malformed, out-of-bounds, non-object, and prototype pointers', () => {
+    const arrayRoot = {items: [{name: 'first'}, {name: 'second'}]};
+    expect(resolveJsonPointer('#/items/0', arrayRoot)).toEqual({name: 'first'});
+    expect(resolveJsonPointer('#/items/1', arrayRoot)).toEqual({
+      name: 'second',
+    });
+    expect(resolveJsonPointer('#/items/01', arrayRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/items/-1', arrayRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/items/abc', arrayRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/items/2', arrayRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/items/²', arrayRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/items/١', arrayRoot)).toBeUndefined();
+
+    const objectRoot = {type: 'object', properties: {a: {type: 'string'}}};
+    expect(resolveJsonPointer('invalid', objectRoot)).toBeUndefined();
+    expect(resolveJsonPointer('', objectRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/nonexistent', objectRoot)).toBeUndefined();
+    expect(
+      resolveJsonPointer('#/properties/a/type', objectRoot),
+    ).toBeUndefined();
+    expect(resolveJsonPointer('#/__proto__', objectRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/constructor', objectRoot)).toBeUndefined();
+    expect(resolveJsonPointer('#/toString', objectRoot)).toBeUndefined();
+  });
 });
 
 describe('toGeminiSchema constraint preservation', () => {
@@ -1115,10 +2041,123 @@ describe('openApiSchemaToGeminiSchema', () => {
       },
     });
 
-    expect(schema?.minProperties).toBe(1);
-    expect(schema?.maxProperties).toBe(10);
-    expect(schema?.properties?.['firstName']?.minLength).toBe(1);
-    expect(schema?.properties?.['firstName']?.maxLength).toBe(50);
+    expect(schema?.minProperties).toBe('1');
+    expect(schema?.maxProperties).toBe('10');
+    expect(schema?.properties?.['firstName']?.minLength).toBe('1');
+    expect(schema?.properties?.['firstName']?.maxLength).toBe('50');
+  });
+
+  it('stringifies count/length constraints while keeping minimum and maximum numeric', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      minProperties: 1,
+      maxProperties: 5,
+      properties: {
+        tags: {
+          type: 'array',
+          minItems: 2,
+          maxItems: 8,
+          items: {type: 'string', minLength: 3, maxLength: 20},
+        },
+        score: {
+          type: 'number',
+          minimum: 0,
+          maximum: 100,
+        },
+        snake_case_arr: {
+          type: 'array',
+          min_items: 1,
+          max_items: '4',
+          items: {type: 'string'},
+        },
+      },
+    });
+
+    expect(schema?.minProperties).toBe('1');
+    expect(schema?.maxProperties).toBe('5');
+    expect(schema?.properties?.['tags']?.minItems).toBe('2');
+    expect(schema?.properties?.['tags']?.maxItems).toBe('8');
+    expect(schema?.properties?.['tags']?.items?.minLength).toBe('3');
+    expect(schema?.properties?.['tags']?.items?.maxLength).toBe('20');
+    expect(schema?.properties?.['score']?.minimum).toBe(0);
+    expect(schema?.properties?.['score']?.maximum).toBe(100);
+    expect(schema?.properties?.['snake_case_arr']?.minItems).toBe('1');
+    expect(schema?.properties?.['snake_case_arr']?.maxItems).toBe('4');
+  });
+
+  it('does not stringify non-finite numbers in stringified constraint fields', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'array',
+      minItems: Infinity,
+      maxItems: Number.NaN,
+      items: {type: 'string'},
+    });
+
+    expect(typeof schema?.minItems).not.toBe('string');
+    expect(typeof schema?.maxItems).not.toBe('string');
+  });
+
+  it('marks enum nullable when null is present and omits enum when only nullish entries exist', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        status: {
+          type: 'string',
+          enum: ['ACTIVE', 'PAUSED', null],
+        },
+        mixed: {
+          type: 'string',
+          enum: ['a', null, 42, undefined, true],
+        },
+        allNull: {
+          type: 'string',
+          enum: [null],
+        },
+        allNullish: {
+          type: 'string',
+          enum: [null, undefined],
+        },
+      },
+    });
+
+    expect(schema?.properties?.['status']).toEqual({
+      type: Type.STRING,
+      enum: ['ACTIVE', 'PAUSED'],
+      nullable: true,
+    });
+    expect(schema?.properties?.['mixed']).toEqual({
+      type: Type.STRING,
+      enum: ['a', '42', 'true'],
+      nullable: true,
+    });
+    expect(schema?.properties?.['allNull']).toEqual({
+      type: Type.STRING,
+      nullable: true,
+    });
+    expect(schema?.properties?.['allNullish']).toEqual({
+      type: Type.STRING,
+      nullable: true,
+    });
+  });
+
+  it('converts items: true to object items and items: false to maxItems: "0"', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        allowAny: {type: 'array', items: true},
+        allowNone: {type: 'array', items: false},
+      },
+    });
+
+    expect(schema?.properties?.['allowAny']).toEqual({
+      type: Type.ARRAY,
+      items: {type: Type.OBJECT},
+    });
+    expect(schema?.properties?.['allowNone']).toEqual({
+      type: Type.ARRAY,
+      maxItems: '0',
+    });
+    expect(schema?.properties?.['allowNone']).not.toHaveProperty('items');
   });
 
   it('drops format on untyped schemas and keeps it on nullable type arrays', () => {
@@ -1290,9 +2329,154 @@ describe('openApiSchemaToGeminiSchema', () => {
     expect(schema).toEqual({type: Type.OBJECT, nullable: true});
   });
 
+  it('omits null-valued properties on top-level and nested object schemas', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: null,
+    });
+
+    expect(schema).toEqual({type: Type.OBJECT});
+    expect(schema?.properties).toBeUndefined();
+    expect(schema !== undefined && 'properties' in schema).toBe(false);
+
+    const nestedSchema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        nested: {
+          type: 'object',
+          properties: null,
+        },
+      },
+    });
+
+    expect(nestedSchema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        nested: {type: Type.OBJECT},
+      },
+    });
+    const nestedProperty = nestedSchema?.properties?.['nested'];
+    expect(nestedProperty?.properties).toBeUndefined();
+    expect(nestedProperty !== undefined && 'properties' in nestedProperty).toBe(
+      false,
+    );
+  });
+
+  it('drops non-finite numbers for stringified constraint fields', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'array',
+      items: {type: 'string'},
+      minItems: Number.NaN,
+      maxItems: Number.POSITIVE_INFINITY,
+    });
+
+    expect(schema).toEqual({
+      type: Type.ARRAY,
+      items: {type: Type.STRING},
+    });
+  });
+
   it('throws a TypeError when the schema is not a plain object', () => {
     expect(() => openApiSchemaToGeminiSchema(['not', 'an', 'object'])).toThrow(
       new TypeError('openApiSchema must be a plain object'),
     );
+  });
+
+  it('accepts null-prototype schema objects and rejects non-plain instances', () => {
+    const nullProtoSchema = Object.create(null) as Record<string, unknown>;
+    nullProtoSchema['type'] = 'string';
+    expect(openApiSchemaToGeminiSchema(nullProtoSchema)).toEqual({
+      type: Type.STRING,
+    });
+
+    expect(() => openApiSchemaToGeminiSchema(new Date())).toThrow(
+      new TypeError('openApiSchema must be a plain object'),
+    );
+
+    class CustomSchema {
+      type = 'object';
+    }
+    expect(() => openApiSchemaToGeminiSchema(new CustomSchema())).toThrow(
+      new TypeError('openApiSchema must be a plain object'),
+    );
+  });
+
+  it('resolves $defs and $ref while keeping properties literally named $defs and definitions', () => {
+    const schema = openApiSchemaToGeminiSchema({
+      type: 'object',
+      $defs: {
+        Tag: {type: 'string'},
+      },
+      properties: {
+        $defs: {type: 'number'},
+        definitions: {type: 'string'},
+        tag: {$ref: '#/$defs/Tag'},
+      },
+      required: ['tag'],
+    });
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        $defs: {type: Type.NUMBER},
+        definitions: {type: Type.STRING},
+        tag: {type: Type.STRING},
+      },
+      required: ['tag'],
+    });
+  });
+
+  it('resolves $ref pointers against the root schema rather than nested subschemas', () => {
+    const danglingSubschemaPointer = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        x: {
+          type: 'object',
+          properties: {
+            y: {type: 'integer'},
+            z: {$ref: '#/properties/y'},
+          },
+        },
+      },
+    });
+
+    expect(danglingSubschemaPointer).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        x: {
+          type: Type.OBJECT,
+          properties: {
+            y: {type: Type.INTEGER},
+            z: {type: Type.OBJECT},
+          },
+        },
+      },
+    });
+
+    const rootPointer = openApiSchemaToGeminiSchema({
+      type: 'object',
+      properties: {
+        x: {
+          type: 'object',
+          properties: {
+            y: {type: 'integer'},
+            z: {$ref: '#/properties/x/properties/y'},
+          },
+        },
+      },
+    });
+
+    expect(rootPointer).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        x: {
+          type: Type.OBJECT,
+          properties: {
+            y: {type: Type.INTEGER},
+            z: {type: Type.INTEGER},
+          },
+        },
+      },
+    });
   });
 });

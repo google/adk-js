@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {TaskArtifactUpdateEvent, TaskStatusUpdateEvent} from '@a2a-js/sdk';
+import {
+  Role,
+  TaskArtifactUpdateEvent,
+  TaskStatusUpdateEvent,
+} from '@a2a-js/sdk';
 import {
   AgentEvent,
   AgentExecutor,
@@ -16,7 +20,9 @@ import {Event as AdkEvent} from '../events/event.js';
 import {isRunner, Runner, RunnerConfig} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {Session} from '../sessions/session.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
+import {getErrorMessage} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   createTask,
@@ -35,7 +41,12 @@ import {
   getA2AEventMetadata,
   getA2ASessionMetadata,
 } from './metadata_converter_utils.js';
-import {toA2AParts, toGenAIContent} from './part_converter_utils.js';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+  toA2AParts,
+  toGenAIContent,
+} from './part_converter_utils.js';
 import {getA2aRequestMetadata} from './request_metadata.js';
 
 /**
@@ -85,14 +96,24 @@ export interface AgentExecutorConfig {
   beforeExecuteCallback?: BeforeExecuteCallback;
   afterEventCallback?: AfterEventCallback;
   afterExecuteCallback?: AfterExecuteCallback;
+  /**
+   * Optional custom converter from an A2A `Part` to one or more GenAI `Part`
+   * values for incoming requests and paused-task checks.
+   */
+  a2aPartConverter?: A2APartToGenAIPartConverter;
+  /**
+   * Optional custom converter from a GenAI `Part` to one or more A2A `Part`
+   * values for outgoing artifact and paused-task status updates.
+   */
+  genAIPartConverter?: GenAIPartToA2APartConverter;
 }
 
 /**
  * AgentExecutor invokes an ADK agent and translates session events to A2A events.
  */
 export class A2AAgentExecutor implements AgentExecutor {
-  private agentPartialArtifactIdsMap: Record<string, string> = {};
   private runnerPromise?: Promise<Runner>;
+  private warnedUnauthenticatedUserName = false;
 
   constructor(private readonly config: AgentExecutorConfig) {}
 
@@ -105,9 +126,10 @@ export class A2AAgentExecutor implements AgentExecutor {
       throw new Error('message not provided');
     }
 
-    const userId = `A2A_USER_${ctx.contextId}`;
+    const userId = resolveA2aUserId(ctx, () =>
+      this.warnUnauthenticatedUserNameOnce(),
+    );
     const sessionId = ctx.contextId;
-    const genAIUserMessage = toGenAIContent(a2aUserMessage);
     const adkRunner = await this.resolveRunner();
     const session = await getAdkSession(
       userId,
@@ -118,7 +140,10 @@ export class A2AAgentExecutor implements AgentExecutor {
     const a2aMetadata = getA2aRequestMetadata(ctx);
     const executorContext = createExecutorContext({
       session,
-      userContent: genAIUserMessage,
+      userContent: {
+        role: a2aUserMessage.role === Role.ROLE_USER ? 'user' : 'model',
+        parts: [],
+      },
       requestContext: ctx,
       a2aMetadata,
     });
@@ -130,6 +155,12 @@ export class A2AAgentExecutor implements AgentExecutor {
     };
 
     try {
+      const genAIUserMessage = toGenAIContent(
+        a2aUserMessage,
+        this.config.a2aPartConverter,
+      );
+      executorContext.userContent = genAIUserMessage;
+
       if (this.config.beforeExecuteCallback) {
         await this.config.beforeExecuteCallback(ctx, a2aMetadata);
       }
@@ -140,6 +171,8 @@ export class A2AAgentExecutor implements AgentExecutor {
         task: ctx.task,
         sessionEvents: session.events,
         genAIContent: genAIUserMessage,
+        a2aPartConverter: this.config.a2aPartConverter,
+        genAIPartConverter: this.config.genAIPartConverter,
       });
       if (unansweredRequestEvent) {
         publishTask(ctx.task?.status?.state ?? TaskState.TASK_STATE_SUBMITTED);
@@ -168,25 +201,30 @@ export class A2AAgentExecutor implements AgentExecutor {
       );
 
       const adkEvents: AdkEvent[] = [];
-      for await (const adkEvent of adkRunner.runAsync({
-        userId,
-        sessionId,
-        newMessage: genAIUserMessage,
-        // Marked remote so the run knows this message came from a peer rather
-        // than from the operator: a human-in-the-loop gate is not answerable
-        // over A2A unless the deployment opts in.
-        runConfig: {
-          ...this.config.runConfig,
-          remoteDelivered: true,
-          ...(a2aMetadata ? {a2aMetadata} : {}),
-        },
-      })) {
+      const partialArtifactIds = new Map<string, string>();
+      for await (const adkEvent of new Aclosing(
+        adkRunner.runAsync({
+          userId,
+          sessionId,
+          newMessage: genAIUserMessage,
+          // Marked remote so the run knows this message came from a peer rather
+          // than from the operator: a human-in-the-loop gate is not answerable
+          // over A2A unless the deployment opts in.
+          runConfig: {
+            ...this.config.runConfig,
+            remoteDelivered: true,
+            ...(a2aMetadata ? {a2aMetadata} : {}),
+          },
+        }),
+      )) {
         adkEvents.push(adkEvent);
 
-        const a2aEvent = this.convertAdkEventToA2AEvent(
+        const a2aEvent = convertAdkEventToA2AEvent({
           adkEvent,
           executorContext,
-        );
+          partialArtifactIds,
+          partConverter: this.config.genAIPartConverter,
+        });
         if (!a2aEvent) {
           continue;
         }
@@ -203,10 +241,12 @@ export class A2AAgentExecutor implements AgentExecutor {
       await this.publishFinalTaskStatus({
         executorContext,
         eventBus,
-        event: getFinalTaskStatusUpdate(adkEvents, executorContext),
+        event: getFinalTaskStatusUpdate(adkEvents, executorContext, {
+          partConverter: this.config.genAIPartConverter,
+        }),
       });
     } catch (e: unknown) {
-      const error = e as Error;
+      const error = e instanceof Error ? e : new Error(getErrorMessage(e));
 
       if (!taskPublished) {
         publishTask(ctx.task?.status?.state ?? TaskState.TASK_STATE_SUBMITTED);
@@ -283,43 +323,17 @@ export class A2AAgentExecutor implements AgentExecutor {
     return this.runnerPromise;
   }
 
-  private convertAdkEventToA2AEvent(
-    adkEvent: AdkEvent,
-    executorContext: ExecutorContext,
-  ): TaskArtifactUpdateEvent | undefined {
-    const a2aParts = toA2AParts(
-      adkEvent.content?.parts,
-      adkEvent.longRunningToolIds,
+  private warnUnauthenticatedUserNameOnce(): void {
+    if (this.warnedUnauthenticatedUserName) {
+      return;
+    }
+    this.warnedUnauthenticatedUserName = true;
+    logger.warn(
+      'Ignoring the user name of an unauthenticated A2A caller. Requests ' +
+        'without an authenticated user run as A2A_USER_<contextId>, so ' +
+        'sessions, state, artifacts and memory stored under an unverified ' +
+        'name are no longer used.',
     );
-    if (a2aParts.length === 0) {
-      return undefined;
-    }
-
-    const existingArtifactId =
-      this.agentPartialArtifactIdsMap[adkEvent.author!];
-    const artifactId = existingArtifactId || randomUUID();
-
-    const a2aEvent = createTaskArtifactUpdateEvent({
-      taskId: executorContext.requestContext.taskId,
-      contextId: executorContext.requestContext.contextId,
-      artifactId,
-      parts: a2aParts,
-      metadata: getA2AEventMetadata(adkEvent, executorContext),
-      // Only a later partial chunk appends: the first chunk creates the
-      // artifact, and the final (non-partial) event replaces the streamed
-      // chunks with the complete content. A2A clients reject append=true for
-      // an artifact they have not seen.
-      append: !!adkEvent.partial && !!existingArtifactId,
-      lastChunk: !adkEvent.partial,
-    });
-
-    if (adkEvent.partial) {
-      this.agentPartialArtifactIdsMap[adkEvent.author!] = artifactId;
-    } else {
-      delete this.agentPartialArtifactIdsMap[adkEvent.author!];
-    }
-
-    return a2aEvent;
   }
 
   /**
@@ -344,6 +358,81 @@ export class A2AAgentExecutor implements AgentExecutor {
 
     eventBus.publish(AgentEvent.statusUpdate(event));
   }
+}
+
+function convertAdkEventToA2AEvent({
+  adkEvent,
+  executorContext,
+  partialArtifactIds,
+  partConverter,
+}: {
+  adkEvent: AdkEvent;
+  executorContext: ExecutorContext;
+  partialArtifactIds: Map<string, string>;
+  partConverter?: GenAIPartToA2APartConverter;
+}): TaskArtifactUpdateEvent | undefined {
+  const a2aParts = toA2AParts(
+    adkEvent.content?.parts,
+    adkEvent.longRunningToolIds,
+    partConverter,
+  );
+  if (a2aParts.length === 0) {
+    return undefined;
+  }
+
+  const author = adkEvent.author ?? '';
+  const existingArtifactId = partialArtifactIds.get(author);
+  const artifactId = existingArtifactId ?? randomUUID();
+
+  const a2aEvent = createTaskArtifactUpdateEvent({
+    taskId: executorContext.requestContext.taskId,
+    contextId: executorContext.requestContext.contextId,
+    artifactId,
+    parts: a2aParts,
+    metadata: getA2AEventMetadata(adkEvent, executorContext),
+    // Only a later partial chunk appends: the first chunk creates the
+    // artifact, and the final (non-partial) event replaces the streamed
+    // chunks with the complete content. A2A clients reject append=true for
+    // an artifact they have not seen.
+    append: !!adkEvent.partial && !!existingArtifactId,
+    lastChunk: !adkEvent.partial,
+  });
+
+  if (adkEvent.partial) {
+    partialArtifactIds.set(author, artifactId);
+  } else {
+    partialArtifactIds.delete(author);
+  }
+
+  return a2aEvent;
+}
+
+/**
+ * Returns the ADK user ID to run this request as.
+ *
+ * The user ID scopes the session, `user:`-prefixed state, artifacts and
+ * memory, so it is taken only from a principal the A2A server authenticated.
+ * The name on an unauthenticated principal is a claim the caller made rather
+ * than one the server checked, so it is ignored and the conversation is used as
+ * an anonymous identity instead.
+ *
+ * @param ctx The A2A request context.
+ * @param onIgnoredUserName Called when the caller is unauthenticated but
+ *     carries a user name that was ignored.
+ */
+export function resolveA2aUserId(
+  ctx: RequestContext,
+  onIgnoredUserName?: () => void,
+): string {
+  const user = ctx.context?.user;
+  if (user && user.userName) {
+    if (user.isAuthenticated) {
+      return user.userName;
+    }
+    onIgnoredUserName?.();
+  }
+
+  return `A2A_USER_${ctx.contextId}`;
 }
 
 /**

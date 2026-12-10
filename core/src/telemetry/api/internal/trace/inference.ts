@@ -68,8 +68,12 @@ export function buildResponseAttributes(llmResponse: LlmResponse): Attributes {
           ],
         }
       : {}),
-    ...(llmResponse.usageMetadata
-      ? new TokenUsage(llmResponse.usageMetadata).asAttributes()
+    ...(llmResponse.usageMetadata !== undefined ||
+    llmResponse.cacheCreationTokenCount !== undefined
+      ? new TokenUsage(
+          llmResponse.usageMetadata,
+          llmResponse.cacheCreationTokenCount,
+        ).asAttributes()
       : {}),
   };
 }

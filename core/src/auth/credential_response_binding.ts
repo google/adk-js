@@ -46,10 +46,12 @@ function readString(source: unknown, name: string): string | undefined {
  * exchanger returns early on any token it finds. It also drops a supplied
  * `state`, which is what makes the exchanger's CSRF check mean something: the
  * state it compares against the redirect is now the one the agent issued, not
- * one the same message chose.
+ * one the same message chose. When the request carries a `state`, the response
+ * must supply `authResponseUri` so the exchanger can verify it; bare `authCode`
+ * submissions are ignored and rejected.
  *
- * Returns `undefined` when a pending authorization-code flow gets no answer at
- * all, so that shape is refused here alongside every other unusable response
+ * Returns `undefined` when a pending authorization-code flow gets no usable
+ * answer, so that shape is refused here alongside every other unusable response
  * rather than travelling on to fail deeper in the exchanger.
  */
 function bindCredential(
@@ -62,17 +64,26 @@ function bindCredential(
   }
 
   const suppliedOAuth2 = readField(supplied, 'oauth2');
-  const answer: Partial<OAuth2Auth> = {};
   const authResponseUri = readString(suppliedOAuth2, 'authResponseUri');
-  if (authResponseUri !== undefined) {
+  const requiresState = Boolean(requested.oauth2.state);
+  const answer: Partial<OAuth2Auth> = {};
+
+  if (requiresState) {
+    if (!authResponseUri) {
+      return undefined;
+    }
     answer.authResponseUri = authResponseUri;
-  }
-  const authCode = readString(suppliedOAuth2, 'authCode');
-  if (authCode !== undefined) {
-    answer.authCode = authCode;
-  }
-  if (authResponseUri === undefined && authCode === undefined) {
-    return undefined;
+  } else {
+    if (authResponseUri !== undefined) {
+      answer.authResponseUri = authResponseUri;
+    }
+    const authCode = readString(suppliedOAuth2, 'authCode');
+    if (authCode !== undefined) {
+      answer.authCode = authCode;
+    }
+    if (authResponseUri === undefined && authCode === undefined) {
+      return undefined;
+    }
   }
 
   return {

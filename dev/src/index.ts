@@ -4,6 +4,72 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+export {
+  bearerTokenAuthenticator,
+  googleIapAuthenticator,
+  googleIdTokenAuthenticator,
+  isUserAuthorizedForTarget,
+  toA2aUserBuilder,
+} from '@google/adk';
+export type {
+  AdkRequestAuthenticator,
+  AuthRequestLike,
+  AuthenticatedCaller,
+  BearerTokenAuthenticatorOptions,
+  GoogleIapAuthenticatorOptions,
+  GoogleIdTokenAuthenticatorOptions,
+} from '@google/adk';
+export {AdkWebServerClient} from './conformance/adk_web_server_client.js';
+export type {
+  AdkWebServerClientOptions,
+  ConformanceRunMode,
+  RunAgentConformanceOptions,
+} from './conformance/adk_web_server_client.js';
+export {
+  RecordingsPlugin,
+  isRecordingsPlugin,
+} from './integration/recordings_plugin.js';
+export type {RecordingsPluginOptions} from './integration/recordings_plugin.js';
+export {
+  ReplayConfigError,
+  ReplayPlugin,
+  ReplayVerificationError,
+  isReplayConfigError,
+  isReplayPlugin,
+  isReplayVerificationError,
+} from './integration/replay_plugin.js';
+export type {ReplayPluginOptions} from './integration/replay_plugin.js';
+export type {
+  LlmRecording,
+  Recording,
+  Recordings,
+  ToolRecording,
+} from './integration/test_types.js';
 export {AdkApiClient} from './server/adk_api_client.js';
-export {AdkApiServer} from './server/adk_api_server.js';
+export type {
+  AdkApiClientConfig,
+  RunAgentRequest,
+} from './server/adk_api_client.js';
+export {
+  A2A_AUTH_TOKEN_ENV_VAR,
+  AUTH_TOKEN_ENV_VAR,
+  AdkApiServer,
+} from './server/adk_api_server.js';
+export type {
+  ApiCreateSessionRequest,
+  ServerOptions,
+  UpdateMemoryRequest,
+  UpdateSessionRequest,
+} from './server/adk_api_server.js';
+export {AgentChangeEventHandler} from './utils/agent_change_handler.js';
+export type {
+  AgentChangeEventHandlerOptions,
+  CachingAgentLoader,
+} from './utils/agent_change_handler.js';
+export {AgentFile, AgentLoader, FileModuleType} from './utils/agent_loader.js';
+export type {AgentFileOptions, AgentLoadFailure} from './utils/agent_loader.js';
+export {BaseAgentLoader, isBaseAgentLoader} from './utils/base_agent_loader.js';
+export type {AgentFileHandle} from './utils/base_agent_loader.js';
+export {SharedValue, isSharedValue} from './utils/shared_value.js';
+export type {SharedValueOptions} from './utils/shared_value.js';
 export {version} from './version.js';

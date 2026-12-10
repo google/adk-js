@@ -14,6 +14,7 @@ import {
   AgentRegistrySingleMCPToolset,
   cleanName,
   GCP_MCP_SERVER_DESTINATION_ID,
+  InputValidationError,
   isGoogleApi,
   ProtocolType,
   ReadonlyContext,
@@ -182,6 +183,7 @@ describe('AgentRegistry', () => {
           headers: expect.objectContaining({
             'Authorization': 'Bearer fake-token',
           }),
+          redirect: 'error',
         }),
       );
     });
@@ -1067,5 +1069,83 @@ describe('AgentRegistry', () => {
       });
       expect(connection.url).toBeUndefined();
     });
+  });
+
+  describe('input validation and prototype safety', () => {
+    it.each(['../evil', '..', '%2e%2e', 'proj?q=1', 'proj:act'])(
+      'rejects unsafe projectId %j in constructor',
+      (projectId) => {
+        expect(
+          () => new AgentRegistry({projectId, location: 'global'}),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it.each([
+      'evil.com#',
+      'us-central1.evil.com',
+      '../evil',
+      '..',
+      '%2e%2e',
+      'global?q=1',
+      'global:8080',
+    ])('rejects unsafe location %j in constructor', (location) => {
+      expect(
+        () => new AgentRegistry({projectId: 'test-project', location}),
+      ).toThrow(InputValidationError);
+    });
+
+    it.each([
+      '../secret',
+      '..',
+      'mcpServers/%2e%2e',
+      'mcpServers/s1?foo=1',
+      'mcpServers/s1:delete',
+      'projects/test-project/locations/evil.com#/endpoints/ep-1',
+      'projects/test-project/wrong/global/endpoints/ep-1',
+      'projects/test-project/locations/global',
+    ])(
+      'rejects unsafe path %j in makeRequest without calling fetch',
+      async (badPath) => {
+        await expect(registry.makeRequest(badPath)).rejects.toThrow(
+          InputValidationError,
+        );
+        expect(global.fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['../secret', 'mcpServers/..', 'agents/a?x=1', 'endpoints/e:act'])(
+      'rejects unsafe name %j in getMcpServer, getEndpoint, and getAgentInfo before makeRequest',
+      async (badName) => {
+        const makeRequestSpy = vi
+          .spyOn(registry, 'makeRequest')
+          .mockResolvedValue({});
+
+        await expect(registry.getMcpServer(badName)).rejects.toThrow(
+          InputValidationError,
+        );
+        await expect(registry.getEndpoint(badName)).rejects.toThrow(
+          InputValidationError,
+        );
+        await expect(registry.getAgentInfo(badName)).rejects.toThrow(
+          InputValidationError,
+        );
+        expect(makeRequestSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['toString', '__proto__', 'constructor'])(
+      'ignores Object.prototype key %j as protocolBinding in getConnectionUri',
+      (protoKey) => {
+        const result = registry.getConnectionUri({
+          interfaces: [
+            {url: 'https://agent.example', protocolBinding: protoKey},
+          ],
+        });
+
+        expect(result.url).toBe('https://agent.example');
+        expect(result.protocolBinding).toBeUndefined();
+      },
+    );
   });
 });

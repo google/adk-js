@@ -115,6 +115,7 @@ export async function sendCloudRequest(
         'Authorization': `Bearer ${token}`,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
     });
   } catch (e: unknown) {
     throw new Error(`Request error: ${getErrorMessage(e)}`, {cause: e});

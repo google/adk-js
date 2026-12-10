@@ -8,6 +8,7 @@ import {cloneDeep} from 'lodash-es';
 
 import {Event} from '../events/event.js';
 
+import {defineStateProperty} from './internal_state.js';
 import {CompositeSessionKey, Session} from './session.js';
 import {State} from './state.js';
 import {carryDeltaStamps, shouldApplyDeltaWrite} from './state_write_order.js';
@@ -173,10 +174,26 @@ export abstract class BaseSessionService {
 
     // Apply the delta before trimming its temp: keys, so they stay in the
     // in-memory session for the rest of the invocation, as in adk-python
-    this.updateSessionState({session, event});
+    this.applyTempState({session, event});
     event = trimTempDeltaState(event);
-    upsertSessionEvent(session, event);
+    return this.commitEventToSession({session, event});
+  }
 
+  /**
+   * Applies temporary (`temp:`) state delta entries to the in-memory session
+   * state.
+   */
+  protected applyTempState(request: AppendEventRequest): void {
+    this.applyStateEntries(request, (key) => key.startsWith(State.TEMP_PREFIX));
+  }
+
+  /**
+   * Applies remaining state delta entries and upserts the event on the
+   * in-memory session.
+   */
+  protected commitEventToSession({session, event}: AppendEventRequest): Event {
+    this.updateSessionState({session, event});
+    upsertSessionEvent(session, event);
     return event;
   }
 
@@ -185,11 +202,21 @@ export abstract class BaseSessionService {
    *
    * @param request The request to update the session state.
    */
-  private updateSessionState({session, event}: AppendEventRequest): void {
+  private updateSessionState(request: AppendEventRequest): void {
+    this.applyStateEntries(request);
+  }
+
+  private applyStateEntries(
+    {session, event}: AppendEventRequest,
+    predicate?: (key: string) => boolean,
+  ): void {
     if (!event.actions || !event.actions.stateDelta) {
       return;
     }
     for (const [key, value] of Object.entries(event.actions.stateDelta)) {
+      if (predicate && !predicate(key)) {
+        continue;
+      }
       // Commits lag the writes they carry, and events arrive here in the order
       // they were streamed rather than the order their writes happened.
       // Applying an entry that a newer write already superseded would roll the
@@ -199,17 +226,10 @@ export abstract class BaseSessionService {
       ) {
         continue;
       }
-      // `session.state` is not always a null-prototype map — a caller can hand
-      // us a session whose state is a plain object literal — and on a plain
-      // object `state['__proto__'] = value` reaches the inherited `__proto__`
-      // setter, which replaces the object's prototype instead of storing the
-      // entry. `defineProperty` always creates an own property.
-      Object.defineProperty(session.state, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      // On a plain object, `state['__proto__'] = value` invokes the inherited
+      // `__proto__` setter instead of storing an own entry.
+      // `defineStateProperty` always defines an own data property.
+      defineStateProperty(session.state, key, value);
     }
   }
 }
@@ -236,13 +256,10 @@ export function trimTempDeltaState(event: Event): Event {
   }
 
   const stateDelta = event.actions.stateDelta;
-  // Null-prototype: the caller controls these keys, and copying a `__proto__`
-  // key into a plain object literal invokes the inherited `__proto__` setter,
-  // which drops the entry and re-parents the map. See `trimTempState`.
-  const filteredStateDelta: Record<string, unknown> = Object.create(null);
+  const filteredStateDelta: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(stateDelta)) {
     if (!key.startsWith(State.TEMP_PREFIX)) {
-      filteredStateDelta[key] = value;
+      defineStateProperty(filteredStateDelta, key, value);
     }
   }
 
@@ -256,43 +273,44 @@ export function trimTempDeltaState(event: Event): Event {
 /**
  * Removes temporary state keys from the state.
  *
- * The result is a null-prototype map. `state` comes straight off the request
- * body on a dev server (`POST /apps/:appName/users/:userId/sessions/:sessionId`),
- * and `JSON.parse` makes `__proto__` an own key, so copying it into a plain
- * object literal would invoke the inherited `__proto__` setter: the entry is
- * dropped and the new state object is re-parented onto the attacker's object.
+ * Populates a plain object with `Object.defineProperty` so an own
+ * `__proto__` key remains an own data property without mutating
+ * `Object.prototype` or re-parenting the returned object.
  */
 export function trimTempState(
   state: Record<string, unknown>,
 ): Record<string, unknown> {
-  const filteredState: Record<string, unknown> = Object.create(null);
+  const filteredState: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(state)) {
     if (!key.startsWith(State.TEMP_PREFIX)) {
-      filteredState[key] = value;
+      defineStateProperty(filteredState, key, value);
     }
   }
   return filteredState;
 }
 
 /**
- * Merges app state, user state, and session state.
+ * Merges app state, user state, and session state into a plain object.
  *
  * @param appState The application state.
  * @param userState The user state.
  * @param sessionState The session state.
- * @return The merged state.
+ * @return The merged state object.
  */
 export function mergeStates(
   appState: Record<string, unknown> = {},
   userState: Record<string, unknown> = {},
   sessionState: Record<string, unknown> = {},
-) {
-  const merged = cloneDeep(sessionState);
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(sessionState)) {
+    defineStateProperty(merged, k, cloneDeep(v));
+  }
   for (const [k, v] of Object.entries(appState)) {
-    merged[State.APP_PREFIX + k] = v;
+    defineStateProperty(merged, State.APP_PREFIX + k, cloneDeep(v));
   }
   for (const [k, v] of Object.entries(userState)) {
-    merged[State.USER_PREFIX + k] = v;
+    defineStateProperty(merged, State.USER_PREFIX + k, cloneDeep(v));
   }
   return merged;
 }
