@@ -1666,6 +1666,168 @@ describe('toGeminiSchema', () => {
   });
 });
 
+describe('toGeminiSchema oneOf and typed const', () => {
+  it('converts the FastMCP discriminated union from issue #1504', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Address: {
+          type: 'object',
+          title: 'Address',
+          properties: {
+            street: {type: 'string'},
+            city: {type: 'string'},
+          },
+          required: ['street', 'city'],
+        },
+        Cat: {
+          type: 'object',
+          properties: {
+            kind: {const: 'cat', type: 'string'},
+            lives: {type: 'integer'},
+          },
+          required: ['kind', 'lives'],
+        },
+        Dog: {
+          type: 'object',
+          properties: {
+            kind: {const: 'dog', type: 'string'},
+            good: {type: 'boolean'},
+          },
+          required: ['kind', 'good'],
+        },
+      },
+      properties: {
+        name: {type: 'string'},
+        address: {$ref: '#/$defs/Address'},
+        pet: {
+          oneOf: [{$ref: '#/$defs/Cat'}, {$ref: '#/$defs/Dog'}],
+          discriminator: {propertyName: 'kind'},
+        },
+      },
+      required: ['name', 'address', 'pet'],
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        name: {type: Type.STRING},
+        address: {
+          type: Type.OBJECT,
+          properties: {
+            street: {type: Type.STRING},
+            city: {type: Type.STRING},
+          },
+          required: ['street', 'city'],
+        },
+        pet: {
+          anyOf: [
+            {
+              type: Type.OBJECT,
+              properties: {
+                kind: {type: Type.STRING, enum: ['cat']},
+                lives: {type: Type.INTEGER},
+              },
+              required: ['kind', 'lives'],
+            },
+            {
+              type: Type.OBJECT,
+              properties: {
+                kind: {type: Type.STRING, enum: ['dog']},
+                good: {type: Type.BOOLEAN},
+              },
+              required: ['kind', 'good'],
+            },
+          ],
+        },
+      },
+      required: ['name', 'address', 'pet'],
+    });
+  });
+
+  it('converts a oneOf exactly like the equivalent anyOf', () => {
+    const branches = [{type: 'string'}, {type: 'integer'}, {type: 'null'}];
+
+    expect(
+      toGeminiSchema({oneOf: branches} as unknown as MCPToolSchema),
+    ).toEqual(toGeminiSchema({anyOf: branches} as unknown as MCPToolSchema));
+  });
+
+  it('handles nullable oneOf, oneOf with $ref, null-only oneOf, and oneOf next to anyOf', () => {
+    const input = {
+      type: 'object',
+      $defs: {
+        Address: {
+          type: 'object',
+          properties: {zip: {type: 'string'}},
+          required: ['zip'],
+        },
+      },
+      properties: {
+        nickname: {oneOf: [{type: 'string'}, {type: 'null'}]},
+        optionalAddress: {oneOf: [{$ref: '#/$defs/Address'}, {type: 'null'}]},
+        onlyNull: {oneOf: [{type: 'null'}]},
+        multiWithNull: {
+          oneOf: [{type: 'string'}, {type: 'integer'}, {type: 'null'}],
+        },
+        combined: {
+          anyOf: [{type: 'string'}],
+          oneOf: [{type: 'boolean'}],
+        },
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        nickname: {type: Type.STRING, nullable: true},
+        optionalAddress: {
+          type: Type.OBJECT,
+          properties: {zip: {type: Type.STRING}},
+          required: ['zip'],
+          nullable: true,
+        },
+        onlyNull: {type: Type.NULL},
+        multiWithNull: {
+          anyOf: [{type: Type.STRING}, {type: Type.INTEGER}, {type: Type.NULL}],
+        },
+        combined: {
+          anyOf: [{type: Type.STRING}, {type: Type.BOOLEAN}],
+        },
+      },
+    });
+  });
+
+  it('forwards a const next to a declared type as a single-element enum', () => {
+    const input = {
+      type: 'object',
+      properties: {
+        kind: {const: 'cat', type: 'string'},
+        version: {const: 2, type: 'integer'},
+        flag: {const: true, type: 'boolean'},
+        settings: {const: {mode: 'fast'}, type: 'object'},
+      },
+    };
+
+    const schema = toGeminiSchema(input as unknown as MCPToolSchema);
+
+    expect(schema).toEqual({
+      type: Type.OBJECT,
+      properties: {
+        kind: {type: Type.STRING, enum: ['cat']},
+        version: {type: Type.INTEGER, enum: ['2']},
+        flag: {type: Type.BOOLEAN, enum: ['true']},
+        // Only primitive values can be offered as enum members.
+        settings: {type: Type.OBJECT, properties: {}},
+      },
+    });
+  });
+});
+
 describe('resolveJsonPointer', () => {
   it('resolves root pointers, escaped keys, and percent-encoded segments', () => {
     const root = {type: 'object', properties: {a: {type: 'string'}}};
