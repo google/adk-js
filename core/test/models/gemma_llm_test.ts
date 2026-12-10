@@ -22,7 +22,7 @@ import {
   type ContentUnion,
   FinishReason,
   type GenerateContentConfig,
-  type GenerateContentResponse,
+  GenerateContentResponse,
   Modality,
   Type,
 } from '@google/genai';
@@ -172,6 +172,91 @@ describe('Gemma', () => {
           // unreachable
         }
       }).rejects.toThrow(InputValidationError);
+    });
+
+    it.each([
+      {
+        name: 'gemma-4 via request.model',
+        constructorModel: undefined,
+        requestModel: 'gemma-4-31b-it',
+      },
+      {
+        name: 'gemma-4 via constructor model',
+        constructorModel: 'gemma-4-31b-it',
+        requestModel: undefined,
+      },
+      {
+        name: 'gemma-2 via constructor model',
+        constructorModel: 'gemma-2-27b-it',
+        requestModel: undefined,
+      },
+    ])(
+      'rejects non-gemma-3 model ($name) without calling API or mutating request',
+      async ({constructorModel, requestModel}) => {
+        const gemma = new Gemma({
+          model: constructorModel,
+          apiKey: 'test-api-key',
+        });
+        const generateSpy = vi
+          .spyOn(gemma.apiClient.models, 'generateContent')
+          .mockRejectedValue(new Error('API should not be called'));
+        const request = createRequest({
+          model: requestModel,
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {systemInstruction: 'Be concise.'},
+        });
+
+        let thrown: unknown;
+        try {
+          for await (const _ of gemma.generateContentAsync(request, false)) {
+            // unreachable
+          }
+        } catch (err: unknown) {
+          thrown = err;
+        }
+        expect(thrown).toBeInstanceOf(InputValidationError);
+        expect(thrown).toMatchObject({
+          message: expect.stringMatching(/Gemini/),
+        });
+        expect(generateSpy).not.toHaveBeenCalled();
+        expect(request.config?.systemInstruction).toBe('Be concise.');
+        expect(request.contents).toEqual([
+          {role: 'user', parts: [{text: 'Hello'}]},
+        ]);
+      },
+    );
+
+    it('preserves systemInstruction when contents is empty during generateContentAsync', async () => {
+      const gemma = new Gemma({apiKey: 'test-api-key'});
+      const mockResponse = new GenerateContentResponse();
+      mockResponse.candidates = [
+        {
+          content: {role: 'model', parts: [{text: 'Done.'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ];
+      const generateContentSpy = vi
+        .spyOn(gemma.apiClient.models, 'generateContent')
+        .mockResolvedValue(mockResponse);
+
+      const responses: LlmResponse[] = [];
+      for await (const response of gemma.generateContentAsync(
+        createRequest({
+          contents: [],
+          config: {systemInstruction: 'Be brief.'},
+        }),
+        false,
+      )) {
+        responses.push(response);
+      }
+
+      expect(generateContentSpy).toHaveBeenCalledTimes(1);
+      const sentParams = generateContentSpy.mock.calls[0]?.[0];
+      expect(sentParams?.config?.systemInstruction).toBeUndefined();
+      expect(sentParams?.contents).toEqual([
+        {role: 'user', parts: [{text: 'Be brief.'}]},
+      ]);
+      expect(responses).toHaveLength(1);
     });
 
     it('preprocesses requests and extracts function calls on non-streaming responses', async () => {
@@ -1024,6 +1109,51 @@ describe('Gemma', () => {
       expect(Object.hasOwn(parsed, 'omittedField')).toBe(false);
       expect(functionResponseToJson(undefined)).toBe('null');
       expect(functionResponseToJson(null)).toBe('null');
+    });
+
+    it('invokes custom toJSON(), handles Map __proto__ keys safely, and replaces throwing getters with [Unreadable]', () => {
+      const withToJson = {
+        toJSON: () => ({serialized: 'ok', count: 2}),
+      };
+      const protoMap = new Map<string, unknown>([
+        ['__proto__', {polluted: true}],
+        ['safe', 'value'],
+        ['skipped', undefined],
+      ]);
+      const throwingObj: Record<string, unknown> = {safeKey: 'ok'};
+      Object.defineProperty(throwingObj, 'badGetter', {
+        enumerable: true,
+        get() {
+          throw new Error('getter exploded');
+        },
+      });
+
+      expect(
+        JSON.parse(functionResponseToJson({withToJson, throwingObj})),
+      ).toEqual({
+        withToJson: {serialized: 'ok', count: 2},
+        throwingObj: {
+          safeKey: 'ok',
+          badGetter: '[Unreadable]',
+        },
+      });
+      expect(functionResponseToJson(protoMap)).toBe(
+        '{"__proto__":{"polluted":true},"safe":"value"}',
+      );
+      expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+
+      const throwingToJson = Object.defineProperties(
+        {},
+        {
+          toJSON: {
+            get() {
+              throw new Error('toJSON exploded');
+            },
+          },
+          toString: {value: () => 'fallback-value'},
+        },
+      );
+      expect(functionResponseToJson(throwingToJson)).toBe('"fallback-value"');
     });
   });
 

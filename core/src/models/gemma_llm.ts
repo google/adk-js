@@ -17,12 +17,11 @@ import {
 import {isEqual} from 'lodash-es';
 
 import {InputValidationError} from '../errors/input_validation_error.js';
-import {base64Encode} from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {UNSAFE_PROPERTY_KEYS} from '../utils/json_path_tracker.js';
 import {logger} from '../utils/logger.js';
 import {GoogleLLMVariant} from '../utils/variant_utils.js';
-import {Gemini} from './google_llm.js';
+import {Gemini, sanitizeForJson} from './google_llm.js';
 import {
   appendInstructions,
   isContentObject,
@@ -73,6 +72,8 @@ export interface GemmaFunctionCallModel {
 /**
  * Result of converting a `Content` item's function call and response parts
  * into text parts for Gemma 3.
+ *
+ * @internal
  */
 export interface ConvertedGemmaContentParts {
   /** Converted parts preserving non-function parts verbatim. */
@@ -470,124 +471,6 @@ function serializeFunctionCall(functionCall: FunctionCall): string {
   return JSON.stringify(cleaned);
 }
 
-function normalizeFunctionResponseValue(
-  value: unknown,
-  ancestors: Set<object>,
-): unknown {
-  if (value === null) {
-    return null;
-  }
-  if (typeof value === 'boolean' || typeof value === 'string') {
-    return value;
-  }
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : String(value);
-  }
-  if (
-    typeof value === 'bigint' ||
-    typeof value === 'symbol' ||
-    typeof value === 'function'
-  ) {
-    return String(value);
-  }
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
-  }
-  if (value instanceof RegExp) {
-    return value.toString();
-  }
-  if (value instanceof Error) {
-    return formatError(value);
-  }
-  if (value instanceof Uint8Array) {
-    return base64Encode(value);
-  }
-  if (ArrayBuffer.isView(value)) {
-    return base64Encode(
-      new Uint8Array(value.buffer, value.byteOffset, value.byteLength),
-    );
-  }
-  if (value instanceof ArrayBuffer) {
-    return base64Encode(new Uint8Array(value));
-  }
-  if (typeof value !== 'object') {
-    return String(value);
-  }
-  if (ancestors.has(value)) {
-    return '[Circular]';
-  }
-
-  ancestors.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return value.map((item) =>
-        item === undefined
-          ? null
-          : normalizeFunctionResponseValue(item, ancestors),
-      );
-    }
-    if (value instanceof Set) {
-      return Array.from(value, (item) =>
-        item === undefined
-          ? null
-          : normalizeFunctionResponseValue(item, ancestors),
-      );
-    }
-    if (value instanceof Map) {
-      const normalizedMap: Record<string, unknown> = {};
-      for (const [k, v] of value.entries()) {
-        if (v === undefined) {
-          continue;
-        }
-        Object.defineProperty(normalizedMap, String(k), {
-          value: normalizeFunctionResponseValue(v, ancestors),
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      }
-      return normalizedMap;
-    }
-
-    const toJson = Reflect.get(value, 'toJSON');
-    if (typeof toJson === 'function') {
-      const jsonValue: unknown = Reflect.apply(toJson, value, []);
-      if (jsonValue !== value) {
-        return jsonValue === undefined
-          ? null
-          : normalizeFunctionResponseValue(jsonValue, ancestors);
-      }
-    }
-
-    const keys = Object.keys(value);
-    if (!isPlainObject(value) && keys.length === 0) {
-      return String(value);
-    }
-
-    const normalized: Record<string, unknown> = {};
-    for (const key of keys) {
-      let propValue: unknown;
-      try {
-        propValue = Reflect.get(value, key);
-      } catch {
-        propValue = '[Unreadable]';
-      }
-      if (propValue === undefined) {
-        continue;
-      }
-      Object.defineProperty(normalized, key, {
-        value: normalizeFunctionResponseValue(propValue, ancestors),
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    return normalized;
-  } finally {
-    ancestors.delete(value);
-  }
-}
-
 function toPart(part: PartUnion): Part {
   return typeof part === 'string' ? createPartFromText(part) : {...part};
 }
@@ -636,6 +519,7 @@ export function isGemma(obj: unknown): obj is Gemma {
  * @throws {SyntaxError} When `jsonText` is not valid JSON.
  * @throws {InputValidationError} When the parsed JSON does not match the
  *     expected function-call shape.
+ * @internal
  */
 export function parseGemmaFunctionCall(
   jsonText: string,
@@ -677,6 +561,7 @@ export function parseGemmaFunctionCall(
  *
  * @param text Input text potentially containing embedded JSON objects.
  * @returns The last valid JSON object substring, or `undefined` if none exist.
+ * @internal
  */
 export function getLastValidJsonSubstring(text: string): string | undefined {
   const lastCloseBraceIndex = text.lastIndexOf('}');
@@ -723,16 +608,14 @@ export function getLastValidJsonSubstring(text: string): string | undefined {
  *
  * @param response The payload returned by a tool execution.
  * @returns JSON string representation safe for non-JSON runtime values.
+ * @internal
  */
 export function functionResponseToJson(response: unknown): string {
   if (response === undefined || response === null) {
     return 'null';
   }
   try {
-    const normalized = normalizeFunctionResponseValue(
-      response,
-      new Set<object>(),
-    );
+    const normalized = sanitizeForJson(response, {mode: 'functionResponse'});
     return JSON.stringify(normalized) ?? 'null';
   } catch {
     return JSON.stringify(String(response));
@@ -746,6 +629,7 @@ export function functionResponseToJson(response: unknown): string {
  * @param contentItem The original `Content` item.
  * @returns Converted parts and flags indicating whether function call or
  *     response parts were present.
+ * @internal
  */
 export function convertContentPartsForGemma(
   contentItem: Content,
@@ -783,6 +667,7 @@ export function convertContentPartsForGemma(
  *
  * @param functionDeclarations Declarations extracted from request tools.
  * @returns Formatted instruction string, or `''` when no declarations exist.
+ * @internal
  */
 export function buildGemmaFunctionSystemInstruction(
   functionDeclarations: readonly FunctionDeclaration[],
@@ -809,6 +694,7 @@ export function buildGemmaFunctionSystemInstruction(
  * `config.tools`.
  *
  * @param llmRequest The request to transform in place.
+ * @internal
  */
 export function moveFunctionCallsIntoSystemInstruction(
   llmRequest: LlmRequest,
@@ -867,6 +753,7 @@ export function moveFunctionCallsIntoSystemInstruction(
  * an initial `user` content item once.
  *
  * @param llmRequest The request to preprocess in place.
+ * @internal
  */
 export function preprocessGemmaRequest(llmRequest: LlmRequest): void {
   moveFunctionCallsIntoSystemInstruction(llmRequest);
@@ -897,6 +784,7 @@ export function preprocessGemmaRequest(llmRequest: LlmRequest): void {
  * (`turnComplete: true`) are left untouched.
  *
  * @param llmResponse The response to inspect and update in place.
+ * @internal
  */
 export function extractFunctionCallsFromResponse(
   llmResponse: LlmResponse,
@@ -974,7 +862,8 @@ function cloneRequestForGemma(llmRequest: LlmRequest): LlmRequest {
  * calling. This model converts system instructions into an initial `user`
  * message, serializes tool declarations and function history into text prompts,
  * and parses JSON function calls out of completed model text responses. Only
- * the Gemini API backend is supported.
+ * the Gemini API backend is supported. For Gemma 4 and later, use
+ * {@link Gemini} directly.
  */
 export class Gemma extends Gemini {
   readonly [GEMMA_MODEL_SYMBOL] = true;
@@ -1035,8 +924,8 @@ export class Gemma extends Gemini {
    * @param stream Whether to stream partial responses before the final response.
    * @param abortSignal Optional signal to cancel the underlying API request.
    * @yields Each {@link LlmResponse} produced by the model.
-   * @throws {InputValidationError} When the resolved model name does not start
-   *     with `'gemma-'`.
+   * @throws {InputValidationError} When the resolved model name is not a
+   *     Gemma 3 model (does not start with `'gemma-3'`).
    */
   override async *generateContentAsync(
     llmRequest: LlmRequest,
@@ -1044,9 +933,9 @@ export class Gemma extends Gemini {
     abortSignal?: AbortSignal,
   ): AsyncGenerator<LlmResponse, void> {
     const model = llmRequest.model ?? this.model;
-    if (!model.startsWith('gemma-')) {
+    if (!model.startsWith('gemma-3')) {
       throw new InputValidationError(
-        `Requesting a non-Gemma model (${model}) with the Gemma LLM is not supported.`,
+        `The Gemma class only supports Gemma 3 models, not '${model}'. For Gemma 4 and later, use Gemini instead.`,
       );
     }
 
