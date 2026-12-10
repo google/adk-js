@@ -535,11 +535,14 @@ describe('GoogleApiToolset', () => {
         scopes: ['https://www.googleapis.com/auth/calendar'],
       }),
     );
+    // The request is sent to the client, so it carries the client id but not
+    // the configured secret.
     expect(requestedAuth.rawAuthCredential).toEqual({
       authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+      apiKey: undefined,
       oauth2: {
         clientId: 'oidc-client-id',
-        clientSecret: 'oidc-client-secret',
+        clientSecret: undefined,
       },
     });
   });
@@ -588,9 +591,10 @@ describe('GoogleApiToolset', () => {
     );
     expect(requestedAuth.rawAuthCredential).toEqual({
       authType: AuthCredentialTypes.OPEN_ID_CONNECT,
+      apiKey: undefined,
       oauth2: {
         clientId: 'updated-client-id',
-        clientSecret: 'updated-client-secret',
+        clientSecret: undefined,
       },
     });
   });

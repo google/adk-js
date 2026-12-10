@@ -204,6 +204,13 @@ export class Context extends ReadonlyContext {
   /**
    * Gets the auth credential for the given auth config.
    *
+   * The credential carries the OAuth2 client configured on `authConfig`, since
+   * the one that came back through the end user's browser is not the agent's.
+   * It may still hold an unredeemed authorization code: the sign-in response is
+   * stored unexchanged when no client secret was available to redeem it with.
+   * Use {@link getAuthResponseAsync} to have that exchange completed, or run
+   * your own exchanger over the result.
+   *
    * @param authConfig The auth config to get the auth credential for.
    * @return The auth credential for the given auth config.
    */
@@ -211,6 +218,25 @@ export class Context extends ReadonlyContext {
     const authHandler = new AuthHandler(authConfig);
 
     return authHandler.getAuthResponse(this.state);
+  }
+
+  /**
+   * Gets the auth credential for the given auth config, exchanging a pending
+   * authorization code for tokens.
+   *
+   * Prefer this over {@link getAuthResponse} wherever the caller can await: it
+   * is the variant that returns a credential already holding an access token.
+   *
+   * @param authConfig The auth config to get the auth credential for.
+   * @return A promise that resolves to the auth credential, exchanged for
+   *     tokens when it needed to be.
+   */
+  async getAuthResponseAsync(
+    authConfig: AuthConfig,
+  ): Promise<AuthCredential | undefined> {
+    const authHandler = new AuthHandler(authConfig);
+
+    return authHandler.getAuthResponseAsync(this.state);
   }
 
   /**

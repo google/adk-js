@@ -5,6 +5,7 @@
  */
 
 import {
+  generateAuthEvent,
   handleFunctionCallsAsync,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
 } from '../agents/functions.js';
@@ -574,6 +575,19 @@ export class AuthPreprocessor extends BaseLlmRequestProcessor {
               }
             }
             yield functionResponseEvent;
+            // A resumed tool can ask for a credential again, for instance when
+            // the token exchange failed transiently and the response it was
+            // handed carries no access token. The request only reaches the
+            // client as an `adk_request_credential` call, which the normal
+            // tool-call path in `LlmAgent` emits and this one otherwise would
+            // not, leaving the tool waiting on a prompt nobody was shown.
+            const authEvent = generateAuthEvent(
+              invocationContext,
+              functionResponseEvent,
+            );
+            if (authEvent) {
+              yield authEvent;
+            }
           } else if (Object.keys(consumedStateDelta).length > 0) {
             yield createEvent({
               invocationId: invocationContext.invocationId,

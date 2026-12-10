@@ -215,11 +215,28 @@ export class NodeContext {
   /**
    * Gets the auth credential for the given auth config.
    *
+   * The credential may still hold an unredeemed authorization code; see
+   * {@link getAuthResponseAsync}.
+   *
    * @param authConfig The auth config to get the auth credential for.
    * @return The auth credential for the given auth config.
    */
   getAuthResponse(authConfig: AuthConfig): AuthCredential | undefined {
     return new AuthHandler(authConfig).getAuthResponse(this.state);
+  }
+
+  /**
+   * Gets the auth credential for the given auth config, exchanging a pending
+   * authorization code for tokens.
+   *
+   * @param authConfig The auth config to get the auth credential for.
+   * @return A promise that resolves to the auth credential, exchanged for
+   *     tokens when it needed to be.
+   */
+  async getAuthResponseAsync(
+    authConfig: AuthConfig,
+  ): Promise<AuthCredential | undefined> {
+    return new AuthHandler(authConfig).getAuthResponseAsync(this.state);
   }
 
   /**

@@ -1060,7 +1060,11 @@ export class GoogleCredentialsManager {
       },
     };
 
-    const authResponse = toolContext.getAuthResponse(authConfig);
+    // The async variant, because this reads `oauth2.accessToken` straight off
+    // the result: the sign-in response is stored unexchanged when the request
+    // event it came back through carried no client secret, and only this
+    // completes that exchange.
+    const authResponse = await toolContext.getAuthResponseAsync(authConfig);
     if (authResponse) {
       const oauth2 = authResponse.oauth2;
       if (!oauth2) {
