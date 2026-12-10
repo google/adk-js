@@ -62,6 +62,10 @@ export class WinstonLogger implements Logger {
     this.logLevel = level;
   }
 
+  isLevelEnabled(level: LogLevel): boolean {
+    return this.logLevel <= level;
+  }
+
   log(level: LogLevel, ...messages: unknown[]): void {
     if (this.logLevel > level) {
       return;

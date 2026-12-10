@@ -10,6 +10,7 @@ import {
   BaseLlmConnection,
   ChromeBuiltInLlm,
   Gemini,
+  Gemma,
   LlmAgent,
   LLMRegistry,
   LlmRequest,
@@ -255,6 +256,11 @@ describe('LLMRegistry', () => {
     LLMRegistry.register(RegExpOverrideLlm);
     expect(LLMRegistry.resolve('cross-repr-v1')).toBe(RegExpOverrideLlm);
     expect(LLMRegistry.resolve('cross-repr-slash/v1')).toBe(RegExpOverrideLlm);
+  });
+
+  it('resolves gemma-4 models to Gemini and gemma-3 models to Gemma', () => {
+    expect(LLMRegistry.resolve('gemma-4-31b-it')).toBe(Gemini);
+    expect(LLMRegistry.resolve('gemma-3-27b-it')).toBe(Gemma);
   });
 });
 
