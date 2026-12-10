@@ -304,17 +304,25 @@ describe('internal_state', () => {
   });
 
   describe('isCallerAllowedStateKey', () => {
-    it.each(['theme', 'userName', 'count_1', 'nested.key'])(
-      'allows ordinary key %s',
-      (key) => {
-        expect(isCallerAllowedStateKey(key)).toBe(true);
-      },
-    );
-
     it.each([
-      'app:key',
+      'theme',
+      'userName',
+      'count_1',
+      'nested.key',
       'user:key',
       'temp:key',
+    ])('allows ordinary, user:, and temp: key %s by default', (key) => {
+      expect(isCallerAllowedStateKey(key)).toBe(true);
+    });
+
+    it('rejects app: key by default and allows it when allowAppState is true', () => {
+      expect(isCallerAllowedStateKey('app:key')).toBe(false);
+      expect(isCallerAllowedStateKey('app:key', {allowAppState: true})).toBe(
+        true,
+      );
+    });
+
+    it.each([
       '__adk_internal_key',
       'app:__adk_internal_key',
       'user:__adk_internal_key',
@@ -323,10 +331,17 @@ describe('internal_state', () => {
       'constructor',
       'prototype',
       'app:__proto__',
+      'app:constructor',
+      'app:prototype',
+      'user:__proto__',
       'user:constructor',
+      'user:prototype',
+      'temp:__proto__',
+      'temp:constructor',
       'temp:prototype',
-    ])('rejects disallowed key %s', (key) => {
+    ])('rejects disallowed key %s even when allowAppState is true', (key) => {
       expect(isCallerAllowedStateKey(key)).toBe(false);
+      expect(isCallerAllowedStateKey(key, {allowAppState: true})).toBe(false);
     });
   });
 
@@ -374,15 +389,44 @@ describe('internal_state', () => {
       ).not.toThrow();
     });
 
+    it('accepts user: and temp: scoped keys by default and rejects app: unless allowAppState is true', () => {
+      expect(() =>
+        assertCallerAllowedStateKeys(
+          {
+            'user:pref': 'dark',
+            'temp:scratch': 'step-1',
+          },
+          'stateDelta',
+        ),
+      ).not.toThrow();
+
+      expect(() =>
+        assertCallerAllowedStateKeys({'app:tenant': 'acme'}, 'stateDelta'),
+      ).toThrow(InputValidationError);
+
+      expect(() =>
+        assertCallerAllowedStateKeys(
+          {
+            'app:tenant': 'acme',
+            'user:pref': 'dark',
+            'temp:scratch': 'step-1',
+          },
+          'stateDelta',
+          {allowAppState: true},
+        ),
+      ).not.toThrow();
+    });
+
     it.each([
-      'app:tenant',
-      'user:pref',
-      'temp:scratch',
       '__adk_internal_flag',
       'app:__adk_internal_flag',
+      'user:__adk_internal_flag',
+      'temp:__adk_internal_flag',
       'constructor',
       'prototype',
       'app:__proto__',
+      'user:constructor',
+      'temp:prototype',
     ])('rejects disallowed top-level key %s', (key) => {
       const state: Record<string, unknown> = Object.create(null);
       state[key] = 'val';
@@ -390,7 +434,11 @@ describe('internal_state', () => {
       expect(() => assertCallerAllowedStateKeys(state, 'stateDelta')).toThrow(
         InputValidationError,
       );
-      expect(() => assertCallerAllowedStateKeys(state, 'stateDelta')).toThrow(
+      expect(() =>
+        assertCallerAllowedStateKeys(state, 'stateDelta', {
+          allowAppState: true,
+        }),
+      ).toThrow(
         `stateDelta contains disallowed state key ${JSON.stringify(key)}.`,
       );
     });

@@ -3,7 +3,12 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
-import {InputValidationError, validatePathSegment} from '@google/adk';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  InputValidationError,
+  validatePathSegment,
+} from '@google/adk';
 import * as yaml from 'js-yaml';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -62,6 +67,7 @@ export interface DeployToCloudRunOptions extends BaseDeployOptions {
   a2aAuthToken?: string;
 }
 
+const CLOUD_RUN_SERVICE_NAME_RE = /^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$/;
 const CLOUD_RUN_SECRET_SPEC_RE =
   /^(?:projects\/[A-Za-z0-9._-]+\/secrets\/)?[A-Za-z0-9_-]+:[A-Za-z0-9_-]+$/;
 
@@ -71,6 +77,23 @@ const GCLOUD_LOGGING_OVERRIDE_KEYS = new Set([
   'CLOUDSDK_CORE_DISABLE_FILE_LOGGING',
   'CLOUDSDK_CORE_LOG_HTTP',
 ]);
+
+function assertValidCloudRunProjectId(project: string): void {
+  assertSafeGcpProjectId(project, 'project');
+  if (project.includes(':')) {
+    throw new InputValidationError(
+      `Invalid project ${JSON.stringify(project)}: colon-scoped project IDs are not supported in generated deployment files.`,
+    );
+  }
+}
+
+function assertValidCloudRunServiceName(serviceName: string): void {
+  if (!CLOUD_RUN_SERVICE_NAME_RE.test(serviceName)) {
+    throw new InputValidationError(
+      `Invalid serviceName ${JSON.stringify(serviceName)}: must be 1 to 63 lowercase ASCII letters, digits, or hyphens, starting with a lowercase letter and ending with a letter or digit.`,
+    );
+  }
+}
 
 function assertValidCloudRunAuthTokenSecret(secretSpec: string): void {
   if (
@@ -499,6 +522,14 @@ function prepareGCloudArguments({
 }
 
 export async function deployToCloudRun(options: DeployToCloudRunOptions) {
+  assertValidCloudRunServiceName(options.serviceName);
+  if (options.project) {
+    assertValidCloudRunProjectId(options.project);
+  }
+  if (options.region) {
+    assertSafeGcpLocation(options.region, 'region');
+  }
+
   const {
     hasApiAuth,
     hasA2aAuth,
@@ -507,14 +538,14 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     partitionedArgs,
   } = validateCloudRunAuthOptions(options);
 
-  const project =
-    options.project || (await resolveDefaultFromGcloudConfig('project'));
-  if (!project || project === '(unset)') {
-    throw new Error(
-      'Project is not specified and default value for "project" is not set in gcloud config. Please specify region with --project option or set default value running "gcloud config set project YOUR_PROJECT".',
-    );
-  }
   if (!options.project) {
+    const project = await resolveDefaultFromGcloudConfig('project');
+    if (!project || project === '(unset)') {
+      throw new Error(
+        'Project is not specified and default value for "project" is not set in gcloud config. Please specify region with --project option or set default value running "gcloud config set project YOUR_PROJECT".',
+      );
+    }
+    assertValidCloudRunProjectId(project);
     options.project = project;
     console.info(
       '--project option is not provided, using default project from gcloud config:',
@@ -522,14 +553,14 @@ export async function deployToCloudRun(options: DeployToCloudRunOptions) {
     );
   }
 
-  const region =
-    options.region || (await resolveDefaultFromGcloudConfig('run/region'));
-  if (!region) {
-    throw new Error(
-      'Region is not specified and default value for "run/region" is not set in gcloud config. Please specify region with --region option or set default value running "gcloud config set run/region YOUR_REGION".',
-    );
-  }
   if (!options.region) {
+    const region = await resolveDefaultFromGcloudConfig('run/region');
+    if (!region || region === '(unset)') {
+      throw new Error(
+        'Region is not specified and default value for "run/region" is not set in gcloud config. Please specify region with --region option or set default value running "gcloud config set run/region YOUR_REGION".',
+      );
+    }
+    assertSafeGcpLocation(region, 'region');
     options.region = region;
     console.info(
       '--region option is not provided, using default region from gcloud config:',

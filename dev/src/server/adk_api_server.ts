@@ -67,6 +67,7 @@ import {
   runWithAgentEngineContext,
   type Session,
   SessionNotFoundError,
+  State,
   StreamingMode,
   toA2a,
   toA2aUserBuilder,
@@ -137,6 +138,7 @@ import {
 } from './server_auth_middleware.js';
 import {
   assertCallerAllowedStateKeys,
+  type CallerStateKeyOptions,
   parseCreateSessionBody,
 } from './session_event_utils.js';
 import {renderStructureGraphAsDot} from './structure_graph.js';
@@ -635,6 +637,40 @@ export class AdkApiServer {
       return false;
     }
     return true;
+  }
+
+  private getCallerStateOptions(req: Request): CallerStateKeyOptions {
+    return {
+      allowAppState:
+        this.authenticator === undefined ||
+        this.authenticatedCallers.get(req)?.kind === 'service',
+    };
+  }
+
+  private parseAndAuthorizeRunRequest(
+    req: Request,
+    res: Response,
+  ): ParsedRunAgentRequest | undefined {
+    try {
+      const parsed = parseRunAgentRequest(req.body);
+      if (!this.authorizeTargetUser(req, res, parsed.userId)) {
+        return undefined;
+      }
+      if (parsed.stateDelta !== undefined) {
+        assertCallerAllowedStateKeys(
+          parsed.stateDelta,
+          'stateDelta',
+          this.getCallerStateOptions(req),
+        );
+      }
+      return parsed;
+    } catch (e: unknown) {
+      if (e instanceof InputValidationError) {
+        res.status(400).json({error: e.message});
+        return undefined;
+      }
+      throw e;
+    }
   }
 
   private async initA2A() {
@@ -1356,6 +1392,7 @@ export class AdkApiServer {
           validatePathSegment(sessionId, 'sessionId');
           const {state, events} = parseCreateSessionBody(
             req.body,
+            this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
 
           const existingSession = await this.sessionService.getSession({
@@ -1407,6 +1444,7 @@ export class AdkApiServer {
           const userId = req.params['userId'];
           const {state, sessionId, events} = parseCreateSessionBody(
             req.body,
+            this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
 
           if (sessionId !== undefined) {
@@ -1498,7 +1536,10 @@ export class AdkApiServer {
           const appName = req.params['appName'];
           const userId = req.params['userId'];
           const sessionId = req.params['sessionId'];
-          const {stateDelta} = parseUpdateSessionRequest(req.body);
+          const {stateDelta} = parseUpdateSessionRequest(
+            req.body,
+            this.getCallerStateOptions(req),
+          );
 
           const session = await this.sessionService.getSession({
             appName,
@@ -2047,6 +2088,7 @@ export class AdkApiServer {
               assertCallerAllowedStateKeys(
                 updatedEvalCase.sessionInput.state,
                 'sessionInput.state',
+                this.getCallerStateOptions(req),
               );
             }
             await this.evalSetsManager.updateEvalCase(
@@ -2248,15 +2290,9 @@ export class AdkApiServer {
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
-      let parsed: ParsedRunAgentRequest;
-      try {
-        parsed = parseRunAgentRequest(req.body);
-      } catch (e: unknown) {
-        if (e instanceof InputValidationError) {
-          res.status(400).json({error: e.message});
-          return;
-        }
-        throw e;
+      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      if (!parsed) {
+        return;
       }
       const {
         appName,
@@ -2267,9 +2303,6 @@ export class AdkApiServer {
         stateDelta,
         customMetadata,
       } = parsed;
-      if (!this.authorizeTargetUser(req, res, userId)) {
-        return;
-      }
       let session: Session | undefined;
       try {
         session = await this.sessionService.getSession({
@@ -2527,8 +2560,9 @@ export class AdkApiServer {
 
     const resolveReasoningEngineRequest = async (
       body: Record<string, unknown>,
-      caller?: AuthenticatedCaller,
+      req: Request,
     ): Promise<ReasoningEngineRequest> => {
+      const caller = this.authenticatedCallers.get(req);
       const input = isJsonRecord(body['input']) ? body['input'] : {};
       const sources = [input, body];
 
@@ -2586,8 +2620,13 @@ export class AdkApiServer {
         return {status: 403, error: 'Forbidden'};
       }
 
+      const stateOptions = this.getCallerStateOptions(req);
       const stateDelta = pickField(sources, ['state_delta', 'stateDelta']);
-      const stateDeltaError = getCallerStateError(stateDelta, 'stateDelta');
+      const stateDeltaError = getCallerStateError(
+        stateDelta,
+        'stateDelta',
+        stateOptions,
+      );
       if (stateDeltaError) {
         return {status: 400, error: stateDeltaError};
       }
@@ -2597,7 +2636,7 @@ export class AdkApiServer {
       ]);
       const rawRunConfig = pickField(sources, ['run_config', 'runConfig']);
       const state = pickField([input], ['state']);
-      const stateError = getCallerStateError(state, 'state');
+      const stateError = getCallerStateError(state, 'state', stateOptions);
       if (stateError) {
         return {status: 400, error: stateError};
       }
@@ -2630,10 +2669,7 @@ export class AdkApiServer {
       const events: Event[] = [];
       let runStarted = false;
       try {
-        const request = await resolveReasoningEngineRequest(
-          body,
-          this.authenticatedCallers.get(req),
-        );
+        const request = await resolveReasoningEngineRequest(body, req);
         if (request.status !== undefined) {
           res.status(request.status).json({error: request.error});
           return;
@@ -2765,10 +2801,7 @@ export class AdkApiServer {
         let streaming = false;
         let runStarted = false;
         try {
-          const request = await resolveReasoningEngineRequest(
-            body,
-            this.authenticatedCallers.get(req),
-          );
+          const request = await resolveReasoningEngineRequest(body, req);
           if (request.status !== undefined) {
             res.status(request.status).json({error: request.error});
             return;
@@ -2845,15 +2878,9 @@ export class AdkApiServer {
     );
 
     app.post('/run_sse', async (req: Request, res: Response) => {
-      let parsed: ParsedRunAgentRequest;
-      try {
-        parsed = parseRunAgentRequest(req.body);
-      } catch (e: unknown) {
-        if (e instanceof InputValidationError) {
-          res.status(400).json({error: e.message});
-          return;
-        }
-        throw e;
+      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      if (!parsed) {
+        return;
       }
       const {
         appName,
@@ -2865,9 +2892,6 @@ export class AdkApiServer {
         stateDelta,
         customMetadata,
       } = parsed;
-      if (!this.authorizeTargetUser(req, res, userId)) {
-        return;
-      }
 
       let session: Session | undefined;
       try {
@@ -3935,7 +3959,10 @@ function parseUpdateMemoryRequest(rawBody: unknown): UpdateMemoryRequest {
  * `state_delta` at the JSON wire boundary and rejecting conflicting aliases or
  * disallowed state keys.
  */
-function parseUpdateSessionRequest(rawBody: unknown): UpdateSessionRequest {
+function parseUpdateSessionRequest(
+  rawBody: unknown,
+  options?: CallerStateKeyOptions,
+): UpdateSessionRequest {
   if (!isJsonRecord(rawBody)) {
     throw new InputValidationError('Update session request is invalid.');
   }
@@ -3957,7 +3984,7 @@ function parseUpdateSessionRequest(rawBody: unknown): UpdateSessionRequest {
   if (rawStateDelta === undefined || rawStateDelta === null) {
     throw new InputValidationError('Update session request is invalid.');
   }
-  assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta');
+  assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta', options);
   return {stateDelta: rawStateDelta};
 }
 
@@ -4000,8 +4027,10 @@ function parseOptionalInvocationId(
 
 /**
  * Validates and normalizes the JSON body for `POST /run` and `POST /run_sse`,
- * ensuring safe path segments, caller-allowed `stateDelta` keys, valid
- * optional `invocationId`, and at least one of `newMessage` or `invocationId`.
+ * ensuring safe path segments, plain-object `stateDelta`, valid optional
+ * `invocationId`, and at least one of `newMessage` or `invocationId`.
+ * Caller `stateDelta` key policy is validated after user authorization in
+ * `parseAndAuthorizeRunRequest`.
  */
 function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
   const body = rawBody === undefined ? {} : rawBody;
@@ -4017,7 +4046,9 @@ function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
   const rawStateDelta = body['stateDelta'];
   let stateDelta: Record<string, unknown> | undefined;
   if (rawStateDelta !== undefined && rawStateDelta !== null) {
-    assertCallerAllowedStateKeys(rawStateDelta, 'stateDelta');
+    if (!isJsonRecord(rawStateDelta)) {
+      throw new InputValidationError('stateDelta must be a plain object.');
+    }
     stateDelta = rawStateDelta;
   }
 
@@ -4295,12 +4326,13 @@ function getAppNameError(appName: unknown): string | undefined {
 function getCallerStateError(
   state: unknown,
   fieldName: string,
+  options?: CallerStateKeyOptions,
 ): string | undefined {
   if (state === undefined || state === null) {
     return undefined;
   }
   try {
-    assertCallerAllowedStateKeys(state, fieldName);
+    assertCallerAllowedStateKeys(state, fieldName, options);
     return undefined;
   } catch (e: unknown) {
     if (e instanceof InputValidationError) {
@@ -4311,14 +4343,19 @@ function getCallerStateError(
 }
 
 /**
- * Returns a plain-object copy of `state` containing only caller-allowed keys.
+ * Returns a plain-object copy of `state` containing only caller-allowed keys
+ * (`app:`, `user:`, and ordinary keys; omitting `temp:`, internal, and
+ * prototype keys).
  */
 function filterCallerAllowedState(
   state: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
   const filtered: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(publicState(state))) {
-    if (isCallerAllowedStateKey(key)) {
+    if (
+      !key.startsWith(State.TEMP_PREFIX) &&
+      isCallerAllowedStateKey(key, {allowAppState: true})
+    ) {
       Object.defineProperty(filtered, key, {
         value,
         writable: true,

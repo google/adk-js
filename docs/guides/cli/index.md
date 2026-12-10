@@ -166,7 +166,7 @@ On the client side, `AdkApiClient` (`new AdkApiClient({backendUrl, authToken})`)
 #### Loopback compatibility, non-loopback bind warnings, and public routes
 
 - **Loopback vs. non-loopback hosts:** The default `--host localhost` (as well as `127.0.0.0/8` and `::1`) permits unauthenticated local development when no authenticator or token is configured. Binding to a non-loopback host such as `--host 0.0.0.0` without `authentication`, `authToken`, or `ADK_AUTH_TOKEN` logs a startup `SECURITY WARNING` and continues starting.
-- **Public routes:** When authentication is active, the following routes remain public: `GET`/`HEAD /health`, `GET /` when `serveDebugUI` is `false`, `GET`/`HEAD /dev-ui/*` when `serveDebugUI` is `true`, and `GET /a2a/:appName/.well-known/agent-card.json` when `a2a` is enabled.
+- **Public routes:** When authentication is active, the following routes remain public: `GET`/`HEAD /health`, `GET`/`HEAD /`, `GET`/`HEAD /dev-ui/*` when `serveDebugUI` is `true`, and `GET /a2a/:appName/.well-known/agent-card.json` when `a2a` is enabled.
 - **Unauthorized responses:** Requests to any other route without valid credentials receive HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer realm="adk-api-server"` and `{error: 'Unauthorized'}`.
 
 #### Shared deployment tokens vs. per-user authenticators
@@ -226,7 +226,7 @@ When authentication is active and `enableDevRoutes` is `true`, all debug trace, 
 
 `AdkApiServer` exposes `PATCH /apps/:appName/users/:userId/sessions/:sessionId` on both `adk web` and `adk api_server` (regardless of `enableDevRoutes`) to update session state without running an agent.
 
-- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed `app:*`, `user:*`, `temp:*`, internal, or `__proto__` keys (checked via `assertCallerAllowedStateKeys`), return HTTP `400` before session lookup.
+- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed internal `__adk_internal_*` keys (bare or `app:`/`user:`/`temp:`-scoped), dangerous prototype keys (`__proto__`, `constructor`, `prototype`, bare or scoped), or nested own `__proto__` keys (checked via `assertCallerAllowedStateKeys`), return HTTP `400` before session lookup. Ordinary, `user:*`, and `temp:*` keys are allowed for all callers, while `app:*` keys are allowed only when authentication is disabled or the authenticated caller has `kind: 'service'` (returning HTTP `400` to `kind: 'user'` callers).
 - **Authorization, persistence, and response:** Enforces authentication (`401`) and `isUserAuthorizedForTarget(caller, userId)` (`403` before lookup), returns HTTP `404` (`{error: 'Session not found: <sessionId>'}`) when missing, appends a `p-<uuid>` user event with `actions.stateDelta`, and returns `publicSession(session)`.
 
 ### Resuming invocations over HTTP (`POST /run`, `POST /run_sse`)

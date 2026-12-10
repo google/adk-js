@@ -1008,6 +1008,223 @@ describe('deployToCloudRun', () => {
       expect(fs.rm).not.toHaveBeenCalled();
       expect(fs.cp).not.toHaveBeenCalled();
     });
+
+    it.each([
+      '--flag',
+      '-s',
+      '',
+      'Bad_Svc',
+      '1digit',
+      'svc-',
+      'svc\nRUN id',
+      'a'.repeat(64),
+    ])(
+      'rejects invalid serviceName %j before gcloud, staging, or spawning',
+      async (serviceName) => {
+        const rejection = deployToCloudRun({
+          ...defaultOptions,
+          serviceName,
+          tempFolder: undefined,
+        });
+        await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+        await expect(rejection).rejects.toThrow(/Invalid serviceName/);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['a', `a${'b'.repeat(61)}1`])(
+      'accepts valid Cloud Run serviceName boundary %j',
+      async (serviceName) => {
+        await deployToCloudRun({
+          ...defaultOptions,
+          serviceName,
+        });
+
+        expect(spawnMock).toHaveBeenCalledWith(
+          EXPECTED_GCLOUD_CMD,
+          expect.arrayContaining(
+            toExpectedGcloudArgs(['run', 'deploy', serviceName]),
+          ),
+          expect.any(Object),
+        );
+      },
+    );
+
+    it.each([
+      {
+        label: 'flag-like project',
+        overrides: {project: '--project-flag'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'short-flag project',
+        overrides: {project: '-p'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'dot project',
+        overrides: {project: '.'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'dot-dot project',
+        overrides: {project: '..'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'project with spaces',
+        overrides: {project: 'proj with spaces'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'project with newline',
+        overrides: {project: 'proj\nRUN id'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'colon-scoped project',
+        overrides: {project: 'example.com:my-proj'},
+        expectedError: /Invalid project/,
+      },
+      {
+        label: 'flag-like region',
+        overrides: {region: '--region-flag'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'short-flag region',
+        overrides: {region: '-r'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'dot region',
+        overrides: {region: '.'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'dot-dot region',
+        overrides: {region: '..'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'region with dot',
+        overrides: {region: 'us.east1'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'region with space',
+        overrides: {region: 'us central1'},
+        expectedError: /Invalid region/,
+      },
+      {
+        label: 'region with newline',
+        overrides: {region: 'us-central1\nRUN id'},
+        expectedError: /Invalid region/,
+      },
+    ])(
+      'rejects explicit $label before gcloud, AgentLoader, staging, or spawning',
+      async ({overrides, expectedError}) => {
+        const rejection = deployToCloudRun({
+          ...defaultOptions,
+          tempFolder: undefined,
+          ...overrides,
+        });
+        await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+        await expect(rejection).rejects.toThrow(expectedError);
+
+        expect(AgentLoader).not.toHaveBeenCalled();
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+        expect(spawnMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      {
+        label: 'invalid gcloud-resolved project',
+        overrides: {project: ''},
+        gcloudProject: '--evil\n',
+        gcloudRegion: 'us-central1\n',
+        expectedError: /Invalid project/,
+        isInputValidation: true,
+      },
+      {
+        label: 'colon-scoped gcloud-resolved project',
+        overrides: {project: ''},
+        gcloudProject: 'example.com:my-proj\n',
+        gcloudRegion: 'us-central1\n',
+        expectedError: /Invalid project/,
+        isInputValidation: true,
+      },
+      {
+        label: 'unset gcloud-resolved region',
+        overrides: {region: ''},
+        gcloudProject: 'gcloud-project\n',
+        gcloudRegion: '(unset)\n',
+        expectedError: /Region is not specified/,
+        isInputValidation: false,
+      },
+      {
+        label: 'flag-like gcloud-resolved region',
+        overrides: {region: ''},
+        gcloudProject: 'gcloud-project\n',
+        gcloudRegion: '--evil\n',
+        expectedError: /Invalid region/,
+        isInputValidation: true,
+      },
+      {
+        label: 'dotted gcloud-resolved region',
+        overrides: {region: ''},
+        gcloudProject: 'gcloud-project\n',
+        gcloudRegion: 'us.east1\n',
+        expectedError: /Invalid region/,
+        isInputValidation: true,
+      },
+    ])(
+      'rejects $label before staging or spawning gcloud run deploy',
+      async ({
+        overrides,
+        gcloudProject,
+        gcloudRegion,
+        expectedError,
+        isInputValidation,
+      }) => {
+        spawnMock.mockImplementation((_cmd: string, args: string[]) => {
+          const subArgs = getGcloudSubcommandArgs(args);
+          if (subArgs[2] === 'project') {
+            return createSpawnChild({stdout: gcloudProject});
+          }
+          if (subArgs[2] === 'run/region') {
+            return createSpawnChild({stdout: gcloudRegion});
+          }
+          return createSpawnChild();
+        });
+
+        const rejection = deployToCloudRun({
+          ...defaultOptions,
+          tempFolder: undefined,
+          ...overrides,
+        });
+        await expect(rejection).rejects.toThrow(expectedError);
+        if (isInputValidation) {
+          await expect(rejection).rejects.toBeInstanceOf(InputValidationError);
+        }
+
+        expect(createTempDir).not.toHaveBeenCalled();
+        expect(fs.rm).not.toHaveBeenCalled();
+        expect(fs.cp).not.toHaveBeenCalled();
+        const runDeployCalls = spawnMock.mock.calls.filter(
+          (call) => getGcloudSubcommandArgs(call[1] as string[])[0] === 'run',
+        );
+        expect(runDeployCalls).toHaveLength(0);
+      },
+    );
   });
 
   describe('service URI options', () => {

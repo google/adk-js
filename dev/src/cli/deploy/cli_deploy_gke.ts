@@ -4,7 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {LogLevel, validatePathSegment} from '@google/adk';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  InputValidationError,
+  LogLevel,
+  validatePathSegment,
+} from '@google/adk';
 import {createHash} from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -115,6 +121,15 @@ const K8S_SECRET_MANIFEST_MODE = 0o600;
 const K8S_TEMP_DIR_MODE = 0o700;
 const K8S_STARTUP_PROBE_PERIOD_SECONDS = 5;
 const K8S_STARTUP_PROBE_FAILURE_THRESHOLD = 24;
+
+function assertValidGkeProjectId(project: string): void {
+  assertSafeGcpProjectId(project, 'project');
+  if (project.includes(':')) {
+    throw new InputValidationError(
+      `Invalid project ${JSON.stringify(project)}: colon-scoped project IDs are not supported in generated container image references or Dockerfiles.`,
+    );
+  }
+}
 
 function assertValidClusterName(
   clusterName: string | undefined,
@@ -282,9 +297,9 @@ export function createGkeDeploymentManifest(
 ): string {
   assertValidK8sServiceName(options.serviceName);
   assertValidPort(options.port);
-  assertSafeDockerfileToken(options.project, 'project');
+  assertValidGkeProjectId(options.project);
   if (options.region !== undefined && options.region !== '') {
-    assertSafeDockerfileToken(options.region, 'region');
+    assertSafeGcpLocation(options.region, 'region');
   }
   const adkVersion = options.adkVersion ?? version;
   assertSafeNpmVersion(adkVersion);
@@ -490,21 +505,22 @@ export async function deployToGke(options: DeployToGkeOptions): Promise<void> {
 
   const region = options.region || undefined;
   if (region !== undefined) {
-    assertSafeDockerfileToken(region, 'region');
+    assertSafeGcpLocation(region, 'region');
   }
 
+  let project: string;
   if (options.project) {
-    assertSafeDockerfileToken(options.project, 'project');
-  }
-  const project =
-    options.project || (await resolveDefaultFromGcloudConfig('project'));
-  if (!project || project === '(unset)') {
-    throw new Error(
-      'Project is not specified and default value for "project" is not set in gcloud config. Please specify project with --project option or set default value running "gcloud config set project YOUR_PROJECT".',
-    );
-  }
-  assertSafeDockerfileToken(project, 'project');
-  if (!options.project) {
+    assertValidGkeProjectId(options.project);
+    project = options.project;
+  } else {
+    const resolvedProject = await resolveDefaultFromGcloudConfig('project');
+    if (!resolvedProject || resolvedProject === '(unset)') {
+      throw new Error(
+        'Project is not specified and default value for "project" is not set in gcloud config. Please specify project with --project option or set default value running "gcloud config set project YOUR_PROJECT".',
+      );
+    }
+    assertValidGkeProjectId(resolvedProject);
+    project = resolvedProject;
     logger.info(
       `--project option is not provided, using default project from gcloud config: ${project}`,
     );
