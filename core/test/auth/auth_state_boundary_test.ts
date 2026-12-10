@@ -31,6 +31,7 @@ import {
   tempInternalStateKey,
   ToolContextCredentialStore,
 } from '@google/adk';
+import type {Content} from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v4';
 
@@ -72,6 +73,55 @@ async function collectEvents(
     events.push(event);
   }
   return events;
+}
+
+/**
+ * Returns the `adk_request_credential` call in `events` together with the
+ * `state` it published, and the callback response that answers it.
+ */
+function authRequestFrom(events: Event[]): {
+  fcId: string;
+  callbackMessage: Content;
+} {
+  const call = events
+    .flatMap((event) => getFunctionCalls(event))
+    .find((fc) => fc.name === REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
+  expect(call?.id).toBeDefined();
+  const args = call?.args as
+    {auth_config?: AuthConfig; authConfig?: AuthConfig} | undefined;
+  const requested = args?.auth_config ?? args?.authConfig;
+  const emittedState = requested?.exchangedAuthCredential?.oauth2?.state;
+  expect(emittedState).toBeDefined();
+  // The request the client reads carries the client id it needs, and none of
+  // the agent's secrets.
+  expect(requested?.rawAuthCredential?.oauth2?.clientId).toBe('retry-client');
+  expect(requested?.rawAuthCredential?.oauth2?.clientSecret).toBeUndefined();
+  expect(
+    requested?.exchangedAuthCredential?.oauth2?.clientSecret,
+  ).toBeUndefined();
+
+  return {
+    fcId: call!.id!,
+    callbackMessage: {
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            id: call!.id!,
+            name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+            response: {
+              exchangedAuthCredential: {
+                authType: AuthCredentialTypes.OAUTH2,
+                oauth2: {
+                  authResponseUri: `https://app.example.com/callback?code=auth-code-1&state=${emittedState}`,
+                },
+              },
+            },
+          },
+        },
+      ],
+    },
+  };
 }
 
 const API_KEY_SCHEME: AuthScheme = {
@@ -784,8 +834,12 @@ describe('auth internal state boundary', () => {
     const protectedTool = new FunctionTool({
       name: 'callOAuthService',
       description: 'Calls a service with an exchanged OAuth2 access token.',
-      execute: (_args, toolContext?: Context) => {
-        const authResponse = toolContext?.getAuthResponse(authConfig);
+      execute: async (_args, toolContext?: Context) => {
+        // The async variant, because the sign-in response is stored
+        // unexchanged: the request event it came back through is redacted, so
+        // AuthPreprocessor had no client secret to redeem the code with.
+        const authResponse =
+          await toolContext?.getAuthResponseAsync(authConfig);
         if (!authResponse?.oauth2?.accessToken) {
           toolContext?.requestCredential(authConfig);
           return {status: 'auth_required'};
@@ -844,16 +898,7 @@ describe('auth internal state boundary', () => {
         newMessage: {role: 'user', parts: [{text: 'Call service'}]},
       }),
     );
-    const authRequestCall = turn1Events
-      .flatMap((event) => getFunctionCalls(event))
-      .find((call) => call.name === REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
-    expect(authRequestCall?.id).toBeDefined();
-    const authRequestArgs = authRequestCall?.args as
-      {auth_config?: AuthConfig; authConfig?: AuthConfig} | undefined;
-    const emittedState = (
-      authRequestArgs?.auth_config ?? authRequestArgs?.authConfig
-    )?.exchangedAuthCredential?.oauth2?.state;
-    expect(emittedState).toBeDefined();
+    const firstRequest = authRequestFrom(turn1Events);
 
     // Malformed credential response in turn 2 must not burn the auth request.
     await collectEvents(
@@ -865,7 +910,7 @@ describe('auth internal state boundary', () => {
           parts: [
             {
               functionResponse: {
-                id: authRequestCall?.id,
+                id: firstRequest.fcId,
                 name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
                 response: {malformed: true},
               },
@@ -875,26 +920,6 @@ describe('auth internal state boundary', () => {
       }),
     );
     expect(seenTokens).toEqual([]);
-
-    const validCallbackMessage = {
-      role: 'user' as const,
-      parts: [
-        {
-          functionResponse: {
-            id: authRequestCall?.id,
-            name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
-            response: {
-              exchangedAuthCredential: {
-                authType: AuthCredentialTypes.OAUTH2,
-                oauth2: {
-                  authResponseUri: `https://app.example.com/callback?code=auth-code-1&state=${emittedState}`,
-                },
-              },
-            },
-          },
-        },
-      ],
-    };
 
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
@@ -910,24 +935,26 @@ describe('auth internal state boundary', () => {
       );
 
     try {
-      // Transient token exchange failure in turn 3 rejects before agent response.
-      await expect(
-        collectEvents(
-          runner.runAsync({
-            userId: 'user-1',
-            sessionId: session.id,
-            newMessage: validCallbackMessage,
-          }),
-        ),
-      ).rejects.toThrow('transient token endpoint failure');
+      // Turn 3: the token endpoint fails transiently, so the tool is handed a
+      // credential with no access token. It hands back no token and asks for a
+      // fresh sign-in rather than proceeding unauthenticated.
+      const turn3Events = await collectEvents(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: firstRequest.callbackMessage,
+        }),
+      );
       expect(seenTokens).toEqual([]);
+      const secondRequest = authRequestFrom(turn3Events);
+      expect(secondRequest.fcId).not.toBe(firstRequest.fcId);
 
-      // Retrying with the same fcId in turn 4 succeeds once exchange recovers.
+      // Turn 4: answering the fresh request succeeds once exchange recovers.
       await collectEvents(
         runner.runAsync({
           userId: 'user-1',
           sessionId: session.id,
-          newMessage: validCallbackMessage,
+          newMessage: secondRequest.callbackMessage,
         }),
       );
       expect(seenTokens).toEqual(['exchanged-oauth-token']);
@@ -937,7 +964,7 @@ describe('auth internal state boundary', () => {
         runner.runAsync({
           userId: 'user-1',
           sessionId: session.id,
-          newMessage: validCallbackMessage,
+          newMessage: secondRequest.callbackMessage,
         }),
       );
       expect(seenTokens).toEqual(['exchanged-oauth-token']);
@@ -965,8 +992,12 @@ describe('auth internal state boundary', () => {
     const protectedTool = new FunctionTool({
       name: 'callOAuthService',
       description: 'Calls a service with an exchanged OAuth2 access token.',
-      execute: (_args, toolContext?: Context) => {
-        const authResponse = toolContext?.getAuthResponse(authConfig);
+      execute: async (_args, toolContext?: Context) => {
+        // The async variant, because the sign-in response is stored
+        // unexchanged: the request event it came back through is redacted, so
+        // AuthPreprocessor had no client secret to redeem the code with.
+        const authResponse =
+          await toolContext?.getAuthResponseAsync(authConfig);
         if (!authResponse?.oauth2?.accessToken) {
           toolContext?.requestCredential(authConfig);
           return {status: 'auth_required'};
@@ -1033,36 +1064,7 @@ describe('auth internal state boundary', () => {
         newMessage: {role: 'user', parts: [{text: 'Call service'}]},
       }),
     );
-    const authRequestCall = turn1Events
-      .flatMap((event) => getFunctionCalls(event))
-      .find((call) => call.name === REQUEST_CREDENTIAL_FUNCTION_CALL_NAME);
-    expect(authRequestCall?.id).toBeDefined();
-    const authRequestArgs = authRequestCall?.args as
-      {auth_config?: AuthConfig; authConfig?: AuthConfig} | undefined;
-    const emittedState = (
-      authRequestArgs?.auth_config ?? authRequestArgs?.authConfig
-    )?.exchangedAuthCredential?.oauth2?.state;
-    expect(emittedState).toBeDefined();
-
-    const validCallbackMessage = {
-      role: 'user' as const,
-      parts: [
-        {
-          functionResponse: {
-            id: authRequestCall?.id,
-            name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
-            response: {
-              exchangedAuthCredential: {
-                authType: AuthCredentialTypes.OAUTH2,
-                oauth2: {
-                  authResponseUri: `https://app.example.com/callback?code=auth-code-1&state=${emittedState}`,
-                },
-              },
-            },
-          },
-        },
-      ],
-    };
+    const firstRequest = authRequestFrom(turn1Events);
 
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
@@ -1078,17 +1080,18 @@ describe('auth internal state boundary', () => {
       );
 
     try {
-      // Turn 2: transient token exchange failure rejects before emitting a tool response.
-      await expect(
-        collectEvents(
-          runner.runAsync({
-            userId: 'user-1',
-            sessionId: session.id,
-            newMessage: validCallbackMessage,
-          }),
-        ),
-      ).rejects.toThrow('transient 503 token endpoint failure');
+      // Turn 2: the token endpoint fails transiently, so the tool gets no
+      // access token and asks for a fresh sign-in.
+      const turn2Events = await collectEvents(
+        runner.runAsync({
+          userId: 'user-1',
+          sessionId: session.id,
+          newMessage: firstRequest.callbackMessage,
+        }),
+      );
       expect(seenTokens).toEqual([]);
+      const secondRequest = authRequestFrom(turn2Events);
+      expect(secondRequest.fcId).not.toBe(firstRequest.fcId);
 
       // Turn 3: unrelated user message elicits an intervening agent event.
       await collectEvents(
@@ -1100,12 +1103,13 @@ describe('auth internal state boundary', () => {
       );
       expect(seenTokens).toEqual([]);
 
-      // Turn 4: retrying the same fcId still succeeds despite the intervening turn.
+      // Turn 4: answering the fresh request still succeeds despite the
+      // intervening turn.
       await collectEvents(
         runner.runAsync({
           userId: 'user-1',
           sessionId: session.id,
-          newMessage: validCallbackMessage,
+          newMessage: secondRequest.callbackMessage,
         }),
       );
       expect(seenTokens).toEqual(['exchanged-oauth-token']);
@@ -1115,7 +1119,7 @@ describe('auth internal state boundary', () => {
         runner.runAsync({
           userId: 'user-1',
           sessionId: session.id,
-          newMessage: validCallbackMessage,
+          newMessage: secondRequest.callbackMessage,
         }),
       );
       expect(seenTokens).toEqual(['exchanged-oauth-token']);

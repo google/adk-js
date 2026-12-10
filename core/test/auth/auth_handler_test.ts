@@ -116,6 +116,62 @@ describe('AuthHandler', () => {
 
       expect(response).toBeUndefined();
     });
+
+    it('restores the configured OAuth2 client onto the stored response', () => {
+      // The stored response came back through the client, so it holds no
+      // secret. The client identity is the agent's, and the configured
+      // credential is the only authority for it.
+      const handler = new AuthHandler({
+        credentialKey: 'testKey',
+        authScheme: {
+          type: 'oauth2',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://auth.com',
+              tokenUrl: 'https://token.com',
+              scopes: {},
+            },
+          },
+        },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'configured-id', clientSecret: 'configured'},
+        },
+      });
+      const state = new State({
+        [tempInternalStateKey('auth_testKey')]: {
+          authType: 'oauth2',
+          oauth2: {authCode: 'code-1', clientId: 'client-supplied-id'},
+        },
+      });
+
+      const response = handler.getAuthResponse(state);
+
+      expect(response?.oauth2?.clientId).toBe('configured-id');
+      expect(response?.oauth2?.clientSecret).toBe('configured');
+      expect(response?.oauth2?.authCode).toBe('code-1');
+    });
+  });
+
+  describe('hasAuthResponse', () => {
+    it('reports a stored response without exchanging it', () => {
+      const handler = new AuthHandler({
+        credentialKey: 'testKey',
+        authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
+      });
+
+      expect(handler.hasAuthResponse(new State())).toBe(false);
+      expect(
+        handler.hasAuthResponse(
+          new State({
+            [tempInternalStateKey('auth_testKey')]: {
+              authType: 'apiKey',
+              apiKey: 'testToken',
+            },
+          }),
+        ),
+      ).toBe(true);
+    });
   });
 
   describe('parseAndStoreAuthResponse', () => {
@@ -166,6 +222,10 @@ describe('AuthHandler', () => {
             },
           },
         },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'id', clientSecret: 'secret'},
+        },
         exchangedAuthCredential: {
           authType: AuthCredentialTypes.OAUTH2,
           oauth2: {authCode: '123'},
@@ -178,9 +238,46 @@ describe('AuthHandler', () => {
 
       expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
         authType: 'oauth2',
-        oauth2: {accessToken: 'mockAccessToken'},
+        oauth2: {accessToken: 'mockAccessToken', clientSecret: undefined},
       });
       expect(state.get('temp:testKey')).toBeUndefined();
+    });
+
+    it('stores the response unexchanged when no client secret is available', async () => {
+      // The LlmAgent path: AuthPreprocessor reads this config back off the
+      // redacted adk_request_credential event, so there is no secret to
+      // authenticate a token request with. The code is kept for the tool,
+      // which still holds the configured credential, to redeem.
+      const authConfig: AuthConfig = {
+        credentialKey: 'testKey',
+        authScheme: {
+          type: 'oauth2',
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://auth.com',
+              tokenUrl: 'https://token.com',
+              scopes: {},
+            },
+          },
+        },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'id'},
+        },
+        exchangedAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {authCode: '123'},
+        },
+      };
+      const handler = new AuthHandler(authConfig);
+      const state = new State();
+
+      await handler.parseAndStoreAuthResponse(state);
+
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
+        authType: 'oauth2',
+        oauth2: {authCode: '123', clientId: 'id', clientSecret: undefined},
+      });
     });
 
     it('throws when credentialKey is an empty string', async () => {
@@ -412,6 +509,134 @@ describe('AuthHandler', () => {
       expect(request.exchangedAuthCredential?.oauth2?.authUri).toContain(
         'https://auth.com',
       );
+    });
+  });
+
+  // The request travels to the client in an adk_request_credential call and is
+  // kept in session history, so none of the agent's own secrets may ride along.
+  describe('generateAuthRequest redaction', () => {
+    /** Builds a non-interactive config around `credential`. */
+    function requestFor(credential: AuthCredential): AuthConfig {
+      return new AuthHandler({
+        credentialKey: 'testKey',
+        authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
+        rawAuthCredential: credential,
+        exchangedAuthCredential: credential,
+      }).generateAuthRequest();
+    }
+
+    it('redacts the OAuth2 client secret and keeps the client id', () => {
+      const request = new AuthHandler(
+        authConfigWithOAuth2({}),
+      ).generateAuthRequest();
+
+      expect(request.rawAuthCredential?.oauth2?.clientSecret).toBeUndefined();
+      expect(
+        request.exchangedAuthCredential?.oauth2?.clientSecret,
+      ).toBeUndefined();
+      expect(request.rawAuthCredential?.oauth2?.clientId).toBe('id');
+    });
+
+    it('redacts an api key', () => {
+      const request = requestFor({
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: 'configured-api-key',
+      });
+
+      expect(request.rawAuthCredential?.apiKey).toBeUndefined();
+      expect(request.exchangedAuthCredential?.apiKey).toBeUndefined();
+    });
+
+    it('redacts an HTTP basic password and keeps the username', () => {
+      const request = requestFor({
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'basic',
+          credentials: {username: 'the-user', password: 'the-password'},
+        },
+      });
+
+      expect(
+        request.rawAuthCredential?.http?.credentials.password,
+      ).toBeUndefined();
+      expect(request.rawAuthCredential?.http?.credentials.username).toBe(
+        'the-user',
+      );
+    });
+
+    it('redacts an HTTP bearer token', () => {
+      const request = requestFor({
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'bearer',
+          credentials: {token: 'the-bearer-token'},
+        },
+      });
+
+      expect(
+        request.rawAuthCredential?.http?.credentials.token,
+      ).toBeUndefined();
+      expect(
+        request.exchangedAuthCredential?.http?.credentials.token,
+      ).toBeUndefined();
+      // The scheme itself is not a secret and the client is told it.
+      expect(request.rawAuthCredential?.http?.scheme).toBe('bearer');
+    });
+
+    it('redacts additional HTTP headers, which can carry a secret of their own', () => {
+      const request = requestFor({
+        authType: AuthCredentialTypes.HTTP,
+        http: {
+          scheme: 'bearer',
+          credentials: {token: 'the-bearer-token'},
+          additionalHeaders: {'X-Api-Secret': 'header-secret'},
+        },
+      });
+
+      expect(
+        request.rawAuthCredential?.http?.additionalHeaders,
+      ).toBeUndefined();
+      expect(
+        request.exchangedAuthCredential?.http?.additionalHeaders,
+      ).toBeUndefined();
+    });
+
+    it('redacts a service account private key and keeps the rest', () => {
+      const request = requestFor({
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {
+          serviceAccountCredential: {
+            type: 'service_account',
+            projectId: 'the-project',
+            privateKeyId: 'the-key-id',
+            privateKey: '-----BEGIN PRIVATE KEY-----secret',
+            clientEmail: 'sa@the-project.iam.gserviceaccount.com',
+            clientId: 'the-client-id',
+            authUri: 'https://accounts.google.com/o/oauth2/auth',
+            tokenUri: 'https://oauth2.googleapis.com/token',
+            authProviderX509CertUrl:
+              'https://www.googleapis.com/oauth2/v1/certs',
+            clientX509CertUrl:
+              'https://www.googleapis.com/robot/v1/metadata/x509/sa',
+            universeDomain: 'googleapis.com',
+          },
+        },
+      });
+
+      const credential =
+        request.rawAuthCredential?.serviceAccount?.serviceAccountCredential;
+      expect(credential?.privateKey).toBe('');
+      expect(credential?.clientEmail).toBe(
+        'sa@the-project.iam.gserviceaccount.com',
+      );
+    });
+
+    it('leaves the credentials the handler holds untouched', () => {
+      const authConfig = authConfigWithOAuth2({});
+
+      new AuthHandler(authConfig).generateAuthRequest();
+
+      expect(authConfig.rawAuthCredential?.oauth2?.clientSecret).toBe('secret');
     });
   });
 
@@ -774,7 +999,14 @@ describe('AuthHandler generateAuthRequest copies', () => {
     const request = handler.generateAuthRequest();
 
     expect(request).not.toBe(authConfig);
-    expect(request).toEqual(authConfig);
+    // Equal but for the redacted api key, which is the agent's own secret.
+    expect(request).toEqual({
+      ...authConfig,
+      exchangedAuthCredential: {
+        authType: AuthCredentialTypes.API_KEY,
+        apiKey: undefined,
+      },
+    });
     expect(request.exchangedAuthCredential).not.toBe(
       authConfig.exchangedAuthCredential,
     );
@@ -793,7 +1025,23 @@ describe('AuthHandler generateAuthRequest copies', () => {
     const request = handler.generateAuthRequest();
 
     expect(request).not.toBe(authConfig);
-    expect(request).toEqual(authConfig);
+    expect(request).toEqual({
+      ...authConfig,
+      rawAuthCredential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        apiKey: undefined,
+        oauth2: {
+          clientId: 'id',
+          clientSecret: undefined,
+          redirectUri: 'https://redirect.com',
+        },
+      },
+      exchangedAuthCredential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        apiKey: undefined,
+        oauth2: {authUri: 'https://auth.com/existing'},
+      },
+    });
 
     exchangedOAuth2(request).authResponseUri = 'https://redirect.com/?code=abc';
     expect(
@@ -801,7 +1049,7 @@ describe('AuthHandler generateAuthRequest copies', () => {
     ).toBeUndefined();
   });
 
-  it('returns a copy of the raw credential when it already has an auth URI', () => {
+  it('returns a redacted copy of the raw credential when it already has an auth URI', () => {
     const authConfig = authConfigWithOAuth2({
       authUri: 'https://auth.com/prebuilt',
     });
@@ -812,9 +1060,14 @@ describe('AuthHandler generateAuthRequest copies', () => {
     expect(request.exchangedAuthCredential).not.toBe(
       authConfig.rawAuthCredential,
     );
-    expect(request.exchangedAuthCredential).toEqual(
-      authConfig.rawAuthCredential,
-    );
+    expect(request.exchangedAuthCredential).toEqual({
+      ...authConfig.rawAuthCredential,
+      apiKey: undefined,
+      oauth2: {
+        ...authConfig.rawAuthCredential?.oauth2,
+        clientSecret: undefined,
+      },
+    });
     expect(request.credentialKey).toBe('testKey');
   });
 

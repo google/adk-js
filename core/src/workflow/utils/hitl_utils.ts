@@ -208,12 +208,18 @@ export function createRequestInputResponse(
 // Auth-credential utilities (auth gate)
 // ---------------------------------------------------------------------------
 
-/** Whether a credential for the given auth config already exists in state. */
+/**
+ * Whether a credential for the given auth config already exists in state.
+ *
+ * A presence check, so it uses `hasAuthResponse` rather than reading the
+ * credential: asking whether the user has signed in must not itself spend the
+ * authorization code on a token request.
+ */
 export function hasAuthCredential(
   authConfig: AuthConfig,
   state: State,
 ): boolean {
-  return new AuthHandler(authConfig).getAuthResponse(state) !== undefined;
+  return new AuthHandler(authConfig).hasAuthResponse(state);
 }
 
 /**

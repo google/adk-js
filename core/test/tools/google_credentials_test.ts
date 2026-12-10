@@ -604,7 +604,7 @@ describe('GoogleCredentials', () => {
 
       const manager = new GoogleCredentialsManager(jwtConfig);
       const toolContext = createTestToolContext();
-      const getAuthSpy = vi.spyOn(toolContext, 'getAuthResponse');
+      const getAuthSpy = vi.spyOn(toolContext, 'getAuthResponseAsync');
       const requestCredSpy = vi.spyOn(toolContext, 'requestCredential');
 
       const resolved = await manager.getValidCredentials(toolContext);
@@ -902,7 +902,7 @@ describe('GoogleCredentials', () => {
       ).toBe(1);
 
       const missingOAuthContext = createTestToolContext();
-      vi.spyOn(missingOAuthContext, 'getAuthResponse').mockReturnValue({
+      vi.spyOn(missingOAuthContext, 'getAuthResponseAsync').mockResolvedValue({
         authType: AuthCredentialTypes.API_KEY,
         apiKey: 'not-oauth2',
       });
@@ -911,7 +911,7 @@ describe('GoogleCredentials', () => {
       ).rejects.toThrow(/The OAuth response has no OAuth2 credential/);
 
       const resumedContext = createTestToolContext();
-      vi.spyOn(resumedContext, 'getAuthResponse').mockReturnValue({
+      vi.spyOn(resumedContext, 'getAuthResponseAsync').mockResolvedValue({
         authType: AuthCredentialTypes.OAUTH2,
         oauth2: {
           clientId: 'client-1',

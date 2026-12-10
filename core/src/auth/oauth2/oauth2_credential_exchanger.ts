@@ -171,14 +171,15 @@ export async function exchangeAuthorizationCode({
     );
   }
 
+  // A public client posts no secret and authenticates the token request with
+  // PKCE, so only the client id and the code are required here.
   if (
     !authCredential.oauth2?.clientId ||
-    !authCredential.oauth2?.clientSecret ||
     (!authCredential.oauth2?.authCode &&
       !authCredential.oauth2?.authResponseUri)
   ) {
     throw new CredentialExchangeError(
-      'clientId, clientSecret, and either authCode or authResponseUri are required for authorization code exchange.',
+      'clientId and either authCode or authResponseUri are required for authorization code exchange.',
     );
   }
 
