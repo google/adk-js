@@ -120,7 +120,7 @@ Each service has its own constructor, so the options are listed per service.
 
 `InMemorySessionService` takes no options. Sessions, app state and user state live in maps inside the instance, so two instances do not share anything.
 
-`createSession` removes leading and trailing whitespace from `sessionId`, so a session created as `' abc '` is stored and found as `'abc'`. An id that is empty or only whitespace gets a generated UUID instead. Appending an event to a session the service does not hold logs a warning and returns the event without storing it.
+`createSession`, `getSession` and `deleteSession` remove leading and trailing whitespace from `sessionId`, so a session created as `' abc '` is stored and found as `'abc'`. An id that is empty or only whitespace gets a generated UUID instead. `createSession` rejects an id that already exists with `AlreadyExistsError`. Appending an event to a session the service does not hold logs a warning and returns the event without storing it.
 
 ### DatabaseSessionService
 
@@ -198,7 +198,7 @@ Callers should re-read the session with `getSession` and retry. For backward com
 These limits apply today.
 
 - `DatabaseSessionService` needs the MikroORM driver package for its scheme. A missing driver surfaces as an error the first time the service connects, not at import.
-- Only `InMemorySessionService.createSession` trims whitespace from a session id. Lookups, `DatabaseSessionService` and `VertexAiSessionService` use the id as given.
+- Only `InMemorySessionService` trims whitespace from a session id. `DatabaseSessionService` and `VertexAiSessionService` use the id as given.
 - `DatabaseSessionService` reads `sqlite:///path` as an absolute path. A relative file needs the two-slash form, `sqlite://path`.
 - `InMemorySessionService` keeps everything in the process, so sessions do not survive a restart and are not shared between processes.
 - `VertexAiSessionService` is experimental and logs a warning when constructed. Its behavior can change in a later release, and it does not support Express Mode.

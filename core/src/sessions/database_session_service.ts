@@ -12,6 +12,7 @@ import type {
 } from '@mikro-orm/core';
 import type {MikroORMOptions as MikroDBOptions} from './db/operations.js';
 
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
 import {formatError} from '../utils/error_utils.js';
 import {newId} from '../utils/id_provider.js';
@@ -908,7 +909,7 @@ export class DatabaseSessionService extends BaseSessionService {
       userId,
     });
     if (existing) {
-      throw new Error(`Session with id ${id} already exists.`);
+      throw new AlreadyExistsError(`Session with id ${id} already exists.`);
     }
 
     let appStateModel = await em.findOne(StorageAppState, {appName});

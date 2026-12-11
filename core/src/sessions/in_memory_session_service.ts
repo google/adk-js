@@ -5,6 +5,7 @@
  */
 import {cloneDeep} from 'lodash-es';
 
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
 import {newId} from '../utils/id_provider.js';
 import {logger} from '../utils/logger.js';
@@ -71,6 +72,11 @@ export class InMemorySessionService extends BaseSessionService {
     state,
     sessionId,
   }: CreateSessionRequest): Promise<Session> {
+    const id = sessionId?.trim() || newId();
+    if (this.sessions[appName]?.[userId]?.[id]) {
+      throw new AlreadyExistsError(`Session with id ${id} already exists.`);
+    }
+
     const cleanedState = withoutInternalState(state);
     const sessionState: Record<string, unknown> = Object.create(null);
     for (const [key, value] of Object.entries(cleanedState ?? {})) {
@@ -87,9 +93,7 @@ export class InMemorySessionService extends BaseSessionService {
       }
     }
     const session = createSession({
-      // Surrounding whitespace is dropped so that a later lookup by the bare
-      // id finds the session, and a blank id gets a generated one.
-      id: sessionId?.trim() || newId(),
+      id,
       appName,
       userId,
       state: sessionState,
@@ -122,6 +126,7 @@ export class InMemorySessionService extends BaseSessionService {
     sessionId,
     config,
   }: GetSessionRequest): Promise<Session | undefined> {
+    sessionId = sessionId.trim();
     if (
       !this.sessions[appName] ||
       !this.sessions[appName][userId] ||
@@ -286,7 +291,7 @@ export class InMemorySessionService extends BaseSessionService {
       return;
     }
 
-    delete this.sessions[appName][userId][sessionId];
+    delete this.sessions[appName][userId][session.id];
   }
 
   override async appendEvent({
