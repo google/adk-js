@@ -13,6 +13,7 @@ import {
 import type {ResumabilityConfig} from '../apps/resumability_config.js';
 import {SessionArtifactService} from '../artifacts/session_artifact_service.js';
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
+import type {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
 import {
   Event,
   getFunctionCalls,
@@ -179,6 +180,13 @@ export interface InvocationContextParams {
    * invocation completes.
    */
   eventsCompactionConfig?: EventsCompactionConfig;
+  /**
+   * Optional invocation-scoped {@link BaseCodeExecutor} override (for example,
+   * the built-in code executor enabled for the root agent when
+   * `runConfig.supportCfc` is true). Applies only to the owning agent and is
+   * not inherited by sub-agents.
+   */
+  codeExecutor?: BaseCodeExecutor;
 }
 
 /**
@@ -253,6 +261,32 @@ class InvocationCostManager {
       );
     }
   }
+}
+
+const CODE_EXECUTOR_SCOPE = Symbol('google.adk.codeExecutorScope');
+
+interface CodeExecutorScope {
+  readonly agent?: BaseAgent;
+  readonly executor: BaseCodeExecutor;
+  readonly suppressed: boolean;
+}
+
+function hasCodeExecutorScope(
+  value: object,
+): value is {readonly [CODE_EXECUTOR_SCOPE]: CodeExecutorScope} {
+  return CODE_EXECUTOR_SCOPE in value;
+}
+
+function attachCodeExecutorScope(
+  target: InvocationContext,
+  scope: CodeExecutorScope,
+): void {
+  Object.defineProperty(target, CODE_EXECUTOR_SCOPE, {
+    value: scope,
+    enumerable: true,
+    writable: false,
+    configurable: false,
+  });
 }
 
 /**
@@ -475,6 +509,17 @@ export class InvocationContext {
   eventsCompactionConfig?: EventsCompactionConfig;
 
   /**
+   * Optional invocation-scoped {@link BaseCodeExecutor} override for the owning
+   * agent.
+   *
+   * Set by `Runner` when `runConfig.supportCfc` is enabled so the root agent
+   * uses a built-in code executor for this invocation without mutating the
+   * shared agent instance. Sub-agent contexts created from this context do not
+   * inherit the override.
+   */
+  readonly codeExecutor?: BaseCodeExecutor;
+
+  /**
    * @param params The parameters for creating an invocation context.
    */
   constructor(params: InvocationContextParams) {
@@ -528,6 +573,56 @@ export class InvocationContext {
         .invocationCostManager ?? new InvocationCostManager();
     this.liveRequestQueue = params.liveRequestQueue;
     this.liveSessionResumptionHandle = params.liveSessionResumptionHandle;
+
+    const inheritedScope = hasCodeExecutorScope(params)
+      ? params[CODE_EXECUTOR_SCOPE]
+      : undefined;
+    if (params.codeExecutor !== undefined) {
+      if (inheritedScope && inheritedScope.executor === params.codeExecutor) {
+        if (
+          inheritedScope.agent !== undefined &&
+          params.agent !== inheritedScope.agent
+        ) {
+          this.codeExecutor = undefined;
+          attachCodeExecutorScope(this, {
+            agent: inheritedScope.agent,
+            executor: inheritedScope.executor,
+            suppressed: true,
+          });
+        } else {
+          this.codeExecutor = params.codeExecutor;
+          attachCodeExecutorScope(this, {
+            agent: inheritedScope.agent,
+            executor: inheritedScope.executor,
+            suppressed: false,
+          });
+        }
+      } else {
+        this.codeExecutor = params.codeExecutor;
+        attachCodeExecutorScope(this, {
+          agent: params.agent,
+          executor: params.codeExecutor,
+          suppressed: false,
+        });
+      }
+    } else if (inheritedScope?.suppressed) {
+      if (
+        inheritedScope.agent !== undefined &&
+        params.agent === inheritedScope.agent
+      ) {
+        this.codeExecutor = inheritedScope.executor;
+        attachCodeExecutorScope(this, {
+          agent: inheritedScope.agent,
+          executor: inheritedScope.executor,
+          suppressed: false,
+        });
+      } else {
+        this.codeExecutor = undefined;
+        attachCodeExecutorScope(this, inheritedScope);
+      }
+    } else {
+      this.codeExecutor = undefined;
+    }
   }
 
   /**
@@ -778,7 +873,11 @@ export class InvocationContext {
    * fields (`session`, …) stay shared by reference.
    */
   clone(overrides: Partial<InvocationContextParams> = {}): InvocationContext {
-    return new InvocationContext({...this, ...overrides});
+    const nextParams = {...this, ...overrides};
+    if (Object.hasOwn(overrides, 'codeExecutor')) {
+      Reflect.deleteProperty(nextParams, CODE_EXECUTOR_SCOPE);
+    }
+    return new InvocationContext(nextParams);
   }
 }
 
@@ -1368,4 +1467,31 @@ export function requireAgent(ctx: InvocationContext): BaseAgent {
     );
   }
   return ctx.agent;
+}
+
+/**
+ * Returns the invocation-scoped {@link BaseCodeExecutor} override when it
+ * applies to `agent`, or `undefined` otherwise.
+ *
+ * @internal
+ */
+export function getCodeExecutorOverride(
+  ctx: InvocationContext,
+  agent: BaseAgent,
+): BaseCodeExecutor | undefined {
+  if (!ctx.codeExecutor) {
+    return undefined;
+  }
+  if (hasCodeExecutorScope(ctx)) {
+    const scope = ctx[CODE_EXECUTOR_SCOPE];
+    if (scope.executor === ctx.codeExecutor) {
+      if (scope.agent !== undefined) {
+        return scope.agent === agent ? ctx.codeExecutor : undefined;
+      }
+      return !agent.parentAgent ? ctx.codeExecutor : undefined;
+    }
+  }
+  // Defensive fallback for duck-typed or externally constructed contexts
+  // that carry `codeExecutor` without the internal scope symbol.
+  return !agent.parentAgent ? ctx.codeExecutor : undefined;
 }

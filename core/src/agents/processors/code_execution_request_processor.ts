@@ -7,7 +7,10 @@
 import {Content, Part} from '@google/genai';
 import {cloneDeep} from 'lodash-es';
 
-import {isBaseCodeExecutor} from '../../code_executors/base_code_executor.js';
+import {
+  type BaseCodeExecutor,
+  isBaseCodeExecutor,
+} from '../../code_executors/base_code_executor.js';
 import {isBuiltInCodeExecutor} from '../../code_executors/built_in_code_executor.js';
 import {
   buildCodeExecutionResultPart,
@@ -29,12 +32,25 @@ import {Aclosing} from '../../utils/context_utils.js';
 import {base64Decode, base64Encode} from '../../utils/env_aware_utils.js';
 import {formatError} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
-import {InvocationContext, requireAgent} from '../invocation_context.js';
-import {isLlmAgent} from '../llm_agent.js';
+import {
+  getCodeExecutorOverride,
+  InvocationContext,
+  requireAgent,
+} from '../invocation_context.js';
+import {isLlmAgent, type LlmAgent} from '../llm_agent.js';
 import {
   BaseLlmRequestProcessor,
   BaseLlmResponseProcessor,
 } from './base_llm_processor.js';
+
+function resolveCodeExecutor(
+  invocationContext: InvocationContext,
+  agent: LlmAgent,
+): BaseCodeExecutor | undefined {
+  return (
+    getCodeExecutorOverride(invocationContext, agent) ?? agent.codeExecutor
+  );
+}
 
 /**
  * Processes code execution requests.
@@ -44,11 +60,13 @@ export class CodeExecutionRequestProcessor extends BaseLlmRequestProcessor {
     invocationContext: InvocationContext,
     llmRequest: LlmRequest,
   ): AsyncGenerator<Event, void, void> {
-    if (!isLlmAgent(invocationContext.agent)) {
+    const agent = invocationContext.agent;
+    if (!isLlmAgent(agent)) {
       return;
     }
 
-    if (!invocationContext.agent.codeExecutor) {
+    const codeExecutor = resolveCodeExecutor(invocationContext, agent);
+    if (!codeExecutor) {
       return;
     }
 
@@ -58,20 +76,20 @@ export class CodeExecutionRequestProcessor extends BaseLlmRequestProcessor {
       yield event;
     }
 
-    if (!isBaseCodeExecutor(invocationContext.agent.codeExecutor)) {
+    if (!isBaseCodeExecutor(codeExecutor)) {
       return;
     }
 
     for (const content of llmRequest.contents) {
-      const delimiters: [string, string] = invocationContext.agent.codeExecutor
-        .codeBlockDelimiters.length
-        ? invocationContext.agent.codeExecutor.codeBlockDelimiters[0]
+      const delimiters: [string, string] = codeExecutor.codeBlockDelimiters
+        .length
+        ? codeExecutor.codeBlockDelimiters[0]
         : ['', ''];
 
       convertCodeExecutionParts(
         content,
         delimiters,
-        invocationContext.agent.codeExecutor.executionResultDelimiters,
+        codeExecutor.executionResultDelimiters,
       );
     }
   }
@@ -252,7 +270,7 @@ async function* runPreProcessor(
     return;
   }
 
-  const codeExecutor = agent.codeExecutor;
+  const codeExecutor = resolveCodeExecutor(invocationContext, agent);
 
   if (!codeExecutor || !isBaseCodeExecutor(codeExecutor)) {
     return;
@@ -379,7 +397,7 @@ async function* runPostProcessor(
     return;
   }
 
-  const codeExecutor = agent.codeExecutor;
+  const codeExecutor = resolveCodeExecutor(invocationContext, agent);
 
   if (!codeExecutor || !isBaseCodeExecutor(codeExecutor)) {
     return;
@@ -548,7 +566,10 @@ function getOrSetExecutionId(
 ): string | undefined {
   const agent = invocationContext.agent;
 
-  if (!isLlmAgent(agent) || !agent.codeExecutor?.stateful) {
+  if (
+    !isLlmAgent(agent) ||
+    !resolveCodeExecutor(invocationContext, agent)?.stateful
+  ) {
     return undefined;
   }
 

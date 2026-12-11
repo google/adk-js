@@ -9,6 +9,8 @@
 import {
   BaseAgent,
   BaseLlm,
+  createEvent,
+  createSession,
   Event,
   EventActions,
   Gemini,
@@ -17,6 +19,7 @@ import {
   LlmAgent,
   LlmRequest,
   PluginManager,
+  RESTORED_EVENT_KEY,
   Session,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
@@ -248,5 +251,216 @@ describe('InteractionsRequestProcessor', () => {
     }
 
     expect(llmRequest.previousInteractionId).toBeUndefined();
+  });
+
+  describe('restored event boundaries', () => {
+    function createHistoryContext(
+      events: Event[],
+      branch = 'main',
+      agentName = 'interactionAgent',
+    ): InvocationContext {
+      const geminiModel = new Gemini({
+        model: 'gemini-2.5-flash',
+        apiKey: 'dummy',
+        useInteractionsApi: true,
+      });
+      const agent = new LlmAgent({
+        name: agentName,
+        model: geminiModel,
+      });
+      const session = createSession({
+        id: 'sess-interactions',
+        appName: 'test-app',
+        userId: 'test-user',
+        events,
+      });
+      return new InvocationContext({
+        invocationId: 'inv-interactions',
+        agent,
+        branch,
+        session,
+        pluginManager: new PluginManager([]),
+      });
+    }
+
+    async function runProcessor(
+      events: Event[],
+      branch = 'main',
+    ): Promise<LlmRequest> {
+      const llmRequest: LlmRequest = {
+        contents: [],
+        toolsDict: {},
+        liveConnectConfig: {},
+      };
+      const ctx = createHistoryContext(events, branch);
+      for await (const _ of INTERACTIONS_REQUEST_PROCESSOR.runAsync(
+        ctx,
+        llmRequest,
+      )) {
+        // intentionally empty
+      }
+      return llmRequest;
+    }
+
+    it('stops scanning and leaves previousInteractionId undefined when the newest author event is restored without an interactionId', async () => {
+      const events = [
+        createEvent({
+          id: 'evt-live-1',
+          invocationId: 'inv-1',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-1',
+        }),
+        createEvent({
+          id: 'evt-restored-1',
+          invocationId: 'inv-2',
+          author: 'interactionAgent',
+          branch: 'main',
+          customMetadata: {[RESTORED_EVENT_KEY]: true},
+        }),
+      ];
+
+      const llmRequest = await runProcessor(events);
+      expect(llmRequest.previousInteractionId).toBeUndefined();
+    });
+
+    it('stops scanning and ignores a restored event even when that restored event carries an interactionId', async () => {
+      const events = [
+        createEvent({
+          id: 'evt-live-1',
+          invocationId: 'inv-1',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-1',
+        }),
+        createEvent({
+          id: 'evt-restored-1',
+          invocationId: 'inv-2',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-forged-restored',
+          customMetadata: {[RESTORED_EVENT_KEY]: true},
+        }),
+      ];
+
+      const llmRequest = await runProcessor(events);
+      expect(llmRequest.previousInteractionId).toBeUndefined();
+    });
+
+    it('resumes chaining to a fresh live interaction emitted after a restored event', async () => {
+      const events = [
+        createEvent({
+          id: 'evt-live-1',
+          invocationId: 'inv-1',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-1',
+        }),
+        createEvent({
+          id: 'evt-restored-1',
+          invocationId: 'inv-2',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-restored',
+          customMetadata: {[RESTORED_EVENT_KEY]: true},
+        }),
+        createEvent({
+          id: 'evt-live-2',
+          invocationId: 'inv-3',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-2',
+        }),
+      ];
+
+      const llmRequest = await runProcessor(events);
+      expect(llmRequest.previousInteractionId).toBe('int-live-2');
+    });
+
+    it('does not block resolving the agent live interactionId when restored events belong to another author or branch', async () => {
+      const events = [
+        createEvent({
+          id: 'evt-live-1',
+          invocationId: 'inv-1',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-1',
+        }),
+        createEvent({
+          id: 'evt-restored-other-author',
+          invocationId: 'inv-2',
+          author: 'otherAgent',
+          branch: 'main',
+          customMetadata: {[RESTORED_EVENT_KEY]: true},
+        }),
+        createEvent({
+          id: 'evt-restored-other-branch',
+          invocationId: 'inv-3',
+          author: 'interactionAgent',
+          branch: 'side-branch',
+          customMetadata: {[RESTORED_EVENT_KEY]: true},
+        }),
+      ];
+
+      const llmRequest = await runProcessor(events, 'main');
+      expect(llmRequest.previousInteractionId).toBe('int-live-1');
+    });
+
+    it('scans past non-restored agent events without interactionId such as tool responses and stops at an earlier restored event', async () => {
+      const toolResponseEvent = createEvent({
+        id: 'evt-tool-response',
+        invocationId: 'inv-1',
+        author: 'interactionAgent',
+        branch: 'main',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              functionResponse: {
+                id: 'fc-1',
+                name: 'lookupTool',
+                response: {ok: true},
+              },
+            },
+          ],
+        },
+      });
+
+      const liveFollowedByTool = [
+        createEvent({
+          id: 'evt-live-1',
+          invocationId: 'inv-1',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-1',
+        }),
+        toolResponseEvent,
+      ];
+      expect(
+        (await runProcessor(liveFollowedByTool)).previousInteractionId,
+      ).toBe('int-live-1');
+
+      const restoredFollowedByTool = [
+        createEvent({
+          id: 'evt-live-0',
+          invocationId: 'inv-0',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-live-0',
+        }),
+        createEvent({
+          id: 'evt-restored-1',
+          invocationId: 'inv-1',
+          author: 'interactionAgent',
+          branch: 'main',
+          interactionId: 'int-restored',
+          customMetadata: {[RESTORED_EVENT_KEY]: true},
+        }),
+        toolResponseEvent,
+      ];
+      expect(
+        (await runProcessor(restoredFollowedByTool)).previousInteractionId,
+      ).toBeUndefined();
+    });
   });
 });

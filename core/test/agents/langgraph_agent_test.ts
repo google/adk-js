@@ -142,14 +142,16 @@ describe('LangGraphAgent', () => {
         parts: [{text: 'test response'}],
       });
 
+      const expectedThreadId =
+        '6560f485fb45d8d4f84e230b57d719ef0b4b3f96228e087356ff7e9c604bfc6e';
       expect(mockGraph.invoke).toHaveBeenCalledTimes(1);
       expect(mockGraph.invoke).toHaveBeenCalledWith(
         {messages: expectedMessages},
-        {configurable: {thread_id: 'test_session'}},
+        {configurable: {thread_id: expectedThreadId}},
       );
       if (hasCheckpointer) {
         expect(mockGraph.getState).toHaveBeenCalledWith({
-          configurable: {thread_id: 'test_session'},
+          configurable: {thread_id: expectedThreadId},
         });
       } else {
         expect(mockGraph.getState).not.toHaveBeenCalled();
@@ -205,7 +207,12 @@ describe('LangGraphAgent', () => {
     expect(yieldedEvents).toHaveLength(1);
     expect(mockGraph.invoke).toHaveBeenCalledWith(
       {messages: [{type: 'human', content: 'follow up'}]},
-      {configurable: {thread_id: 'session_existing_state'}},
+      {
+        configurable: {
+          thread_id:
+            '2246ceeac52909f6481d4964c726103259613e5871779eb1e0620b22b11e9468',
+        },
+      },
     );
   });
 
@@ -490,5 +497,146 @@ describe('LangGraphAgent', () => {
     await expect(run()).rejects.toThrowError(
       "LangGraphAgent 'missing_get_state_agent' requires graph.getState() when graph.checkpointer is configured.",
     );
+  });
+
+  it('scopes configurable.thread_id and checkpointer state by appName and userId even when session.id matches', async () => {
+    const checkpoints = new Map<string, LangGraphMessageLike[]>();
+    const observedThreadIds: string[] = [];
+
+    const statefulGraph: CompiledGraphLike = {
+      checkpointer: checkpoints,
+      getState: async (config) => ({
+        values: {
+          messages: checkpoints.get(config.configurable.thread_id) ?? [],
+        },
+      }),
+      invoke: async ({messages}, config) => {
+        const threadId = config.configurable.thread_id;
+        observedThreadIds.push(threadId);
+        const existing = checkpoints.get(threadId) ?? [];
+        const reply: LangGraphAIMessage = {
+          type: 'ai',
+          content: `count=${existing.length}`,
+        };
+        const updated = [...existing, ...messages, reply];
+        checkpoints.set(threadId, updated);
+        return {messages: updated};
+      },
+    };
+
+    const agent = new LangGraphAgent({
+      name: 'scopedThreadAgent',
+      graph: statefulGraph,
+    });
+
+    async function runTurn(params: {
+      appName: string;
+      userId: string;
+      sessionId: string;
+      text: string;
+    }): Promise<string | undefined> {
+      const session = createSession({
+        id: params.sessionId,
+        appName: params.appName,
+        userId: params.userId,
+        events: createEvents([['user', params.text]]),
+      });
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(
+        new InvocationContext({
+          invocationId: `inv-${params.appName}-${params.userId}`,
+          agent,
+          session,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        events.push(event);
+      }
+      return events[0]?.content?.parts?.[0]?.text;
+    }
+
+    expect(
+      await runTurn({
+        appName: 'app-one',
+        userId: 'user-a',
+        sessionId: 'shared-session',
+        text: 'hello 1',
+      }),
+    ).toBe('count=0');
+    expect(
+      await runTurn({
+        appName: 'app-two',
+        userId: 'user-a',
+        sessionId: 'shared-session',
+        text: 'hello 2',
+      }),
+    ).toBe('count=0');
+    expect(
+      await runTurn({
+        appName: 'app-one',
+        userId: 'user-b',
+        sessionId: 'shared-session',
+        text: 'hello 3',
+      }),
+    ).toBe('count=0');
+    expect(
+      await runTurn({
+        appName: 'app-one',
+        userId: 'user-a',
+        sessionId: 'shared-session',
+        text: 'hello 4',
+      }),
+    ).toBe('count=2');
+
+    expect(new Set(observedThreadIds).size).toBe(3);
+    expect(observedThreadIds[0]).toBe(observedThreadIds[3]);
+    expect(observedThreadIds[0]).not.toBe(observedThreadIds[1]);
+    expect(observedThreadIds[0]).not.toBe(observedThreadIds[2]);
+    expect(observedThreadIds[1]).not.toBe(observedThreadIds[2]);
+  });
+
+  it('produces distinct thread_id digests for delimiter-ambiguous components and matches code-point length prefixing for non-BMP Unicode', async () => {
+    const observedThreadIds: string[] = [];
+    const mockGraph: CompiledGraphLike = {
+      invoke: vi.fn(async (_input, config) => {
+        observedThreadIds.push(config.configurable.thread_id);
+        return {messages: [{type: 'ai', content: 'ok'}]};
+      }),
+    };
+    const agent = new LangGraphAgent({
+      name: 'digestAgent',
+      graph: mockGraph,
+    });
+
+    const cases = [
+      {appName: 'a|b', userId: 'c', sessionId: 'd'},
+      {appName: 'a', userId: 'b|c', sessionId: 'd'},
+      {appName: 'app', userId: 'user', sessionId: '🚀'},
+    ];
+
+    for (const [index, entry] of cases.entries()) {
+      const session = createSession({
+        id: entry.sessionId,
+        appName: entry.appName,
+        userId: entry.userId,
+        events: createEvents([['user', 'ping']]),
+      });
+      for await (const _ of agent.runAsync(
+        new InvocationContext({
+          invocationId: `inv-digest-${index}`,
+          agent,
+          session,
+          pluginManager: new PluginManager(),
+        }),
+      )) {
+        // drain
+      }
+    }
+
+    expect(observedThreadIds).toEqual([
+      '0d40833dda403aeaac7a4fe6b389a5b75fd2679fa58ea2a748d1e9d8efe0adb4',
+      'ffb5aa20e45be5ec8b7ee3582a2aef6ec37133512f67be974a3e206baab17e21',
+      '5a132ced155cf5cd058dfd9ff1e90cceb0eae05587268aade390a1658436598e',
+    ]);
   });
 });
