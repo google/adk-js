@@ -10,7 +10,9 @@ import {
   createSession,
   DatabaseSessionService,
   Event,
+  FunctionNode,
   isStaleSessionError,
+  Runner,
   StaleSessionError,
   State,
 } from '@google/adk';
@@ -323,6 +325,7 @@ describe('DatabaseSessionService', () => {
         sessionId: 's-order',
         state: {
           attempts: 0,
+          count: 0,
           'app:version': 'v0',
           'user:tier': 'basic',
         },
@@ -338,6 +341,7 @@ describe('DatabaseSessionService', () => {
       const newerDelta: Record<string, unknown> = {};
       const newerState = new State(session.state, newerDelta);
       newerState.set('attempts', 2);
+      newerState.set('count', 9);
       newerState.set('app:version', 'v2');
       newerState.set('user:tier', 'gold');
       newerState.set('temp:scratch', 'new-temp');
@@ -355,6 +359,11 @@ describe('DatabaseSessionService', () => {
       });
       await service.appendEvent({session, event: olderEvent});
 
+      expect(session.state['count']).toBe(9);
+      expect(session.events[0].actions.stateDelta).not.toHaveProperty(
+        'temp:scratch',
+      );
+
       expect(session.state['attempts']).toBe(2);
       expect(session.state['app:version']).toBe('v2');
       expect(session.state['user:tier']).toBe('gold');
@@ -367,6 +376,7 @@ describe('DatabaseSessionService', () => {
         sessionId: 's-order',
       });
       expect(afterOlderStored?.state['attempts']).toBe(1);
+      expect(afterOlderStored?.state['count']).toBe(0);
       expect(afterOlderStored?.state['app:version']).toBe('v1');
       expect(afterOlderStored?.state['user:tier']).toBe('silver');
 
@@ -396,6 +406,7 @@ describe('DatabaseSessionService', () => {
       expect(afterMidStored?.state['app:version']).toBe('v1');
       expect(afterMidStored?.state['user:tier']).toBe('silver');
       expect(afterMidStored?.state['unrelated']).toBe('ok');
+      expect(newerState.get('unrelated')).toBe('ok');
 
       // Committing the newer stamped event updates storage to B's values.
       const newerEvent = createEvent({
@@ -417,6 +428,7 @@ describe('DatabaseSessionService', () => {
         sessionId: 's-order',
       });
       expect(afterNewerStored?.state['attempts']).toBe(2);
+      expect(afterNewerStored?.state['count']).toBe(9);
       expect(afterNewerStored?.state['app:version']).toBe('v2');
       expect(afterNewerStored?.state['user:tier']).toBe('gold');
       expect(afterNewerStored?.state['unrelated']).toBe('ok');
@@ -1997,6 +2009,47 @@ describe('DatabaseSessionService', () => {
     expect(loadedSession?.events.length).toBe(1);
   });
 
+  it('keeps a running node and its children on the same state after an event is stored', async () => {
+    const key = {appName: 'test-app', userId: 'test-user', sessionId: 's1'};
+    await service.createSession(key);
+
+    let release!: () => void;
+    const committed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reads: unknown[] = [];
+    const primer = new FunctionNode('primer', () => 'first');
+    const reader = new FunctionNode('reader', (ctx) => {
+      reads.push(ctx.state.get('second'));
+      return 'read';
+    });
+    const writer = new FunctionNode('writer', async (ctx) => {
+      await ctx.runNode(primer);
+      // The runner releases this only after it has stored the primer's event.
+      await committed;
+      ctx.state.set('second', 2);
+      reads.push(ctx.invocationContext.session.state['second']);
+      await ctx.runNode(reader);
+      return 'second';
+    });
+    const runner = new Runner({
+      appName: key.appName,
+      agent: writer,
+      sessionService: service,
+    });
+
+    for await (const event of runner.runAsync({
+      userId: key.userId,
+      sessionId: key.sessionId,
+      newMessage: {role: 'user', parts: [{text: 'run'}]},
+    })) {
+      if (event.output === 'first') release();
+    }
+
+    expect(reads).toEqual([2, 2]);
+    expect((await service.getSession(key))?.state['second']).toBe(2);
+  });
+
   it('should persist app state across sessions', async () => {
     // Create first session and update app state
     await service.createSession({
@@ -3189,6 +3242,7 @@ describe('DatabaseSessionService stale-session reload', () => {
   it('reloads stored events and state into a stale copy before appending', async () => {
     const copyA = (await service.getSession(key))!;
     const copyB = (await service.getSession(key))!;
+    const viewB = new State(copyB.state);
 
     const eventA = createEvent({
       timestamp: copyA.lastUpdateTime + 1000,
@@ -3220,6 +3274,7 @@ describe('DatabaseSessionService stale-session reload', () => {
     ]);
     expect(copyB.state['count']).toBe(2);
     expect(copyB.state['fromA']).toBe('yes');
+    expect(viewB.get('fromA')).toBe('yes');
     expect(copyB.state['fromB']).toBe('yes');
     expect(copyB.state[`${State.USER_PREFIX}pref`]).toBe('A');
     expect(copyB.state[`${State.APP_PREFIX}theme`]).toBe('dark');
