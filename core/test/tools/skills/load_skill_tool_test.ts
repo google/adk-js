@@ -58,7 +58,7 @@ describe('LoadSkillTool', () => {
       skill_name: 'test-skill',
       instructions: 'Test instructions',
       frontmatter: mockSkill.frontmatter,
-      resources: mockSkill.resources,
+      resources: ['references/doc.md', 'assets/image.png', 'scripts/run.sh'],
     });
 
     expect(
@@ -67,6 +67,52 @@ describe('LoadSkillTool', () => {
     expect(
       toolContext.state.get('_adk_activated_skill_test-agent'),
     ).toBeUndefined();
+  });
+
+  it('returns resource paths instead of resource contents', async () => {
+    const tool = new LoadSkillTool(new SkillToolset([mockSkill]));
+
+    const result = await tool.runAsync({
+      args: {name: 'test-skill'},
+      toolContext: createMockContext(),
+    });
+
+    expect(result).toHaveProperty('resources', [
+      'references/doc.md',
+      'assets/image.png',
+      'scripts/run.sh',
+    ]);
+  });
+
+  it('omits resources when the skill has none', async () => {
+    const emptySkill: Skill = {
+      frontmatter: {name: 'empty-skill', description: 'An empty skill'},
+      instructions: 'Empty instructions',
+      resources: {references: {}, assets: {}, scripts: {}},
+    };
+    const tool = new LoadSkillTool(new SkillToolset([emptySkill]));
+
+    const result = await tool.runAsync({
+      args: {name: 'empty-skill'},
+      toolContext: createMockContext(),
+    });
+
+    expect(result).not.toHaveProperty('resources');
+  });
+
+  it('omits resources when the skill has no resources field', async () => {
+    const bareSkill: Skill = {
+      frontmatter: {name: 'bare-skill', description: 'A bare skill'},
+      instructions: 'Bare instructions',
+    };
+    const tool = new LoadSkillTool(new SkillToolset([bareSkill]));
+
+    const result = await tool.runAsync({
+      args: {name: 'bare-skill'},
+      toolContext: createMockContext(),
+    });
+
+    expect(result).not.toHaveProperty('resources');
   });
 
   it('returns error if skill not found', async () => {
@@ -156,7 +202,7 @@ describe('LoadSkillTool', () => {
       skill_name: 'test-skill',
       instructions: 'Test instructions',
       frontmatter: mockSkill.frontmatter,
-      resources: mockSkill.resources,
+      resources: ['references/doc.md', 'assets/image.png', 'scripts/run.sh'],
     });
     expect(toolContext.state.get(stateKey)).toEqual(['test-skill']);
   });
