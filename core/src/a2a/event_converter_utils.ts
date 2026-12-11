@@ -23,7 +23,13 @@ import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {createEventActions} from '../events/event_actions.js';
 import {withoutInternalMetadata} from '../events/internal_metadata.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
-import {getErrorMessage} from '../utils/error_utils.js';
+import {describeValueType, getErrorMessage} from '../utils/error_utils.js';
+import {
+  assertAllowedContentFileUris,
+  denyAllFileUris,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {
   A2AEvent,
@@ -526,5 +532,269 @@ function convertA2APartsToAdkParts(
   return {
     parts,
     longRunningToolIds: [...longRunningToolIdSet],
+  };
+}
+
+const BLOCKED_FILE_URI_TEXT = '[Blocked file URI]';
+
+/**
+ * Options for {@link enforceFileUriPolicyOnAdkEvent}.
+ */
+export interface EnforceFileUriPolicyOptions {
+  /**
+   * Policy deciding whether peer-supplied `fileData.fileUri` references
+   * (including nested `functionResponse.parts`) are allowed. Defaults to
+   * {@link denyAllFileUris}.
+   */
+  readonly policy?: FileUriPolicy;
+  /**
+   * Caller context passed to `policy` alongside each entry's `mimeType`.
+   */
+  readonly context?: Omit<FileUriPolicyContext, 'mimeType'>;
+}
+
+type SanitizedFunctionResponseResult =
+  | {readonly malformed: true}
+  | {
+      readonly malformed?: false;
+      readonly modified: boolean;
+      readonly blockedCount: number;
+      readonly value: Record<string, unknown>;
+    };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function getOwn(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+function hasNonNullishOwn(
+  record: Record<string, unknown>,
+  key: string,
+): boolean {
+  const value = getOwn(record, key);
+  return value !== undefined && value !== null;
+}
+
+function buildFileDataProbe(
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const probe: Record<string, unknown> = {};
+  if (hasNonNullishOwn(record, 'fileData')) {
+    probe['fileData'] = getOwn(record, 'fileData');
+  }
+  if (hasNonNullishOwn(record, 'file_data')) {
+    probe['file_data'] = getOwn(record, 'file_data');
+  }
+  return probe;
+}
+
+async function isFileDataProbeAllowed(
+  probePart: Record<string, unknown>,
+  policy: FileUriPolicy,
+  context: Omit<FileUriPolicyContext, 'mimeType'> | undefined,
+): Promise<boolean> {
+  try {
+    await assertAllowedContentFileUris({parts: [probePart]}, policy, context);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function sanitizeFunctionResponseField(
+  rawFnResponse: unknown,
+  policy: FileUriPolicy,
+  context: Omit<FileUriPolicyContext, 'mimeType'> | undefined,
+): Promise<SanitizedFunctionResponseResult> {
+  if (!isPlainRecord(rawFnResponse)) {
+    logger.warn(
+      'Blocked malformed functionResponse payload from remote A2A peer.',
+    );
+    return {malformed: true};
+  }
+
+  const rawParts = getOwn(rawFnResponse, 'parts');
+  if (rawParts === undefined || rawParts === null) {
+    return {modified: false, blockedCount: 0, value: rawFnResponse};
+  }
+  if (!Array.isArray(rawParts)) {
+    logger.warn(
+      'Blocked malformed functionResponse.parts field from remote A2A peer.',
+    );
+    const cloned = {...rawFnResponse};
+    delete cloned['parts'];
+    return {modified: true, blockedCount: 1, value: cloned};
+  }
+
+  const keptParts: unknown[] = [];
+  let blockedCount = 0;
+  let modified = false;
+
+  for (const nestedPart of rawParts) {
+    if (!isPlainRecord(nestedPart)) {
+      modified = true;
+      blockedCount++;
+      logger.warn(
+        'Blocked malformed entry in functionResponse.parts from remote A2A peer.',
+      );
+      continue;
+    }
+
+    if (
+      hasNonNullishOwn(nestedPart, 'fileData') ||
+      hasNonNullishOwn(nestedPart, 'file_data')
+    ) {
+      const allowed = await isFileDataProbeAllowed(
+        buildFileDataProbe(nestedPart),
+        policy,
+        context,
+      );
+      if (allowed) {
+        keptParts.push(nestedPart);
+      } else {
+        modified = true;
+        blockedCount++;
+        logger.warn(
+          'Blocked disallowed file URI in functionResponse.parts from remote A2A peer.',
+        );
+      }
+      continue;
+    }
+
+    keptParts.push(nestedPart);
+  }
+
+  if (!modified) {
+    return {modified: false, blockedCount: 0, value: rawFnResponse};
+  }
+
+  const cloned = {...rawFnResponse};
+  if (keptParts.length > 0) {
+    cloned['parts'] = keptParts;
+  } else {
+    delete cloned['parts'];
+  }
+  return {modified: true, blockedCount, value: cloned};
+}
+
+/**
+ * Enforces {@link FileUriPolicy} on an ADK event converted from a remote A2A
+ * peer response without mutating the input event.
+ *
+ * Top-level `fileData` parts whose URI is malformed or rejected by `policy` are
+ * replaced with `{text: '[Blocked file URI]'}` without echoing the URI.
+ * Disallowed or malformed `fileData` entries inside `functionResponse.parts`
+ * are stripped (because `@google/genai` `FunctionResponsePart` permits only
+ * `fileData` and `inlineData`), and a sibling `{text: '[Blocked file URI]'}`
+ * part is appended for each blocked entry.
+ */
+export async function enforceFileUriPolicyOnAdkEvent(
+  event: AdkEvent,
+  options: EnforceFileUriPolicyOptions = {},
+): Promise<AdkEvent> {
+  if (options.policy !== undefined && typeof options.policy !== 'function') {
+    throw new TypeError(
+      `enforceFileUriPolicyOnAdkEvent policy must be a function, got ${describeValueType(options.policy)}.`,
+    );
+  }
+  const policy = options.policy ?? denyAllFileUris;
+  const parts = event.content?.parts;
+  if (!parts || parts.length === 0) {
+    return event;
+  }
+
+  const sanitizedParts: GenAIPart[] = [];
+  let modified = false;
+
+  for (const part of parts) {
+    const candidate: unknown = part;
+    if (!isPlainRecord(candidate)) {
+      logger.warn('Blocked malformed part from remote A2A peer.');
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      modified = true;
+      continue;
+    }
+
+    if (
+      hasNonNullishOwn(candidate, 'fileData') ||
+      hasNonNullishOwn(candidate, 'file_data')
+    ) {
+      const allowed = await isFileDataProbeAllowed(
+        buildFileDataProbe(candidate),
+        policy,
+        options.context,
+      );
+      if (!allowed) {
+        logger.warn('Blocked disallowed file URI from remote A2A peer.');
+        sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+        modified = true;
+        continue;
+      }
+    }
+
+    const updates: Record<string, unknown> = {};
+    let partMalformed = false;
+    let partModified = false;
+    let partBlockedCount = 0;
+
+    for (const fieldName of [
+      'functionResponse',
+      'function_response',
+    ] as const) {
+      if (!hasNonNullishOwn(candidate, fieldName)) {
+        continue;
+      }
+      const result = await sanitizeFunctionResponseField(
+        getOwn(candidate, fieldName),
+        policy,
+        options.context,
+      );
+      if (result.malformed) {
+        partMalformed = true;
+        break;
+      }
+      if (result.modified) {
+        updates[fieldName] = result.value;
+        partModified = true;
+        partBlockedCount += result.blockedCount;
+      }
+    }
+
+    if (partMalformed) {
+      sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      modified = true;
+      continue;
+    }
+
+    if (partModified) {
+      const updatedPart: GenAIPart = {...part, ...updates};
+      sanitizedParts.push(updatedPart);
+      for (let i = 0; i < partBlockedCount; i++) {
+        sanitizedParts.push({text: BLOCKED_FILE_URI_TEXT});
+      }
+      modified = true;
+      continue;
+    }
+
+    sanitizedParts.push(part);
+  }
+
+  if (!modified || !event.content) {
+    return event;
+  }
+
+  return {
+    ...event,
+    content: {
+      ...event.content,
+      parts: sanitizedParts,
+    },
   };
 }

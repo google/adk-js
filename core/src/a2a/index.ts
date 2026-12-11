@@ -10,6 +10,15 @@
  */
 
 export {toA2aUserBuilder} from '../auth/server_auth.js';
+export {
+  allowFileUriPrefixes,
+  denyAllFileUris,
+} from '../utils/file_uri_policy.js';
+export type {
+  FileUriPolicy,
+  FileUriPolicyContext,
+  FileUriPolicySource,
+} from '../utils/file_uri_policy.js';
 export {AGENT_CARD_PATH, RemoteA2AAgent} from './a2a_remote_agent.js';
 export type {
   A2AStreamEventData,

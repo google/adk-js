@@ -32,14 +32,18 @@ vi.mock('@a2a-js/sdk/server/express', () => {
   };
 });
 
-vi.mock('@a2a-js/sdk/server', () => ({
-  DefaultRequestHandler: vi.fn().mockImplementation(function () {
-    return {};
-  }),
-  InMemoryTaskStore: vi.fn().mockImplementation(function () {
-    return {};
-  }),
-}));
+vi.mock('@a2a-js/sdk/server', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@a2a-js/sdk/server')>();
+  return {
+    ...actual,
+    DefaultRequestHandler: vi.fn().mockImplementation(function () {
+      return {};
+    }),
+    InMemoryTaskStore: vi.fn().mockImplementation(function () {
+      return {};
+    }),
+  };
+});
 
 vi.mock('../../src/a2a/agent_executor.js', () => ({
   A2AAgentExecutor: vi.fn().mockImplementation(function () {
