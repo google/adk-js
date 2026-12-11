@@ -19,6 +19,7 @@ import {
   PluginManager,
   Session,
 } from '@google/adk';
+import {FinishReason} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 
 class MockLlm extends BaseLlm {
@@ -76,6 +77,30 @@ function createMockInvocationContext(
     session,
     pluginManager: new PluginManager([]),
   });
+}
+
+async function resolveRequest(events: Event[]): Promise<LlmRequest> {
+  const invocationContext = createMockInvocationContext(
+    events,
+    new Gemini({
+      model: 'gemini-2.5-flash',
+      apiKey: 'dummy',
+      useInteractionsApi: true,
+    }),
+  );
+  invocationContext.branch = 'main';
+  const llmRequest: LlmRequest = {
+    contents: [],
+    toolsDict: {},
+    liveConnectConfig: {},
+  };
+  for await (const _ of INTERACTIONS_REQUEST_PROCESSOR.runAsync(
+    invocationContext,
+    llmRequest,
+  )) {
+    // drain
+  }
+  return llmRequest;
 }
 
 describe('InteractionsRequestProcessor', () => {
@@ -160,6 +185,39 @@ describe('InteractionsRequestProcessor', () => {
 
     expect(llmRequest.previousInteractionId).toBe('int-2');
   });
+
+  it.each<[string, Partial<Event>]>([
+    ['cancelled', {errorCode: 'CANCELLED'}],
+    ['failed', {errorCode: 'INTERNAL'}],
+    ['incomplete', {finishReason: FinishReason.MAX_TOKENS}],
+    ['an unknown status', {finishReason: FinishReason.OTHER}],
+  ])(
+    'should not chain onto the latest interaction when it ended %s',
+    async (_status, outcome) => {
+      const rawEvents: Event[] = [
+        createMockEvent('1', 'test_agent', 'main', 'int-1'),
+        {...createMockEvent('2', 'test_agent', 'main', 'int-2'), ...outcome},
+      ];
+      const llmRequest = await resolveRequest(rawEvents);
+
+      expect(llmRequest.previousInteractionId).toBeUndefined();
+    },
+  );
+
+  it.each<[string, Partial<Event>]>([
+    ['completed', {finishReason: FinishReason.STOP}],
+    ['mid turn', {}],
+  ])(
+    'should chain onto the latest interaction when it is %s',
+    async (_status, outcome) => {
+      const rawEvents: Event[] = [
+        {...createMockEvent('1', 'test_agent', 'main', 'int-1'), ...outcome},
+      ];
+      const llmRequest = await resolveRequest(rawEvents);
+
+      expect(llmRequest.previousInteractionId).toBe('int-1');
+    },
+  );
 
   it('should ignore events from other branches', async () => {
     const rawEvents: Event[] = [

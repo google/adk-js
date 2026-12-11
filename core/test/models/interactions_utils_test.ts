@@ -950,6 +950,81 @@ describe('interactions_utils', () => {
       expect(response.turnComplete).toBe(true);
       expect(response.finishReason).toBe('STOP');
     });
+
+    it.each([
+      ['incomplete', 'MAX_TOKENS'],
+      ['budget_exceeded', 'MAX_TOKENS'],
+      ['a_future_status', 'OTHER'],
+    ])('should end the turn on %s status with %s', (status, finishReason) => {
+      const interaction = {
+        id: 'int-123',
+        status,
+        steps: [
+          {
+            type: 'model_output',
+            content: [{type: 'text', text: 'Cut off'}],
+          },
+        ],
+      };
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response.turnComplete).toBe(true);
+      expect(response.finishReason).toBe(finishReason);
+      expect(response.content?.parts?.[0]?.text).toBe('Cut off');
+    });
+
+    it.each([
+      ['incomplete', 'MAX_TOKENS'],
+      ['budget_exceeded', 'MAX_TOKENS'],
+      ['a_future_status', 'OTHER'],
+    ])(
+      'should report %s status with no content as a %s error',
+      (status, code) => {
+        const interaction = {id: 'int-123', status, steps: []};
+        const response = convertInteractionToLlmResponse(interaction as any);
+        expect(response).toMatchObject({
+          finishReason: code,
+          errorCode: code,
+          errorMessage: 'The interaction ended before producing any content.',
+          turnComplete: true,
+          interactionId: 'int-123',
+        });
+      },
+    );
+
+    it('should keep a completed interaction with no content free of errors', () => {
+      const interaction = {id: 'int-123', status: 'completed', steps: []};
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response.errorCode).toBeUndefined();
+      expect(response.finishReason).toBe('STOP');
+      expect(response.turnComplete).toBe(true);
+    });
+
+    it('should convert cancelled interaction to an error', () => {
+      const interaction = {id: 'int-123', status: 'cancelled'};
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response).toEqual({
+        errorCode: 'CANCELLED',
+        errorMessage: 'The interaction was cancelled.',
+        interactionId: 'int-123',
+      });
+    });
+
+    it.each(['in_progress', 'queued'])(
+      'should not end the turn on %s status',
+      (status) => {
+        const interaction = {id: 'int-123', status};
+        const response = convertInteractionToLlmResponse(interaction as any);
+        expect(response.turnComplete).toBe(false);
+        expect(response.finishReason).toBeUndefined();
+      },
+    );
+
+    it('should not end the turn when status is missing', () => {
+      const interaction = {id: 'int-123'};
+      const response = convertInteractionToLlmResponse(interaction as any);
+      expect(response.turnComplete).toBe(false);
+      expect(response.finishReason).toBeUndefined();
+    });
   });
 
   describe('convertInteractionEventToLlmResponse', () => {
@@ -2053,6 +2128,104 @@ describe('interactions_utils', () => {
       });
     });
 
+    it.each([
+      ['incomplete', 'MAX_TOKENS'],
+      ['budget_exceeded', 'MAX_TOKENS'],
+      ['a_future_status', 'OTHER'],
+    ])(
+      'should end the turn on status_update %s with %s',
+      (status, finishReason) => {
+        const event = {event_type: 'interaction.status_update', status};
+        const response = convertInteractionEventToLlmResponse(
+          event as any,
+          [{text: 'Cut off'}],
+          'int-1',
+        );
+        expect(response).toEqual({
+          content: {role: 'model', parts: [{text: 'Cut off'}]},
+          partial: false,
+          turnComplete: true,
+          finishReason,
+          interactionId: 'int-1',
+        });
+      },
+    );
+
+    it('should end the turn on status_update incomplete with no text', () => {
+      const event = {
+        event_type: 'interaction.status_update',
+        status: 'incomplete',
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [],
+        'int-1',
+      );
+      expect(response).toEqual({
+        finishReason: 'MAX_TOKENS',
+        errorCode: 'MAX_TOKENS',
+        errorMessage: 'The interaction ended before producing any content.',
+        turnComplete: true,
+        interactionId: 'int-1',
+      });
+    });
+
+    it('should keep a completed status_update with no text free of errors', () => {
+      const event = {
+        event_type: 'interaction.status_update',
+        status: 'completed',
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [],
+        'int-1',
+      );
+      expect(response?.errorCode).toBeUndefined();
+      expect(response?.finishReason).toBe('STOP');
+    });
+
+    it('should convert status_update cancelled to an error', () => {
+      const event = {
+        event_type: 'interaction.status_update',
+        status: 'cancelled',
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [{text: 'Cut off'}],
+        'int-1',
+      );
+      expect(response).toEqual({
+        errorCode: 'CANCELLED',
+        errorMessage: 'The interaction was cancelled.',
+        turnComplete: true,
+        interactionId: 'int-1',
+      });
+    });
+
+    it.each(['in_progress', 'queued'])(
+      'should return null for status_update %s',
+      (status) => {
+        const event = {event_type: 'interaction.status_update', status};
+        expect(
+          convertInteractionEventToLlmResponse(event as any, []),
+        ).toBeNull();
+      },
+    );
+
+    it('should read the status of interaction.completed', () => {
+      const event = {
+        event_type: 'interaction.completed',
+        interaction: {id: 'int-1', status: 'incomplete'},
+      };
+      const response = convertInteractionEventToLlmResponse(
+        event as any,
+        [{text: 'Cut off'}],
+        'int-1',
+      );
+      expect(response?.turnComplete).toBe(true);
+      expect(response?.finishReason).toBe('MAX_TOKENS');
+    });
+
     it('should return null for unknown event type', () => {
       const event = {event_type: 'unknown'};
       expect(convertInteractionEventToLlmResponse(event as any, [])).toBeNull();
@@ -2350,6 +2523,91 @@ describe('interactions_utils', () => {
         responses.push(res);
       }
       expect(responses[0].interactionId).toBe('int-camel-case');
+    });
+
+    async function streamResponses(mockEvents: unknown[]) {
+      const mockStream = {
+        [Symbol.asyncIterator]: async function* () {
+          yield* mockEvents;
+        },
+      };
+      const mockApiClient = {
+        interactions: {create: vi.fn().mockResolvedValue(mockStream)},
+      };
+      const llmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      };
+      const responses = [];
+      for await (const res of generateContentViaInteractions(
+        mockApiClient as any,
+        llmRequest as any,
+        true,
+      )) {
+        responses.push(res);
+      }
+      return responses;
+    }
+
+    it('should not report a cut off stream as STOP', async () => {
+      const responses = await streamResponses([
+        {
+          event_type: 'step.delta',
+          delta: {type: 'text', text: 'Cut'},
+          interaction_id: 'int-cut',
+        },
+        {event_type: 'interaction.status_update', status: 'incomplete'},
+        {
+          event_type: 'interaction.completed',
+          interaction: {id: 'int-cut', status: 'incomplete'},
+        },
+      ]);
+
+      const finals = responses.filter((r) => r.turnComplete);
+      expect(finals.length).toBeGreaterThan(0);
+      for (const final of finals) {
+        expect(final.finishReason).toBe('MAX_TOKENS');
+        expect(final.content).toEqual({role: 'model', parts: [{text: 'Cut'}]});
+      }
+    });
+
+    it('should end a cut off stream that produced no text', async () => {
+      const responses = await streamResponses([
+        {
+          event_type: 'interaction.status_update',
+          status: 'incomplete',
+          interaction_id: 'int-cut',
+        },
+      ]);
+
+      expect(responses).toEqual([
+        {
+          finishReason: 'MAX_TOKENS',
+          errorCode: 'MAX_TOKENS',
+          errorMessage: 'The interaction ended before producing any content.',
+          turnComplete: true,
+          interactionId: 'int-cut',
+        },
+      ]);
+    });
+
+    it('should not follow a cancelled stream with a STOP response', async () => {
+      const responses = await streamResponses([
+        {
+          event_type: 'step.delta',
+          delta: {type: 'text', text: 'Partial'},
+          interaction_id: 'int-cancel',
+        },
+        {event_type: 'interaction.status_update', status: 'cancelled'},
+      ]);
+
+      expect(responses.at(-1)).toEqual({
+        errorCode: 'CANCELLED',
+        errorMessage: 'The interaction was cancelled.',
+        turnComplete: true,
+        interactionId: 'int-cancel',
+      });
+      expect(responses.some((r) => r.finishReason === 'STOP')).toBe(false);
     });
   });
 });
