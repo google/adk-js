@@ -517,4 +517,38 @@ describe('RunSkillScriptTool', () => {
       executeSpy.mockRestore();
     }
   });
+
+  it.each(['constructor', 'scripts/constructor'])(
+    'finds a script literally named constructor via %s',
+    async (scriptPath) => {
+      const skill: Skill = {
+        ...mockSkill,
+        resources: {scripts: {constructor: {src: 'echo constructor'}}},
+      };
+      const tool = new RunSkillScriptTool(new SkillToolset([skill]));
+      const result = (await tool.runAsync({
+        args: {skill_name: 'test-skill', script_path: scriptPath},
+        toolContext: createMockContext(),
+      })) as ToolErrorResponse;
+
+      expect(result.errorCode).toBe('NO_CODE_EXECUTOR');
+    },
+  );
+
+  it('returns SCRIPT_NOT_FOUND for an own key with an undefined value', async () => {
+    const skill = {
+      ...mockSkill,
+      resources: {scripts: {'missing.sh': undefined}},
+    } as unknown as Skill;
+    const tool = new RunSkillScriptTool(new SkillToolset([skill]));
+    const result = (await tool.runAsync({
+      args: {skill_name: 'test-skill', script_path: 'scripts/missing.sh'},
+      toolContext: createMockContext(),
+    })) as ToolErrorResponse;
+
+    expect(result).toEqual({
+      error: "Script 'scripts/missing.sh' not found in skill 'test-skill'.",
+      errorCode: 'SCRIPT_NOT_FOUND',
+    });
+  });
 });
