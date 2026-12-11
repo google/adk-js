@@ -22,8 +22,12 @@ import {
   getValueByJsonPath,
   parseJsonPath,
   setValueByJsonPath,
-  UNSAFE_PROPERTY_KEYS,
 } from './json_path_tracker.js';
+
+// Bound the depth and total array padding of each function call before
+// serializing its arguments, even when they arrive across multiple chunks.
+const MAX_ARGUMENT_PATH_DEPTH = 256;
+const MAX_ARGUMENT_ARRAY_ELEMENTS = 100_000;
 
 interface StreamingStrategy {
   processResponse(
@@ -43,6 +47,7 @@ class ProgressiveStrategy implements StreamingStrategy {
   // For streaming function call arguments
   private currentFcName?: string;
   private currentFcArgs: Record<string, unknown> = {};
+  private readonly arrayBudget = {remaining: MAX_ARGUMENT_ARRAY_ELEMENTS};
   private currentFcId?: string;
   private currentThoughtSignature?: string | Uint8Array;
 
@@ -68,7 +73,7 @@ class ProgressiveStrategy implements StreamingStrategy {
 
   private getValueFromPartialArg(
     partialArg: PartialArg,
-    jsonPath: string,
+    pathParts: ReadonlyArray<string | number>,
   ): [unknown, boolean] {
     let value: unknown = null;
     let hasValue = false;
@@ -82,7 +87,6 @@ class ProgressiveStrategy implements StreamingStrategy {
       const stringChunk = stringValue;
       hasValue = true;
 
-      const pathParts = parseJsonPath(jsonPath);
       const [existingValue, found] = getValueByJsonPath(
         this.currentFcArgs,
         pathParts,
@@ -107,23 +111,6 @@ class ProgressiveStrategy implements StreamingStrategy {
     return [value, hasValue];
   }
 
-  private setValueByJsonPath(jsonPath: string, value: unknown): void {
-    const pathParts = parseJsonPath(jsonPath);
-
-    // Reject model-controlled paths that target prototype-chain properties,
-    // which would otherwise pollute `Object.prototype` (e.g.
-    // `$.__proto__.polluted`).
-    if (
-      pathParts.some(
-        (part) => typeof part === 'string' && UNSAFE_PROPERTY_KEYS.has(part),
-      )
-    ) {
-      return;
-    }
-
-    setValueByJsonPath(this.currentFcArgs, pathParts, value);
-  }
-
   private flushFunctionCallToSequence(): void {
     if (this.currentFcName) {
       const fcPart: Part = {
@@ -142,6 +129,7 @@ class ProgressiveStrategy implements StreamingStrategy {
 
       this.currentFcName = undefined;
       this.currentFcArgs = {};
+      this.arrayBudget.remaining = MAX_ARGUMENT_ARRAY_ELEMENTS;
       this.currentFcId = undefined;
       this.currentThoughtSignature = undefined;
     }
@@ -157,17 +145,26 @@ class ProgressiveStrategy implements StreamingStrategy {
 
     for (const partialArg of fc.partialArgs || []) {
       const jsonPath = partialArg.jsonPath;
-      if (!jsonPath) {
+      if (typeof jsonPath !== 'string' || !jsonPath) {
         continue;
       }
 
+      const pathParts = parseJsonPath(jsonPath, MAX_ARGUMENT_PATH_DEPTH);
+      if (pathParts.length === 0) {
+        continue;
+      }
       const [value, hasValue] = this.getValueFromPartialArg(
         partialArg,
-        jsonPath,
+        pathParts,
       );
 
       if (hasValue) {
-        this.setValueByJsonPath(jsonPath, value);
+        setValueByJsonPath(
+          this.currentFcArgs,
+          pathParts,
+          value,
+          this.arrayBudget,
+        );
       }
     }
 
