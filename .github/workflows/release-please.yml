@@ -3,20 +3,178 @@ on:
     branches:
       - main
 
-permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 name: release-please
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
     steps:
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4
         id: release
         with:
           token: ${{ secrets.MY_RELEASE_PLEASE_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  publish-exit-gate:
+    name: Publish packages via OSS Exit Gate
+    needs: release-please
+    if: needs.release-please.outputs.releases_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # Required for Workload Identity Federation with OSS Exit Gate
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies, build, and pack tarballs before authentication
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npm run build
+
+          pack_dir="${RUNNER_TEMP}/npm-pack"
+          rm -rf "${pack_dir}"
+          mkdir -p "${pack_dir}"
+
+          for ws in core dev integrations; do
+            npm pack --workspace="${ws}" --ignore-scripts --pack-destination "${pack_dir}"
+          done
+
+          shopt -s nullglob
+          tarballs=("${pack_dir}"/*.tgz)
+          if [ "${#tarballs[@]}" -ne 3 ]; then
+            echo "ERROR: expected 3 packed tarballs in ${pack_dir}, found ${#tarballs[@]}" >&2
+            exit 1
+          fi
+
+          for tarball in "${tarballs[@]}"; do
+            tar_entries="$(tar -tzf "${tarball}")"
+            if printf '%s\n' "${tar_entries}" | grep -Eq '(^|/)(gha-creds-[^/]+\.json|\.npmrc|manifest\.json)$'; then
+              echo "ERROR: forbidden credential or manifest file detected in ${tarball}" >&2
+              exit 1
+            fi
+          done
+          ls -la "${pack_dir}"
+
+      - name: Authenticate to OSS Exit Gate via WIF
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Stage tarballs to Artifact Registry and trigger OSS Exit Gate
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          AR_PROJECT: oss-exit-gate-prod
+          AR_LOCATION: us
+          AR_REPO: adk-js--npm
+          MANIFEST_BUCKET: gs://oss-exit-gate-prod-projects-bucket/adk-js/npm/manifests
+        run: |
+          set -euo pipefail
+          umask 077
+
+          pack_dir="${RUNNER_TEMP}/npm-pack"
+          npmrc_path="${RUNNER_TEMP}/exit-gate-${RUN_ID}-${RUN_ATTEMPT}.npmrc"
+          manifest_path="${RUNNER_TEMP}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          trap 'rm -rf "${npmrc_path}" "${manifest_path}" "${pack_dir}"' EXIT
+
+          ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          if [ -z "${ACCESS_TOKEN}" ]; then
+            echo "ERROR: failed to obtain access token from gcloud" >&2
+            exit 1
+          fi
+          echo "::add-mask::${ACCESS_TOKEN}"
+
+          cat <<NPMRC > "${npmrc_path}"
+          //us-npm.pkg.dev/${AR_PROJECT}/${AR_REPO}/:_authToken=${ACCESS_TOKEN}
+          NPMRC
+
+          existing_pkgs="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --format=json)"
+
+          pkg_entries='[]'
+          for ws in core dev integrations; do
+            pkg_name="$(jq -r .name "${ws}/package.json")"
+            pkg_ver="$(jq -r .version "${ws}/package.json")"
+            if [ -z "${pkg_name}" ] || [ "${pkg_name}" = "null" ] || [ -z "${pkg_ver}" ] || [ "${pkg_ver}" = "null" ]; then
+              echo "ERROR: missing name or version in ${ws}/package.json" >&2
+              exit 1
+            fi
+
+            # Artifact Registry URL-encodes scoped npm package names (@scope/pkg -> @scope%2Fpkg).
+            ar_pkg="${pkg_name//\//%2F}"
+            has_pkg="$(printf '%s' "${existing_pkgs}" | jq -r --arg raw "${pkg_name}" --arg enc "${ar_pkg}" '.[] | select(.name == $raw or .name == $enc or (.name | endswith("/packages/" + $raw)) or (.name | endswith("/packages/" + $enc))) | .name' | head -n 1)"
+            if [ -n "${has_pkg}" ]; then
+              existing_ver="$(gcloud artifacts versions list \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" \
+                --format=json | jq -r --arg ver "${pkg_ver}" '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver))) | .name' | head -n 1)"
+              if [ -n "${existing_ver}" ]; then
+                gcloud artifacts versions delete "${pkg_ver}" \
+                  --project="${AR_PROJECT}" \
+                  --location="${AR_LOCATION}" \
+                  --repository="${AR_REPO}" \
+                  --package="${pkg_name}" \
+                  --delete-tags \
+                  --quiet
+              fi
+            fi
+
+            tarball_slug="${pkg_name#@}"
+            tarball_slug="${tarball_slug//\//-}"
+            tarball="${pack_dir}/${tarball_slug}-${pkg_ver}.tgz"
+            if [ ! -f "${tarball}" ]; then
+              echo "ERROR: expected packed tarball not found: ${tarball}" >&2
+              exit 1
+            fi
+
+            NPM_CONFIG_USERCONFIG="${npmrc_path}" npm publish "${tarball}" \
+              --ignore-scripts \
+              --access public \
+              --registry="https://us-npm.pkg.dev/${AR_PROJECT}/${AR_REPO}/"
+
+            pkg_entries="$(jq --arg name "${pkg_name}" --arg ver "${pkg_ver}" '. + [{name: $name, version: $ver}]' <<< "${pkg_entries}")"
+          done
+
+          jq -n --argjson pkgs "${pkg_entries}" '{
+            publish_all: false,
+            publishing_groups: [
+              {
+                packages: $pkgs
+              }
+            ]
+          }' > "${manifest_path}"
+
+          gcloud storage cp --if-generation-match=0 \
+            "${manifest_path}" \
+            "${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
