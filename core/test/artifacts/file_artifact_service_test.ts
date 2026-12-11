@@ -166,6 +166,44 @@ describe('FileArtifactService', () => {
     });
   });
 
+  describe('deleteArtifact', () => {
+    it('removes the directory of a deleted artifact with no nested artifacts', async () => {
+      rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-artifacts-test-'));
+      const service = new FileArtifactService(rootDir);
+      const appName = 'test-app';
+      const userId = 'test-user';
+      const sessionId = 'test-session';
+
+      try {
+        await service.saveArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'leaf.txt',
+          artifact: {text: 'leaf'},
+        });
+        const artifactDir = path.join(
+          getSessionArtifactsDir(getUserRoot(rootDir, userId), sessionId),
+          'leaf.txt',
+        );
+        await expect(fs.stat(artifactDir)).resolves.toBeDefined();
+
+        await service.deleteArtifact({
+          appName,
+          userId,
+          sessionId,
+          filename: 'leaf.txt',
+        });
+
+        await expect(fs.stat(artifactDir)).rejects.toMatchObject({
+          code: 'ENOENT',
+        });
+      } finally {
+        await fs.rm(rootDir, {recursive: true, force: true});
+      }
+    });
+  });
+
   describe('path security', () => {
     it('rejects traversal attempts', async () => {
       rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-artifacts-test-'));
@@ -851,9 +889,23 @@ describe('FileArtifactService', () => {
 
           await service.deleteArtifact({...key, filename: 'versions'});
           await service.deleteArtifact({...key, filename: 'user:versions'});
-          expect(await service.listArtifactKeys(key)).toEqual(['report.txt']);
+          // Deleting `versions` must not take the nested artifact with it.
+          expect(await service.listArtifactKeys(key)).toEqual([
+            'report.txt',
+            'versions/nested.txt',
+          ]);
+          expect(
+            await service.loadArtifact({
+              ...key,
+              filename: 'versions/nested.txt',
+            }),
+          ).toEqual({text: 'nested-under-versions'});
 
           // Out-of-root symlink at scopeRoot/versions must still reject.
+          await fs.rm(path.join(artifactsDir, 'versions'), {
+            recursive: true,
+            force: true,
+          });
           await fs.symlink(outside, path.join(artifactsDir, 'versions'));
           await expect(
             service.saveArtifact({
