@@ -195,6 +195,7 @@ export class RestApiTool extends BaseTool {
       this.operationParser.getParameters(),
       args,
       this.name,
+      this.operation.requestBody,
     );
 
     // Handle body
@@ -368,6 +369,23 @@ function appendParamValue(
   }
 }
 
+// Mirrors the split condition in OperationParser.processRequestBody.
+function hasBodyProperties(
+  requestBody:
+    OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject | undefined,
+): boolean {
+  if (!requestBody || '$ref' in requestBody) {
+    return false;
+  }
+  const schema = Object.values(requestBody.content ?? {})[0]?.schema;
+  return (
+    schema !== undefined &&
+    !('$ref' in schema) &&
+    schema.type === 'object' &&
+    Object.keys(schema.properties ?? {}).length > 0
+  );
+}
+
 /**
  * Defines an own enumerable property on `target` without invoking inherited
  * setters such as `Object.prototype.__proto__`.
@@ -402,7 +420,9 @@ export function prepareRequestParams(
   parameters: ApiParameter[],
   args: Record<string, unknown>,
   toolName?: string,
+  requestBody?: OpenAPIV3.RequestBodyObject | OpenAPIV3.ReferenceObject,
 ): PreparedParams {
+  const splitBody = hasBodyProperties(requestBody);
   const headers: Record<string, string> = {};
   if (toolName !== undefined) {
     const sanitizedToolName = sanitizeHeaderValue(toolName).trim();
@@ -455,9 +475,10 @@ export function prepareRequestParams(
       }
     } else if (location === 'body') {
       if (
-        originalName === 'body' ||
-        originalName === 'array' ||
-        originalName === ''
+        !splitBody &&
+        (originalName === 'body' ||
+          originalName === 'array' ||
+          originalName === '')
       ) {
         body = argValue;
       } else {
