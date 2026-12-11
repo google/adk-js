@@ -668,6 +668,17 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
       mcp = {type: 'object'};
     }
 
+    // Gemini's `Schema` has no `oneOf`, so its branches are folded into
+    // `anyOf`, alongside any existing `anyOf` branches, before the union and
+    // nullability handling below. `openApiSchemaToGeminiSchema` does the same.
+    if (Array.isArray(mcp.oneOf)) {
+      const {oneOf, anyOf, ...rest} = mcp;
+      mcp = {
+        ...rest,
+        anyOf: Array.isArray(anyOf) ? [...anyOf, ...oneOf] : oneOf,
+      };
+    }
+
     const sourceType = mcp.anyOf ?? mcp.type;
     let isNullable = false;
     let nonNullTypes;
@@ -766,12 +777,18 @@ export function toGeminiSchema(mcpSchema?: MCPToolSchema): Schema | undefined {
       geminiSchema.format = mcp.format;
     }
 
-    if (mcp.enum) {
+    // A `const` next to a declared type, such as the `{type: 'string', const:
+    // 'cat'}` discriminator Pydantic emits for tagged unions, is forwarded as a
+    // single-element enum, as the const-only case above is.
+    const hasPrimitiveConst = ['string', 'number', 'boolean'].includes(
+      typeof mcp.const,
+    );
+    const enumValues: unknown[] | undefined =
+      mcp.enum ?? (hasPrimitiveConst ? [mcp.const] : undefined);
+    if (enumValues) {
       // A null member carries nullability, not a value. Every member is
       // stringified below, so keeping it would offer the model 'null'.
-      geminiSchema.enum = (mcp.enum as unknown[])
-        .filter((v) => v != null)
-        .map(String);
+      geminiSchema.enum = enumValues.filter((v) => v != null).map(String);
     }
 
     if (isNullable && mcp.type !== 'null') {
