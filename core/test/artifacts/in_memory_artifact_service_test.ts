@@ -4,12 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {InMemoryArtifactService, InputValidationError} from '@google/adk';
-import {describe, expect, it} from 'vitest';
-import {runArtifactServiceTests} from './artifact_service_test_utils.js';
+import {
+  getArtifactUri,
+  InMemoryArtifactService,
+  InputValidationError,
+} from '@google/adk';
+import type {Part} from '@google/genai';
+import {describe, expect, it, vi} from 'vitest';
+import {
+  runArtifactReferenceAndValidationTests,
+  runArtifactServiceTests,
+} from './artifact_service_test_utils.js';
 
 describe('InMemoryArtifactService', () => {
   runArtifactServiceTests(
+    async () => new InMemoryArtifactService(),
+    async () => {},
+  );
+
+  runArtifactReferenceAndValidationTests(
     async () => new InMemoryArtifactService(),
     async () => {},
   );
@@ -258,5 +271,191 @@ describe('InMemoryArtifactService', () => {
         sessionId: '',
       }),
     ).rejects.toBeInstanceOf(InputValidationError);
+  });
+
+  describe('version metadata (createTime and mimeType)', () => {
+    const key = {appName: 'app0', userId: 'user0', sessionId: '123'};
+
+    it('records createTime and mimeType across inlineData, text, external fileData, and artifact:// references', async () => {
+      const fixedTimeMs = Date.UTC(2025, 0, 1, 12, 0, 0);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(fixedTimeMs);
+        const service = new InMemoryArtifactService();
+        const payloads: Part[] = [
+          {
+            inlineData: {
+              data: Buffer.from('v0').toString('base64'),
+              mimeType: 'application/pdf',
+            },
+          },
+          {text: 'hello'},
+          {
+            fileData: {
+              fileUri: 'gs://bucket/doc.pdf',
+              mimeType: 'application/pdf',
+            },
+          },
+          {
+            fileData: {
+              fileUri: getArtifactUri({
+                ...key,
+                filename: 'filename',
+                version: 0,
+              }),
+              mimeType: 'text/plain',
+            },
+          },
+        ];
+
+        for (const artifact of payloads) {
+          await service.saveArtifact({
+            ...key,
+            filename: 'filename',
+            artifact,
+          });
+        }
+
+        const versions = await service.listArtifactVersions({
+          ...key,
+          filename: 'filename',
+        });
+        expect(
+          versions.map(({createTime, mimeType}) => ({createTime, mimeType})),
+        ).toEqual([
+          {createTime: fixedTimeMs, mimeType: 'application/pdf'},
+          {createTime: fixedTimeMs, mimeType: 'text/plain'},
+          {createTime: fixedTimeMs, mimeType: 'application/pdf'},
+          {createTime: fixedTimeMs, mimeType: undefined},
+        ]);
+
+        const latest = await service.getArtifactVersion({
+          ...key,
+          filename: 'filename',
+        });
+        expect(latest?.createTime).toBe(fixedTimeMs);
+        expect(latest?.mimeType).toBeUndefined();
+
+        const external = await service.getArtifactVersion({
+          ...key,
+          filename: 'filename',
+          version: 2,
+        });
+        expect(external?.createTime).toBe(fixedTimeMs);
+        expect(external?.mimeType).toBe('application/pdf');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('isolates stored parts and customMetadata from caller mutations', async () => {
+      const service = new InMemoryArtifactService();
+      const part: Part = {
+        inlineData: {
+          data: Buffer.from('original').toString('base64'),
+          mimeType: 'image/png',
+        },
+      };
+      const nestedMetadata = {count: 1};
+      const metadata: Record<string, unknown> = {
+        source: 'upload',
+        nested: nestedMetadata,
+      };
+
+      await service.saveArtifact({
+        ...key,
+        filename: 'img.png',
+        artifact: part,
+        customMetadata: metadata,
+      });
+
+      part.inlineData = undefined;
+      metadata['source'] = 'tampered';
+      nestedMetadata.count = 999;
+
+      const loaded = await service.loadArtifact({
+        ...key,
+        filename: 'img.png',
+      });
+      expect(loaded?.inlineData?.data).toBe(
+        Buffer.from('original').toString('base64'),
+      );
+
+      if (loaded) {
+        loaded.inlineData = undefined;
+      }
+      const reloaded = await service.loadArtifact({
+        ...key,
+        filename: 'img.png',
+      });
+      expect(reloaded?.inlineData?.data).toBe(
+        Buffer.from('original').toString('base64'),
+      );
+
+      const versionInfo = await service.getArtifactVersion({
+        ...key,
+        filename: 'img.png',
+      });
+      expect(versionInfo?.customMetadata).toEqual({
+        source: 'upload',
+        nested: {count: 1},
+      });
+      if (versionInfo?.customMetadata) {
+        versionInfo.customMetadata['source'] = 'mutated-after-read';
+      }
+      const listed = await service.listArtifactVersions({
+        ...key,
+        filename: 'img.png',
+      });
+      expect(listed[0].customMetadata).toEqual({
+        source: 'upload',
+        nested: {count: 1},
+      });
+      if (listed[0].customMetadata) {
+        listed[0].customMetadata['source'] = 'mutated-after-list';
+      }
+      const reread = await service.getArtifactVersion({
+        ...key,
+        filename: 'img.png',
+      });
+      expect(reread?.customMetadata).toEqual({
+        source: 'upload',
+        nested: {count: 1},
+      });
+    });
+  });
+
+  describe('structuredClone validation', () => {
+    const scope = {appName: 'app0', userId: 'user0', sessionId: '123'};
+
+    it('rejects non-structured-cloneable customMetadata and artifact values with InputValidationError', async () => {
+      const service = new InMemoryArtifactService();
+      const badMetadataFailure = service.saveArtifact({
+        ...scope,
+        filename: 'bad-meta.txt',
+        artifact: {text: 'x'},
+        customMetadata: {cb: () => 1},
+      });
+      await expect(badMetadataFailure).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(badMetadataFailure).rejects.toThrow(
+        'customMetadata must be structured-cloneable.',
+      );
+
+      const badArtifactFailure = service.saveArtifact({
+        ...scope,
+        filename: 'bad-part.txt',
+        artifact: {text: 'x', partMetadata: {cb: () => 1}},
+      });
+      await expect(badArtifactFailure).rejects.toBeInstanceOf(
+        InputValidationError,
+      );
+      await expect(badArtifactFailure).rejects.toThrow(
+        'artifact must be structured-cloneable.',
+      );
+
+      expect(await service.listArtifactKeys(scope)).toEqual([]);
+    });
   });
 });

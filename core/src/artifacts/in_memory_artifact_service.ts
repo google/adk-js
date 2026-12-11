@@ -8,7 +8,13 @@ import {Part} from '@google/genai';
 
 import {InputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
-
+import {
+  MAX_ARTIFACT_REFERENCE_DEPTH,
+  isArtifactRef,
+  isRewindTombstone,
+  resolveArtifactReference,
+  validateArtifactPayload,
+} from './artifact_util.js';
 import {
   ArtifactVersion,
   BaseArtifactService,
@@ -23,14 +29,25 @@ export function isInMemoryConnectionString(uri: string): boolean {
   return uri === 'memory://';
 }
 
+function cloneOrThrowValidationError<T>(value: T, fieldName: string): T {
+  try {
+    return structuredClone(value);
+  } catch (e: unknown) {
+    throw new InputValidationError(
+      `${fieldName} must be structured-cloneable.`,
+      {cause: e},
+    );
+  }
+}
+
 /**
  * An in-memory implementation of the ArtifactService.
  */
 export class InMemoryArtifactService implements BaseArtifactService {
-  private readonly artifacts: Record<
+  private readonly artifacts = new Map<
     string,
-    {part: Part; metadata: ArtifactVersion}[]
-  > = {};
+    Array<{part: Part; metadata: ArtifactVersion}>
+  >();
 
   async saveArtifact({
     appName,
@@ -40,17 +57,57 @@ export class InMemoryArtifactService implements BaseArtifactService {
     artifact,
     customMetadata,
   }: SaveArtifactRequest): Promise<number> {
-    if (!artifact.inlineData && !artifact.text && !artifact.fileData) {
-      throw new Error('Artifact must have either inlineData or text content.');
-    }
-
     const path = artifactPath(appName, userId, sessionId, filename);
+    const validated = validateArtifactPayload({
+      artifact,
+      appName,
+      userId,
+      sessionId,
+    });
 
-    if (!this.artifacts[path]) {
-      this.artifacts[path] = [];
+    let mimeType: string | undefined;
+    switch (validated.kind) {
+      case 'inlineData':
+        mimeType = validated.mimeType;
+        break;
+      case 'text':
+        mimeType = 'text/plain';
+        break;
+      case 'fileData':
+        if (!validated.isReference) {
+          mimeType = validated.mimeType;
+        }
+        break;
+      default: {
+        const exhaustive: never = validated;
+        throw new Error(
+          `Unsupported artifact payload: ${JSON.stringify(exhaustive)}`,
+        );
+      }
     }
 
-    const version = this.artifacts[path].length;
+    let payloadToClone = artifact;
+    if (validated.kind !== 'fileData' && artifact.fileData !== undefined) {
+      const copy = {...artifact};
+      delete copy.fileData;
+      payloadToClone = copy;
+    }
+    const clonedArtifact = cloneOrThrowValidationError(
+      payloadToClone,
+      'artifact',
+    );
+    const clonedCustomMetadata =
+      customMetadata !== undefined
+        ? cloneOrThrowValidationError(customMetadata, 'customMetadata')
+        : undefined;
+
+    let entries = this.artifacts.get(path);
+    if (!entries) {
+      entries = [];
+      this.artifacts.set(path, entries);
+    }
+
+    const version = entries.length;
     const metadata: ArtifactVersion = {
       version,
       canonicalUri: getCanonicalUri(
@@ -60,18 +117,16 @@ export class InMemoryArtifactService implements BaseArtifactService {
         filename,
         version,
       ),
-      customMetadata,
+      createTime: Date.now(),
     };
-
-    if (
-      !artifact.inlineData &&
-      artifact.text === undefined &&
-      artifact.fileData
-    ) {
-      metadata.mimeType = artifact.fileData.mimeType;
+    if (clonedCustomMetadata !== undefined) {
+      metadata.customMetadata = clonedCustomMetadata;
+    }
+    if (mimeType !== undefined) {
+      metadata.mimeType = mimeType;
     }
 
-    this.artifacts[path].push({part: artifact, metadata});
+    entries.push({part: clonedArtifact, metadata});
 
     return version;
   }
@@ -83,25 +138,73 @@ export class InMemoryArtifactService implements BaseArtifactService {
     filename,
     version,
   }: LoadArtifactRequest): Promise<Part | undefined> {
-    const path = artifactPath(appName, userId, sessionId, filename);
-    const versions = this.artifacts[path];
+    return this.loadArtifactWithDepth({
+      appName,
+      userId,
+      sessionId,
+      filename,
+      version,
+      remainingDepth: MAX_ARTIFACT_REFERENCE_DEPTH,
+    });
+  }
 
-    if (!versions) {
+  private async loadArtifactWithDepth({
+    appName,
+    userId,
+    sessionId,
+    filename,
+    version,
+    remainingDepth,
+  }: LoadArtifactRequest & {remainingDepth: number}): Promise<
+    Part | undefined
+  > {
+    const path = artifactPath(appName, userId, sessionId, filename);
+    const versions = this.artifacts.get(path);
+
+    if (!versions || versions.length === 0) {
       return undefined;
     }
 
+    let targetVersion: number;
     if (version === undefined) {
-      version = versions.length - 1;
-    }
-
-    if (!versions[version]) {
+      targetVersion = versions.length - 1;
+    } else if (
+      !Number.isInteger(version) ||
+      version < 0 ||
+      version >= versions.length
+    ) {
       logger.warn(
         `[InMemoryArtifactService] loadArtifact: Artifact ${filename} version ${version} not found`,
       );
       return undefined;
+    } else {
+      targetVersion = version;
     }
 
-    return versions[version].part;
+    const artifactData = versions[targetVersion].part;
+    if (isArtifactRef(artifactData)) {
+      const parsedUri = resolveArtifactReference({
+        fileUri: artifactData.fileData.fileUri,
+        appName,
+        userId,
+        sessionId,
+        remainingDepth,
+      });
+      return this.loadArtifactWithDepth({
+        appName: parsedUri.appName,
+        userId: parsedUri.userId,
+        sessionId: parsedUri.sessionId,
+        filename: parsedUri.filename,
+        version: parsedUri.version,
+        remainingDepth: remainingDepth - 1,
+      });
+    }
+
+    if (isRewindTombstone(artifactData)) {
+      return undefined;
+    }
+
+    return structuredClone(artifactData);
   }
 
   async listArtifactKeys({
@@ -122,7 +225,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     const userPrefix = artifactPrefix('user', appName, userId);
     const filenames: string[] = [];
 
-    for (const path in this.artifacts) {
+    for (const path of this.artifacts.keys()) {
       if (sessionPrefix !== undefined && path.startsWith(sessionPrefix)) {
         filenames.push(decodeURIComponent(path.slice(sessionPrefix.length)));
       } else if (path.startsWith(userPrefix)) {
@@ -140,10 +243,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     filename,
   }: DeleteArtifactRequest): Promise<void> {
     const path = artifactPath(appName, userId, sessionId, filename);
-    if (!this.artifacts[path]) {
-      return;
-    }
-    delete this.artifacts[path];
+    this.artifacts.delete(path);
   }
 
   async listVersions({
@@ -153,18 +253,13 @@ export class InMemoryArtifactService implements BaseArtifactService {
     filename,
   }: ListVersionsRequest): Promise<number[]> {
     const path = artifactPath(appName, userId, sessionId, filename);
-    const artifacts = this.artifacts[path];
+    const artifacts = this.artifacts.get(path);
 
     if (!artifacts) {
       return [];
     }
 
-    const versions: number[] = [];
-    for (let i = 0; i < artifacts.length; i++) {
-      versions.push(i);
-    }
-
-    return versions;
+    return artifacts.map((_, index) => index);
   }
 
   async listArtifactVersions({
@@ -174,13 +269,13 @@ export class InMemoryArtifactService implements BaseArtifactService {
     filename,
   }: ListVersionsRequest): Promise<ArtifactVersion[]> {
     const path = artifactPath(appName, userId, sessionId, filename);
-    const artifacts = this.artifacts[path];
+    const artifacts = this.artifacts.get(path);
 
     if (!artifacts) {
       return [];
     }
 
-    return artifacts.map((a) => a.metadata);
+    return artifacts.map((entry) => structuredClone(entry.metadata));
   }
 
   async getArtifactVersion({
@@ -191,21 +286,26 @@ export class InMemoryArtifactService implements BaseArtifactService {
     version,
   }: LoadArtifactRequest): Promise<ArtifactVersion | undefined> {
     const path = artifactPath(appName, userId, sessionId, filename);
-    const versions = this.artifacts[path];
+    const versions = this.artifacts.get(path);
 
-    if (!versions) {
+    if (!versions || versions.length === 0) {
       return undefined;
     }
 
+    let targetVersion: number;
     if (version === undefined) {
-      version = versions.length - 1;
+      targetVersion = versions.length - 1;
+    } else if (
+      !Number.isInteger(version) ||
+      version < 0 ||
+      version >= versions.length
+    ) {
+      return undefined;
+    } else {
+      targetVersion = version;
     }
 
-    if (versions[version]) {
-      return versions[version].metadata;
-    }
-
-    return undefined;
+    return structuredClone(versions[targetVersion].metadata);
   }
 }
 

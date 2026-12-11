@@ -4,13 +4,13 @@ This sample demonstrates how ADK agents store, version, and retrieve session-sco
 
 ## Overview
 
-`ArtifactsShowcaseAgent` is a deterministic `BaseAgent` subclass that writes two revisions (`0` and `1`) of a session-scoped markdown report (`quarterly_report.md`) alongside a cross-session user preference artifact (`user:report_theme.json`). It loads both the initial draft (`version: 0`) and the latest revision (`version: undefined`), lists the revision history with `listVersions`, verifies that `user:report_theme.json` remains visible from a separate session for the same user, and calls `listArtifactKeys({appName, userId})` without `sessionId` to retrieve user-scoped artifacts directly.
+`ArtifactsShowcaseAgent` is a deterministic `BaseAgent` subclass that writes two revisions (`0` and `1`) of a session-scoped markdown report (`quarterly_report.md`), a cross-session user preference artifact (`user:report_theme.json`), and an `artifact://` reference alias (`latest_report_alias.md`) built with `getArtifactUri` and inspected with `isArtifactRef` and `parseArtifactUri`. It loads the initial draft (`version: 0`), the latest revision (`version: undefined`), and the resolved `artifact://` alias, inspects `ArtifactVersion` metadata (`createTime`, `mimeType`, `canonicalUri`, `customMetadata`) with `listArtifactVersions` and `getArtifactVersion`, verifies that `user:report_theme.json` remains visible from a separate session for the same user, and calls `listArtifactKeys({appName, userId})` without `sessionId` to retrieve user-scoped artifacts directly.
 
 ## Sample Inputs
 
 - `Save the Q1 report draft, final revision, and user theme.`
 
-  _Saves revisions `0` and `1` of `quarterly_report.md` and revision `0` of `user:report_theme.json`, then returns the revision list and visible keys._
+  _Saves revisions `0` and `1` of `quarterly_report.md`, revision `0` of `user:report_theme.json`, and an `artifact://` alias `latest_report_alias.md`, then returns the `ArtifactVersion` metadata, resolved alias text, and visible keys._
 
 - `List the saved report revisions and verify the user theme artifact.`
 

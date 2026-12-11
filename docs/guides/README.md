@@ -30,7 +30,7 @@ Top-level application container (`App`) bundling a validated name, root agent or
 
 Versioned binary and text storage (`Part` payloads) scoped to an individual session or shared across a user's sessions via the `user:` prefix.
 
-- [Artifacts](artifacts/index.md) - `BaseArtifactService`, `InMemoryArtifactService`, `FileArtifactService`, `GcsArtifactService`, and session-bound `ctx.artifactService` (`SessionArtifactService`).
+- [Artifacts](artifacts/index.md) - `BaseArtifactService`, `ArtifactVersion`, `InMemoryArtifactService`, `FileArtifactService`, `GcsArtifactService`, session-bound `ctx.artifactService` (`SessionArtifactService`), and `artifact://` URI utilities (`getArtifactUri`, `parseArtifactUri`, `isArtifactRef`, `GetArtifactUriParams`, `ParsedArtifactUri`).
 
 ### Auth
 
