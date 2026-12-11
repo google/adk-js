@@ -6483,3 +6483,363 @@ describe('sequential FunctionTool execution in Runner.runAsync', () => {
     expect(functionCalled).toBe(3);
   });
 });
+
+describe('JSON-serializable functionResponse sanitization', () => {
+  function createTestInvocationContext(): InvocationContext {
+    const agent = new LlmAgent({
+      name: 'test_agent',
+      model: 'gemini-2.5-flash',
+    });
+    return new InvocationContext({
+      invocationId: 'inv-json-safe',
+      agent,
+      session: createSession({
+        id: 'sess-json-safe',
+        appName: 'app',
+        userId: 'user',
+        state: {},
+        events: [],
+      }),
+      sessionService: new InMemorySessionService(),
+      pluginManager: new PluginManager(),
+    });
+  }
+
+  it.each<{
+    label: string;
+    makeTool: () => BaseTool;
+    expected: Record<string, unknown>;
+  }>([
+    {
+      label: 'object containing BigInt preserves exact digits as string',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'get_order',
+          description: 'returns BigInt row',
+          execute: () => ({orderId: 9007199254740993n, status: 'shipped'}),
+        }),
+      expected: {orderId: '9007199254740993', status: 'shipped'},
+    },
+    {
+      label: 'primitive BigInt return',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'get_id',
+          description: 'returns bare BigInt',
+          execute: () => 9007199254740993n,
+        }),
+      expected: {result: '9007199254740993'},
+    },
+    {
+      label: 'array containing BigInt values',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'list_ids',
+          description: 'returns array of BigInt',
+          execute: () => [1n, 2n],
+        }),
+      expected: {results: ['1', '2']},
+    },
+    {
+      label: 'circular object replaces cycle with [Circular]',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'get_cycle',
+          description: 'returns circular object',
+          execute: () => {
+            const obj: Record<string, unknown> = {status: 'ok'};
+            obj['self'] = obj;
+            return obj;
+          },
+        }),
+      expected: {status: 'ok', self: '[Circular]'},
+    },
+    {
+      label: 'circular array replaces cycle with [Circular]',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'get_cycle_arr',
+          description: 'returns circular array',
+          execute: () => {
+            const arr: unknown[] = [1];
+            arr.push(arr);
+            return arr;
+          },
+        }),
+      expected: {results: [1, '[Circular]']},
+    },
+    {
+      label:
+        'shared non-circular references with BigInt are not marked circular',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'get_dag',
+          description: 'returns shared references',
+          execute: () => {
+            const shared = {id: 42n};
+            return {first: shared, second: shared};
+          },
+        }),
+      expected: {first: {id: '42'}, second: {id: '42'}},
+    },
+    {
+      label: 'throwing getter is replaced with [Unreadable]',
+      makeTool: () =>
+        new FunctionTool({
+          name: 'get_throwing_getter',
+          description: 'returns object with throwing getter',
+          execute: () => {
+            const obj: Record<string, unknown> = {ok: 1};
+            Object.defineProperty(obj, 'bad', {
+              enumerable: true,
+              get() {
+                throw new Error('getter boom');
+              },
+            });
+            return obj;
+          },
+        }),
+      expected: {ok: 1, bad: '[Unreadable]'},
+    },
+    {
+      label: 'non-Error thrown BigInt is sanitized in error response',
+      makeTool: () => new ThrowingTool(9007199254740993n),
+      expected: {error: '9007199254740993'},
+    },
+    {
+      label: 'non-Error thrown circular object is sanitized in error response',
+      makeTool: () => {
+        const circular: Record<string, unknown> = {reason: 'bad'};
+        circular['self'] = circular;
+        return new ThrowingTool(circular);
+      },
+      expected: {error: {reason: 'bad', self: '[Circular]'}},
+    },
+  ])(
+    'sanitizes $label into a JSON-serializable functionResponse',
+    async ({makeTool, expected}) => {
+      const tool = makeTool();
+      const invocationContext = createTestInvocationContext();
+      const event = await handleFunctionCallList({
+        invocationContext,
+        functionCalls: [{id: 'call-1', name: tool.name, args: {}}],
+        toolsDict: {[tool.name]: tool},
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      expect(event).not.toBeNull();
+      const response = event!.content?.parts?.[0]?.functionResponse?.response;
+      expect(response).toEqual(expected);
+      expect(() => JSON.stringify(event)).not.toThrow();
+    },
+  );
+
+  it('returns an error functionResponse and logs a warning when toJSON throws', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const tool = new FunctionTool({
+        name: 'bad_to_json',
+        description: 'returns object with throwing toJSON',
+        execute: () => ({
+          ok: 1,
+          toJSON() {
+            throw new Error('toJSON boom');
+          },
+        }),
+      });
+      const invocationContext = createTestInvocationContext();
+      const event = await handleFunctionCallList({
+        invocationContext,
+        functionCalls: [{id: 'call-1', name: tool.name, args: {}}],
+        toolsDict: {[tool.name]: tool},
+        beforeToolCallbacks: [],
+        afterToolCallbacks: [],
+      });
+
+      const response = event!.content?.parts?.[0]?.functionResponse?.response;
+      expect(response).toEqual({
+        error:
+          "Tool 'bad_to_json' returned an unserializable response: toJSON boom",
+      });
+      expect(() => JSON.stringify(event)).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        "Tool 'bad_to_json' returned an unserializable response: toJSON boom",
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('sanitizes unserializable responses returned by beforeToolCallback, afterToolCallback, and onToolErrorCallback', async () => {
+    const invocationContext = createTestInvocationContext();
+
+    const beforeEvent = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [{id: 'call-before', name: testTool.name, args: {}}],
+      toolsDict: {[testTool.name]: testTool},
+      beforeToolCallbacks: [async () => ({orderId: 123n})],
+      afterToolCallbacks: [],
+    });
+    expect(
+      beforeEvent!.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({orderId: '123'});
+
+    const afterEvent = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [{id: 'call-after', name: testTool.name, args: {}}],
+      toolsDict: {[testTool.name]: testTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [
+        async () => {
+          const cycle: Record<string, unknown> = {patched: true};
+          cycle['self'] = cycle;
+          return cycle;
+        },
+      ],
+    });
+    expect(afterEvent!.content?.parts?.[0]?.functionResponse?.response).toEqual(
+      {patched: true, self: '[Circular]'},
+    );
+
+    const errorPlugin = new (class extends BasePlugin {
+      constructor() {
+        super('bigint-error-plugin');
+      }
+      override async onToolErrorCallback(): Promise<Record<string, unknown>> {
+        return {fallbackId: 456n};
+      }
+    })();
+    invocationContext.pluginManager.registerPlugin(errorPlugin);
+    const onErrorEvent = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [{id: 'call-err', name: errorTool.name, args: {}}],
+      toolsDict: {[errorTool.name]: errorTool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+    expect(
+      onErrorEvent!.content?.parts?.[0]?.functionResponse?.response,
+    ).toEqual({fallbackId: '456'});
+  });
+
+  it('keeps __proto__ as an own property without polluting Object.prototype when sanitizing BigInt payloads', async () => {
+    const payload = JSON.parse(
+      '{"__proto__":{"polluted":true},"status":"ok"}',
+    ) as Record<string, unknown>;
+    payload['orderId'] = 77n;
+    const tool = new FunctionTool({
+      name: 'proto_bigint',
+      description: 'returns __proto__ with BigInt',
+      execute: () => payload,
+    });
+    const invocationContext = createTestInvocationContext();
+    const event = await handleFunctionCallList({
+      invocationContext,
+      functionCalls: [{id: 'call-proto', name: tool.name, args: {}}],
+      toolsDict: {[tool.name]: tool},
+      beforeToolCallbacks: [],
+      afterToolCallbacks: [],
+    });
+
+    const response = event!.content?.parts?.[0]?.functionResponse?.response as
+      Record<string, unknown> | undefined;
+    expect(response).toBeDefined();
+    expect(Object.hasOwn(response!, '__proto__')).toBe(true);
+    expect(response!['__proto__']).toEqual({polluted: true});
+    expect(response!['orderId']).toBe('77');
+    expect('polluted' in Object.prototype).toBe(false);
+    expect(() => JSON.stringify(event)).not.toThrow();
+  });
+
+  it('keeps multi-turn Runner sessions working when tools return BigInt and circular values with JSON-serializing models', async () => {
+    const serializedRequests: string[] = [];
+    const scriptedResponses: LlmResponse[] = [
+      {
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'c1', name: 'get_order', args: {}}}],
+        },
+      },
+      {content: {role: 'model', parts: [{text: 'order shipped'}]}},
+      {
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'c2', name: 'get_cycle', args: {}}}],
+        },
+      },
+      {content: {role: 'model', parts: [{text: 'cycle handled'}]}},
+      {content: {role: 'model', parts: [{text: 'still working'}]}},
+    ];
+
+    class JsonSerializingLlm extends BaseLlm {
+      constructor() {
+        super({model: 'json-serializing-test-model'});
+      }
+      override async *generateContentAsync(
+        llmRequest: LlmRequest,
+      ): AsyncGenerator<LlmResponse, void> {
+        // Mirrors @google/genai JSON-encoding request contents on every turn.
+        serializedRequests.push(JSON.stringify(llmRequest.contents));
+        const next = scriptedResponses.shift();
+        if (next) {
+          yield next;
+        }
+      }
+      override async connect(): Promise<BaseLlmConnection> {
+        throw new Error('not implemented');
+      }
+    }
+
+    const getOrder = new FunctionTool({
+      name: 'get_order',
+      description: 'Look up an order',
+      execute: () => ({orderId: 9007199254740993n, status: 'shipped'}),
+    });
+    const getCycle = new FunctionTool({
+      name: 'get_cycle',
+      description: 'Return a circular object',
+      execute: () => {
+        const obj: Record<string, unknown> = {status: 'ok'};
+        obj['self'] = obj;
+        return obj;
+      },
+    });
+    const agent = new LlmAgent({
+      name: 'support',
+      model: new JsonSerializingLlm(),
+      tools: [getOrder, getCycle],
+    });
+    const sessionService = new InMemorySessionService();
+    const runner = new Runner({
+      appName: 'repro-1600',
+      agent,
+      sessionService,
+    });
+    const session = await sessionService.createSession({
+      appName: 'repro-1600',
+      userId: 'u1',
+    });
+
+    const texts: string[] = [];
+    for (const prompt of ['Where is my order?', 'Check cycle', 'Hello?']) {
+      for await (const event of runner.runAsync({
+        userId: 'u1',
+        sessionId: session.id,
+        newMessage: {role: 'user', parts: [{text: prompt}]},
+      })) {
+        expect(event.errorCode).toBeUndefined();
+        const text = event.content?.parts?.[0]?.text;
+        if (text) {
+          texts.push(text);
+        }
+      }
+    }
+
+    expect(texts).toEqual(['order shipped', 'cycle handled', 'still working']);
+    expect(serializedRequests).toHaveLength(5);
+    expect(serializedRequests[1]).toContain('"9007199254740993"');
+    expect(serializedRequests[3]).toContain('"[Circular]"');
+  });
+});
