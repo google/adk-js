@@ -75,6 +75,14 @@ describe('createEventActions', () => {
       'call-1': confirmation,
     });
   });
+
+  it('leaves rewindBeforeInvocationId undefined by default and applies a string override', () => {
+    expect(createEventActions().rewindBeforeInvocationId).toBeUndefined();
+    expect(
+      createEventActions({rewindBeforeInvocationId: 'inv-target'})
+        .rewindBeforeInvocationId,
+    ).toBe('inv-target');
+  });
 });
 
 describe('isDefaultEventActions', () => {
@@ -131,6 +139,17 @@ describe('isDefaultEventActions', () => {
     expect(isDefaultEventActions(createEventActions({agentState: {}}))).toBe(
       true,
     );
+  });
+
+  it('returns false when rewindBeforeInvocationId is set, including empty string', () => {
+    expect(
+      isDefaultEventActions(
+        createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+      ),
+    ).toBe(false);
+    expect(
+      isDefaultEventActions(createEventActions({rewindBeforeInvocationId: ''})),
+    ).toBe(false);
   });
 });
 
@@ -503,5 +522,20 @@ describe('mergeEventActions', () => {
     ]);
 
     expect(merged.compaction).toEqual(second);
+  });
+
+  it('uses last-writer-wins for rewindBeforeInvocationId', () => {
+    const merged = mergeEventActions([
+      createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+      createEventActions({}),
+      createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+    ]);
+    expect(merged.rewindBeforeInvocationId).toBe('inv-2');
+
+    const emptied = mergeEventActions([
+      createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+      createEventActions({rewindBeforeInvocationId: ''}),
+    ]);
+    expect(emptied.rewindBeforeInvocationId).toBe('');
   });
 });

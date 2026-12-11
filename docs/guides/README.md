@@ -54,7 +54,7 @@ Executors that let an agent answer by writing code and running it, either server
 
 The record of everything that happens during an invocation, and the side effects attached to it.
 
-- [Event](events/event/index.md) - The `Event` and `EventActions` shapes (including `agentState` and `endOfAgent`), `CompactedEvent` (`isCompactedEvent` and `isScratchpadEvent`), `isFinalResponse`, and the fields that diverge from adk-python.
+- [Event](events/event/index.md) - The `Event` and `EventActions` shapes (including `agentState`, `endOfAgent`, `setModelResponse`, and `rewindBeforeInvocationId`), `CompactedEvent` (`isCompactedEvent` and `isScratchpadEvent`), `isFinalResponse`, and the fields that diverge from adk-python.
 
 ### Examples
 
@@ -154,4 +154,4 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 ### Telemetry
 
-- [Telemetry](telemetry/index.md) - The spans and attributes ADK writes, attaching exporters with `maybeSetOtelProviders`, and turning off message content in spans.
+- [Telemetry](telemetry/index.md) - The spans and attributes ADK writes, attaching exporters with `maybeSetOtelProviders`, `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS`, and turning off message content in spans.

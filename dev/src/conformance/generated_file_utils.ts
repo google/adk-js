@@ -117,6 +117,7 @@ const eventActionsSchema = z
     agentState: plainRecordSchema.optional(),
     endOfAgent: z.boolean().optional(),
     setModelResponse: z.unknown().optional(),
+    rewindBeforeInvocationId: z.string().optional(),
   })
   .loose();
 
