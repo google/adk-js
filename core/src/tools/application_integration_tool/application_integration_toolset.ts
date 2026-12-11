@@ -95,6 +95,13 @@ export interface ApplicationIntegrationToolsetOptions {
    * Filter used to select which generated tools are exposed by `getTools`.
    */
   toolFilter?: ToolPredicate | string[];
+  /**
+   * Whether to allow requests to loopback, private, link-local (including
+   * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+   * `false` to prevent SSRF; only set to `true` for trusted internal or
+   * local APIs.
+   */
+  allowPrivateNetworkAccess?: boolean;
 }
 
 /**
@@ -189,6 +196,7 @@ export class ApplicationIntegrationToolset extends BaseToolset {
       serviceAccountJson,
       authScheme,
       authCredential: dynamicAuthCredential,
+      allowPrivateNetworkAccess = false,
     } = this.options;
     const resolvedToolName = toolNamePrefix ?? '';
     this.openApiToolsets = [];
@@ -215,6 +223,7 @@ export class ApplicationIntegrationToolset extends BaseToolset {
           specDict: {...spec, paths: {[removeFragment(path)]: pathItem}},
           authCredential,
           authScheme: AUTH_SCHEME,
+          allowPrivateNetworkAccess,
         });
         this.openApiToolsets.push(openApiToolset);
         const tools = await openApiToolset.getTools();
@@ -267,7 +276,7 @@ export class ApplicationIntegrationToolset extends BaseToolset {
             path: removeFragment(openApiOperation.endpoint.path),
           },
         },
-        {preservePropertyNames: true},
+        {preservePropertyNames: true, allowPrivateNetworkAccess},
       );
       restApiTool.configureAuthScheme(AUTH_SCHEME);
       restApiTool.configureAuthCredential(authCredential);

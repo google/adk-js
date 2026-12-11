@@ -20,9 +20,27 @@ import {
   ReadonlyContext,
   ServiceAccount,
   ServiceAccountCredentialExchanger,
+  ToolAuthHandler,
 } from '@google/adk';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import type {GoogleApiSpec} from '../../../src/tools/google_api_tool/googleapi_to_openapi_converter.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createTestServiceAccount(
   scopes: string[] = ['scope1', 'scope2'],
@@ -753,5 +771,153 @@ describe('GoogleApiToolset', () => {
     const tools = await toolset.getTools();
     expect(tools.length).toBe(2);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('GoogleApiToolset SSRF and redirect protections', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function discoverySpecWithRootUrl(rootUrl: string): GoogleApiSpec {
+    return {
+      ...MOCK_DISCOVERY_SPEC,
+      rootUrl,
+    };
+  }
+
+  function createToolContext(functionCallId: string): Context {
+    return new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-google-ssrf',
+        agent: new LlmAgent({name: 'googleApiSecurityAgent'}),
+        session: createSession({id: 'session-google-1', appName: 'security'}),
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId,
+    });
+  }
+
+  it.each([
+    'http://127.0.0.1:8080/',
+    'http://localhost:8080/',
+    'http://[::1]:8080/',
+    'http://10.0.0.1/',
+    'http://169.254.169.254/',
+  ])(
+    'blocks discovery rootUrl %s by default before auth config or fetch',
+    async (rootUrl) => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response(JSON.stringify(discoverySpecWithRootUrl(rootUrl)), {
+          status: 200,
+        }),
+      );
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const toolset = new GoogleApiToolset({
+        apiName: 'calendar',
+        apiVersion: 'v3',
+        clientId: 'client-id',
+        clientSecret: 'client-secret',
+      });
+      const tools = await toolset.getTools();
+      const context = createToolContext('call-blocked-root');
+
+      const result = await tools[0].runAsync({
+        args: {calendar_id: 'primary'},
+        toolContext: context,
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining(
+          'Tool calendar_calendars_get execution failed.',
+        ),
+      });
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(context.eventActions.requestedAuthConfigs).toEqual({});
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('blocks a discovery rootUrl resolving to a non-global IP by default', async () => {
+    lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]);
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify(
+            discoverySpecWithRootUrl('https://internal.example.com/'),
+          ),
+          {status: 200},
+        ),
+      );
+    const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+    const toolset = new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      clientId: 'client-id',
+      clientSecret: 'client-secret',
+    });
+    const tools = await toolset.getTools();
+    const context = createToolContext('call-blocked-dns');
+
+    const result = await tools[0].runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: context,
+    });
+
+    expect(result).toEqual({
+      error: expect.stringContaining(
+        'Tool calendar_calendars_get execution failed.',
+      ),
+    });
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+    expect(authSpy).not.toHaveBeenCalled();
+    expect(context.eventActions.requestedAuthConfigs).toEqual({});
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows private rootUrl when allowPrivateNetworkAccess is true and passes redirect error', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify(discoverySpecWithRootUrl('http://127.0.0.1:8080/')),
+          {status: 200},
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({id: 'primary'}), {status: 200}),
+      );
+    vi.spyOn(
+      ServiceAccountCredentialExchanger.prototype,
+      'exchange',
+    ).mockResolvedValue({
+      credential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'sa-token'}},
+      },
+      wasExchanged: true,
+    });
+
+    const toolset = new GoogleApiToolset({
+      apiName: 'calendar',
+      apiVersion: 'v3',
+      serviceAccount: createTestServiceAccount(),
+      allowPrivateNetworkAccess: true,
+    });
+    const tools = await toolset.getTools();
+
+    const result = await tools[0].runAsync({
+      args: {calendar_id: 'primary'},
+      toolContext: createToolContext('call-allowed-private'),
+    });
+
+    expect(result).toEqual({id: 'primary'});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:8080/calendar/v3/calendars/primary',
+      expect.objectContaining({redirect: 'error'}),
+    );
   });
 });

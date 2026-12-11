@@ -15,9 +15,27 @@ import {
   OpenAPIToolset,
   PluginManager,
   tokenToSchemeCredential,
+  ToolAuthHandler,
 } from '@google/adk';
 import {YAMLException} from 'js-yaml';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 const MOCK_SPEC = `
 openapi: 3.0.0
@@ -422,5 +440,119 @@ describe('APIHubToolset', () => {
     });
 
     await expect(toolset.close()).resolves.toBeUndefined();
+  });
+});
+
+describe('APIHubToolset SSRF and redirect protections', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  function specForServer(serverUrl: string): string {
+    return `
+openapi: 3.0.0
+info:
+  version: 1.0.0
+  title: SSRF Spec
+servers:
+  - url: ${serverUrl}
+paths:
+  /test:
+    get:
+      operationId: testGet
+      responses:
+        '200':
+          description: OK
+`;
+  }
+
+  it.each([
+    'http://127.0.0.1:8080',
+    'http://localhost:8080',
+    'http://[::1]:8080',
+    'http://10.0.0.1',
+    'http://169.254.169.254',
+  ])('blocks %s by default before auth or fetch', async (serverUrl) => {
+    const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const [authScheme, authCredential] = tokenToSchemeCredential(
+      'apikey',
+      'header',
+      'X-API-Key',
+      'secret-key',
+    );
+    const {client} = mockClient(specForServer(serverUrl));
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'testResource',
+      apihubClient: client,
+      authScheme,
+      authCredential,
+    });
+
+    const [tool] = await toolset.getTools();
+    const result = await tool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({
+      error: expect.stringContaining('Tool test_get execution failed.'),
+    });
+    expect(authSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('blocks a hostname resolving to a non-global IP by default', async () => {
+    lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]);
+    const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const {client} = mockClient(specForServer('https://internal.example.com'));
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'testResource',
+      apihubClient: client,
+    });
+
+    const [tool] = await toolset.getTools();
+    const result = await tool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({
+      error: expect.stringContaining('Tool test_get execution failed.'),
+    });
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+    expect(authSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('allows loopback targets when allowPrivateNetworkAccess is true and passes redirect error', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ok: true}), {status: 200}),
+      );
+    const {client} = mockClient(specForServer('http://127.0.0.1:8080'));
+    const toolset = new APIHubToolset({
+      apihubResourceName: 'testResource',
+      apihubClient: client,
+      allowPrivateNetworkAccess: true,
+    });
+
+    const [tool] = await toolset.getTools();
+    const result = await tool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({ok: true});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
   });
 });

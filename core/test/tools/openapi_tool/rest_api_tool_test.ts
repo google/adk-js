@@ -23,8 +23,10 @@ import {
   version,
 } from '@google/adk';
 import {Type} from '@google/genai';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+import * as http from 'node:http';
 import {OpenAPIV3} from 'openapi-types';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   applyCredential,
   createApiKeyScheme,
@@ -33,6 +35,24 @@ import {
   prepareRequestBody,
   prepareRequestParams,
 } from '../../../src/tools/openapi_tool/rest_api_tool.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+const originalFetch = globalThis.fetch;
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createParityToolContext(): Context {
   return new Context({
@@ -2512,5 +2532,430 @@ describe('RestApiTool default User-Agent header', () => {
       'User-Agent': `google-adk/${version} (tool: overrideContentTypeOp)`,
       'content-type': 'application/vnd.custom+json',
     });
+  });
+});
+
+describe('RestApiTool SSRF and redirect protections', () => {
+  const emptyOperation: OpenAPIV3.OperationObject = {responses: {}};
+  const embeddedUserinfo = ['user', 'secret'].join(':');
+
+  function createSecurityContext(): Context {
+    return new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-ssrf-1',
+        agent: new LlmAgent({name: 'securityTestAgent'}),
+        session: createSession({id: 'session-ssrf-1', appName: 'securityTest'}),
+        pluginManager: new PluginManager(),
+      }),
+    });
+  }
+
+  beforeEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    'http://127.0.0.1:8080',
+    'http://localhost:8080',
+    'http://[::1]:8080',
+    'http://10.0.0.1',
+    'http://192.168.1.1',
+    'http://169.254.169.254',
+    'http://metadata.google.internal',
+    'http://service.internal',
+    'file:///etc/passwd',
+    `https://${embeddedUserinfo}@api.example.com`,
+  ])(
+    'blocks %s by default before auth, headerProvider, or fetch',
+    async (baseUrl) => {
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const tool = new RestApiTool(
+        'blockedTarget',
+        'Blocked SSRF target',
+        {baseUrl, path: '/latest/meta-data', method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {headerProvider},
+      );
+
+      const result = await tool.runAsync({
+        args: {},
+        toolContext: createSecurityContext(),
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining(
+          'Tool blockedTarget execution failed. Analyze this execution error',
+        ),
+      });
+      expect(result).toEqual({
+        error: expect.stringContaining('Execution Error:'),
+      });
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(headerProvider).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('blocks assembled-URL authority smuggling before auth, headerProvider, or fetch', async () => {
+    const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+    const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const tool = new RestApiTool(
+      'smuggledAuthority',
+      'Smuggled authority target',
+      {
+        baseUrl: 'https://api.example.com',
+        path: '@127.0.0.1/secret',
+        method: 'GET',
+      },
+      emptyOperation,
+      createApiKeyScheme('X-API-Key', 'header'),
+      {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+      {headerProvider},
+    );
+
+    const result = await tool.runAsync({
+      args: {},
+      toolContext: createSecurityContext(),
+    });
+
+    expect(result).toEqual({
+      error: expect.stringContaining(
+        'Tool smuggledAuthority execution failed.',
+      ),
+    });
+    expect(authSpy).not.toHaveBeenCalled();
+    expect(headerProvider).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => void]>([
+    [
+      'loopback IPv4',
+      () =>
+        lookupMock.mockResolvedValueOnce([{address: '127.0.0.1', family: 4}]),
+    ],
+    [
+      'private IPv4',
+      () =>
+        lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]),
+    ],
+    [
+      'metadata link-local IPv4',
+      () =>
+        lookupMock.mockResolvedValueOnce([
+          {address: '169.254.169.254', family: 4},
+        ]),
+    ],
+    [
+      'mixed public and private IPs',
+      () =>
+        lookupMock.mockResolvedValueOnce([
+          {address: '93.184.216.34', family: 4},
+          {address: '10.0.0.1', family: 4},
+        ]),
+    ],
+    [
+      'DNS resolution failure',
+      () =>
+        lookupMock.mockRejectedValueOnce(
+          new Error('getaddrinfo ENOTFOUND rebind.example.com'),
+        ),
+    ],
+  ])(
+    'blocks hostname with %s before auth, headerProvider, or fetch',
+    async (_label, configureDns) => {
+      configureDns();
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const tool = new RestApiTool(
+        'rebindTarget',
+        'DNS rebind target',
+        {baseUrl: 'https://rebind.example.com', path: '/data', method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {headerProvider},
+      );
+
+      const result = await tool.runAsync({
+        args: {},
+        toolContext: createSecurityContext(),
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining('Tool rebindTarget execution failed.'),
+      });
+      expect(lookupMock).toHaveBeenCalledTimes(1);
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(headerProvider).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows loopback and private targets when allowPrivateNetworkAccess is true on RestApiTool and createRestApiTool', async () => {
+    const headerProvider = vi.fn(() => ({'X-Internal': 'allowed'}));
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({source: 'constructor'}), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({source: 'factory'}), {status: 200}),
+      );
+
+    const directTool = new RestApiTool(
+      'directPrivateTool',
+      'Allows private target via constructor',
+      {baseUrl: 'http://127.0.0.1:8080', path: '/test', method: 'GET'},
+      emptyOperation,
+      undefined,
+      undefined,
+      {allowPrivateNetworkAccess: true, headerProvider},
+    );
+    const factoryTool = createRestApiTool(
+      {
+        name: 'factoryPrivateTool',
+        description: 'Allows private target via factory',
+        endpoint: {baseUrl: 'http://10.0.0.1', path: '/test', method: 'GET'},
+        operation: emptyOperation,
+        parameters: [],
+      },
+      {allowPrivateNetworkAccess: true, headerProvider},
+    );
+
+    const directResult = await directTool.runAsync({
+      args: {},
+      toolContext: createSecurityContext(),
+    });
+    const factoryResult = await factoryTool.runAsync({
+      args: {},
+      toolContext: createSecurityContext(),
+    });
+
+    expect(directResult).toEqual({source: 'constructor'});
+    expect(factoryResult).toEqual({source: 'factory'});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(headerProvider).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'http://10.0.0.1/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it.each<[string, string, string]>([
+    ['data URL', 'data:application/json,%7B%22ok%22%3Atrue%7D', ''],
+    ['file URL', 'file:///etc/passwd', ''],
+    ['ftp URL', 'ftp://127.0.0.1', '/file'],
+    ['empty URL', '', ''],
+    ['malformed URL', 'not-a-valid-url', '/test'],
+    ['control character in URL', 'http://127.0.0.1:8080\r\n', '/test'],
+    ['authority backslash', 'http://127.0.0.1:8080\\@example.com', '/test'],
+    [
+      'embedded credentials',
+      `https://${embeddedUserinfo}@127.0.0.1:8080`,
+      '/test',
+    ],
+    [
+      'assembled-URL authority smuggling',
+      'http://127.0.0.1:8080',
+      '@10.0.0.1/secret',
+    ],
+    ['empty normalized hostname', 'http://...', '/test'],
+    ['overlong hostname', `http://${'a'.repeat(256)}.local`, '/test'],
+  ])(
+    'still blocks %s when allowPrivateNetworkAccess is true before auth, headerProvider, or fetch',
+    async (_label, baseUrl, path) => {
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const tool = new RestApiTool(
+        'allowPrivateInvalidUrl',
+        'Invalid URL with private network access',
+        {baseUrl, path, method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {allowPrivateNetworkAccess: true, headerProvider},
+      );
+
+      const result = await tool.runAsync({
+        args: {},
+        toolContext: createSecurityContext(),
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining(
+          'Tool allowPrivateInvalidUrl execution failed.',
+        ),
+      });
+      expect(result).toEqual({
+        error: expect.stringContaining('Execution Error:'),
+      });
+      expect(result).toEqual({
+        error: expect.not.stringContaining('secret'),
+      });
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(headerProvider).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(lookupMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows IPv6 loopback and internal hostnames when allowPrivateNetworkAccess is true', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({host: 'ipv6-loopback'}), {status: 200}),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({host: 'internal'}), {status: 200}),
+      );
+
+    const ipv6Tool = new RestApiTool(
+      'ipv6LoopbackTool',
+      'Allows IPv6 loopback',
+      {baseUrl: 'http://[::1]:8080', path: '/test', method: 'GET'},
+      emptyOperation,
+      undefined,
+      undefined,
+      {allowPrivateNetworkAccess: true},
+    );
+    const internalTool = new RestApiTool(
+      'internalHostTool',
+      'Allows internal hostname',
+      {baseUrl: 'http://service.internal', path: '/test', method: 'GET'},
+      emptyOperation,
+      undefined,
+      undefined,
+      {allowPrivateNetworkAccess: true},
+    );
+
+    const ipv6Result = await ipv6Tool.runAsync({
+      args: {},
+      toolContext: createSecurityContext(),
+    });
+    const internalResult = await internalTool.runAsync({
+      args: {},
+      toolContext: createSecurityContext(),
+    });
+
+    expect(ipv6Result).toEqual({host: 'ipv6-loopback'});
+    expect(internalResult).toEqual({host: 'internal'});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      'http://[::1]:8080/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      'http://service.internal/test',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it('passes redirect error to fetch', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ok: true}), {status: 200}),
+      );
+    const tool = new RestApiTool(
+      'redirectCheckTool',
+      'Checks redirect handling',
+      {baseUrl: 'https://api.example.com', path: '/resource', method: 'GET'},
+      emptyOperation,
+    );
+
+    const okResult = await tool.runAsync({
+      args: {},
+      toolContext: createSecurityContext(),
+    });
+    expect(okResult).toEqual({ok: true});
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'https://api.example.com/resource',
+      expect.objectContaining({redirect: 'error'}),
+    );
+  });
+
+  it('does not follow HTTP 302 redirects or leak credentials to redirect target', async () => {
+    let startRequests = 0;
+    let leakedRequests = 0;
+    let port = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/start') {
+        startRequests++;
+        res.writeHead(302, {Location: `http://127.0.0.1:${port}/leaked`});
+        res.end();
+        return;
+      }
+      if (req.url === '/leaked') {
+        leakedRequests++;
+        res.writeHead(200, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({leaked: true}));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      throw new Error('Expected TCP server address');
+    }
+    port = address.port;
+
+    try {
+      const tool = new RestApiTool(
+        'localRedirectTool',
+        'Local redirect test tool',
+        {baseUrl: `http://127.0.0.1:${port}`, path: '/start', method: 'GET'},
+        emptyOperation,
+        createApiKeyScheme('X-API-Key', 'header'),
+        {authType: AuthCredentialTypes.API_KEY, apiKey: 'secret-key'},
+        {
+          allowPrivateNetworkAccess: true,
+          headerProvider: () => ({'X-Custom-Secret': 'dynamic-secret'}),
+        },
+      );
+
+      await expect(
+        tool.runAsync({
+          args: {},
+          toolContext: createSecurityContext(),
+        }),
+      ).rejects.toThrow();
+
+      expect(startRequests).toBe(1);
+      expect(leakedRequests).toBe(0);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+    }
   });
 });

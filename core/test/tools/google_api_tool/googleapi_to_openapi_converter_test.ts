@@ -13,11 +13,12 @@ import {
   OpenAPIToolset,
   PluginManager,
 } from '@google/adk';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {OpenAPIV3} from 'openapi-types';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   convertInfo,
   convertMethods,
@@ -35,6 +36,22 @@ import {
   type GoogleApiSchema,
   type GoogleApiSpec,
 } from '../../../src/tools/google_api_tool/googleapi_to_openapi_converter.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 function createCalendarApiSpec(): GoogleApiSpec {
   return {

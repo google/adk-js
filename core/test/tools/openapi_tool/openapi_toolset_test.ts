@@ -6,15 +6,39 @@
 
 import {
   AuthCredentialTypes,
+  Context,
+  createSession,
+  InvocationContext,
+  LlmAgent,
   OpenApiSpecParser,
   OpenAPIToolset,
+  PluginManager,
   ReadonlyContext,
   RestApiTool,
+  ToolAuthHandler,
 } from '@google/adk';
 import * as yaml from 'js-yaml';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {OpenAPIV3} from 'openapi-types';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {createApiKeyScheme} from '../../../src/tools/openapi_tool/auth/auth_helpers.js';
 import {logger} from '../../../src/utils/logger.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 describe('OpenAPIToolset', () => {
   const mockSpec: OpenAPIV3.Document = {
@@ -607,5 +631,125 @@ describe('OpenApiSpecParser', () => {
     expect(tools.length).toBe(1);
     const decl = (tools[0] as RestApiTool)._getDeclaration();
     expect(decl.parameters?.properties).toHaveProperty('body');
+  });
+});
+
+describe('OpenAPIToolset SSRF and redirect protections', () => {
+  function createSpecForUrl(serverUrl: string): OpenAPIV3.Document {
+    return {
+      openapi: '3.0.0',
+      info: {title: 'Target API', version: '1.0.0'},
+      servers: [{url: serverUrl}],
+      paths: {
+        '/items': {
+          get: {
+            operationId: 'listItems',
+            responses: {'200': {description: 'OK'}},
+          },
+        },
+      },
+    };
+  }
+
+  function createToolContext(): Context {
+    return new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-openapi-ssrf',
+        agent: new LlmAgent({name: 'openApiSecurityAgent'}),
+        session: createSession({id: 'session-openapi-1', appName: 'security'}),
+        pluginManager: new PluginManager(),
+      }),
+    });
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    'http://127.0.0.1:8080',
+    'http://localhost:8080',
+    'http://[::1]:8080',
+    'http://10.0.0.1',
+    'http://169.254.169.254',
+  ])(
+    'blocks %s by default before auth, headerProvider, or fetch',
+    async (serverUrl) => {
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      const toolset = new OpenAPIToolset({
+        specDict: createSpecForUrl(serverUrl),
+        authScheme: createApiKeyScheme('X-API-Key', 'header'),
+        authCredential: {
+          authType: AuthCredentialTypes.API_KEY,
+          apiKey: 'secret-key',
+        },
+        headerProvider,
+      });
+      const [tool] = await toolset.getTools();
+
+      const result = await tool.runAsync({
+        args: {},
+        toolContext: createToolContext(),
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining('Tool list_items execution failed.'),
+      });
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(headerProvider).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('blocks a hostname resolving to a private IP by default', async () => {
+    lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]);
+    const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+    const headerProvider = vi.fn(() => ({'X-Secret': 'secret-value'}));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const toolset = new OpenAPIToolset({
+      specDict: createSpecForUrl('https://private.example.com'),
+      headerProvider,
+    });
+    const [tool] = await toolset.getTools();
+
+    const result = await tool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({
+      error: expect.stringContaining('Tool list_items execution failed.'),
+    });
+    expect(lookupMock).toHaveBeenCalledTimes(1);
+    expect(authSpy).not.toHaveBeenCalled();
+    expect(headerProvider).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('allows loopback and private targets when allowPrivateNetworkAccess is true and passes redirect error', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({items: []}), {status: 200}),
+      );
+    const toolset = new OpenAPIToolset({
+      specDict: createSpecForUrl('http://127.0.0.1:8080'),
+      allowPrivateNetworkAccess: true,
+    });
+    const [tool] = await toolset.getTools();
+
+    const result = await tool.runAsync({
+      args: {},
+      toolContext: createToolContext(),
+    });
+
+    expect(result).toEqual({items: []});
+    expect(lookupMock).not.toHaveBeenCalled();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/items',
+      expect.objectContaining({redirect: 'error'}),
+    );
   });
 });
