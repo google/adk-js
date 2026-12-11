@@ -158,7 +158,17 @@ export {
 export type {LlmEventSummarizerOptions} from './apps/llm_event_summarizer.js';
 export {createResumabilityConfig} from './apps/resumability_config.js';
 export type {ResumabilityConfig} from './apps/resumability_config.js';
+export {
+  getArtifactUri,
+  isArtifactRef,
+  parseArtifactUri,
+} from './artifacts/artifact_util.js';
 export type {
+  GetArtifactUriParams,
+  ParsedArtifactUri,
+} from './artifacts/artifact_util.js';
+export type {
+  ArtifactVersion,
   BaseArtifactService,
   DeleteArtifactRequest,
   ListArtifactKeysRequest,
@@ -801,7 +811,6 @@ export {ListSkillsTool} from './tools/skill/list_skills_tool.js';
 export {LoadSkillTool} from './tools/skill/load_skill_tool.js';
 export {SearchSkillsTool} from './tools/skill/search_skills_tool.js';
 
-export * from './artifacts/base_artifact_service.js';
 export * from './features/feature_registry.js';
 export * from './memory/base_memory_service.js';
 export {

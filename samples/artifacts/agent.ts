@@ -9,10 +9,13 @@
  * ../../docs/guides/artifacts/index.md
  *
  * A deterministic `BaseAgent` that saves two revisions of a session-scoped
- * report (`quarterly_report.md`) and a cross-session user preference artifact
- * (`user:report_theme.json`) through `ctx.artifactService`, records their
- * assigned revision numbers in `EventActions.artifactDelta`, and reads back
- * both historical and latest revisions.
+ * report (`quarterly_report.md`), a cross-session user preference artifact
+ * (`user:report_theme.json`), and an `artifact://` reference
+ * (`latest_report_alias.md`) through `ctx.artifactService`, inspects
+ * `ArtifactVersion` metadata (`createTime`, `mimeType`, `canonicalUri`,
+ * `customMetadata`) via `listArtifactVersions` and `getArtifactVersion`, records
+ * assigned revision numbers in `EventActions.artifactDelta`, and resolves the
+ * `artifact://` reference on load.
  *
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver (`main()`) because the CLI only
@@ -27,20 +30,26 @@
  */
 
 import {
+  type ArtifactVersion,
   BaseAgent,
   createEvent,
   createEventActions,
   Event,
+  getArtifactUri,
   getFunctionCalls,
   getFunctionResponses,
   InMemoryRunner,
   InvocationContext,
+  isArtifactRef,
   isFinalResponse,
+  parseArtifactUri,
   stringifyContent,
 } from '@google/adk';
+import type {Part} from '@google/genai';
 import {fileURLToPath} from 'node:url';
 
 const REPORT_FILENAME = 'quarterly_report.md';
+const REPORT_ALIAS_FILENAME = 'latest_report_alias.md';
 const USER_THEME_FILENAME = 'user:report_theme.json';
 
 class ArtifactsShowcaseAgent extends BaseAgent {
@@ -78,9 +87,14 @@ class ArtifactsShowcaseAgent extends BaseAgent {
 
     const artifactDelta: Record<string, number> = {};
     let versions: number[] = [];
+    let versionMetadata: ArtifactVersion[] = [];
+    let latestVersionMeta: ArtifactVersion | undefined;
     let keys: string[] = [];
     let draftText = '';
     let latestText = '';
+    let aliasResolvedText = '';
+    let aliasIsRef = false;
+    let parsedAliasFilename: string | undefined;
 
     if (ctx.artifactService) {
       const rev0 = await ctx.artifactService.saveArtifact({
@@ -100,8 +114,27 @@ class ArtifactsShowcaseAgent extends BaseAgent {
         },
       });
 
+      const aliasUri = getArtifactUri({
+        appName: ctx.appName,
+        userId: ctx.userId,
+        sessionId: ctx.session.id,
+        filename: REPORT_FILENAME,
+        version: rev1,
+      });
+      const aliasPart: Part = {
+        fileData: {fileUri: aliasUri, mimeType: 'text/markdown'},
+      };
+      aliasIsRef = isArtifactRef(aliasPart);
+      parsedAliasFilename = parseArtifactUri(aliasUri)?.filename;
+
+      const aliasRev = await ctx.artifactService.saveArtifact({
+        filename: REPORT_ALIAS_FILENAME,
+        artifact: aliasPart,
+      });
+
       artifactDelta[REPORT_FILENAME] = rev1;
       artifactDelta[USER_THEME_FILENAME] = userRev;
+      artifactDelta[REPORT_ALIAS_FILENAME] = aliasRev;
 
       const draftPart = await ctx.artifactService.loadArtifact({
         filename: REPORT_FILENAME,
@@ -110,9 +143,19 @@ class ArtifactsShowcaseAgent extends BaseAgent {
       const latestPart = await ctx.artifactService.loadArtifact({
         filename: REPORT_FILENAME,
       });
+      const aliasResolvedPart = await ctx.artifactService.loadArtifact({
+        filename: REPORT_ALIAS_FILENAME,
+      });
       draftText = draftPart?.text ?? '';
       latestText = latestPart?.text ?? '';
+      aliasResolvedText = aliasResolvedPart?.text ?? '';
       versions = await ctx.artifactService.listVersions(REPORT_FILENAME);
+      versionMetadata =
+        await ctx.artifactService.listArtifactVersions(REPORT_FILENAME);
+      latestVersionMeta = await ctx.artifactService.getArtifactVersion({
+        filename: REPORT_FILENAME,
+        version: rev1,
+      });
       keys = await ctx.artifactService.listArtifactKeys();
     }
 
@@ -131,6 +174,25 @@ class ArtifactsShowcaseAgent extends BaseAgent {
                 appName: ctx.appName,
                 reportFilename: REPORT_FILENAME,
                 versions,
+                versionMetadata: versionMetadata.map((v) => ({
+                  version: v.version,
+                  mimeType: v.mimeType,
+                  createTime: v.createTime,
+                  canonicalUri: v.canonicalUri,
+                  customMetadata: v.customMetadata,
+                })),
+                latestVersionMeta: latestVersionMeta
+                  ? {
+                      version: latestVersionMeta.version,
+                      mimeType: latestVersionMeta.mimeType,
+                      createTime: latestVersionMeta.createTime,
+                      canonicalUri: latestVersionMeta.canonicalUri,
+                      customMetadata: latestVersionMeta.customMetadata,
+                    }
+                  : undefined,
+                aliasIsRef,
+                parsedAliasFilename,
+                aliasResolvedPreview: aliasResolvedText.split('\n')[0],
                 keys,
                 draftPreview: draftText.split('\n')[0],
                 latestPreview: latestText.split('\n')[0],
@@ -156,7 +218,7 @@ class ArtifactsShowcaseAgent extends BaseAgent {
         role: 'model',
         parts: [
           {
-            text: `Saved ${REPORT_FILENAME} revisions [${versions.join(', ')}] (latest: "${latestText.split('\n')[0]}") and user artifact ${USER_THEME_FILENAME}. Visible keys in ${ctx.appName}: ${keys.join(', ')}.`,
+            text: `Saved ${REPORT_FILENAME} revisions [${versions.join(', ')}] (mimeType: ${latestVersionMeta?.mimeType}, latest: "${latestText.split('\n')[0]}"), resolved ${REPORT_ALIAS_FILENAME} to "${aliasResolvedText.split('\n')[0]}", and saved user artifact ${USER_THEME_FILENAME}. Visible keys in ${ctx.appName}: ${keys.join(', ')}.`,
           },
         ],
       },
