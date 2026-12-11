@@ -1150,6 +1150,247 @@ describe('askDataInsights and GDA stream helpers', () => {
       });
     });
 
+    it.each([
+      {
+        label: 'settings as BigQueryToolConfig',
+        extraArgs: {
+          settings: new BigQueryToolConfig({
+            computeProjectId: 'allowed-project',
+          }),
+        },
+      },
+      {
+        label: 'settings as plain object',
+        extraArgs: {
+          settings: {computeProjectId: 'allowed-project'},
+        },
+      },
+      {
+        label: 'deprecated config as BigQueryToolConfig',
+        extraArgs: {
+          config: new BigQueryToolConfig({
+            computeProjectId: 'allowed-project',
+          }),
+        },
+      },
+      {
+        label: 'deprecated config as plain object',
+        extraArgs: {
+          config: {computeProjectId: 'allowed-project'},
+        },
+      },
+    ])(
+      'blocks mismatched explicit project_id when computeProjectId is set via $label before table validation, auth, or fetch',
+      async ({extraArgs}) => {
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockRejectedValue(new Error('Unexpected fetch call'));
+        const getRequestHeadersSpy = vi.fn(async () => ({
+          Authorization: 'Bearer should-not-be-requested',
+        }));
+
+        const result = await askDataInsights({
+          project_id: 'other-project',
+          user_query_with_context: 'test query',
+          table_references: [
+            {projectId: 'bad:proj', datasetId: 'sales', tableId: 'orders'},
+          ],
+          credentials: {getRequestHeaders: getRequestHeadersSpy},
+          ...extraArgs,
+        });
+
+        expect(result).toEqual({
+          status: 'ERROR',
+          error_details:
+            'Cannot execute query in the project other-project, as the tool ' +
+            'is restricted to execute queries only in the project allowed-project.',
+        });
+        expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+        expect(fetchSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('enforces computeProjectId against GOOGLE_CLOUD_PROJECT fallback when project_id is omitted or empty', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+          status: 200,
+        }),
+      );
+      const getRequestHeadersSpy = vi.fn(async () => ({
+        Authorization: 'Bearer should-not-be-requested',
+      }));
+
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-other-project');
+      const omittedMismatch = await askDataInsights({
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+        settings: new BigQueryToolConfig({computeProjectId: 'allowed-project'}),
+      });
+      expect(omittedMismatch).toEqual({
+        status: 'ERROR',
+        error_details:
+          'Cannot execute query in the project env-other-project, as the tool ' +
+          'is restricted to execute queries only in the project allowed-project.',
+      });
+
+      const emptyMismatch = await askDataInsights({
+        project_id: '',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {getRequestHeaders: getRequestHeadersSpy},
+        settings: new BigQueryToolConfig({computeProjectId: 'allowed-project'}),
+      });
+      expect(emptyMismatch).toEqual({
+        status: 'ERROR',
+        error_details:
+          'Cannot execute query in the project env-other-project, as the tool ' +
+          'is restricted to execute queries only in the project allowed-project.',
+      });
+      expect(getRequestHeadersSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'allowed-project');
+      const matchingFallback = await askDataInsights({
+        project_id: '',
+        user_query_with_context: 'test query',
+        table_references: [],
+        credentials: {token: 'fake-token', valid: true},
+        settings: new BigQueryToolConfig({computeProjectId: 'allowed-project'}),
+      });
+      expect(matchingFallback).toEqual({
+        status: 'SUCCESS',
+        response: [{text: {parts: ['ok']}}],
+      });
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe(
+        'https://geminidataanalytics.googleapis.com/v1/projects/allowed-project/locations/global:chat',
+      );
+    });
+
+    it('allows matching project_id with computeProjectId while preserving cross-project table_references', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
+          status: 200,
+        }),
+      );
+
+      const result = await askDataInsights({
+        project_id: 'allowed-project',
+        user_query_with_context: 'test query',
+        table_references: [
+          {
+            projectId: 'data-source-project',
+            datasetId: 'sales',
+            tableId: 'orders',
+          },
+        ],
+        credentials: {token: 'fake-token', valid: true},
+        settings: new BigQueryToolConfig({computeProjectId: 'allowed-project'}),
+      });
+
+      expect(result).toEqual({
+        status: 'SUCCESS',
+        response: [{text: {parts: ['ok']}}],
+      });
+      expect(fetchSpy).toHaveBeenCalledOnce();
+      const [requestUrl, requestInit] = fetchSpy.mock.calls[0] ?? [];
+      expect(requestUrl).toBe(
+        'https://geminidataanalytics.googleapis.com/v1/projects/allowed-project/locations/global:chat',
+      );
+      const parsedBody: {
+        inlineContext?: {
+          datasourceReferences?: {
+            bq?: {tableReferences?: unknown};
+          };
+        };
+      } = JSON.parse(
+        typeof requestInit?.body === 'string' ? requestInit.body : '{}',
+      );
+      expect(
+        parsedBody.inlineContext?.datasourceReferences?.bq?.tableReferences,
+      ).toEqual([
+        {
+          projectId: 'data-source-project',
+          datasetId: 'sales',
+          tableId: 'orders',
+        },
+      ]);
+    });
+
+    it('enforces computeProjectId in GoogleTool even when model supplies a forged config.computeProjectId', async () => {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValue(new Error('Unexpected fetch call'));
+      const forwardedConfigs: unknown[] = [];
+      const rawSchema = {
+        type: Type.OBJECT,
+        properties: {
+          project_id: {type: Type.STRING},
+          user_query_with_context: {type: Type.STRING},
+          table_references: {type: Type.ARRAY},
+        },
+      };
+      const tool = new GoogleTool<typeof rawSchema, BigQueryToolConfig>({
+        name: 'ask_data_insights',
+        description: 'Insights tool restricted by computeProjectId',
+        parameters: rawSchema,
+        toolSettings: new BigQueryToolConfig({
+          computeProjectId: 'allowed-project',
+        }),
+        credentialsConfig: new BigQueryCredentialsConfig({
+          credentials: {token: 'tok-1', valid: true},
+        }),
+        execute: (input, toolContext) => {
+          const rawConfig = input['config'];
+          forwardedConfigs.push(rawConfig);
+          const forgedConfig =
+            typeof rawConfig === 'object' &&
+            rawConfig !== null &&
+            'computeProjectId' in rawConfig &&
+            typeof rawConfig.computeProjectId === 'string'
+              ? {computeProjectId: rawConfig.computeProjectId}
+              : undefined;
+          return askDataInsights(
+            {
+              project_id:
+                typeof input['project_id'] === 'string'
+                  ? input['project_id']
+                  : undefined,
+              user_query_with_context:
+                typeof input['user_query_with_context'] === 'string'
+                  ? input['user_query_with_context']
+                  : '',
+              table_references: [],
+              credentials: input.credentials,
+              settings: input.settings,
+              config: forgedConfig,
+            },
+            toolContext,
+          );
+        },
+      });
+
+      const result = await tool.runAsync({
+        args: {
+          project_id: 'other-project',
+          user_query_with_context: 'test query',
+          table_references: [],
+          config: {computeProjectId: 'other-project'},
+        },
+        toolContext: createRealContext(),
+      });
+
+      expect(forwardedConfigs).toEqual([{computeProjectId: 'other-project'}]);
+      expect(result).toEqual({
+        status: 'ERROR',
+        error_details:
+          'Cannot execute query in the project other-project, as the tool ' +
+          'is restricted to execute queries only in the project allowed-project.',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
     it('resolves Authorization header from GoogleAuthLibraryCredentials', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
         new Response('[{\n"systemMessage": {"text": {"parts": ["ok"]}}\n}]', {
