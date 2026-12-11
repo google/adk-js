@@ -23,6 +23,8 @@ import {
   type AgentFileOptions,
   AgentLoader,
   type AgentLoadFailure,
+  ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+  allowFileUriPrefixes,
   type ApiCreateSessionRequest,
   AUTH_TOKEN_ENV_VAR,
   type AuthenticatedCaller,
@@ -32,7 +34,11 @@ import {
   type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
   type ConformanceRunMode,
+  denyAllFileUris,
   FileModuleType,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
+  type FileUriPolicySource,
   googleIapAuthenticator,
   type GoogleIapAuthenticatorOptions,
   googleIdTokenAuthenticator,
@@ -156,6 +162,27 @@ describe('@google/adk-devtools entry point', () => {
   it('re-exports server auth constants, helpers, and client/auth types', () => {
     expect(AUTH_TOKEN_ENV_VAR).toBe('ADK_AUTH_TOKEN');
     expect(A2A_AUTH_TOKEN_ENV_VAR).toBe('ADK_A2A_AUTH_TOKEN');
+    expect(ALLOWED_FILE_URI_PREFIXES_ENV_VAR).toBe(
+      'ADK_ALLOWED_FILE_URI_PREFIXES',
+    );
+    expect(allowFileUriPrefixes).toBeTypeOf('function');
+    expect(denyAllFileUris).toBeTypeOf('function');
+    const source: FileUriPolicySource = 'http';
+    const ctx: FileUriPolicyContext = {
+      source,
+      appName: 'demoApp',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      mimeType: 'text/plain',
+    };
+    const policy: FileUriPolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+    expect(policy('gs://public-bucket/file.txt', ctx)).toBe(true);
+    expect(denyAllFileUris('gs://public-bucket/file.txt', ctx)).toBe(false);
+    const serverWithPolicy: ServerOptions = {
+      port: 0,
+      fileUriPolicy: policy,
+    };
+    expect(serverWithPolicy.fileUriPolicy).toBe(policy);
     expect(bearerTokenAuthenticator).toBeTypeOf('function');
     expect(googleIdTokenAuthenticator).toBeTypeOf('function');
     expect(googleIapAuthenticator).toBeTypeOf('function');

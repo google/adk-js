@@ -4152,6 +4152,7 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4202,6 +4203,8 @@ describe('CLI Entrypoint', () => {
         'https://web.example.com',
         '--allowed_hosts',
         'proxy.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://web-bucket/public/',
         '--verbose',
         '--log_level',
         'warn',
@@ -4244,6 +4247,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: true,
         allowOrigins: 'https://web.example.com',
         allowedHosts: ['proxy.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -4274,6 +4278,7 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
+        'allowed_file_uri_prefixes',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4323,6 +4328,8 @@ describe('CLI Entrypoint', () => {
         'https://api.example.com',
         '--allowed_hosts',
         'gateway.example.com',
+        '--allowed_file_uri_prefixes',
+        'gs://api-bucket/public/',
         '--verbose',
         '--log_level',
         'error',
@@ -4362,6 +4369,7 @@ describe('CLI Entrypoint', () => {
         serveDebugUI: false,
         allowOrigins: 'https://api.example.com',
         allowedHosts: ['gateway.example.com'],
+        fileUriPolicy: expect.any(Function),
         sessionService: expect.any(DatabaseSessionService),
         artifactService: expect.any(GcsArtifactService),
         memoryService: expect.any(VertexAiRagMemoryService),
@@ -4382,6 +4390,78 @@ describe('CLI Entrypoint', () => {
         extraPlugins: ['@google/adk#LoggingPlugin'],
       });
     });
+
+    it.each(['web', 'api_server'] as const)(
+      'parses trimmed --allowed-file-uri-prefixes and omits fileUriPolicy when unset for %s',
+      async (subcommand) => {
+        await parse([
+          subcommand,
+          '--allowed-file-uri-prefixes',
+          ' gs://bucket-a/public/ , https://cdn.example.com/assets/ ',
+          './agents',
+        ]);
+
+        const firstCallOpts = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+        expect(firstCallOpts?.fileUriPolicy).toBeTypeOf('function');
+        expect(
+          firstCallOpts?.fileUriPolicy?.('gs://bucket-a/public/doc.pdf'),
+        ).toBe(true);
+        expect(
+          firstCallOpts?.fileUriPolicy?.(
+            'https://cdn.example.com/assets/a.png',
+          ),
+        ).toBe(true);
+        expect(firstCallOpts?.fileUriPolicy?.('gs://bucket-b/secret.pdf')).toBe(
+          false,
+        );
+
+        vi.mocked(AdkApiServer).mockClear();
+        vi.stubEnv('ADK_ALLOWED_FILE_URI_PREFIXES', 'gs://env-bucket/shared/');
+
+        await parse([subcommand, './agents']);
+
+        const envFallbackOpts = vi.mocked(AdkApiServer).mock.calls[0]?.[0];
+        expect(envFallbackOpts).toBeDefined();
+        expect(Object.hasOwn(envFallbackOpts ?? {}, 'fileUriPolicy')).toBe(
+          false,
+        );
+      },
+    );
+
+    it.each([
+      ['empty string', ''],
+      ['whitespace only', '   '],
+      ['trailing comma', 'gs://bucket-a/public/,'],
+      ['double comma', 'gs://bucket-a/public/,,gs://bucket-b/public/'],
+      ['dangerous file scheme', 'file:///etc/'],
+    ])(
+      'exits with code 1 when --allowed_file_uri_prefixes has %s',
+      async (_label, badPrefixes) => {
+        const exitSpy = vi
+          .spyOn(process, 'exit')
+          .mockImplementation(vi.fn<typeof process.exit>());
+        const errorSpy = vi
+          .spyOn(AdkLogger.prototype, 'error')
+          .mockImplementation(() => {});
+
+        for (const subcommand of ['web', 'api_server'] as const) {
+          exitSpy.mockClear();
+          errorSpy.mockClear();
+          vi.mocked(AdkApiServer).mockClear();
+
+          await parse([
+            subcommand,
+            '--allowed_file_uri_prefixes',
+            badPrefixes,
+            './agents',
+          ]);
+
+          expect(exitSpy).toHaveBeenCalledWith(1);
+          expect(errorSpy).toHaveBeenCalledTimes(1);
+          expect(vi.mocked(AdkApiServer)).not.toHaveBeenCalled();
+        }
+      },
+    );
 
     it('parses kebab-case auth and dev-route flags without consuming positional agents_dir', async () => {
       await parse([

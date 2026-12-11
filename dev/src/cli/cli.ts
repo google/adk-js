@@ -6,6 +6,7 @@
  */
 
 import {
+  allowFileUriPrefixes,
   BaseArtifactService,
   BaseMemoryService,
   BaseSessionService,
@@ -18,6 +19,7 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   EvalStatus,
+  type FileUriPolicy,
   GcsEvalManagers,
   getArtifactServiceFromUri,
   getEvaluationCriteriaOrDefault,
@@ -546,6 +548,7 @@ interface ServerCommandOptions {
   port?: string;
   allow_origins?: string;
   allowed_hosts?: string;
+  allowed_file_uri_prefixes?: string;
   verbose?: boolean | string;
   log_level?: string;
   session_service_uri?: string;
@@ -611,6 +614,21 @@ function getAllowedHosts(option?: string): string[] | undefined {
     .map((host) => host.trim())
     .filter(Boolean);
   return hosts.length > 0 ? hosts : undefined;
+}
+
+function getFileUriPolicyFromOption(
+  option?: string,
+): FileUriPolicy | undefined {
+  if (option === undefined) {
+    return undefined;
+  }
+  const prefixes = option.split(',').map((entry) => entry.trim());
+  if (prefixes.some((entry) => entry.length === 0)) {
+    throw new InputValidationError(
+      '--allowed_file_uri_prefixes must not contain empty prefix entries.',
+    );
+  }
+  return allowFileUriPrefixes(prefixes);
 }
 
 function parseNonNegativeInteger(value: string): number {
@@ -715,6 +733,13 @@ const ALLOWED_HOSTS_OPTION = new Option(
     'this to widen the guard for a reverse proxy in front of a ' +
     'loopback-bound server without opening --allow_origins to "*".',
 ).default('');
+const ALLOWED_FILE_URI_PREFIXES_OPTION = new Option(
+  '--allowed-file-uri-prefixes, --allowed_file_uri_prefixes <prefixes>',
+  'Optional. Comma-separated list of allowed fileData.fileUri prefixes ' +
+    '(for example "gs://my-bucket/public/,https://cdn.example.com/files/"). ' +
+    'Can also be set via the ADK_ALLOWED_FILE_URI_PREFIXES environment ' +
+    'variable. When unset, all caller-supplied file URIs are rejected.',
+);
 const VERBOSE_OPTION = new Option(
   '-v, --verbose',
   'Optional. Log at debug level. Shorthand for --log_level debug',
@@ -922,6 +947,7 @@ export function createProgram(): Command {
     .addOption(PORT_OPTION)
     .addOption(ORIGINS_OPTION)
     .addOption(ALLOWED_HOSTS_OPTION)
+    .addOption(ALLOWED_FILE_URI_PREFIXES_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
   webOptions(webCommand);
@@ -948,6 +974,9 @@ export function createProgram(): Command {
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
           loadDotenvFromDirectory(absAgentsDir);
+          const fileUriPolicy = getFileUriPolicyFromOption(
+            options.allowed_file_uri_prefixes,
+          );
 
           const server = new AdkApiServer({
             logLevel,
@@ -957,6 +986,7 @@ export function createProgram(): Command {
             serveDebugUI: true,
             allowOrigins: options.allow_origins,
             allowedHosts: getAllowedHosts(options.allowed_hosts),
+            ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
@@ -1001,6 +1031,7 @@ export function createProgram(): Command {
     .addOption(PORT_OPTION)
     .addOption(ORIGINS_OPTION)
     .addOption(ALLOWED_HOSTS_OPTION)
+    .addOption(ALLOWED_FILE_URI_PREFIXES_OPTION)
     .addOption(VERBOSE_OPTION)
     .addOption(LOG_LEVEL_OPTION);
   adkServicesOptions(apiServerCommand)
@@ -1027,6 +1058,9 @@ export function createProgram(): Command {
         try {
           const absAgentsDir = getAbsolutePath(agentsDir);
           loadDotenvFromDirectory(absAgentsDir);
+          const fileUriPolicy = getFileUriPolicyFromOption(
+            options.allowed_file_uri_prefixes,
+          );
 
           const server = new AdkApiServer({
             logLevel,
@@ -1036,6 +1070,7 @@ export function createProgram(): Command {
             serveDebugUI: false,
             allowOrigins: options.allow_origins,
             allowedHosts: getAllowedHosts(options.allowed_hosts),
+            ...(fileUriPolicy !== undefined ? {fileUriPolicy} : {}),
             sessionService: getSessionServiceFromOptions(
               {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
