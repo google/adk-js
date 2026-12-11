@@ -18,6 +18,7 @@ import {
   getActionOperation,
   getOperation,
   getOperationRequest,
+  InputValidationError,
   listOperation,
   listOperationRequest,
   updateOperation,
@@ -143,6 +144,7 @@ describe('ConnectionsClient', () => {
           'Authorization': 'Bearer test_token',
         },
         body: undefined,
+        redirect: 'error',
       });
     });
 
@@ -1067,6 +1069,114 @@ describe('ConnectionsClient', () => {
       await expect(client().getConnectionDetails()).rejects.toThrow(
         `An unexpected error occurred: ${MISSING_CREDENTIALS_MESSAGE}`,
       );
+    });
+  });
+
+  describe('input validation and prototype safety', () => {
+    it.each(['', '../evil', '..', '%2e%2e', 'proj?foo=1', 'proj:action'])(
+      'rejects unsafe project %j in constructor',
+      (project) => {
+        expect(
+          () =>
+            new ConnectionsClient({
+              project,
+              location: LOCATION,
+              connection: CONNECTION,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it.each([
+      '',
+      'evil.com#',
+      'us-central1.evil.com',
+      '../evil',
+      '..',
+      '%2e%2e',
+      'us-central1?foo=1',
+      'us-central1:8080',
+    ])('rejects unsafe location %j in constructor', (location) => {
+      expect(
+        () =>
+          new ConnectionsClient({
+            project: PROJECT,
+            location,
+            connection: CONNECTION,
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it.each(['', '../evil', '..', '%2e%2e', 'conn?foo=1', 'conn:action'])(
+      'rejects unsafe connection %j in constructor',
+      (connection) => {
+        expect(
+          () =>
+            new ConnectionsClient({
+              project: PROJECT,
+              location: LOCATION,
+              connection,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it('percent-encodes special query characters in entity and action names', async () => {
+      const special = 'a&b#c?d e';
+      const encoded = encodeURIComponent(special);
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({name: 'operations/test_op'}))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            done: true,
+            response: {jsonSchema: {}, operations: []},
+          }),
+        )
+        .mockResolvedValueOnce(jsonResponse({name: 'operations/test_op'}))
+        .mockResolvedValueOnce(jsonResponse({done: true, response: {}}));
+
+      await client().getEntitySchemaAndOperations(special);
+      await client().getActionSchema(special);
+
+      expect(requestedUrls()).toEqual([
+        `${CONNECTION_URL}/connectionSchemaMetadata:getEntityType?entityId=${encoded}`,
+        OPERATION_URL,
+        `${CONNECTION_URL}/connectionSchemaMetadata:getAction?actionId=${encoded}`,
+        OPERATION_URL,
+      ]);
+    });
+
+    it.each([
+      '../v2/projects/evil/operations/1',
+      'operations/..',
+      'operations/test_op?foo=1',
+      'operations/test_op:cancel',
+      'operations/%2e%2e',
+    ])(
+      'rejects unsafe upstream operationId %j before polling',
+      async (operationId) => {
+        fetchMock.mockResolvedValueOnce(jsonResponse({name: operationId}));
+
+        await expect(
+          client().getEntitySchemaAndOperations('entity1'),
+        ).rejects.toThrow(InputValidationError);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('defines __proto__ as an own enumerable property in connectorPayload without mutating prototypes', () => {
+      const schema = JSON.parse(
+        '{"type":"object","properties":{"__proto__":{"type":"string"},"id":{"type":"integer"}}}',
+      );
+
+      const converted = connectorPayload(schema);
+      const props = converted['properties'] as Record<string, unknown>;
+
+      expect(Object.getPrototypeOf(props)).toBe(Object.prototype);
+      expect(Object.hasOwn(props, '__proto__')).toBe(true);
+      expect(Object.keys(props)).toEqual(['__proto__', 'id']);
+      expect(props['__proto__']).toEqual({type: 'string'});
+      expect(props['id']).toEqual({type: 'integer'});
     });
   });
 });

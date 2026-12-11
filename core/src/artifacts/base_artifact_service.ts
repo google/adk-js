@@ -8,9 +8,22 @@ import {Part} from '@google/genai';
 import {CompositeSessionKey} from '../sessions/session.js';
 
 /**
+ * The parameters for `listArtifactKeys`.
+ */
+export interface ListArtifactKeysRequest extends Omit<
+  CompositeSessionKey,
+  'sessionId'
+> {
+  /**
+   * The ID of the session. If omitted, only user-scoped artifacts are listed.
+   */
+  sessionId?: string;
+}
+
+/**
  * The parameters for `saveArtifact`.
  */
-export interface SaveArtifactRequest extends CompositeSessionKey {
+export interface SaveArtifactRequest extends ListArtifactKeysRequest {
   /** The filename of the artifact. */
   filename: string;
   /** The artifact to save. */
@@ -24,7 +37,7 @@ export interface SaveArtifactRequest extends CompositeSessionKey {
 /**
  * The parameters for `loadArtifact`.
  */
-export interface LoadArtifactRequest extends CompositeSessionKey {
+export interface LoadArtifactRequest extends ListArtifactKeysRequest {
   /** The filename of the artifact. */
   filename: string;
   /**
@@ -35,14 +48,9 @@ export interface LoadArtifactRequest extends CompositeSessionKey {
 }
 
 /**
- * The parameters for `listArtifactKeys`.
- */
-export type ListArtifactKeysRequest = CompositeSessionKey;
-
-/**
  * The parameters for `deleteArtifact`.
  */
-export interface DeleteArtifactRequest extends CompositeSessionKey {
+export interface DeleteArtifactRequest extends ListArtifactKeysRequest {
   /** The filename of the artifact. */
   filename: string;
 }
@@ -50,7 +58,7 @@ export interface DeleteArtifactRequest extends CompositeSessionKey {
 /**
  * The parameters for `listVersions`.
  */
-export interface ListVersionsRequest extends CompositeSessionKey {
+export interface ListVersionsRequest extends ListArtifactKeysRequest {
   /** The filename of the artifact. */
   filename: string;
 }
@@ -76,9 +84,10 @@ export interface BaseArtifactService {
   /**
    * Saves an artifact to the artifact service storage.
    *
-   * The artifact is a file identified by the app name, user ID, session ID, and
-   * filename. After saving the artifact, a revision ID is returned to identify
-   * the artifact version.
+   * The artifact is a file identified by the app name, user ID, optional
+   * session ID, and filename. If `sessionId` is omitted, the artifact is
+   * user-scoped. After saving the artifact, a revision ID is returned to
+   * identify the artifact version.
    *
    * @param request The request to save an artifact.
    * @return A promise that resolves to The revision ID. The first version of
@@ -90,8 +99,9 @@ export interface BaseArtifactService {
   /**
    * Gets an artifact from the artifact service storage.
    *
-   * The artifact is a file identified by the app name, user ID, session ID, and
-   * filename.
+   * The artifact is a file identified by the app name, user ID, optional
+   * session ID, and filename. If `sessionId` is omitted, loads the user-scoped
+   * artifact.
    *
    * @param request The request to load an artifact.
    * @return A promise that resolves to the artifact or undefined if not found.
@@ -99,16 +109,21 @@ export interface BaseArtifactService {
   loadArtifact(request: LoadArtifactRequest): Promise<Part | undefined>;
 
   /**
-   * Lists all the artifact filenames within a session.
+   * Lists artifact filenames.
+   *
+   * If `sessionId` is provided, returns both session-scoped and user-scoped
+   * artifact filenames. If `sessionId` is omitted, returns user-scoped artifact
+   * filenames.
    *
    * @param request The request to list artifact keys.
-   * @return A promise that resolves to a list of all artifact filenames within
-   *     a session.
+   * @return A promise that resolves to a list of artifact filenames.
    */
   listArtifactKeys(request: ListArtifactKeysRequest): Promise<string[]>;
 
   /**
    * Deletes an artifact.
+   *
+   * If `sessionId` is omitted, deletes the user-scoped artifact.
    *
    * @param request The request to delete an artifact.
    * @return A promise that resolves when the artifact is deleted.
@@ -117,6 +132,8 @@ export interface BaseArtifactService {
 
   /**
    * Lists all versions of an artifact.
+   *
+   * If `sessionId` is omitted, lists versions of the user-scoped artifact.
    *
    * @param request The request to list versions.
    * @return A promise that resolves to a list of all available versions of the
@@ -127,6 +144,9 @@ export interface BaseArtifactService {
   /**
    * Lists metadata for each artifact version.
    *
+   * If `sessionId` is omitted, lists version metadata for the user-scoped
+   * artifact.
+   *
    * @param request The request to list artifact versions.
    * @return A promise that resolves to a list of artifact version metadata.
    */
@@ -136,6 +156,8 @@ export interface BaseArtifactService {
 
   /**
    * Gets metadata for a specific artifact version.
+   *
+   * If `sessionId` is omitted, gets metadata for the user-scoped artifact.
    *
    * @param request The request to get an artifact version.
    * @return A promise that resolves to the artifact version metadata or undefined.

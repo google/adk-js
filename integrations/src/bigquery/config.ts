@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {InputValidationError} from '@google/adk';
+
+import {resolveValidatedLocation, resolveValidatedProjectId} from './client.js';
+
 /**
  * Write mode indicating what levels of write operations are allowed in BigQuery tools.
  */
@@ -30,6 +34,8 @@ export enum WriteMode {
   ALLOWED = 'allowed',
 }
 
+const PRINTABLE_ASCII_NO_SPACE_RE = /^[\x21-\x7e]*$/;
+
 export const DEFAULT_MAX_QUERY_RESULT_ROWS = 50;
 
 /**
@@ -37,10 +43,44 @@ export const DEFAULT_MAX_QUERY_RESULT_ROWS = 50;
  * positive integer row limit, defaulting to {@link DEFAULT_MAX_QUERY_RESULT_ROWS}.
  */
 export function resolveMaxQueryResultRows(value?: number): number {
-  if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
     throw new RangeError('maxQueryResultRows must be a positive integer.');
   }
   return value ?? DEFAULT_MAX_QUERY_RESULT_ROWS;
+}
+
+/**
+ * Validates `applicationName` when provided, rejecting non-string values with
+ * `TypeError` and spaces, other whitespace, control characters, or non-ASCII
+ * characters with `InputValidationError`. Empty strings normalize to
+ * `undefined`.
+ */
+export function validateApplicationName(value?: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new TypeError('applicationName must be a string.');
+  }
+  if (value.includes(' ')) {
+    throw new InputValidationError(
+      'Application name should not contain spaces.',
+    );
+  }
+  if (!PRINTABLE_ASCII_NO_SPACE_RE.test(value)) {
+    throw new InputValidationError(
+      'Application name must contain only printable ASCII characters without whitespace.',
+    );
+  }
+  return value.length === 0 ? undefined : value;
+}
+
+function resolveOptionalComputeProjectId(value?: string): string | undefined {
+  return resolveValidatedProjectId(value, undefined, 'computeProjectId');
+}
+
+function resolveOptionalLocation(value?: string): string | undefined {
+  return resolveValidatedLocation(value, undefined, 'location');
 }
 
 /**
@@ -57,7 +97,37 @@ export interface BigQueryToolConfigOptions {
    * defaults to `50`.
    */
   maxQueryResultRows?: number;
+
+  /**
+   * Name of the application using the BigQuery tools, appended to the client
+   * `User-Agent` header for tracking or support purposes. Must contain only
+   * printable ASCII characters without spaces or other whitespace.
+   */
+  applicationName?: string;
+
+  /**
+   * Google Cloud project ID used as a compute guardrail so SQL execution,
+   * forecast, and contribution analysis operations run only in this project.
+   */
+  computeProjectId?: string;
+
+  /**
+   * BigQuery geographic location used for metadata, dry-run, and query
+   * operations. When omitted, BigQuery determines the location automatically
+   * from the referenced data.
+   */
+  location?: string;
 }
+
+const ALLOWED_BIGQUERY_TOOL_CONFIG_KEYS: ReadonlySet<string> = new Set(
+  Object.keys({
+    writeMode: undefined,
+    maxQueryResultRows: undefined,
+    applicationName: undefined,
+    computeProjectId: undefined,
+    location: undefined,
+  } satisfies Record<keyof BigQueryToolConfigOptions, undefined>),
+);
 
 const BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.bigQueryToolConfig',
@@ -71,9 +141,49 @@ export function isBigQueryToolConfig(obj: unknown): obj is BigQueryToolConfig {
     typeof obj === 'object' &&
     obj !== null &&
     BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL in obj &&
-    (obj as Record<symbol, unknown>)[BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL] ===
-      true
+    obj[BIGQUERY_TOOL_CONFIG_SIGNATURE_SYMBOL] === true
   );
+}
+
+/**
+ * Resolves tool settings from a BigQuery tool argument bag, preferring
+ * `settings` over the deprecated `config` property. When `settings` is an own
+ * property (such as when injected by `GoogleTool`), unbranded plain-object
+ * `config` values are ignored so model-supplied `config` cannot override tool
+ * settings, while branded {@link BigQueryToolConfig} instances remain honored.
+ */
+export function resolveToolSettings(args: {
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
+}): BigQueryToolConfig | BigQueryToolConfigOptions | undefined {
+  if (args.settings !== undefined) {
+    return args.settings;
+  }
+  if (args.config === undefined) {
+    return undefined;
+  }
+  if (Object.hasOwn(args, 'settings') && !isBigQueryToolConfig(args.config)) {
+    return undefined;
+  }
+  return args.config;
+}
+
+/**
+ * Resolves and validates BigQuery tool settings from an argument bag,
+ * converting plain {@link BigQueryToolConfigOptions} into a validated
+ * {@link BigQueryToolConfig} instance.
+ */
+export function resolveValidatedBigQueryConfig(args: {
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
+}): BigQueryToolConfig | undefined {
+  const resolved = resolveToolSettings(args);
+  if (resolved === undefined) {
+    return undefined;
+  }
+  return isBigQueryToolConfig(resolved)
+    ? resolved
+    : new BigQueryToolConfig(resolved);
 }
 
 /**
@@ -93,10 +203,48 @@ export class BigQueryToolConfig {
    */
   readonly maxQueryResultRows: number;
 
+  /**
+   * Name of the application using the BigQuery tools, appended to the client
+   * `User-Agent` header when set.
+   */
+  readonly applicationName?: string;
+
+  /**
+   * Google Cloud project ID restricting where SQL execution, forecast, and
+   * contribution analysis operations may run.
+   */
+  readonly computeProjectId?: string;
+
+  /**
+   * BigQuery geographic location used for metadata, dry-run, and query
+   * operations when set.
+   */
+  readonly location?: string;
+
   constructor(options: BigQueryToolConfigOptions = {}) {
+    if (
+      typeof options !== 'object' ||
+      options === null ||
+      Array.isArray(options)
+    ) {
+      throw new TypeError('BigQueryToolConfig options must be a plain object.');
+    }
+    const unknownKeys = Object.keys(options).filter(
+      (key) => !ALLOWED_BIGQUERY_TOOL_CONFIG_KEYS.has(key),
+    );
+    if (unknownKeys.length > 0) {
+      throw new InputValidationError(
+        `Unknown BigQueryToolConfig option(s): ${unknownKeys.join(', ')}.`,
+      );
+    }
     this.writeMode = options.writeMode ?? WriteMode.BLOCKED;
     this.maxQueryResultRows = resolveMaxQueryResultRows(
       options.maxQueryResultRows,
     );
+    this.applicationName = validateApplicationName(options.applicationName);
+    this.computeProjectId = resolveOptionalComputeProjectId(
+      options.computeProjectId,
+    );
+    this.location = resolveOptionalLocation(options.location);
   }
 }

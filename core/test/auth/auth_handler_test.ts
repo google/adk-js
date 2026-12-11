@@ -14,6 +14,7 @@ import {
 } from '@google/adk';
 import {createHash} from 'node:crypto';
 import {describe, expect, it, vi} from 'vitest';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 
 vi.mock('../../src/auth/oauth2/oauth2_credential_exchanger.js', () => ({
   OAuth2CredentialExchanger: class {
@@ -67,14 +68,17 @@ function authUriParams(
 
 describe('AuthHandler', () => {
   describe('getAuthResponse', () => {
-    it('returns credential from state when temp:key is present', () => {
+    it('returns credential from state when internal temp auth key is present', () => {
       const authConfig: AuthConfig = {
         credentialKey: 'testKey',
         authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
       };
       const handler = new AuthHandler(authConfig);
       const state = new State({
-        'temp:testKey': {authType: 'apiKey', apiKey: 'testToken'},
+        [tempInternalStateKey('auth_testKey')]: {
+          authType: 'apiKey',
+          apiKey: 'testToken',
+        },
       });
 
       const response = handler.getAuthResponse(state);
@@ -85,13 +89,28 @@ describe('AuthHandler', () => {
       });
     });
 
-    it('returns undefined when temp:key is not present', () => {
+    it('returns undefined when internal temp auth key is not present', () => {
       const authConfig: AuthConfig = {
         credentialKey: 'testKey',
         authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
       };
       const handler = new AuthHandler(authConfig);
       const state = new State();
+
+      const response = handler.getAuthResponse(state);
+
+      expect(response).toBeUndefined();
+    });
+
+    it('ignores legacy unprefixed temp:key entries in state', () => {
+      const authConfig: AuthConfig = {
+        credentialKey: 'testKey',
+        authScheme: {type: 'apiKey', name: 'testKey', in: 'header'},
+      };
+      const handler = new AuthHandler(authConfig);
+      const state = new State({
+        'temp:testKey': {authType: 'apiKey', apiKey: 'forgedToken'},
+      });
 
       const response = handler.getAuthResponse(state);
 
@@ -114,10 +133,11 @@ describe('AuthHandler', () => {
 
       await handler.parseAndStoreAuthResponse(state);
 
-      expect(state.get('temp:testKey')).toEqual({
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
         authType: 'apiKey',
         apiKey: 'testToken',
       });
+      expect(state.get('temp:testKey')).toBeUndefined();
     });
 
     it('returns early if scheme type is not oauth2 or openIdConnect', async () => {
@@ -130,7 +150,7 @@ describe('AuthHandler', () => {
 
       await handler.parseAndStoreAuthResponse(state);
 
-      expect(state.get('temp:testKey')).toBeUndefined();
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toBeUndefined();
     });
 
     it('stores exchangedCredential.credential for oauth2 when exchange happens', async () => {
@@ -156,10 +176,11 @@ describe('AuthHandler', () => {
 
       await handler.parseAndStoreAuthResponse(state);
 
-      expect(state.get('temp:testKey')).toEqual({
+      expect(state.get(tempInternalStateKey('auth_testKey'))).toEqual({
         authType: 'oauth2',
         oauth2: {accessToken: 'mockAccessToken'},
       });
+      expect(state.get('temp:testKey')).toBeUndefined();
     });
 
     it('throws when credentialKey is an empty string', async () => {
@@ -177,7 +198,7 @@ describe('AuthHandler', () => {
       await expect(handler.parseAndStoreAuthResponse(state)).rejects.toThrow(
         'credentialKey is empty.',
       );
-      expect(state.get('temp:')).toBeUndefined();
+      expect(state.get(tempInternalStateKey('auth_'))).toBeUndefined();
       expect(state.hasDelta()).toBe(false);
     });
 
@@ -197,7 +218,7 @@ describe('AuthHandler', () => {
       await expect(handler.parseAndStoreAuthResponse(state)).rejects.toThrow(
         'credentialKey is empty.',
       );
-      expect(state.get('temp:undefined')).toBeUndefined();
+      expect(state.get(tempInternalStateKey('auth_undefined'))).toBeUndefined();
       expect(state.hasDelta()).toBe(false);
     });
 
@@ -649,6 +670,32 @@ describe('AuthHandler', () => {
       expect(
         authUriParams(handler.generateAuthUri()).get('audience'),
       ).toBeNull();
+    });
+
+    it('defaults prompt to consent when omitted or empty', () => {
+      const omittedParams = authUriParams(
+        new AuthHandler(authConfigWithOAuth2({})).generateAuthUri(),
+      );
+      const emptyParams = authUriParams(
+        new AuthHandler(authConfigWithOAuth2({prompt: ''})).generateAuthUri(),
+      );
+
+      expect(omittedParams.get('prompt')).toBe('consent');
+      expect(emptyParams.get('prompt')).toBe('consent');
+    });
+
+    it('forwards custom prompt alongside audience when set', () => {
+      const handler = new AuthHandler(
+        authConfigWithOAuth2({
+          audience: 'https://api.example.com',
+          prompt: 'none',
+        }),
+      );
+
+      const params = authUriParams(handler.generateAuthUri());
+
+      expect(params.get('audience')).toBe('https://api.example.com');
+      expect(params.get('prompt')).toBe('none');
     });
 
     it('forwards the nonce when the credential sets one', () => {

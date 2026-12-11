@@ -7,29 +7,54 @@
 import {
   ComputerUseTool,
   Context,
+  createCacheMetadata,
+  createContextCacheConfig,
+  createSession,
   Gemini,
+  GeminiContextCacheManager,
+  geminiInitParams,
   GeminiParams,
   GoogleLLMVariant,
+  InputValidationError,
   InvocationContext,
-  LLMRegistry,
   LlmAgent,
+  LLMRegistry,
   LlmRequest,
   LlmResponse,
   PluginManager,
-  createSession,
-  geminiInitParams,
   version,
 } from '@google/adk';
 import {
+  type CallableTool,
+  type Content,
+  type ContentUnion,
   Environment,
   FinishReason,
+  FunctionCallingConfigMode,
   GenerateContentResponse,
   GoogleGenAI,
   HttpOptions,
   Modality,
   Part,
+  type Tool,
+  Type,
 } from '@google/genai';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {generateCacheFingerprint} from '../../src/models/gemini_context_cache_manager.js';
+import {
+  buildRequestLog,
+  sanitizeForJson,
+  type SanitizeForJsonOptions,
+} from '../../src/models/google_llm.js';
+import {
+  getLogger,
+  type Logger,
+  logger,
+  LogLevel,
+  setLogger,
+  setLogLevel,
+} from '../../src/utils/logger.js';
+import {GeminiStreamingResponseAggregator} from '../../src/utils/streaming_utils.js';
 
 vi.mock('@google/genai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@google/genai')>();
@@ -45,6 +70,13 @@ vi.mock('@google/genai', async (importOriginal) => {
         models: {
           generateContentStream: vi.fn(),
           generateContent: vi.fn(),
+        },
+        caches: {
+          create: vi.fn(),
+          delete: vi.fn().mockResolvedValue({}),
+        },
+        interactions: {
+          create: vi.fn(),
         },
         live: {
           connect: vi.fn().mockResolvedValue({
@@ -1037,6 +1069,365 @@ describe('GoogleLlm', () => {
         }),
       );
     });
+
+    describe('stream cleanup on early exit and errors', () => {
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      function makeTextRequest(): LlmRequest {
+        return {
+          contents: [{role: 'user', parts: [{text: 'hello'}]}],
+          liveConnectConfig: {},
+          toolsDict: {},
+        };
+      }
+
+      function createMockInteractionsGemini(
+        createFn: () => Promise<unknown>,
+      ): Gemini {
+        const llm = new Gemini({apiKey: 'test-key', useInteractionsApi: true});
+        const mockClient = {
+          interactions: {create: createFn},
+          vertexai: false,
+        };
+        // Partial fake of the @google/genai GoogleGenAI client for interactions tests.
+        Object.defineProperty(llm, 'apiClient', {
+          get: () => mockClient as unknown as GoogleGenAI,
+        });
+        return llm;
+      }
+
+      it('awaits return(undefined) on an AsyncGenerator stream when consumer breaks early', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const streamGenerator: AsyncGenerator<
+          GenerateContentResponse,
+          void,
+          void
+        > = {
+          next: vi
+            .fn()
+            .mockResolvedValueOnce({
+              value: {
+                candidates: [{content: {role: 'model', parts: [{text: 'a'}]}}],
+              },
+              done: false,
+            })
+            .mockResolvedValueOnce({
+              value: {
+                candidates: [{content: {role: 'model', parts: [{text: 'b'}]}}],
+              },
+              done: false,
+            }),
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        llm.apiClient.models.generateContentStream = vi
+          .fn()
+          .mockResolvedValue(streamGenerator);
+
+        for await (const _response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          break;
+        }
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('awaits return(undefined) on an AsyncGenerator stream when next() rejects', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const streamGenerator: AsyncGenerator<
+          GenerateContentResponse,
+          void,
+          void
+        > = {
+          next: async () => {
+            throw new Error('stream next failed');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        llm.apiClient.models.generateContentStream = vi
+          .fn()
+          .mockResolvedValue(streamGenerator);
+
+        await expect(
+          (async () => {
+            for await (const _response of llm.generateContentAsync(
+              makeTextRequest(),
+              true,
+            )) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('stream next failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('forwards early break to aggregator.processResponse via yield* and closes the outer stream', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        let streamCleanedUp = false;
+        let aggregatorCleanedUp = false;
+        const streamReturnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          streamCleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const aggregatorReturnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          aggregatorCleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        vi.spyOn(
+          GeminiStreamingResponseAggregator.prototype,
+          'processResponse',
+        ).mockImplementation(() => ({
+          next: vi
+            .fn()
+            .mockResolvedValueOnce({
+              value: {
+                content: {role: 'model', parts: [{text: 'chunk-1'}]},
+                partial: true,
+              },
+              done: false,
+            })
+            .mockResolvedValueOnce({
+              value: {
+                content: {role: 'model', parts: [{text: 'chunk-2'}]},
+                partial: false,
+              },
+              done: false,
+            }),
+          return: aggregatorReturnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        }));
+
+        const streamGenerator: AsyncGenerator<
+          GenerateContentResponse,
+          void,
+          void
+        > = {
+          next: vi
+            .fn()
+            .mockResolvedValueOnce({
+              value: {
+                candidates: [{content: {role: 'model', parts: [{text: 'hi'}]}}],
+              },
+              done: false,
+            })
+            .mockResolvedValueOnce({value: undefined, done: true}),
+          return: streamReturnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        llm.apiClient.models.generateContentStream = vi
+          .fn()
+          .mockResolvedValue(streamGenerator);
+
+        const received: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          received.push(response);
+          break;
+        }
+
+        expect(received).toHaveLength(1);
+        expect(aggregatorReturnSpy).toHaveBeenCalledTimes(1);
+        expect(aggregatorCleanedUp).toBe(true);
+        expect(streamReturnSpy).toHaveBeenCalledTimes(1);
+        expect(streamReturnSpy).toHaveBeenCalledWith(undefined);
+        expect(streamCleanedUp).toBe(true);
+      });
+
+      it('handles plain array stream mocks without throwing TypeError', async () => {
+        const llm = new TestGemini({apiKey: 'test-key'});
+        llm.apiClient.models.generateContentStream = vi.fn().mockResolvedValue([
+          {
+            candidates: [
+              {
+                content: {role: 'model', parts: [{text: 'hello'}]},
+                finishReason: FinishReason.STOP,
+              },
+            ],
+          },
+        ]);
+
+        const responses: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          responses.push(response);
+        }
+
+        expect(responses).toHaveLength(2);
+        expect(responses[0]?.content?.parts).toEqual([{text: 'hello'}]);
+        expect(responses[1]?.content?.parts).toEqual([{text: 'hello'}]);
+      });
+
+      it('awaits return(undefined) on interactions streaming when consumer breaks early', async () => {
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const interactionsIterable = {
+          [Symbol.asyncIterator]() {
+            return {
+              next: vi
+                .fn()
+                .mockResolvedValueOnce({
+                  value: {
+                    event_type: 'step.delta',
+                    delta: {type: 'text', text: 'first'},
+                  },
+                  done: false,
+                })
+                .mockResolvedValueOnce({
+                  value: {
+                    event_type: 'step.delta',
+                    delta: {type: 'text', text: 'second'},
+                  },
+                  done: false,
+                }),
+              return: returnSpy,
+            };
+          },
+        };
+        const llm = createMockInteractionsGemini(
+          async () => interactionsIterable,
+        );
+
+        const yielded: LlmResponse[] = [];
+        for await (const response of llm.generateContentAsync(
+          makeTextRequest(),
+          true,
+        )) {
+          yielded.push(response);
+          break;
+        }
+
+        expect(yielded).toHaveLength(1);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('awaits return(undefined) on an interactions AsyncGenerator stream when next() rejects', async () => {
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const generatorStream = {
+          next: async () => {
+            throw new Error('interactions generator failed');
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+        const llm = createMockInteractionsGemini(async () => generatorStream);
+
+        await expect(
+          (async () => {
+            for await (const _response of llm.generateContentAsync(
+              makeTextRequest(),
+              true,
+            )) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('interactions generator failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+
+      it('awaits return(undefined) on an interactions AsyncIterable stream when next() rejects', async () => {
+        let cleanedUp = false;
+        const returnSpy = vi.fn(async () => {
+          await Promise.resolve();
+          cleanedUp = true;
+          return {value: undefined, done: true as const};
+        });
+        const asyncIterableStream = {
+          [Symbol.asyncIterator]() {
+            return {
+              next: async () => {
+                throw new Error('interactions iterable failed');
+              },
+              return: returnSpy,
+            };
+          },
+        };
+        const llm = createMockInteractionsGemini(
+          async () => asyncIterableStream,
+        );
+
+        await expect(
+          (async () => {
+            for await (const _response of llm.generateContentAsync(
+              makeTextRequest(),
+              true,
+            )) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow('interactions iterable failed');
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+        expect(cleanedUp).toBe(true);
+      });
+    });
   });
 
   describe('generateContentAsync streaming', () => {
@@ -1826,33 +2217,125 @@ describe('GoogleLlm', () => {
   });
 
   describe('supportedModels', () => {
-    it('defines regex patterns matching supported Gemini model names and Vertex endpoints', () => {
-      expect(Gemini.supportedModels).toEqual(
-        expect.arrayContaining([
-          /gemini-.*/,
-          /^model-optimizer-.*/,
-          /projects\/.+\/locations\/.+\/endpoints\/.+/,
-          /projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+/,
-        ]),
+    const matchesSupportedModel = (model: string) =>
+      Gemini.supportedModels.some((pattern) =>
+        typeof pattern === 'string' ? pattern === model : pattern.test(model),
       );
 
-      const isSupported = (model: string) =>
-        Gemini.supportedModels.some((pattern) =>
-          typeof pattern === 'string' ? pattern === model : pattern.test(model),
-        );
+    it('matches Gemini, model-optimizer, dotted/domain-scoped Vertex projects, and @-pinned publisher models', () => {
+      const validModels = [
+        'gemini-1.5-flash',
+        'gemini-1.5-pro',
+        'gemini-2.5-flash',
+        'model-optimizer-exp-04-09',
+        'projects/p/locations/l/endpoints/e',
+        'projects/my-project_1/locations/us-central1/endpoints/123456',
+        'projects/my.project/locations/us-central1/endpoints/123456',
+        'projects/google.com:my-proj/locations/us-central1/endpoints/123456',
+        'projects/my-sub.example.com:my-proj/locations/us-central1/endpoints/123456',
+        'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
+        'projects/my-project_1/locations/us-central1/publishers/google/models/gemini-1.5-pro',
+        'projects/my-project_1/locations/global/publishers/google/models/gemini-2.5-flash',
+        'projects/my.project/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/google.com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@v1.0',
+        'projects/google.com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash@001',
+      ];
+      for (const model of validModels) {
+        expect(matchesSupportedModel(model)).toBe(true);
+        expect(LLMRegistry.resolve(model)).toBe(Gemini);
+      }
 
-      expect(isSupported('gemini-1.5-flash')).toBe(true);
-      expect(isSupported('gemini-1.5-pro')).toBe(true);
-      expect(isSupported('model-optimizer-exp-04-09')).toBe(true);
-      expect(isSupported('custom-model-optimizer-foo')).toBe(false);
-      expect(LLMRegistry.resolve('model-optimizer-exp-04-09')).toBe(Gemini);
-      expect(isSupported('projects/p/locations/l/endpoints/e')).toBe(true);
-      expect(
-        isSupported(
-          'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
-        ),
-      ).toBe(true);
-      expect(isSupported('unsupported-model')).toBe(false);
+      expect(matchesSupportedModel('custom-model-optimizer-foo')).toBe(false);
+      expect(matchesSupportedModel('unsupported-model')).toBe(false);
+      expect(() => LLMRegistry.resolve('unsupported-model')).toThrow();
+    });
+
+    it('rejects traversal, malformed @-pins, non-domain colons, and delimiter injection across all supportedModels patterns', () => {
+      const invalidModels = [
+        'prefix/gemini-2.5-flash',
+        'gemini-2.5-flash/../../endpoints/123?q=1#frag:predict',
+        'gemini-1..5',
+        'gemini-2.5-flash.',
+        'gemini-2.5-flash?q=1',
+        'gemini-2.5-flash#frag',
+        'gemini-2.5-flash:generateContent',
+        'model-optimizer-exp/../../evil?q=1',
+        'model-optimizer-1..2',
+        'model-optimizer-exp.',
+        'model-optimizer-exp#frag',
+        'model-optimizer-exp:predict',
+        'prefix/projects/p/locations/l/endpoints/e',
+        'projects/p/locations/l/endpoints/e/extra',
+        'projects/../locations/l/endpoints/e',
+        'projects/p..q/locations/l/endpoints/e',
+        'projects/google..com:my-proj/locations/us-central1/endpoints/e',
+        'projects/-.-:p/locations/l/endpoints/e',
+        'projects/-example.com:my-proj/locations/us-central1/endpoints/e',
+        'projects/example-.com:my-proj/locations/us-central1/endpoints/e',
+        'projects/my-proj:action/locations/us-central1/endpoints/e',
+        'projects/C:evil/locations/us-central1/endpoints/e',
+        'projects/-bad/locations/us-central1/endpoints/e',
+        'projects/_bad/locations/us-central1/endpoints/e',
+        'projects/google.com:-bad/locations/us-central1/endpoints/e',
+        'projects/google.com:_bad/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/p/locations/../endpoints/e',
+        'projects/p/locations/l/endpoints/e?foo=1',
+        'projects/p/locations/l/endpoints/e#frag',
+        'projects/p/locations/l/endpoints/e%20',
+        'projects/p/locations/l/endpoints/e:predict',
+        'projects/p/locations/l/endpoints/e with space',
+        'projects/p/locations/l/endpoints/e\n',
+        'projects/p\\evil/locations/l/endpoints/e',
+        'prefix/projects/p/locations/l/publishers/google/models/gemini-2.5-flash',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash/extra',
+        'projects/my-proj:action/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/google..com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/example.com-:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/p/locations/../publishers/google/models/gemini-2.5-flash',
+        'projects/p/locations/../publishers/google/models/gemini-2.5-flash?q=1',
+        'projects/p/locations/l/publishers/google/models/gemini-1..5',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash.',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash?q=1',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash#frag',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash%20',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash:generateContent',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001..2',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001:predict',
+      ];
+      for (const model of invalidModels) {
+        expect(matchesSupportedModel(model)).toBe(false);
+        expect(() => LLMRegistry.resolve(model)).toThrow();
+      }
+    });
+
+    it('matches gemma-4 models and rejects gemma-3 and malformed gemma-4 names', () => {
+      for (const model of [
+        'gemma-4',
+        'gemma-4-31b-it',
+        'gemma-4n-e4b-it',
+        'gemma-4.1-it',
+      ]) {
+        expect(matchesSupportedModel(model)).toBe(true);
+        expect(LLMRegistry.resolve(model)).toBe(Gemini);
+      }
+
+      expect(matchesSupportedModel('gemma-3-27b-it')).toBe(false);
+      expect(LLMRegistry.resolve('gemma-3-27b-it')).not.toBe(Gemini);
+
+      for (const invalidGemma4 of [
+        'gemma-4/evil',
+        'gemma-4..1',
+        'gemma-4.',
+        'gemma-4?q=1',
+        'gemma-4#frag',
+        'gemma-4:generateContent',
+      ]) {
+        expect(matchesSupportedModel(invalidGemma4)).toBe(false);
+        expect(() => LLMRegistry.resolve(invalidGemma4)).toThrow();
+      }
     });
   });
 });
@@ -1960,5 +2443,1388 @@ describe('Gemini computer use requests', () => {
 
     expect(llmRequest.config?.systemInstruction).toBeUndefined();
     expect(llmRequest.toolsDict).toEqual({});
+  });
+});
+
+describe('Gemini context caching integration', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('populates cacheMetadata on non-streaming responses with the right parameter order', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const llmRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user', parts: [{text: 'Earlier question'}]},
+        {role: 'model', parts: [{text: 'Earlier answer'}]},
+        {role: 'user', parts: [{text: 'Hello'}]},
+      ],
+      config: {
+        temperature: 0.1,
+        systemInstruction: 'You are a helpful assistant.',
+        tools: [
+          {functionDeclarations: [{name: 'lookup', description: 'Lookup'}]},
+        ],
+        toolConfig: {
+          functionCallingConfig: {mode: FunctionCallingConfigMode.AUTO},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig({
+        cacheIntervals: 10,
+        ttlSeconds: 3600,
+        minTokens: 100,
+      }),
+    };
+    const fingerprint = generateCacheFingerprint(
+      llmRequest,
+      2,
+      gemini.apiClient,
+    );
+    const nowSeconds = Date.now() / 1000;
+    const cacheMetadata = createCacheMetadata({
+      cacheName: 'projects/test/locations/us-central1/cachedContents/test123',
+      expireTime: nowSeconds + 3600,
+      fingerprint,
+      invocationsUsed: 2,
+      contentsCount: 2,
+      createdAt: nowSeconds - 600,
+    });
+    llmRequest.cacheMetadata = cacheMetadata;
+
+    const generateContentMock = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {
+            role: 'model',
+            parts: [{text: 'Hello, how can I help you?'}],
+          },
+          finishReason: FinishReason.STOP,
+        },
+      ],
+      usageMetadata: {
+        promptTokenCount: 1500,
+        candidatesTokenCount: 150,
+        cachedContentTokenCount: 800,
+        totalTokenCount: 1650,
+      },
+    });
+    gemini.apiClient.models.generateContent = generateContentMock;
+
+    const populateSpy = vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'populateCacheMetadataInResponse',
+    );
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      llmRequest,
+      false,
+    )) {
+      responses.push(response);
+    }
+
+    expect(generateContentMock).toHaveBeenCalledTimes(1);
+    const sentParams = generateContentMock.mock.calls[0]?.[0];
+    expect(sentParams?.config?.cachedContent).toBe(cacheMetadata.cacheName);
+    expect(sentParams?.config?.systemInstruction).toBeUndefined();
+    expect(sentParams?.config?.tools).toBeUndefined();
+    expect(sentParams?.config?.toolConfig).toBeUndefined();
+    expect(sentParams?.contents).toEqual([
+      {role: 'user', parts: [{text: 'Hello'}]},
+    ]);
+
+    expect(responses).toHaveLength(1);
+    expect(responses[0].content?.parts?.[0]?.text).toBe(
+      'Hello, how can I help you?',
+    );
+    expect(responses[0].cacheMetadata).toEqual(cacheMetadata);
+    expect(responses[0].usageMetadata?.cachedContentTokenCount).toBe(800);
+    expect(populateSpy).toHaveBeenCalledTimes(1);
+    const [firstArg, secondArg] = populateSpy.mock.calls[0] ?? [];
+    expect(firstArg).toBe(responses[0]);
+    expect(secondArg).toEqual(cacheMetadata);
+    expect(secondArg?.cacheName).toBe(cacheMetadata.cacheName);
+    expect(secondArg?.invocationsUsed).toBe(2);
+  });
+
+  it('populates cacheMetadata on the final aggregated streaming response', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const llmRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user', parts: [{text: 'Earlier question'}]},
+        {role: 'model', parts: [{text: 'Earlier answer'}]},
+        {role: 'user', parts: [{text: 'Hello'}]},
+      ],
+      config: {
+        systemInstruction: 'You are a helpful assistant.',
+        tools: [
+          {functionDeclarations: [{name: 'lookup', description: 'Lookup'}]},
+        ],
+        toolConfig: {
+          functionCallingConfig: {mode: FunctionCallingConfigMode.AUTO},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+    };
+    const fingerprint = generateCacheFingerprint(
+      llmRequest,
+      2,
+      gemini.apiClient,
+    );
+    const nowSeconds = Date.now() / 1000;
+    const cacheMetadata = createCacheMetadata({
+      cacheName: 'projects/test/locations/us-central1/cachedContents/stream123',
+      expireTime: nowSeconds + 3600,
+      fingerprint,
+      invocationsUsed: 1,
+      contentsCount: 2,
+      createdAt: nowSeconds,
+    });
+    llmRequest.cacheMetadata = cacheMetadata;
+
+    const generateContentStreamMock = vi.fn().mockResolvedValue([
+      {
+        candidates: [{content: {role: 'model', parts: [{text: 'Hello '}]}}],
+      },
+      {
+        candidates: [
+          {
+            content: {role: 'model', parts: [{text: 'world'}]},
+            finishReason: FinishReason.STOP,
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 500,
+          candidatesTokenCount: 20,
+          cachedContentTokenCount: 400,
+          totalTokenCount: 520,
+        },
+      },
+    ]);
+    gemini.apiClient.models.generateContentStream = generateContentStreamMock;
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      llmRequest,
+      true,
+    )) {
+      responses.push(response);
+    }
+
+    expect(generateContentStreamMock).toHaveBeenCalledTimes(1);
+    const sentParams = generateContentStreamMock.mock.calls[0]?.[0];
+    expect(sentParams?.config?.cachedContent).toBe(cacheMetadata.cacheName);
+    expect(sentParams?.config?.systemInstruction).toBeUndefined();
+    expect(sentParams?.config?.tools).toBeUndefined();
+    expect(sentParams?.config?.toolConfig).toBeUndefined();
+    expect(sentParams?.contents).toEqual([
+      {role: 'user', parts: [{text: 'Hello'}]},
+    ]);
+
+    expect(responses).toHaveLength(3);
+    expect(responses[0].partial).toBe(true);
+    expect(responses[0].cacheMetadata).toBeUndefined();
+    expect(responses[1].partial).toBe(true);
+    expect(responses[1].cacheMetadata).toBeUndefined();
+    expect(responses[2].partial).toBe(false);
+    expect(responses[2].cacheMetadata).toEqual(cacheMetadata);
+    expect(responses[2].usageMetadata?.cachedContentTokenCount).toBe(400);
+  });
+
+  it('skips explicit context caching when useInteractionsApi is true', async () => {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+      useInteractionsApi: true,
+    });
+    const interactionsCreate = vi.fn().mockResolvedValue({
+      id: 'inter-1',
+      status: 'completed',
+      steps: [{type: 'model_output', content: [{type: 'text', text: 'ok'}]}],
+    });
+    Reflect.set(gemini.apiClient.interactions, 'create', interactionsCreate);
+
+    const cacheSpy = vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'handleContextCaching',
+    );
+    const llmRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {systemInstruction: 'Keep unchanged'},
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+    };
+    const originalContents = structuredClone(llmRequest.contents);
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(llmRequest)) {
+      responses.push(response);
+    }
+
+    expect(responses).toHaveLength(1);
+    expect(cacheSpy).not.toHaveBeenCalled();
+    expect(llmRequest.contents).toEqual(originalContents);
+    expect(llmRequest.config?.systemInstruction).toBe('Keep unchanged');
+    expect(llmRequest.config?.cachedContent).toBeUndefined();
+  });
+
+  it('preserves caller request config and contents when applying explicit caching for failover safety', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const llmRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user', parts: [{text: 'Earlier question'}]},
+        {role: 'model', parts: [{text: 'Earlier answer'}]},
+        {role: 'user', parts: [{text: 'Current question'}]},
+      ],
+      config: {
+        systemInstruction: 'Preserve me across failover.',
+        tools: [
+          {functionDeclarations: [{name: 'lookup', description: 'Lookup'}]},
+        ],
+        toolConfig: {
+          functionCallingConfig: {mode: FunctionCallingConfigMode.AUTO},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+    };
+    const fingerprint = generateCacheFingerprint(
+      llmRequest,
+      2,
+      gemini.apiClient,
+    );
+    const nowSeconds = Date.now() / 1000;
+    llmRequest.cacheMetadata = createCacheMetadata({
+      cacheName: 'projects/test/locations/us-central1/cachedContents/active1',
+      expireTime: nowSeconds + 3600,
+      fingerprint,
+      invocationsUsed: 1,
+      contentsCount: 2,
+      createdAt: nowSeconds,
+    });
+    const originalContents = structuredClone(llmRequest.contents);
+
+    const generateContentMock = vi
+      .fn()
+      .mockRejectedValue(new Error('503 Service Unavailable'));
+    gemini.apiClient.models.generateContent = generateContentMock;
+
+    await expect(async () => {
+      for await (const _ of gemini.generateContentAsync(llmRequest, false)) {
+        // consume stream
+      }
+    }).rejects.toThrow('503 Service Unavailable');
+
+    const sentParams = generateContentMock.mock.calls[0]?.[0];
+    expect(sentParams?.config?.cachedContent).toBe(
+      'projects/test/locations/us-central1/cachedContents/active1',
+    );
+    expect(sentParams?.config?.systemInstruction).toBeUndefined();
+    expect(sentParams?.contents).toEqual([
+      {role: 'user', parts: [{text: 'Current question'}]},
+    ]);
+
+    expect(llmRequest.contents).toEqual(originalContents);
+    expect(llmRequest.config?.systemInstruction).toBe(
+      'Preserve me across failover.',
+    );
+    expect(llmRequest.config?.tools).toHaveLength(1);
+    expect(llmRequest.config?.toolConfig).toBeDefined();
+    expect(llmRequest.config?.cachedContent).toBeUndefined();
+  });
+
+  it('leaves llmRequest.model undefined when caching runs on a request without an explicit model', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const llmRequest: LlmRequest = {
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {systemInstruction: 'Preserve model field.'},
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+    };
+
+    const generateContentMock = vi
+      .fn()
+      .mockRejectedValue(new Error('503 Service Unavailable'));
+    gemini.apiClient.models.generateContent = generateContentMock;
+
+    await expect(async () => {
+      for await (const _ of gemini.generateContentAsync(llmRequest, false)) {
+        // consume stream
+      }
+    }).rejects.toThrow('503 Service Unavailable');
+
+    const sentParams = generateContentMock.mock.calls[0]?.[0];
+    expect(sentParams?.model).toBe('gemini-2.5-flash');
+    expect(llmRequest.model).toBeUndefined();
+  });
+
+  it('cleans up a newly created cache if abortSignal aborts after handleContextCaching resolves', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const controller = new AbortController();
+    const deleteMock = vi.fn().mockResolvedValue(undefined);
+    gemini.apiClient.caches.delete = deleteMock;
+
+    const nowSeconds = Date.now() / 1000;
+    const newCache = createCacheMetadata({
+      cacheName: 'cachedContents/newlyCreated',
+      expireTime: nowSeconds + 3600,
+      fingerprint: 'a'.repeat(16),
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: nowSeconds,
+    });
+    vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'handleContextCaching',
+    ).mockImplementation(async () => {
+      controller.abort();
+      return newCache;
+    });
+
+    const generateContentMock = vi.fn();
+    gemini.apiClient.models.generateContent = generateContentMock;
+
+    const llmRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+    };
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      llmRequest,
+      false,
+      controller.signal,
+    )) {
+      responses.push(response);
+    }
+
+    expect(responses).toEqual([]);
+    expect(generateContentMock).not.toHaveBeenCalled();
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteMock).toHaveBeenCalledWith({
+      name: 'cachedContents/newlyCreated',
+    });
+
+    deleteMock.mockClear();
+    const reuseController = new AbortController();
+    const reusedCache = createCacheMetadata({
+      cacheName: 'cachedContents/reused',
+      expireTime: nowSeconds + 3600,
+      fingerprint: 'b'.repeat(16),
+      invocationsUsed: 2,
+      contentsCount: 1,
+      createdAt: nowSeconds - 60,
+    });
+    vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'handleContextCaching',
+    ).mockImplementation(async () => {
+      reuseController.abort();
+      return reusedCache;
+    });
+
+    const reusedRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+      cacheMetadata: reusedCache,
+    };
+    for await (const _ of gemini.generateContentAsync(
+      reusedRequest,
+      false,
+      reuseController.signal,
+    )) {
+      // consume
+    }
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('preserves avgLogprobs and logprobsResult on aggregated streaming responses', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const logprobsResult = {
+      chosenCandidates: [{token: 'world', tokenId: 7, logProbability: -0.15}],
+    };
+    gemini.apiClient.models.generateContentStream = vi.fn().mockResolvedValue([
+      {
+        candidates: [{content: {role: 'model', parts: [{text: 'Hello '}]}}],
+      },
+      {
+        candidates: [{content: {role: 'model', parts: [{text: 'world'}]}}],
+      },
+      {
+        candidates: [
+          {
+            finishReason: FinishReason.STOP,
+            avgLogprobs: -0.15,
+            logprobsResult,
+          },
+        ],
+      },
+    ]);
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      },
+      true,
+    )) {
+      responses.push(response);
+    }
+
+    expect(responses).toHaveLength(3);
+    expect(responses[2].partial).toBe(false);
+    expect(responses[2].content?.parts).toEqual([{text: 'Hello world'}]);
+    expect(responses[2].avgLogprobs).toBe(-0.15);
+    expect(responses[2].logprobsResult).toEqual(logprobsResult);
+  });
+
+  it('yields a final cacheMetadata response on a function-call-only stream without usageMetadata', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const deleteMock = vi.fn().mockResolvedValue(undefined);
+    gemini.apiClient.caches.delete = deleteMock;
+
+    const nowSeconds = Date.now() / 1000;
+    const newCache = createCacheMetadata({
+      cacheName: 'cachedContents/fcStreamCache',
+      expireTime: nowSeconds + 3600,
+      fingerprint: 'c'.repeat(16),
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: nowSeconds,
+    });
+    vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'handleContextCaching',
+    ).mockResolvedValue(newCache);
+
+    gemini.apiClient.models.generateContentStream = vi.fn().mockResolvedValue([
+      {
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                {
+                  functionCall: {
+                    name: 'lookupWeather',
+                    args: {city: 'Boston'},
+                  },
+                },
+              ],
+            },
+            finishReason: FinishReason.STOP,
+          },
+        ],
+      },
+    ]);
+
+    const responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Weather?'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+        cacheConfig: createContextCacheConfig(),
+      },
+      true,
+    )) {
+      responses.push(response);
+    }
+
+    expect(responses).toHaveLength(2);
+    expect(responses[0].content?.parts?.[0]?.functionCall?.name).toBe(
+      'lookupWeather',
+    );
+    expect(responses[1]).toEqual({
+      partial: false,
+      cacheMetadata: newCache,
+    });
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('cleans up a newly created cache when generateContent throws, mid-stream aborts, or consumer breaks early', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const deleteMock = vi.fn().mockResolvedValue(undefined);
+    gemini.apiClient.caches.delete = deleteMock;
+
+    const nowSeconds = Date.now() / 1000;
+    const createdCache = createCacheMetadata({
+      cacheName: 'cachedContents/leakedCandidate',
+      expireTime: nowSeconds + 3600,
+      fingerprint: 'd'.repeat(16),
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: nowSeconds,
+    });
+    vi.spyOn(
+      GeminiContextCacheManager.prototype,
+      'handleContextCaching',
+    ).mockResolvedValue(createdCache);
+
+    const makeCacheRequest = (): LlmRequest => ({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig(),
+    });
+
+    // 1. Non-streaming generateContent throws 503.
+    gemini.apiClient.models.generateContent = vi
+      .fn()
+      .mockRejectedValue(new Error('503 Service Unavailable'));
+    await expect(async () => {
+      for await (const _ of gemini.generateContentAsync(
+        makeCacheRequest(),
+        false,
+      )) {
+        // unreachable
+      }
+    }).rejects.toThrow('503 Service Unavailable');
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteMock).toHaveBeenCalledWith({
+      name: 'cachedContents/leakedCandidate',
+    });
+
+    // 2. Mid-stream AbortError cleans up without passing the aborted signal.
+    deleteMock.mockClear();
+    const controller = new AbortController();
+    const abortErr = new DOMException('Aborted mid-stream', 'AbortError');
+    gemini.apiClient.models.generateContentStream = vi.fn().mockResolvedValue(
+      (async function* () {
+        yield {
+          candidates: [{content: {role: 'model', parts: [{text: 'Part 1'}]}}],
+        };
+        controller.abort(abortErr);
+        throw abortErr;
+      })(),
+    );
+    await expect(async () => {
+      for await (const _ of gemini.generateContentAsync(
+        makeCacheRequest(),
+        true,
+        controller.signal,
+      )) {
+        // consume partial chunk
+      }
+    }).rejects.toThrow('Aborted mid-stream');
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteMock).toHaveBeenCalledWith({
+      name: 'cachedContents/leakedCandidate',
+    });
+
+    // 3. Consumer breaks early during streaming before cacheMetadata is yielded.
+    deleteMock.mockClear();
+    gemini.apiClient.models.generateContentStream = vi.fn().mockResolvedValue([
+      {
+        candidates: [{content: {role: 'model', parts: [{text: 'Part 1'}]}}],
+      },
+      {
+        candidates: [{content: {role: 'model', parts: [{text: 'Part 2'}]}}],
+      },
+    ]);
+    for await (const _ of gemini.generateContentAsync(
+      makeCacheRequest(),
+      true,
+    )) {
+      break;
+    }
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteMock).toHaveBeenCalledWith({
+      name: 'cachedContents/leakedCandidate',
+    });
+
+    // 4. Empty stream with no yielded chunks cleans up newly created cache.
+    deleteMock.mockClear();
+    gemini.apiClient.models.generateContentStream = vi
+      .fn()
+      .mockResolvedValue([]);
+    const emptyStreamResponses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      makeCacheRequest(),
+      true,
+    )) {
+      emptyStreamResponses.push(response);
+    }
+    expect(emptyStreamResponses).toEqual([]);
+    expect(deleteMock).toHaveBeenCalledTimes(1);
+    expect(deleteMock).toHaveBeenCalledWith({
+      name: 'cachedContents/leakedCandidate',
+    });
+
+    // 5. Reused cache is not deleted when generateContent throws.
+    deleteMock.mockClear();
+    const reusedReq = makeCacheRequest();
+    reusedReq.cacheMetadata = createdCache;
+    gemini.apiClient.models.generateContent = vi
+      .fn()
+      .mockRejectedValue(new Error('503 Service Unavailable'));
+    await expect(async () => {
+      for await (const _ of gemini.generateContentAsync(reusedReq, false)) {
+        // unreachable
+      }
+    }).rejects.toThrow('503 Service Unavailable');
+    expect(deleteMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid explicit config.cachedContent even when cacheConfig is unset', async () => {
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    const generateContentMock = vi.fn();
+    gemini.apiClient.models.generateContent = generateContentMock;
+
+    await expect(async () => {
+      for await (const _ of gemini.generateContentAsync(
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {cachedContent: 'cachedContents/../models/evil'},
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        false,
+      )) {
+        // unreachable
+      }
+    }).rejects.toThrow(InputValidationError);
+    expect(generateContentMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'bare-cache-id-123',
+    'locations/us-central1/cachedContents/seed456',
+  ])(
+    'accepts shorthand config.cachedContent %s both without and with cacheConfig',
+    async (cachedContentName) => {
+      const gemini = new Gemini({
+        apiKey: 'test-key',
+        model: 'gemini-2.5-flash',
+      });
+      const generateContentMock = vi.fn().mockResolvedValue({
+        candidates: [{content: {role: 'model', parts: [{text: 'ok'}]}}],
+      });
+      gemini.apiClient.models.generateContent = generateContentMock;
+
+      // Without cacheConfig: shorthand cachedContent is preserved and sent.
+      const withoutConfigResponses: LlmResponse[] = [];
+      for await (const response of gemini.generateContentAsync(
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {cachedContent: cachedContentName},
+          liveConnectConfig: {},
+          toolsDict: {},
+        },
+        false,
+      )) {
+        withoutConfigResponses.push(response);
+      }
+
+      expect(withoutConfigResponses).toHaveLength(1);
+      expect(withoutConfigResponses[0].cacheMetadata).toBeUndefined();
+      expect(generateContentMock).toHaveBeenCalledTimes(1);
+      expect(
+        generateContentMock.mock.calls[0]?.[0]?.config?.cachedContent,
+      ).toBe(cachedContentName);
+
+      // With cacheConfig: shorthand cachedContent attaches as a seed cache.
+      generateContentMock.mockClear();
+      const withConfigResponses: LlmResponse[] = [];
+      for await (const response of gemini.generateContentAsync(
+        {
+          model: 'gemini-2.5-flash',
+          contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+          config: {
+            cachedContent: cachedContentName,
+            systemInstruction: 'Seed instruction',
+          },
+          liveConnectConfig: {},
+          toolsDict: {},
+          cacheConfig: createContextCacheConfig(),
+        },
+        false,
+      )) {
+        withConfigResponses.push(response);
+      }
+
+      expect(withConfigResponses).toHaveLength(1);
+      expect(withConfigResponses[0].cacheMetadata?.cacheName).toBe(
+        cachedContentName,
+      );
+      expect(withConfigResponses[0].cacheMetadata?.createdAt).toBeUndefined();
+      expect(generateContentMock).toHaveBeenCalledTimes(1);
+      expect(
+        generateContentMock.mock.calls[0]?.[0]?.config?.cachedContent,
+      ).toBe(cachedContentName);
+      expect(
+        generateContentMock.mock.calls[0]?.[0]?.config?.systemInstruction,
+      ).toBeUndefined();
+    },
+  );
+});
+
+describe('buildRequestLog', () => {
+  let savedLogger: Logger;
+
+  beforeEach(() => {
+    savedLogger = getLogger();
+  });
+
+  afterEach(() => {
+    setLogger(savedLogger);
+    setLogLevel(LogLevel.INFO);
+    vi.restoreAllMocks();
+  });
+
+  it('includes config with multiple tool types while excluding functionDeclarations and systemInstruction', () => {
+    const tool: Tool = {
+      functionDeclarations: [
+        {
+          name: 'testFunction',
+          description: 'A test function',
+          parameters: {type: Type.OBJECT, properties: {}},
+        },
+      ],
+      googleSearch: {},
+      codeExecution: {},
+    };
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.7,
+        maxOutputTokens: 500,
+        systemInstruction: 'You are a helpful assistant',
+        tools: [tool],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput).toContain('Config:');
+    expect(logOutput).toContain('"temperature":0.7');
+    expect(logOutput).toContain('"maxOutputTokens":500');
+    expect(logOutput).toContain('"googleSearch"');
+    expect(logOutput).toContain('"codeExecution"');
+
+    const configSection = logOutput.split('Config:')[1]?.split('Contents:')[0];
+    expect(configSection).toBeDefined();
+    expect(configSection).not.toContain('"functionDeclarations"');
+    expect(configSection).not.toContain('"systemInstruction"');
+
+    const functionsSection = logOutput.split('Functions:')[1];
+    expect(functionsSection).toContain('testFunction');
+  });
+
+  it('extracts functionDeclarations from a non-first tool entry', () => {
+    const tool1: Tool = {googleSearch: {}};
+    const tool2: Tool = {
+      functionDeclarations: [
+        {
+          name: 'myFunction',
+          description: 'A test function',
+          parametersJsonSchema: {type: 'object', properties: {}},
+        },
+      ],
+      codeExecution: {},
+    };
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.5,
+        systemInstruction: 'You are a helpful assistant',
+        tools: [tool1, tool2],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput.split('Functions:')[1]).toContain('myFunction');
+
+    const configSection = logOutput.split('Config:')[1]?.split('---')[0];
+    expect(configSection).toContain('"googleSearch"');
+    expect(configSection).toContain('"codeExecution"');
+    expect(configSection).not.toContain('"functionDeclarations"');
+  });
+
+  it('handles CallableTool, omitted config, omitted content parts, inlineData bytes, BigInt, and cycles safely', () => {
+    const callableTool: CallableTool = {
+      tool: async () => ({}),
+      callTool: async () => [],
+    };
+    const circular: Record<string, unknown> = {label: 'loop'};
+    circular['cycle'] = circular;
+
+    const requestWithMocks: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user'},
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                data: 'secret-inline-bytes',
+                mimeType: 'image/png',
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.2,
+        responseJsonSchema: {
+          count: BigInt(42),
+          circular,
+        },
+        tools: [
+          callableTool,
+          {
+            functionDeclarations: [
+              {
+                name: 'inspectItem',
+                description: 'Inspect an item.',
+                responseJsonSchema: {type: 'object'},
+              },
+            ],
+          },
+        ],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(requestWithMocks);
+    expect(logOutput).toContain('[CallableTool]');
+    expect(logOutput).toContain('"mimeType":"image/png"');
+    expect(logOutput).not.toContain('secret-inline-bytes');
+    expect(logOutput).toContain('"42"');
+    expect(logOutput).toContain('[Circular]');
+    expect(logOutput).toContain('inspectItem');
+
+    const noConfigLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+      config: undefined,
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+    expect(noConfigLog).toContain('Config:\n{}\n');
+
+    const toolsWithoutDeclsLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+      config: {temperature: 0.4, tools: [{googleSearch: {}}]},
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+    const toolsConfigSection = toolsWithoutDeclsLog
+      .split('Config:')[1]
+      ?.split('---')[0];
+    expect(toolsConfigSection).toContain('"temperature":0.4');
+    expect(toolsConfigSection).not.toContain('"tools"');
+  });
+
+  it('omits all httpOptions fields and abortSignal from the log', () => {
+    const controller = new AbortController();
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.7,
+        abortSignal: controller.signal,
+        httpOptions: {
+          headers: {Authorization: 'Bearer secret-token'},
+          extraBody: {secretKey: 'some-secret'},
+          baseUrl: 'https://signed.example.com/api?sig=url-secret',
+          apiVersion: 'v1beta',
+          timeout: 1234,
+          retryOptions: {attempts: 3},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput).toContain('"temperature":0.7');
+    expect(logOutput).not.toContain('httpOptions');
+    expect(logOutput).not.toContain('abortSignal');
+    expect(logOutput).not.toContain('secret-token');
+    expect(logOutput).not.toContain('some-secret');
+    expect(logOutput).not.toContain('signed.example.com');
+    expect(logOutput).not.toContain('url-secret');
+    expect(logOutput).not.toContain('1234');
+    expect(logOutput).not.toContain('apiVersion');
+    expect(logOutput).not.toContain('retryOptions');
+  });
+
+  it('returns <error building config log> when config access or JSON.stringify throws', () => {
+    const throwingConfig: Record<string, unknown> = {
+      httpOptions: {headers: {Authorization: 'Bearer never-leak'}},
+    };
+    Object.defineProperty(throwingConfig, 'temperature', {
+      enumerable: true,
+      get() {
+        throw new Error('getter failed');
+      },
+    });
+
+    const getterErrorLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: throwingConfig,
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+
+    expect(getterErrorLog).toContain('<error building config log>');
+    expect(getterErrorLog).not.toContain('never-leak');
+
+    const originalStringify = JSON.stringify;
+    let calls = 0;
+    vi.spyOn(JSON, 'stringify').mockImplementation((...args) => {
+      calls += 1;
+      if (calls === 2) {
+        throw new Error('stringify failed');
+      }
+      return originalStringify(...args);
+    });
+
+    const stringifyErrorLog = buildRequestLog({
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.7,
+        httpOptions: {headers: {Authorization: 'Bearer never-leak'}},
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    });
+
+    expect(stringifyErrorLog).toContain('<error building config log>');
+    expect(stringifyErrorLog).not.toContain('never-leak');
+  });
+
+  it('logs sanitized request via logger.debug in Gemini.generateContentAsync', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config: {
+        temperature: 0.1,
+        httpOptions: {
+          headers: {Authorization: 'Bearer sentinel-request-credential'},
+        },
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+
+    setLogLevel(LogLevel.DEBUG);
+    for await (const _ of gemini.generateContentAsync(request, false)) {
+      // consume response
+    }
+
+    expect(debugSpy).toHaveBeenCalledTimes(1);
+    const loggedMessage = String(debugSpy.mock.calls[0]?.[0] ?? '');
+    expect(loggedMessage).toContain('LLM Request:');
+    expect(loggedMessage).toContain('"temperature":0.1');
+    expect(loggedMessage).not.toContain('sentinel-request-credential');
+  });
+
+  it('handles malformed contents, parts, and functionDeclarations entries without throwing', () => {
+    const malformedContent: Record<string, unknown> = {role: 'user'};
+    Reflect.set(malformedContent, 'parts', 'not-an-array');
+
+    const throwingPartsContent: Record<string, unknown> = {role: 'user'};
+    Object.defineProperty(throwingPartsContent, 'parts', {
+      enumerable: true,
+      get() {
+        throw new Error('parts getter failed');
+      },
+    });
+
+    const throwingDecl: Record<string, unknown> = {name: 'brokenTool'};
+    Object.defineProperty(throwingDecl, 'parameters', {
+      enumerable: true,
+      get() {
+        throw new Error('parameters getter failed');
+      },
+    });
+
+    const contentsWithUndefined: unknown[] = [
+      undefined,
+      malformedContent,
+      throwingPartsContent,
+      {role: 'user', parts: [undefined, {text: 'ok'}]},
+    ];
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [],
+      config: {
+        tools: [{functionDeclarations: []}],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    Reflect.set(request, 'contents', contentsWithUndefined);
+    Reflect.set(request.config?.tools?.[0] ?? {}, 'functionDeclarations', [
+      undefined,
+      throwingDecl,
+    ]);
+
+    const logOutput = buildRequestLog(request);
+
+    expect(logOutput).toContain('LLM Request:');
+    expect(logOutput).toContain('<error building content log>');
+    expect(logOutput).toContain('<error building function declaration log>');
+    expect(logOutput).toContain('"text":"ok"');
+
+    const throwingConfigRequest: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hi'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    Object.defineProperty(throwingConfigRequest, 'config', {
+      enumerable: true,
+      get() {
+        throw new Error('config getter failed');
+      },
+    });
+
+    expect(buildRequestLog(throwingConfigRequest)).toContain(
+      '<error building config log>',
+    );
+  });
+
+  it('does not fail Gemini.generateContentAsync when debug logging throws', async () => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {
+      throw new Error('debug logger unavailable');
+    });
+    const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+
+    const responses: LlmResponse[] = [];
+    setLogLevel(LogLevel.DEBUG);
+    for await (const response of gemini.generateContentAsync(
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        liveConnectConfig: {},
+        toolsDict: {},
+      },
+      false,
+    )) {
+      responses.push(response);
+    }
+
+    expect(debugSpy).toHaveBeenCalledTimes(2);
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.stringContaining('LLM Request:'),
+    );
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'Failed to build request log: debug logger unavailable',
+      ),
+    );
+    expect(responses).toHaveLength(1);
+    expect(responses[0]?.content?.parts?.[0]?.text).toBe('ok');
+  });
+
+  const inlineSystemData = {
+    data: 'secret-system-inline-bytes',
+    mimeType: 'image/png',
+    displayName: 'system-diagram.png',
+  };
+
+  it.each<{label: string; systemInstruction: ContentUnion}>([
+    {
+      label: 'Content',
+      systemInstruction: {
+        role: 'system',
+        parts: [{text: 'Follow diagram.'}, {inlineData: inlineSystemData}],
+      },
+    },
+    {label: 'single Part', systemInstruction: {inlineData: inlineSystemData}},
+    {
+      label: 'PartUnion array',
+      systemInstruction: ['Follow diagram.', {inlineData: inlineSystemData}],
+    },
+  ])(
+    'redacts inlineData.data in buildSystemInstructionLog for $label systemInstruction',
+    ({systemInstruction}) => {
+      const logOutput = buildRequestLog({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {systemInstruction},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+
+      const sysSection = logOutput
+        .split('System Instruction:')[1]
+        ?.split('---')[0];
+      expect(sysSection).toContain('"mimeType":"image/png"');
+      expect(sysSection).toContain('"displayName":"system-diagram.png"');
+      expect(sysSection).not.toContain('secret-system-inline-bytes');
+      expect(inlineSystemData.data).toBe('secret-system-inline-bytes');
+    },
+  );
+
+  it.each<{label: string; systemInstruction: ContentUnion}>([
+    {
+      label: 'Content.parts',
+      systemInstruction: Object.defineProperty<Content>(
+        {role: 'system'},
+        'parts',
+        {
+          enumerable: true,
+          get() {
+            throw new Error('parts getter failed');
+          },
+        },
+      ),
+    },
+    {
+      label: 'Part.inlineData',
+      systemInstruction: [
+        Object.defineProperty<Part>({}, 'inlineData', {
+          enumerable: true,
+          get() {
+            throw new Error('inlineData getter failed');
+          },
+        }),
+      ],
+    },
+  ])(
+    'returns <error building system instruction log> when $label getter throws',
+    ({systemInstruction}) => {
+      const logOutput = buildRequestLog({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {systemInstruction},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+      expect(logOutput).toContain('<error building system instruction log>');
+    },
+  );
+
+  function createMockGeminiWithSchemaProbe() {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+    });
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+    const schemaGetterSpy = vi.fn(() => ({type: 'object'}));
+    const config: NonNullable<LlmRequest['config']> = {};
+    Object.defineProperty(config, 'responseJsonSchema', {
+      enumerable: true,
+      get: schemaGetterSpy,
+    });
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config,
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    return {gemini, request, schemaGetterSpy};
+  }
+
+  const customLoggerWithoutIsLevelEnabled: Logger = {
+    setLogLevel: () => {},
+    log: () => {},
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  };
+
+  it.each([
+    {
+      label: 'LogLevel.INFO',
+      configure: () => setLogLevel(LogLevel.INFO),
+      expectedCalls: 0,
+    },
+    {
+      label: 'setLogger(null)',
+      configure: () => setLogger(null),
+      expectedCalls: 0,
+    },
+    {
+      label: 'custom logger without isLevelEnabled',
+      configure: () => setLogger(customLoggerWithoutIsLevelEnabled),
+      expectedCalls: 1,
+    },
+  ])(
+    'gates buildRequestLog and logger.debug ($label)',
+    async ({configure, expectedCalls}) => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const {gemini, request, schemaGetterSpy} =
+        createMockGeminiWithSchemaProbe();
+
+      configure();
+      for await (const _ of gemini.generateContentAsync(request, false)) {
+        // consume response
+      }
+
+      expect(debugSpy).toHaveBeenCalledTimes(expectedCalls);
+      expect(schemaGetterSpy).toHaveBeenCalledTimes(expectedCalls);
+    },
+  );
+});
+
+describe('sanitizeForJson', () => {
+  const paddedBuffer = new Uint8Array([0, 1, 2, 3]).buffer;
+
+  it.each<{
+    name: string;
+    input: () => unknown;
+    options?: SanitizeForJsonOptions;
+    expected: unknown;
+  }>([
+    {
+      name: 'masks binary views as [Binary] in log mode',
+      input: () => new Int16Array(paddedBuffer, 2, 1),
+      expected: '[Binary]',
+    },
+    {
+      name: 'base64-encodes sliced ArrayBufferView honoring byteOffset in functionResponse mode',
+      input: () => new Int16Array(paddedBuffer, 2, 1),
+      options: {mode: 'functionResponse'},
+      expected: 'AgM=',
+    },
+    {
+      name: 'falls back to error name for empty-message Error in log mode',
+      input: () => new Error(''),
+      expected: 'Error',
+    },
+    {
+      name: 'formats Error via formatError in functionResponse mode',
+      input: () => new Error(''),
+      options: {mode: 'functionResponse'},
+      expected: 'Unknown error',
+    },
+    {
+      name: 'formats AbortSignal and CallableTool placeholders in log mode',
+      input: () => ({
+        signal: new AbortController().signal,
+        tool: {tool: async () => ({}), callTool: async () => []},
+      }),
+      expected: {signal: '[AbortSignal]', tool: '[CallableTool]'},
+    },
+    {
+      name: 'serializes Map as entry tuples in log mode',
+      input: () => new Map([['a', 1]]),
+      expected: [['a', 1]],
+    },
+    {
+      name: 'ignores toJSON in log mode',
+      input: () =>
+        new (class {
+          raw = 'kept';
+          toJSON() {
+            return {ignored: true};
+          }
+        })(),
+      expected: {raw: 'kept'},
+    },
+    {
+      name: 'maps undefined toJSON return value to null in functionResponse mode',
+      input: () => ({toJSON: () => undefined}),
+      options: {mode: 'functionResponse'},
+      expected: null,
+    },
+    {
+      name: 'falls through when toJSON returns this in functionResponse mode',
+      input: () =>
+        new (class {
+          kept = 'value';
+          toJSON() {
+            return this;
+          }
+        })(),
+      options: {mode: 'functionResponse'},
+      expected: {kept: 'value'},
+    },
+  ])('$name', ({input, options, expected}) => {
+    expect(sanitizeForJson(input(), options)).toEqual(expected);
+  });
+
+  it('replaces throwing getters by default, rethrows when configured, and propagates throwing toJSON in functionResponse mode', () => {
+    const throwingObj: Record<string, unknown> = {ok: 1};
+    Object.defineProperty(throwingObj, 'bad', {
+      enumerable: true,
+      get() {
+        throw new Error('getter boom');
+      },
+    });
+    const throwingToJson = Object.defineProperty({}, 'toJSON', {
+      get() {
+        throw new Error('toJSON boom');
+      },
+    });
+
+    expect(sanitizeForJson(throwingObj)).toEqual({ok: 1, bad: '[Unreadable]'});
+    expect(() =>
+      sanitizeForJson(throwingObj, {rethrowGetterErrors: true}),
+    ).toThrow('getter boom');
+    expect(sanitizeForJson(throwingToJson)).toEqual({});
+    expect(() =>
+      sanitizeForJson(throwingToJson, {mode: 'functionResponse'}),
+    ).toThrow('toJSON boom');
   });
 });

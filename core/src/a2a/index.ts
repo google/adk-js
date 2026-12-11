@@ -9,6 +9,7 @@
  * Also re-exported from `@google/adk`.
  */
 
+export {toA2aUserBuilder} from '../auth/server_auth.js';
 export {AGENT_CARD_PATH, RemoteA2AAgent} from './a2a_remote_agent.js';
 export type {
   A2AStreamEventData,
@@ -20,6 +21,7 @@ export {
   AgentCardBuilder,
   AgentCardResolutionError,
   getA2AAgentCard,
+  isAgentCardBuilder,
   isAgentCardResolutionError,
 } from './agent_card.js';
 export type {
@@ -44,3 +46,9 @@ export {
 export type {A2aUserBuilder, ToA2aOptions} from './agent_to_a2a.js';
 export {bearerTokenUserBuilder} from './auth.js';
 export type {ExecutorContext} from './executor_context.js';
+export {
+  toA2APart,
+  toGenAIPart,
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+} from './part_converter_utils.js';

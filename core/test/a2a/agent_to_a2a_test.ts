@@ -4,11 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {AgentCard, SecurityScheme} from '@a2a-js/sdk';
+import {AgentCard, SecurityScheme, type Task} from '@a2a-js/sdk';
 import {
   DefaultRequestHandler,
   InMemoryTaskStore,
   PushNotificationStore,
+  ServerCallContext,
   TaskStore,
 } from '@a2a-js/sdk/server';
 import {
@@ -29,6 +30,7 @@ import {BaseAgent} from '../../src/agents/base_agent.js';
 import {InvocationContext} from '../../src/agents/invocation_context.js';
 import {InMemoryArtifactService} from '../../src/artifacts/in_memory_artifact_service.js';
 import {InMemoryCredentialService} from '../../src/auth/credential_service/in_memory_credential_service.js';
+import {toA2aUserBuilder} from '../../src/auth/server_auth.js';
 import {Event} from '../../src/events/event.js';
 import {InMemoryMemoryService} from '../../src/memory/in_memory_memory_service.js';
 import {Runner} from '../../src/runner/runner.js';
@@ -79,14 +81,18 @@ vi.mock('@a2a-js/sdk/server/express', () => ({
   UserBuilder: {noAuthentication: 'noAuthentication'},
 }));
 
-vi.mock('@a2a-js/sdk/server', () => ({
-  DefaultRequestHandler: vi.fn().mockImplementation(function () {
-    return {};
-  }),
-  InMemoryTaskStore: vi.fn().mockImplementation(function () {
-    return {};
-  }),
-}));
+vi.mock('@a2a-js/sdk/server', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@a2a-js/sdk/server')>();
+  return {
+    ...actual,
+    DefaultRequestHandler: vi.fn().mockImplementation(function () {
+      return {};
+    }),
+    InMemoryTaskStore: vi.fn().mockImplementation(function () {
+      return {};
+    }),
+  };
+});
 
 vi.mock('../../src/a2a/agent_executor.js', () => ({
   A2AAgentExecutor: vi.fn().mockImplementation(function () {
@@ -98,6 +104,12 @@ vi.mock('../../src/a2a/agent_card.js', () => ({
   getA2AAgentCard: vi.fn().mockResolvedValue({name: 'mocked_card'}),
   resolveAgentCard: vi.fn().mockResolvedValue({name: 'resolved_card'}),
 }));
+
+// toA2a forwards these to getA2AAgentCard even when neither was configured.
+const NO_CARD_SECURITY = {
+  securitySchemes: undefined,
+  defaultSkillSecurity: undefined,
+};
 
 describe('toA2a', () => {
   let agent: TestAgent;
@@ -120,10 +132,14 @@ describe('toA2a', () => {
     expect(expressMock.json).toHaveBeenCalledWith({limit: '50mb'});
     expect(app.use).toHaveBeenCalledWith('json_middleware');
 
-    expect(getA2AAgentCard).toHaveBeenCalledWith(agent, [
-      {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-      {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
-    ]);
+    expect(getA2AAgentCard).toHaveBeenCalledWith(
+      agent,
+      [
+        {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
+        {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+      ],
+      NO_CARD_SECURITY,
+    );
 
     expect(A2AAgentExecutor).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -176,10 +192,14 @@ describe('toA2a', () => {
     });
 
     expect(express).not.toHaveBeenCalled();
-    expect(getA2AAgentCard).toHaveBeenCalledWith(agent, [
-      {url: 'https://custom-host:9000api/v1/jsonrpc', transport: 'JSONRPC'},
-      {url: 'https://custom-host:9000api/v1/rest', transport: 'HTTP+JSON'},
-    ]);
+    expect(getA2AAgentCard).toHaveBeenCalledWith(
+      agent,
+      [
+        {url: 'https://custom-host:9000api/v1/jsonrpc', transport: 'JSONRPC'},
+        {url: 'https://custom-host:9000api/v1/rest', transport: 'HTTP+JSON'},
+      ],
+      NO_CARD_SECURITY,
+    );
 
     expect(A2AAgentExecutor).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -202,6 +222,43 @@ describe('toA2a', () => {
       'jsonRpcHandler',
     );
   });
+
+  it.each([
+    {
+      label: 'https protocol with default host and port',
+      options: {protocol: 'https'},
+      expectedBase: 'https://localhost:8000',
+    },
+    {
+      label: 'custom ws protocol with default host and port',
+      options: {protocol: 'ws'},
+      expectedBase: 'ws://localhost:8000',
+    },
+    {
+      label: 'custom host, port, and https protocol',
+      options: {host: 'example.com', port: 9000, protocol: 'https'},
+      expectedBase: 'https://example.com:9000',
+    },
+    {
+      label: 'custom api host, port 443, and https protocol',
+      options: {host: 'api.example.com', port: 443, protocol: 'https'},
+      expectedBase: 'https://api.example.com:443',
+    },
+  ])(
+    'uses $label in the generated RPC URLs',
+    async ({options, expectedBase}) => {
+      await toA2a(agent, {...options, allowUnauthenticated: true});
+
+      expect(getA2AAgentCard).toHaveBeenCalledWith(
+        agent,
+        [
+          {url: `${expectedBase}/jsonrpc`, transport: 'JSONRPC'},
+          {url: `${expectedBase}/rest`, transport: 'HTTP+JSON'},
+        ],
+        NO_CARD_SECURITY,
+      );
+    },
+  );
 
   it('should resolve agentCard when provided as string', async () => {
     await toA2a(agent, {
@@ -305,12 +362,21 @@ describe('toA2a', () => {
   });
 
   describe('agent validation and workflow support', () => {
-    it.each([undefined, null])(
-      'throws when agent is %s',
-      async (invalidAgent: unknown) => {
+    it.each([
+      {invalidAgent: undefined, typeName: 'undefined'},
+      {invalidAgent: null, typeName: 'null'},
+    ])(
+      'throws TypeError when agent is $typeName',
+      async ({invalidAgent, typeName}) => {
         await expect(
-          toA2a(invalidAgent as BaseAgent, {allowUnauthenticated: true}),
-        ).rejects.toThrow('Agent cannot be null or undefined.');
+          toA2a(invalidAgent as unknown as BaseAgent, {
+            allowUnauthenticated: true,
+          }),
+        ).rejects.toThrow(
+          new TypeError(
+            `toA2a requires a BaseAgent or Workflow, got ${typeName}.`,
+          ),
+        );
       },
     );
 
@@ -341,10 +407,14 @@ describe('toA2a', () => {
       const app = await toA2a(workflow, {allowUnauthenticated: true});
 
       expect(app).toBe(mockApp);
-      expect(getA2AAgentCard).toHaveBeenCalledWith(workflow, [
-        {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-        {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
-      ]);
+      expect(getA2AAgentCard).toHaveBeenCalledWith(
+        workflow,
+        [
+          {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
+          {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+        ],
+        NO_CARD_SECURITY,
+      );
     });
   });
 
@@ -360,16 +430,20 @@ describe('toA2a', () => {
           allowUnauthenticated: true,
         });
 
-        expect(getA2AAgentCard).toHaveBeenCalledWith(agent, [
-          {
-            url: 'http://localhost:8000/analysis-agent/jsonrpc',
-            transport: 'JSONRPC',
-          },
-          {
-            url: 'http://localhost:8000/analysis-agent/rest',
-            transport: 'HTTP+JSON',
-          },
-        ]);
+        expect(getA2AAgentCard).toHaveBeenCalledWith(
+          agent,
+          [
+            {
+              url: 'http://localhost:8000/analysis-agent/jsonrpc',
+              transport: 'JSONRPC',
+            },
+            {
+              url: 'http://localhost:8000/analysis-agent/rest',
+              transport: 'HTTP+JSON',
+            },
+          ],
+          NO_CARD_SECURITY,
+        );
         expect(customApp.use).toHaveBeenCalledWith(
           '/analysis-agent/.well-known/agent-card.json',
           'agentCardHandler',
@@ -398,10 +472,14 @@ describe('toA2a', () => {
           allowUnauthenticated: true,
         });
 
-        expect(getA2AAgentCard).toHaveBeenCalledWith(agent, [
-          {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
-          {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
-        ]);
+        expect(getA2AAgentCard).toHaveBeenCalledWith(
+          agent,
+          [
+            {url: 'http://localhost:8000/jsonrpc', transport: 'JSONRPC'},
+            {url: 'http://localhost:8000/rest', transport: 'HTTP+JSON'},
+          ],
+          NO_CARD_SECURITY,
+        );
         expect(customApp.use).toHaveBeenCalledWith(
           '/.well-known/agent-card.json',
           'agentCardHandler',
@@ -418,13 +496,20 @@ describe('toA2a', () => {
         allowUnauthenticated: true,
       });
 
-      expect(getA2AAgentCard).toHaveBeenCalledWith(agent, [
-        {
-          url: 'http://localhost:8000/team/agent/jsonrpc',
-          transport: 'JSONRPC',
-        },
-        {url: 'http://localhost:8000/team/agent/rest', transport: 'HTTP+JSON'},
-      ]);
+      expect(getA2AAgentCard).toHaveBeenCalledWith(
+        agent,
+        [
+          {
+            url: 'http://localhost:8000/team/agent/jsonrpc',
+            transport: 'JSONRPC',
+          },
+          {
+            url: 'http://localhost:8000/team/agent/rest',
+            transport: 'HTTP+JSON',
+          },
+        ],
+        NO_CARD_SECURITY,
+      );
       expect(customApp.use).toHaveBeenCalledWith(
         '/team/agent/.well-known/agent-card.json',
         'agentCardHandler',
@@ -465,15 +550,17 @@ describe('toA2a', () => {
     ])('builds RPC URLs for $label', async ({options, expectedBase}) => {
       await toA2a(agent, {...options, allowUnauthenticated: true});
 
-      expect(getA2AAgentCard).toHaveBeenCalledWith(agent, [
-        {url: `${expectedBase}/jsonrpc`, transport: 'JSONRPC'},
-        {url: `${expectedBase}/rest`, transport: 'HTTP+JSON'},
-      ]);
+      expect(getA2AAgentCard).toHaveBeenCalledWith(
+        agent,
+        [
+          {url: `${expectedBase}/jsonrpc`, transport: 'JSONRPC'},
+          {url: `${expectedBase}/rest`, transport: 'HTTP+JSON'},
+        ],
+        NO_CARD_SECURITY,
+      );
     });
 
-    it('populates default InMemory services and falls back to adk_agent when agent name is empty', async () => {
-      Object.assign(agent, {name: ''});
-
+    it('populates default InMemory services and uses the agent name as appName', async () => {
       await toA2a(agent, {allowUnauthenticated: true});
 
       const executorConfig = vi.mocked(A2AAgentExecutor).mock.calls[0]?.[0];
@@ -484,7 +571,7 @@ describe('toA2a', () => {
         artifactService?: unknown;
         credentialService?: unknown;
       };
-      expect(runnerConfig?.appName).toBe('adk_agent');
+      expect(runnerConfig?.appName).toBe('test-agent');
       expect(runnerConfig?.sessionService).toBeInstanceOf(
         InMemorySessionService,
       );
@@ -588,6 +675,43 @@ describe('toA2a', () => {
       }
     });
 
+    it('names basePath in the warning when agentCard and basePath are provided', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        await toA2a(agent, {
+          basePath: '/v1',
+          agentCard: {name: 'provided_card'} as unknown as AgentCard,
+          allowUnauthenticated: true,
+        });
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'Both agentCard and basePath were provided; routes are mounted under "/v1"',
+          ),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('does not warn about the mount path when an empty rpcPath overrides basePath', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        await toA2a(agent, {
+          rpcPath: '/',
+          basePath: '/v1',
+          agentCard: {name: 'provided_card'} as unknown as AgentCard,
+          allowUnauthenticated: true,
+        });
+
+        expect(warnSpy).not.toHaveBeenCalledWith(
+          expect.stringContaining('Both agentCard and'),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
     it.each([
       {
         label: 'securitySchemes',
@@ -646,6 +770,577 @@ describe('toA2a', () => {
 
       await expect(toA2a(agent, {allowUnauthenticated: true})).rejects.toThrow(
         'Build failed',
+      );
+    });
+
+    it('propagates errors when resolveAgentCard fails for an invalid agentCard', async () => {
+      vi.mocked(resolveAgentCard).mockRejectedValueOnce(
+        new Error('Failed to load agent card'),
+      );
+
+      await expect(
+        toA2a(agent, {
+          agentCard: '/invalid/agent-card.json',
+          allowUnauthenticated: true,
+        }),
+      ).rejects.toThrow('Failed to load agent card');
+      expect(getA2AAgentCard).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('default task store ownership isolation', () => {
+    function createFakeTask(
+      id: string,
+      state: 'submitted' | 'working' = 'submitted',
+    ): Task {
+      return {
+        kind: 'task',
+        id,
+        contextId: `ctx-${id}`,
+        status: {state},
+      };
+    }
+
+    async function buildWrappedDefaultTaskStore(): Promise<{
+      taskStore: TaskStore;
+      backingMap: Map<string, Task>;
+    }> {
+      const backingMap = new Map<string, Task>();
+      vi.mocked(InMemoryTaskStore).mockImplementationOnce(function () {
+        return {
+          save: async (task: Task) => {
+            backingMap.set(task.id, task);
+          },
+          load: async (taskId: string) => backingMap.get(taskId),
+        } as unknown as InMemoryTaskStore;
+      });
+
+      await toA2a(agent, {
+        authentication: toA2aUserBuilder(() => ({
+          authenticated: true,
+          kind: 'user',
+          userId: 'alice',
+        })),
+      });
+
+      const taskStore = vi.mocked(DefaultRequestHandler).mock.calls[0]?.[1];
+      if (!taskStore) {
+        throw new Error(
+          'Expected DefaultRequestHandler to receive a TaskStore.',
+        );
+      }
+      return {taskStore, backingMap};
+    }
+
+    it('isolates task reads and rejects cross-user overwrites for authenticated users', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const aliceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'alice',
+      }))({} as express.Request);
+      const bobUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'bob',
+      }))({} as express.Request);
+      const aliceCtx = new ServerCallContext(undefined, aliceUser);
+      const bobCtx = new ServerCallContext(undefined, bobUser);
+
+      const initialTask = createFakeTask('task-1', 'submitted');
+      await taskStore.save(initialTask, aliceCtx);
+
+      await expect(taskStore.load('task-1', aliceCtx)).resolves.toEqual(
+        initialTask,
+      );
+      await expect(taskStore.load('task-1', bobCtx)).resolves.toBeUndefined();
+
+      const bobOverwrite = createFakeTask('task-1', 'working');
+      await expect(taskStore.save(bobOverwrite, bobCtx)).rejects.toThrow(
+        /different user/i,
+      );
+      await expect(taskStore.load('task-1', aliceCtx)).resolves.toEqual(
+        initialTask,
+      );
+
+      const aliceUpdate = createFakeTask('task-1', 'working');
+      await taskStore.save(aliceUpdate, aliceCtx);
+      await expect(taskStore.load('task-1', aliceCtx)).resolves.toEqual(
+        aliceUpdate,
+      );
+    });
+
+    it('bypasses ownership checks for service callers without changing recorded ownership', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const aliceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'alice',
+      }))({} as express.Request);
+      const bobUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'bob',
+      }))({} as express.Request);
+      const serviceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'service',
+        userId: 'gateway-service',
+      }))({} as express.Request);
+      const aliceCtx = new ServerCallContext(undefined, aliceUser);
+      const bobCtx = new ServerCallContext(undefined, bobUser);
+      const serviceCtx = new ServerCallContext(undefined, serviceUser);
+
+      const initialTask = createFakeTask('task-service', 'submitted');
+      await taskStore.save(initialTask, aliceCtx);
+
+      await expect(taskStore.load('task-service', serviceCtx)).resolves.toEqual(
+        initialTask,
+      );
+      const serviceUpdated = createFakeTask('task-service', 'working');
+      await taskStore.save(serviceUpdated, serviceCtx);
+
+      await expect(taskStore.load('task-service', aliceCtx)).resolves.toEqual(
+        serviceUpdated,
+      );
+      await expect(
+        taskStore.load('task-service', bobCtx),
+      ).resolves.toBeUndefined();
+    });
+
+    it('allows unauthenticated and missing contexts to access unauthenticated-created tasks', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const unauthCtx = new ServerCallContext(undefined, {
+        isAuthenticated: false,
+        userName: '',
+      });
+      const task = createFakeTask('task-unauth', 'submitted');
+
+      await taskStore.save(task, unauthCtx);
+
+      await expect(taskStore.load('task-unauth', unauthCtx)).resolves.toEqual(
+        task,
+      );
+      await expect(taskStore.load('task-unauth', undefined)).resolves.toEqual(
+        task,
+      );
+    });
+
+    it('enforces ownership for custom authenticated UserBuilders without a caller-kind marker', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const customAliceCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'custom-alice',
+      });
+      const customBobCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'custom-bob',
+      });
+      const task = createFakeTask('task-custom', 'submitted');
+
+      await taskStore.save(task, customAliceCtx);
+
+      await expect(
+        taskStore.load('task-custom', customAliceCtx),
+      ).resolves.toEqual(task);
+      await expect(
+        taskStore.load('task-custom', customBobCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.save(createFakeTask('task-custom', 'working'), customBobCtx),
+      ).rejects.toThrow(/different user/i);
+    });
+
+    it('denies unauthenticated callers access to tasks owned by users or services', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const aliceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'alice',
+      }))({} as express.Request);
+      const serviceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'service',
+        userId: 'gateway-service',
+      }))({} as express.Request);
+      const aliceCtx = new ServerCallContext(undefined, aliceUser);
+      const serviceCtx = new ServerCallContext(undefined, serviceUser);
+      const unauthCtx = new ServerCallContext(undefined, {
+        isAuthenticated: false,
+        userName: '',
+      });
+
+      await taskStore.save(createFakeTask('task-alice', 'submitted'), aliceCtx);
+      await taskStore.save(createFakeTask('task-svc', 'submitted'), serviceCtx);
+
+      await expect(
+        taskStore.load('task-alice', unauthCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.load('task-alice', undefined),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.save(createFakeTask('task-alice', 'working'), unauthCtx),
+      ).rejects.toThrow(/unauthenticated/i);
+
+      await expect(
+        taskStore.load('task-svc', unauthCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.save(createFakeTask('task-svc', 'working'), unauthCtx),
+      ).rejects.toThrow(/unauthenticated/i);
+    });
+
+    it('prevents end-users from loading or claiming service-owned or unauthenticated tasks', async () => {
+      const {taskStore} = await buildWrappedDefaultTaskStore();
+      const aliceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'user',
+        userId: 'alice',
+      }))({} as express.Request);
+      const serviceUser = await toA2aUserBuilder(() => ({
+        authenticated: true,
+        kind: 'service',
+        userId: 'gateway-service',
+      }))({} as express.Request);
+      const aliceCtx = new ServerCallContext(undefined, aliceUser);
+      const serviceCtx = new ServerCallContext(undefined, serviceUser);
+      const unauthCtx = new ServerCallContext(undefined, {
+        isAuthenticated: false,
+        userName: '',
+      });
+
+      const svcTask = createFakeTask('task-svc-owned', 'submitted');
+      const unauthTask = createFakeTask('task-unauth-owned', 'submitted');
+      await taskStore.save(svcTask, serviceCtx);
+      await taskStore.save(unauthTask, unauthCtx);
+
+      await expect(
+        taskStore.load('task-svc-owned', aliceCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.save(createFakeTask('task-svc-owned', 'working'), aliceCtx),
+      ).rejects.toThrow(/different user/i);
+      await expect(
+        taskStore.load('task-svc-owned', serviceCtx),
+      ).resolves.toEqual(svcTask);
+
+      await expect(
+        taskStore.load('task-unauth-owned', aliceCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.save(
+          createFakeTask('task-unauth-owned', 'working'),
+          aliceCtx,
+        ),
+      ).rejects.toThrow(/different user/i);
+      await expect(
+        taskStore.load('task-unauth-owned', unauthCtx),
+      ).resolves.toEqual(unauthTask);
+    });
+
+    it.each([
+      {label: 'undefined userName', userName: undefined as unknown as string},
+      {label: 'empty userName', userName: ''},
+      {label: 'whitespace-only userName', userName: '   '},
+    ])(
+      'fails closed for authenticated custom UserBuilder with $label',
+      async ({userName}) => {
+        const {taskStore} = await buildWrappedDefaultTaskStore();
+        const aliceCtx = new ServerCallContext(undefined, {
+          isAuthenticated: true,
+          userName: 'alice',
+        });
+        const badUserCtx = new ServerCallContext(undefined, {
+          isAuthenticated: true,
+          userName,
+        });
+        const unauthTask = createFakeTask('task-unowned', 'submitted');
+        await taskStore.save(unauthTask, undefined);
+        await taskStore.save(
+          createFakeTask('task-owned', 'submitted'),
+          aliceCtx,
+        );
+
+        await expect(
+          taskStore.load('task-owned', badUserCtx),
+        ).resolves.toBeUndefined();
+        await expect(
+          taskStore.load('task-unowned', badUserCtx),
+        ).resolves.toBeUndefined();
+        await expect(
+          taskStore.save(createFakeTask('task-new', 'submitted'), badUserCtx),
+        ).rejects.toThrow(/valid authenticated userName/i);
+      },
+    );
+
+    it('rejects concurrent first-save races across users and rolls back failed first saves', async () => {
+      const backingMap = new Map<string, Task>();
+      let releaseFirstSave: () => void = () => {};
+      const firstSaveGate = new Promise<void>((resolve) => {
+        releaseFirstSave = resolve;
+      });
+      const delegateSave = vi
+        .fn(async (task: Task) => {
+          backingMap.set(task.id, task);
+        })
+        .mockImplementationOnce(async (task: Task) => {
+          await firstSaveGate;
+          backingMap.set(task.id, task);
+        })
+        .mockRejectedValueOnce(new Error('transient store failure'));
+
+      vi.mocked(InMemoryTaskStore).mockImplementationOnce(function () {
+        return {
+          save: delegateSave,
+          load: async (taskId: string) => backingMap.get(taskId),
+        } as unknown as InMemoryTaskStore;
+      });
+
+      await toA2a(agent, {allowUnauthenticated: true});
+      const taskStore = vi.mocked(DefaultRequestHandler).mock.calls[0]?.[1];
+      if (!taskStore) {
+        throw new Error(
+          'Expected DefaultRequestHandler to receive a TaskStore.',
+        );
+      }
+
+      const aliceCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'alice',
+      });
+      const bobCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'bob',
+      });
+
+      const firstSavePromise = taskStore.save(
+        createFakeTask('task-race', 'submitted'),
+        aliceCtx,
+      );
+      await expect(
+        taskStore.save(createFakeTask('task-race', 'working'), bobCtx),
+      ).rejects.toThrow(/different user/i);
+      expect(delegateSave).toHaveBeenCalledTimes(1);
+
+      releaseFirstSave();
+      await firstSavePromise;
+      await expect(
+        taskStore.load('task-race', bobCtx),
+      ).resolves.toBeUndefined();
+
+      // Failed first save releases the claim so another caller can save later.
+      await expect(
+        taskStore.save(createFakeTask('task-fail', 'submitted'), aliceCtx),
+      ).rejects.toThrow('transient store failure');
+      const bobTask = createFakeTask('task-fail', 'submitted');
+      await taskStore.save(bobTask, bobCtx);
+      await expect(taskStore.load('task-fail', bobCtx)).resolves.toEqual(
+        bobTask,
+      );
+    });
+
+    it('trims authenticated userName and preserves ownership if a concurrent same-user save succeeds before the first fails', async () => {
+      const backingMap = new Map<string, Task>();
+      let rejectFirstSave: (err: Error) => void = () => {};
+      const firstSaveGate = new Promise<void>((_resolve, reject) => {
+        rejectFirstSave = reject;
+      });
+      const delegateSave = vi
+        .fn(async (task: Task) => {
+          backingMap.set(task.id, task);
+        })
+        .mockImplementationOnce(async () => {
+          await firstSaveGate;
+        });
+
+      vi.mocked(InMemoryTaskStore).mockImplementationOnce(function () {
+        return {
+          save: delegateSave,
+          load: async (taskId: string) => backingMap.get(taskId),
+        } as unknown as InMemoryTaskStore;
+      });
+
+      await toA2a(agent, {allowUnauthenticated: true});
+      const taskStore = vi.mocked(DefaultRequestHandler).mock.calls[0]?.[1];
+      if (!taskStore) {
+        throw new Error(
+          'Expected DefaultRequestHandler to receive a TaskStore.',
+        );
+      }
+
+      const paddedAliceCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: '  alice  ',
+      });
+      const trimmedAliceCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'alice',
+      });
+      const bobCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'bob',
+      });
+
+      const firstSave = taskStore.save(
+        createFakeTask('task-concurrent-same', 'submitted'),
+        paddedAliceCtx,
+      );
+      const secondTask = createFakeTask('task-concurrent-same', 'working');
+      await taskStore.save(secondTask, trimmedAliceCtx);
+
+      rejectFirstSave(new Error('first save failed late'));
+      await expect(firstSave).rejects.toThrow('first save failed late');
+
+      await expect(
+        taskStore.load('task-concurrent-same', trimmedAliceCtx),
+      ).resolves.toEqual(secondTask);
+      await expect(
+        taskStore.load('task-concurrent-same', bobCtx),
+      ).resolves.toBeUndefined();
+    });
+
+    it('preserves ownership when the first concurrent same-owner save fails before the second succeeds', async () => {
+      const backingMap = new Map<string, Task>();
+      let rejectFirstSave: (err: Error) => void = () => {};
+      let resolveSecondSave: () => void = () => {};
+      const firstSaveGate = new Promise<void>((_resolve, reject) => {
+        rejectFirstSave = reject;
+      });
+      const secondSaveGate = new Promise<void>((resolve) => {
+        resolveSecondSave = resolve;
+      });
+      const delegateSave = vi
+        .fn(async (task: Task) => {
+          backingMap.set(task.id, task);
+        })
+        .mockImplementationOnce(async () => {
+          await firstSaveGate;
+        })
+        .mockImplementationOnce(async (task: Task) => {
+          await secondSaveGate;
+          backingMap.set(task.id, task);
+        });
+
+      vi.mocked(InMemoryTaskStore).mockImplementationOnce(function () {
+        return {
+          save: delegateSave,
+          load: async (taskId: string) => backingMap.get(taskId),
+        } as unknown as InMemoryTaskStore;
+      });
+
+      await toA2a(agent, {allowUnauthenticated: true});
+      const taskStore = vi.mocked(DefaultRequestHandler).mock.calls[0]?.[1];
+      if (!taskStore) {
+        throw new Error(
+          'Expected DefaultRequestHandler to receive a TaskStore.',
+        );
+      }
+
+      const aliceCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'alice',
+      });
+      const bobCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'bob',
+      });
+      const unauthCtx = new ServerCallContext(undefined, {
+        isAuthenticated: false,
+        userName: '',
+      });
+
+      const firstSave = taskStore.save(
+        createFakeTask('task-fail-first', 'submitted'),
+        aliceCtx,
+      );
+      const secondTask = createFakeTask('task-fail-first', 'working');
+      const secondSave = taskStore.save(secondTask, aliceCtx);
+
+      rejectFirstSave(new Error('first save failed early'));
+      await expect(firstSave).rejects.toThrow('first save failed early');
+
+      resolveSecondSave();
+      await secondSave;
+
+      await expect(
+        taskStore.load('task-fail-first', aliceCtx),
+      ).resolves.toEqual(secondTask);
+      await expect(
+        taskStore.load('task-fail-first', bobCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.load('task-fail-first', unauthCtx),
+      ).resolves.toBeUndefined();
+      await expect(
+        taskStore.save(createFakeTask('task-fail-first', 'working'), bobCtx),
+      ).rejects.toThrow(/different user/i);
+    });
+
+    it('releases ownership when all concurrent unsettled saves fail', async () => {
+      const backingMap = new Map<string, Task>();
+      let rejectFirstSave: (err: Error) => void = () => {};
+      let rejectSecondSave: (err: Error) => void = () => {};
+      const firstSaveGate = new Promise<void>((_resolve, reject) => {
+        rejectFirstSave = reject;
+      });
+      const secondSaveGate = new Promise<void>((_resolve, reject) => {
+        rejectSecondSave = reject;
+      });
+      const delegateSave = vi
+        .fn(async (task: Task) => {
+          backingMap.set(task.id, task);
+        })
+        .mockImplementationOnce(async () => {
+          await firstSaveGate;
+        })
+        .mockImplementationOnce(async () => {
+          await secondSaveGate;
+        });
+
+      vi.mocked(InMemoryTaskStore).mockImplementationOnce(function () {
+        return {
+          save: delegateSave,
+          load: async (taskId: string) => backingMap.get(taskId),
+        } as unknown as InMemoryTaskStore;
+      });
+
+      await toA2a(agent, {allowUnauthenticated: true});
+      const taskStore = vi.mocked(DefaultRequestHandler).mock.calls[0]?.[1];
+      if (!taskStore) {
+        throw new Error(
+          'Expected DefaultRequestHandler to receive a TaskStore.',
+        );
+      }
+
+      const aliceCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'alice',
+      });
+      const bobCtx = new ServerCallContext(undefined, {
+        isAuthenticated: true,
+        userName: 'bob',
+      });
+
+      const firstSave = taskStore.save(
+        createFakeTask('task-both-fail', 'submitted'),
+        aliceCtx,
+      );
+      const secondSave = taskStore.save(
+        createFakeTask('task-both-fail', 'working'),
+        aliceCtx,
+      );
+
+      rejectFirstSave(new Error('first save failed'));
+      await expect(firstSave).rejects.toThrow('first save failed');
+
+      rejectSecondSave(new Error('second save failed'));
+      await expect(secondSave).rejects.toThrow('second save failed');
+
+      const bobTask = createFakeTask('task-both-fail', 'submitted');
+      await taskStore.save(bobTask, bobCtx);
+      await expect(taskStore.load('task-both-fail', bobCtx)).resolves.toEqual(
+        bobTask,
       );
     });
   });

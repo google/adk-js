@@ -18,6 +18,11 @@ import {Event} from '../events/event.js';
 import {Session} from '../sessions/session.js';
 import {logger} from '../utils/logger.js';
 import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '../utils/resource_name_validation.js';
+import {
   EXPRESS_MODE_UNSUPPORTED_MESSAGE,
   getExpressModeApiKey,
 } from '../utils/vertex_ai_utils.js';
@@ -52,8 +57,41 @@ const CREATE_MEMORY_KNOWN_FIELDS = [
   'memoryId',
 ];
 
-const ENABLE_CONSOLIDATION_KEY = 'enable_consolidation';
+const ENABLE_CONSOLIDATION_KEY = 'enableConsolidation';
+const LEGACY_ENABLE_CONSOLIDATION_KEY = 'enable_consolidation';
 const MAX_DIRECT_MEMORIES_PER_GENERATE_CALL = 5;
+
+/**
+ * Defines `key` as an own enumerable data property on `target` so keys such as
+ * `'__proto__'` never invoke the inherited `Object.prototype.__proto__` setter.
+ */
+function defineOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function mergeOwnProperties<T>(
+  ...sources: Array<Record<string, T> | undefined>
+): Record<string, T> {
+  const merged: Record<string, T> = {};
+  for (const source of sources) {
+    if (!source) {
+      continue;
+    }
+    for (const [key, value] of Object.entries(source)) {
+      defineOwnProperty(merged, key, value);
+    }
+  }
+  return merged;
+}
 
 /**
  * Reports whether an event is a credential-exchange control-plane event whose
@@ -120,10 +158,10 @@ function toVertexMetadataValue(
   if (typeof value === 'object' && value !== null) {
     const v = value as Partial<MemoryMetadataValue>;
     if (
-      v.boolValue !== undefined ||
-      v.doubleValue !== undefined ||
-      v.stringValue !== undefined ||
-      v.timestampValue !== undefined
+      (Object.hasOwn(value, 'boolValue') && v.boolValue !== undefined) ||
+      (Object.hasOwn(value, 'doubleValue') && v.doubleValue !== undefined) ||
+      (Object.hasOwn(value, 'stringValue') && v.stringValue !== undefined) ||
+      (Object.hasOwn(value, 'timestampValue') && v.timestampValue !== undefined)
     ) {
       return v as MemoryMetadataValue;
     }
@@ -162,30 +200,44 @@ export class VertexAiMemoryBankService implements BaseMemoryService {
         'agentEngineId is required for VertexAiMemoryBankService.',
       );
     }
-
-    this.projectId = options.projectId;
-    this.location = options.location;
-    this.agentEngineId = options.agentEngineId;
+    this.agentEngineId = assertSafeGcpResourceId(
+      options.agentEngineId,
+      'agentEngineId',
+    );
+    const explicitProjectId =
+      options.projectId !== undefined
+        ? assertSafeGcpProjectId(options.projectId, 'projectId')
+        : undefined;
+    const explicitLocation =
+      options.location !== undefined
+        ? assertSafeGcpLocation(options.location, 'location')
+        : undefined;
     this.expressModeApiKey = getExpressModeApiKey(
-      options.projectId,
-      options.location,
+      explicitProjectId,
+      explicitLocation,
       options.expressModeApiKey,
     );
 
-    if (options.agentEngineId.includes('/')) {
-      logger.warn(
-        `agentEngineId appears to be a full resource path: '${options.agentEngineId}'. ` +
-          `Expected just the ID (e.g., '456'). ` +
-          `Extract the ID using: agentEngine.apiResource.name.split('/').pop()`,
-      );
-    }
-
     if (options.client) {
+      this.projectId = explicitProjectId;
+      this.location = explicitLocation;
       this.memories = options.client.agentEnginesInternal.memories;
     } else {
-      if (this.expressModeApiKey && (!this.projectId || !this.location)) {
+      if (this.expressModeApiKey && (!explicitProjectId || !explicitLocation)) {
         throw new Error(EXPRESS_MODE_UNSUPPORTED_MESSAGE);
       }
+      const envProject = process.env['GOOGLE_CLOUD_PROJECT'];
+      const envLocation = process.env['GOOGLE_CLOUD_LOCATION'];
+      this.projectId =
+        explicitProjectId ??
+        (envProject
+          ? assertSafeGcpProjectId(envProject, 'projectId')
+          : undefined);
+      this.location =
+        explicitLocation ??
+        (envLocation
+          ? assertSafeGcpLocation(envLocation, 'location')
+          : undefined);
       const client = new Client({
         project: this.projectId,
         location: this.location,
@@ -204,6 +256,10 @@ export class VertexAiMemoryBankService implements BaseMemoryService {
 
   /**
    * Adds events to Vertex AI Memory Bank via memories.generate.
+   *
+   * Control keys in `customMetadata` (`enableConsolidation` and its
+   * backwards-compatible alias `enable_consolidation`) are extracted rather
+   * than forwarded to Vertex AI as user metadata.
    */
   async addEventsToMemory(request: {
     appName: string;
@@ -222,6 +278,13 @@ export class VertexAiMemoryBankService implements BaseMemoryService {
 
   /**
    * Adds explicit memory items using Vertex Memory Bank.
+   *
+   * When `customMetadata['enableConsolidation']` (or the backwards-compatible
+   * alias `customMetadata['enable_consolidation']`) is `true`, memories are
+   * routed through `memories.generateInternal` for consolidation instead of
+   * `memories.createInternal`. Both keys are extracted as the consolidation flag
+   * rather than forwarded to Vertex AI as user metadata, with
+   * `enableConsolidation` taking precedence if both are present.
    *
    * When a `MemoryEntry.id` is set, it is forwarded as the `memoryId` of the
    * created memory, so the caller picks the last component of the memory
@@ -411,19 +474,24 @@ function buildCreateMemoryConfig(params: {
     );
   }
 
-  const metadataByKey: Record<string, unknown> = {};
-  const customRevisionLabels: Record<string, string> = {};
+  const metadataByKey: Record<string, unknown> = Object.create(null);
+  const customRevisionLabels: Record<string, string> = Object.create(null);
+  let explicitMetadata: Record<string, MemoryMetadataValue> | undefined;
 
   for (const [key, value] of Object.entries(params.customMetadata || {})) {
-    if (key === ENABLE_CONSOLIDATION_KEY) {
+    if (
+      key === ENABLE_CONSOLIDATION_KEY ||
+      key === LEGACY_ENABLE_CONSOLIDATION_KEY
+    ) {
       continue;
     }
     if (key === 'metadata') {
       if (value === null || value === undefined) continue;
       if (typeof value === 'object' && !Array.isArray(value)) {
-        config['metadata'] = buildVertexMetadata(
+        explicitMetadata = buildVertexMetadata(
           value as Record<string, unknown>,
         );
+        config['metadata'] = explicitMetadata;
       } else {
         logger.warn(
           'Ignoring metadata because customMetadata["metadata"] is not an object.',
@@ -445,7 +513,7 @@ function buildCreateMemoryConfig(params: {
 
     if (CREATE_MEMORY_KNOWN_FIELDS.includes(key)) {
       if (value !== null && value !== undefined) {
-        config[key] = value;
+        defineOwnProperty(config, key, value);
       }
     } else {
       metadataByKey[key] = value;
@@ -453,27 +521,22 @@ function buildCreateMemoryConfig(params: {
   }
 
   if (Object.keys(metadataByKey).length > 0) {
-    const existingMetadata = config['metadata'];
-    if (!existingMetadata) {
-      config['metadata'] = buildVertexMetadata(metadataByKey);
-    } else {
-      config['metadata'] = {
-        ...existingMetadata,
-        ...buildVertexMetadata(metadataByKey),
-      };
-    }
+    const convertedMetadata = buildVertexMetadata(metadataByKey);
+    config['metadata'] = explicitMetadata
+      ? mergeOwnProperties(explicitMetadata, convertedMetadata)
+      : convertedMetadata;
   }
 
   // A memoryId supplied through customMetadata was copied into config above and
   // takes precedence over the entry's id.
-  if (params.memoryId !== undefined && config['memoryId'] === undefined) {
+  if (params.memoryId !== undefined && !Object.hasOwn(config, 'memoryId')) {
     config['memoryId'] = params.memoryId;
   }
 
-  const revisionLabels = {
-    ...customRevisionLabels,
-    ...params.memoryRevisionLabels,
-  };
+  const revisionLabels = mergeOwnProperties(
+    customRevisionLabels,
+    params.memoryRevisionLabels,
+  );
   if (Object.keys(revisionLabels).length > 0) {
     config['revisionLabels'] = revisionLabels;
   }
@@ -498,7 +561,7 @@ function extractRevisionLabels(
       );
       continue;
     }
-    revisionLabels[key] = labelValue;
+    defineOwnProperty(revisionLabels, key, labelValue);
   }
 
   if (Object.keys(revisionLabels).length === 0) {
@@ -514,7 +577,7 @@ function buildVertexMetadata(
   for (const [key, value] of Object.entries(metadataByKey)) {
     const convertedValue = toVertexMetadataValue(key, value);
     if (convertedValue !== undefined) {
-      vertexMetadata[key] = convertedValue;
+      defineOwnProperty(vertexMetadata, key, convertedValue);
     }
   }
   return vertexMetadata;
@@ -530,15 +593,22 @@ function buildGenerateMemoriesConfig(
 
   logger.debug(`Memory generation metadata: ${JSON.stringify(customMetadata)}`);
 
-  const metadataByKey: Record<string, unknown> = {};
+  const metadataByKey: Record<string, unknown> = Object.create(null);
+  let explicitMetadata: Record<string, MemoryMetadataValue> | undefined;
 
   for (const [key, value] of Object.entries(customMetadata)) {
-    if (key === ENABLE_CONSOLIDATION_KEY) {
+    if (
+      key === ENABLE_CONSOLIDATION_KEY ||
+      key === LEGACY_ENABLE_CONSOLIDATION_KEY
+    ) {
       continue;
     }
     if (key === 'ttl') {
       if (value === null || value === undefined) continue;
-      if (customMetadata['revisionTtl'] === undefined) {
+      if (
+        !Object.hasOwn(customMetadata, 'revisionTtl') ||
+        customMetadata['revisionTtl'] === undefined
+      ) {
         config['revisionTtl'] = value as string;
       }
       continue;
@@ -546,9 +616,10 @@ function buildGenerateMemoriesConfig(
     if (key === 'metadata') {
       if (value === null || value === undefined) continue;
       if (typeof value === 'object' && !Array.isArray(value)) {
-        config['metadata'] = buildVertexMetadata(
+        explicitMetadata = buildVertexMetadata(
           value as Record<string, unknown>,
         );
+        config['metadata'] = explicitMetadata;
       } else {
         logger.warn(
           'Ignoring metadata because customMetadata["metadata"] is not an object.',
@@ -561,7 +632,7 @@ function buildGenerateMemoriesConfig(
     // We just map them if they are known fields.
     if (GENERATE_MEMORIES_KNOWN_FIELDS.includes(key)) {
       if (value !== null && value !== undefined) {
-        config[key] = value;
+        defineOwnProperty(config, key, value);
       }
     } else {
       metadataByKey[key] = value;
@@ -569,15 +640,10 @@ function buildGenerateMemoriesConfig(
   }
 
   if (Object.keys(metadataByKey).length > 0) {
-    const existingMetadata = config['metadata'];
-    if (!existingMetadata) {
-      config['metadata'] = buildVertexMetadata(metadataByKey);
-    } else {
-      config['metadata'] = {
-        ...existingMetadata,
-        ...buildVertexMetadata(metadataByKey),
-      };
-    }
+    const convertedMetadata = buildVertexMetadata(metadataByKey);
+    config['metadata'] = explicitMetadata
+      ? mergeOwnProperties(explicitMetadata, convertedMetadata)
+      : convertedMetadata;
   }
 
   return config as GenerateAgentEngineMemoriesConfig;
@@ -621,7 +687,7 @@ function mergeCustomMetadataForMemory(params: {
   customMetadata?: Record<string, unknown>;
   memory: MemoryEntry;
 }): Record<string, unknown> | undefined {
-  const mergedMetadata: Record<string, unknown> = {};
+  const mergedMetadata: Record<string, unknown> = Object.create(null);
 
   if (params.customMetadata) {
     Object.assign(mergedMetadata, params.customMetadata);
@@ -660,14 +726,21 @@ function isConsolidationEnabled(
   if (!customMetadata) {
     return false;
   }
-  const enableConsolidation = customMetadata[ENABLE_CONSOLIDATION_KEY];
-  if (enableConsolidation === undefined) {
+  const hasCamel =
+    Object.hasOwn(customMetadata, ENABLE_CONSOLIDATION_KEY) &&
+    customMetadata[ENABLE_CONSOLIDATION_KEY] !== undefined;
+  const hasLegacy =
+    Object.hasOwn(customMetadata, LEGACY_ENABLE_CONSOLIDATION_KEY) &&
+    customMetadata[LEGACY_ENABLE_CONSOLIDATION_KEY] !== undefined;
+  if (!hasCamel && !hasLegacy) {
     return false;
   }
+  const key = hasCamel
+    ? ENABLE_CONSOLIDATION_KEY
+    : LEGACY_ENABLE_CONSOLIDATION_KEY;
+  const enableConsolidation = customMetadata[key];
   if (typeof enableConsolidation !== 'boolean') {
-    throw new TypeError(
-      `customMetadata["${ENABLE_CONSOLIDATION_KEY}"] must be a bool.`,
-    );
+    throw new TypeError(`customMetadata["${key}"] must be a boolean.`);
   }
   return enableConsolidation;
 }

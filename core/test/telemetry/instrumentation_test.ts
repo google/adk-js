@@ -57,6 +57,7 @@ import {
   BaseLlm,
   BaseLlmConnection,
   createEvent,
+  createEventActions,
   createSession,
   Event,
   FunctionNode,
@@ -93,10 +94,12 @@ import {
   runWithRemoteTraceContext,
   type ToolExecutionScope,
 } from '../../src/telemetry/api/instrumentation.js';
+import {openAgentFrame} from '../../src/telemetry/api/internal/common/accumulators.js';
 import {
   getToolResponseErrorType,
   resolveErrorType,
 } from '../../src/telemetry/api/internal/common/error.js';
+import {buildRequestOperationDetails} from '../../src/telemetry/api/internal/common/genai_messages.js';
 import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
@@ -336,6 +339,26 @@ describe('recordInference', () => {
     });
   });
 
+  it('omits gen_ai.usage.output_tokens when candidatesTokenCount and thoughtsTokenCount are absent', async () => {
+    const response: LlmResponse = {
+      content: {role: 'model', parts: [{text: 'done'}]},
+      usageMetadata: {promptTokenCount: 50},
+      finishReason: FinishReason.STOP,
+    };
+
+    await drain(recordInference(inferenceParams(), () => streamOf([response])));
+
+    const spanAttributes = onlySpan(`generate_content ${MODEL}`).attributes;
+    expect(spanAttributes['gen_ai.usage.input_tokens']).toBe(50);
+    expect(spanAttributes).not.toHaveProperty(['gen_ai.usage.output_tokens']);
+    const records = inferenceLogs();
+    expect(records).toHaveLength(1);
+    expect(records[0].attributes['gen_ai.usage.input_tokens']).toBe(50);
+    expect(records[0].attributes).not.toHaveProperty([
+      'gen_ai.usage.output_tokens',
+    ]);
+  });
+
   it('names the Vertex AI provider in enterprise mode', async () => {
     vi.stubEnv('GOOGLE_GENAI_USE_ENTERPRISE', 'true');
 
@@ -438,6 +461,323 @@ describe('recordInference', () => {
 
     expect(spansNamed(`generate_content ${MODEL}`)).toHaveLength(1);
     expect(inferenceLogs()).toHaveLength(1);
+  });
+
+  it('records gen_ai.usage.cache_creation.input_tokens for positive, zero, and usage-less responses without double-counting', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    // Non-streaming positive count with usageMetadata
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            ...textResponse('done', {finishReason: FinishReason.STOP}),
+            cacheCreationTokenCount: 1500,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 1500,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 1500,
+    });
+
+    // Zero count when usageMetadata is undefined
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            content: {role: 'model', parts: [{text: 'zero-cache'}]},
+            cacheCreationTokenCount: 0,
+            finishReason: FinishReason.STOP,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 0,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 0,
+    });
+
+    // Streaming: newest value replaces earlier chunk rather than summing
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          {
+            ...textResponse('part', {partial: true}),
+            cacheCreationTokenCount: 200,
+          },
+          {
+            ...textResponse('part', {
+              partial: false,
+              finishReason: FinishReason.STOP,
+            }),
+            cacheCreationTokenCount: 250,
+          },
+        ]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 250,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 250,
+    });
+
+    // Omitted when undefined
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([textResponse('plain', {finishReason: FinishReason.STOP})]),
+      ),
+    );
+    expect(onlySpan(`generate_content ${MODEL}`).attributes).not.toHaveProperty(
+      ['gen_ai.usage.cache_creation.input_tokens'],
+    );
+    expect(inferenceLogs()[0].attributes).not.toHaveProperty([
+      'gen_ai.usage.cache_creation.input_tokens',
+    ]);
+
+    // Streaming: forwards newestCacheCreation to enclosing accumulator TokenUsage
+    spanExporter.reset();
+    logExporter.reset();
+    const {frame, context: frameContext} = openAgentFrame(context.active());
+    await context.with(frameContext, () =>
+      drain(
+        recordInference(inferenceParams(), () =>
+          streamOf([
+            {
+              ...textResponse('part', {partial: true}),
+              cacheCreationTokenCount: 120,
+            },
+            {
+              ...textResponse('done', {
+                partial: false,
+                finishReason: FinishReason.STOP,
+              }),
+              cacheCreationTokenCount: 340,
+            },
+          ]),
+        ),
+      ),
+    );
+    expect(frame.totals.tokens?.cacheCreation).toBe(340);
+  });
+
+  it('deduplicates partial chunks when a final non-partial aggregate ends the stream', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('Hello', {partial: true}),
+          textResponse(' world', {partial: true}),
+          textResponse('Hello world', {
+            partial: false,
+            finishReason: FinishReason.STOP,
+          }),
+        ]),
+      ),
+    );
+
+    const expectedOutputMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'Hello world', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual(expectedOutputMessages);
+    expect(inferenceLogs()[0].attributes['gen_ai.output.messages']).toEqual(
+      expectedOutputMessages,
+    );
+
+    // Partial chunks carrying finishReason must keep the span open until the
+    // final non-partial aggregate arrives so output deduplication and final
+    // aggregate attributes are preserved.
+    spanExporter.reset();
+    logExporter.reset();
+    const seenWhenReceived: number[] = [];
+    for await (const _ of recordInference(inferenceParams(), () =>
+      streamOf([
+        {
+          ...textResponse('part 1', {partial: true}),
+          cacheCreationTokenCount: 100,
+        },
+        {
+          ...textResponse('part 2', {
+            partial: true,
+            finishReason: FinishReason.STOP,
+          }),
+          cacheCreationTokenCount: 150,
+        },
+        {
+          ...textResponse('part 1part 2', {
+            partial: false,
+            finishReason: FinishReason.STOP,
+          }),
+          cacheCreationTokenCount: 225,
+        },
+      ]),
+    )) {
+      seenWhenReceived.push(spansNamed(`generate_content ${MODEL}`).length);
+    }
+
+    expect(seenWhenReceived).toEqual([0, 0, 1]);
+    const expectedAggregatedMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'part 1part 2', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    const aggregatedSpan = onlySpan(`generate_content ${MODEL}`);
+    expect(
+      parseJsonAttribute(aggregatedSpan, 'gen_ai.output.messages'),
+    ).toEqual(expectedAggregatedMessages);
+    expect(aggregatedSpan.attributes).toMatchObject({
+      'gen_ai.usage.cache_creation.input_tokens': 225,
+    });
+    expect(inferenceLogs()[0].attributes).toMatchObject({
+      'gen_ai.output.messages': expectedAggregatedMessages,
+      'gen_ai.usage.cache_creation.input_tokens': 225,
+    });
+  });
+
+  it('keeps partial output messages when a stream ends or fails without a non-partial response', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('part 1', {partial: true}),
+          textResponse('part 2', {
+            partial: true,
+            finishReason: FinishReason.STOP,
+          }),
+        ]),
+      ),
+    );
+
+    const expectedPartialMessages = [
+      {
+        role: 'assistant',
+        parts: [{content: 'part 1', type: 'text'}],
+        finish_reason: '',
+      },
+      {
+        role: 'assistant',
+        parts: [{content: 'part 2', type: 'text'}],
+        finish_reason: 'stop',
+      },
+    ];
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual(expectedPartialMessages);
+    expect(inferenceLogs()[0].attributes['gen_ai.output.messages']).toEqual(
+      expectedPartialMessages,
+    );
+
+    spanExporter.reset();
+    logExporter.reset();
+    await expect(
+      drain(
+        recordInference(inferenceParams(), async function* () {
+          yield textResponse('partial before error', {partial: true});
+          throw new Error('stream failed');
+        }),
+      ),
+    ).rejects.toThrow('stream failed');
+
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'partial before error', type: 'text'}],
+        finish_reason: '',
+      },
+    ]);
+
+    spanExporter.reset();
+    logExporter.reset();
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([textResponse('partial no finish', {partial: true})]),
+      ),
+    );
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'partial no finish', type: 'text'}],
+        finish_reason: '',
+      },
+    ]);
+  });
+
+  it('keeps all non-partial messages while dropping earlier partial chunks', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+
+    await drain(
+      recordInference(inferenceParams(), () =>
+        streamOf([
+          textResponse('delta', {partial: true}),
+          textResponse('flushed text', {partial: false}),
+          {
+            content: {
+              role: 'model',
+              parts: [{functionCall: {id: 'call-1', name: 'tool', args: {}}}],
+            },
+            usageMetadata: USAGE,
+            partial: false,
+            finishReason: FinishReason.STOP,
+          },
+        ]),
+      ),
+    );
+
+    expect(
+      parseJsonAttribute(
+        onlySpan(`generate_content ${MODEL}`),
+        'gen_ai.output.messages',
+      ),
+    ).toEqual([
+      {
+        role: 'assistant',
+        parts: [{content: 'flushed text', type: 'text'}],
+        finish_reason: '',
+      },
+      {
+        role: 'assistant',
+        parts: [{id: 'call-1', name: 'tool', arguments: {}, type: 'tool_call'}],
+        finish_reason: 'stop',
+      },
+    ]);
   });
 
   it('marks a model error on the span without an error.type, and emits one record', async () => {
@@ -651,6 +991,122 @@ describe('content capture', () => {
         }
       ).inlineData.mimeType,
     ).toBe('application/octet-stream');
+  });
+
+  it('preserves own __proto__ keys without mutating prototypes when capturing tool call payloads', async () => {
+    vi.stubEnv(CAPTURE_ENV, 'SPAN_AND_EVENT');
+    const params = inferenceParams();
+    const callArgs: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"polluted":true},"nested":{"__proto__":null,"ok":1}}',
+    );
+    const responsePayload: Record<string, unknown> = JSON.parse(
+      '{"__proto__":{"leaked":1},"safe":"ok"}',
+    );
+    params.llmRequest.contents = [
+      {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'call-proto',
+              name: 'inspectPayload',
+              args: callArgs,
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'call-proto',
+              name: 'inspectPayload',
+              response: responsePayload,
+            },
+          },
+        ],
+      },
+    ];
+
+    const details = buildRequestOperationDetails(params.llmRequest);
+    const detailMessages = details['gen_ai.input.messages'] as Array<{
+      parts: Array<{
+        arguments?: Record<string, unknown>;
+        response?: Record<string, unknown>;
+      }>;
+    }>;
+    const detailArgs = detailMessages[0].parts[0].arguments;
+    const detailResponse = detailMessages[1].parts[0].response;
+    if (!detailArgs || !detailResponse) {
+      expect.fail('expected built arguments and response objects');
+    }
+
+    expect(Object.getPrototypeOf(detailArgs)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailArgs, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailArgs, '__proto__')?.value,
+    ).toEqual({polluted: true});
+    expect('polluted' in detailArgs).toBe(false);
+
+    const detailNested = detailArgs['nested'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(detailNested)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailNested, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailNested, '__proto__')?.value,
+    ).toBeNull();
+    expect(detailNested['ok']).toBe(1);
+
+    expect(Object.getPrototypeOf(detailResponse)).toBe(Object.prototype);
+    expect(Object.hasOwn(detailResponse, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(detailResponse, '__proto__')?.value,
+    ).toEqual({leaked: 1});
+    expect('leaked' in detailResponse).toBe(false);
+    expect(detailResponse['safe']).toBe('ok');
+
+    await drain(
+      recordInference(params, () =>
+        streamOf([textResponse('done', {finishReason: FinishReason.STOP})]),
+      ),
+    );
+
+    expect(Object.hasOwn(Object.prototype, 'polluted')).toBe(false);
+    expect(Object.hasOwn(Object.prototype, 'leaked')).toBe(false);
+
+    // OpenTelemetry's SDK accepts the log attribute because `toAnyValue` keeps
+    // `Object.prototype` intact rather than replacing the object prototype.
+    const [record] = inferenceLogs();
+    expect(record.attributes?.['gen_ai.input.messages']).toBeDefined();
+
+    const span = onlySpan(`generate_content ${MODEL}`);
+    const spanMessages = parseJsonAttribute(
+      span,
+      'gen_ai.input.messages',
+    ) as Array<{
+      parts: Array<{
+        arguments?: Record<string, unknown>;
+        response?: Record<string, unknown>;
+      }>;
+    }>;
+    const spanArgs = spanMessages[0].parts[0].arguments;
+    const spanResponse = spanMessages[1].parts[0].response;
+    if (!spanArgs || !spanResponse) {
+      expect.fail('expected span arguments and response objects');
+    }
+    expect(Object.hasOwn(spanArgs, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanArgs, '__proto__')?.value,
+    ).toEqual({polluted: true});
+    const spanNested = spanArgs['nested'] as Record<string, unknown>;
+    expect(Object.hasOwn(spanNested, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanNested, '__proto__')?.value,
+    ).toBeNull();
+    expect(Object.hasOwn(spanResponse, '__proto__')).toBe(true);
+    expect(
+      Object.getOwnPropertyDescriptor(spanResponse, '__proto__')?.value,
+    ).toEqual({leaked: 1});
   });
 
   it('does not copy inline data bytes into the messages', async () => {
@@ -1552,6 +2008,48 @@ describe('recordCompaction', () => {
       'gen_ai.compaction.trigger': 'agent_controlled',
       'gen_ai.compaction.event_count': 2,
       'gen_ai.compaction.result_event_id': 'summary',
+      'gen_ai.compaction.start_timestamp': 10,
+      'gen_ai.compaction.end_timestamp': 20,
+    });
+  });
+
+  it('records compaction attributes for actions.compaction events without isCompacted', async () => {
+    const invocationContext = createInvocationContext();
+    const earlier = [
+      createEvent({id: 'e1', author: 'user', timestamp: 10}),
+      createEvent({id: 'e2', author: 'testAgent', timestamp: 20}),
+      createEvent({id: 'e3', author: 'user', timestamp: 30}),
+    ];
+    invocationContext.session.events.push(...earlier);
+
+    await recordCompaction(
+      {invocationContext, trigger: ContextCompactionTrigger.Auto},
+      async () => {
+        invocationContext.session.events.push(
+          createEvent({id: 'non-compaction', author: 'user', timestamp: 24}),
+          createEvent({
+            id: 'action-summary',
+            author: 'user',
+            timestamp: 25,
+            actions: createEventActions({
+              compaction: {
+                startTimestamp: 10,
+                endTimestamp: 20,
+                compactedContent: {role: 'model', parts: [{text: 'summary'}]},
+              },
+            }),
+          }),
+        );
+      },
+    );
+
+    expect(onlySpan('compact_events auto').attributes).toEqual({
+      'gen_ai.system': 'gemini',
+      'gen_ai.operation.name': 'compact_events',
+      'gen_ai.conversation.id': SESSION_ID,
+      'gen_ai.compaction.trigger': 'auto',
+      'gen_ai.compaction.event_count': 2,
+      'gen_ai.compaction.result_event_id': 'action-summary',
       'gen_ai.compaction.start_timestamp': 10,
       'gen_ai.compaction.end_timestamp': 20,
     });

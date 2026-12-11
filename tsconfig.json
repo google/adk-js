@@ -22,6 +22,8 @@
     // configs reset this to `{}` so that a published build still resolves
     // through node_modules.
     "paths": {
+      "@google/adk/internal": ["./core/src/internal.ts"],
+      "@google/adk/labs/classifiers": ["./core/src/classifiers/index.ts"],
       "@google/adk": ["./core/src/index.ts"],
       "@google/adk/*": ["./core/src/*"],
       "@google/adk-integrations": ["./integrations/src/index.ts"],

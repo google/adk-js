@@ -4,13 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getBooleanEnvVar} from '../utils/env_aware_utils.js';
+import {
+  isEnvEnabled,
+  isExperimentalWarningSuppressed,
+} from '../utils/env_aware_utils.js';
 import {logger} from '../utils/logger.js';
 
 /**
  * Feature names.
  */
 export enum FeatureName {
+  CLASSIFIER = 'CLASSIFIER',
   COMPUTER_USE = 'COMPUTER_USE',
   PROGRESSIVE_SSE_STREAMING = 'PROGRESSIVE_SSE_STREAMING',
 }
@@ -34,6 +38,10 @@ export interface FeatureConfig {
 
 // Central registry: FeatureName -> FeatureConfig
 const FEATURE_REGISTRY: Record<FeatureName, FeatureConfig> = {
+  [FeatureName.CLASSIFIER]: {
+    stage: FeatureStage.EXPERIMENTAL,
+    defaultOn: true,
+  },
   [FeatureName.COMPUTER_USE]: {
     stage: FeatureStage.EXPERIMENTAL,
     defaultOn: true,
@@ -104,6 +112,13 @@ export function overrideFeatureEnabled(
  * 2. Environment variables (ADK_ENABLE_* / ADK_DISABLE_*)
  * 3. Registry defaults
  *
+ * An `ADK_ENABLE_*` or `ADK_DISABLE_*` variable applies when its value is `1`,
+ * `true`, `yes` or `on`, ignoring case and surrounding whitespace.
+ *
+ * An enabled non-stable feature logs a one-time warning. The
+ * `ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS` environment variable silences
+ * that warning for experimental features only.
+ *
  * @param featureName The feature name.
  * @returns True if the feature is enabled, false otherwise.
  */
@@ -126,14 +141,14 @@ export function isFeatureEnabled(featureName: FeatureName): boolean {
   const enableVar = `ADK_ENABLE_${featureName}`;
   const disableVar = `ADK_DISABLE_${featureName}`;
 
-  if (getBooleanEnvVar(enableVar)) {
+  if (isEnvEnabled(enableVar)) {
     if (config.stage !== FeatureStage.STABLE) {
       emitNonStableWarningOnce(featureName, config.stage);
     }
     return true;
   }
 
-  if (getBooleanEnvVar(disableVar)) {
+  if (isEnvEnabled(disableVar)) {
     return false;
   }
 
@@ -148,12 +163,21 @@ function emitNonStableWarningOnce(
   featureName: FeatureName,
   featureStage: FeatureStage,
 ): void {
-  if (!WARNED_FEATURES.has(featureName)) {
-    WARNED_FEATURES.add(featureName);
-    logger.warn(
-      `[${featureStage.toUpperCase()}] feature ${featureName} is enabled.`,
-    );
+  if (WARNED_FEATURES.has(featureName)) {
+    return;
   }
+  // Returns before the feature is marked as warned, so the warning still
+  // appears once after the variable is cleared.
+  if (
+    featureStage === FeatureStage.EXPERIMENTAL &&
+    isExperimentalWarningSuppressed()
+  ) {
+    return;
+  }
+  WARNED_FEATURES.add(featureName);
+  logger.warn(
+    `[${featureStage.toUpperCase()}] feature ${featureName} is enabled.`,
+  );
 }
 
 /**

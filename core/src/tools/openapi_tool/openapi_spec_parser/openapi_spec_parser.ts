@@ -118,7 +118,10 @@ function resolveReferences(spec: OpenAPIV3.Document): OpenAPIV3.Document {
     }
 
     const objRecord = obj as Record<string, unknown>;
-    if ('$ref' in objRecord && typeof objRecord['$ref'] === 'string') {
+    if (
+      Object.hasOwn(objRecord, '$ref') &&
+      typeof objRecord['$ref'] === 'string'
+    ) {
       const refString = objRecord['$ref'] as string;
 
       if (seenRefs.has(refString) && !resolvedCache.has(refString)) {
@@ -140,13 +143,19 @@ function resolveReferences(spec: OpenAPIV3.Document): OpenAPIV3.Document {
         resolvedCache.set(refString, resolvedValue);
         return deepCopy(resolvedValue);
       } else {
+        seenRefs.delete(refString);
         return obj;
       }
     }
 
     const newDict: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(objRecord)) {
-      newDict[key] = recursiveResolve(value, currentDoc, seenRefs);
+      Object.defineProperty(newDict, key, {
+        value: recursiveResolve(value, currentDoc, seenRefs),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
     return newDict;
   };
@@ -168,13 +177,21 @@ function resolveRef(
 
   let current: unknown = currentDoc;
   for (const part of parts.slice(1)) {
-    if (typeof current === 'object' && current !== null && part in current) {
+    if (
+      typeof current === 'object' &&
+      current !== null &&
+      Object.hasOwn(current, part)
+    ) {
       current = (current as Record<string, unknown>)[part];
     } else {
       return undefined;
     }
   }
-  return current;
+  return typeof current === 'object' &&
+    current !== null &&
+    !Array.isArray(current)
+    ? current
+    : undefined;
 }
 
 /**
@@ -188,7 +205,7 @@ function sanitizeSchemaTypes(
   openapiSpec: OpenAPIV3.Document,
 ): OpenAPIV3.Document {
   const sanitizeTypeField = (schemaDict: Record<string, unknown>) => {
-    if (!('type' in schemaDict)) return;
+    if (!Object.hasOwn(schemaDict, 'type')) return;
 
     const typeValue = schemaDict['type'];
     if (typeof typeValue === 'string') {
@@ -254,9 +271,12 @@ function sanitizeSchemaTypes(
  *
  * @throws {Error} If a placeholder has no variable declaring a value for it.
  */
-function resolveServerUrl(server: OpenAPIV3.ServerObject): string {
+export function resolveServerUrl(server: OpenAPIV3.ServerObject): string {
   return server.url.replace(/\{([^{}]+)\}/g, (_, name: string) => {
-    const variable = server.variables?.[name];
+    const variable =
+      server.variables && Object.hasOwn(server.variables, name)
+        ? server.variables[name]
+        : undefined;
     const value = variable?.default || variable?.enum?.[0];
     if (!value) {
       throw new Error(
@@ -266,6 +286,17 @@ function resolveServerUrl(server: OpenAPIV3.ServerObject): string {
     }
     return value;
   });
+}
+
+function isParameterObject(
+  param: OpenAPIV3.ReferenceObject | OpenAPIV3.ParameterObject,
+): param is OpenAPIV3.ParameterObject {
+  return (
+    typeof param === 'object' &&
+    param !== null &&
+    !Array.isArray(param) &&
+    Object.hasOwn(param, 'name')
+  );
 }
 
 /**
@@ -316,25 +347,23 @@ function collectOperations(
       if (!operation) continue;
 
       // Merge path level parameters. `resolveReferences` has already
-      // dereferenced `$ref` entries before `collectOperations` runs; `'name'
-      // in param` narrows `ReferenceObject | ParameterObject` for TypeScript.
-      // An operation-level parameter with the same name and location overrides
-      // the path-level one, so appending both would ask the model for the same
-      // value twice.
+      // dereferenced `$ref` entries before `collectOperations` runs;
+      // `isParameterObject` narrows `ReferenceObject | ParameterObject` using
+      // an own-property check. An operation-level parameter with the same name
+      // and location overrides the path-level one, so appending both would ask
+      // the model for the same value twice.
       const pathParams = pathItem.parameters || [];
       const opParams = operation.parameters || [];
       const overridden = new Set(
         opParams
-          .filter(
-            (param): param is OpenAPIV3.ParameterObject => 'name' in param,
-          )
+          .filter(isParameterObject)
           .map((param) => `${param.name}:${param.in ?? ''}`),
       );
       operation.parameters = [
         ...opParams,
         ...pathParams.filter(
           (param) =>
-            !('name' in param) ||
+            !isParameterObject(param) ||
             !overridden.has(`${param.name}:${param.in ?? ''}`),
         ),
       ];
@@ -355,9 +384,10 @@ function collectOperations(
       }
       authSchemeName = authSchemeName || globalSchemeName;
 
-      const authScheme = authSchemeName
-        ? authSchemes[authSchemeName]
-        : undefined;
+      const authScheme =
+        authSchemeName && Object.hasOwn(authSchemes, authSchemeName)
+          ? authSchemes[authSchemeName]
+          : undefined;
 
       operations.push({
         name: parser.getFunctionName(),

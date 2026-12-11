@@ -13,7 +13,17 @@ import {
   registerFeature,
   withTemporaryFeatureOverride,
 } from '@google/adk';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type MockInstance,
+} from 'vitest';
+import type * as FeatureRegistryModule from '../../src/features/feature_registry.js';
+import type {Logger} from '../../src/utils/logger.js';
 
 describe('FeatureRegistry', () => {
   const originalEnv = process.env;
@@ -105,6 +115,152 @@ describe('FeatureRegistry', () => {
         await new Promise((resolve) => setTimeout(resolve, 10));
         expect(isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING)).toBe(
           true,
+        );
+      },
+    );
+  });
+
+  describe('ADK_ENABLE_* and ADK_DISABLE_* values', () => {
+    beforeEach(() => {
+      delete process.env['ADK_ENABLE_PROGRESSIVE_SSE_STREAMING'];
+      delete process.env['ADK_DISABLE_PROGRESSIVE_SSE_STREAMING'];
+      delete process.env['ADK_ENABLE_COMPUTER_USE'];
+      delete process.env['ADK_DISABLE_COMPUTER_USE'];
+    });
+
+    it.each(['1', 'true', 'TRUE', 'yes', 'on', ' On '])(
+      'enables a default-off feature when ADK_ENABLE_* is %j',
+      (value) => {
+        process.env['ADK_ENABLE_PROGRESSIVE_SSE_STREAMING'] = value;
+
+        expect(isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING)).toBe(
+          true,
+        );
+      },
+    );
+
+    it.each(['1', 'true', 'TRUE', 'yes', 'on', ' On '])(
+      'disables a default-on feature when ADK_DISABLE_* is %j',
+      (value) => {
+        process.env['ADK_DISABLE_COMPUTER_USE'] = value;
+
+        expect(isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(false);
+      },
+    );
+
+    it.each(['0', 'false', 'no', 'off', ''])(
+      'keeps the registry default when ADK_ENABLE_* is %j',
+      (value) => {
+        process.env['ADK_ENABLE_PROGRESSIVE_SSE_STREAMING'] = value;
+
+        expect(isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING)).toBe(
+          false,
+        );
+      },
+    );
+
+    it.each(['0', 'false', 'no', 'off', ''])(
+      'keeps the registry default when ADK_DISABLE_* is %j',
+      (value) => {
+        process.env['ADK_DISABLE_COMPUTER_USE'] = value;
+
+        expect(isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+      },
+    );
+  });
+
+  describe('experimental warning suppression', () => {
+    const SUPPRESS_ENV_VAR = 'ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS';
+    let registry: typeof FeatureRegistryModule;
+    let warnSpy: MockInstance<Logger['warn']>;
+
+    beforeEach(async () => {
+      delete process.env[SUPPRESS_ENV_VAR];
+      delete process.env['ADK_ENABLE_COMPUTER_USE'];
+      delete process.env['ADK_DISABLE_COMPUTER_USE'];
+      delete process.env['ADK_ENABLE_PROGRESSIVE_SSE_STREAMING'];
+      delete process.env['ADK_DISABLE_PROGRESSIVE_SSE_STREAMING'];
+      // The registry warns once per module instance, so each test needs its
+      // own copy of the registry and of the logger it warns to.
+      vi.resetModules();
+      const {logger} = await import('../../src/utils/logger.js');
+      warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      registry = await import('../../src/features/feature_registry.js');
+    });
+
+    it('suppresses the experimental feature warning for truthy values and warns once after the variable is cleared', () => {
+      for (const value of ['1', 'true', 'TRUE', 'yes', 'on', ' On ']) {
+        process.env[SUPPRESS_ENV_VAR] = value;
+        expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+      }
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      delete process.env[SUPPRESS_ENV_VAR];
+      expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+      expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[EXPERIMENTAL] feature COMPUTER_USE is enabled.',
+      );
+    });
+
+    it('suppresses the warning for a feature enabled by ADK_ENABLE_* or by a programmatic override', () => {
+      process.env[SUPPRESS_ENV_VAR] = '1';
+
+      process.env['ADK_ENABLE_PROGRESSIVE_SSE_STREAMING'] = 'true';
+      expect(
+        registry.isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING),
+      ).toBe(true);
+
+      delete process.env['ADK_ENABLE_PROGRESSIVE_SSE_STREAMING'];
+      registry.overrideFeatureEnabled(
+        FeatureName.PROGRESSIVE_SSE_STREAMING,
+        true,
+      );
+      expect(
+        registry.isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING),
+      ).toBe(true);
+
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      delete process.env[SUPPRESS_ENV_VAR];
+      expect(
+        registry.isFeatureEnabled(FeatureName.PROGRESSIVE_SSE_STREAMING),
+      ).toBe(true);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[EXPERIMENTAL] feature PROGRESSIVE_SSE_STREAMING is enabled.',
+      );
+    });
+
+    it('still warns for a work-in-progress feature while the variable is truthy', () => {
+      process.env[SUPPRESS_ENV_VAR] = 'true';
+      registry.registerFeature(FeatureName.COMPUTER_USE, {
+        stage: FeatureStage.WIP,
+        defaultOn: true,
+      });
+
+      expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+      expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        '[WIP] feature COMPUTER_USE is enabled.',
+      );
+    });
+
+    it.each(['false', 'False', '0', '', 'no', 'off'])(
+      'still warns for an experimental feature when the variable is %j',
+      (value) => {
+        process.env[SUPPRESS_ENV_VAR] = value;
+
+        expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+        expect(registry.isFeatureEnabled(FeatureName.COMPUTER_USE)).toBe(true);
+
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy).toHaveBeenCalledWith(
+          '[EXPERIMENTAL] feature COMPUTER_USE is enabled.',
         );
       },
     );

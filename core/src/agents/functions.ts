@@ -35,7 +35,10 @@ import {BaseTool} from '../tools/base_tool.js';
 import {isComputerUseTool} from '../tools/computer_use/computer_use_tool.js';
 import {CallLiveToolRequest, isFunctionTool} from '../tools/function_tool.js';
 import {ResumeInputs} from '../tools/resume_inputs.js';
+import {SET_MODEL_RESPONSE_TOOL_NAME} from '../tools/set_model_response_tool.js';
 import {ToolConfirmation} from '../tools/tool_confirmation.js';
+import {Aclosing} from '../utils/context_utils.js';
+import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {Task} from '../utils/task.js';
 import {ActiveStreamingTool} from './active_streaming_tool.js';
@@ -50,6 +53,7 @@ import {
   recordToolExecution,
 } from '../telemetry/api/instrumentation.js';
 
+import {hasNodeToolBrand} from '../workflow/nodes/node_tool_symbol.js';
 import {
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
@@ -242,9 +246,10 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 /**
  * Builds the function response for a tool's result.
  *
- * A computer use tool returns its screenshot as `{image: {data, mimetype}}`.
- * The image moves out of the response into the function response's `parts`,
- * so the model receives it as an image rather than as text.
+ * A computer use tool returns its screenshot as `{image: {data, mimeType}}` or
+ * `{image: {data, mimetype}}`. The image moves out of the response into the
+ * function response's `parts`, so the model receives it as an image rather
+ * than as text.
  */
 function buildFunctionResponse({
   tool,
@@ -256,14 +261,20 @@ function buildFunctionResponse({
   response: Record<string, unknown> | undefined;
 }): FunctionResponse {
   const image = isComputerUseTool(tool) ? response?.['image'] : undefined;
+  if (typeof image !== 'object' || image === null || !('data' in image)) {
+    return {id, name: tool.name, response};
+  }
+  const data = image.data;
+  const mimeType =
+    'mimeType' in image && typeof image.mimeType === 'string'
+      ? image.mimeType
+      : 'mimetype' in image && typeof image.mimetype === 'string'
+        ? image.mimetype
+        : undefined;
   if (
-    typeof image !== 'object' ||
-    image === null ||
-    !('data' in image) ||
-    !('mimetype' in image) ||
-    typeof image.data !== 'string' ||
-    typeof image.mimetype !== 'string' ||
-    !BASE64.test(image.data)
+    typeof data !== 'string' ||
+    mimeType === undefined ||
+    !BASE64.test(data)
   ) {
     return {id, name: tool.name, response};
   }
@@ -273,7 +284,7 @@ function buildFunctionResponse({
     id,
     name: tool.name,
     response: rest,
-    parts: [{inlineData: {data: image.data, mimeType: image.mimetype}}],
+    parts: [{inlineData: {data, mimeType}}],
   };
 }
 
@@ -674,6 +685,7 @@ async function executeSingleFunctionCall({
 
   // Step 4: Check if plugin afterToolCallback overrides the function
   // response.
+  const previousSetModelResponse = toolContext.actions.setModelResponse;
   const callbackResult = functionResponse ?? {};
   let alteredFunctionResponse =
     await invocationContext.pluginManager.runAfterToolCallback({
@@ -704,6 +716,12 @@ async function executeSingleFunctionCall({
   // instead of the original function response.
   if (alteredFunctionResponse != null) {
     functionResponse = normalizeCallbackResponse(alteredFunctionResponse);
+    if (
+      alteredFunctionResponse !== callbackResult &&
+      toolContext.actions.setModelResponse === previousSetModelResponse
+    ) {
+      toolContext.actions.setModelResponse = undefined;
+    }
   }
 
   // Allow a long-running function to return no response.
@@ -724,6 +742,10 @@ async function executeSingleFunctionCall({
       });
     }
     return null;
+  }
+
+  if (hasNodeToolBrand(tool) && toolContext.functionCallId) {
+    invocationContext.markCompletedNodeToolCall?.(toolContext.functionCallId);
   }
 
   return createEvent({
@@ -935,6 +957,17 @@ export async function handleFunctionCallList({
   const mergedEvent = mergeParallelFunctionResponseEvents(
     functionResponseEvents,
   );
+  if (
+    functionResponseEvents.some(
+      (event) =>
+        event.actions.setModelResponse === undefined &&
+        getFunctionResponses(event).some(
+          (response) => response.name === SET_MODEL_RESPONSE_TOOL_NAME,
+        ),
+    )
+  ) {
+    mergedEvent.actions.setModelResponse = undefined;
+  }
   if (functionResponseEvents.length > 1 && invocationContext.session?.state) {
     applyLatestStateWrites(
       mergedEvent,
@@ -1035,7 +1068,7 @@ async function* callToolLive({
     toolContext,
     invocationContext,
   });
-  for await (const result of results) {
+  for await (const result of new Aclosing(results)) {
     yield result;
   }
 }
@@ -1131,12 +1164,14 @@ async function processFunctionLiveHelper({
   } else if (isStreamingTool(tool)) {
     // Case 2: the function is an async generator function (streaming tool).
     const task = new Task<void>(async (abortSignal) => {
-      const generator = callToolLive({
-        tool,
-        args: functionArgs,
-        toolContext,
-        invocationContext,
-      });
+      const generator = new Aclosing(
+        callToolLive({
+          tool,
+          args: functionArgs,
+          toolContext,
+          invocationContext,
+        }),
+      );
       let abortCleanup: (() => void) | undefined;
       const abortPromise = new Promise<IteratorResult<unknown, void>>(
         (resolve) => {
@@ -1152,12 +1187,12 @@ async function processFunctionLiveHelper({
             abortSignal.removeEventListener('abort', onAbort);
         },
       );
+      let hasPrimaryError = false;
       try {
         while (!abortSignal.aborted) {
-          const nextResult = await Promise.race([
-            generator.next(),
-            abortPromise,
-          ]);
+          const nextPromise = generator.next();
+          void nextPromise.catch(() => {});
+          const nextResult = await Promise.race([nextPromise, abortPromise]);
           if (abortSignal.aborted || nextResult.done) {
             break;
           }
@@ -1167,10 +1202,29 @@ async function processFunctionLiveHelper({
           );
           invocationContext.liveRequestQueue?.sendContent(updatedContent);
         }
+      } catch (err: unknown) {
+        hasPrimaryError = true;
+        throw err;
       } finally {
         abortCleanup?.();
         if (abortSignal.aborted) {
-          void generator.return?.(undefined);
+          void generator.close().catch((err: unknown) => {
+            logger.debug(
+              '[function] Error closing aborted streaming tool generator:',
+              formatError(err),
+            );
+          });
+        } else if (hasPrimaryError) {
+          try {
+            await generator.close();
+          } catch (err: unknown) {
+            logger.debug(
+              '[function] Error closing streaming tool generator after primary error:',
+              formatError(err),
+            );
+          }
+        } else {
+          await generator.close();
         }
       }
     });
@@ -1216,26 +1270,54 @@ export function findEventByFunctionCallId(
   return undefined;
 }
 
+function findResponseEventIndex(
+  events: Event[],
+  targetResponseEvent: Event,
+): number {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const candidate = events[i];
+    if (
+      candidate === targetResponseEvent ||
+      (targetResponseEvent.id !== undefined &&
+        targetResponseEvent.id !== '' &&
+        candidate.id === targetResponseEvent.id)
+    ) {
+      return i;
+    }
+  }
+  return events.length;
+}
+
 /**
- * Walks the last event's function responses once, matching each to its
- * function call event. Returns the last-resolved match by iteration
- * order (the loop overwrites its result on every match) alongside the
- * first pair of distinct authors encountered, if any. Shared by {@link
- * findMatchingFunctionCall} and `getConflictingFunctionResponseAuthors`
- * so the walk and its matching rules live in exactly one place.
+ * Walks the target response event's function responses once (defaulting to the
+ * last event in `events`), matching each to its function call event. Returns the
+ * last-resolved match by iteration order (the loop overwrites its result on
+ * every match) alongside the first pair of distinct authors encountered, if
+ * any. Shared by {@link findMatchingFunctionCall} and
+ * `getConflictingFunctionResponseAuthors` so the walk and its matching rules
+ * live in exactly one place.
  */
-function resolveFunctionResponseMatch(events: Event[]): {
+function resolveFunctionResponseMatch(
+  events: Event[],
+  functionResponseEvent?: Event,
+): {
   resolved: Event | undefined;
   conflictingAuthors: [string, string] | undefined;
 } {
   if (!events.length) {
     return {resolved: undefined, conflictingAuthors: undefined};
   }
-  const lastEvent = events[events.length - 1];
-  const functionResponses = getFunctionResponses(lastEvent);
+  const targetResponseEvent =
+    functionResponseEvent ?? events[events.length - 1];
+  const functionResponses = getFunctionResponses(targetResponseEvent);
   if (!functionResponses.length) {
     return {resolved: undefined, conflictingAuthors: undefined};
   }
+
+  const endIndex =
+    functionResponseEvent === undefined
+      ? events.length - 1
+      : findResponseEventIndex(events, targetResponseEvent);
 
   let resolved: Event | undefined;
   let conflictingAuthors: [string, string] | undefined;
@@ -1246,7 +1328,7 @@ function resolveFunctionResponseMatch(events: Event[]): {
     const match = findEventByFunctionCallId(
       events,
       functionResponse.id,
-      events.length - 1,
+      endIndex,
     );
     if (!match) {
       continue;
@@ -1260,11 +1342,12 @@ function resolveFunctionResponseMatch(events: Event[]): {
 }
 
 /**
- * Returns the event containing the function call that the last event's
- * function response(s) answer, by matching functionCall.id to
- * functionResponse.id.
+ * Returns the event containing the function call that the target response
+ * event's function response(s) answer, by matching `functionCall.id` to
+ * `functionResponse.id`. Defaults to the last event in `events` when
+ * `functionResponseEvent` is omitted.
  *
- * Every function response in the last event is checked, not just the
+ * Every function response in the target event is checked, not just the
  * first one. A single event can carry responses answering calls from
  * different agents at once -- for example two long-running operations
  * from sibling sub-agents completing together and being resumed in one
@@ -1281,8 +1364,11 @@ function resolveFunctionResponseMatch(events: Event[]): {
  * not throw; it returns the match for the response checked last. Callers that
  * must reject that case use `getConflictingFunctionResponseAuthors`.
  */
-export function findMatchingFunctionCall(events: Event[]): Event | undefined {
-  return resolveFunctionResponseMatch(events).resolved;
+export function findMatchingFunctionCall(
+  events: Event[],
+  functionResponseEvent?: Event,
+): Event | undefined {
+  return resolveFunctionResponseMatch(events, functionResponseEvent).resolved;
 }
 
 /**

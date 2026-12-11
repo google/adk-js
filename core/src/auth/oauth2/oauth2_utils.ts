@@ -6,12 +6,17 @@
 
 import {createHash, randomBytes} from 'node:crypto';
 
+import {InputValidationError} from '../../errors/input_validation_error.js';
+import {isJsonObject} from '../../utils/json_utils.js';
 import {logger} from '../../utils/logger.js';
 import {redactUriPassword} from '../../utils/redact_uri.js';
+import {
+  assertSafeOutboundUrl,
+  hasAuthorityBackslash,
+} from '../../utils/resource_name_validation.js';
 import {OAuth2Auth} from '../auth_credential.js';
 
-import {AuthScheme, OpenIdConnectWithConfig} from '../auth_schemes.js';
-import {validateDiscoveryUrl} from './oauth2_discovery.js';
+import {AuthScheme, AuthSchemeType} from '../auth_schemes.js';
 
 /**
  * Bytes of entropy behind a generated PKCE code verifier. 36 bytes is a whole
@@ -35,28 +40,46 @@ export function createS256CodeChallenge(codeVerifier: string): string {
   return createHash('sha256').update(codeVerifier).digest('base64url');
 }
 
+function readOwnNonEmptyString(obj: unknown, key: string): string | undefined {
+  if (!isJsonObject(obj) || !Object.hasOwn(obj, key)) {
+    return undefined;
+  }
+  const value = obj[key];
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+  return value.trim() || undefined;
+}
+
 /**
  * Returns the token endpoint for the given auth scheme.
  */
 export function getTokenEndpoint(authScheme: AuthScheme): string | undefined {
-  if (
-    authScheme.type === 'openIdConnect' &&
-    (authScheme as OpenIdConnectWithConfig).tokenEndpoint
-  ) {
-    return (authScheme as OpenIdConnectWithConfig).tokenEndpoint;
+  if (!isJsonObject(authScheme) || !Object.hasOwn(authScheme, 'type')) {
+    return undefined;
   }
 
-  if (authScheme.type === 'oauth2' && authScheme.flows) {
-    const flows = authScheme.flows;
-    const flow =
-      flows.authorizationCode ||
-      flows.clientCredentials ||
-      flows.password ||
-      flows.implicit;
+  if (authScheme.type === AuthSchemeType.OPEN_ID_CONNECT) {
+    return readOwnNonEmptyString(authScheme, 'tokenEndpoint');
+  }
 
-    if (flow && 'tokenUrl' in flow) {
-      return flow.tokenUrl;
-    }
+  if (
+    authScheme.type === AuthSchemeType.OAUTH2 &&
+    Object.hasOwn(authScheme, 'flows') &&
+    isJsonObject(authScheme.flows)
+  ) {
+    const {flows} = authScheme;
+    return (
+      (Object.hasOwn(flows, 'authorizationCode')
+        ? readOwnNonEmptyString(flows.authorizationCode, 'tokenUrl')
+        : undefined) ??
+      (Object.hasOwn(flows, 'clientCredentials')
+        ? readOwnNonEmptyString(flows.clientCredentials, 'tokenUrl')
+        : undefined) ??
+      (Object.hasOwn(flows, 'password')
+        ? readOwnNonEmptyString(flows.password, 'tokenUrl')
+        : undefined)
+    );
   }
 
   return undefined;
@@ -69,6 +92,37 @@ interface OAuth2TokenResponse {
   refresh_token?: string;
 }
 
+function redactFallbackEndpoint(trimmed: string, label: string): string {
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
+  return schemeMatch
+    ? `${schemeMatch[1].toLowerCase()}://<${label}, redacted>`
+    : `<${label}, redacted>`;
+}
+
+/**
+ * Redacts both username and password userinfo components as well as secret
+ * query parameters from an outbound token endpoint URI before surfacing it in
+ * an error message.
+ */
+function redactTokenEndpoint(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  // Avoid passing authority-backslash URLs to `new URL`: WHATWG URL normalizes
+  // `\` to `/` and moves `user:secret@` into `url.pathname`, leaving it
+  // unredacted.
+  if (hasAuthorityBackslash(trimmed)) {
+    return redactFallbackEndpoint(trimmed, 'unsafe URI');
+  }
+  try {
+    const url = new URL(endpoint);
+    if (url.username) {
+      url.username = '***';
+    }
+    return redactUriPassword(url.toString());
+  } catch {
+    return redactFallbackEndpoint(trimmed, 'unparseable URI');
+  }
+}
+
 /**
  * Fetches OAuth2 tokens from the endpoint using the given body.
  */
@@ -76,15 +130,25 @@ export async function fetchOAuth2Tokens(
   endpoint: string,
   body: URLSearchParams,
 ): Promise<OAuth2Auth> {
-  // Guard against SSRF: apply the same blocklist used in oauth2_discovery.ts
-  // so callers can't point tokenUrl at a private/cloud-metadata address.
-  if (!validateDiscoveryUrl(endpoint)) {
-    throw new Error(
-      `SSRF protection: OAuth2 token endpoint '${endpoint}' is not allowed. Must use HTTPS and must not target private/loopback/cloud-metadata addresses.`,
-    );
+  // Guard against SSRF with HTTPS, credential-free, and DNS-resolving checks
+  // so callers cannot point tokenUrl at a private or cloud-metadata address.
+  let validatedEndpoint: URL;
+  try {
+    validatedEndpoint = await assertSafeOutboundUrl(endpoint, {
+      requireHttps: true,
+      allowUnresolvedInBrowser: true,
+    });
+  } catch (error: unknown) {
+    if (error instanceof InputValidationError) {
+      throw new Error(
+        `SSRF protection: OAuth2 token endpoint '${redactTokenEndpoint(endpoint)}' is not allowed: ${error.message}`,
+        {cause: error},
+      );
+    }
+    throw error;
   }
   try {
-    const response = await fetch(endpoint, {
+    const response = await fetch(validatedEndpoint.href, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',

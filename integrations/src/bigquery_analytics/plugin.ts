@@ -22,6 +22,7 @@ import {
   type LlmResponse,
   logger,
 } from '@google/adk';
+import {publicState} from '@google/adk/internal';
 import {type Content} from '@google/genai';
 import {
   classifyToolResultError,
@@ -634,14 +635,14 @@ export class BigQueryAgentAnalyticsPlugin extends BasePlugin {
         }
       }
 
-      const stateDelta = event.actions.stateDelta;
+      const stateDelta = publicState(event.actions.stateDelta);
       if (Object.keys(stateDelta).length > 0) {
         await this.logEvent({
           eventType: 'STATE_DELTA',
           context,
           eventData: {
             sourceEvent: event,
-            extraAttributes: {state_delta: {...stateDelta}},
+            extraAttributes: {state_delta: stateDelta},
           },
         });
       }

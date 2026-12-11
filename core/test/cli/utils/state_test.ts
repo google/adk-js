@@ -261,4 +261,24 @@ describe('createEmptyState', () => {
     expect('polluted' in {}).toBe(false);
     expect(Object.prototype.constructor).toBe(Object);
   });
+
+  it('skips ADK-internal keys in instruction placeholders and initializedStates', () => {
+    const agent = new LlmAgent({
+      name: 'rootAgent',
+      instruction: 'Use {safeKey} and {__adk_internal_secret}',
+    });
+
+    const state = createEmptyState(agent, {
+      safeInit: 'kept',
+      __adk_internal_bare: 'dropped',
+      'app:__adk_internal_app': 'dropped',
+      'user:__adk_internal_user': 'dropped',
+      'temp:__adk_internal_temp': 'dropped',
+    });
+
+    expect(state).toEqual({
+      safeKey: '',
+      safeInit: 'kept',
+    });
+  });
 });

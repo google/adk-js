@@ -68,32 +68,62 @@ events. A caller that stops iterating stops the run.
 One call performs this sequence. Every step is visible to the caller, either as
 an event or as a thrown error.
 
-1. The message is checked. A message without a `role` gets `role: 'user'`, and
-   a message carrying one of the framework's own function calls
+1. The message is checked when `newMessage` is provided. When `newMessage.role`
+   is omitted or is not `'user'`, the runner creates a shallow copy
+   `{...newMessage, role: 'user'}` without mutating the caller's object (so
+   frozen messages and non-`'user'` roles are accepted safely). A message
+   carrying one of the framework's own function calls
    (`adk_request_confirmation`, `adk_request_credential`, `adk_request_input`)
    is rejected, because a client may answer those questions but never raise
    them.
 2. The runner loads the session from the session service. A missing session
-   throws `Session not found: <id> (appName=<app>, userId=<user>)` unless
+   throws `SessionNotFoundError` with
+   `Session not found: <id> (appName=<app>, userId=<user>)` unless
    `autoCreateSession: true` is set on the runner, in which case the runner
-   creates it with `getOrCreateSession`.
-3. Plugins see the incoming message through `onUserMessageCallback` and may
-   replace it.
-4. The runner appends the message to the session as an event authored by
-   `user`, carrying `stateDelta` and `customMetadata` when the caller passed
-   them. A message with no parts throws `No parts in the newMessage.`
+   creates it with `getOrCreateSession`. Calling `runAsync` with neither
+   `newMessage` nor `invocationId` throws an error.
+3. The runner resolves whether this call starts a new invocation or resumes a
+   paused one (see [Resuming paused invocations](#resuming-paused-invocations)).
+4. When a new message is appended, plugins see it through
+   `onUserMessageCallback` and may replace it (updating
+   `invocationContext.userContent` as well). The runner appends the message as
+   an event authored by `user`, carrying sanitized `stateDelta` and
+   `customMetadata`, and stamps `branch` (and `isolationScope` when unset and
+   shared) from matching function call(s) when all `functionResponse` parts in
+   the message target the same branch (leaving `branch` unset if responses span
+   multiple branches). A message with no parts throws
+   `No parts in the newMessage.` If a non-`functionResponse` `newMessage` is
+   supplied for an `invocationId` that already has a user message (unless it is
+   a plain-text reply to an unresolved `plainTextToolConfirmation` gate or
+   `adk_request_input` interrupt on a resumable invocation), or when resuming a
+   resumable invocation without `newMessage`, the runner skips duplicate
+   user-message creation (warning when a `newMessage` was skipped) and persists
+   any sanitized `stateDelta` as a content-less `user` event instead of dropping
+   it.
 5. The runner picks the agent that continues the conversation, described in
-   [Which agent answers](#which-agent-answers).
-6. Plugins get `beforeRunCallback`. When a plugin returns content there, the
+   [Which agent answers](#which-agent-answers), and restores the selected
+   sub-agent's non-tool branch from session history when present.
+6. When resuming a resumable invocation whose active agent already recorded
+   `endOfAgent: true`, `runAsync` returns immediately with zero events without
+   running `beforeRunCallback`, `afterRunCallback`, or the agent (any
+   `onUserMessageCallback` and user-event persistence from step 4 still run when
+   a `newMessage` is supplied).
+7. Plugins get `beforeRunCallback`. When a plugin returns content there, the
    runner wraps it in an event authored by `model` and passes that event
    through `onEventCallback`. The runner stores the resulting event unless it
    is partial, yields it, and never starts the agent.
-7. The agent runs. Each event it produces goes through `onEventCallback`, is
-   appended to the session unless it is partial, and is then yielded.
-8. Plugins receive `afterRunCallback` when the started run finishes normally,
+8. The agent runs. Each event it produces receives the active `invocationId`
+   when omitted, goes through `onEventCallback`, is appended to the session
+   unless it is partial, and is then yielded.
+9. Plugins receive `afterRunCallback` when the started run finishes normally,
    aborts, or is closed early, including when `beforeRunCallback` returns a
    response. An execution error instead triggers the error callbacks described
    below.
+10. When `eventsCompactionConfig` is configured (on the `App`, the `Runner`, or
+    via `invocationContext.eventsCompactionConfig` in `beforeRunCallback`) and
+    `runAsync` completed normally without aborting, the runner runs
+    sliding-window event compaction and appends any compacted summary event to
+    the session (discarding stale summaries on concurrent session updates).
 
 Partial events are yielded but not stored. A streaming model emits the same
 text several times as it grows, and storing every partial event would record
@@ -101,10 +131,19 @@ the same sentence repeatedly, so only the completed event reaches the session.
 
 The invocation runs inside an OpenTelemetry span named
 `invoke_workflow <entrypoint name>`. Plugin callbacks run within this telemetry
-scope. When the `runAsync` generator finishes, including when the caller closes
-it early, the runner calls `await this.close()` to close every `BaseToolset`
+scope. Inner `runRoot`, agent `runAsync`/`runLive`, and `runNodeAsInvocation`
+streams are consumed through `Aclosing` so early exit, downstream `onEventCallback`
+errors, or `next()` rejections await generator `return(undefined)` cleanup, while
+outer telemetry and plugin lifecycle scopes keep `yield*` delegation so errors
+injected through `generator.throw(err)` reach `onRunErrorCallback` and span
+error status. When the `runAsync` generator finishes, including when the caller
+closes it early, the runner calls `await this.close()` to close every `BaseToolset`
 reachable across the root agent, sub-agents, and workflow nodes with a
 10-second per-toolset timeout. `afterRunCallback` finishes before this cleanup.
+`Runner` also implements `AsyncDisposable` on `Runner.prototype` via
+`[Symbol.asyncDispose]()` (plus a dynamic `Symbol.for('Symbol.asyncDispose')`
+forwarder that preserves subclass overrides), so callers can manage runner
+disposal with `await using runner = new Runner(...)`.
 
 ### Plugin completion and errors
 
@@ -131,27 +170,35 @@ thrown cancellation, it is logged while preserving the close or cancellation.
 
 Each method answers a different question about where the conversation lives.
 
-| Method                                           | Use it when                                                                        |
-| :----------------------------------------------- | :--------------------------------------------------------------------------------- |
-| `runAsync({userId, sessionId, newMessage})`      | The conversation has a session, and you want the events appended to it.            |
-| `runEphemeral({userId, newMessage})`             | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
-| `runLive({userId, sessionId, liveRequestQueue})` | The conversation is bidirectional streaming audio or text. Experimental.           |
-| `close()`                                        | You want to explicitly close all toolsets reachable from the runner's root.        |
+| Method                                                      | Use it when                                                                        |
+| :---------------------------------------------------------- | :--------------------------------------------------------------------------------- |
+| `runAsync({userId, sessionId, newMessage?, invocationId?})` | The conversation has a session, and you want to run a turn or resume a paused one. |
+| `runEphemeral({userId, newMessage})`                        | The turn is a one-off. The runner creates a session and deletes it in a `finally`. |
+| `runLive({userId, sessionId, liveRequestQueue})`            | The conversation is bidirectional streaming audio or text. Experimental.           |
+| `close()`                                                   | You want to explicitly close all toolsets reachable from the runner's root.        |
+| `[Symbol.asyncDispose]()`                                   | You manage runner lifetime with `await using runner = new Runner(...)`.            |
 
-`runAsync` also takes optional `stateDelta`, `runConfig`, `abortSignal` and
-`customMetadata`. `runEphemeral` takes the same options except `sessionId` and
-`abortSignal`. It deletes its session on every exit path, including the error
-path, so nothing accumulates when it is called in a loop. It does not return
-the identifier of the session it created, so the conversation cannot be read
-back after the generator finishes.
+`runAsync` also takes optional `invocationId`, `stateDelta`, `runConfig`,
+`abortSignal`, and `customMetadata`.
+`newMessage` is optional on `runAsync` when resuming a paused resumable
+invocation with `invocationId`. `runEphemeral` requires `newMessage` and takes
+the same options except `sessionId`, `invocationId`, and `abortSignal`. It
+deletes its session on every exit path, including the error path, so nothing
+accumulates when it is called in a loop. It does not return the identifier of
+the session it created, so the conversation cannot be read back after the
+generator finishes.
 
 `runLive` differs from `runAsync` in four ways:
 
 - It creates the session when it does not exist (`getOrCreateSession`).
-- It defaults `runConfig.responseModalities` to `[Modality.AUDIO]`. For an
-  agent that has sub-agents it also sets `outputAudioTranscription` when the
-  modalities include audio, and always sets `inputAudioTranscription`, because
-  a transferred agent needs the text of the conversation as context.
+- It defaults `runConfig.responseModalities` to `[Modality.AUDIO]` when unset or
+  empty. `createRunConfig()` defaults `inputAudioTranscription` to a fresh `{}`
+  object and defaults `outputAudioTranscription` to a fresh `{}` object when
+  audio output is enabled (`supportCfc` is not `true` and `responseModalities`
+  is unset, empty, or includes `Modality.AUDIO`); pass `undefined` explicitly
+  to opt out. When the root agent has `subAgents`, `runLive` preserves explicit
+  `undefined` opt-outs and logs a warning instead of overwriting `runConfig`,
+  because a transferred agent may lack spoken context without transcription.
 - It does not store model media events carrying raw inline bytes (`audio/`,
   `video/` or `image/` MIME types). They are yielded, but kept out of the
   session so it does not fill with audio. Transcriptions, tool calls and
@@ -159,6 +206,52 @@ back after the generator finishes.
 - It accepts `liveSessionResumptionHandle`, a handle from an earlier `runLive`
   on the same conversation, so the server restores its own state instead of
   the client replaying history.
+
+### Resuming paused invocations
+
+When `resumabilityConfig.isResumable` is `true`, an invocation that pauses on an
+unresolved long-running tool call (or confirmation request) can be resumed in
+either of two ways:
+
+- Pass `invocationId` to `runAsync`, optionally omitting `newMessage`. The
+  runner restores the invocation's original user message (including multimodal
+  messages whose first part is not text), persists any sanitized `stateDelta` as
+  a content-less user event when `newMessage` is omitted (or when a duplicate
+  non-`functionResponse` `newMessage` is skipped with a warning), calls
+  `populateInvocationAgentStates()`, and returns zero events immediately if the
+  active agent already recorded `endOfAgent: true`. Passing `invocationId` on a
+  resumable app always enters resumption and requires a non-empty session;
+  passing a caller-chosen `invocationId` with `newMessage` on an empty session
+  throws `Session <id> has no events to resume.`
+- Send a `newMessage` containing `functionResponse` parts matching the paused
+  call(s). For agent roots, the runner infers `invocationId` strictly from the
+  matching function call in session history (throwing if any response lacks an
+  `id`, matches no call, matches a call event without an `invocationId`, or
+  spans multiple invocations, and warning if an explicit `invocationId`
+  disagrees) and stamps the user event with the call's `branch` and
+  `isolationScope` when all matched calls share a branch (leaving `branch` unset
+  if a message spans multiple branches). When resuming paused `LlmAgent` sibling
+  branches inside a `ParallelAgent`, send a separate `runAsync` call per branch
+  (one branch per message), because `LlmAgent` history reconstruction expects
+  each response event to answer calls from a single call event and
+  `determineAgentForResumption` rejects multi-agent response messages on
+  resumable apps.
+
+When `resumabilityConfig.isResumable` is `false`, `runAsync` requires
+`newMessage`. For agent roots, if `newMessage` carries function responses that
+unambiguously match a single prior invocation, the runner reuses that
+`invocationId` leniently; otherwise it uses the provided `invocationId` (even on
+an empty session) or generates a new one. Workflow roots always require
+`newMessage` (rejecting `invocationId`-only calls without `newMessage`), ignore
+and warn on any caller-supplied `invocationId`, and do not infer `invocationId`
+from `functionResponse` parts on either resumable or non-resumable runners, so
+each turn receives a fresh `invocationId` for workflow run delimiting. If an
+explicit `invocationId` is supplied with a non-`functionResponse` `newMessage`
+and that `invocationId` already has a user message in the session, the runner
+logs a warning, skips `onUserMessageCallback` and duplicate user-event append
+(keeping the original user message in session history while setting
+`invocationContext.userContent` to `newMessage`), and persists any sanitized
+`stateDelta` as a content-less user event.
 
 ### Which agent answers
 
@@ -215,10 +308,11 @@ tolerate.
 `InMemoryRunner` is a `Runner` that constructs an `InMemoryArtifactService`, an
 `InMemorySessionService` and an `InMemoryMemoryService` for you, and defaults
 `appName` to `'InMemoryRunner'`. It takes only `app`, `agent`, `appName`,
-`plugins` and `resumabilityConfig`; the services are not replaceable.
+`plugins`, `resumabilityConfig`, `contextCacheConfig`, and
+`eventsCompactionConfig`; the services are not replaceable.
 
 ```ts
-const runner = new InMemoryRunner({agent: assistant, appName: 'travel'});
+await using runner = new InMemoryRunner({agent: assistant, appName: 'travel'});
 ```
 
 Everything it stores lives in the process and disappears with it. That is the
@@ -230,25 +324,22 @@ cleaning up after the last one.
 `Runner` takes one `RunnerConfig` object. An `App` is an alternative to naming
 the parts separately, not an addition to them.
 
-| Option               | Type                                            | Default  | Description                                                                      |
-| :------------------- | :---------------------------------------------- | :------- | :------------------------------------------------------------------------------- |
-| `app`                | `App`                                           | none     | Supplies `appName`, `agent`, `plugins` and `resumabilityConfig` from one object. |
-| `appName`            | `string`                                        | none     | The application name. Required when `app` is absent.                             |
-| `agent`              | `RunnableNode`                                  | none     | The root agent or workflow. Required when `app` is absent.                       |
-| `plugins`            | `BasePlugin[]`                                  | `[]`     | Callbacks applied across every agent in the run.                                 |
-| `sessionService`     | `BaseSessionService`                            | required | Where conversations are read and appended.                                       |
-| `artifactService`    | `BaseArtifactService \| SessionArtifactService` | none     | Where binary parts of a message are stored.                                      |
-| `memoryService`      | `BaseMemoryService`                             | none     | Where a finished session is archived with `addSessionToMemory`.                  |
-| `credentialService`  | `BaseCredentialService`                         | none     | Where tools store exchanged authentication credentials.                          |
-| `resumabilityConfig` | `ResumabilityConfig`                            | none     | Whether an invocation can pause on a long-running call and resume later.         |
-| `autoCreateSession`  | `boolean`                                       | `false`  | Whether `runAsync` creates a missing session instead of throwing.                |
+| Option                   | Type                                            | Default  | Description                                                                                                                                                           |
+| :----------------------- | :---------------------------------------------- | :------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `app`                    | `App`                                           | none     | Supplies `appName`, `agent`, `plugins`, `contextCacheConfig`, `eventsCompactionConfig`, and `resumabilityConfig` from one object.                                     |
+| `appName`                | `string`                                        | none     | The application name. Required when `app` is absent.                                                                                                                  |
+| `agent`                  | `RunnableNode`                                  | none     | The root agent or workflow. Required when `app` is absent.                                                                                                            |
+| `plugins`                | `BasePlugin[]`                                  | `[]`     | Callbacks applied across every agent in the run.                                                                                                                      |
+| `sessionService`         | `BaseSessionService`                            | required | Where conversations are read and appended.                                                                                                                            |
+| `artifactService`        | `BaseArtifactService \| SessionArtifactService` | none     | Where binary parts of a message are stored.                                                                                                                           |
+| `memoryService`          | `BaseMemoryService`                             | none     | Where a finished session is archived with `addSessionToMemory`.                                                                                                       |
+| `credentialService`      | `BaseCredentialService`                         | none     | Where tools store exchanged authentication credentials.                                                                                                               |
+| `resumabilityConfig`     | `ResumabilityConfig`                            | none     | Forwarded to `InvocationContext` in `runAsync` and `runLive` so `LlmAgent`, `SequentialAgent`, `ParallelAgent`, and `LoopAgent` pause on unresolved calls and resume. |
+| `contextCacheConfig`     | `ContextCacheConfig`                            | none     | Normalized by `createContextCacheConfig` (`RangeError` on invalid bounds) and forwarded to `InvocationContext.contextCacheConfig` in `runAsync` and `runLive`.        |
+| `eventsCompactionConfig` | `EventsCompactionConfig`                        | none     | Normalized by `createEventsCompactionConfig` and used to run sliding-window event compaction after `runAsync` invocations complete.                                   |
+| `autoCreateSession`      | `boolean`                                       | `false`  | Whether `runAsync` creates a missing session instead of throwing `SessionNotFoundError`.                                                                              |
 
-`app` wins over the individual fields: the runner reads `app.name`,
-`app.rootAgent` and `app.resumabilityConfig` first and falls back to `appName`,
-`agent` and `resumabilityConfig`. Plugins are the exception: the runner
-concatenates the plugins of the app with the plugins of the configuration
-rather than choosing between them. A runner built with neither `app.rootAgent`
-nor `agent` throws at construction.
+When both `app` and individual fields are provided, an explicit `appName` overrides `app.name`, while `app.rootAgent`, `app.contextCacheConfig`, `app.eventsCompactionConfig`, and `app.resumabilityConfig` take precedence over `agent`, `contextCacheConfig`, `eventsCompactionConfig`, and `resumabilityConfig`. Plugins are concatenated: the runner registers `app.plugins` first, followed by `plugins` from the runner configuration. A runner built with neither `app.rootAgent` nor `agent` throws at construction. See the [Apps guide](../apps/index.md) for `App` validation, `ContextCacheConfig`, `EventsCompactionConfig`, and CLI discovery rules.
 
 `sessionService` is the one service a run cannot proceed without. `runAsync`
 calls `getSession` before anything else and `appendEvent` after every
@@ -257,13 +348,18 @@ and what survives the call.
 
 `artifactService` is what makes a binary part of a message storable. A
 `BaseArtifactService` is wrapped per run so the agent sees it scoped to the
-current app, user and session. With `runConfig.saveInputBlobsAsArtifacts` set
-(it defaults to `false`), each `inlineData` part of the incoming message is
-saved under its `displayName`, or `artifact_<invocationId>_<index>` when it has
-none, and replaced in the stored message by the text
-`[Uploaded Artifact: "<name>"]`. When the saved version has a `gs:`, `http:` or
-`https:` canonical URI, a `fileData` part pointing at it is added as well. A
-part that fails to save is logged and kept inline.
+current app, user and session. Prefer registering `SaveFilesAsArtifactsPlugin`
+over the deprecated `runConfig.saveInputBlobsAsArtifacts` option (which still
+defaults to `false` and remains supported for backward compatibility): when
+`invocationContext.artifactService` is present and
+`runConfig.saveInputBlobsAsArtifacts` is `true`, `runAsync` logs a deprecation
+warning once per `Runner` instance pointing to `SaveFilesAsArtifactsPlugin`,
+saves each `inlineData` part of the incoming message under its `displayName` (or
+`artifact_<invocationId>_<index>` when it has none), and replaces it in the
+stored message with `[Uploaded Artifact: "<name>"]` plus an optional `fileData`
+part when the saved version exposes a `gs:`, `http:` or `https:` canonical URI.
+When `invocationContext.artifactService` is absent, both artifact saving and
+the warning are skipped. A part that fails to save is logged and kept inline.
 
 `memoryService` is passed to the invocation context, so a memory tool the agent
 calls searches the same store you archive a finished session to with
@@ -348,3 +444,8 @@ streaming tool that expects its own `LiveRequestQueue` is not tracked.
 - [`samples/runners/`](../../../samples/runners/README.md) - Archiving a
   finished conversation with `addSessionToMemory` and reading it back through a
   memory-search tool.
+
+## Related guides
+
+- [Apps](../apps/index.md) - `App`, `validateAppName`, `ResumabilityConfig`,
+  and `Runner` / `InMemoryRunner` integration.

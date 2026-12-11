@@ -26,6 +26,7 @@ import {Runner} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {Session} from '../sessions/session.js';
+import {Aclosing} from '../utils/context_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   convertSessionToEvalFormat,
@@ -35,6 +36,7 @@ import {
   EvalInvocation,
   EvalSessionInput,
   EvalSet,
+  EvalStatus,
   EvaluationItem,
   IntermediateAgentResponseItem,
   ToolUseItem,
@@ -43,9 +45,14 @@ import {
   isStrictlyInside,
   validatePathSegment,
 } from './utils/path_validation.js';
+export {prettyPrintEvalResult} from './utils/eval_pretty_print.js';
+export {EvalStatus};
 
 /**
  * Error message when evaluation dependencies are missing.
+ *
+ * @deprecated Retained for cross-SDK parity; evaluation runs natively in
+ * `@google/adk` without extra dependencies.
  */
 export const MISSING_EVAL_DEPENDENCIES_MESSAGE =
   'Eval module is not installed, please install via `pip install google-adk[eval]`.';
@@ -61,7 +68,7 @@ export const TOOL_TRAJECTORY_SCORE_KEY = 'tool_trajectory_avg_score';
 export const RESPONSE_MATCH_SCORE_KEY = 'response_match_score';
 
 /**
- * Metric key for LLM-based response evaluation score.
+ * Metric key for ROUGE-1 F-measure response evaluation score.
  */
 export const RESPONSE_EVALUATION_SCORE_KEY = 'response_evaluation_score';
 
@@ -77,15 +84,6 @@ export const DEFAULT_CRITERIA: Record<string, number> = {
   [TOOL_TRAJECTORY_SCORE_KEY]: 1.0,
   [RESPONSE_MATCH_SCORE_KEY]: 0.8,
 };
-
-/**
- * Outcome status of an evaluation metric or case.
- */
-export enum EvalStatus {
-  PASSED = 1,
-  FAILED = 2,
-  NOT_EVALUATED = 3,
-}
 
 /**
  * An evaluation metric definition and its pass threshold.
@@ -161,11 +159,55 @@ export interface AddSessionToEvalSetRequest {
 }
 
 /**
- * Request payload for running evaluations on an eval set (`run_eval`).
+ * Request payload for running evaluations on an eval set (`run_eval` / `run`).
  */
 export interface RunEvalRequest {
+  /**
+   * Identifiers of evaluation cases to run.
+   *
+   * @deprecated Use {@link evalCaseIds} instead.
+   */
   evalIds: string[];
+  /**
+   * Identifiers of evaluation cases to run; when empty or omitted, all cases
+   * in the eval set are run.
+   */
+  evalCaseIds?: string[];
+  /** Metrics and thresholds to evaluate. */
   evalMetrics: EvalMetric[];
+}
+
+/**
+ * Response payload returned after running evaluations on an eval set.
+ */
+export interface RunEvalResponse {
+  /** Per-case evaluation results produced by the evaluation run. */
+  runEvalResults: RunEvalResult[];
+}
+
+/**
+ * Request payload for creating a new evaluation set.
+ */
+export interface CreateEvalSetRequest {
+  /** Evaluation set definition to create. */
+  evalSet: EvalSet;
+}
+
+/**
+ * Response payload listing evaluation set identifiers for an application.
+ */
+export interface ListEvalSetsResponse {
+  /** Sorted identifiers of the available evaluation sets. */
+  evalSetIds: string[];
+}
+
+/**
+ * Response payload listing persisted evaluation result identifiers for an
+ * application.
+ */
+export interface ListEvalResultsResponse {
+  /** Identifiers of the persisted evaluation set results. */
+  evalResultIds: string[];
 }
 
 /**
@@ -345,7 +387,7 @@ export function getEvaluationCriteriaOrDefault(
       return (configData as {criteria: Record<string, number>}).criteria;
     }
     throw new Error(
-      `Invalid format for test_config.json at ${evalConfigFilePath}. Expected a 'criteria' dictionary.`,
+      `Invalid format for test_config.json at ${evalConfigFilePath}. Expected a 'criteria' object.`,
     );
   }
 
@@ -401,7 +443,7 @@ export async function getRootAgent(
 }
 
 /**
- * Attempts to retrieve an optional `reset_data` or `resetData` function from
+ * Attempts to retrieve an optional `resetData` or `reset_data` function from
  * the agent module.
  *
  * @param agentModuleFilePath File or directory path to the agent module.
@@ -420,10 +462,10 @@ export async function tryGetResetFunc(
         : undefined;
 
     const resetCandidate =
-      mod.reset_data ??
       mod.resetData ??
-      nestedAgent?.reset_data ??
-      nestedAgent?.resetData;
+      mod.reset_data ??
+      nestedAgent?.resetData ??
+      nestedAgent?.reset_data;
 
     if (typeof resetCandidate === 'function') {
       return resetCandidate as () => void | Promise<void>;
@@ -780,14 +822,16 @@ async function generateActualInvocations(
 
   try {
     for (const turn of evalCase.data) {
-      for await (const _event of runner.runAsync({
-        userId,
-        sessionId,
-        newMessage: {
-          role: 'user',
-          parts: [{text: turn.query}],
-        },
-      })) {
+      for await (const _event of new Aclosing(
+        runner.runAsync({
+          userId,
+          sessionId,
+          newMessage: {
+            role: 'user',
+            parts: [{text: turn.query}],
+          },
+        }),
+      )) {
         // Consume all events produced for this turn.
       }
     }

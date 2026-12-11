@@ -13,6 +13,7 @@ import {
   FunctionTool,
   Gemini,
   InvocationContext,
+  LiveRequestQueue,
   LlmAgent,
   LLMRegistry,
   LlmRequest,
@@ -28,6 +29,10 @@ import {
   Type,
 } from '@google/genai';
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
+import {
+  AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+  isAgentTransferLlmRequestProcessor,
+} from '../../../src/agents/processors/agent_transfer_llm_request_processor.js';
 import {BASIC_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/basic_llm_request_processor.js';
 
 const VERTEX_ENV_VAR = 'GOOGLE_GENAI_USE_VERTEXAI';
@@ -361,6 +366,86 @@ describe('BasicLlmRequestProcessor', () => {
     expect(llmRequest.liveConnectConfig.sessionResumption).toBeUndefined();
   });
 
+  it('omits undefined and runtime null audio transcription configs from liveConnectConfig and clears prior values', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const jsonNullConfig: RunConfig = JSON.parse(
+      '{"outputAudioTranscription": null, "inputAudioTranscription": null}',
+    );
+    for (const runConfig of [
+      createRunConfig({
+        outputAudioTranscription: undefined,
+        inputAudioTranscription: undefined,
+      }),
+      jsonNullConfig,
+    ]) {
+      const invocationContext = createMockInvocationContext(agent, runConfig);
+      const llmRequest = makeLlmRequest();
+      llmRequest.liveConnectConfig.outputAudioTranscription = {};
+      llmRequest.liveConnectConfig.inputAudioTranscription = {};
+
+      await runProcessor(invocationContext, llmRequest);
+
+      expect(
+        llmRequest.liveConnectConfig.outputAudioTranscription,
+      ).toBeUndefined();
+      expect(
+        llmRequest.liveConnectConfig.inputAudioTranscription,
+      ).toBeUndefined();
+      expect('outputAudioTranscription' in llmRequest.liveConnectConfig).toBe(
+        false,
+      );
+      expect('inputAudioTranscription' in llmRequest.liveConnectConfig).toBe(
+        false,
+      );
+    }
+  });
+
+  it('omits defaulted outputAudioTranscription on TEXT-only or supportCfc runs while keeping explicit configs', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+
+    const defaultRunConfig = createRunConfig();
+    defaultRunConfig.responseModalities = [Modality.TEXT];
+    const textDefaultReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(agent, defaultRunConfig),
+      textDefaultReq,
+    );
+    expect(
+      textDefaultReq.liveConnectConfig.outputAudioTranscription,
+    ).toBeUndefined();
+    expect(textDefaultReq.liveConnectConfig.inputAudioTranscription).toEqual(
+      {},
+    );
+
+    const cfcReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(agent, createRunConfig({supportCfc: true})),
+      cfcReq,
+    );
+    expect(cfcReq.liveConnectConfig.outputAudioTranscription).toBeUndefined();
+
+    const explicitTextReq = makeLlmRequest();
+    await runProcessor(
+      createMockInvocationContext(
+        agent,
+        createRunConfig({
+          responseModalities: [Modality.TEXT],
+          outputAudioTranscription: {},
+        }),
+      ),
+      explicitTextReq,
+    );
+    expect(explicitTextReq.liveConnectConfig.outputAudioTranscription).toEqual(
+      {},
+    );
+  });
+
   it('should not populate liveConnectConfig when runConfig is not set', async () => {
     const agent = new LlmAgent({
       name: 'test_agent',
@@ -396,5 +481,217 @@ describe('BasicLlmRequestProcessor', () => {
     }
 
     expect(events).toHaveLength(0);
+  });
+
+  describe('outputSchema gating for live, CFC, and transfer processors', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    class MockSubAgent extends BaseAgent {
+      constructor(name: string) {
+        super({name});
+      }
+      protected async *runAsyncImpl(_context: InvocationContext) {}
+      protected async *runLiveImpl(_context: InvocationContext) {}
+    }
+
+    it('identifies AgentTransferLlmRequestProcessor via type guard', () => {
+      expect(
+        isAgentTransferLlmRequestProcessor(
+          AGENT_TRANSFER_LLM_REQUEST_PROCESSOR,
+        ),
+      ).toBe(true);
+      expect(isAgentTransferLlmRequestProcessor({})).toBe(false);
+    });
+
+    it('skips setOutputSchema when liveRequestQueue or supportCfc is active', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+      const agent = new LlmAgent({
+        name: 'testAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: true,
+          project: 'test-project',
+          location: 'us-central1',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+
+      const liveQueue = new LiveRequestQueue();
+      liveQueue.close();
+      const liveContext = new InvocationContext({
+        invocationId: 'inv-live',
+        agent,
+        session: createSession({id: 'sess-live', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+        liveRequestQueue: liveQueue,
+      });
+      const liveRequest = makeLlmRequest();
+      await runProcessor(liveContext, liveRequest);
+      expect(liveRequest.config?.responseSchema).toBeUndefined();
+
+      const cfcContext = new InvocationContext({
+        invocationId: 'inv-cfc',
+        agent,
+        session: createSession({id: 'sess-cfc', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+        runConfig: createRunConfig({supportCfc: true}),
+      });
+      const cfcRequest = makeLlmRequest();
+      await runProcessor(cfcContext, cfcRequest);
+      expect(cfcRequest.config?.responseSchema).toBeUndefined();
+    });
+
+    it('checks AgentTransferLlmRequestProcessor presence when agent has subAgents', async () => {
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const model = new Gemini({
+        model: 'gemini-2.5-flash',
+        vertexai: false,
+        apiKey: 'test-key',
+      });
+      const subAgentWithTransfer = new MockSubAgent('helperSubWithTransfer');
+
+      const withTransferAgent = new LlmAgent({
+        name: 'withTransferAgent',
+        model,
+        outputSchema: OUTPUT_SCHEMA,
+        subAgents: [subAgentWithTransfer],
+      });
+      const withTransferReq = makeLlmRequest();
+      await runProcessor(
+        new InvocationContext({
+          invocationId: 'inv-with-transfer',
+          agent: withTransferAgent,
+          session: createSession({id: 'sess-1', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        }),
+        withTransferReq,
+      );
+      expect(withTransferReq.config?.responseSchema).toBeUndefined();
+
+      const subAgentWithoutTransfer = new MockSubAgent(
+        'helperSubWithoutTransfer',
+      );
+      const withoutTransferAgent = new LlmAgent({
+        name: 'withoutTransferAgent',
+        model,
+        outputSchema: OUTPUT_SCHEMA,
+        subAgents: [subAgentWithoutTransfer],
+      });
+      withoutTransferAgent.requestProcessors = [BASIC_LLM_REQUEST_PROCESSOR];
+      const withoutTransferReq = makeLlmRequest();
+      await runProcessor(
+        new InvocationContext({
+          invocationId: 'inv-without-transfer',
+          agent: withoutTransferAgent,
+          session: createSession({id: 'sess-2', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        }),
+        withoutTransferReq,
+      );
+      expect(withoutTransferReq.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+    });
+
+    it('skips setOutputSchema when toolsDict already has tools outside Vertex AI and sets it on Vertex AI Gemini 2.0+', async () => {
+      const dynamicTool = new FunctionTool({
+        name: 'dynamicTool',
+        description: 'Registered by an earlier request processor',
+        execute: () => 'ok',
+      });
+
+      vi.stubEnv(VERTEX_ENV_VAR, undefined);
+      const nonVertexAgent = new LlmAgent({
+        name: 'toolsDictNonVertexAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const nonVertexRequest = makeLlmRequest();
+      nonVertexRequest.toolsDict['dynamicTool'] = dynamicTool;
+      await runProcessor(
+        createMockInvocationContext(nonVertexAgent),
+        nonVertexRequest,
+      );
+      expect(nonVertexRequest.config?.responseSchema).toBeUndefined();
+      expect(nonVertexRequest.config?.responseMimeType).toBeUndefined();
+
+      vi.stubEnv(VERTEX_ENV_VAR, 'true');
+      const vertexAgent = new LlmAgent({
+        name: 'toolsDictVertexAgent',
+        model: new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: true,
+          project: 'test-project',
+          location: 'us-central1',
+        }),
+        outputSchema: OUTPUT_SCHEMA,
+      });
+      const vertexRequest = makeLlmRequest();
+      vertexRequest.toolsDict['dynamicTool'] = dynamicTool;
+      await runProcessor(
+        createMockInvocationContext(vertexAgent),
+        vertexRequest,
+      );
+      expect(vertexRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+      expect(vertexRequest.config?.responseMimeType).toBe('application/json');
+    });
+
+    it.each([
+      {
+        label:
+          'skips native responseSchema on non-Vertex child under LlmAgent parent with default transfer flags',
+        disallowTransferToParent: undefined,
+        disallowTransferToPeers: undefined,
+        expectNativeSchema: false,
+      },
+      {
+        label:
+          'keeps native responseSchema when parent and peer transfers are disallowed',
+        disallowTransferToParent: true,
+        disallowTransferToPeers: true,
+        expectNativeSchema: true,
+      },
+    ])(
+      '$label',
+      async ({
+        disallowTransferToParent,
+        disallowTransferToPeers,
+        expectNativeSchema,
+      }) => {
+        vi.stubEnv(VERTEX_ENV_VAR, undefined);
+        const model = new Gemini({
+          model: 'gemini-2.5-flash',
+          vertexai: false,
+          apiKey: 'test-key',
+        });
+        const child = new LlmAgent({
+          name: 'schemaChild',
+          model,
+          outputSchema: OUTPUT_SCHEMA,
+          disallowTransferToParent,
+          disallowTransferToPeers,
+        });
+        new LlmAgent({
+          name: 'llmParent',
+          model,
+          subAgents: [child],
+        });
+
+        const llmRequest = makeLlmRequest();
+        await runProcessor(createMockInvocationContext(child), llmRequest);
+
+        if (expectNativeSchema) {
+          expect(llmRequest.config?.responseSchema).toEqual(OUTPUT_SCHEMA);
+          expect(llmRequest.config?.responseMimeType).toBe('application/json');
+        } else {
+          expect(llmRequest.config?.responseSchema).toBeUndefined();
+          expect(llmRequest.config?.responseMimeType).toBeUndefined();
+        }
+      },
+    );
   });
 });

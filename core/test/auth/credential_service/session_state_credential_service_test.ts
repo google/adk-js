@@ -10,10 +10,18 @@ import {
   AuthCredentialTypes,
   AuthScheme,
   Context,
+  InMemorySessionService,
   SessionStateCredentialService,
   State,
+  createEvent,
+  createEventActions,
+  publicSession,
 } from '@google/adk';
 import {describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  isInternalStateKey,
+} from '../../../src/sessions/internal_state.js';
 import {logger} from '../../../src/utils/logger.js';
 
 /** A context whose session state is a real {@link State}. */
@@ -80,7 +88,7 @@ describe('SessionStateCredentialService', () => {
     const result = await service.loadCredential(authConfig, mockContext);
 
     expect(result).toEqual(credential);
-    expect(mockState.get).toHaveBeenCalledWith('my-key');
+    expect(mockState.get).toHaveBeenCalledWith(internalStateKey('cred_my-key'));
   });
 
   it('should return undefined if not in state', async () => {
@@ -103,7 +111,7 @@ describe('SessionStateCredentialService', () => {
     const result = await service.loadCredential(authConfig, mockContext);
 
     expect(result).toBeUndefined();
-    expect(mockState.get).toHaveBeenCalledWith('my-key');
+    expect(mockState.get).toHaveBeenCalledWith(internalStateKey('cred_my-key'));
   });
 
   it('should save credential to state', async () => {
@@ -130,7 +138,10 @@ describe('SessionStateCredentialService', () => {
 
     await service.saveCredential(authConfig, mockContext);
 
-    expect(mockState.set).toHaveBeenCalledWith('my-key', credential);
+    expect(mockState.set).toHaveBeenCalledWith(
+      internalStateKey('cred_my-key'),
+      credential,
+    );
   });
 
   it('should skip saving if no exchangedAuthCredential', async () => {
@@ -239,39 +250,35 @@ describe('SessionStateCredentialService', () => {
     const authConfig = createAuthConfig();
     const initialCredential = authConfig.exchangedAuthCredential!;
 
+    const stateKey = internalStateKey(`cred_${authConfig.credentialKey}`);
     expect(await service.loadCredential(authConfig, context)).toBeUndefined();
 
     await service.saveCredential(authConfig, context);
-    expect(state.get(authConfig.credentialKey)).toEqual(
-      withoutClientSecret(initialCredential),
-    );
+    expect(state.get(stateKey)).toEqual(withoutClientSecret(initialCredential));
     expect(await service.loadCredential(authConfig, context)).toEqual(
       initialCredential,
     );
-    expect(state.get(authConfig.credentialKey)).toEqual(
-      withoutClientSecret(initialCredential),
-    );
+    expect(state.get(stateKey)).toEqual(withoutClientSecret(initialCredential));
 
     const newCredential = createOAuth2Credential('new_client_id');
     await service.saveCredential(
       {...authConfig, exchangedAuthCredential: newCredential},
       context,
     );
-    expect(state.get(authConfig.credentialKey)).toEqual(
-      withoutClientSecret(newCredential),
-    );
+    expect(state.get(stateKey)).toEqual(withoutClientSecret(newCredential));
     expect(
       (await service.loadCredential(authConfig, context))?.oauth2?.clientId,
     ).toBe('new_client_id');
   });
 
-  it('writes the credential to session state under the credential key', async () => {
+  it('writes the credential to session state under the internal credential key', async () => {
     const service = new SessionStateCredentialService();
     const state = new State();
     const context = createStateContext(state);
     const authConfig = createAuthConfig();
+    const stateKey = internalStateKey(`cred_${authConfig.credentialKey}`);
 
-    state.set(authConfig.credentialKey, {
+    state.set(stateKey, {
       authType: AuthCredentialTypes.OAUTH2,
       oauth2: {
         clientId: 'direct_client_id',
@@ -286,7 +293,7 @@ describe('SessionStateCredentialService', () => {
     expect(loaded?.oauth2?.clientSecret).toBe('mock_client_id-secret');
 
     await service.saveCredential(authConfig, context);
-    expect(state.get(authConfig.credentialKey)).toEqual(
+    expect(state.get(stateKey)).toEqual(
       withoutClientSecret(authConfig.exchangedAuthCredential!),
     );
   });
@@ -309,7 +316,8 @@ describe('SessionStateCredentialService', () => {
 
     await service.saveCredential(authConfig, createStateContext(state));
 
-    const stored = state.get<AuthCredential>(authConfig.credentialKey);
+    const stateKey = internalStateKey(`cred_${authConfig.credentialKey}`);
+    const stored = state.get<AuthCredential>(stateKey);
     expect(stored?.oauth2?.clientSecret).toBeUndefined();
     expect(stored?.oauth2?.accessToken).toBe('mock-access');
     expect(stored?.oauth2?.refreshToken).toBe('mock-refresh');
@@ -372,17 +380,22 @@ describe('SessionStateCredentialService', () => {
     expect(result?.oauth2?.accessToken).toBe('mock-access');
     expect(result?.oauth2?.refreshToken).toBe('mock-refresh');
     expect(
-      state.get<AuthCredential>(authConfig.credentialKey)?.oauth2?.clientSecret,
+      state.get<AuthCredential>(
+        internalStateKey(`cred_${authConfig.credentialKey}`),
+      )?.oauth2?.clientSecret,
     ).toBeUndefined();
   });
 
-  it('ignores non-credential values stored under the credential key', async () => {
+  it('ignores non-credential values stored under the internal credential key', async () => {
     const service = new SessionStateCredentialService();
     const state = new State();
     const authConfig = createAuthConfig();
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
 
-    state.set(authConfig.credentialKey, 'mock-access');
+    state.set(
+      internalStateKey(`cred_${authConfig.credentialKey}`),
+      'mock-access',
+    );
 
     const result = await service.loadCredential(
       authConfig,
@@ -396,5 +409,81 @@ describe('SessionStateCredentialService', () => {
       ),
     );
     warnSpy.mockRestore();
+  });
+
+  it('ignores credentials stored under the legacy unprefixed credentialKey', async () => {
+    const service = new SessionStateCredentialService();
+    const state = new State();
+    const authConfig = createAuthConfig();
+    state.set(authConfig.credentialKey, {
+      authType: AuthCredentialTypes.API_KEY,
+      apiKey: 'legacy-forged-key',
+    } satisfies AuthCredential);
+
+    expect(
+      await service.loadCredential(authConfig, createStateContext(state)),
+    ).toBeUndefined();
+  });
+
+  it('cannot be pre-seeded by caller createSession state and is redacted by publicSession', async () => {
+    const service = new SessionStateCredentialService();
+    const sessionService = new InMemorySessionService();
+    const authConfig = createAuthConfig({
+      credentialKey: 'oauth-key',
+      credential: {
+        authType: AuthCredentialTypes.OAUTH2,
+        oauth2: {
+          clientId: 'client-id',
+          clientSecret: 'client-secret',
+          accessToken: 'real-oauth-token',
+          refreshToken: 'real-refresh-token',
+        },
+      },
+    });
+    const internalKey = internalStateKey(`cred_${authConfig.credentialKey}`);
+    expect(isInternalStateKey(internalKey)).toBe(true);
+
+    const session = await sessionService.createSession({
+      appName: 'test-app',
+      userId: 'user-1',
+      state: {
+        visibleKey: 'visible',
+        [authConfig.credentialKey]: {
+          authType: AuthCredentialTypes.API_KEY,
+          apiKey: 'caller-injected-legacy',
+        },
+        [internalKey]: {
+          authType: AuthCredentialTypes.API_KEY,
+          apiKey: 'caller-injected-internal',
+        },
+      },
+    });
+
+    expect(
+      await service.loadCredential(
+        authConfig,
+        createStateContext(new State(session.state)),
+      ),
+    ).toBeUndefined();
+
+    const stateDelta: Record<string, unknown> = {};
+    const state = new State(session.state, stateDelta);
+    await service.saveCredential(authConfig, createStateContext(state));
+    await sessionService.appendEvent({
+      session,
+      event: createEvent({
+        author: 'agent',
+        actions: createEventActions({stateDelta}),
+      }),
+    });
+
+    const sanitized = publicSession(session);
+    expect(sanitized.state['visibleKey']).toBe('visible');
+    expect(sanitized.state[internalKey]).toBeUndefined();
+    expect(
+      sanitized.events[0]?.actions.stateDelta[internalKey],
+    ).toBeUndefined();
+    expect(JSON.stringify(sanitized)).not.toContain('real-oauth-token');
+    expect(JSON.stringify(sanitized)).not.toContain('real-refresh-token');
   });
 });

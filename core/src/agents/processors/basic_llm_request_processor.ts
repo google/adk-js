@@ -5,11 +5,87 @@
  */
 
 import {Event} from '../../events/event.js';
+import {isBaseLlm} from '../../models/base_llm.js';
 import {LlmRequest, setOutputSchema} from '../../models/llm_request.js';
 import {canUseOutputSchemaWithTools} from '../../utils/output_schema_utils.js';
 import {InvocationContext} from '../invocation_context.js';
-import {isLlmAgent} from '../llm_agent.js';
+import {isLlmAgent, LlmAgent} from '../llm_agent.js';
+import {shouldIncludeOutputAudioTranscription} from '../run_config.js';
+import {
+  hasTransferTargets,
+  isAgentTransferLlmRequestProcessor,
+} from './agent_transfer_llm_request_processor.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
+
+/**
+ * Returns whether the agent exposes function tools (directly via `agent.tools`
+ * or via an active `transfer_to_agent` processor with reachable targets).
+ */
+export function hasFunctionTools(agent: LlmAgent): boolean {
+  return (
+    Boolean(agent.tools?.length) ||
+    (Boolean(
+      agent.requestProcessors?.some(isAgentTransferLlmRequestProcessor),
+    ) &&
+      hasTransferTargets(agent))
+  );
+}
+
+function isStructuredOutputTurn(
+  agent: LlmAgent,
+  invocationContext: InvocationContext,
+): boolean {
+  return (
+    agent.mode !== 'task' &&
+    !invocationContext.liveRequestQueue &&
+    !invocationContext.runConfig?.supportCfc
+  );
+}
+
+function hasRequestTools(agent: LlmAgent, llmRequest: LlmRequest): boolean {
+  return (
+    hasFunctionTools(agent) || Object.keys(llmRequest.toolsDict).length > 0
+  );
+}
+
+function needsOutputSchemaToolCheck(
+  agent: LlmAgent,
+  invocationContext: InvocationContext,
+  llmRequest: LlmRequest,
+): boolean {
+  return (
+    Boolean(agent.outputSchema) &&
+    isStructuredOutputTurn(agent, invocationContext) &&
+    hasRequestTools(agent, llmRequest)
+  );
+}
+
+/**
+ * Returns whether the turn must use `SetModelResponseTool` rather than native
+ * `responseSchema` enforcement for structured output, resolving model overrides
+ * through `LlmAgent.resolveLlm` while preserving concrete `BaseLlm`
+ * capability flags.
+ *
+ * @internal
+ */
+export async function resolveShouldUseSetModelResponseTool({
+  agent,
+  invocationContext,
+  llmRequest,
+}: {
+  agent: LlmAgent;
+  invocationContext: InvocationContext;
+  llmRequest: LlmRequest;
+}): Promise<boolean> {
+  if (!needsOutputSchemaToolCheck(agent, invocationContext, llmRequest)) {
+    return false;
+  }
+  const configured = agent.configuredModel;
+  const model = isBaseLlm(configured)
+    ? configured
+    : await agent.resolveLlm(invocationContext);
+  return !canUseOutputSchemaWithTools(model);
+}
 
 /**
  * Populates the {@link LlmRequest} with model configuration derived from the
@@ -34,10 +110,17 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
       return;
     }
 
+    const llm = await agent.resolveLlm(invocationContext);
+    if (invocationContext.abortSignal?.aborted) {
+      return;
+    }
+
     // set model string, not model instance.
-    llmRequest.model = agent.canonicalModel.model;
+    llmRequest.model = llm.model;
 
     llmRequest.config = {...(agent.generateContentConfig ?? {})};
+    const configured = agent.configuredModel;
+    const capabilityModel = isBaseLlm(configured) ? configured : llm;
     // Models that cannot take an output schema alongside tools get the
     // prompt-based `set_model_response` workaround instead, injected by
     // `LlmAgent.runOneStepAsync` and the instructions processor.
@@ -46,32 +129,45 @@ export class BasicLlmRequestProcessor extends BaseLlmRequestProcessor {
     // response mime type).
     if (
       agent.outputSchema &&
-      agent.mode !== 'task' &&
-      (!agent.tools?.length ||
-        canUseOutputSchemaWithTools(agent.canonicalModel))
+      isStructuredOutputTurn(agent, invocationContext) &&
+      (!hasRequestTools(agent, llmRequest) ||
+        canUseOutputSchemaWithTools(capabilityModel))
     ) {
       setOutputSchema(llmRequest, agent.outputSchema);
     }
 
     if (invocationContext.runConfig) {
+      const {runConfig} = invocationContext;
       llmRequest.liveConnectConfig.responseModalities =
-        invocationContext.runConfig.responseModalities;
-      llmRequest.liveConnectConfig.speechConfig =
-        invocationContext.runConfig.speechConfig;
-      llmRequest.liveConnectConfig.outputAudioTranscription =
-        invocationContext.runConfig.outputAudioTranscription;
-      llmRequest.liveConnectConfig.inputAudioTranscription =
-        invocationContext.runConfig.inputAudioTranscription;
+        runConfig.responseModalities;
+      llmRequest.liveConnectConfig.speechConfig = runConfig.speechConfig;
+      if (
+        runConfig.outputAudioTranscription != null &&
+        shouldIncludeOutputAudioTranscription(
+          runConfig,
+          llmRequest.liveConnectConfig.responseModalities,
+        )
+      ) {
+        llmRequest.liveConnectConfig.outputAudioTranscription =
+          runConfig.outputAudioTranscription;
+      } else {
+        delete llmRequest.liveConnectConfig.outputAudioTranscription;
+      }
+      if (runConfig.inputAudioTranscription != null) {
+        llmRequest.liveConnectConfig.inputAudioTranscription =
+          runConfig.inputAudioTranscription;
+      } else {
+        delete llmRequest.liveConnectConfig.inputAudioTranscription;
+      }
       llmRequest.liveConnectConfig.realtimeInputConfig =
-        invocationContext.runConfig.realtimeInputConfig;
+        runConfig.realtimeInputConfig;
       llmRequest.liveConnectConfig.enableAffectiveDialog =
-        invocationContext.runConfig.enableAffectiveDialog;
-      llmRequest.liveConnectConfig.proactivity =
-        invocationContext.runConfig.proactivity;
-      llmRequest.liveConnectConfig.sessionResumption = invocationContext
-        .runConfig.sessionResumption
-        ? {...invocationContext.runConfig.sessionResumption}
-        : undefined;
+        runConfig.enableAffectiveDialog;
+      llmRequest.liveConnectConfig.proactivity = runConfig.proactivity;
+      llmRequest.liveConnectConfig.sessionResumption =
+        runConfig.sessionResumption
+          ? {...runConfig.sessionResumption}
+          : undefined;
     }
   }
 }

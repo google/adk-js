@@ -6,7 +6,10 @@
 
 import type {Attributes, Span} from '@opentelemetry/api';
 
-import {isCompactedEvent} from '../../../../events/compacted_event.js';
+import {
+  getCompactionEndTimestamp,
+  getCompactionStartTimestamp,
+} from '../../../../context/compaction_utils.js';
 import type {Event} from '../../../../events/event.js';
 import {toSnakeCaseName} from '../../../../utils/case_utils.js';
 import {GenAiAttr} from '../common/attributes.js';
@@ -45,19 +48,25 @@ export function buildCompactionResultAttributes(
   eventsAfter: readonly Event[],
 ): Attributes {
   const before = new Set(eventsBefore);
-  const compactedEvent = eventsAfter
-    .filter((event) => !before.has(event))
-    .find(isCompactedEvent);
-  if (!compactedEvent) {
-    return {};
+  for (const event of eventsAfter) {
+    if (before.has(event)) {
+      continue;
+    }
+    const startTime = getCompactionStartTimestamp(event);
+    const endTime = getCompactionEndTimestamp(event);
+    if (startTime === undefined || endTime === undefined) {
+      continue;
+    }
+    return {
+      [GenAiAttr.COMPACTION_EVENT_COUNT]: eventsBefore.filter(
+        (beforeEvent) =>
+          beforeEvent.timestamp >= startTime &&
+          beforeEvent.timestamp <= endTime,
+      ).length,
+      [GenAiAttr.COMPACTION_RESULT_EVENT_ID]: event.id,
+      [GenAiAttr.COMPACTION_START_TIMESTAMP]: startTime,
+      [GenAiAttr.COMPACTION_END_TIMESTAMP]: endTime,
+    };
   }
-  const {startTime, endTime} = compactedEvent;
-  return {
-    [GenAiAttr.COMPACTION_EVENT_COUNT]: eventsBefore.filter(
-      (event) => event.timestamp >= startTime && event.timestamp <= endTime,
-    ).length,
-    [GenAiAttr.COMPACTION_RESULT_EVENT_ID]: compactedEvent.id,
-    [GenAiAttr.COMPACTION_START_TIMESTAMP]: startTime,
-    [GenAiAttr.COMPACTION_END_TIMESTAMP]: endTime,
-  };
+  return {};
 }

@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GcsArtifactService} from '@google/adk';
-import {describe, expect, it, vi} from 'vitest';
+import {GcsArtifactService, InputValidationError} from '@google/adk';
+import type {Part} from '@google/genai';
+import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {runArtifactServiceTests} from './artifact_service_test_utils.js';
 
 const {StorageMock, storageMock} = vi.hoisted(() => {
@@ -343,6 +344,54 @@ describe('GcsArtifactService', () => {
       expect(loaded?.text).toBe('hello world');
     });
 
+    it('saves and loads an empty-string text artifact', async () => {
+      storageMock.buckets.clear();
+      const service = new GcsArtifactService(bucketName);
+
+      const version = await service.saveArtifact({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+        filename: 'empty.txt',
+        artifact: {text: ''},
+      });
+      expect(version).toBe(0);
+
+      const entry = storageMock
+        .bucket(bucketName)
+        .files.get('test-app/test-user/test-session/empty.txt/0');
+      expect(entry?.metadata['adkIsText']).toBe('true');
+
+      const loaded = await service.loadArtifact({
+        appName: 'test-app',
+        userId: 'test-user',
+        sessionId: 'test-session',
+        filename: 'empty.txt',
+      });
+      expect(loaded?.text).toBe('');
+    });
+
+    it('rejects a text artifact with null text from decoded JSON', async () => {
+      storageMock.buckets.clear();
+      StorageMock.mockClear();
+      const service = new GcsArtifactService(bucketName);
+      const nullTextArtifact: Part = JSON.parse('{"text":null}');
+
+      await expect(
+        service.saveArtifact({
+          appName: 'test-app',
+          userId: 'test-user',
+          sessionId: 'test-session',
+          filename: 'null.txt',
+          artifact: nullTextArtifact,
+        }),
+      ).rejects.toThrow(
+        'Artifact must have either inlineData or text content.',
+      );
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
     it('loads a pre-existing text artifact saved before adkIsText existed', async () => {
       storageMock.buckets.clear();
       const service = new GcsArtifactService(bucketName);
@@ -590,6 +639,324 @@ describe('GcsArtifactService', () => {
         filename: 'doc/nested',
       });
       expect(nested?.text).toBe('nested v0');
+    });
+  });
+
+  describe('input validation', () => {
+    const validRequest = {
+      appName: 'test-app',
+      userId: 'test-user',
+      sessionId: 'test-session',
+      filename: 'report.txt',
+    };
+    const invalidInputs = [
+      '../',
+      'user/..',
+      '/etc/passwd',
+      'a\x00b',
+      '..',
+      'user:../secret',
+    ];
+    let service: GcsArtifactService;
+
+    beforeEach(() => {
+      storageMock.buckets.clear();
+      StorageMock.mockClear();
+      service = new GcsArtifactService(bucketName);
+    });
+
+    const keyFieldCases: Array<
+      [field: 'appName' | 'userId' | 'sessionId' | 'filename', value: string]
+    > = (['appName', 'userId', 'sessionId', 'filename'] as const).flatMap(
+      (field) =>
+        invalidInputs.map((value): [typeof field, string] => [field, value]),
+    );
+
+    it.each(keyFieldCases)(
+      'rejects invalid %s (%j) across artifact operations before contacting GCS',
+      async (field, invalidValue) => {
+        const request = {...validRequest, [field]: invalidValue};
+
+        await expect(
+          service.saveArtifact({...request, artifact: {text: 'payload'}}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(service.loadArtifact(request)).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        await expect(service.deleteArtifact(request)).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        await expect(service.listVersions(request)).rejects.toBeInstanceOf(
+          InputValidationError,
+        );
+        await expect(
+          service.listArtifactVersions(request),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          service.getArtifactVersion(request),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    const listKeysFieldCases: Array<
+      [field: 'appName' | 'userId' | 'sessionId', value: string]
+    > = (['appName', 'userId', 'sessionId'] as const).flatMap((field) =>
+      invalidInputs.map((value): [typeof field, string] => [field, value]),
+    );
+
+    it.each(listKeysFieldCases)(
+      'rejects invalid %s (%j) in listArtifactKeys before contacting GCS',
+      async (field, invalidValue) => {
+        await expect(
+          service.listArtifactKeys({
+            appName: validRequest.appName,
+            userId: validRequest.userId,
+            sessionId: validRequest.sessionId,
+            [field]: invalidValue,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects reserved sessionId user for non-user-prefixed files across session-scoped operations before contacting GCS', async () => {
+      const reservedRequest = {...validRequest, sessionId: 'user'};
+      const expectedError = new InputValidationError(
+        "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
+      );
+
+      await expect(
+        service.saveArtifact({...reservedRequest, artifact: {text: 'payload'}}),
+      ).rejects.toThrow(expectedError);
+      await expect(service.loadArtifact(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(service.deleteArtifact(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(service.listVersions(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(
+        service.listArtifactVersions(reservedRequest),
+      ).rejects.toThrow(expectedError);
+      await expect(service.getArtifactVersion(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('allows user-scoped artifacts and single-listing listArtifactKeys when sessionId is user', async () => {
+      const userScopedRequest = {
+        ...validRequest,
+        sessionId: 'user',
+        filename: 'user:pref.txt',
+      };
+
+      await expect(
+        service.saveArtifact({
+          ...userScopedRequest,
+          artifact: {text: 'user-pref'},
+        }),
+      ).resolves.toBe(0);
+
+      const bucket = storageMock.bucket(bucketName);
+      const getFilesSpy = vi.spyOn(bucket, 'getFiles');
+
+      try {
+        expect((await service.loadArtifact(userScopedRequest))?.text).toBe(
+          'user-pref',
+        );
+        expect(await service.listVersions(userScopedRequest)).toEqual([0]);
+        expect(
+          await service.listArtifactVersions(userScopedRequest),
+        ).toHaveLength(1);
+        expect(
+          (await service.getArtifactVersion(userScopedRequest))?.version,
+        ).toBe(0);
+        getFilesSpy.mockClear();
+        expect(
+          await service.listArtifactKeys({
+            appName: validRequest.appName,
+            userId: validRequest.userId,
+            sessionId: 'user',
+          }),
+        ).toEqual(['user:pref.txt']);
+        expect(getFilesSpy).toHaveBeenCalledTimes(1);
+        expect(getFilesSpy).toHaveBeenLastCalledWith({
+          prefix: `${validRequest.appName}/${validRequest.userId}/user/`,
+        });
+
+        await service.deleteArtifact(userScopedRequest);
+        expect(await service.loadArtifact(userScopedRequest)).toBeUndefined();
+      } finally {
+        getFilesSpy.mockRestore();
+      }
+    });
+
+    it('accepts +, :, Unicode, spaces, and non-traversal leading dots in appName, userId, and sessionId', async () => {
+      const request = {
+        appName: 'app:v1+prod',
+        userId: 'alice+work@example.com',
+        sessionId: '.hidden session José',
+        filename: 'notes.txt',
+      };
+
+      const version = await service.saveArtifact({
+        ...request,
+        artifact: {text: 'hello unicode'},
+      });
+
+      expect(version).toBe(0);
+      expect((await service.loadArtifact(request))?.text).toBe('hello unicode');
+      expect(
+        await service.listArtifactKeys({
+          appName: request.appName,
+          userId: request.userId,
+          sessionId: request.sessionId,
+        }),
+      ).toEqual(['notes.txt']);
+      await service.deleteArtifact(request);
+      expect(await service.loadArtifact(request)).toBeUndefined();
+    });
+
+    it.each([-1, 1.5])(
+      'rejects invalid version %s on loadArtifact and getArtifactVersion before contacting GCS',
+      async (invalidVersion) => {
+        await expect(
+          service.loadArtifact({...validRequest, version: invalidVersion}),
+        ).rejects.toBeInstanceOf(InputValidationError);
+        await expect(
+          service.getArtifactVersion({
+            ...validRequest,
+            version: invalidVersion,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+
+        expect(StorageMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows valid user-scoped and nested artifact paths', async () => {
+      const userFilename = 'user:prefs/theme.json';
+      const nestedFilename = 'reports/2026/summary.txt';
+
+      const userVersion = await service.saveArtifact({
+        ...validRequest,
+        filename: userFilename,
+        artifact: {text: '{"theme":"dark"}'},
+      });
+      const nestedVersion = await service.saveArtifact({
+        ...validRequest,
+        filename: nestedFilename,
+        artifact: {text: 'quarterly summary'},
+      });
+
+      expect(userVersion).toBe(0);
+      expect(nestedVersion).toBe(0);
+      expect(
+        (
+          await service.loadArtifact({
+            ...validRequest,
+            filename: userFilename,
+          })
+        )?.text,
+      ).toBe('{"theme":"dark"}');
+      expect(
+        (
+          await service.loadArtifact({
+            ...validRequest,
+            filename: nestedFilename,
+          })
+        )?.text,
+      ).toBe('quarterly summary');
+      expect(
+        await service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+          sessionId: validRequest.sessionId,
+        }),
+      ).toEqual([nestedFilename, userFilename]);
+    });
+
+    it('rejects omitted sessionId for session-scoped operations before contacting GCS', async () => {
+      const omittedSessionRequest = {
+        appName: validRequest.appName,
+        userId: validRequest.userId,
+        filename: validRequest.filename,
+      };
+
+      await expect(
+        service.saveArtifact({
+          ...omittedSessionRequest,
+          artifact: {text: 'payload'},
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.loadArtifact(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.deleteArtifact(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listVersions(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.listArtifactVersions(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+      await expect(
+        service.getArtifactVersion(omittedSessionRequest),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('rejects empty sessionId in listArtifactKeys before contacting GCS', async () => {
+      await expect(
+        service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+          sessionId: '',
+        }),
+      ).rejects.toBeInstanceOf(InputValidationError);
+
+      expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('queries only the user prefix in listArtifactKeys when sessionId is omitted', async () => {
+      await service.saveArtifact({
+        ...validRequest,
+        filename: 'session-only.txt',
+        artifact: {text: 'session'},
+      });
+      await service.saveArtifact({
+        appName: validRequest.appName,
+        userId: validRequest.userId,
+        filename: 'user:prefs.json',
+        artifact: {text: '{}'},
+      });
+
+      const bucket = storageMock.bucket(bucketName);
+      const getFilesSpy = vi.spyOn(bucket, 'getFiles');
+
+      try {
+        const keys = await service.listArtifactKeys({
+          appName: validRequest.appName,
+          userId: validRequest.userId,
+        });
+
+        expect(keys).toEqual(['user:prefs.json']);
+        expect(getFilesSpy).toHaveBeenCalledTimes(1);
+        expect(getFilesSpy).toHaveBeenCalledWith({
+          prefix: `${validRequest.appName}/${validRequest.userId}/user/`,
+        });
+      } finally {
+        getFilesSpy.mockRestore();
+      }
     });
   });
 });

@@ -7,7 +7,7 @@
 
 ## Introduction
 
-`AnthropicLlm` translates ADK `LlmRequest` payloads into Anthropic Messages API calls via `@anthropic-ai/sdk` and converts the returned `Anthropic.Message` into an `LlmResponse`. `Claude` inherits all request and response conversion from `AnthropicLlm` and overrides only `createClient()` to build an `AnthropicVertex` client from `@anthropic-ai/vertex-sdk`. The package exports `AnthropicLlm`, `AnthropicLlmParams`, `isAnthropicLlm`, `Claude`, `ClaudeParams`, `isClaude`, `MAX_TOKEN`, `ClaudeRole`, `ClaudeMessageBlockParam`, `ToolUseIdSanitizer`, `contentToMessageParam`, and `partToMessageBlock`.
+`AnthropicLlm` translates ADK `LlmRequest` payloads into Anthropic Messages API calls via `@anthropic-ai/sdk` and converts either the returned `Anthropic.Message` or streaming `RawMessageStreamEvent` stream into `LlmResponse` events. `Claude` inherits all request and response conversion from `AnthropicLlm` and overrides only `createClient()` to build an `AnthropicVertex` client from `@anthropic-ai/vertex-sdk`. The package exports `AnthropicLlm`, `AnthropicLlmParams`, `isAnthropicLlm`, `Claude`, `ClaudeParams`, `isClaude`, `MAX_TOKEN`, `ClaudeRole`, `ClaudeMessageBlockParam`, `ToolUseIdSanitizer`, `contentToMessageParam`, and `partToMessageBlock`.
 
 ## Installation and environment setup
 
@@ -127,7 +127,19 @@ Current Claude model identifiers on Vertex AI include:
 | `model`     | `string` | `'claude-sonnet-4-6@default'` | The Vertex AI Claude model identifier passed to `client.messages.create`.                                   |
 | `maxTokens` | `number` | `8192`                        | Default `max_tokens` passed to `client.messages.create` when `llmRequest.config?.maxOutputTokens` is unset. |
 
-Each call requests `llmRequest.config?.maxOutputTokens ?? maxTokens` output tokens (`max_tokens`, defaulting to `8192`). When `generateContentAsync` receives an `AbortSignal`, it forwards `{signal: abortSignal}` to `client.messages.create`.
+Each call requests `llmRequest.config?.maxOutputTokens ?? maxTokens` output tokens (`max_tokens`, defaulting to `8192`). `generateContentAsync(llmRequest, stream, abortSignal)` forwards `{signal: abortSignal}` to `client.messages.create` when an `AbortSignal` is provided, and populates `LlmResponse.modelVersion` from `message.model` (non-streaming) or `message_start` `event.message.model` (streaming).
+
+## Streaming (`stream: true` and `StreamingMode.SSE`)
+
+Calling `generateContentAsync(llmRequest, true, abortSignal)` directly or running an `LlmAgent` with `runConfig: {streamingMode: StreamingMode.SSE}` sends `{...requestParams, stream: true}` to `client.messages.create` and translates the resulting `RawMessageStreamEvent` stream:
+
+- **Partial chunks (`partial: true`)**: Incremental `LlmResponse` events omit `finishReason` (keeping telemetry spans open until completion) and stream for:
+  - Non-empty `thinking_delta` events (and non-empty initial `thinking` blocks) as `{text, thought: true}` parts without signatures.
+  - Text chunks (`text_delta` and initial `text` blocks): leading whitespace is buffered per block until the first non-whitespace character arrives (avoiding orphan partial chunks for whitespace-only blocks), then flushed with that chunk, and all subsequent non-empty deltas stream verbatim preserving whitespace and newlines.
+  - `tool_use` `content_block_start` (`{functionCall: {id, name, willContinue: true}}`) and `input_json_delta` chunks with incremental `partialArgs` from `JsonPathTracker` and `willContinue: true` (setting `modelVersion` from `message_start` or falling back to the requested model).
+- **Silent accumulation and ignored events**: `signature_delta` events and `redacted_thinking` blocks accumulate silently until the final `partial: false` response so encrypted signatures round-trip without leaking opaque strings as partial text. Server-tool `content_block_start` block types and `citations_delta` events are ignored gracefully.
+- **Final aggregated response (`partial: false`)**: Blocks are ordered numerically by block index, empty or whitespace-only whole `text` blocks are skipped, non-truncated `tool_use` JSON arguments are parsed into plain objects (defaulting empty or whitespace-only JSON to `{}`), and `finishReason`, `usageMetadata`, `cacheCreationTokenCount`, and `modelVersion` are attached.
+- **Cancellation and unexpected EOF**: If `abortSignal` aborts mid-stream, iteration exits cleanly without parsing incomplete tool arguments or emitting a final response, and early consumer `break` aborts the underlying stream controller in `finally`. If a stream ends without `message_stop` or `stop_reason`, `tool_use` blocks are omitted without parsing incomplete JSON and the final response carries `finishReason: FinishReason.FINISH_REASON_UNSPECIFIED` with `errorCode: FinishReason.FINISH_REASON_UNSPECIFIED` and a stream-ended `errorMessage`.
 
 ## Finish reason mapping
 
@@ -145,14 +157,18 @@ Each call requests `llmRequest.config?.maxOutputTokens ?? maxTokens` output toke
 When an `LlmAgent` is configured with tools, `AnthropicLlm` and `Claude` translate ADK tool declarations and tool execution turns as follows:
 
 1. **Tool collection**: Collects `functionDeclarations` across every `Tool` entry in `llmRequest.config?.tools`.
-2. **Schema conversion**: Converts `FunctionDeclaration.parameters` (`@google/genai` `Schema` with uppercase `Type` enums) into lowercase JSON Schema via `genaiSchemaToJsonSchema` with `input_schema.type` set to `'object'`, or passes `FunctionDeclaration.parametersJsonSchema` through directly.
+2. **Schema conversion**: Converts `FunctionDeclaration.parameters` via `genaiSchemaToJsonSchema`, clones the resulting schema, and omits an empty top-level `required` array. When `FunctionDeclaration.parametersJsonSchema` is set, it clones that schema instead. In both cases, it recursively lowercases JSON Schema `type` values across subschema keywords and sets `input_schema.type` to `'object'` with `properties` defaulting to `{}`.
 3. **Tool choice**: When `tools` contains one or more function declarations, sets `tool_choice` to `{type: 'auto'}`.
-4. **Tool-use ID preservation and sanitization**: Client-generated `adk-*` function call and response IDs are preserved in `LlmRequest.contents` for Claude requests, and any missing or invalid `tool_use` / `tool_result` IDs (not matching `^[a-zA-Z0-9_-]+$`) are mapped consistently within each request to `toolu_fallback_<N>`.
+4. **Tool-use ID preservation and sanitization**: Client-generated `adk-*` function call and response IDs are preserved in `LlmRequest.contents` for Claude requests, and any missing or invalid `tool_use` / `tool_result` IDs (not matching `^[a-zA-Z0-9_-]{1,128}$`) are mapped consistently within each request to `toolu_fallback_<N>`.
 5. **Tool result serialization**: Converts each `functionResponse` part into a `tool_result` block:
    - When `'result'` is the sole key in `response`, string values of `response.result` are sent unchanged, non-null structured values (`object`, `array`, `number`, `boolean`) are serialized with `JSON.stringify(response.result)`, and `null` or `undefined` becomes `''`.
    - When `response` contains any other keys (including sibling keys alongside `'result'`), the non-empty `response` object is serialized with `JSON.stringify(response)`.
    - Sets `is_error: true` when `response.is_error`, `response.isError`, or `response.error` is truthy, and `false` otherwise.
-6. **Truncated tool calls**: When `message.stop_reason` is `'max_tokens'` or `'model_context_window_exceeded'`, `tool_use` blocks are omitted from `LlmResponse.content.parts` so incomplete tool arguments are not executed.
+6. **Truncated tool calls, safety refusals, and empty non-`STOP` responses**:
+   - When `stop_reason` is `'max_tokens'` or `'model_context_window_exceeded'` and the final content block is a `tool_use` block, `tool_use` blocks are omitted without parsing incomplete JSON so partial tool arguments are not executed, preceding text and thinking parts stay intact, `errorCode` is set to `FinishReason.MAX_TOKENS`, and `errorMessage` advises increasing `maxOutputTokens` or shortening the context and retrying.
+   - When `stop_reason` is `'refusal'`, `tool_use` blocks are omitted in both streaming and non-streaming modes (without parsing incomplete JSON in streaming mode), `errorCode` is set to `FinishReason.SAFETY`, and `errorMessage` reports that tool calls were not returned while preserving any preceding text or thinking parts.
+   - When a non-`STOP` response has no non-thought text and no `functionCall` parts (such as `'refusal'` or `'max_tokens'` with only thinking or whitespace) and no truncated-tool error was set, `errorCode` is set to `finishReason` and `errorMessage` reports `Claude stopped with <finishReason> (<stopReason>) and no content.`.
+   - Whenever no parts remain, `LlmResponse.content` is omitted (`undefined`) so `LlmAgent` persists the error and token usage metadata rather than discarding an empty-parts response.
 
 ## Extended thinking
 
@@ -192,31 +208,76 @@ export const rootAgent = new LlmAgent({
   - `redacted_thinking` blocks convert to `Part` objects with `{thought: true, thoughtSignature: block.data}` (with `text` omitted).
   - Empty or whitespace-only `text` blocks in the Anthropic response are skipped when building `LlmResponse.content.parts`.
 - **Request conversion and round-tripping**:
-  - `Part` objects with `thought: true` and non-empty `text` convert back to `{type: 'thinking', thinking: part.text, signature: part.thoughtSignature ?? ''}`.
+  - `Part` objects with `thought: true` and non-empty `text` (or `text: ''` with a non-empty `thoughtSignature`) convert back to `{type: 'thinking', thinking: part.text, signature: part.thoughtSignature ?? ''}`.
   - `Part` objects with `thought: true`, no `text`, and a non-empty `thoughtSignature` convert back to `{type: 'redacted_thinking', data: part.thoughtSignature}`.
-  - Bare `{thought: true}` parts with neither non-empty `text` nor a non-empty `thoughtSignature` throw an error.
+  - `{thought: true}` parts without non-empty `text` and without a non-empty `thoughtSignature` throw an error when passed directly to `partToMessageBlock`.
   - Content-free `thoughtSignature` parts (for example, trailing signature parts produced by another model in a shared session) are dropped with a warning. When a `thoughtSignature` is attached alongside real content (`text`, `functionCall`, or `functionResponse`), the content block is kept and `thoughtSignature` is ignored.
-  - Empty text parts (`text: ''` with no other payload) are skipped. If skipping empty text parts leaves a `user` turn with no content blocks, a single `{type: 'text', text: '.'}` placeholder block is emitted so user/assistant alternation stays intact. Any turn whose parts are all dropped is omitted from `messages`.
+  - Empty text parts (`text: ''` with no `thoughtSignature` or other payload, including unsigned `{thought: true, text: ''}`) are skipped. If skipping empty text parts leaves a `user` turn with no content blocks, a single `{type: 'text', text: '.'}` placeholder block is emitted so user/assistant alternation stays intact. Any turn whose parts are all dropped is omitted from `messages`.
 
-### Thinking token usage
+## Prompt caching
 
-When the Anthropic response reports `usage.output_tokens_details.thinking_tokens` as a number, `messageToGenerateContentResponse` splits `output_tokens` into `thoughtsTokenCount` and `candidatesTokenCount` on `LlmResponse.usageMetadata`:
+`AnthropicLlm` and `Claude` support Anthropic prompt caching breakpoints in both non-streaming and streaming (`stream: true` / `StreamingMode.SSE`) modes. Enable prompt caching by setting `contextCacheConfig` on `App` (or directly on `Runner` / `InMemoryRunner`):
 
-- `thoughtsTokenCount` is set to `Math.min(thinking_tokens, output_tokens)`.
-- `candidatesTokenCount` is set to `output_tokens - thoughtsTokenCount` so thinking tokens are not double-counted.
-- `totalTokenCount` remains `input_tokens + output_tokens`.
+```ts
+import {App, InMemoryRunner, LlmAgent} from '@google/adk';
+import {AnthropicLlm} from '@google/adk-integrations';
 
-When `thinking_tokens` is `null` or `undefined`, `thoughtsTokenCount` is omitted and `candidatesTokenCount` equals `output_tokens`. When `thinking_tokens` is `0`, `thoughtsTokenCount` is `0` and `candidatesTokenCount` equals `output_tokens`.
+const rootAgent = new LlmAgent({
+  name: 'cachedAssistant',
+  model: new AnthropicLlm({model: 'claude-sonnet-5-5'}),
+  instruction: 'Answer questions using the provided reference material.',
+});
+
+const app = new App({
+  name: 'cachedAssistantApp',
+  rootAgent,
+  contextCacheConfig: {
+    ttlSeconds: 3600,
+    minTokens: 1024,
+  },
+});
+
+export const runner = new InMemoryRunner({app});
+```
+
+### Breakpoint placement and TTL mapping
+
+Claude evaluates cached prefixes in the order **tools → system → messages** and allows up to four breakpoints per request. When `contextCacheConfig` is active, `AnthropicLlm` and `Claude` attach up to three breakpoints without mutating the caller's `LlmRequest`:
+
+1. **Tools**: Attaches `cache_control` to the last tool definition when `tools` is non-empty.
+2. **System instruction**: Converts a non-empty `system` string into `[{type: 'text', text, cache_control}]`. Empty or unset system instructions remain `undefined` so empty text blocks are never sent.
+3. **Conversation messages**: Walks `messages` and each array `message.content` backwards and attaches `cache_control` to the last cacheable block, skipping only `thinking` and `redacted_thinking` blocks because Claude rejects `cache_control` on reasoning blocks. Any other block type (`text`, `tool_use`, `tool_result`, `image`, `document`, and future block types) can hold the breakpoint.
+
+Claude looks back at most 20 blocks to find the previous conversation breakpoint. A turn that adds more than 20 blocks (for example, many parallel tool calls and their results) writes the conversation cache again instead of reading it. The tools and system breakpoints still read from cache.
+
+Configuration options on `ContextCacheConfig` map to Anthropic requests as follows:
+
+- **TTL mapping (`ttlSeconds`, default `1800`)**: Values below `3600` seconds send `{type: 'ephemeral'}` with `ttl` omitted so Claude uses its default 5-minute cache lifetime. Values of `3600` seconds or higher send `{type: 'ephemeral', ttl: '1h'}` for Claude's 1-hour cache tier.
+- **Minimum token gating (`minTokens`, default `0`)**: Turn 1 (before a previous prompt token count exists) still sends breakpoints. On later turns, if the prior turn's recorded prompt token count (`llmRequest.cacheableContentsTokenCount`) is strictly less than `minTokens`, breakpoints are omitted and `system` remains a plain string.
+
+### Token usage and OpenTelemetry reporting
+
+Both streaming and non-streaming responses report cache token accounting across `LlmResponse` and OpenTelemetry:
+
+- `usageMetadata.promptTokenCount` equals `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` (uncached input plus cache reads and cache writes).
+- `usageMetadata.cachedContentTokenCount` reports `cache_read_input_tokens` when numeric (preserving `0`, omitting `null` or `undefined`).
+- `LlmResponse.cacheCreationTokenCount` reports `cache_creation_input_tokens` when numeric (preserving `0`, omitting `null` or `undefined`).
+- `usageMetadata.thoughtsTokenCount` is set to `Math.min(thinking_tokens, output_tokens)` when `output_tokens_details.thinking_tokens` is numeric (preserving `0`, omitting `null` or `undefined`).
+- `usageMetadata.candidatesTokenCount` is set to `output_tokens - (thoughtsTokenCount ?? 0)` so thinking tokens are not double-counted.
+- `usageMetadata.totalTokenCount` equals `promptTokenCount + output_tokens`.
+- OpenTelemetry `generate_content` spans export `gen_ai.usage.cache_read.input_tokens` from `usageMetadata.cachedContentTokenCount` and `gen_ai.usage.cache_creation.input_tokens` from `LlmResponse.cacheCreationTokenCount`.
+
+During streaming, `message_delta` refreshes `output_tokens` and overrides `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `output_tokens_details.thinking_tokens` whenever `message_delta` reports numeric values (including `0`), while preserving counts from `message_start` or an earlier `message_delta` when a field is omitted or `null`.
 
 ## Image input and code execution parts
 
 `AnthropicLlm` and `Claude` convert these `Part` kinds in `LlmRequest.contents` in addition to text, function calls and thinking:
 
-| `Part`                                    | Anthropic content block                                                     |
-| :---------------------------------------- | :-------------------------------------------------------------------------- |
-| `inlineData` with an `image/*` `mimeType` | `{type: 'image', source: {type: 'base64', media_type, data}}`               |
-| `executableCode`                          | A `text` block: `Code:` and the code in a `python` fence                    |
-| `codeExecutionResult`                     | A `text` block: `Execution Result:` and the output in a `code_output` fence |
+| `Part`                                    | Anthropic content block                                                                |
+| :---------------------------------------- | :------------------------------------------------------------------------------------- |
+| `inlineData` with an `image/*` `mimeType` | `{type: 'image', source: {type: 'base64', media_type, data}}`                          |
+| `executableCode`                          | A `text` block: `Code:` and the code in a language-tagged fence (defaults to `python`) |
+| `codeExecutionResult`                     | A `text` block: `Execution Result:` and the output in a `code_output` fence            |
 
 - **Image types**: `media_type` is the `mimeType` without parameters, in lower case. It must be `image/jpeg`, `image/png`, `image/gif` or `image/webp`. A different image type throws `Unsupported Anthropic image MIME type: <mimeType>`.
 - **Image data**: `inlineData.data` is a base64 string and is sent unchanged. An image part without `data` throws an error.
@@ -241,11 +302,9 @@ Code execution parts are sent as text, so a session that used a code executor wi
 
 ## Limitations
 
-- **Streaming**: `generateContentAsync` accepts the `_stream` parameter required by `BaseLlm`, but always calls `client.messages.create` without `stream: true` and yields a single non-partial `LlmResponse`.
 - **Live connections**: `connect()` is not supported and rejects with an `Error`.
 - **Thinking level and effort**: `thinkingConfig.thinkingBudget` is mapped to Anthropic's `thinking` parameter, but `thinkingConfig.thinkingLevel` and Anthropic's `output_config.effort` parameter are not mapped.
 - **PDFs, audio, and file data**: `inlineData` parts that are not images (such as PDF or audio) and `fileData` parts throw an unsupported part error. Images are sent on `user` turns only.
-- **Prompt caching**: `cache_control` markers and `cache_creation_input_tokens` / `cache_read_input_tokens` usage fields are not mapped.
 - **Generation parameters**: `temperature`, `topP`, `topK`, and `stopSequences` from `llmRequest.config` are not forwarded to `client.messages.create` (`maxOutputTokens` is forwarded as `max_tokens`).
 - **Tracking headers**: `BaseLlm.trackingHeaders` is not passed to `Anthropic` or `AnthropicVertex`.
 - **Structured output without tools**: `LlmAgent.outputSchema` is not enforced unless combined with tool use.

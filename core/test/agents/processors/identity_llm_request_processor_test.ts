@@ -16,7 +16,6 @@ import {Schema, Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {IDENTITY_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/identity_llm_request_processor.js';
 
-/** Forces `disallowTransferToParent` and `disallowTransferToPeers` to true. */
 const OUTPUT_SCHEMA: Schema = {type: Type.OBJECT};
 
 const SHARED_INSTRUCTION = 'Shared instruction.';
@@ -172,7 +171,7 @@ describe('IdentityLlmRequestProcessor', () => {
     expect(llmRequest.config?.systemInstruction).toBeUndefined();
   });
 
-  it('omits the preamble for an agent whose outputSchema disables transfer', async () => {
+  it('keeps the preamble for an agent with outputSchema and default transfer flags', async () => {
     const agent = new LlmAgent({
       name: 'child_one',
       model: 'gemini-2.5-flash',
@@ -183,7 +182,9 @@ describe('IdentityLlmRequestProcessor', () => {
 
     await runProcessor(invocationContext, llmRequest);
 
-    expect(llmRequest.config?.systemInstruction).toBeUndefined();
+    expect(llmRequest.config?.systemInstruction).toContain(
+      'Your internal name is "child_one"',
+    );
   });
 
   it('gives fan-out siblings an identical system prompt', async () => {
@@ -193,6 +194,8 @@ describe('IdentityLlmRequestProcessor', () => {
         model: 'gemini-2.5-flash',
         instruction: SHARED_INSTRUCTION,
         outputSchema: OUTPUT_SCHEMA,
+        disallowTransferToParent: true,
+        disallowTransferToPeers: true,
       });
       const llmRequest = makeLlmRequest();
       llmRequest.config = {systemInstruction: SHARED_INSTRUCTION};

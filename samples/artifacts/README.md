@@ -4,7 +4,7 @@ This sample demonstrates how ADK agents store, version, and retrieve session-sco
 
 ## Overview
 
-`ArtifactsShowcaseAgent` is a deterministic `BaseAgent` subclass that writes two revisions (`0` and `1`) of a session-scoped markdown report (`quarterly_report.md`) alongside a cross-session user preference artifact (`user:report_theme.json`). It loads both the initial draft (`version: 0`) and the latest revision (`version: undefined`), lists the revision history with `listVersions`, and verifies that `user:report_theme.json` remains visible from a separate session for the same user.
+`ArtifactsShowcaseAgent` is a deterministic `BaseAgent` subclass that writes two revisions (`0` and `1`) of a session-scoped markdown report (`quarterly_report.md`) alongside a cross-session user preference artifact (`user:report_theme.json`). It loads both the initial draft (`version: 0`) and the latest revision (`version: undefined`), lists the revision history with `listVersions`, verifies that `user:report_theme.json` remains visible from a separate session for the same user, and calls `listArtifactKeys({appName, userId})` without `sessionId` to retrieve user-scoped artifacts directly.
 
 ## Sample Inputs
 

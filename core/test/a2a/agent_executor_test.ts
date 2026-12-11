@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Task, TaskStatusUpdateEvent, TextPart} from '@a2a-js/sdk';
+import {
+  Task,
+  TaskArtifactUpdateEvent,
+  TaskStatusUpdateEvent,
+  TextPart,
+} from '@a2a-js/sdk';
 import {
   ExecutionEventBus,
   RequestContext,
@@ -13,20 +18,19 @@ import {
 } from '@a2a-js/sdk/server';
 import {
   A2AAgentExecutor,
+  type A2APartToGenAIPartConverter,
   Event as AdkEvent,
   BaseSessionService,
   createEvent,
   createEventActions,
   createSession,
+  type GenAIPartToA2APartConverter,
   Runner,
   RunnerConfig,
   Session,
 } from '@google/adk';
 import {beforeEach, describe, expect, it, Mocked, vi} from 'vitest';
-import {
-  resetUnauthenticatedUserNameWarning,
-  resolveA2aUserId,
-} from '../../src/a2a/agent_executor.js';
+import {resolveA2aUserId} from '../../src/a2a/agent_executor.js';
 import {logger} from '../../src/utils/logger.js';
 
 // Mock the Runner to control its async generator
@@ -616,10 +620,6 @@ describe('A2AAgentExecutor', () => {
   });
 
   describe('resolveA2aUserId and authenticated call context', () => {
-    beforeEach(() => {
-      resetUnauthenticatedUserNameWarning();
-    });
-
     it('returns userName when RequestContext user is authenticated', () => {
       const user: User = {
         isAuthenticated: true,
@@ -704,9 +704,51 @@ describe('A2AAgentExecutor', () => {
       }
     });
 
-    it('logs a warning once without leaking the unauthenticated userName', () => {
+    it('reports an ignored unauthenticated userName through the callback only', () => {
+      const onIgnoredUserName = vi.fn();
+      const unverifiedUser: User = {
+        isAuthenticated: false,
+        userName: 'victim@example.com',
+      };
+      const authenticatedUser: User = {
+        isAuthenticated: true,
+        userName: 'authenticated_user',
+      };
+
+      resolveA2aUserId(
+        createRequestContext({
+          context: new ServerCallContext(undefined, unverifiedUser),
+        }),
+        onIgnoredUserName,
+      );
+      resolveA2aUserId(
+        createRequestContext({
+          context: new ServerCallContext(undefined, authenticatedUser),
+        }),
+        onIgnoredUserName,
+      );
+      resolveA2aUserId(createRequestContext(), onIgnoredUserName);
+
+      expect(onIgnoredUserName).toHaveBeenCalledTimes(1);
+    });
+
+    it('warns once per executor without leaking the unauthenticated userName', async () => {
       const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
       try {
+        mockSessionService.getSession.mockResolvedValue(
+          createSession({
+            id: 'test_context',
+            userId: 'A2A_USER_test_context',
+            appName: 'test-app',
+          }),
+        );
+        vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+          return {
+            appName: config?.appName,
+            sessionService: config?.sessionService,
+            runAsync: vi.fn(async function* () {}),
+          } as unknown as Runner;
+        });
         const unverifiedUser: User = {
           isAuthenticated: false,
           userName: 'victim@example.com',
@@ -715,15 +757,26 @@ describe('A2AAgentExecutor', () => {
           contextId: 'test_context',
           context: new ServerCallContext(undefined, unverifiedUser),
         });
+        const newExecutor = () =>
+          new A2AAgentExecutor({
+            runner: {appName: 'test-app', sessionService: mockSessionService},
+          });
 
-        resolveA2aUserId(ctx);
-        resolveA2aUserId(ctx);
+        const first = newExecutor();
+        await first.execute(ctx, mockEventBus);
+        await first.execute(ctx, mockEventBus);
+        await newExecutor().execute(ctx, mockEventBus);
 
-        expect(warnSpy).toHaveBeenCalledTimes(1);
-        expect(warnSpy.mock.calls[0]?.[0]).toContain(
-          'unauthenticated A2A caller',
+        const unauthenticatedWarnings = warnSpy.mock.calls
+          .map((call) => String(call[0]))
+          .filter((message) => message.includes('unauthenticated A2A caller'));
+        expect(unauthenticatedWarnings).toHaveLength(2);
+        expect(unauthenticatedWarnings.join()).not.toContain(
+          'victim@example.com',
         );
-        expect(warnSpy.mock.calls[0]?.[0]).not.toContain('victim@example.com');
+        expect(mockSessionService.getSession).toHaveBeenCalledWith(
+          expect.objectContaining({userId: 'A2A_USER_test_context'}),
+        );
       } finally {
         warnSpy.mockRestore();
       }
@@ -800,6 +853,510 @@ describe('A2AAgentExecutor', () => {
           sessionId: 'mysession',
         }),
       );
+    });
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'assigns a string artifactId when event author is %s',
+    async (author) => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const adkEvents: AdkEvent[] = [
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 1'}]},
+          partial: true,
+          actions: createEventActions(),
+        }),
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 2'}]},
+          partial: false,
+          actions: createEventActions(),
+        }),
+        createEvent({
+          author,
+          content: {role: 'model', parts: [{text: 'chunk 3'}]},
+          partial: false,
+          actions: createEventActions(),
+        }),
+      ];
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            for (const event of adkEvents) {
+              yield event;
+            }
+          },
+        } as unknown as Runner;
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+      });
+
+      await executor.execute(createRequestContext(), mockEventBus);
+
+      const artifactEvents = mockEventBus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        );
+
+      expect(artifactEvents).toHaveLength(3);
+      for (const artifactEvent of artifactEvents) {
+        expect(typeof artifactEvent.artifact.artifactId).toBe('string');
+        expect(artifactEvent.artifact.artifactId.length).toBeGreaterThan(0);
+      }
+      expect(artifactEvents[0].artifact.artifactId).toBe(
+        artifactEvents[1].artifact.artifactId,
+      );
+      expect(artifactEvents[2].artifact.artifactId).not.toBe(
+        artifactEvents[1].artifact.artifactId,
+      );
+    },
+  );
+
+  it('isolates partial artifact IDs across concurrent executions on the same executor', async () => {
+    mockSessionService.getSession.mockResolvedValue(
+      createSession({
+        id: 'session-id',
+        userId: 'test-user',
+        appName: 'test-app',
+      }),
+    );
+
+    let signalFirstPartialYielded: () => void = () => {};
+    const firstPartialYielded = new Promise<void>((resolve) => {
+      signalFirstPartialYielded = resolve;
+    });
+    let releaseFirstExecution: () => void = () => {};
+    const firstExecutionGate = new Promise<void>((resolve) => {
+      releaseFirstExecution = resolve;
+    });
+
+    let callIndex = 0;
+    vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: async function* () {
+          const currentCall = ++callIndex;
+          yield createEvent({
+            author: 'model',
+            content: {role: 'model', parts: [{text: `call-${currentCall}-p1`}]},
+            partial: true,
+            actions: createEventActions(),
+          });
+          if (currentCall === 1) {
+            signalFirstPartialYielded();
+            await firstExecutionGate;
+          }
+          yield createEvent({
+            author: 'model',
+            content: {role: 'model', parts: [{text: `call-${currentCall}-p2`}]},
+            partial: false,
+            actions: createEventActions(),
+          });
+        },
+      } as unknown as Runner;
+    });
+
+    const executor = new A2AAgentExecutor({
+      runner: {appName: 'test-app', sessionService: mockSessionService},
+    });
+    const bus1 = {publish: vi.fn()} as unknown as Mocked<ExecutionEventBus>;
+    const bus2 = {publish: vi.fn()} as unknown as Mocked<ExecutionEventBus>;
+
+    const exec1 = executor.execute(
+      createRequestContext({taskId: 'task-1', contextId: 'ctx-1'}),
+      bus1,
+    );
+    await firstPartialYielded;
+    await executor.execute(
+      createRequestContext({taskId: 'task-2', contextId: 'ctx-2'}),
+      bus2,
+    );
+    releaseFirstExecution();
+    await exec1;
+
+    const extractIds = (bus: Mocked<ExecutionEventBus>) =>
+      bus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        )
+        .map((event) => event.artifact.artifactId);
+
+    const ids1 = extractIds(bus1);
+    const ids2 = extractIds(bus2);
+    expect(ids1).toHaveLength(2);
+    expect(ids2).toHaveLength(2);
+    expect(ids1[0]).toBe(ids1[1]);
+    expect(ids2[0]).toBe(ids2[1]);
+    expect(ids1[0]).not.toBe(ids2[0]);
+  });
+
+  it('closes runner.runAsync and publishes failed status when next() rejects', async () => {
+    mockSessionService.getSession.mockResolvedValue(
+      createSession({
+        id: 'session-id',
+        userId: 'test-user',
+        appName: 'test-app',
+      }),
+    );
+
+    const returnSpy = vi.fn(
+      async (): Promise<IteratorResult<AdkEvent, void>> => ({
+        value: undefined,
+        done: true,
+      }),
+    );
+    const customGenerator: AsyncGenerator<AdkEvent, void, void> = {
+      next: async () => {
+        throw new Error('runner next boom');
+      },
+      return: returnSpy,
+      throw: async (error: unknown) => {
+        throw error;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+
+    vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: () => customGenerator,
+      } as unknown as Runner;
+    });
+
+    const executor = new A2AAgentExecutor({
+      runner: {appName: 'test-app', sessionService: mockSessionService},
+    });
+
+    await executor.execute(createRequestContext(), mockEventBus);
+
+    expect(returnSpy).toHaveBeenCalledTimes(1);
+    expect(returnSpy).toHaveBeenCalledWith(undefined);
+    const failedEvent = mockEventBus.publish.mock.calls
+      .map(([event]) => event)
+      .find(
+        (event): event is TaskStatusUpdateEvent =>
+          event.kind === 'status-update' && event.status.state === 'failed',
+      );
+    expect(failedEvent).toBeDefined();
+    expect(failedEvent?.final).toBe(true);
+    expect(failedEvent?.status.message?.parts?.[0]).toMatchObject({
+      kind: 'text',
+      text: expect.stringContaining('runner next boom'),
+    });
+  });
+
+  it('closes runner.runAsync and publishes failed status when afterEventCallback throws', async () => {
+    mockSessionService.getSession.mockResolvedValue(
+      createSession({
+        id: 'session-id',
+        userId: 'test-user',
+        appName: 'test-app',
+      }),
+    );
+
+    const returnSpy = vi.fn(
+      async (): Promise<IteratorResult<AdkEvent, void>> => ({
+        value: undefined,
+        done: true,
+      }),
+    );
+    let pulledFirst = false;
+    const customGenerator: AsyncGenerator<AdkEvent, void, void> = {
+      next: async () => {
+        if (!pulledFirst) {
+          pulledFirst = true;
+          return {
+            value: createEvent({
+              author: 'model',
+              content: {role: 'model', parts: [{text: 'partial output'}]},
+              partial: false,
+              actions: createEventActions(),
+            }),
+            done: false,
+          };
+        }
+        return {value: undefined, done: true};
+      },
+      return: returnSpy,
+      throw: async (error: unknown) => {
+        throw error;
+      },
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+    };
+
+    vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: () => customGenerator,
+      } as unknown as Runner;
+    });
+
+    const executor = new A2AAgentExecutor({
+      runner: {appName: 'test-app', sessionService: mockSessionService},
+      afterEventCallback: async () => {
+        throw new Error('afterEventCallback boom');
+      },
+    });
+
+    await executor.execute(createRequestContext(), mockEventBus);
+
+    expect(returnSpy).toHaveBeenCalledTimes(1);
+    expect(returnSpy).toHaveBeenCalledWith(undefined);
+    const failedEvent = mockEventBus.publish.mock.calls
+      .map(([event]) => event)
+      .find(
+        (event): event is TaskStatusUpdateEvent =>
+          event.kind === 'status-update' && event.status.state === 'failed',
+      );
+    expect(failedEvent).toBeDefined();
+    expect(failedEvent?.final).toBe(true);
+    expect(failedEvent?.status.message?.parts?.[0]).toMatchObject({
+      kind: 'text',
+      text: expect.stringContaining('afterEventCallback boom'),
+    });
+  });
+
+  describe('custom part converters', () => {
+    it('forwards a2aPartConverter to incoming user messages and genAIPartConverter to outgoing artifacts', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const mockRunAsync = vi.fn(async function* () {
+        yield createEvent({
+          author: 'model',
+          content: {
+            role: 'model',
+            parts: [{text: 'drop'}, {text: 'keep'}],
+          },
+          partial: false,
+          actions: createEventActions(),
+        });
+      });
+
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: mockRunAsync,
+        } as unknown as Runner;
+      });
+
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => {
+        if (part.kind === 'text' && part.text === 'raw-input') {
+          return [{text: 'mapped-1'}, {text: 'mapped-2'}];
+        }
+        return undefined;
+      });
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => {
+        if (part.text === 'drop') {
+          return undefined;
+        }
+        return {kind: 'text', text: `custom:${part.text ?? ''}`};
+      });
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      await executor.execute(
+        createRequestContext({
+          userMessage: {
+            role: 'user',
+            parts: [{kind: 'text', text: 'raw-input'}],
+          },
+        }),
+        mockEventBus,
+      );
+
+      expect(a2aPartConverter).toHaveBeenCalledTimes(1);
+      expect(mockRunAsync).toHaveBeenCalledWith(
+        expect.objectContaining({
+          newMessage: {
+            role: 'user',
+            parts: [{text: 'mapped-1'}, {text: 'mapped-2'}],
+          },
+        }),
+      );
+
+      const artifactEvents = mockEventBus.publish.mock.calls
+        .map(([event]) => event)
+        .filter(
+          (event): event is TaskArtifactUpdateEvent =>
+            event.kind === 'artifact-update',
+        );
+      expect(artifactEvents).toHaveLength(1);
+      expect(artifactEvents[0].artifact.parts).toEqual([
+        {kind: 'text', text: 'custom:keep'},
+      ]);
+      expect(genAIPartConverter).toHaveBeenCalledTimes(2);
+    });
+
+    it('forwards custom converters to unanswered request checks and paused final status updates', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const a2aPartConverter = vi.fn<A2APartToGenAIPartConverter>((part) => {
+        if (part.kind === 'text' && part.text === 'encoded-gate') {
+          return {
+            functionCall: {id: 'gate-1', name: 'askUser', args: {}},
+          };
+        }
+        return {text: 'ordinary'};
+      });
+      const genAIPartConverter = vi.fn<GenAIPartToA2APartConverter>((part) => ({
+        kind: 'data',
+        data: {id: part.functionCall?.id, convertedByCustom: true},
+        metadata: {adk_type: 'function_call'},
+      }));
+
+      const pausedExecutor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        a2aPartConverter,
+        genAIPartConverter,
+      });
+
+      await pausedExecutor.execute(
+        createRequestContext({
+          task: {
+            kind: 'task',
+            id: 'test-task',
+            contextId: 'test-context',
+            status: {
+              state: 'input-required',
+              message: {
+                role: 'agent',
+                parts: [{kind: 'text', text: 'encoded-gate'}],
+              },
+            },
+          },
+        }),
+        mockEventBus,
+      );
+
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(1);
+      const unansweredEvent = mockEventBus.publish.mock
+        .calls[0][0] as TaskStatusUpdateEvent;
+      expect(unansweredEvent.status.state).toBe('input-required');
+      expect(unansweredEvent.status.message?.parts[0]).toEqual({
+        kind: 'data',
+        data: {id: 'gate-1', convertedByCustom: true},
+        metadata: {adk_type: 'function_call'},
+      });
+
+      vi.mocked(mockEventBus.publish).mockClear();
+      vi.mocked(Runner).mockImplementation(function (config: RunnerConfig) {
+        return {
+          appName: config?.appName,
+          sessionService: config?.sessionService,
+          runAsync: async function* () {
+            yield createEvent({
+              author: 'model',
+              longRunningToolIds: ['lr-1'],
+              content: {
+                role: 'model',
+                parts: [
+                  {functionCall: {id: 'lr-1', name: 'askApproval', args: {}}},
+                ],
+              },
+              actions: createEventActions(),
+            });
+          },
+        } as unknown as Runner;
+      });
+
+      const finalExecutor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        genAIPartConverter,
+      });
+      await finalExecutor.execute(createRequestContext(), mockEventBus);
+
+      const finalEvent = mockEventBus.publish.mock.calls.at(
+        -1,
+      )?.[0] as TaskStatusUpdateEvent;
+      expect(finalEvent.status.state).toBe('input-required');
+      expect(finalEvent.status.message?.parts).toEqual([
+        {
+          kind: 'data',
+          data: {id: 'lr-1', convertedByCustom: true},
+          metadata: {adk_type: 'function_call', adk_is_long_running: true},
+        },
+      ]);
+    });
+
+    it('publishes a failed status event when a2aPartConverter throws', async () => {
+      mockSessionService.getSession.mockResolvedValue(
+        createSession({
+          id: 'session-id',
+          userId: 'test-user',
+          appName: 'test-app',
+        }),
+      );
+
+      const executor = new A2AAgentExecutor({
+        runner: {appName: 'test-app', sessionService: mockSessionService},
+        a2aPartConverter: () => {
+          throw new Error('bad incoming part');
+        },
+      });
+
+      await expect(
+        executor.execute(createRequestContext(), mockEventBus),
+      ).resolves.toBeUndefined();
+
+      expect(mockEventBus.publish).toHaveBeenCalledTimes(1);
+      const published = mockEventBus.publish.mock.calls[0][0];
+      expect(published).toMatchObject({
+        kind: 'status-update',
+        final: true,
+        status: {
+          state: 'failed',
+          message: {
+            parts: [
+              {
+                kind: 'text',
+                text: expect.stringContaining('bad incoming part'),
+              },
+            ],
+          },
+        },
+        metadata: EXPECTED_SESSION_METADATA,
+      });
     });
   });
 });

@@ -12,6 +12,7 @@ import {
   Part,
 } from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
+import {JsonPathTracker} from '../../src/utils/json_path_tracker.js';
 import {
   GeminiStreamingResponseAggregator,
   isEmptyContentPart,
@@ -1076,5 +1077,370 @@ describe('GeminiStreamingResponseAggregator with inline audio', () => {
       [[{text: 'See'}], false],
       [[filePart], false],
     ]);
+  });
+});
+
+describe('GeminiStreamingResponseAggregator close', () => {
+  async function drain(
+    aggregator: GeminiStreamingResponseAggregator,
+    responses: GenerateContentResponse[],
+  ) {
+    for (const response of responses) {
+      for await (const result of aggregator.processResponse(response)) {
+        void result;
+      }
+    }
+  }
+
+  it('returns undefined from close when no responses were processed', () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+
+    expect(aggregator.close()).toBeUndefined();
+  });
+
+  it('clears errorCode and errorMessage on close after FinishReason.STOP', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+    await drain(aggregator, [
+      createResponse({
+        content: {parts: [{text: 'Hello'}]},
+        finishReason: FinishReason.STOP,
+      }),
+    ]);
+
+    const closed = aggregator.close();
+    expect(closed).toBeDefined();
+    expect(closed?.content?.parts).toEqual([{text: 'Hello'}]);
+    expect(closed?.errorCode).toBeUndefined();
+    expect(closed?.errorMessage).toBeUndefined();
+  });
+
+  it('preserves aggregated text alongside errorCode and errorMessage on close after an error finish reason', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+    await drain(aggregator, [
+      createResponse({
+        content: {parts: [{text: 'Error'}]},
+        finishReason: FinishReason.RECITATION,
+        finishMessage: 'Recitation error',
+      }),
+    ]);
+
+    const closed = aggregator.close();
+    expect(closed).toBeDefined();
+    expect(closed?.content?.parts).toEqual([{text: 'Error'}]);
+    expect(closed?.errorCode).toBe(FinishReason.RECITATION);
+    expect(closed?.errorMessage).toBe('Recitation error');
+  });
+
+  it.each([false, true])(
+    'preserves avgLogprobs and logprobsResult from chunks and suppressed empty STOP chunks (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+      const logprobsResult = {
+        chosenCandidates: [{token: 'Hello', tokenId: 1, logProbability: -0.1}],
+        topCandidates: [
+          {candidates: [{token: 'Hello', tokenId: 1, logProbability: -0.1}]},
+        ],
+      };
+
+      await drain(aggregator, [
+        createResponse({
+          content: {parts: [{text: 'Hello'}]},
+          avgLogprobs: -0.5,
+        }),
+        createResponse({
+          content: {parts: [{text: ''}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: 0,
+          logprobsResult,
+        }),
+      ]);
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello'}]);
+      expect(closed?.avgLogprobs).toBe(0);
+      expect(closed?.logprobsResult).toEqual(logprobsResult);
+    },
+  );
+
+  it('emits logprobs on metadata-only close after a function call and suppressed empty STOP chunk', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: false,
+    });
+    const logprobsResult = {
+      chosenCandidates: [{token: 'call', tokenId: 2, logProbability: -0.2}],
+    };
+
+    const emitted = [];
+    for await (const res of aggregator.processResponse(
+      createResponse({
+        content: {
+          parts: [
+            {
+              functionCall: {
+                name: 'getWeather',
+                args: {city: 'Seattle'},
+              },
+            },
+          ],
+        },
+      }),
+    )) {
+      emitted.push(res);
+    }
+    for await (const res of aggregator.processResponse(
+      createResponse({
+        finishReason: FinishReason.STOP,
+        avgLogprobs: -0.25,
+        logprobsResult,
+      }),
+    )) {
+      emitted.push(res);
+    }
+
+    expect(emitted).toHaveLength(1);
+    const closed = aggregator.close();
+    expect(closed).toBeDefined();
+    expect(closed?.content).toBeUndefined();
+    expect(closed?.avgLogprobs).toBe(-0.25);
+    expect(closed?.logprobsResult).toEqual(logprobsResult);
+    expect(closed?.partial).toBe(false);
+  });
+
+  it.each([false, true])(
+    'accumulates logprobsResult and computes token-weighted avgLogprobs across multiple text chunks (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+      const chunk1Logprobs = {
+        chosenCandidates: [
+          {token: 'Hello', tokenId: 1, logProbability: -0.1},
+          {token: ' ', tokenId: 2, logProbability: -0.3},
+        ],
+        topCandidates: [
+          {candidates: [{token: 'Hello', tokenId: 1, logProbability: -0.1}]},
+          {candidates: [{token: ' ', tokenId: 2, logProbability: -0.3}]},
+        ],
+        logProbabilitySum: -0.4,
+      };
+      const chunk2Logprobs = {
+        chosenCandidates: [{token: 'world!', tokenId: 3, logProbability: -0.8}],
+        topCandidates: [
+          {candidates: [{token: 'world!', tokenId: 3, logProbability: -0.8}]},
+        ],
+        logProbabilitySum: -0.8,
+      };
+
+      await drain(aggregator, [
+        createResponse({
+          content: {parts: [{text: 'Hello '}]},
+          avgLogprobs: -0.2,
+          logprobsResult: chunk1Logprobs,
+        }),
+        createResponse({
+          content: {parts: [{text: 'world!'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: -0.8,
+          logprobsResult: chunk2Logprobs,
+        }),
+      ]);
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello world!'}]);
+      expect(closed?.avgLogprobs).toBeCloseTo(-0.4, 10);
+      expect(closed?.logprobsResult?.chosenCandidates).toEqual([
+        ...chunk1Logprobs.chosenCandidates,
+        ...chunk2Logprobs.chosenCandidates,
+      ]);
+      expect(closed?.logprobsResult?.topCandidates).toEqual([
+        ...chunk1Logprobs.topCandidates,
+        ...chunk2Logprobs.topCandidates,
+      ]);
+      expect(closed?.logprobsResult?.logProbabilitySum).toBeCloseTo(-1.2, 10);
+      expect(chunk1Logprobs.chosenCandidates).toHaveLength(2);
+      expect(chunk1Logprobs.topCandidates).toHaveLength(2);
+    },
+  );
+
+  it.each([false, true])(
+    'falls back to last-chunk avgLogprobs when chosenCandidates counts are missing on a chunk (progressive=%s)',
+    async (isProgressiveMode) => {
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode,
+      });
+
+      await drain(aggregator, [
+        createResponse({
+          content: {parts: [{text: 'Hello '}]},
+          avgLogprobs: -0.2,
+          logprobsResult: {
+            chosenCandidates: [
+              {token: 'Hello', tokenId: 1, logProbability: -0.2},
+            ],
+          },
+        }),
+        createResponse({
+          content: {parts: [{text: 'world!'}]},
+          finishReason: FinishReason.STOP,
+          avgLogprobs: -0.6,
+        }),
+      ]);
+
+      const closed = aggregator.close();
+      expect(closed).toBeDefined();
+      expect(closed?.content?.parts).toEqual([{text: 'Hello world!'}]);
+      expect(closed?.avgLogprobs).toBe(-0.6);
+      expect(closed?.logprobsResult).toEqual({
+        chosenCandidates: [{token: 'Hello', tokenId: 1, logProbability: -0.2}],
+      });
+    },
+  );
+});
+
+describe('ProgressiveStrategy path assembly', () => {
+  it('assembles array elements, nested matrices, sparse indices, and escaped keys', async () => {
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: true,
+    });
+
+    const response1 = createResponse({
+      content: {
+        parts: [
+          {
+            functionCall: {
+              name: 'complexArgs',
+              partialArgs: [
+                {jsonPath: '$.items[0]', stringValue: 'first'},
+                {jsonPath: '$.items[2]', stringValue: 'third'},
+                {jsonPath: '$.items[20000]', stringValue: 'ignored'},
+                {
+                  jsonPath: '$.excessive' + '[10000]'.repeat(50),
+                  stringValue: 'ignored',
+                },
+                {jsonPath: '$.matrix[0][1]', numberValue: 42},
+                {jsonPath: "$['a\\'b']", stringValue: 'singleQuote'},
+                {jsonPath: "$['x[0]']", boolValue: true},
+                {jsonPath: "$['0']", stringValue: 'numericKey'},
+                {jsonPath: "$['a\\\\b']", nullValue: 'NULL_VALUE'},
+              ],
+              willContinue: false,
+            },
+          },
+        ],
+      },
+      finishReason: FinishReason.STOP,
+    });
+
+    for await (const _ of aggregator.processResponse(response1)) {
+      // consume
+    }
+
+    const finalResponse = aggregator.close();
+    expect(finalResponse?.content?.parts).toEqual([
+      {
+        functionCall: {
+          name: 'complexArgs',
+          args: {
+            items: ['first', null, 'third'],
+            matrix: [[null, 42]],
+            "a'b": 'singleQuote',
+            'x[0]': true,
+            '0': 'numericKey',
+            'a\\b': null,
+          },
+          id: 'mocked-fc-id',
+        },
+      },
+    ]);
+  });
+});
+
+describe('JsonPathTracker and GeminiStreamingResponseAggregator interoperability', () => {
+  async function aggregateTrackedJson(
+    toolName: string,
+    chunks: string[],
+  ): Promise<Record<string, unknown> | undefined> {
+    const tracker = new JsonPathTracker();
+    const aggregator = new GeminiStreamingResponseAggregator({
+      isProgressiveMode: true,
+    });
+
+    let sentName = false;
+    for (let i = 0; i < chunks.length; i++) {
+      const partialArgs = tracker.handleChunk(chunks[i]);
+      const isLast = i === chunks.length - 1;
+      if (partialArgs.length === 0 && !isLast) {
+        continue;
+      }
+
+      const functionCall: FunctionCall = {
+        name: sentName ? undefined : toolName,
+        partialArgs,
+        willContinue: !isLast,
+      };
+      sentName = true;
+      const response = createResponse({
+        content: {parts: [{functionCall}]},
+        finishReason: isLast ? FinishReason.STOP : undefined,
+      });
+
+      for await (const _ of aggregator.processResponse(response)) {
+        // consume
+      }
+    }
+
+    return aggregator.close()?.content?.parts?.[0]?.functionCall?.args;
+  }
+
+  it('reconstructs nested objects, arrays, escaped keys, scalars, and surrogate pairs', async () => {
+    const chunks = [
+      '{"location": ',
+      '"San ',
+      'Francisco", "items": ["a',
+      'bc", "def"], "matrix": [[1, ',
+      '-2.5]], "a\'b": "qu',
+      'ote", "x[0]": true, "0": null, "a\\\\b": "slash", "emoji": "hi \\ud83d',
+      '\\ude00!"}',
+    ];
+    const fullJson = chunks.join('');
+
+    const args = await aggregateTrackedJson('searchPlaces', chunks);
+
+    expect(args).toEqual(JSON.parse(fullJson));
+    expect(Array.isArray(args?.['items'])).toBe(true);
+    expect(Array.isArray(args?.['matrix'])).toBe(true);
+  });
+
+  it('drops valueless empty containers and float64 overflow values during aggregation', async () => {
+    const emptyArgs = await aggregateTrackedJson('noopTool', [
+      '{"emptyObj": {}, "emptyArr": []}',
+    ]);
+    expect(emptyArgs).toEqual({});
+
+    const overflowArgs = await aggregateTrackedJson('overflowTool', [
+      '{"huge": 1e309}',
+    ]);
+    expect(overflowArgs).toEqual({});
+  });
+
+  it('reconstructs objects with numeric-string keys without cross-field corruption', async () => {
+    const chunks = [
+      '{"summary": "Q1 report", "2026": "Revenue ',
+      'grew 20%',
+      '"}',
+    ];
+    const args = await aggregateTrackedJson('reportTool', chunks);
+
+    expect(args).toEqual(JSON.parse(chunks.join('')));
   });
 });

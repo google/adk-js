@@ -4,26 +4,39 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  type Context,
+  InputValidationError,
+  isGoogleAuthClient,
+} from '@google/adk';
+import {assertSafeGcpProjectId} from '@google/adk/internal';
 import {z} from 'zod';
 
 import {
   type BigQueryCredentials,
-  isBigQueryAuthClient,
+  normalizeBigQueryCredentials,
 } from './bigquery_credentials.js';
-import type {BigQueryTableReference} from './client.js';
+import {
+  assertSafeBigQueryDatasetId,
+  assertSafeBigQueryTableId,
+  type BigQueryTableReference,
+} from './client.js';
 import {
   type BigQueryToolConfig,
   type BigQueryToolConfigOptions,
+  DEFAULT_MAX_QUERY_RESULT_ROWS,
   resolveMaxQueryResultRows,
+  resolveValidatedBigQueryConfig,
 } from './config.js';
 import {
   type BigQueryToolErrorResult,
-  toBigQueryToolErrorResult,
+  isInvocationCancellation,
+  throwIfAborted,
+  toBigQueryToolErrorOrThrowCancellation,
 } from './tool_error.js';
 
 const GDA_CLIENT_ID = 'GOOGLE_ADK';
 const GDA_DEFAULT_ENDPOINT = 'https://geminidataanalytics.googleapis.com';
-const PROJECT_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/;
 
 const ASK_DATA_INSIGHTS_INSTRUCTIONS = `**INSTRUCTIONS - FOLLOW THESE RULES:**
     1.  **CONTENT:** Your answer should present the supporting data and then provide a conclusion based on that data, including relevant details and observations where possible.
@@ -52,7 +65,7 @@ export const askDataInsightsParameters = z.object({
   user_query_with_context: z
     .string()
     .describe(
-      "The user's question enriched with relevant context from conversation history.",
+      "The user's original request, enriched with relevant context from the conversation history. The user's core intent should be preserved, but context should be added to resolve ambiguities in follow-up questions.",
     ),
   table_references: z
     .array(
@@ -78,7 +91,9 @@ export interface AskDataInsightsArgs {
   project_id?: string;
 
   /**
-   * The user's request enriched with relevant context from conversation history.
+   * The user's original request, enriched with relevant context from the
+   * conversation history. The user's core intent should be preserved, while
+   * adding context to resolve ambiguities in follow-up questions.
    */
   user_query_with_context: string;
 
@@ -88,12 +103,19 @@ export interface AskDataInsightsArgs {
   table_references: Array<BigQueryTableReference | Record<string, string>>;
 
   /**
-   * Credentials injected by {@link BigQueryTool}.
+   * Credentials injected by `GoogleTool`.
    */
   credentials?: BigQueryCredentials;
 
   /**
+   * Tool settings specifying options such as `maxQueryResultRows`.
+   */
+  settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
    * Tool configuration specifying settings such as `maxQueryResultRows`.
+   *
+   * @deprecated Use {@link settings} instead.
    */
   config?: BigQueryToolConfig | BigQueryToolConfigOptions;
 }
@@ -114,6 +136,49 @@ export type AskDataInsightsResult =
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function validateTableReferences(
+  tableReferences: unknown,
+): BigQueryTableReference[] {
+  if (!Array.isArray(tableReferences)) {
+    throw new InputValidationError('table_references must be an array.');
+  }
+  const validated: BigQueryTableReference[] = [];
+  for (let index = 0; index < tableReferences.length; index++) {
+    const entry: unknown = tableReferences[index];
+    if (!isPlainObject(entry)) {
+      throw new InputValidationError(
+        `table_references[${index}] must be a plain object.`,
+      );
+    }
+    const datasetId = assertSafeBigQueryDatasetId(
+      Object.hasOwn(entry, 'datasetId') ? entry['datasetId'] : undefined,
+      `table_references[${index}].datasetId`,
+    );
+    const tableId = assertSafeBigQueryTableId(
+      Object.hasOwn(entry, 'tableId') ? entry['tableId'] : undefined,
+      `table_references[${index}].tableId`,
+    );
+    if (Object.hasOwn(entry, 'projectId') && entry['projectId'] !== undefined) {
+      const projectId = assertSafeGcpProjectId(
+        entry['projectId'],
+        `table_references[${index}].projectId`,
+      );
+      validated.push({projectId, datasetId, tableId});
+    } else {
+      validated.push({datasetId, tableId});
+    }
+  }
+  return validated;
 }
 
 /**
@@ -176,7 +241,11 @@ export function formatDataRetrieved(
 
   for (const row of rawData.slice(0, numToDisplay)) {
     if (isPlainRecord(row)) {
-      rows.push(headers.map((header) => row[header]));
+      rows.push(
+        headers.map((header) =>
+          Object.hasOwn(row, header) ? row[header] : undefined,
+        ),
+      );
     }
   }
 
@@ -194,9 +263,44 @@ export function formatDataRetrieved(
   };
 }
 
-async function readResponseLines(response: Response): Promise<string[]> {
+async function awaitWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  // Suppress unhandled rejections if the underlying promise rejects after abort.
+  promise.catch(() => {});
+  throwIfAborted(signal);
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      try {
+        throwIfAborted(signal);
+      } catch (error: unknown) {
+        reject(error);
+      }
+    };
+    signal.addEventListener('abort', onAbort, {once: true});
+  });
+  try {
+    return await Promise.race([promise, abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+}
+
+async function readResponseLines(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  throwIfAborted(signal);
   if (!response.body) {
-    const text = await response.text();
+    const text = await awaitWithAbort(response.text(), signal);
+    throwIfAborted(signal);
     return text.split(/\r?\n/);
   }
   const reader = response.body.getReader();
@@ -205,7 +309,9 @@ async function readResponseLines(response: Response): Promise<string[]> {
   const lines: string[] = [];
   try {
     while (true) {
-      const {done, value} = await reader.read();
+      throwIfAborted(signal);
+      const {done, value} = await awaitWithAbort(reader.read(), signal);
+      throwIfAborted(signal);
       if (done) {
         break;
       }
@@ -219,6 +325,9 @@ async function readResponseLines(response: Response): Promise<string[]> {
       lines.push(...buffer.split(/\r?\n/));
     }
   } finally {
+    if (signal?.aborted) {
+      await reader.cancel(signal.reason).catch(() => {});
+    }
     reader.releaseLock();
   }
   return lines;
@@ -233,14 +342,27 @@ export async function getStream(options: {
   caPayload: Record<string, unknown>;
   headers: Record<string, string>;
   maxQueryResultRows: number;
+  signal?: AbortSignal;
 }): Promise<Array<Record<string, unknown>>> {
+  throwIfAborted(options.signal);
   const response = await fetch(options.url, {
     method: 'POST',
     headers: options.headers,
     body: JSON.stringify(options.caPayload),
+    ...(options.signal ? {signal: options.signal} : {}),
   });
+  throwIfAborted(options.signal);
   if (!response.ok) {
-    const errorBody = await response.text().catch(() => '');
+    let errorBody = '';
+    try {
+      errorBody = await awaitWithAbort(response.text(), options.signal);
+    } catch (error: unknown) {
+      if (isInvocationCancellation(error, options.signal)) {
+        throw error;
+      }
+      errorBody = '';
+    }
+    throwIfAborted(options.signal);
     throw new Error(
       errorBody
         ? `GDA request failed with status ${response.status}: ${errorBody}`
@@ -248,7 +370,8 @@ export async function getStream(options: {
     );
   }
 
-  const lines = await readResponseLines(response);
+  const lines = await readResponseLines(response, options.signal);
+  throwIfAborted(options.signal);
   let accumulator = '';
   const messages: Array<Record<string, unknown>> = [];
   let dataMsgIdx = -1;
@@ -327,14 +450,15 @@ async function resolveAuthorizationHeader(
   if (!credentials) {
     return undefined;
   }
-  if (isBigQueryAuthClient(credentials)) {
-    const requestHeaders = await credentials.getRequestHeaders(url);
+  const normalized = normalizeBigQueryCredentials(credentials);
+  if (isGoogleAuthClient(normalized)) {
+    const requestHeaders = await normalized.getRequestHeaders(url);
     const authHeader = readAuthHeader(requestHeaders);
     if (typeof authHeader === 'string' && authHeader.trim().length > 0) {
       return authHeader;
     }
-    if (typeof credentials.getAccessToken === 'function') {
-      const tokenResult = await credentials.getAccessToken();
+    if (typeof normalized.getAccessToken === 'function') {
+      const tokenResult = await normalized.getAccessToken();
       const token =
         typeof tokenResult === 'string' ? tokenResult : tokenResult?.token;
       if (typeof token === 'string' && token.length > 0) {
@@ -343,8 +467,8 @@ async function resolveAuthorizationHeader(
     }
     return undefined;
   }
-  if (typeof credentials.token === 'string' && credentials.token.length > 0) {
-    return `Bearer ${credentials.token}`;
+  if (typeof normalized.token === 'string' && normalized.token.length > 0) {
+    return `Bearer ${normalized.token}`;
   }
   return undefined;
 }
@@ -355,29 +479,31 @@ async function resolveAuthorizationHeader(
  */
 export async function askDataInsights(
   args: AskDataInsightsArgs,
+  toolContext?: Context,
 ): Promise<AskDataInsightsResult> {
+  const signal = toolContext?.abortSignal;
   try {
-    const maxQueryResultRows = resolveMaxQueryResultRows(
-      args.config?.maxQueryResultRows,
-    );
-    const projectId = (
-      args.project_id ||
-      process.env['GOOGLE_CLOUD_PROJECT'] ||
-      ''
-    ).trim();
-    if (!projectId || !PROJECT_ID_PATTERN.test(projectId)) {
-      return {
-        status: 'ERROR',
-        error_details: 'A valid project_id is required for ask_data_insights.',
-      };
+    throwIfAborted(signal);
+    const validatedSettings = resolveValidatedBigQueryConfig(args);
+    const maxQueryResultRows =
+      validatedSettings?.maxQueryResultRows ?? DEFAULT_MAX_QUERY_RESULT_ROWS;
+    if (args.project_id !== undefined && typeof args.project_id !== 'string') {
+      assertSafeGcpProjectId(args.project_id, 'project_id');
     }
+    const rawProjectId =
+      args.project_id !== undefined && args.project_id.length > 0
+        ? args.project_id
+        : (process.env['GOOGLE_CLOUD_PROJECT'] ?? '');
+    const projectId = assertSafeGcpProjectId(rawProjectId.trim(), 'project_id');
+    const tableReferences = validateTableReferences(args.table_references);
 
-    const caUrl = `${GDA_DEFAULT_ENDPOINT}/v1/projects/${projectId}/locations/global:chat`;
+    const caUrl = `${GDA_DEFAULT_ENDPOINT}/v1/projects/${encodeURIComponent(projectId)}/locations/global:chat`;
 
     const authorization = await resolveAuthorizationHeader(
       args.credentials,
       caUrl,
     );
+    throwIfAborted(signal);
     if (!authorization) {
       return {
         status: 'ERROR',
@@ -395,7 +521,7 @@ export async function askDataInsights(
       messages: [{userMessage: {text: args.user_query_with_context}}],
       inlineContext: {
         datasourceReferences: {
-          bq: {tableReferences: args.table_references},
+          bq: {tableReferences},
         },
         systemInstruction: ASK_DATA_INSIGHTS_INSTRUCTIONS,
       },
@@ -407,9 +533,11 @@ export async function askDataInsights(
       caPayload,
       headers,
       maxQueryResultRows,
+      signal,
     });
+    throwIfAborted(signal);
     return {status: 'SUCCESS', response};
   } catch (error: unknown) {
-    return toBigQueryToolErrorResult(error);
+    return toBigQueryToolErrorOrThrowCancellation(error, signal);
   }
 }

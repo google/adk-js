@@ -12,6 +12,7 @@ import {
   SkillToolset,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {internalStateKey} from '../../../src/sessions/internal_state.js';
 
 describe('LoadSkillTool', () => {
   const mockSkill: Skill = {
@@ -60,9 +61,12 @@ describe('LoadSkillTool', () => {
       resources: mockSkill.resources,
     });
 
-    expect(toolContext.state.get('_adk_activated_skill_test-agent')).toEqual([
-      'test-skill',
-    ]);
+    expect(
+      toolContext.state.get(internalStateKey('activated_skill_test-agent')),
+    ).toEqual(['test-skill']);
+    expect(
+      toolContext.state.get('_adk_activated_skill_test-agent'),
+    ).toBeUndefined();
   });
 
   it('returns error if skill not found', async () => {
@@ -76,5 +80,84 @@ describe('LoadSkillTool', () => {
       error: "Skill 'unknown-skill' not found.",
       error_code: 'SKILL_NOT_FOUND',
     });
+  });
+
+  it.each(['constructor', 'toString', '__proto__'])(
+    'returns SKILL_NOT_FOUND for prototype key %s',
+    async (key) => {
+      const toolset = new SkillToolset([mockSkill]);
+      const tool = new LoadSkillTool(toolset);
+
+      const defaultResult = await tool.runAsync({
+        args: {name: key},
+        toolContext: createMockContext(),
+      });
+      expect(defaultResult).toEqual({
+        error: `Skill '${key}' not found.`,
+        error_code: 'SKILL_NOT_FOUND',
+      });
+
+      toolset.skills = {};
+      const reassignedResult = await tool.runAsync({
+        args: {name: key},
+        toolContext: createMockContext(),
+      });
+      expect(reassignedResult).toEqual({
+        error: `Skill '${key}' not found.`,
+        error_code: 'SKILL_NOT_FOUND',
+      });
+    },
+  );
+
+  it.each([
+    ['array wrapping existing skill name', ['test-skill']],
+    ['plain object', {name: 'test-skill'}],
+    ['number', 42],
+    ['null', null],
+  ])(
+    'rejects non-string skill name (%s) without mutating activated state',
+    async (_label, badName) => {
+      const toolset = new SkillToolset([mockSkill]);
+      const tool = new LoadSkillTool(toolset);
+      const toolContext = createMockContext('test-agent');
+
+      const result = await tool.runAsync({
+        args: {name: badName},
+        toolContext,
+      });
+
+      expect(result).toEqual({
+        error: 'Skill name is required.',
+        error_code: 'MISSING_SKILL_NAME',
+      });
+      expect(
+        toolContext.state.get(internalStateKey('activated_skill_test-agent')),
+      ).toBeUndefined();
+    },
+  );
+
+  it('recovers when activated-skill state holds a non-array value', async () => {
+    const toolset = new SkillToolset([mockSkill]);
+    const tool = new LoadSkillTool(toolset);
+    const stateKey = internalStateKey('activated_skill_test-agent');
+    const toolContext = new Context({
+      invocationContext: {
+        session: {state: {[stateKey]: 'corrupted-value'}},
+        agent: {name: 'test-agent'},
+      } as unknown as InvocationContext,
+    });
+
+    const result = await tool.runAsync({
+      args: {name: 'test-skill'},
+      toolContext,
+    });
+
+    expect(result).toEqual({
+      skill_name: 'test-skill',
+      instructions: 'Test instructions',
+      frontmatter: mockSkill.frontmatter,
+      resources: mockSkill.resources,
+    });
+    expect(toolContext.state.get(stateKey)).toEqual(['test-skill']);
   });
 });

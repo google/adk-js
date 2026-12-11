@@ -176,14 +176,15 @@ export const storageSessionSchema = new EntitySchema<StorageSession>({
 
 export class StorageEvent {
   id!: string;
-  appName!: string;
-  userId!: string;
-  sessionId!: string;
+  appName!: Opt<string>;
+  userId!: Opt<string>;
+  sessionId!: Opt<string>;
   invocationId!: string;
   timestamp!: Date;
   eventData!: Event;
+  session!: StorageSession;
 
-  [PrimaryKeyProp]?: ['id', 'appName', 'userId', 'sessionId'];
+  [PrimaryKeyProp]?: ['id', 'session'];
 }
 
 export const storageEventSchema = new EntitySchema<StorageEvent>({
@@ -191,12 +192,35 @@ export const storageEventSchema = new EntitySchema<StorageEvent>({
   tableName: 'events',
   properties: {
     id: KEY_COLUMN,
-    appName: {...KEY_COLUMN, fieldName: 'app_name'},
-    userId: {...KEY_COLUMN, fieldName: 'user_id'},
-    sessionId: {...KEY_COLUMN, fieldName: 'session_id'},
+    appName: {
+      type: 'string',
+      length: STORAGE_KEY_COLUMN_LENGTH,
+      fieldName: 'app_name',
+      persist: false,
+    },
+    userId: {
+      type: 'string',
+      length: STORAGE_KEY_COLUMN_LENGTH,
+      fieldName: 'user_id',
+      persist: false,
+    },
+    sessionId: {
+      type: 'string',
+      length: STORAGE_KEY_COLUMN_LENGTH,
+      fieldName: 'session_id',
+      persist: false,
+    },
     invocationId: {type: 'string', fieldName: 'invocation_id'},
     timestamp: {type: 'datetime', length: EVENT_TIMESTAMP_PRECISION},
     eventData: {type: CamelCaseToSnakeCaseJsonType, fieldName: 'event_data'},
+    session: {
+      kind: 'm:1',
+      entity: () => StorageSession,
+      joinColumns: ['session_id', 'app_name', 'user_id'],
+      referencedColumnNames: ['id', 'app_name', 'user_id'],
+      primary: true,
+      deleteRule: 'cascade',
+    },
   },
 });
 

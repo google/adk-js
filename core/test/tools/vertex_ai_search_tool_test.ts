@@ -4,11 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {isVertexAiSearchTool as isVertexAiSearchToolPublic} from '@google/adk';
 import {GenerateContentConfig} from '@google/genai';
 import {afterEach, describe, expect, it} from 'vitest';
 import {Context} from '../../src/agents/context.js';
 import {LlmRequest} from '../../src/models/llm_request.js';
 import {
+  isVertexAiSearchTool,
   VertexAiSearchTool,
   VertexAiSearchToolParams,
 } from '../../src/tools/vertex_ai_search_tool.js';
@@ -279,5 +281,55 @@ describe('VertexAiSearchTool', () => {
 
       expect(llmRequest.config?.tools).toHaveLength(1);
     });
+  });
+
+  it('preserves filter on dataStoreSpecs entries', async () => {
+    const dataStoreSpecs = [
+      {
+        dataStore:
+          'projects/my-project/locations/global/collections/default_collection/dataStores/ds-1',
+        filter: 'lang = "en"',
+      },
+    ];
+    const tool = new VertexAiSearchTool({
+      searchEngineId:
+        'projects/my-project/locations/global/collections/default_collection/engines/se-1',
+      dataStoreSpecs,
+    });
+    const llmRequest = makeLlmRequest('gemini-2.5-flash');
+    const toolContext = {} as Context;
+
+    await tool.processLlmRequest({toolContext, llmRequest});
+
+    expect(llmRequest.config?.tools?.[0]).toEqual({
+      retrieval: {
+        vertexAiSearch: expect.objectContaining({dataStoreSpecs}),
+      },
+    });
+  });
+
+  it('preserves optional custom name and description and matches isVertexAiSearchTool', () => {
+    const defaultTool = new VertexAiSearchTool({dataStoreId: 'ds'});
+    expect(defaultTool.name).toBe('vertex_ai_search');
+    expect(defaultTool.description).toBe('vertex_ai_search');
+    expect(defaultTool.customName).toBeUndefined();
+    expect(defaultTool.customDescription).toBeUndefined();
+    expect(isVertexAiSearchTool(defaultTool)).toBe(true);
+    expect(isVertexAiSearchToolPublic(defaultTool)).toBe(true);
+    expect(isVertexAiSearchTool({name: 'vertex_ai_search'})).toBe(false);
+
+    const customTool = new VertexAiSearchTool({
+      dataStoreId: 'ds',
+      bypassMultiToolsLimit: true,
+      name: 'productSearch',
+      description: 'Searches product documentation.',
+    });
+    expect(customTool.name).toBe('productSearch');
+    expect(customTool.description).toBe('Searches product documentation.');
+    expect(customTool.customName).toBe('productSearch');
+    expect(customTool.customDescription).toBe(
+      'Searches product documentation.',
+    );
+    expect(customTool.bypassMultiToolsLimit).toBe(true);
   });
 });

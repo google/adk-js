@@ -10,6 +10,7 @@ import {
   createSession,
   Event,
   getLogger,
+  InputValidationError,
   MemoryEntry,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Session,
@@ -104,22 +105,121 @@ describe('VertexAiMemoryBankService', () => {
     ).toThrow('agentEngineId is required for VertexAiMemoryBankService.');
   });
 
-  it('warns if agentEngineId looks like a full path', () => {
-    const loggerSpy = vi
-      .spyOn(getLogger(), 'warn')
-      .mockImplementation(() => {});
+  it('rejects agentEngineId when it looks like a full path without constructing a Client', () => {
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'projects/p/locations/l/reasoningEngines/456',
+          projectId: TEST_PROJECT,
+          location: TEST_LOCATION,
+        }),
+    ).toThrow(InputValidationError);
+    expect(clientConstructor).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '../other',
+    'engine?x=1',
+    'engine#frag',
+    'engine:action',
+    'engine.dot',
+    'engine space',
+    'a'.repeat(129),
+  ])(
+    'rejects invalid agentEngineId %j without constructing a Client',
+    (badEngineId) => {
+      expect(
+        () =>
+          new VertexAiMemoryBankService({
+            agentEngineId: badEngineId,
+            projectId: TEST_PROJECT,
+            location: TEST_LOCATION,
+          }),
+      ).toThrow(InputValidationError);
+      expect(clientConstructor).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects invalid projectId and location without constructing a Client', () => {
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'test-engine-id',
+          projectId: '../bad-project',
+          location: TEST_LOCATION,
+        }),
+    ).toThrow(InputValidationError);
+
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'test-engine-id',
+          projectId: TEST_PROJECT,
+          location: 'evil.example#',
+        }),
+    ).toThrow(InputValidationError);
+
+    expect(clientConstructor).not.toHaveBeenCalled();
+  });
+
+  it('validates GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION env fallbacks before constructing a Client', () => {
+    vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
+    vi.stubEnv('GOOGLE_API_KEY', undefined);
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', '../bad-env-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', TEST_LOCATION);
+
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'test-engine-id',
+        }),
+    ).toThrow(InputValidationError);
+    expect(clientConstructor).not.toHaveBeenCalled();
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', TEST_PROJECT);
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'evil.example#');
+
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'test-engine-id',
+        }),
+    ).toThrow(InputValidationError);
+    expect(clientConstructor).not.toHaveBeenCalled();
+
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'europe-west4');
+
     new VertexAiMemoryBankService({
-      agentEngineId: 'projects/p/locations/l/reasoningEngines/456',
-      client: {
-        agentEnginesInternal: {memories: mockMemories},
-      } as unknown as Client,
+      agentEngineId: 'test-engine-id',
     });
-    expect(loggerSpy).toHaveBeenCalledWith(
-      expect.stringContaining(
-        'agentEngineId appears to be a full resource path',
-      ),
-    );
-    loggerSpy.mockRestore();
+    expect(clientConstructor).toHaveBeenCalledWith({
+      project: 'env-project',
+      location: 'europe-west4',
+    });
+  });
+
+  it('rejects explicit empty projectId or location even when env fallbacks are set', () => {
+    vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'env-project');
+    vi.stubEnv('GOOGLE_CLOUD_LOCATION', 'europe-west4');
+
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'test-engine-id',
+          projectId: '',
+        }),
+    ).toThrow(InputValidationError);
+
+    expect(
+      () =>
+        new VertexAiMemoryBankService({
+          agentEngineId: 'test-engine-id',
+          location: '',
+        }),
+    ).toThrow(InputValidationError);
+
+    expect(clientConstructor).not.toHaveBeenCalled();
   });
 
   describe('express mode', () => {
@@ -608,6 +708,55 @@ describe('VertexAiMemoryBankService', () => {
       );
     });
 
+    it('supports camelCase enableConsolidation and prefers it over enable_consolidation', async () => {
+      const memories = [
+        {
+          content: {parts: [{text: 'fact 1'}]} as Content,
+        },
+      ];
+
+      await service.addMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        memories,
+        customMetadata: {enableConsolidation: true},
+      });
+
+      expect(mockMemories.generateInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          directMemoriesSource: {
+            directMemories: [{fact: 'fact 1'}],
+          },
+        }),
+      );
+      expect(
+        mockMemories.generateInternal.mock.calls[0][0].config.metadata,
+      ).toBeUndefined();
+
+      mockMemories.generateInternal.mockClear();
+      mockMemories.createInternal.mockClear();
+
+      await service.addMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        memories,
+        customMetadata: {
+          enableConsolidation: false,
+          enable_consolidation: true,
+        },
+      });
+
+      expect(mockMemories.generateInternal).not.toHaveBeenCalled();
+      expect(mockMemories.createInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fact: 'fact 1',
+        }),
+      );
+      expect(
+        mockMemories.createInternal.mock.calls[0][0].config.metadata,
+      ).toBeUndefined();
+    });
+
     it('forwards the entry id as memoryId', async () => {
       const memories: MemoryEntry[] = [
         {id: 'mem-123', content: {parts: [{text: 'fact one'}]}},
@@ -823,6 +972,37 @@ describe('VertexAiMemoryBankService', () => {
         'user likes blue',
       );
     });
+
+    it('returns empty memories when retrieveInternal returns no results', async () => {
+      mockMemories.retrieveInternal.mockResolvedValueOnce({
+        retrievedMemories: [],
+      });
+
+      const emptyArrayResponse = await service.searchMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        query: 'query',
+      });
+
+      expect(mockMemories.retrieveInternal).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: 'reasoningEngines/test-engine-id',
+          scope: {app_name: 'test-app', user_id: 'test-user'},
+          similaritySearchParams: {searchQuery: 'query'},
+        }),
+      );
+      expect(emptyArrayResponse.memories).toEqual([]);
+
+      mockMemories.retrieveInternal.mockResolvedValueOnce({});
+
+      const omittedResponse = await service.searchMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        query: 'query',
+      });
+
+      expect(omittedResponse.memories).toEqual([]);
+    });
   });
 
   describe('metadata conversion', () => {
@@ -871,7 +1051,20 @@ describe('VertexAiMemoryBankService', () => {
           customMetadata: {enable_consolidation: 'true'}, // string instead of boolean
         }),
       ).rejects.toThrow(
-        'customMetadata["enable_consolidation"] must be a bool.',
+        'customMetadata["enable_consolidation"] must be a boolean.',
+      );
+    });
+
+    it('throws error if enableConsolidation is not boolean', async () => {
+      await expect(
+        service.addMemory({
+          appName: 'test-app',
+          userId: 'test-user',
+          memories: [{content: {parts: [{text: 'fact'}]} as Content}],
+          customMetadata: {enableConsolidation: 'true'},
+        }),
+      ).rejects.toThrow(
+        'customMetadata["enableConsolidation"] must be a boolean.',
       );
     });
 
@@ -1151,6 +1344,93 @@ describe('VertexAiMemoryBankService', () => {
             description: 'my description',
           }),
         }),
+      );
+    });
+  });
+
+  describe('prototype pollution hardening', () => {
+    it('prevents __proto__ pollution through addMemory create path (customMetadata, metadata, revisionLabels, memory.customMetadata)', async () => {
+      const requestCustomMetadata = JSON.parse(
+        '{"__proto__":{"polluted":true},"metadata":{"__proto__":{"polluted":true},"safe":"ok"},"revisionLabels":{"__proto__":"evil","env":"prod"}}',
+      ) as Record<string, unknown>;
+      const entryCustomMetadata = JSON.parse(
+        '{"__proto__":{"entryPolluted":true},"entryKey":"val"}',
+      ) as Record<string, unknown>;
+
+      await service.addMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        memories: [
+          {
+            content: {parts: [{text: 'fact 1'}]},
+            customMetadata: entryCustomMetadata,
+          },
+        ],
+        customMetadata: requestCustomMetadata,
+      });
+
+      const config = mockMemories.createInternal.mock.calls[0][0]
+        .config as Record<string, unknown>;
+      expect(({} as {polluted?: boolean}).polluted).toBeUndefined();
+      expect(({} as {entryPolluted?: boolean}).entryPolluted).toBeUndefined();
+      expect(Object.getPrototypeOf(config)).toBe(Object.prototype);
+      const metadata = config['metadata'] as Record<string, unknown>;
+      expect(Object.getPrototypeOf(metadata)).toBe(Object.prototype);
+      expect(Object.hasOwn(metadata, '__proto__')).toBe(true);
+      expect(metadata['safe']).toEqual({stringValue: 'ok'});
+      expect(metadata['entryKey']).toEqual({stringValue: 'val'});
+      const revisionLabels = config['revisionLabels'] as Record<string, string>;
+      expect(Object.getPrototypeOf(revisionLabels)).toBe(Object.prototype);
+      expect(Object.hasOwn(revisionLabels, '__proto__')).toBe(true);
+      expect(revisionLabels['env']).toBe('prod');
+    });
+
+    it('prevents __proto__ pollution through addMemory consolidation and addEventsToMemory paths', async () => {
+      const poisonedConsolidation = JSON.parse(
+        '{"enableConsolidation":true,"__proto__":{"polluted":true},"metadata":{"__proto__":{"nested":true},"k":"v"}}',
+      ) as Record<string, unknown>;
+
+      await service.addMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        memories: [{content: {parts: [{text: 'fact 1'}]}}],
+        customMetadata: poisonedConsolidation,
+      });
+
+      const consolidationConfig = mockMemories.generateInternal.mock.calls[0][0]
+        .config as Record<string, unknown>;
+      expect(({} as {polluted?: boolean}).polluted).toBeUndefined();
+      expect(({} as {nested?: boolean}).nested).toBeUndefined();
+      expect(Object.getPrototypeOf(consolidationConfig)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(consolidationConfig['metadata'])).toBe(
+        Object.prototype,
+      );
+
+      mockMemories.generateInternal.mockClear();
+      const poisonedEventsMetadata = JSON.parse(
+        '{"__proto__":{"polluted":true},"metadata":{"__proto__":{"nested":true},"a":"b"}}',
+      ) as Record<string, unknown>;
+
+      await service.addEventsToMemory({
+        appName: 'test-app',
+        userId: 'test-user',
+        events: [
+          createEvent({
+            author: 'user',
+            content: {parts: [{text: 'event 1'}]},
+            timestamp: Date.now(),
+          }),
+        ],
+        customMetadata: poisonedEventsMetadata,
+      });
+
+      const eventsConfig = mockMemories.generateInternal.mock.calls[0][0]
+        .config as Record<string, unknown>;
+      expect(({} as {polluted?: boolean}).polluted).toBeUndefined();
+      expect(({} as {nested?: boolean}).nested).toBeUndefined();
+      expect(Object.getPrototypeOf(eventsConfig)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(eventsConfig['metadata'])).toBe(
+        Object.prototype,
       );
     });
   });

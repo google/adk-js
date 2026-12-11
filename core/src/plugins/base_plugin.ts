@@ -9,7 +9,9 @@ import {Content} from '@google/genai';
 import {BaseAgent} from '../agents/base_agent.js';
 import {Context} from '../agents/context.js';
 import {InvocationContext} from '../agents/invocation_context.js';
+import type {LlmAgent} from '../agents/llm_agent.js';
 import {Event} from '../events/event.js';
+import type {BaseLlm} from '../models/base_llm.js';
 import {LlmRequest} from '../models/llm_request.js';
 import {LlmResponse} from '../models/llm_response.js';
 import {BaseTool} from '../tools/base_tool.js';
@@ -24,6 +26,27 @@ export enum ContextCompactionTrigger {
   Manual = 'Manual',
   Auto = 'Auto',
   AgentControlled = 'AgentControlled',
+}
+
+/**
+ * A unique symbol to identify ADK plugin classes across bundle copies.
+ */
+const BASE_PLUGIN_SIGNATURE_SYMBOL = Symbol.for('google.adk.basePlugin');
+
+/**
+ * Type guard to check if an object is a {@link BasePlugin} instance (or a
+ * `BasePlugin` subclass prototype).
+ *
+ * @param obj The object to check.
+ * @returns True if the object carries the `BasePlugin` signature symbol.
+ */
+export function isBasePlugin(obj: unknown): obj is BasePlugin {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    BASE_PLUGIN_SIGNATURE_SYMBOL in obj &&
+    obj[BASE_PLUGIN_SIGNATURE_SYMBOL] === true
+  );
 }
 
 /**
@@ -323,6 +346,37 @@ export abstract class BasePlugin {
   }
 
   /**
+   * Resolves a replacement {@link BaseLlm} instance for an LLM invocation
+   * before `LLMRegistry.newLlm` constructs a live model.
+   *
+   * Must be idempotent: callers invoke this during request preprocessing as
+   * well as model execution, so implementations must not advance per-call
+   * state on resolution. When `agent.model` is already a concrete `BaseLlm`
+   * instance, request processors still inspect that configured instance for
+   * model capabilities (such as `useInteractionsApi` and Vertex output-schema
+   * support) while using the override's `model` name and `generateContentAsync`.
+   *
+   * @internal
+   */
+  resolveModelOverride?(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): BaseLlm | undefined | Promise<BaseLlm | undefined>;
+
+  /**
+   * Notifies plugins immediately before `BaseLlm.generateContentAsync` is
+   * called, after all plugin and agent `beforeModelCallback` handlers complete
+   * without short-circuiting.
+   *
+   * @internal
+   */
+  beforeModelCall?(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): void | Promise<void>;
+
+  /**
    * Callback executed after a response is received from the model.
    *
    * This is the ideal place to log model responses, collect metrics on token
@@ -425,10 +479,10 @@ export abstract class BasePlugin {
    * modifying the arguments before they are passed to the tool.
    *
    * @param _params.tool The tool instance that is about to be executed.
-   * @param _params.toolArgs The dictionary of arguments to be used for invoking the
+   * @param _params.toolArgs The record of arguments to be used for invoking the
    *     tool.
    * @param _params.toolContext The context specific to the tool execution.
-   * @returns An optional dictionary. If a dictionary is returned, it will stop
+   * @returns An optional record. If a record is returned, it will stop
    *     the tool execution and return this response immediately. Returning
    *     `undefined` uses the original, unmodified arguments.
    */
@@ -449,8 +503,8 @@ export abstract class BasePlugin {
    * @param _params.tool The tool instance that has just been executed.
    * @param _params.toolArgs The original arguments that were passed to the tool.
    * @param _params.toolContext The context specific to the tool execution.
-   * @param _params.result The dictionary returned by the tool invocation.
-   * @returns An optional dictionary. If a dictionary is returned, it will
+   * @param _params.result The record returned by the tool invocation.
+   * @returns An optional record. If a record is returned, it will
    *     **replace** the original result from the tool. This allows for
    *     post-processing or altering tool outputs. Returning `undefined` uses
    *     the original, unmodified result.
@@ -491,3 +545,14 @@ export abstract class BasePlugin {
     return;
   }
 }
+
+// Attach the signature as a non-enumerable getter on the prototype instead of
+// declaring a private or unique-symbol member on the class so structural
+// `implements BasePlugin` classes and cross-copy types remain assignable.
+Object.defineProperty(BasePlugin.prototype, BASE_PLUGIN_SIGNATURE_SYMBOL, {
+  get(): true {
+    return true;
+  },
+  enumerable: false,
+  configurable: true,
+});

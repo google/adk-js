@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
+
 import {AuthScheme, OAuth2Auth} from '@google/adk';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {
@@ -22,6 +24,17 @@ import {
   createHash as shimCreateHash,
   randomBytes as shimRandomBytes,
 } from '../../../src/utils/crypto_shim.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 describe('oauth2_utils', () => {
   describe('getTokenEndpoint', () => {
@@ -74,10 +87,139 @@ describe('oauth2_utils', () => {
       } as AuthScheme;
       expect(getTokenEndpoint(scheme)).toBeUndefined();
     });
+
+    it('falls back to flows.clientCredentials when authorizationCode.tokenUrl is empty', () => {
+      const scheme: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: 'https://example.com/token-cc',
+            scopes: {},
+          },
+        },
+      };
+      expect(getTokenEndpoint(scheme)).toBe('https://example.com/token-cc');
+    });
+
+    it('falls back past whitespace-only tokenUrl values across OAuth2 flows', () => {
+      const fallbackToClientCredentials: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '   ',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: 'https://example.com/token-cc',
+            scopes: {},
+          },
+        },
+      };
+      const fallbackToPassword: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: ' \t\n ',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: '   ',
+            scopes: {},
+          },
+          password: {
+            tokenUrl: 'https://example.com/token-pw',
+            scopes: {},
+          },
+        },
+      };
+      const allWhitespace: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '   ',
+            scopes: {},
+          },
+          clientCredentials: {
+            tokenUrl: '  ',
+            scopes: {},
+          },
+        },
+      };
+
+      expect(getTokenEndpoint(fallbackToClientCredentials)).toBe(
+        'https://example.com/token-cc',
+      );
+      expect(getTokenEndpoint(fallbackToPassword)).toBe(
+        'https://example.com/token-pw',
+      );
+      expect(getTokenEndpoint(allWhitespace)).toBeUndefined();
+    });
+
+    it('trims surrounding whitespace on tokenEndpoint and tokenUrl and returns undefined for whitespace-only OIDC tokenEndpoint', () => {
+      const whitespaceOidc = {
+        type: 'openIdConnect',
+        tokenEndpoint: '   ',
+      } as AuthScheme;
+      const paddedOidc = {
+        type: 'openIdConnect',
+        tokenEndpoint: '  https://example.com/token-oidc  ',
+      } as AuthScheme;
+      const paddedOauth2: AuthScheme = {
+        type: 'oauth2',
+        flows: {
+          authorizationCode: {
+            authorizationUrl: 'https://example.com/auth',
+            tokenUrl: '  https://example.com/token-auth  ',
+            scopes: {},
+          },
+        },
+      };
+
+      expect(getTokenEndpoint(whitespaceOidc)).toBeUndefined();
+      expect(getTokenEndpoint(paddedOidc)).toBe(
+        'https://example.com/token-oidc',
+      );
+      expect(getTokenEndpoint(paddedOauth2)).toBe(
+        'https://example.com/token-auth',
+      );
+    });
+
+    it('ignores prototype-inherited type, tokenEndpoint, and flows properties', () => {
+      const oidcInherited: unknown = Object.create({
+        type: 'openIdConnect',
+        tokenEndpoint: 'https://example.com/token',
+      });
+      const oauth2InheritedFlows: unknown = Object.assign(
+        Object.create({
+          flows: {
+            clientCredentials: {
+              tokenUrl: 'https://example.com/token-cc',
+              scopes: {},
+            },
+          },
+        }),
+        {type: 'oauth2'},
+      );
+
+      expect(getTokenEndpoint(oidcInherited as AuthScheme)).toBeUndefined();
+      expect(
+        getTokenEndpoint(oauth2InheritedFlows as AuthScheme),
+      ).toBeUndefined();
+    });
   });
 
   describe('fetchOAuth2Tokens', () => {
     beforeEach(() => {
+      vi.clearAllMocks();
+      lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
       vi.stubGlobal('fetch', vi.fn());
     });
 
@@ -176,6 +318,131 @@ describe('oauth2_utils', () => {
         ),
       ).rejects.toThrow('SSRF protection');
       expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each(['127.0.0.1', '169.254.169.254', '10.0.0.5'])(
+      'rejects a token endpoint resolving to non-global IP %j with SSRF protection before any fetch',
+      async (ip) => {
+        lookupMock.mockResolvedValueOnce([{address: ip, family: 4}]);
+
+        await expect(
+          fetchOAuth2Tokens(
+            'https://auth.example.com/token',
+            new URLSearchParams(),
+          ),
+        ).rejects.toThrow('SSRF protection');
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a token endpoint with embedded credentials without leaking the password', async () => {
+      const secretPass = ['token', 'endpoint', 'secret'].join('-');
+
+      let caught: unknown;
+      try {
+        await fetchOAuth2Tokens(
+          `https://user:${secretPass}@auth.example.com/token`,
+          new URLSearchParams(),
+        );
+      } catch (error: unknown) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain('SSRF protection');
+      expect((caught as Error).message).not.toContain(secretPass);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects a token endpoint with a username-only credential without leaking the username', async () => {
+      const secretUser = ['token', 'endpoint', 'user'].join('-');
+
+      let caught: unknown;
+      try {
+        await fetchOAuth2Tokens(
+          `https://${secretUser}@auth.example.com/token`,
+          new URLSearchParams(),
+        );
+      } catch (error: unknown) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toContain('SSRF protection');
+      expect((caught as Error).message).not.toContain(secretUser);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      (secret: string) => `https://example.com\\user:${secret}@127.0.0.1/token`,
+      (secret: string) => `https:\\\\user:${secret}@127.0.0.1/token`,
+      (secret: string) =>
+        `not-a-url?code=${secret}&next=https://127.0.0.1/token`,
+    ])(
+      'redacts embedded credentials in authority-backslash and unparseable token endpoints',
+      async (buildEndpoint) => {
+        const secretPass = ['backslash', 'endpoint', 'secret'].join('-');
+        let caught: unknown;
+        try {
+          await fetchOAuth2Tokens(
+            buildEndpoint(secretPass),
+            new URLSearchParams(),
+          );
+        } catch (error: unknown) {
+          caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toContain('SSRF protection');
+        expect((caught as Error).message).not.toContain(secretPass);
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a token endpoint when DNS resolution fails before any fetch', async () => {
+      lookupMock.mockRejectedValueOnce(new Error('ENOTFOUND'));
+
+      await expect(
+        fetchOAuth2Tokens(
+          'https://auth.example.com/token',
+          new URLSearchParams(),
+        ),
+      ).rejects.toThrow('SSRF protection');
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it.each(['https://service.local/token', 'https://intranet.internal/token'])(
+      'rejects .local and .internal token endpoint %j with SSRF protection',
+      async (endpoint) => {
+        await expect(
+          fetchOAuth2Tokens(endpoint, new URLSearchParams()),
+        ).rejects.toThrow('SSRF protection');
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows hostname-based HTTPS token fetch in non-Node browsers without Node DNS', async () => {
+      lookupMock.mockRejectedValue(new Error('DNS unavailable in browser'));
+      vi.mocked(fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({access_token: 'browser-acc'}),
+      } as Response);
+
+      const originalProcess = globalThis.process;
+      vi.stubGlobal('window', {});
+      vi.stubGlobal('process', {env: {}});
+      let result;
+      try {
+        result = await fetchOAuth2Tokens(
+          'https://auth.example.com/token',
+          new URLSearchParams(),
+        );
+      } finally {
+        vi.stubGlobal('process', originalProcess);
+      }
+
+      expect(result.accessToken).toBe('browser-acc');
+      expect(lookupMock).not.toHaveBeenCalled();
     });
   });
 

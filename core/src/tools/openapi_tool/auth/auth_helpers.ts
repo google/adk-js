@@ -16,9 +16,16 @@ import {
   AuthScheme,
   OpenIdConnectWithConfig,
 } from '../../../auth/auth_schemes.js';
+import {registerDefaultServiceAccountExchanger} from '../../../auth/credential_manager.js';
 import {camelCaseKeys} from '../../../utils/case_utils.js';
 import {formatError} from '../../../utils/error_utils.js';
+import {
+  assertSafeHeaderName,
+  setHeaderCaseInsensitive,
+} from '../../../utils/http_header_utils.js';
+import {assertSafeOutboundUrl} from '../../../utils/resource_name_validation.js';
 import {ApiParameter} from '../openapi_spec_parser/operation_parser.js';
+import {ServiceAccountCredentialExchanger} from './credential_exchangers/service_account_exchanger.js';
 
 /**
  * Prefix that marks a tool parameter as auth-injected rather than
@@ -29,6 +36,8 @@ export const INTERNAL_AUTH_PREFIX = '_auth_prefix_vaf_';
 /**
  * The client settings an application registers with an OpenID Connect
  * provider.
+ *
+ * @deprecated Unused interface; will be removed in a future major release.
  */
 export interface OpenIdConfig {
   /** The client ID the provider issued to the application. */
@@ -138,14 +147,18 @@ const JsonObjectSchema = z.record(z.string(), z.unknown());
 /**
  * Applies the given credential to the request headers and URL.
  *
- * An HTTP credential that carries no usable token throws, so the caller never
- * sends an unauthenticated request in place of an authenticated one.
+ * Header names are matched case-insensitively so credential headers replace
+ * any differently cased header already present. An HTTP credential that carries
+ * no usable token throws, so the caller never sends an unauthenticated request
+ * in place of an authenticated one.
  *
  * @param url The target URL.
  * @param headers The request headers.
  * @param credential The auth credential.
  * @param authScheme The auth scheme from OpenAPI spec.
  * @returns The updated URL (if modified by query params).
+ * @throws {InputValidationError} If a header name or value is invalid or uses
+ *   a prototype key.
  * @throws {Error} If an HTTP credential holds basic credentials, or holds no
  *   credentials at all.
  */
@@ -168,13 +181,14 @@ export function applyCredential(
     }
 
     if (inLocation === 'header') {
-      headers[name] = credential.apiKey;
+      assertSafeHeaderName(name);
+      setHeaderCaseInsensitive(headers, name, credential.apiKey);
     } else if (inLocation === 'query') {
       const separator = url.includes('?') ? '&' : '?';
-      url += `${separator}${name}=${encodeURIComponent(credential.apiKey)}`;
+      url += `${separator}${encodeURIComponent(name)}=${encodeURIComponent(credential.apiKey)}`;
     } else {
       // Default to header Authorization if not specified or unknown location
-      headers['Authorization'] = credential.apiKey;
+      setHeaderCaseInsensitive(headers, 'Authorization', credential.apiKey);
     }
   } else if (
     credential.authType === AuthCredentialTypes.HTTP ||
@@ -186,7 +200,11 @@ export function applyCredential(
       // adk-python's credential_to_param. Every exchanger in this repo mints
       // scheme 'bearer', and any other scheme arrives without a token and
       // throws below, so no mislabelled header reaches the wire.
-      headers['Authorization'] = `Bearer ${httpCredentials.token}`;
+      setHeaderCaseInsensitive(
+        headers,
+        'Authorization',
+        `Bearer ${httpCredentials.token}`,
+      );
     } else if (httpCredentials?.username || httpCredentials?.password) {
       throw new Error('Basic Authentication is not supported.');
     } else {
@@ -234,6 +252,23 @@ function isApiKeyLocation(
  */
 function bearerJwtScheme(): OpenAPIV3.HttpSecurityScheme {
   return {type: 'http', scheme: 'bearer', bearerFormat: 'JWT'};
+}
+
+/**
+ * Builds the OAuth2 client-credentials scheme for Google service-account
+ * credentials so `CredentialManager` treats them as a client-credentials flow
+ * and exchanges them via `ServiceAccountCredentialExchanger`.
+ */
+function serviceAccountAuthScheme(): OpenAPIV3.OAuth2SecurityScheme {
+  return {
+    type: 'oauth2',
+    flows: {
+      clientCredentials: {
+        tokenUrl: 'https://oauth2.mtls.googleapis.com/token',
+        scopes: {},
+      },
+    },
+  };
 }
 
 /** Builds the synthesized `Authorization: Bearer …` parameter and its value. */
@@ -313,8 +348,8 @@ export function tokenToSchemeCredential(
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from a raw Google
- * service-account JSON object.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from a raw Google service-account JSON object.
  *
  * @param config The parsed service-account key file.
  * @param scopes The scopes to request.
@@ -335,12 +370,12 @@ export function serviceAccountRecordToSchemeCredential(
       scopes,
     },
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
- * Creates a bearer scheme and a service-account credential from an already
- * built `ServiceAccount`.
+ * Creates an OAuth2 client-credentials scheme and a service-account credential
+ * from an already built `ServiceAccount`.
  *
  * @param config The service-account configuration.
  * @returns A `[scheme, credential]` pair.
@@ -352,7 +387,7 @@ export function serviceAccountSchemeCredential(
     authType: AuthCredentialTypes.SERVICE_ACCOUNT,
     serviceAccount: config,
   };
-  return [bearerJwtScheme(), authCredential];
+  return [serviceAccountAuthScheme(), authCredential];
 }
 
 /**
@@ -423,13 +458,15 @@ export function openidRecordToSchemeCredential(
  * Fetches an OpenID Connect discovery document and pairs it with a client
  * secret.
  *
- * The URL is used as given. A caller that accepts it from an untrusted source
- * has to validate it first, because this function performs the request.
+ * Validates `openidUrl` with `assertSafeOutboundUrl` (requiring HTTPS
+ * and opting in to unresolved non-IP hostnames in non-Node browsers) and
+ * blocks HTTP redirects before issuing the request.
  *
  * @param openidUrl The OpenID Connect discovery URL.
  * @param scopes The scopes to request.
  * @param credentialRecord The Google OAuth client secret, keyed snake_case.
  * @returns A `[scheme, credential]` pair.
+ * @throws {InputValidationError} When `openidUrl` fails outbound URL validation.
  * @throws Error When the request fails, the body is not a JSON object, or the
  *   configuration is incomplete.
  */
@@ -438,9 +475,15 @@ export async function openidUrlToSchemeCredential(
   scopes: string[],
   credentialRecord: Record<string, unknown>,
 ): Promise<[OpenIdConnectWithConfig, AuthCredential]> {
+  const validatedUrl = await assertSafeOutboundUrl(openidUrl, {
+    requireHttps: true,
+    allowUnresolvedInBrowser: true,
+  });
+
   let response: Response;
   try {
-    response = await fetch(openidUrl, {
+    response = await fetch(validatedUrl.href, {
+      redirect: 'error',
       signal: AbortSignal.timeout(OPENID_FETCH_TIMEOUT_MS),
     });
     if (!response.ok) {
@@ -448,7 +491,7 @@ export async function openidUrlToSchemeCredential(
     }
   } catch (e: unknown) {
     throw new Error(
-      `Failed to fetch OpenID configuration from ${openidUrl}: ${formatError(e)}`,
+      `Failed to fetch OpenID configuration from ${validatedUrl.href}: ${formatError(e)}`,
     );
   }
 
@@ -457,7 +500,7 @@ export async function openidUrlToSchemeCredential(
     configRecord = JsonObjectSchema.parse(await response.json());
   } catch (e: unknown) {
     throw new Error(
-      `Invalid JSON response from OpenID configuration endpoint ${openidUrl}: ${formatError(e)}`,
+      `Invalid JSON response from OpenID configuration endpoint ${validatedUrl.href}: ${formatError(e)}`,
     );
   }
 
@@ -574,3 +617,10 @@ export function recordToAuthScheme(data: Record<string, unknown>): AuthScheme {
       throw new Error(`Invalid security scheme type: ${securityType}`);
   }
 }
+
+// Register the Node-only default ServiceAccountCredentialExchanger factory so
+// bundled Node runtimes resolve it without a relative dynamic import, while
+// keeping browser entry points free of `node:crypto` and `google-auth-library`.
+registerDefaultServiceAccountExchanger(
+  () => new ServiceAccountCredentialExchanger(),
+);

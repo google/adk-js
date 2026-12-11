@@ -6,6 +6,7 @@
 
 import {Part} from '@google/genai';
 
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {logger} from '../utils/logger.js';
 
 import {
@@ -31,7 +32,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     {part: Part; metadata: ArtifactVersion}[]
   > = {};
 
-  saveArtifact({
+  async saveArtifact({
     appName,
     userId,
     sessionId,
@@ -40,9 +41,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     customMetadata,
   }: SaveArtifactRequest): Promise<number> {
     if (!artifact.inlineData && !artifact.text && !artifact.fileData) {
-      return Promise.reject(
-        new Error('Artifact must have either inlineData or text content.'),
-      );
+      throw new Error('Artifact must have either inlineData or text content.');
     }
 
     const path = artifactPath(appName, userId, sessionId, filename);
@@ -64,18 +63,20 @@ export class InMemoryArtifactService implements BaseArtifactService {
       customMetadata,
     };
 
-    if (!artifact.inlineData && artifact.text === undefined) {
-      const fileData = artifact.fileData!;
-
-      metadata.mimeType = fileData.mimeType;
+    if (
+      !artifact.inlineData &&
+      artifact.text === undefined &&
+      artifact.fileData
+    ) {
+      metadata.mimeType = artifact.fileData.mimeType;
     }
 
     this.artifacts[path].push({part: artifact, metadata});
 
-    return Promise.resolve(version);
+    return version;
   }
 
-  loadArtifact({
+  async loadArtifact({
     appName,
     userId,
     sessionId,
@@ -86,7 +87,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     const versions = this.artifacts[path];
 
     if (!versions) {
-      return Promise.resolve(undefined);
+      return undefined;
     }
 
     if (version === undefined) {
@@ -97,33 +98,42 @@ export class InMemoryArtifactService implements BaseArtifactService {
       logger.warn(
         `[InMemoryArtifactService] loadArtifact: Artifact ${filename} version ${version} not found`,
       );
-      return Promise.resolve(undefined);
+      return undefined;
     }
 
-    return Promise.resolve(versions[version].part);
+    return versions[version].part;
   }
 
-  listArtifactKeys({
+  async listArtifactKeys({
     appName,
     userId,
     sessionId,
   }: ListArtifactKeysRequest): Promise<string[]> {
-    const sessionPrefix = artifactPrefix('session', appName, userId, sessionId);
+    if (sessionId === '') {
+      throw new InputValidationError(
+        'Invalid sessionId: sessionId must not be empty.',
+      );
+    }
+
+    const sessionPrefix =
+      sessionId !== undefined
+        ? artifactPrefix('session', appName, userId, sessionId)
+        : undefined;
     const userPrefix = artifactPrefix('user', appName, userId);
     const filenames: string[] = [];
 
     for (const path in this.artifacts) {
-      if (path.startsWith(sessionPrefix)) {
+      if (sessionPrefix !== undefined && path.startsWith(sessionPrefix)) {
         filenames.push(decodeURIComponent(path.slice(sessionPrefix.length)));
       } else if (path.startsWith(userPrefix)) {
         filenames.push(decodeURIComponent(path.slice(userPrefix.length)));
       }
     }
 
-    return Promise.resolve(filenames.sort());
+    return filenames.sort();
   }
 
-  deleteArtifact({
+  async deleteArtifact({
     appName,
     userId,
     sessionId,
@@ -131,14 +141,12 @@ export class InMemoryArtifactService implements BaseArtifactService {
   }: DeleteArtifactRequest): Promise<void> {
     const path = artifactPath(appName, userId, sessionId, filename);
     if (!this.artifacts[path]) {
-      return Promise.resolve();
+      return;
     }
     delete this.artifacts[path];
-
-    return Promise.resolve();
   }
 
-  listVersions({
+  async listVersions({
     appName,
     userId,
     sessionId,
@@ -148,7 +156,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     const artifacts = this.artifacts[path];
 
     if (!artifacts) {
-      return Promise.resolve([]);
+      return [];
     }
 
     const versions: number[] = [];
@@ -156,10 +164,10 @@ export class InMemoryArtifactService implements BaseArtifactService {
       versions.push(i);
     }
 
-    return Promise.resolve(versions);
+    return versions;
   }
 
-  listArtifactVersions({
+  async listArtifactVersions({
     appName,
     userId,
     sessionId,
@@ -169,13 +177,13 @@ export class InMemoryArtifactService implements BaseArtifactService {
     const artifacts = this.artifacts[path];
 
     if (!artifacts) {
-      return Promise.resolve([]);
+      return [];
     }
 
-    return Promise.resolve(artifacts.map((a) => a.metadata));
+    return artifacts.map((a) => a.metadata);
   }
 
-  getArtifactVersion({
+  async getArtifactVersion({
     appName,
     userId,
     sessionId,
@@ -186,7 +194,7 @@ export class InMemoryArtifactService implements BaseArtifactService {
     const versions = this.artifacts[path];
 
     if (!versions) {
-      return Promise.resolve(undefined);
+      return undefined;
     }
 
     if (version === undefined) {
@@ -194,10 +202,10 @@ export class InMemoryArtifactService implements BaseArtifactService {
     }
 
     if (versions[version]) {
-      return Promise.resolve(versions[version].metadata);
+      return versions[version].metadata;
     }
 
-    return Promise.resolve(undefined);
+    return undefined;
   }
 }
 
@@ -206,18 +214,24 @@ export class InMemoryArtifactService implements BaseArtifactService {
  *
  * @param appName The app name.
  * @param userId The user ID.
- * @param sessionId The session ID.
+ * @param sessionId The optional session ID.
  * @param filename The filename.
  * @return The encoded storage key for the artifact.
  */
 function artifactPath(
   appName: string,
   userId: string,
-  sessionId: string,
+  sessionId: string | undefined,
   filename: string,
 ): string {
   if (fileHasUserNamespace(filename)) {
     return `${artifactPrefix('user', appName, userId)}${encodeURIComponent(filename)}`;
+  }
+
+  if (!sessionId) {
+    throw new InputValidationError(
+      'Session ID must be provided for session-scoped artifacts.',
+    );
   }
 
   return `${artifactPrefix('session', appName, userId, sessionId)}${encodeURIComponent(filename)}`;
@@ -236,7 +250,7 @@ function artifactPrefix(scope: string, ...parts: string[]): string {
  *
  * @param appName The app name.
  * @param userId The user ID.
- * @param sessionId The session ID.
+ * @param sessionId The optional session ID.
  * @param filename The filename.
  * @param version The zero-based version number.
  * @return The canonical URI for the artifact version.
@@ -244,12 +258,18 @@ function artifactPrefix(scope: string, ...parts: string[]): string {
 function getCanonicalUri(
   appName: string,
   userId: string,
-  sessionId: string,
+  sessionId: string | undefined,
   filename: string,
   version: number,
 ): string {
   if (fileHasUserNamespace(filename)) {
     return `memory://apps/${appName}/users/${userId}/artifacts/${filename}/versions/${version}`;
+  }
+
+  if (!sessionId) {
+    throw new InputValidationError(
+      'Session ID must be provided for session-scoped artifacts.',
+    );
   }
 
   return `memory://apps/${appName}/users/${userId}/sessions/${sessionId}/artifacts/${filename}/versions/${version}`;

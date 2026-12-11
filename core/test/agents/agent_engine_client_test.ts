@@ -5,6 +5,7 @@
  */
 
 import {helpers, v1} from '@google-cloud/aiplatform';
+import {InputValidationError} from '@google/adk';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   AgentEngineClient,
@@ -138,6 +139,90 @@ describe('AgentEngineClient', () => {
 
       expect(v1.ReasoningEngineExecutionServiceClient).toHaveBeenCalledWith({
         apiEndpoint: 'custom.example.com',
+      });
+    });
+
+    it.each([
+      ['project', {project: '../bad-project'}],
+      ['project with query', {project: 'proj?x=1'}],
+      ['empty project', {project: ''}],
+      ['location hostname injection', {location: 'evil.example#'}],
+      ['location with slash', {location: 'us-central1/foo'}],
+      ['empty location', {location: ''}],
+      ['reasoningEngineId traversal', {reasoningEngineId: '../other'}],
+      ['reasoningEngineId with colon', {reasoningEngineId: '123:query'}],
+      ['empty reasoningEngineId', {reasoningEngineId: ''}],
+    ])('rejects invalid %s with InputValidationError', (_label, override) => {
+      expect(
+        () =>
+          new AgentEngineClient({
+            ...mockConfig,
+            ...override,
+          }),
+      ).toThrow(InputValidationError);
+    });
+
+    it.each([
+      'https://evil.com',
+      'http://evil.com',
+      'evil.com/path',
+      'evil.com?a=1',
+      'evil.com#frag',
+      'user@evil.com',
+      'evil.com:443',
+      'evil\r\n.com',
+      '',
+      `${'a'.repeat(60)}.${'b'.repeat(60)}.${'c'.repeat(60)}.${'d'.repeat(60)}.${'e'.repeat(20)}`,
+      'metadata',
+      'metadata.google.internal',
+      'METADATA.GOOGLE.INTERNAL',
+      'sub.metadata.google.internal',
+      'metadata.goog',
+      'sub.metadata.goog',
+      'localhost',
+      'LOCALHOST',
+      'sub.localhost',
+      'service.local',
+      'sub.service.local',
+      'intranet.internal',
+      'INSTANCE.INTERNAL',
+      '169.254.169.254',
+      '127.0.0.1',
+      '10.0.0.1',
+      '192.168.1.1',
+      '172.16.0.1',
+      '0.0.0.0',
+      '0177.0.0.1',
+      '0127.0.0.1',
+      '010.0.0.1',
+      '0x08.0x08.0x08.0x08',
+      '134744072',
+      '8.8.8',
+      '127.1',
+      '2130706433',
+    ])(
+      'rejects invalid apiEndpoint %j with InputValidationError',
+      (badEndpoint) => {
+        expect(
+          () =>
+            new AgentEngineClient({
+              ...mockConfig,
+              apiEndpoint: badEndpoint,
+            }),
+        ).toThrow(InputValidationError);
+      },
+    );
+
+    it('accepts a canonical global IPv4 apiEndpoint', async () => {
+      mockGrpcClient.queryReasoningEngine.mockResolvedValue([{}]);
+      const ipClient = new AgentEngineClient({
+        ...mockConfig,
+        apiEndpoint: '8.8.8.8',
+      });
+      await ipClient.query({message: 'hello'});
+
+      expect(v1.ReasoningEngineExecutionServiceClient).toHaveBeenCalledWith({
+        apiEndpoint: '8.8.8.8',
       });
     });
   });
@@ -283,17 +368,19 @@ describe('AgentEngineClient', () => {
       });
     }
 
-    it('sends session keys in snake_case', async () => {
+    it('sends session keys in snake_case and keeps appName unchanged', async () => {
       await client.createSession({
         userId: 'u1',
         sessionId: 's1',
         expireTime: '2026-12-31T00:00:00Z',
+        appName: 'my-app',
       });
 
       expect(sentInput()).toEqual({
         user_id: 'u1',
         session_id: 's1',
         expire_time: '2026-12-31T00:00:00Z',
+        appName: 'my-app',
       });
     });
 
@@ -358,7 +445,7 @@ describe('AgentEngineClient', () => {
       'getSession rejects a missing $name before any call',
       async ({config}) => {
         await expect(client.getSession(config)).rejects.toThrow(
-          'Failed to get session: user_id and session_id are required',
+          'Failed to get session: userId and sessionId are required',
         );
         expect(mockGrpcClient.queryReasoningEngine).not.toHaveBeenCalled();
       },
@@ -383,6 +470,21 @@ describe('AgentEngineClient', () => {
         client.deleteSession({userId: 'u1', sessionId: 's1'}),
       ).resolves.toBeUndefined();
     });
+
+    it.each([
+      {name: 'nullValue: 0', output: {nullValue: 0}},
+      {name: 'kind: nullValue', output: {kind: 'nullValue', nullValue: 0}},
+      {name: 'empty Value {}', output: {}},
+    ])(
+      'deleteSession resolves to undefined when response output is $name',
+      async ({output}) => {
+        mockGrpcClient.queryReasoningEngine.mockResolvedValue([{output}]);
+
+        await expect(
+          client.deleteSession({userId: 'u1', sessionId: 's1'}),
+        ).resolves.toBeUndefined();
+      },
+    );
 
     it.each([
       {
@@ -528,6 +630,77 @@ describe('AgentEngineClient', () => {
       mockGrpcClient.queryReasoningEngine.mockResolvedValue([{}]);
       const res = await client.query({message: 'hello'});
       expect(res).toBeUndefined();
+    });
+
+    it.each([
+      {name: 'nullValue', output: {nullValue: 0}, expected: null},
+      {name: 'boolValue false', output: {boolValue: false}, expected: false},
+      {name: 'numberValue 0', output: {numberValue: 0}, expected: 0},
+      {name: 'stringValue', output: {stringValue: 'ok'}, expected: 'ok'},
+      {name: 'empty stringValue', output: {stringValue: ''}, expected: ''},
+      {
+        name: 'listValue',
+        output: {
+          listValue: {
+            values: [
+              {stringValue: 'a'},
+              {numberValue: 2},
+              {boolValue: true},
+              {nullValue: 0},
+              {structValue: {fields: {nested: {stringValue: 'b'}}}},
+            ],
+          },
+        },
+        expected: ['a', 2, true, null, {nested: 'b'}],
+      },
+      {
+        name: 'structValue without fields',
+        output: {structValue: {}},
+        expected: {},
+      },
+      {
+        name: 'structValue without kind',
+        output: {structValue: {fields: {count: {numberValue: 42}}}},
+        expected: {count: 42},
+      },
+      {name: 'empty Value', output: {}, expected: undefined},
+    ])(
+      'unwraps non-struct and plain IValue output ($name)',
+      async ({output, expected}) => {
+        mockGrpcClient.queryReasoningEngine.mockResolvedValue([{output}]);
+
+        const res = await client.query({message: 'hello'});
+        expect(res).toEqual(expected);
+      },
+    );
+
+    it('preserves __proto__ as an own property without mutating prototypes', async () => {
+      mockGrpcClient.queryReasoningEngine.mockResolvedValue([
+        {
+          output: {
+            structValue: {
+              fields: {
+                ['__proto__']: {
+                  structValue: {fields: {polluted: {boolValue: true}}},
+                },
+                ok: {stringValue: 'yes'},
+              },
+            },
+          },
+        },
+      ]);
+
+      const res = (await client.query({message: 'hello'})) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(res)).toBe(Object.prototype);
+      expect(Object.prototype.hasOwnProperty.call(res, '__proto__')).toBe(true);
+      expect(
+        Object.getOwnPropertyDescriptor(res, '__proto__')?.value as unknown,
+      ).toEqual({polluted: true});
+      expect(({} as {polluted?: boolean}).polluted).toBeUndefined();
+      expect(res.ok).toBe('yes');
     });
 
     it('throws AgentExecutionError on failure', async () => {

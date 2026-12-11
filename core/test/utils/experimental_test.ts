@@ -4,9 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {afterEach, beforeEach, describe, expect, it} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {experimental} from '../../src/utils/experimental.js';
 import {Logger, resetLogger, setLogger} from '../../src/utils/logger.js';
+
+const SUPPRESS_ENV_VAR = 'ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS';
+const TRUTHY_VALUES = ['1', 'true', 'TRUE', 'yes', 'on', ' On '];
+const FALSY_VALUES = ['false', 'False', 'FALSE', '0', '', 'no', 'off'];
+
+/**
+ * Builds a class with the given runtime name, because the decorator keeps its
+ * warned-once record per class name for the lifetime of the module.
+ */
+function createNamedClass(name: string) {
+  return {
+    [name]: class {
+      run(): string {
+        return 'instance';
+      }
+    },
+  }[name];
+}
 
 describe('experimental decorator', () => {
   let warnCalls: string[] = [];
@@ -25,10 +43,12 @@ describe('experimental decorator', () => {
   beforeEach(() => {
     warnCalls = [];
     setLogger(mockLogger);
+    vi.stubEnv(SUPPRESS_ENV_VAR, undefined);
   });
 
   afterEach(() => {
     resetLogger();
+    vi.unstubAllEnvs();
   });
 
   describe('class decorator', () => {
@@ -63,6 +83,40 @@ describe('experimental decorator', () => {
       expect(NamedClass.name).toBe('NamedClass');
       expect(new NamedClass().constructor.name).toBe('NamedClass');
     });
+
+    it('suppresses warnings for truthy ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS values and warns once cleared', () => {
+      @experimental
+      class SuppressedClass {}
+
+      for (const value of TRUTHY_VALUES) {
+        vi.stubEnv(SUPPRESS_ENV_VAR, value);
+        new SuppressedClass();
+      }
+      expect(warnCalls).toEqual([]);
+
+      vi.stubEnv(SUPPRESS_ENV_VAR, undefined);
+      new SuppressedClass();
+      new SuppressedClass();
+      expect(warnCalls).toEqual([
+        'Class SuppressedClass is experimental and may change in the future.',
+      ]);
+    });
+
+    it.each(FALSY_VALUES)(
+      'still warns when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is %j',
+      (value) => {
+        vi.stubEnv(SUPPRESS_ENV_VAR, value);
+        const name = `FalsyValueClass${FALSY_VALUES.indexOf(value)}`;
+        const Decorated = experimental(createNamedClass(name));
+
+        new Decorated();
+        new Decorated();
+
+        expect(warnCalls).toEqual([
+          `Class ${name} is experimental and may change in the future.`,
+        ]);
+      },
+    );
 
     it('preserves constructor arguments and behavior', () => {
       @experimental
@@ -123,6 +177,60 @@ describe('experimental decorator', () => {
         'Method TestStaticClass.staticMethod is experimental',
       );
     });
+
+    it('suppresses instance and static method warnings for truthy ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS values and warns once cleared', () => {
+      class SuppressedMethodClass {
+        @experimental
+        run() {}
+
+        @experimental
+        static build() {}
+      }
+      const instance = new SuppressedMethodClass();
+
+      for (const value of TRUTHY_VALUES) {
+        vi.stubEnv(SUPPRESS_ENV_VAR, value);
+        instance.run();
+        SuppressedMethodClass.build();
+      }
+      expect(warnCalls).toEqual([]);
+
+      vi.stubEnv(SUPPRESS_ENV_VAR, undefined);
+      instance.run();
+      instance.run();
+      SuppressedMethodClass.build();
+      SuppressedMethodClass.build();
+      expect(warnCalls).toEqual([
+        'Method SuppressedMethodClass.run is experimental and may change in the future.',
+        'Method SuppressedMethodClass.build is experimental and may change in the future.',
+      ]);
+    });
+
+    it.each(FALSY_VALUES)(
+      'still warns on methods when ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS is %j',
+      (value) => {
+        vi.stubEnv(SUPPRESS_ENV_VAR, value);
+        const name = `FalsyValueMethodClass${FALSY_VALUES.indexOf(value)}`;
+        const Named = createNamedClass(name);
+        Object.defineProperty(
+          Named.prototype,
+          'run',
+          experimental(
+            Named.prototype,
+            'run',
+            Object.getOwnPropertyDescriptor(Named.prototype, 'run'),
+          ),
+        );
+        const instance = new Named();
+
+        expect(instance.run()).toBe('instance');
+        expect(instance.run()).toBe('instance');
+
+        expect(warnCalls).toEqual([
+          `Method ${name}.run is experimental and may change in the future.`,
+        ]);
+      },
+    );
 
     it('preserves method arguments and return value', () => {
       class ArgMethodClass {

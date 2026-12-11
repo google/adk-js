@@ -28,6 +28,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 const SENTINEL_ACCESS_TOKEN = 'sentinel-access-token-4f7a21';
 const SENTINEL_REFRESH_TOKEN = 'sentinel-refresh-token-91cc03';
@@ -671,6 +675,60 @@ describe('DebugLoggingPlugin', () => {
       expect(state['key1']).toBe('value1');
     });
 
+    it('redacts __adk_internal_* keys in serialized payloads including JSON-encoded token caches', async () => {
+      const bqTokenCache = JSON.stringify({
+        token: SENTINEL_ACCESS_TOKEN,
+        refresh_token: SENTINEL_REFRESH_TOKEN,
+        client_secret: SENTINEL_CLIENT_SECRET,
+      });
+      const payload = {
+        publicKey: 'visible',
+        __adk_internal_bigquery_token_cache: bqTokenCache,
+        'user:__adk_internal_cred_oauth': createOAuthCredential(),
+        'app:__adk_internal_flag': 'internal-secret',
+      };
+
+      const plugin = new DebugLoggingPlugin({outputPath: debugOutputFile});
+      const serialized = plugin.safeSerialize(payload) as Record<
+        string,
+        unknown
+      >;
+      expect(serialized).toEqual({
+        publicKey: 'visible',
+        __adk_internal_bigquery_token_cache: '[REDACTED]',
+        'user:__adk_internal_cred_oauth': '[REDACTED]',
+        'app:__adk_internal_flag': '[REDACTED]',
+      });
+
+      await plugin.beforeRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+      const mockTool = {name: 'probeTool'} as unknown as BaseTool;
+      await plugin.beforeToolCallback({
+        tool: mockTool,
+        toolArgs: payload,
+        toolContext: mockToolContext,
+      });
+      await plugin.afterToolCallback({
+        tool: mockTool,
+        toolArgs: {ok: true},
+        toolContext: mockToolContext,
+        result: {
+          __adk_internal_bigquery_token_cache: bqTokenCache,
+          publicCounter: 1,
+        },
+      });
+      await plugin.afterRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+
+      const raw = fs.readFileSync(debugOutputFile, 'utf-8');
+      expect(raw).not.toContain(SENTINEL_ACCESS_TOKEN);
+      expect(raw).not.toContain(SENTINEL_REFRESH_TOKEN);
+      expect(raw).not.toContain(SENTINEL_CLIENT_SECRET);
+      expect(raw).not.toContain('internal-secret');
+    });
+
     it('redacts credential objects nested under arbitrary keys or containers', () => {
       const plugin = new DebugLoggingPlugin();
       const result = plugin.safeSerialize({
@@ -694,6 +752,10 @@ describe('DebugLoggingPlugin', () => {
           'X-Api-Key': SENTINEL_CLIENT_SECRET,
           'Proxy-Authorization': SENTINEL_ACCESS_TOKEN,
           'Content-Type': 'application/json',
+        },
+        httpAuth: {
+          additionalHeaders: {'X-Api-Key': SENTINEL_CLIENT_SECRET},
+          additional_headers: {'X-Api-Key': SENTINEL_ACCESS_TOKEN},
         },
         oauth2: {
           auth_code: SENTINEL_AUTH_CODE,
@@ -721,6 +783,10 @@ describe('DebugLoggingPlugin', () => {
         'X-Api-Key': '[REDACTED]',
         'Proxy-Authorization': '[REDACTED]',
         'Content-Type': 'application/json',
+      });
+      expect(result['httpAuth']).toEqual({
+        additionalHeaders: '[REDACTED]',
+        additional_headers: '[REDACTED]',
       });
       expect(result['oauth2']).toEqual({
         auth_code: '[REDACTED]',
@@ -774,6 +840,43 @@ describe('DebugLoggingPlugin', () => {
       expect(serialized).not.toContain(SENTINEL_CLIENT_SECRET);
     });
 
+    it('preserves own __proto__ keys in objects and Maps without re-parenting the serialized output', () => {
+      const plugin = new DebugLoggingPlugin();
+      const objInput = JSON.parse(
+        '{"__proto__":{"polluted":true,"access_token":"secret-tok"},"ok":1}',
+      ) as Record<string, unknown>;
+      const serializedObj = plugin.safeSerialize(objInput) as Record<
+        string,
+        unknown
+      >;
+
+      expect(Object.getPrototypeOf(serializedObj)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedObj, '__proto__')).toBe(true);
+      expect(serializedObj['polluted']).toBeUndefined();
+      expect(serializedObj['__proto__']).toEqual({
+        polluted: true,
+        access_token: '[REDACTED]',
+      });
+      expect(serializedObj['ok']).toBe(1);
+
+      const mapInput = new Map<string, unknown>([
+        ['__proto__', {polluted: true, api_key: 'map-secret'}],
+        ['ok', 2],
+      ]);
+      const serializedMap = plugin.safeSerialize(mapInput) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(serializedMap)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedMap, '__proto__')).toBe(true);
+      expect(serializedMap['polluted']).toBeUndefined();
+      expect(serializedMap['__proto__']).toEqual({
+        polluted: true,
+        api_key: '[REDACTED]',
+      });
+      expect(serializedMap['ok']).toBe(2);
+    });
+
     it.skipIf(process.platform === 'win32')(
       'writes output file with owner-only mode 0600 and warns if pre-existing file is world-readable',
       async () => {
@@ -806,6 +909,121 @@ describe('DebugLoggingPlugin', () => {
         );
       },
     );
+
+    it('omits ADK-internal keys from session_state_snapshot and event state_delta while preserving redaction', async () => {
+      mockInvocationContext.session.state = {
+        keep: 'visible',
+        'temp:ephemeral': 'secret-temp',
+        [internalStateKey('bare')]: 'hidden-bare',
+        [`app:${internalStateKey('app')}`]: 'hidden-app',
+        [`user:${internalStateKey('user')}`]: 'hidden-user',
+        [tempInternalStateKey('temp')]: 'hidden-temp',
+      };
+
+      const plugin = new DebugLoggingPlugin({outputPath: debugOutputFile});
+      await plugin.beforeRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+
+      const internalOnlyEvent = createEvent({
+        author: 'test-agent',
+        actions: createEventActions({
+          stateDelta: {
+            [internalStateKey('only')]: 'hidden',
+            [`app:${internalStateKey('onlyApp')}`]: 'hidden',
+          },
+        }),
+      });
+      await plugin.onEventCallback({
+        invocationContext: mockInvocationContext,
+        event: internalOnlyEvent,
+      });
+
+      const mixedEvent = createEvent({
+        author: 'test-agent',
+        actions: createEventActions({
+          stateDelta: {
+            [internalStateKey('mixed')]: 'hidden',
+            [`user:${internalStateKey('mixedUser')}`]: 'hidden',
+            'temp:oauth': 'redact-me',
+            publicDelta: 42,
+          },
+        }),
+      });
+      await plugin.onEventCallback({
+        invocationContext: mockInvocationContext,
+        event: mixedEvent,
+      });
+
+      await plugin.afterRunCallback({
+        invocationContext: mockInvocationContext,
+      });
+
+      const raw = fs.readFileSync(debugOutputFile, 'utf-8');
+      expect(raw).not.toContain('hidden-bare');
+      expect(raw).not.toContain('hidden-app');
+      expect(raw).not.toContain('hidden-user');
+      expect(raw).not.toContain('hidden-temp');
+      expect(raw).not.toContain('__adk_internal_');
+
+      const documents = yaml.loadAll(raw) as Array<{
+        entries: Array<{entry_type: string; data: Record<string, unknown>}>;
+      }>;
+      const eventEntries = documents[0].entries.filter(
+        (e) => e.entry_type === 'event',
+      );
+      expect(eventEntries[0].data['actions']).toBeUndefined();
+      expect(eventEntries[1].data['actions']).toEqual({
+        state_delta: {
+          'temp:oauth': '[REDACTED]',
+          publicDelta: 42,
+        },
+      });
+
+      const snapshot = documents[0].entries.find(
+        (e) => e.entry_type === 'session_state_snapshot',
+      )!;
+      expect(snapshot.data['state']).toEqual({
+        keep: 'visible',
+        'temp:ephemeral': '[REDACTED]',
+      });
+    });
+
+    it('safeSerialize defines __proto__ as an own property without prototype mutation and redacts token_cache keys', () => {
+      const plugin = new DebugLoggingPlugin();
+      const jsonObject = JSON.parse(
+        '{"__proto__":{"polluted":true},"bigquery_token_cache":"secret-1","customTokenCache":"secret-2","user:bigquery_token_cache":"secret-3","prompt_token_count":15}',
+      ) as Record<string, unknown>;
+
+      const serializedObj = plugin.safeSerialize(jsonObject) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(serializedObj)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedObj, '__proto__')).toBe(true);
+      expect(serializedObj['__proto__']).toEqual({polluted: true});
+      expect(serializedObj['bigquery_token_cache']).toBe('[REDACTED]');
+      expect(serializedObj['customTokenCache']).toBe('[REDACTED]');
+      expect(serializedObj['user:bigquery_token_cache']).toBe('[REDACTED]');
+      expect(serializedObj['prompt_token_count']).toBe(15);
+      expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
+
+      const mapInput = new Map<string, unknown>([
+        ['__proto__', {polluted: true}],
+        ['bigquery_token_cache', 'secret-map'],
+        ['prompt_token_count', 9],
+      ]);
+      const serializedMap = plugin.safeSerialize(mapInput) as Record<
+        string,
+        unknown
+      >;
+      expect(Object.getPrototypeOf(serializedMap)).toBe(Object.prototype);
+      expect(Object.hasOwn(serializedMap, '__proto__')).toBe(true);
+      expect(serializedMap['__proto__']).toEqual({polluted: true});
+      expect(serializedMap['bigquery_token_cache']).toBe('[REDACTED]');
+      expect(serializedMap['prompt_token_count']).toBe(9);
+      expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
+    });
   });
 
   describe('PluginManager Integration', () => {

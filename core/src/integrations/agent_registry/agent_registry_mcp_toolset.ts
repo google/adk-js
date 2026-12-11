@@ -14,14 +14,14 @@ import {
   MCPSessionManager,
   StreamableHTTPConnectionParams,
 } from '../../tools/mcp/mcp_session_manager.js';
-import {MCPTool} from '../../tools/mcp/mcp_tool.js';
+import {McpTool} from '../../tools/mcp/mcp_tool.js';
 import {logger} from '../../utils/logger.js';
 import {GCP_MCP_SERVER_DESTINATION_ID} from './types.js';
 
 /**
  * A specialized BaseToolset subclass designed to represent a single registered MCP server.
  *
- * Unlike a standard MCPToolset, this class:
+ * Unlike a standard McpToolset, this class:
  * 1. Supports a dynamic `headerProvider` to fetch/refresh authorization and custom headers
  *    immediately before establishing the MCP connection session.
  * 2. Automatically injects the special `gcp.mcp.server.destination.id` telemetry metadata
@@ -77,7 +77,7 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
    * connection is established so that tokens are always fresh.
    *
    * @param context - Optional readonly agent context passed to the header provider.
-   * @returns The resolved and optionally filtered list of {@link MCPTool} instances.
+   * @returns The resolved and optionally filtered list of {@link McpTool} instances.
    */
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
     const headers: Record<string, string> = {};
@@ -117,12 +117,12 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
       });
     }
 
-    // Map tool definitions to MCPTools
+    // Map tool definitions to McpTools
     const tools = listResult.tools.map((tool) => {
       const prefixedName = this.prefix
         ? `${this.prefix}_${tool.name}`
         : tool.name;
-      const mcpTool = new MCPTool(
+      const mcpTool = new McpTool(
         {...tool, name: prefixedName},
         sessionManager,
         tool.name,

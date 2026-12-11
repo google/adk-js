@@ -18,6 +18,7 @@ import {
   ExchangeResult,
 } from '../../../../auth/exchanger/base_credential_exchanger.js';
 import {experimental} from '../../../../utils/experimental.js';
+import {assertSafeOutboundUrl} from '../../../../utils/resource_name_validation.js';
 import {AuthCredentialMissingError} from './base_auth_credential_exchanger.js';
 
 const DEFAULT_SCOPES = ['https://www.googleapis.com/auth/cloud-platform'];
@@ -125,11 +126,12 @@ async function readTokenErrorDetail(
 }
 
 /**
- * Requests an access token from the key's own `tokenUri` with an OAuth2
+ * Requests an access token from the key's validated `tokenUrl` with an OAuth2
  * JWT-bearer grant.
  *
  * @param creds - The service account key.
  * @param scopes - The scopes to request.
+ * @param tokenUrl - The validated outbound token endpoint URL.
  * @returns The access token, or `undefined` when the response carries none.
  * @throws Error - If the token endpoint answers with a non-2xx status, or
  *     does not answer within {@link TOKEN_REQUEST_TIMEOUT_MS}.
@@ -137,19 +139,21 @@ async function readTokenErrorDetail(
 async function requestJwtBearerToken(
   creds: ServiceAccountCredential,
   scopes: string[],
+  tokenUrl: URL,
 ): Promise<string | undefined> {
   const assertion = signJwtBearerAssertion(
     creds,
     scopes,
     Math.floor(Date.now() / 1000),
   );
-  const response = await fetch(creds.tokenUri, {
+  const response = await fetch(tokenUrl.href, {
     method: 'POST',
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
     body: new URLSearchParams({
       grant_type: JWT_BEARER_GRANT_TYPE,
       assertion,
     }),
+    redirect: 'error',
     signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
   });
   if (!response.ok) {
@@ -254,9 +258,17 @@ export class ServiceAccountCredentialExchanger implements BaseCredentialExchange
     }
 
     try {
+      const customTokenUrl = hasCustomTokenUri(creds)
+        ? await assertSafeOutboundUrl(creds.tokenUri, {requireHttps: true})
+        : undefined;
+
       let token: string | null | undefined;
-      if (hasCustomTokenUri(creds)) {
-        token = await requestJwtBearerToken(creds, saConfig.scopes ?? []);
+      if (customTokenUrl) {
+        token = await requestJwtBearerToken(
+          creds,
+          saConfig.scopes ?? [],
+          customTokenUrl,
+        );
       } else {
         // `authUri` and the certificate URLs have no counterpart on the JWT
         // client, which always posts to Google's token endpoint.

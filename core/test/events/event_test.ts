@@ -6,6 +6,7 @@
 
 import {
   AuthConfig,
+  createCacheMetadata,
   createEvent,
   createEventActions,
   getFunctionCalls,
@@ -21,6 +22,7 @@ import {describe, expect, it} from 'vitest';
 import {
   createNewEventId,
   generateClientFunctionCallId,
+  isContentlessUserEvent,
   populateClientFunctionCallId,
   transformToCamelCaseEvent,
   transformToSnakeCaseEvent,
@@ -418,6 +420,82 @@ describe('Event Utils', () => {
         input: {userId: 42, camelKey: 'v'},
       });
     });
+
+    it('round-trips active cacheMetadata and positive cacheCreationTokenCount across snake_case and camelCase', () => {
+      const cacheMetadata = createCacheMetadata({
+        cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+        expireTime: 2000,
+        fingerprint: 'fp-active',
+        invocationsUsed: 3,
+        contentsCount: 5,
+        createdAt: 1000,
+      });
+      const original = createEvent({
+        id: 'evt-cache-1',
+        invocationId: 'inv-1',
+        author: 'agent',
+        cacheMetadata,
+        cacheCreationTokenCount: 1500,
+      });
+
+      const snake = transformToSnakeCaseEvent(original);
+      expect(snake['cache_creation_token_count']).toBe(1500);
+      expect(snake['cache_metadata']).toEqual({
+        cache_name: 'projects/123/locations/us-central1/cachedContents/456',
+        expire_time: 2000,
+        fingerprint: 'fp-active',
+        invocations_used: 3,
+        contents_count: 5,
+        created_at: 1000,
+      });
+
+      const serialized = JSON.parse(JSON.stringify(snake)) as Record<
+        string,
+        unknown
+      >;
+      const restored = transformToCamelCaseEvent(serialized);
+      expect(restored.cacheCreationTokenCount).toBe(1500);
+      expect(restored.cacheMetadata).toEqual({
+        cacheName: 'projects/123/locations/us-central1/cachedContents/456',
+        expireTime: 2000,
+        fingerprint: 'fp-active',
+        invocationsUsed: 3,
+        contentsCount: 5,
+        createdAt: 1000,
+      });
+    });
+
+    it('round-trips fingerprint-only cacheMetadata and zero counts across JSON serialization', () => {
+      const cacheMetadata = createCacheMetadata({
+        fingerprint: 'fp-only',
+        contentsCount: 0,
+      });
+      const original = createEvent({
+        id: 'evt-cache-0',
+        invocationId: 'inv-1',
+        author: 'agent',
+        cacheMetadata,
+        cacheCreationTokenCount: 0,
+      });
+
+      const snake = transformToSnakeCaseEvent(original);
+      expect(snake['cache_creation_token_count']).toBe(0);
+      expect(snake['cache_metadata']).toEqual({
+        fingerprint: 'fp-only',
+        contents_count: 0,
+      });
+
+      const serialized = JSON.parse(JSON.stringify(snake)) as Record<
+        string,
+        unknown
+      >;
+      const restored = transformToCamelCaseEvent(serialized);
+      expect(restored.cacheCreationTokenCount).toBe(0);
+      expect(restored.cacheMetadata).toEqual({
+        fingerprint: 'fp-only',
+        contentsCount: 0,
+      });
+    });
   });
 
   describe('generateClientFunctionCallId', () => {
@@ -462,6 +540,72 @@ describe('Event Utils', () => {
       });
       populateClientFunctionCallId(event);
       expect(event.content!.parts![0].text).toBe('hello');
+    });
+
+    it('preserves user keys inside actions.setModelResponse across snakeCase and camelCase conversion', () => {
+      const event = createEvent({
+        invocationId: 'inv-1',
+        author: 'agent',
+        actions: createEventActions({
+          setModelResponse: {
+            first_name: 'Ada',
+            lastName: 'Lovelace',
+            nested_items: [{item_id: 7}],
+          },
+        }),
+      });
+
+      const snake = transformToSnakeCaseEvent(event);
+      const snakeActions = snake['actions'] as Record<string, unknown>;
+      expect(snakeActions['set_model_response']).toEqual({
+        first_name: 'Ada',
+        lastName: 'Lovelace',
+        nested_items: [{item_id: 7}],
+      });
+
+      const roundTripped = transformToCamelCaseEvent(snake);
+      expect(roundTripped.actions.setModelResponse).toEqual({
+        first_name: 'Ada',
+        lastName: 'Lovelace',
+        nested_items: [{item_id: 7}],
+      });
+    });
+  });
+
+  describe('isContentlessUserEvent', () => {
+    it('returns true only for user events with no content parts', () => {
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'user',
+            actions: createEventActions({stateDelta: {step: 1}}),
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'user',
+            content: {role: 'user', parts: []},
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'hello'}]},
+          }),
+        ),
+      ).toBe(false);
+      expect(
+        isContentlessUserEvent(
+          createEvent({
+            author: 'rootAgent',
+            actions: createEventActions({endOfAgent: true}),
+          }),
+        ),
+      ).toBe(false);
     });
   });
 });

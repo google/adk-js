@@ -36,6 +36,23 @@ export function hrTimeToNanoseconds(hrTime: HrTime): number {
   return seconds * 1e9 + nanoseconds;
 }
 
+/**
+ * Defines an own data property without invoking inherited setters such as
+ * `Object.prototype.__proto__` on caller-supplied plain objects.
+ */
+function setOwnProperty<T>(
+  record: Record<string, T>,
+  key: string,
+  value: T,
+): void {
+  Object.defineProperty(record, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 export class ApiServerSpanExporter implements SpanExporter {
   private traceDict: Record<string, Record<string, unknown>>;
 
@@ -60,7 +77,7 @@ export class ApiServerSpanExporter implements SpanExporter {
 
         const eventId = attributes['gcp.vertex.agent.event_id'];
         if (eventId) {
-          this.traceDict[eventId as string] = attributes;
+          setOwnProperty(this.traceDict, String(eventId), attributes);
         }
       }
     }
@@ -94,10 +111,13 @@ export class InMemoryExporter implements SpanExporter {
       const sessionId = (attributes['gcp.vertex.agent.session_id'] ??
         attributes['gen_ai.conversation.id']) as string | undefined;
       if (sessionId) {
-        if (!this.traceDict[sessionId]) {
-          this.traceDict[sessionId] = [traceId];
+        const existing = Object.hasOwn(this.traceDict, sessionId)
+          ? this.traceDict[sessionId]
+          : undefined;
+        if (!existing) {
+          setOwnProperty(this.traceDict, sessionId, [traceId]);
         } else {
-          this.traceDict[sessionId].push(traceId);
+          existing.push(traceId);
         }
       }
     }
@@ -114,6 +134,9 @@ export class InMemoryExporter implements SpanExporter {
   }
 
   getFinishedSpans(sessionId: string): ReadableSpan[] {
+    if (!Object.hasOwn(this.traceDict, sessionId)) {
+      return [];
+    }
     const traceIds = this.traceDict[sessionId];
     if (!traceIds || traceIds.length === 0) {
       return [];

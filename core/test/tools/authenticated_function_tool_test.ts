@@ -9,7 +9,9 @@ import {
   AuthCredential,
   AuthCredentialTypes,
   AuthenticatedFunctionTool,
+  type AuthScheme,
   AuthSchemeType,
+  type BaseAuthProvider,
   Context,
   CredentialManager,
   functionsExportedForTestingOnly,
@@ -794,6 +796,43 @@ describe('AuthenticatedFunctionTool', () => {
     } finally {
       getAuthCredentialSpy.mockRestore();
     }
+  });
+
+  it('resolves a custom auth scheme registered via CredentialManager.registerAuthProvider', async () => {
+    const resolvedCredential: AuthCredential = {
+      authType: AuthCredentialTypes.HTTP,
+      http: {scheme: 'bearer', credentials: {token: 'custom-provider-token'}},
+    };
+    const provider: BaseAuthProvider = {
+      getAuthCredential: vi.fn().mockResolvedValue(resolvedCredential),
+    };
+    CredentialManager.registerAuthProvider('customToolScheme', provider);
+
+    // Runtime custom scheme type outside OpenAPI's built-in union.
+    const authConfig: AuthConfig = {
+      credentialKey: 'custom-tool-cred',
+      authScheme: {type: 'customToolScheme'} as unknown as AuthScheme,
+    };
+    const tool = new AuthenticatedFunctionTool({
+      name: 'customSchemeTool',
+      description: 'Resolves credentials via static auth provider.',
+      parameters: singleArgSchema,
+      authConfig,
+      execute: ({arg1}, _toolContext, cred) =>
+        `${arg1}:${cred?.http?.credentials.token}`,
+    });
+    const toolContext = new Context({
+      invocationContext: createTestInvocationContext(),
+      functionCallId: 'fc-custom-auth',
+    });
+
+    const result = await tool.runAsync({args: {arg1: 'hello'}, toolContext});
+
+    expect(result).toBe('hello:custom-provider-token');
+    expect(provider.getAuthCredential).toHaveBeenCalledWith(
+      authConfig,
+      toolContext,
+    );
   });
 
   it('throws when neither name nor a named execute function is provided', () => {
