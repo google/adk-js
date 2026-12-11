@@ -4,10 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {AgentCard, SecurityScheme, type Task} from '@a2a-js/sdk';
+import {
+  AgentCard,
+  type PushNotificationConfig,
+  SecurityScheme,
+  type Task,
+} from '@a2a-js/sdk';
 import {
   DefaultRequestHandler,
+  InMemoryPushNotificationStore,
   InMemoryTaskStore,
+  type PushNotificationSender,
   PushNotificationStore,
   ServerCallContext,
   TaskStore,
@@ -18,6 +25,7 @@ import {
   restHandler,
 } from '@a2a-js/sdk/server/express';
 import express from 'express';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   getA2AAgentCard,
@@ -52,6 +60,16 @@ class TestAgent extends BaseAgent {
     _context: InvocationContext,
   ): AsyncGenerator<Event, void, void> {}
 }
+
+const lookupMock = vi.hoisted(() =>
+  vi.fn<
+    (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+  >(),
+);
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
 
 const mockApp = {
   use: vi.fn(),
@@ -116,6 +134,7 @@ describe('toA2a', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
     agent = new TestAgent();
   });
 
@@ -1342,6 +1361,587 @@ describe('toA2a', () => {
       await expect(taskStore.load('task-both-fail', bobCtx)).resolves.toEqual(
         bobTask,
       );
+    });
+  });
+
+  describe('fileUriPolicy forwarding and validation', () => {
+    it.each([null, 'allow', 123, {}])(
+      'throws TypeError when fileUriPolicy is %j',
+      async (invalidPolicy) => {
+        await expect(
+          toA2a(agent, {
+            allowUnauthenticated: true,
+            fileUriPolicy: invalidPolicy as unknown as () => boolean,
+          }),
+        ).rejects.toThrow(TypeError);
+      },
+    );
+
+    it('forwards fileUriPolicy to the default A2AAgentExecutor', async () => {
+      const policy = () => true;
+      await toA2a(agent, {
+        allowUnauthenticated: true,
+        fileUriPolicy: policy,
+      });
+
+      expect(A2AAgentExecutor).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fileUriPolicy: policy,
+        }),
+      );
+    });
+
+    it('logs a warning when both agentExecutorFactory and fileUriPolicy are provided', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const customExecutor = {} as unknown as A2AAgentExecutor;
+        await toA2a(agent, {
+          authentication: async () => ({
+            isAuthenticated: true,
+            userName: 'alice',
+          }),
+          agentExecutorFactory: () => customExecutor,
+          fileUriPolicy: () => true,
+        });
+
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            'Both agentExecutorFactory and fileUriPolicy were provided',
+          ),
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('push notification SSRF guard', () => {
+    function buildTask(id = 'task-push-1'): Task {
+      return {
+        kind: 'task',
+        id,
+        contextId: 'ctx-push-1',
+        status: {state: 'completed'},
+      };
+    }
+
+    async function setupPushHandler(options: {
+      cardCapabilities?: AgentCard['capabilities'];
+      pushConfigStore?: PushNotificationStore;
+      pushNotificationSender?: PushNotificationSender;
+    }) {
+      vi.mocked(getA2AAgentCard).mockResolvedValueOnce({
+        name: 'push_card',
+        capabilities: options.cardCapabilities,
+      } as unknown as AgentCard);
+
+      await toA2a(agent, {
+        allowUnauthenticated: true,
+        pushConfigStore: options.pushConfigStore,
+        pushNotificationSender: options.pushNotificationSender,
+      });
+
+      const call = vi.mocked(DefaultRequestHandler).mock.calls[0];
+      return {
+        callLength: call?.length ?? 0,
+        pushConfigStore: call?.[4],
+        pushNotificationSender: call?.[5],
+      };
+    }
+
+    it('does not attach a default push store or sender when pushNotifications is absent or false', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const absent = await setupPushHandler({cardCapabilities: {}});
+        expect(absent.callLength).toBe(3);
+        expect(absent.pushConfigStore).toBeUndefined();
+        expect(absent.pushNotificationSender).toBeUndefined();
+
+        vi.mocked(DefaultRequestHandler).mockClear();
+        const disabled = await setupPushHandler({
+          cardCapabilities: {pushNotifications: false},
+        });
+        expect(disabled.callLength).toBe(3);
+        expect(disabled.pushConfigStore).toBeUndefined();
+        expect(disabled.pushNotificationSender).toBeUndefined();
+
+        vi.mocked(DefaultRequestHandler).mockClear();
+        const storeOnly = {
+          save: vi.fn(),
+          load: vi.fn(),
+          delete: vi.fn(),
+        } as unknown as PushNotificationStore;
+        const withStoreOnly = await setupPushHandler({
+          cardCapabilities: {pushNotifications: false},
+          pushConfigStore: storeOnly,
+        });
+        expect(withStoreOnly.pushConfigStore).toBe(storeOnly);
+        expect(withStoreOnly.pushNotificationSender).toBeUndefined();
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('attaches InMemoryPushNotificationStore and SSRF-checked sender when pushNotifications is true', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const defaultWired = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+        });
+        expect(defaultWired.pushConfigStore).toBeInstanceOf(
+          InMemoryPushNotificationStore,
+        );
+        expect(defaultWired.pushNotificationSender).toBeDefined();
+
+        vi.mocked(DefaultRequestHandler).mockClear();
+        const customStore = new InMemoryPushNotificationStore();
+        const withCustomStore = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushConfigStore: customStore,
+        });
+        expect(withCustomStore.pushConfigStore).toBe(customStore);
+        expect(withCustomStore.pushNotificationSender).toBeDefined();
+
+        vi.mocked(DefaultRequestHandler).mockClear();
+        const customSender: PushNotificationSender = {send: vi.fn()};
+        const withCustomSender = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushNotificationSender: customSender,
+        });
+        expect(withCustomSender.pushConfigStore).toBeUndefined();
+        expect(withCustomSender.pushNotificationSender).toBe(customSender);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      {
+        label: 'loopback IPv4',
+        url: 'http://127.0.0.1:8080/hook',
+      },
+      {
+        label: 'loopback hostname',
+        url: 'http://localhost:8080/hook',
+      },
+      {
+        label: 'cloud metadata IP',
+        url: 'http://169.254.169.254/latest/meta-data/',
+      },
+      {
+        label: 'cloud metadata hostname',
+        url: 'http://metadata.google.internal/computeMetadata/v1/',
+      },
+      {
+        label: 'private RFC1918 IP',
+        url: 'https://10.0.0.5/webhook',
+      },
+      {
+        label: 'non-HTTP scheme',
+        url: 'file:///etc/passwd',
+      },
+      {
+        label: 'embedded URL credentials',
+        url: 'https://user:secret-token@webhook.example/hook?key=secret-query',
+      },
+    ])(
+      'blocks $label push URL without calling fetch or rejecting',
+      async ({url}) => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+          const store = new InMemoryPushNotificationStore();
+          await store.save('task-ssrf', {id: 'cfg-1', url});
+          const {pushNotificationSender} = await setupPushHandler({
+            cardCapabilities: {pushNotifications: true},
+            pushConfigStore: store,
+          });
+
+          await expect(
+            pushNotificationSender!.send(buildTask('task-ssrf')),
+          ).resolves.toBeUndefined();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+
+          expect(fetchSpy).not.toHaveBeenCalled();
+          expect(unhandled).toEqual([]);
+          const logged = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+          expect(logged).not.toContain('secret-token');
+          expect(logged).not.toContain('secret-query');
+        } finally {
+          process.off('unhandledRejection', onUnhandled);
+          fetchSpy.mockRestore();
+          warnSpy.mockRestore();
+        }
+      },
+    );
+
+    it('blocks hostname whose DNS resolves to a private IP without calling fetch', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+      try {
+        lookupMock.mockResolvedValue([{address: '10.1.2.3', family: 4}]);
+        const store = new InMemoryPushNotificationStore();
+        await store.save('task-dns-private', {
+          id: 'cfg-1',
+          url: 'https://rebind.example/hook',
+        });
+        const {pushNotificationSender} = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushConfigStore: store,
+        });
+
+        await expect(
+          pushNotificationSender!.send(buildTask('task-dns-private')),
+        ).resolves.toBeUndefined();
+
+        expect(fetchSpy).not.toHaveBeenCalled();
+        expect(warnSpy).toHaveBeenCalledWith(
+          expect.stringContaining('Blocked or failed push notification'),
+        );
+      } finally {
+        fetchSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('sends push notification with redirect error and notification token for safe public URL', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(null, {status: 200}));
+      try {
+        lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+        const store = new InMemoryPushNotificationStore();
+        const config: PushNotificationConfig = {
+          id: 'cfg-public',
+          url: 'https://webhook.example/notify?secret=hidden',
+          token: 'notify-secret-token',
+        };
+        await store.save('task-public', config);
+        const {pushNotificationSender} = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushConfigStore: store,
+        });
+
+        const task = buildTask('task-public');
+        await expect(
+          pushNotificationSender!.send(task),
+        ).resolves.toBeUndefined();
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).toHaveBeenCalledWith(
+          'https://webhook.example/notify?secret=hidden',
+          expect.objectContaining({
+            method: 'POST',
+            redirect: 'error',
+            body: JSON.stringify(task),
+            headers: {
+              'Content-Type': 'application/json',
+              'X-A2A-Notification-Token': 'notify-secret-token',
+            },
+          }),
+        );
+      } finally {
+        fetchSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('never rejects when store.load fails, fetch rejects on redirect, or webhook returns non-2xx', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValueOnce(new TypeError('redirect error'))
+        .mockResolvedValueOnce(new Response('bad gateway', {status: 502}));
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const failingStore: PushNotificationStore = {
+          save: vi.fn(),
+          delete: vi.fn(),
+          load: vi
+            .fn()
+            .mockRejectedValueOnce(new Error('store down'))
+            .mockResolvedValueOnce([
+              {
+                id: 'cfg-1',
+                url: 'https://webhook.example/redirect?token=abc',
+                token: 'secret-tok',
+              },
+            ])
+            .mockResolvedValueOnce([
+              {
+                id: 'cfg-2',
+                url: 'https://webhook.example/fail?token=xyz',
+                token: 'secret-tok-2',
+              },
+            ]),
+        };
+
+        const {pushNotificationSender} = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushConfigStore: failingStore,
+        });
+
+        await expect(
+          pushNotificationSender!.send(buildTask('task-store-fail')),
+        ).resolves.toBeUndefined();
+        await expect(
+          pushNotificationSender!.send(buildTask('task-redirect-fail')),
+        ).resolves.toBeUndefined();
+        await expect(
+          pushNotificationSender!.send(buildTask('task-http-502')),
+        ).resolves.toBeUndefined();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+
+        expect(unhandled).toEqual([]);
+        const logged = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+        expect(logged).not.toContain('secret-tok');
+        expect(logged).not.toContain('token=abc');
+        expect(logged).toContain('HTTP 502');
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+        fetchSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    });
+
+    it.each(['true', 1])(
+      'installs SafePushNotificationSender when capabilities.pushNotifications is truthy value %j',
+      async (truthyFlag) => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        try {
+          const card = JSON.parse(
+            JSON.stringify({
+              name: 'push_truthy_card',
+              capabilities: {pushNotifications: truthyFlag},
+            }),
+          ) as AgentCard;
+          vi.mocked(getA2AAgentCard).mockResolvedValueOnce(card);
+
+          await toA2a(agent, {allowUnauthenticated: true});
+
+          const call = vi.mocked(DefaultRequestHandler).mock.calls[0];
+          const pushConfigStore = call?.[4];
+          const pushNotificationSender = call?.[5];
+          expect(pushConfigStore).toBeInstanceOf(InMemoryPushNotificationStore);
+          expect(pushNotificationSender).toBeDefined();
+          if (!pushConfigStore || !pushNotificationSender) {
+            throw new Error(
+              'Expected DefaultRequestHandler to receive push store and sender.',
+            );
+          }
+
+          await pushConfigStore.save('task-truthy', {
+            id: 'cfg-1',
+            url: 'http://127.0.0.1:8080/hook',
+          });
+          await expect(
+            pushNotificationSender.send(buildTask('task-truthy')),
+          ).resolves.toBeUndefined();
+          expect(fetchSpy).not.toHaveBeenCalled();
+        } finally {
+          fetchSpy.mockRestore();
+          warnSpy.mockRestore();
+        }
+      },
+    );
+
+    it('snapshots pushConfigs before queuing so store mutations do not affect an already queued batch', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      let resolveFirstFetchStarted: () => void = () => {};
+      const firstFetchStarted = new Promise<void>((resolve) => {
+        resolveFirstFetchStarted = resolve;
+      });
+      let releaseFirstFetch: () => void = () => {};
+      const firstFetchGate = new Promise<void>((resolve) => {
+        releaseFirstFetch = resolve;
+      });
+
+      let fetchCallCount = 0;
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async () => {
+          fetchCallCount++;
+          if (fetchCallCount === 1) {
+            resolveFirstFetchStarted();
+            await firstFetchGate;
+          }
+          return new Response(null, {status: 200});
+        });
+
+      const store = new InMemoryPushNotificationStore();
+      let loadCount = 0;
+      let resolveSecondLoad: () => void = () => {};
+      const secondLoadDone = new Promise<void>((resolve) => {
+        resolveSecondLoad = resolve;
+      });
+      const origLoad = store.load.bind(store);
+      const loadSpy = vi
+        .spyOn(store, 'load')
+        .mockImplementation(async (taskId) => {
+          const configs = await origLoad(taskId);
+          loadCount++;
+          if (loadCount === 2) {
+            resolveSecondLoad();
+          }
+          return configs;
+        });
+
+      try {
+        await store.save('task-snapshot', {
+          id: 'cfg-1',
+          url: 'https://93.184.216.34/one',
+        });
+        const {pushNotificationSender} = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushConfigStore: store,
+        });
+        if (!pushNotificationSender) {
+          throw new Error('Expected pushNotificationSender to be defined.');
+        }
+
+        const send1 = pushNotificationSender.send(buildTask('task-snapshot'));
+        await firstFetchStarted;
+
+        const send2 = pushNotificationSender.send(buildTask('task-snapshot'));
+        await secondLoadDone;
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // InMemoryPushNotificationStore.save mutates the array previously returned by load().
+        await store.save('task-snapshot', {
+          id: 'cfg-2',
+          url: 'https://93.184.216.34/two',
+        });
+
+        releaseFirstFetch();
+        await Promise.all([send1, send2]);
+
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(fetchSpy).toHaveBeenNthCalledWith(
+          1,
+          'https://93.184.216.34/one',
+          expect.anything(),
+        );
+        expect(fetchSpy).toHaveBeenNthCalledWith(
+          2,
+          'https://93.184.216.34/one',
+          expect.anything(),
+        );
+      } finally {
+        loadSpy.mockRestore();
+        fetchSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
+    });
+
+    it.each([
+      {label: 'CR/LF injection', token: 'secret-tok\r\nX-Injected: 1'},
+      {label: 'LF', token: 'secret-tok\nline2'},
+      {label: 'NUL byte', token: 'secret-tok\0end'},
+      {label: 'DEL', token: 'secret-tok\x7fend'},
+      {label: 'non-ByteString Unicode', token: 'secret-tok\u0100'},
+      {label: 'non-string runtime value', token: 12345},
+    ])(
+      'blocks invalid pushConfig.token ($label) before calling fetch without leaking it',
+      async ({token}) => {
+        const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const fetchSpy = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async (_input, init) => {
+            new Headers(init?.headers);
+            return new Response(null, {status: 200});
+          });
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => unhandled.push(reason);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+          lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+          const store = new InMemoryPushNotificationStore();
+          const config = JSON.parse(
+            JSON.stringify({
+              id: 'cfg-bad-token',
+              url: 'https://webhook.example/hook',
+              token,
+            }),
+          ) as PushNotificationConfig;
+          await store.save('task-bad-token', config);
+          const {pushNotificationSender} = await setupPushHandler({
+            cardCapabilities: {pushNotifications: true},
+            pushConfigStore: store,
+          });
+          if (!pushNotificationSender) {
+            throw new Error('Expected pushNotificationSender to be defined.');
+          }
+
+          await expect(
+            pushNotificationSender.send(buildTask('task-bad-token')),
+          ).resolves.toBeUndefined();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+
+          expect(fetchSpy).not.toHaveBeenCalled();
+          expect(unhandled).toEqual([]);
+          const logged = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+          expect(logged).toContain('invalid push notification token');
+          expect(logged).not.toContain('secret-tok');
+          expect(logged).not.toContain('X-Injected');
+          expect(logged).not.toContain('12345');
+        } finally {
+          process.off('unhandledRejection', onUnhandled);
+          fetchSpy.mockRestore();
+          warnSpy.mockRestore();
+        }
+      },
+    );
+
+    it('sends POST without X-A2A-Notification-Token when token is empty string', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(null, {status: 200}));
+      try {
+        lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+        const store = new InMemoryPushNotificationStore();
+        await store.save('task-empty-token', {
+          id: 'cfg-empty-token',
+          url: 'https://webhook.example/hook',
+          token: '',
+        });
+        const {pushNotificationSender} = await setupPushHandler({
+          cardCapabilities: {pushNotifications: true},
+          pushConfigStore: store,
+        });
+        if (!pushNotificationSender) {
+          throw new Error('Expected pushNotificationSender to be defined.');
+        }
+
+        const task = buildTask('task-empty-token');
+        await expect(
+          pushNotificationSender.send(task),
+        ).resolves.toBeUndefined();
+
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).toHaveBeenCalledWith(
+          'https://webhook.example/hook',
+          expect.objectContaining({
+            method: 'POST',
+            redirect: 'error',
+            body: JSON.stringify(task),
+            headers: {
+              'Content-Type': 'application/json',
+            },
+          }),
+        );
+      } finally {
+        fetchSpy.mockRestore();
+        warnSpy.mockRestore();
+      }
     });
   });
 });

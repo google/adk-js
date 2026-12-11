@@ -14,6 +14,7 @@ import {
 } from '@a2a-js/sdk';
 import {Client} from '@a2a-js/sdk/client';
 import {
+  DefaultRequestHandler,
   ExecutionEventBus,
   RequestContext,
   ServerCallContext,
@@ -293,6 +294,583 @@ describe('A2A Request Metadata Propagation', () => {
           userMessage: message,
         } as unknown as RequestContext),
       ).toBeUndefined();
+    });
+
+    it('isolates concurrent sendMessage requests that share the same messageId', async () => {
+      const agentCard = {
+        name: 'test-card',
+        description: 'test-desc',
+        defaultInputModes: ['text'],
+        defaultOutputModes: ['text'],
+        capabilities: {},
+      } as unknown as AgentCard;
+      const taskStore = {
+        load: vi.fn().mockResolvedValue(undefined),
+        save: vi.fn().mockResolvedValue(undefined),
+        list: vi.fn().mockResolvedValue([]),
+      } as unknown as TaskStore;
+
+      let resolveGateA: () => void = () => {};
+      const gateA = new Promise<void>((resolve) => {
+        resolveGateA = resolve;
+      });
+      let resolveStartedA: () => void = () => {};
+      const startedA = new Promise<void>((resolve) => {
+        resolveStartedA = resolve;
+      });
+
+      const observed = new Map<string, Record<string, unknown> | undefined>();
+      let invocation = 0;
+      const agentExecutor = {
+        execute: vi.fn(
+          async (ctx: RequestContext, eventBus: ExecutionEventBus) => {
+            const label = ++invocation === 1 ? 'first' : 'second';
+            const beforeAwait = getA2aRequestMetadata(ctx);
+            if (label === 'first') {
+              resolveStartedA();
+              await gateA;
+            }
+            const afterAwait = getA2aRequestMetadata(ctx);
+            expect(afterAwait).toEqual(beforeAwait);
+            observed.set(label, afterAwait);
+            eventBus.publish({
+              kind: 'message',
+              messageId: `res-${label}`,
+              role: MessageRole.AGENT,
+              parts: [{kind: 'text', text: label}],
+            });
+          },
+        ),
+        cancelTask: vi.fn(),
+      };
+
+      const handler = new AdkDefaultRequestHandler(
+        agentCard,
+        taskStore,
+        agentExecutor,
+      );
+
+      const metaA = {tenant: 'alpha'};
+      const metaB = {tenant: 'beta'};
+      const sharedMessageId = 'duplicate-msg-id';
+
+      const reqA = handler.sendMessage(
+        {
+          message: {
+            kind: 'message',
+            messageId: sharedMessageId,
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'a'}],
+          },
+          metadata: metaA,
+        },
+        undefined as unknown as ServerCallContext,
+      );
+      await startedA;
+
+      const reqB = handler.sendMessage(
+        {
+          message: {
+            kind: 'message',
+            messageId: sharedMessageId,
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'b'}],
+          },
+          metadata: metaB,
+        },
+        undefined as unknown as ServerCallContext,
+      );
+      await reqB;
+      resolveGateA();
+      await reqA;
+
+      expect(observed.get('first')).toEqual(metaA);
+      expect(observed.get('second')).toEqual(metaB);
+    });
+
+    it('isolates concurrent sendMessageStream generators across interleaved next() steps', async () => {
+      const agentCard = {
+        name: 'test-card',
+        description: 'test-desc',
+        defaultInputModes: ['text'],
+        defaultOutputModes: ['text'],
+        capabilities: {streaming: true},
+      } as unknown as AgentCard;
+      const taskStore = {
+        load: vi.fn().mockResolvedValue(undefined),
+        save: vi.fn().mockResolvedValue(undefined),
+        list: vi.fn().mockResolvedValue([]),
+      } as unknown as TaskStore;
+
+      let resolveGate1: () => void = () => {};
+      const gate1 = new Promise<void>((resolve) => {
+        resolveGate1 = resolve;
+      });
+      let resolveGate2: () => void = () => {};
+      const gate2 = new Promise<void>((resolve) => {
+        resolveGate2 = resolve;
+      });
+
+      const capturedByRun: Array<{
+        run: string;
+        initial: Record<string, unknown> | undefined;
+        resumed: Record<string, unknown> | undefined;
+      }> = [];
+      let runCounter = 0;
+
+      const agentExecutor = {
+        execute: vi.fn(
+          async (ctx: RequestContext, eventBus: ExecutionEventBus) => {
+            const run = ++runCounter === 1 ? 'stream-1' : 'stream-2';
+            const initial = getA2aRequestMetadata(ctx);
+            eventBus.publish({
+              kind: 'status-update',
+              taskId: ctx.taskId,
+              contextId: ctx.contextId,
+              final: false,
+              status: {state: 'working'},
+            });
+            await (run === 'stream-1' ? gate1 : gate2);
+            const resumed = getA2aRequestMetadata(ctx);
+            capturedByRun.push({run, initial, resumed});
+            eventBus.publish({
+              kind: 'message',
+              messageId: `res-${run}`,
+              role: MessageRole.AGENT,
+              parts: [{kind: 'text', text: run}],
+            });
+          },
+        ),
+        cancelTask: vi.fn(),
+      };
+
+      const handler = new AdkDefaultRequestHandler(
+        agentCard,
+        taskStore,
+        agentExecutor,
+      );
+
+      const meta1 = {stream: 1};
+      const meta2 = {stream: 2};
+      const gen1 = handler.sendMessageStream(
+        {
+          message: {
+            kind: 'message',
+            messageId: 'shared-stream-msg',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: '1'}],
+          },
+          metadata: meta1,
+        },
+        undefined as unknown as ServerCallContext,
+      );
+      const gen2 = handler.sendMessageStream(
+        {
+          message: {
+            kind: 'message',
+            messageId: 'shared-stream-msg',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: '2'}],
+          },
+          metadata: meta2,
+        },
+        undefined as unknown as ServerCallContext,
+      );
+
+      const firstStep1 = await gen1.next();
+      const firstStep2 = await gen2.next();
+      expect(firstStep1.done).toBe(false);
+      expect(firstStep2.done).toBe(false);
+
+      resolveGate2();
+      const secondStep2 = await gen2.next();
+      expect(secondStep2.done).toBe(false);
+      expect((await gen2.next()).done).toBe(true);
+
+      resolveGate1();
+      const secondStep1 = await gen1.next();
+      expect(secondStep1.done).toBe(false);
+      expect((await gen1.next()).done).toBe(true);
+
+      expect(capturedByRun).toEqual([
+        {run: 'stream-2', initial: meta2, resumed: meta2},
+        {run: 'stream-1', initial: meta1, resumed: meta1},
+      ]);
+    });
+
+    it('shadows outer metadata with undefined in nested sendMessage and sendMessageStream calls', async () => {
+      const agentCard = {
+        name: 'test-card',
+        description: 'test-desc',
+        defaultInputModes: ['text'],
+        defaultOutputModes: ['text'],
+        capabilities: {streaming: true},
+      } as unknown as AgentCard;
+      const taskStore = {
+        load: vi.fn().mockResolvedValue(undefined),
+        save: vi.fn().mockResolvedValue(undefined),
+        list: vi.fn().mockResolvedValue([]),
+      } as unknown as TaskStore;
+
+      const handlerRef: {current?: AdkDefaultRequestHandler} = {};
+      const snapshots: Array<{
+        step: string;
+        metadata: Record<string, unknown> | undefined;
+      }> = [];
+
+      const agentExecutor = {
+        execute: vi.fn(
+          async (ctx: RequestContext, eventBus: ExecutionEventBus) => {
+            const textPart = ctx.userMessage.parts[0];
+            const label = textPart?.kind === 'text' ? textPart.text : 'unknown';
+            snapshots.push({
+              step: `${label}-enter`,
+              metadata: getA2aRequestMetadata(ctx),
+            });
+
+            if (label === 'outer' && handlerRef.current) {
+              await handlerRef.current.sendMessage(
+                {
+                  message: {
+                    kind: 'message',
+                    messageId: 'nested-unary',
+                    role: MessageRole.USER,
+                    parts: [{kind: 'text', text: 'inner-unary'}],
+                  },
+                },
+                undefined as unknown as ServerCallContext,
+              );
+              for await (const _ of handlerRef.current.sendMessageStream(
+                {
+                  message: {
+                    kind: 'message',
+                    messageId: 'nested-stream',
+                    role: MessageRole.USER,
+                    parts: [{kind: 'text', text: 'inner-stream'}],
+                  },
+                },
+                undefined as unknown as ServerCallContext,
+              )) {
+                // drain
+              }
+              snapshots.push({
+                step: 'outer-after-nested',
+                metadata: getA2aRequestMetadata(ctx),
+              });
+            }
+
+            eventBus.publish({
+              kind: 'message',
+              messageId: `reply-${label}`,
+              role: MessageRole.AGENT,
+              parts: [{kind: 'text', text: label}],
+            });
+          },
+        ),
+        cancelTask: vi.fn(),
+      };
+
+      const handler = new AdkDefaultRequestHandler(
+        agentCard,
+        taskStore,
+        agentExecutor,
+      );
+      handlerRef.current = handler;
+
+      const outerMeta = {outerKey: 'secret'};
+      await handler.sendMessage(
+        {
+          message: {
+            kind: 'message',
+            messageId: 'outer-msg',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'outer'}],
+          },
+          metadata: outerMeta,
+        },
+        undefined as unknown as ServerCallContext,
+      );
+
+      expect(snapshots).toEqual([
+        {step: 'outer-enter', metadata: outerMeta},
+        {step: 'inner-unary-enter', metadata: undefined},
+        {step: 'inner-stream-enter', metadata: undefined},
+        {step: 'outer-after-nested', metadata: outerMeta},
+      ]);
+    });
+
+    it('forwards return() and throw() with bound metadata and preserves primary next() errors', async () => {
+      const agentCard = {
+        name: 'test-card',
+        description: 'test-desc',
+        defaultInputModes: ['text'],
+        defaultOutputModes: ['text'],
+        capabilities: {streaming: true},
+      } as unknown as AgentCard;
+      const taskStore = {
+        load: vi.fn().mockResolvedValue(undefined),
+        save: vi.fn().mockResolvedValue(undefined),
+        list: vi.fn().mockResolvedValue([]),
+      } as unknown as TaskStore;
+
+      const events: Array<{
+        phase: string;
+        metadata: Record<string, unknown> | undefined;
+      }> = [];
+      const dummyCtx = {
+        userMessage: {kind: 'message', messageId: 'm', role: 'user', parts: []},
+      } as unknown as RequestContext;
+
+      const superStreamSpy = vi.spyOn(
+        DefaultRequestHandler.prototype,
+        'sendMessageStream',
+      );
+      try {
+        const handler = new AdkDefaultRequestHandler(agentCard, taskStore, {
+          execute: vi.fn(),
+          cancelTask: vi.fn(),
+        });
+
+        superStreamSpy.mockImplementationOnce(function () {
+          return {
+            async next() {
+              return {
+                done: false,
+                value: {
+                  kind: 'message',
+                  messageId: 'm1',
+                  role: 'agent',
+                  parts: [{kind: 'text', text: 'first'}],
+                },
+              };
+            },
+            async return() {
+              events.push({
+                phase: 'return',
+                metadata: getA2aRequestMetadata(dummyCtx),
+              });
+              return {done: true, value: undefined};
+            },
+            async throw(err: unknown) {
+              events.push({
+                phase: 'throw',
+                metadata: getA2aRequestMetadata(dummyCtx),
+              });
+              throw err;
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        });
+
+        const earlyExitStream = handler.sendMessageStream({
+          message: {
+            kind: 'message',
+            messageId: 'm-early',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'hi'}],
+          },
+          metadata: {trace: 'early'},
+        });
+        for await (const _ of earlyExitStream) {
+          break;
+        }
+        expect(events).toEqual([{phase: 'return', metadata: {trace: 'early'}}]);
+
+        events.length = 0;
+        superStreamSpy.mockImplementationOnce(function () {
+          return {
+            async next() {
+              return {
+                done: false,
+                value: {
+                  kind: 'message',
+                  messageId: 'm2',
+                  role: 'agent',
+                  parts: [{kind: 'text', text: 'first'}],
+                },
+              };
+            },
+            async throw() {
+              events.push({
+                phase: 'throw-recover',
+                metadata: getA2aRequestMetadata(dummyCtx),
+              });
+              return {
+                done: false,
+                value: {
+                  kind: 'message',
+                  messageId: 'm2-recovered',
+                  role: 'agent',
+                  parts: [{kind: 'text', text: 'recovered'}],
+                },
+              };
+            },
+            async return() {
+              events.push({
+                phase: 'return-after-throw',
+                metadata: getA2aRequestMetadata(dummyCtx),
+              });
+              return {done: true, value: undefined};
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        });
+
+        const throwingStream = handler.sendMessageStream({
+          message: {
+            kind: 'message',
+            messageId: 'm-throw',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'hi'}],
+          },
+          metadata: {trace: 'throw'},
+        });
+        await throwingStream.next();
+        const recovered = await throwingStream.throw(new Error('consumer err'));
+        expect(recovered.done).toBe(false);
+        expect(recovered.value).toMatchObject({messageId: 'm2-recovered'});
+        await throwingStream.return(undefined);
+        expect(events).toEqual([
+          {phase: 'throw-recover', metadata: {trace: 'throw'}},
+          {phase: 'return-after-throw', metadata: {trace: 'throw'}},
+        ]);
+
+        events.length = 0;
+        superStreamSpy.mockImplementationOnce(function () {
+          return {
+            async next() {
+              throw new Error('primary next failure');
+            },
+            async return() {
+              events.push({
+                phase: 'return-secondary',
+                metadata: getA2aRequestMetadata(dummyCtx),
+              });
+              throw new Error('secondary cleanup failure');
+            },
+            async throw(err: unknown) {
+              throw err;
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        });
+
+        const failingStream = handler.sendMessageStream({
+          message: {
+            kind: 'message',
+            messageId: 'm-primary',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'hi'}],
+          },
+          metadata: {trace: 'primary'},
+        });
+        await expect(failingStream.next()).rejects.toThrow(
+          'primary next failure',
+        );
+        expect(events).toEqual([
+          {phase: 'return-secondary', metadata: {trace: 'primary'}},
+        ]);
+      } finally {
+        superStreamSpy.mockRestore();
+      }
+    });
+
+    it('propagates producer next() rejections after yielding without calling iterator.throw()', async () => {
+      const agentCard = {
+        name: 'test-card',
+        description: 'test-desc',
+        defaultInputModes: ['text'],
+        defaultOutputModes: ['text'],
+        capabilities: {streaming: true},
+      } as unknown as AgentCard;
+      const taskStore = {
+        load: vi.fn().mockResolvedValue(undefined),
+        save: vi.fn().mockResolvedValue(undefined),
+        list: vi.fn().mockResolvedValue([]),
+      } as unknown as TaskStore;
+
+      const returnEvents: Array<{
+        phase: string;
+        metadata: Record<string, unknown> | undefined;
+      }> = [];
+      const dummyCtx = {
+        userMessage: {kind: 'message', messageId: 'm', role: 'user', parts: []},
+      } as unknown as RequestContext;
+
+      const throwSpy = vi.fn(async (err: unknown) => {
+        throw err;
+      });
+      let nextCalls = 0;
+
+      const superStreamSpy = vi.spyOn(
+        DefaultRequestHandler.prototype,
+        'sendMessageStream',
+      );
+      try {
+        superStreamSpy.mockImplementationOnce(function () {
+          return {
+            async next() {
+              nextCalls++;
+              if (nextCalls === 1) {
+                return {
+                  done: false,
+                  value: {
+                    kind: 'message',
+                    messageId: 'm-first',
+                    role: 'agent',
+                    parts: [{kind: 'text', text: 'first'}],
+                  },
+                };
+              }
+              throw new Error('second next failure');
+            },
+            throw: throwSpy,
+            async return() {
+              returnEvents.push({
+                phase: 'return',
+                metadata: getA2aRequestMetadata(dummyCtx),
+              });
+              return {done: true, value: undefined};
+            },
+            [Symbol.asyncIterator]() {
+              return this;
+            },
+          };
+        });
+
+        const handler = new AdkDefaultRequestHandler(agentCard, taskStore, {
+          execute: vi.fn(),
+          cancelTask: vi.fn(),
+        });
+
+        const stream = handler.sendMessageStream({
+          message: {
+            kind: 'message',
+            messageId: 'msg-next-fail',
+            role: MessageRole.USER,
+            parts: [{kind: 'text', text: 'hi'}],
+          },
+          metadata: {trace: 'second-next'},
+        });
+
+        const first = await stream.next();
+        expect(first.done).toBe(false);
+        expect(first.value).toMatchObject({messageId: 'm-first'});
+
+        await expect(stream.next()).rejects.toThrow('second next failure');
+        expect(throwSpy).not.toHaveBeenCalled();
+        expect(returnEvents).toEqual([
+          {phase: 'return', metadata: {trace: 'second-next'}},
+        ]);
+      } finally {
+        superStreamSpy.mockRestore();
+      }
     });
   });
 

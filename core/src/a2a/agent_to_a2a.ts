@@ -7,10 +7,12 @@
 import {
   AGENT_CARD_PATH,
   AgentCard,
+  type PushNotificationConfig,
   SecurityScheme,
   type Task,
 } from '@a2a-js/sdk';
 import {
+  InMemoryPushNotificationStore,
   InMemoryTaskStore,
   PushNotificationSender,
   PushNotificationStore,
@@ -31,9 +33,11 @@ import {Runner, RunnerConfig} from '../runner/runner.js';
 import {BaseSessionService} from '../sessions/base_session_service.js';
 import {InMemorySessionService} from '../sessions/in_memory_session_service.js';
 import {runWithRemoteTraceContext} from '../telemetry/api/instrumentation.js';
-import {describeValueType} from '../utils/error_utils.js';
+import {describeValueType, getErrorMessage} from '../utils/error_utils.js';
+import {type FileUriPolicy} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {loadOptionalPeer} from '../utils/optional_peer.js';
+import {assertSafeOutboundUrl} from '../utils/resource_name_validation.js';
 import {
   isRunnableRoot,
   RunnableRoot,
@@ -223,6 +227,135 @@ class UserScopedTaskStore implements TaskStore {
   }
 }
 
+const DEFAULT_PUSH_NOTIFICATION_TIMEOUT_MS = 5_000;
+const PUSH_NOTIFICATION_TOKEN_HEADER = 'X-A2A-Notification-Token';
+
+function formatPushUrlForLog(url: unknown): string {
+  if (typeof url !== 'string') {
+    return '<invalid URL>';
+  }
+  try {
+    const parsed = new URL(url);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return '<invalid URL>';
+  }
+}
+
+function isValidPushNotificationToken(token: unknown): token is string {
+  if (typeof token !== 'string') {
+    return false;
+  }
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || code > 0xff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Push notification sender that validates each target URL with
+ * {@link assertSafeOutboundUrl} and disables redirects before posting.
+ *
+ * Pre-flight DNS validation with `globalThis.fetch` leaves a residual
+ * DNS-rebinding TOCTOU window because `fetch` resolves DNS again at connect
+ * time. {@link SafePushNotificationSender.send} catches all errors and never
+ * rejects because `@a2a-js/sdk` invokes it fire-and-forget.
+ */
+class SafePushNotificationSender implements PushNotificationSender {
+  private readonly notificationChain = new Map<string, Promise<void>>();
+
+  constructor(private readonly pushConfigStore: PushNotificationStore) {}
+
+  async send(task: Task): Promise<void> {
+    let pushConfigs: PushNotificationConfig[];
+    try {
+      pushConfigs = await this.pushConfigStore.load(task.id);
+    } catch (err: unknown) {
+      logger.warn(
+        `Failed to load push notification configs for task ${task.id}: ${getErrorMessage(err)}`,
+      );
+      return;
+    }
+    if (!Array.isArray(pushConfigs) || pushConfigs.length === 0) {
+      return;
+    }
+
+    const configsToSend = [...pushConfigs];
+    const previous = this.notificationChain.get(task.id) ?? Promise.resolve();
+    const current = previous
+      .then(async () => {
+        await Promise.allSettled(
+          configsToSend.map((pushConfig) =>
+            this.sendToConfig(task, pushConfig),
+          ),
+        );
+      })
+      .catch((err: unknown) => {
+        logger.warn(
+          `Unexpected error dispatching push notifications for task ${task.id}: ${getErrorMessage(err)}`,
+        );
+      });
+    this.notificationChain.set(task.id, current);
+    try {
+      await current;
+    } finally {
+      if (this.notificationChain.get(task.id) === current) {
+        this.notificationChain.delete(task.id);
+      }
+    }
+  }
+
+  private async sendToConfig(
+    task: Task,
+    pushConfig: PushNotificationConfig,
+  ): Promise<void> {
+    try {
+      const validatedUrl = await assertSafeOutboundUrl(pushConfig?.url);
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (
+        pushConfig.token !== undefined &&
+        pushConfig.token !== null &&
+        pushConfig.token !== ''
+      ) {
+        if (!isValidPushNotificationToken(pushConfig.token)) {
+          logger.warn(
+            `Blocked push notification for task ${task.id} to ${formatPushUrlForLog(pushConfig.url)}: invalid push notification token.`,
+          );
+          return;
+        }
+        headers[PUSH_NOTIFICATION_TOKEN_HEADER] = pushConfig.token;
+      }
+
+      const response = await globalThis.fetch(validatedUrl.toString(), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(task),
+        redirect: 'error',
+        signal: AbortSignal.timeout(DEFAULT_PUSH_NOTIFICATION_TIMEOUT_MS),
+      });
+      await response.body?.cancel?.();
+
+      const safeUrl = formatPushUrlForLog(pushConfig.url);
+      if (!response.ok) {
+        logger.warn(
+          `Push notification for task ${task.id} to ${safeUrl} returned HTTP ${response.status}.`,
+        );
+        return;
+      }
+      logger.debug(`Push notification sent for task ${task.id} to ${safeUrl}.`);
+    } catch (err: unknown) {
+      logger.warn(
+        `Blocked or failed push notification for task ${task.id} to ${formatPushUrlForLog(pushConfig?.url)}: ${getErrorMessage(err)}`,
+      );
+    }
+  }
+}
+
 /**
  * Express middleware that runs the rest of an A2A request in the trace
  * context its headers carry, so the agent invocation continues the caller's
@@ -289,10 +422,26 @@ export interface ToA2aOptions {
   taskStore?: TaskStore;
   /** Optional A2A push notification configuration store. */
   pushConfigStore?: PushNotificationStore;
-  /** Optional A2A push notification sender. */
+  /**
+   * Optional A2A push notification sender.
+   *
+   * When omitted and `agentCard.capabilities?.pushNotifications` is enabled
+   * (truthy), `toA2a` installs an SSRF-checked default sender that validates
+   * target URLs with `assertSafeOutboundUrl` and disables redirects.
+   */
   pushNotificationSender?: PushNotificationSender;
   /** Optional factory function that creates an {@link A2AAgentExecutor} from a {@link Runner}. */
   agentExecutorFactory?: (runner: Runner) => A2AAgentExecutor;
+  /**
+   * Optional policy deciding whether caller-supplied `fileData.fileUri`
+   * references (including nested `functionResponse.parts`) are permitted by
+   * the default {@link A2AAgentExecutor}. Disallowed or malformed inbound URIs
+   * fail the A2A task before session creation. Defaults to `denyAllFileUris`.
+   *
+   * Ignored with a warning when {@link ToA2aOptions.agentExecutorFactory} is
+   * provided.
+   */
+  fileUriPolicy?: FileUriPolicy;
   /**
    * Optional security scheme definitions included on the generated `AgentCard`.
    * Ignored with a warning when {@link ToA2aOptions.agentCard} is provided.
@@ -402,6 +551,14 @@ export async function toA2a(
       `toA2a requires a BaseAgent or Workflow, got ${describeValueType(agent)}.`,
     );
   }
+  if (
+    options.fileUriPolicy !== undefined &&
+    typeof options.fileUriPolicy !== 'function'
+  ) {
+    throw new TypeError(
+      `toA2a fileUriPolicy must be a function, got ${describeValueType(options.fileUriPolicy)}.`,
+    );
+  }
 
   const {express: expressFactory, a2aExpress} = await loadExpressBindings();
 
@@ -474,6 +631,13 @@ export async function toA2a(
       options.credentialService ?? new InMemoryCredentialService(),
   };
 
+  if (options.agentExecutorFactory && options.fileUriPolicy !== undefined) {
+    logger.warn(
+      'Both agentExecutorFactory and fileUriPolicy were provided; ' +
+        'the custom agentExecutorFactory is used as-is, so fileUriPolicy is ignored.',
+    );
+  }
+
   const agentExecutor = options.agentExecutorFactory
     ? options.agentExecutorFactory(
         options.runner ?? new Runner(defaultRunnerConfig),
@@ -483,20 +647,33 @@ export async function toA2a(
         runConfig: {
           streamingMode: StreamingMode.SSE,
         },
+        ...(options.fileUriPolicy !== undefined
+          ? {fileUriPolicy: options.fileUriPolicy}
+          : {}),
       });
 
   const taskStore =
     options.taskStore ?? new UserScopedTaskStore(new InMemoryTaskStore());
+  let pushConfigStore = options.pushConfigStore;
+  let pushNotificationSender = options.pushNotificationSender;
+  if (
+    Boolean(agentCard.capabilities?.pushNotifications) &&
+    !pushNotificationSender
+  ) {
+    const resolvedStore =
+      pushConfigStore ?? new InMemoryPushNotificationStore();
+    pushConfigStore = resolvedStore;
+    pushNotificationSender = new SafePushNotificationSender(resolvedStore);
+  }
   const requestHandler =
-    options.pushConfigStore !== undefined ||
-    options.pushNotificationSender !== undefined
+    pushConfigStore !== undefined || pushNotificationSender !== undefined
       ? new AdkDefaultRequestHandler(
           agentCard,
           taskStore,
           agentExecutor,
           undefined,
-          options.pushConfigStore,
-          options.pushNotificationSender,
+          pushConfigStore,
+          pushNotificationSender,
         )
       : new AdkDefaultRequestHandler(agentCard, taskStore, agentExecutor);
 

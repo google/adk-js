@@ -13,13 +13,19 @@ import {
 } from '@a2a-js/sdk';
 import {
   type A2APartToGenAIPartConverter,
-  type GenAIPartToA2APartConverter,
+  allowFileUriPrefixes,
   createEvent,
   createEventActions,
+  type FileUriPolicyContext,
+  type GenAIPartToA2APartConverter,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {A2AEvent} from '../../src/a2a/a2a_event.js';
-import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
+import {
+  enforceFileUriPolicyOnAdkEvent,
+  toA2AMessage,
+  toAdkEvent,
+} from '../../src/a2a/event_converter_utils.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -1470,6 +1476,454 @@ describe('event_converter_utils', () => {
         ]);
         expect(seenTexts).toEqual(['kept-history']);
       });
+    });
+  });
+
+  describe('enforceFileUriPolicyOnAdkEvent', () => {
+    it.each([null, 'allow', 123, {}])(
+      'throws TypeError when policy is %j',
+      async (invalidPolicy) => {
+        const event = createEvent({
+          invocationId: 'inv1',
+          author: 'remote_peer',
+          content: {role: 'model', parts: [{text: 'ok'}]},
+        });
+        await expect(
+          enforceFileUriPolicyOnAdkEvent(event, {
+            policy: invalidPolicy as unknown as () => boolean,
+          }),
+        ).rejects.toThrow(TypeError);
+      },
+    );
+
+    it('blocks top-level fileData and snake_case file_data by default without echoing URIs', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const secretUri1 = 'gs://private-bucket/secret-1.pdf';
+      const secretUri2 = 'https://internal.example/secret-2.txt';
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'before'},
+            {fileData: {fileUri: secretUri1, mimeType: 'application/pdf'}},
+            {
+              file_data: {
+                file_uri: secretUri2,
+                mime_type: 'text/plain',
+              },
+            } as unknown as Record<string, unknown>,
+            {text: 'after'},
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event);
+
+      expect(sanitized).not.toBe(event);
+      expect(sanitized.content?.parts).toEqual([
+        {text: 'before'},
+        {text: '[Blocked file URI]'},
+        {text: '[Blocked file URI]'},
+        {text: 'after'},
+      ]);
+      expect(event.content?.parts?.[1]).toEqual({
+        fileData: {fileUri: secretUri1, mimeType: 'application/pdf'},
+      });
+      const logged = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logged).not.toContain(secretUri1);
+      expect(logged).not.toContain(secretUri2);
+    });
+
+    it.each([
+      'file:///etc/passwd',
+      'http://127.0.0.1/secret',
+      'http://169.254.169.254/latest/meta-data/',
+      'gs://bucket/../escape',
+      '',
+    ])(
+      'fails closed on unsafe or malformed URI %j even under an always-true policy',
+      async (unsafeUri) => {
+        vi.spyOn(logger, 'warn').mockImplementation(() => {});
+        const event = createEvent({
+          invocationId: 'inv1',
+          author: 'remote_peer',
+          content: {
+            role: 'model',
+            parts: [{fileData: {fileUri: unsafeUri, mimeType: 'text/plain'}}],
+          },
+        });
+
+        const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {
+          policy: () => true,
+        });
+
+        expect(sanitized.content?.parts).toEqual([
+          {text: '[Blocked file URI]'},
+        ]);
+      },
+    );
+
+    it('preserves allowed fileData URIs and forwards policy context including mimeType', async () => {
+      const seen: Array<{uri: string; context?: FileUriPolicyContext}> = [];
+      const prefixPolicy = allowFileUriPrefixes(['gs://public-bucket/']);
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              fileData: {
+                fileUri: 'gs://public-bucket/chart.png',
+                mimeType: 'image/png',
+              },
+            },
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {
+        context: {
+          source: 'a2a',
+          appName: 'caller-app',
+          userId: 'user-1',
+          sessionId: 'sess-1',
+        },
+        policy: async (uri, context) => {
+          seen.push({uri, context});
+          return prefixPolicy(uri, context);
+        },
+      });
+
+      expect(sanitized).toBe(event);
+      expect(seen).toEqual([
+        {
+          uri: 'gs://public-bucket/chart.png',
+          context: {
+            source: 'a2a',
+            appName: 'caller-app',
+            userId: 'user-1',
+            sessionId: 'sess-1',
+            mimeType: 'image/png',
+          },
+        },
+      ]);
+    });
+
+    it('strips disallowed nested functionResponse.parts fileData and appends sibling placeholder without mutating input', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const nestedBlocked = {
+        fileData: {
+          fileUri: 'gs://private-bucket/hidden.pdf',
+          mimeType: 'application/pdf',
+        },
+      };
+      const nestedAllowed = {
+        fileData: {
+          fileUri: 'gs://public-bucket/ok.png',
+          mimeType: 'image/png',
+        },
+      };
+      const nestedInline = {
+        inlineData: {data: 'aGVsbG8=', mimeType: 'text/plain'},
+      };
+      const originalParts = [nestedBlocked, nestedAllowed, nestedInline];
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              functionResponse: {
+                id: 'call-1',
+                name: 'fetchFiles',
+                response: {status: 'ok'},
+                parts: originalParts,
+              },
+            },
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {
+        policy: allowFileUriPrefixes(['gs://public-bucket/']),
+      });
+
+      expect(sanitized).not.toBe(event);
+      expect(sanitized.content?.parts).toEqual([
+        {
+          functionResponse: {
+            id: 'call-1',
+            name: 'fetchFiles',
+            response: {status: 'ok'},
+            parts: [nestedAllowed, nestedInline],
+          },
+        },
+        {text: '[Blocked file URI]'},
+      ]);
+      expect(event.content?.parts?.[0]?.functionResponse?.parts).toEqual(
+        originalParts,
+      );
+    });
+
+    it('omits functionResponse.parts when all nested parts are blocked and handles snake_case function_response', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              function_response: {
+                id: 'call-2',
+                name: 'fetchFile',
+                response: {ok: true},
+                parts: [
+                  {
+                    file_data: {
+                      file_uri: 'gs://private-bucket/only.txt',
+                      mime_type: 'text/plain',
+                    },
+                  },
+                ],
+              },
+            } as unknown as Record<string, unknown>,
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event);
+
+      expect(sanitized.content?.parts).toEqual([
+        {
+          function_response: {
+            id: 'call-2',
+            name: 'fetchFile',
+            response: {ok: true},
+          },
+        },
+        {text: '[Blocked file URI]'},
+      ]);
+    });
+
+    it.each([
+      {
+        label: 'a policy that throws',
+        policy: () => {
+          throw new Error('policy error');
+        },
+      },
+      {
+        label: 'a policy returning a truthy non-boolean string',
+        policy: () => 'yes' as unknown as boolean,
+      },
+      {
+        label: 'a policy returning 1',
+        policy: () => 1 as unknown as boolean,
+      },
+    ])('fails closed for $label', async ({policy}) => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              fileData: {
+                fileUri: 'gs://public-bucket/file.txt',
+                mimeType: 'text/plain',
+              },
+            },
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {policy});
+      expect(sanitized.content?.parts).toEqual([{text: '[Blocked file URI]'}]);
+    });
+
+    it('sanitizes nested functionResponse.parts on a hybrid part whose top-level fileData is allowed', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const nestedAllowed = {
+        fileData: {
+          fileUri: 'gs://public-bucket/nested-ok.png',
+          mimeType: 'image/png',
+        },
+      };
+      const nestedBlocked = {
+        fileData: {
+          fileUri: 'gs://private-bucket/nested-secret.pdf',
+          mimeType: 'application/pdf',
+        },
+      };
+      const nestedInline = {
+        inlineData: {data: 'aGVsbG8=', mimeType: 'text/plain'},
+      };
+      const originalNestedParts = [nestedBlocked, nestedAllowed, nestedInline];
+      const hybridPart = {
+        fileData: {
+          fileUri: 'gs://public-bucket/top-ok.png',
+          mimeType: 'image/png',
+        },
+        functionResponse: {
+          id: 'call-hybrid',
+          name: 'fetchFiles',
+          response: {status: 'ok'},
+          parts: originalNestedParts,
+        },
+      };
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [hybridPart],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {
+        policy: allowFileUriPrefixes(['gs://public-bucket/']),
+      });
+
+      expect(sanitized).not.toBe(event);
+      expect(sanitized.content?.parts).toEqual([
+        {
+          fileData: {
+            fileUri: 'gs://public-bucket/top-ok.png',
+            mimeType: 'image/png',
+          },
+          functionResponse: {
+            id: 'call-hybrid',
+            name: 'fetchFiles',
+            response: {status: 'ok'},
+            parts: [nestedAllowed, nestedInline],
+          },
+        },
+        {text: '[Blocked file URI]'},
+      ]);
+      expect(event.content?.parts?.[0]?.functionResponse?.parts).toEqual(
+        originalNestedParts,
+      );
+    });
+
+    it('fails closed on a hybrid part when its top-level fileData is disallowed', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              fileData: {
+                fileUri: 'gs://private-bucket/top-secret.pdf',
+                mimeType: 'application/pdf',
+              },
+              functionResponse: {
+                id: 'call-hybrid-blocked',
+                name: 'fetchFiles',
+                response: {status: 'ok'},
+                parts: [
+                  {
+                    fileData: {
+                      fileUri: 'gs://public-bucket/ok.png',
+                      mimeType: 'image/png',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {
+        policy: allowFileUriPrefixes(['gs://public-bucket/']),
+      });
+
+      expect(sanitized.content?.parts).toEqual([{text: '[Blocked file URI]'}]);
+    });
+
+    it('fails closed on non-plain or class-instance parts carrying fileData', async () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const classSecretUri = 'gs://private-bucket/class-secret.pdf';
+      const protoSecretUri = 'gs://private-bucket/proto-secret.pdf';
+
+      class CustomPart {
+        fileData = {
+          fileUri: classSecretUri,
+          mimeType: 'application/pdf',
+        };
+      }
+      const prototypeBackedPart = Object.create({
+        fileData: {
+          fileUri: protoSecretUri,
+          mimeType: 'application/pdf',
+        },
+      }) as Record<string, unknown>;
+
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [
+            new CustomPart() as unknown as Record<string, unknown>,
+            prototypeBackedPart,
+          ],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event, {
+        policy: () => true,
+      });
+
+      expect(sanitized.content?.parts).toEqual([
+        {text: '[Blocked file URI]'},
+        {text: '[Blocked file URI]'},
+      ]);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      const logged = warnSpy.mock.calls.map((c) => String(c[0])).join('\n');
+      expect(logged).not.toContain(classSecretUri);
+      expect(logged).not.toContain(protoSecretUri);
+    });
+
+    it('uses object spread so an own __proto__ fileData does not leak onto cloned sanitized parts', async () => {
+      vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const rawPart = JSON.parse(
+        '{"__proto__":{"fileData":{"fileUri":"gs://private-bucket/proto-bypass.pdf","mimeType":"application/pdf"}},"functionResponse":{"id":"call-proto","name":"fetchFile","response":{"ok":true},"parts":[{"fileData":{"fileUri":"gs://private-bucket/nested.pdf","mimeType":"application/pdf"}}]}}',
+      ) as Record<string, unknown>;
+      // Verify fixture actually has an own __proto__ data property from JSON.parse.
+      expect(Object.hasOwn(rawPart, '__proto__')).toBe(true);
+
+      const event = createEvent({
+        invocationId: 'inv1',
+        author: 'remote_peer',
+        content: {
+          role: 'model',
+          parts: [rawPart],
+        },
+      });
+
+      const sanitized = await enforceFileUriPolicyOnAdkEvent(event);
+
+      expect(sanitized.content?.parts).toHaveLength(2);
+      const updatedPart = sanitized.content?.parts?.[0];
+      expect(updatedPart?.functionResponse).toEqual({
+        id: 'call-proto',
+        name: 'fetchFile',
+        response: {ok: true},
+      });
+      expect(sanitized.content?.parts?.[1]).toEqual({
+        text: '[Blocked file URI]',
+      });
+      expect(Object.getPrototypeOf(updatedPart)).toBe(Object.prototype);
+      expect(updatedPart?.fileData).toBeUndefined();
     });
   });
 });
