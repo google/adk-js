@@ -18,6 +18,7 @@ import {
 } from '@google/genai';
 import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {logger} from '../utils/logger.js';
+import {convertUsageToUsageMetadata} from './interactions_usage.js';
 import {LlmRequest} from './llm_request.js';
 import {LlmResponse} from './llm_response.js';
 
@@ -75,6 +76,7 @@ export interface ExtendedInteractionSSEEvent extends Omit<
   interactionId?: string;
   interaction?: {
     id: string;
+    usage?: Interactions.Usage;
   };
   id?: string;
 }
@@ -636,17 +638,6 @@ export function convertInteractionToLlmResponse(
     content = {role: 'model', parts: parts};
   }
 
-  let usageMetadata: LlmResponse['usageMetadata'] = undefined;
-  if (interaction.usage) {
-    const inputTokens = interaction.usage.total_input_tokens || 0;
-    const outputTokens = interaction.usage.total_output_tokens || 0;
-    usageMetadata = {
-      promptTokenCount: inputTokens,
-      candidatesTokenCount: outputTokens,
-      totalTokenCount: inputTokens + outputTokens,
-    };
-  }
-
   let finishReason: FinishReason | undefined = undefined;
   if (
     interaction.status === 'completed' ||
@@ -657,7 +648,7 @@ export function convertInteractionToLlmResponse(
 
   return {
     content: content,
-    usageMetadata: usageMetadata,
+    usageMetadata: convertUsageToUsageMetadata(interaction.usage),
     finishReason: finishReason,
     turnComplete:
       interaction.status === 'completed' ||
@@ -820,6 +811,7 @@ export function convertInteractionEventToLlmResponse(
       partial: false,
       turnComplete: true,
       finishReason: FinishReason.STOP,
+      usageMetadata: convertUsageToUsageMetadata(event.interaction?.usage),
       interactionId: interactionId,
     };
   } else if (eventType === 'interaction.status_update') {
@@ -834,6 +826,7 @@ export function convertInteractionEventToLlmResponse(
         partial: false,
         turnComplete: true,
         finishReason: FinishReason.STOP,
+        usageMetadata: convertUsageToUsageMetadata(statusUpdate.usage),
         interactionId: interactionId,
       };
     } else if (status === 'failed') {
@@ -993,6 +986,7 @@ export async function* generateContentViaInteractions(
     })) as AsyncIterable<ExtendedInteractionSSEEvent>;
 
     const aggregatedParts: Part[] = [];
+    let usageMetadata: LlmResponse['usageMetadata'];
     for await (const event of toClosableAsyncIterable(responses)) {
       const interactionId = extractStreamInteractionId(event);
       if (interactionId) {
@@ -1003,6 +997,7 @@ export async function* generateContentViaInteractions(
         aggregatedParts,
         currentInteractionId,
       );
+      usageMetadata = llmResponse?.usageMetadata ?? usageMetadata;
       if (llmResponse) {
         yield llmResponse;
       }
@@ -1014,6 +1009,7 @@ export async function* generateContentViaInteractions(
         partial: false,
         turnComplete: true,
         finishReason: FinishReason.STOP,
+        usageMetadata,
         interactionId: currentInteractionId,
       };
     }
