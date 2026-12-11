@@ -5,6 +5,10 @@
  */
 
 import type {Context, GoogleCredentials} from '@google/adk';
+import {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+} from '@google/adk/internal';
 import {type EmbedContentConfig, GoogleGenAI} from '@google/genai';
 import {inspect} from 'node:util';
 import {z} from 'zod';
@@ -325,7 +329,7 @@ const INTEGER_STRING_RE = /^[+-]?\d+$/;
 const VERTEX_AI_EMBEDDING_MODEL_NAME_RE =
   /^(?:(?:publishers\/[A-Za-z0-9_-]+\/)?models\/)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const POSTGRES_VERTEX_ENDPOINT_RE =
-  /^projects\/[\w-]+\/locations\/[\w-]+\/publishers\/[\w-]+\/models\/[\w.-]+$/;
+  /^projects\/([^/]+)\/locations\/([^/]+)\/publishers\/google\/models\/([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._-]*)?)$/;
 
 const UNQUOTED_IDENTIFIER_PART_PATTERN = '[A-Za-z_][A-Za-z0-9_]*';
 const BACKTICK_IDENTIFIER_PART_PATTERN = '`[^`\\\\]+`';
@@ -557,7 +561,9 @@ export function validateAdditionalFilter(
 
 /**
  * Validates that a PostgreSQL Vertex AI embedding endpoint follows the
- * expected resource format without traversal segments.
+ * `projects/$project/locations/$location/publishers/google/models/$model`
+ * resource format, validates project and location segments, supports `@`
+ * versioned model suffixes, and rejects `.` or `..` traversal segments.
  *
  * @internal Not re-exported from the package barrel.
  */
@@ -569,17 +575,28 @@ export function validatePostgresVertexEndpoint(endpoint: string): string {
     );
   }
   const trimmed = endpoint.trim();
-  if (!POSTGRES_VERTEX_ENDPOINT_RE.test(trimmed)) {
+  const match = POSTGRES_VERTEX_ENDPOINT_RE.exec(trimmed);
+  if (!match) {
     throw new Error(
       `Invalid Vertex AI endpoint format: ${formatErrorValue(endpoint)}. ` +
         'Expected format: projects/$project/locations/$location/publishers/google/models/$model',
     );
   }
-  const modelSegment = trimmed.split('/').at(-1);
-  if (modelSegment === '.' || modelSegment === '..') {
+  const [, projectSegment, locationSegment, modelSegment] = match;
+  if (modelSegment.includes('..')) {
     throw new Error(
       `Invalid Vertex AI endpoint format: ${formatErrorValue(endpoint)}. ` +
-        'Model segment cannot be "." or "..".',
+        'Model segment cannot contain "..".',
+    );
+  }
+  try {
+    assertSafeGcpProjectId(projectSegment, 'project');
+    assertSafeGcpLocation(locationSegment, 'location');
+  } catch (error: unknown) {
+    const detail = toSpannerToolErrorResult(error).error_details;
+    throw new Error(
+      `Invalid Vertex AI endpoint format: ${formatErrorValue(endpoint)}. ${detail}`,
+      {cause: error},
     );
   }
   return trimmed;
@@ -728,7 +745,7 @@ export function generateSqlForEmbedding(
   options: GenerateSqlForEmbeddingOptions,
 ): string {
   if (options.dialect === 'POSTGRESQL') {
-    if (!options.spannerPostgresqlVertexAiEmbeddingModelEndpoint) {
+    if (options.spannerPostgresqlVertexAiEmbeddingModelEndpoint === undefined) {
       throw new Error('A PostgreSQL embedding model endpoint is required.');
     }
     const endpoint = validatePostgresVertexEndpoint(
@@ -775,7 +792,7 @@ ${parts.join(',\n')}
     `;
   }
 
-  if (!options.spannerGooglesqlEmbeddingModelName) {
+  if (options.spannerGooglesqlEmbeddingModelName === undefined) {
     throw new Error('A GoogleSQL embedding model name is required.');
   }
   const modelName = validateIdentifier(
@@ -1077,9 +1094,6 @@ interface ParsedSimilaritySearchInputs {
   vertexAiModel?: string;
   gsqlModel?: string;
   pgEndpoint?: string;
-  hasVertexModel: boolean;
-  hasGsqlModel: boolean;
-  hasPgEndpoint: boolean;
   outputDimensionality?: number;
   distanceType: SimilaritySearchDistanceType;
   topK: number;
@@ -1128,35 +1142,36 @@ function parseAndValidateSearchInputs(
     OUTPUT_DIMENSIONALITY,
   );
 
-  const hasVertexModel =
-    rawVertexModel !== undefined && rawVertexModel.trim().length > 0;
-  const hasGsqlModel =
-    rawGsqlModel !== undefined && rawGsqlModel.trim().length > 0;
-  const hasPgEndpoint =
-    rawPgEndpoint !== undefined && rawPgEndpoint.trim().length > 0;
-
-  const modelCount = [hasVertexModel, hasGsqlModel, hasPgEndpoint].filter(
-    Boolean,
-  ).length;
-  if (modelCount !== 1) {
+  const definedModelOptions = [
+    rawVertexModel,
+    rawGsqlModel,
+    rawPgEndpoint,
+  ].filter((value): value is string => value !== undefined);
+  if (
+    definedModelOptions.length !== 1 ||
+    definedModelOptions[0].trim().length === 0
+  ) {
     throw new Error('Exactly one embedding model option must be specified.');
   }
 
-  const vertexAiModel = hasVertexModel
-    ? validateVertexAiEmbeddingModelName(rawVertexModel)
-    : undefined;
-  const gsqlModel = hasGsqlModel
-    ? validateIdentifier(
-        rawGsqlModel,
-        SPANNER_GSQL_EMBEDDING_MODEL_NAME,
-        'GOOGLE_STANDARD_SQL',
-      )
-    : undefined;
-  const pgEndpoint = hasPgEndpoint
-    ? validatePostgresVertexEndpoint(rawPgEndpoint.trim())
-    : undefined;
+  const vertexAiModel =
+    rawVertexModel !== undefined
+      ? validateVertexAiEmbeddingModelName(rawVertexModel)
+      : undefined;
+  const gsqlModel =
+    rawGsqlModel !== undefined
+      ? validateIdentifier(
+          rawGsqlModel,
+          SPANNER_GSQL_EMBEDDING_MODEL_NAME,
+          'GOOGLE_STANDARD_SQL',
+        )
+      : undefined;
+  const pgEndpoint =
+    rawPgEndpoint !== undefined
+      ? validatePostgresVertexEndpoint(rawPgEndpoint)
+      : undefined;
 
-  if (outputDimensionality !== undefined && hasGsqlModel) {
+  if (outputDimensionality !== undefined && gsqlModel !== undefined) {
     throw new Error(
       `embedding_options['${OUTPUT_DIMENSIONALITY}'] is not supported when ` +
         `embedding_options['${SPANNER_GSQL_EMBEDDING_MODEL_NAME}'] is specified.`,
@@ -1203,9 +1218,6 @@ function parseAndValidateSearchInputs(
     vertexAiModel,
     gsqlModel,
     pgEndpoint,
-    hasVertexModel,
-    hasGsqlModel,
-    hasPgEndpoint,
     outputDimensionality,
     distanceType: distanceTypeCandidate,
     topK,
@@ -1255,8 +1267,8 @@ export async function similaritySearch(
 
         if (
           dialect === 'GOOGLE_STANDARD_SQL' &&
-          !parsed.hasVertexModel &&
-          !parsed.hasGsqlModel
+          parsed.vertexAiModel === undefined &&
+          parsed.gsqlModel === undefined
         ) {
           return {
             status: 'ERROR',
@@ -1269,8 +1281,8 @@ export async function similaritySearch(
 
         if (
           dialect === 'POSTGRESQL' &&
-          !parsed.hasVertexModel &&
-          !parsed.hasPgEndpoint
+          parsed.vertexAiModel === undefined &&
+          parsed.pgEndpoint === undefined
         ) {
           return {
             status: 'ERROR',
@@ -1302,21 +1314,22 @@ export async function similaritySearch(
         validateAdditionalFilter(parsed.additionalFilter, dialect);
 
         throwIfSpannerAborted(abortSignal);
-        const embedding = parsed.vertexAiModel
-          ? await embedQueryText(
-              parsed.vertexAiModel,
-              args.query,
-              parsed.outputDimensionality,
-              abortSignal,
-            )
-          : await getSpannerQueryEmbedding(db, {
-              dialect,
-              gsqlModel: parsed.gsqlModel,
-              pgEndpoint: parsed.pgEndpoint,
-              query: args.query,
-              outputDimensionality: parsed.outputDimensionality,
-              abortSignal,
-            });
+        const embedding =
+          parsed.vertexAiModel !== undefined
+            ? await embedQueryText(
+                parsed.vertexAiModel,
+                args.query,
+                parsed.outputDimensionality,
+                abortSignal,
+              )
+            : await getSpannerQueryEmbedding(db, {
+                dialect,
+                gsqlModel: parsed.gsqlModel,
+                pgEndpoint: parsed.pgEndpoint,
+                query: args.query,
+                outputDimensionality: parsed.outputDimensionality,
+                abortSignal,
+              });
         throwIfSpannerAborted(abortSignal);
 
         const sql =

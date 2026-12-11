@@ -108,12 +108,14 @@ export interface AskDataInsightsArgs {
   credentials?: BigQueryCredentials;
 
   /**
-   * Tool settings specifying options such as `maxQueryResultRows`.
+   * Tool settings specifying options such as `maxQueryResultRows` and
+   * `computeProjectId`.
    */
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
   /**
-   * Tool configuration specifying settings such as `maxQueryResultRows`.
+   * Tool configuration specifying settings such as `maxQueryResultRows` and
+   * `computeProjectId`.
    *
    * @deprecated Use {@link settings} instead.
    */
@@ -495,6 +497,15 @@ export async function askDataInsights(
         ? args.project_id
         : (process.env['GOOGLE_CLOUD_PROJECT'] ?? '');
     const projectId = assertSafeGcpProjectId(rawProjectId.trim(), 'project_id');
+    const computeProjectId = validatedSettings?.computeProjectId;
+    if (computeProjectId !== undefined && projectId !== computeProjectId) {
+      return {
+        status: 'ERROR',
+        error_details:
+          `Cannot execute query in the project ${projectId}, as the tool ` +
+          `is restricted to execute queries only in the project ${computeProjectId}.`,
+      };
+    }
     const tableReferences = validateTableReferences(args.table_references);
 
     const caUrl = `${GDA_DEFAULT_ENDPOINT}/v1/projects/${encodeURIComponent(projectId)}/locations/global:chat`;

@@ -7,8 +7,13 @@
 import {
   type GoogleAuthClient,
   type GoogleCredentials,
+  InputValidationError,
   isGoogleAuthClient,
 } from '@google/adk';
+import {
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+} from '@google/adk/internal';
 
 import {version} from '../version.js';
 import {resolveBigtableMaxQueryResultRows} from './settings.js';
@@ -230,8 +235,42 @@ interface IterableMapLike {
   entries: () => Iterable<[unknown, unknown]>;
 }
 
+const MAX_BIGTABLE_TABLE_ID_LENGTH = 128;
+const BIGTABLE_TABLE_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
 function nonEmptyString(value?: string): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function resolveValidatedBigtableProjectId(
+  projectId?: string,
+): string | undefined {
+  if (projectId !== undefined && typeof projectId !== 'string') {
+    assertSafeGcpProjectId(projectId, 'projectId');
+  }
+  const resolvedProjectId =
+    nonEmptyString(projectId) ??
+    nonEmptyString(process.env['GOOGLE_CLOUD_PROJECT']);
+  return resolvedProjectId !== undefined
+    ? assertSafeGcpProjectId(resolvedProjectId, 'projectId')
+    : undefined;
+}
+
+function assertSafeBigtableTableId(value: unknown, label = 'tableId'): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new InputValidationError(`${label} must be a non-empty string.`);
+  }
+  if (value.length > MAX_BIGTABLE_TABLE_ID_LENGTH) {
+    throw new InputValidationError(
+      `${label} must not exceed ${MAX_BIGTABLE_TABLE_ID_LENGTH} characters.`,
+    );
+  }
+  if (value.includes('..') || !BIGTABLE_TABLE_ID_RE.test(value)) {
+    throw new InputValidationError(
+      `Invalid ${label}: must match ${BIGTABLE_TABLE_ID_RE.source} without '..'.`,
+    );
+  }
+  return value;
 }
 
 function buildUserAgent(
@@ -998,10 +1037,15 @@ export class BigtableAdminClient {
   private readonly sdkLoader: () => Promise<unknown>;
   private sdkClientPromise?: Promise<BigtableSdkClient>;
 
+  /**
+   * Creates a {@link BigtableAdminClient} configured with project ID,
+   * credentials, user agent, and metrics settings.
+   *
+   * @throws {InputValidationError} If a supplied `options.projectId` is not a
+   *     string or if the resolved project ID fails `assertSafeGcpProjectId`.
+   */
   constructor(options: GetBigtableClientOptions = {}) {
-    this.projectId =
-      nonEmptyString(options.projectId) ??
-      nonEmptyString(process.env['GOOGLE_CLOUD_PROJECT']);
+    this.projectId = resolveValidatedBigtableProjectId(options.projectId);
     this.credentials = options.credentials;
     this.userAgent = buildUserAgent(options.userAgent);
     this.metricsEnabled = options.metricsEnabled ?? false;
@@ -1078,21 +1122,28 @@ export class BigtableAdminClient {
 
   /**
    * Fetches metadata for a single Cloud Bigtable instance.
+   *
+   * @throws {InputValidationError} If `instanceId` fails
+   *     `assertSafeGcpResourceId`.
    */
   async getInstanceInfo(
     instanceId: string,
     options?: BigtableRequestOptions,
   ): Promise<BigtableInstanceInfo> {
     const abortSignal = options?.abortSignal;
+    throwIfBigtableAborted(abortSignal);
+    const safeInstanceId = assertSafeGcpResourceId(instanceId, 'instanceId');
     const sdkClient = await this.getSdkClient(abortSignal);
     throwIfBigtableAborted(abortSignal);
-    const instance = sdkClient.instance(instanceId);
+    const instance = sdkClient.instance(safeInstanceId);
     const [metadata] = await raceWithAbort(instance.getMetadata(), abortSignal);
     throwIfBigtableAborted(abortSignal);
 
     const resourceName = metadata?.name ?? instance.name ?? '';
     const resolvedInstanceId = extractShortId(
-      nonEmptyString(instance.id) ?? nonEmptyString(resourceName) ?? instanceId,
+      nonEmptyString(instance.id) ??
+        nonEmptyString(resourceName) ??
+        safeInstanceId,
       'instances',
     );
     const projectId =
@@ -1114,15 +1165,20 @@ export class BigtableAdminClient {
 
   /**
    * Lists tables within a Cloud Bigtable instance.
+   *
+   * @throws {InputValidationError} If `instanceId` fails
+   *     `assertSafeGcpResourceId`.
    */
   async listTables(
     instanceId: string,
     options?: BigtableRequestOptions,
   ): Promise<BigtableTableSummary[]> {
     const abortSignal = options?.abortSignal;
+    throwIfBigtableAborted(abortSignal);
+    const safeInstanceId = assertSafeGcpResourceId(instanceId, 'instanceId');
     const sdkClient = await this.getSdkClient(abortSignal);
     throwIfBigtableAborted(abortSignal);
-    const instance = sdkClient.instance(instanceId);
+    const instance = sdkClient.instance(safeInstanceId);
     const [rawTables = []] = await raceWithAbort(
       instance.getTables(),
       abortSignal,
@@ -1149,11 +1205,11 @@ export class BigtableAdminClient {
       const tableName =
         resolvedResourceName ??
         (projectId
-          ? `projects/${projectId}/instances/${instanceId}/tables/${tableId}`
+          ? `projects/${projectId}/instances/${safeInstanceId}/tables/${tableId}`
           : tableId);
       return {
         project_id: projectId,
-        instance_id: instanceId,
+        instance_id: safeInstanceId,
         table_id: tableId,
         table_name: tableName,
       };
@@ -1162,6 +1218,9 @@ export class BigtableAdminClient {
 
   /**
    * Fetches column family metadata for a single Cloud Bigtable table.
+   *
+   * @throws {InputValidationError} If `instanceId` fails
+   *     `assertSafeGcpResourceId` or `tableId` is not a valid Bigtable table ID.
    */
   async getTableInfo(
     instanceId: string,
@@ -1169,10 +1228,13 @@ export class BigtableAdminClient {
     options?: BigtableRequestOptions,
   ): Promise<BigtableTableInfo> {
     const abortSignal = options?.abortSignal;
+    throwIfBigtableAborted(abortSignal);
+    const safeInstanceId = assertSafeGcpResourceId(instanceId, 'instanceId');
+    const safeTableId = assertSafeBigtableTableId(tableId, 'tableId');
     const sdkClient = await this.getSdkClient(abortSignal);
     throwIfBigtableAborted(abortSignal);
-    const instance = sdkClient.instance(instanceId);
-    const table = instance.table(tableId);
+    const instance = sdkClient.instance(safeInstanceId);
+    const table = instance.table(safeTableId);
     const [families, rawFamilies] = await raceWithAbort(
       table.getFamilies(),
       abortSignal,
@@ -1202,10 +1264,13 @@ export class BigtableAdminClient {
     return {
       project_id: projectId,
       instance_id: extractShortId(
-        nonEmptyString(instance.id) ?? instanceId,
+        nonEmptyString(instance.id) ?? safeInstanceId,
         'instances',
       ),
-      table_id: extractShortId(nonEmptyString(table.id) ?? tableId, 'tables'),
+      table_id: extractShortId(
+        nonEmptyString(table.id) ?? safeTableId,
+        'tables',
+      ),
       column_families: columnFamilies,
     };
   }
@@ -1234,6 +1299,9 @@ export class BigtableAdminClient {
 /**
  * Creates a {@link BigtableAdminClient} configured with project ID,
  * credentials, and the ADK Bigtable User-Agent.
+ *
+ * @throws {InputValidationError} If a supplied `options.projectId` is not a
+ *     string or if the resolved project ID fails `assertSafeGcpProjectId`.
  */
 export function getBigtableAdminClient(
   options: GetBigtableClientOptions = {},
@@ -1288,10 +1356,15 @@ export class BigtableDataClient {
   private readonly sdkLoader: () => Promise<unknown>;
   private sdkClientPromise?: Promise<BigtableSdkClient>;
 
+  /**
+   * Creates a {@link BigtableDataClient} configured with project ID,
+   * credentials, user agent, and metrics settings.
+   *
+   * @throws {InputValidationError} If a supplied `options.projectId` is not a
+   *     string or if the resolved project ID fails `assertSafeGcpProjectId`.
+   */
   constructor(options: GetBigtableClientOptions = {}) {
-    this.projectId =
-      nonEmptyString(options.projectId) ??
-      nonEmptyString(process.env['GOOGLE_CLOUD_PROJECT']);
+    this.projectId = resolveValidatedBigtableProjectId(options.projectId);
     this.credentials = options.credentials;
     this.userAgent = buildUserAgent(options.userAgent);
     this.metricsEnabled = options.metricsEnabled ?? false;
@@ -1324,17 +1397,24 @@ export class BigtableDataClient {
    * Prepares and executes a GoogleSQL query against a Cloud Bigtable instance,
    * capping returned rows at `maxRows` (default `50`) and setting `truncated`
    * to `true` only when more than `maxRows` rows are produced.
+   *
+   * @throws {InputValidationError} If `options.instanceId` fails
+   *     `assertSafeGcpResourceId`.
    */
   async executeQuery(
     options: BigtableExecuteQueryOptions,
   ): Promise<BigtableExecuteQueryResult> {
     const abortSignal = options.abortSignal;
     throwIfBigtableAborted(abortSignal);
+    const safeInstanceId = assertSafeGcpResourceId(
+      options.instanceId,
+      'instanceId',
+    );
     const maxRows = resolveBigtableMaxQueryResultRows(options.maxRows);
 
     const sdkClient = await this.getSdkClient(abortSignal);
     throwIfBigtableAborted(abortSignal);
-    const instance = sdkClient.instance(options.instanceId);
+    const instance = sdkClient.instance(safeInstanceId);
 
     if (typeof instance.prepareStatement !== 'function') {
       throw new Error(
@@ -1395,6 +1475,9 @@ export class BigtableDataClient {
 /**
  * Creates a {@link BigtableDataClient} configured with project ID,
  * credentials, and the ADK Bigtable User-Agent.
+ *
+ * @throws {InputValidationError} If a supplied `options.projectId` is not a
+ *     string or if the resolved project ID fails `assertSafeGcpProjectId`.
  */
 export function getBigtableDataClient(
   options: GetBigtableClientOptions = {},
