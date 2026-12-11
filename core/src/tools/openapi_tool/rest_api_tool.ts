@@ -9,12 +9,22 @@ import {OpenAPIV3} from 'openapi-types';
 import {Context} from '../../agents/context.js';
 import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
+import {InputValidationError} from '../../errors/input_validation_error.js';
+import {formatError} from '../../utils/error_utils.js';
 import {experimental} from '../../utils/experimental.js';
 import {openApiSchemaToGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {
   sanitizeHeaderValue,
   setHeaderCaseInsensitive,
 } from '../../utils/http_header_utils.js';
+import {
+  assertSafeOutboundUrl,
+  hasAuthorityBackslash,
+  hasControlChar,
+  MAX_HOSTNAME_LENGTH,
+  stripTrailingDots,
+} from '../../utils/resource_name_validation.js';
+import {isHttpUrl, normalizeHost} from '../../utils/ssrf_guard.js';
 import {version} from '../../version.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
 import {applyCredential} from './auth/auth_helpers.js';
@@ -90,12 +100,80 @@ function serializeCookieHeader(cookies: Record<string, string>): string {
     .join('; ');
 }
 
+/**
+ * Validates HTTP(S) URL syntax without performing private-network or DNS SSRF
+ * checks so `allowPrivateNetworkAccess: true` still rejects non-HTTP(S)
+ * schemes, control characters, authority backslashes, and embedded credentials
+ * before authentication or fetch.
+ */
+function assertValidHttpUrl(urlStr: string): URL {
+  const trimmed = urlStr.trim();
+  if (trimmed.length === 0) {
+    throw new InputValidationError('Outbound URL must be a non-empty string.');
+  }
+  if (hasControlChar(urlStr)) {
+    throw new InputValidationError(
+      'Outbound URL must not contain control characters.',
+    );
+  }
+  if (hasAuthorityBackslash(trimmed)) {
+    throw new InputValidationError(
+      'Outbound URL authority must not contain backslashes.',
+    );
+  }
+
+  let url: URL;
+  try {
+    url = new URL(urlStr);
+  } catch {
+    throw new InputValidationError('Invalid outbound URL.');
+  }
+
+  if (!isHttpUrl(url)) {
+    throw new InputValidationError(
+      `Disallowed outbound URL protocol: ${url.protocol}`,
+    );
+  }
+
+  if (url.username || url.password) {
+    throw new InputValidationError(
+      'Outbound URL must not contain embedded credentials.',
+    );
+  }
+
+  const rawHost = normalizeHost(url.hostname).toLowerCase();
+  const host = stripTrailingDots(rawHost);
+  if (!host) {
+    throw new InputValidationError('Outbound URL must include a hostname.');
+  }
+  if (rawHost.length > MAX_HOSTNAME_LENGTH) {
+    throw new InputValidationError(
+      `Outbound URL hostname must not exceed ${MAX_HOSTNAME_LENGTH} characters.`,
+    );
+  }
+
+  return url;
+}
+
+function formatErrorResponse(
+  toolName: string,
+  errorDetails: string,
+): {error: string} {
+  return {
+    error:
+      `Tool ${toolName} execution failed. Analyze this execution error ` +
+      `and your inputs. Retry with adjustments if applicable. But make ` +
+      `sure don't retry more than 3 times. Execution Error: ${errorDetails}`,
+  };
+}
+
 @experimental
 export class RestApiTool extends BaseTool {
   private operationParser: OperationParser;
 
   private headerProvider?: (context: ReadonlyContext) => Record<string, string>;
   private credentialKey?: string;
+  private readonly allowPrivateNetworkAccess: boolean;
 
   constructor(
     name: string,
@@ -110,6 +188,13 @@ export class RestApiTool extends BaseTool {
       credentialKey?: string;
       operationParser?: OperationParser;
       /**
+       * Whether to allow requests to loopback, private, link-local (including
+       * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+       * `false` to prevent SSRF; only set to `true` for trusted internal or
+       * local APIs.
+       */
+      allowPrivateNetworkAccess?: boolean;
+      /**
        * @deprecated Emits a whole-body parameter for unconstrained object schemas.
        * Will be removed in a future release.
        */
@@ -121,6 +206,7 @@ export class RestApiTool extends BaseTool {
     this.authCredential = authCredential;
     this.headerProvider = options.headerProvider;
     this.credentialKey = options.credentialKey;
+    this.allowPrivateNetworkAccess = options.allowPrivateNetworkAccess ?? false;
     this.operationParser =
       options.operationParser ?? new OperationParser(operation, options);
   }
@@ -165,6 +251,34 @@ export class RestApiTool extends BaseTool {
     const context = request.toolContext as Context;
     const args = request.args;
 
+    // Prepare request URL and parameters before auth so blocked targets never
+    // trigger OAuth consent or dynamic header providers.
+    const method = this.endpoint.method.toUpperCase();
+    const {
+      url: initialUrl,
+      headers,
+      body: parsedBody,
+      bodyData,
+      cookies,
+    } = prepareRequestParams(
+      this.endpoint,
+      this.operationParser.getParameters(),
+      args,
+      this.name,
+    );
+
+    let validatedInitialUrl: string;
+    try {
+      const parsedUrl = this.allowPrivateNetworkAccess
+        ? assertValidHttpUrl(initialUrl)
+        : await assertSafeOutboundUrl(initialUrl, {
+            allowUnresolvedInBrowser: true,
+          });
+      validatedInitialUrl = parsedUrl.href;
+    } catch (error: unknown) {
+      return formatErrorResponse(this.name, formatError(error));
+    }
+
     const authHandler = ToolAuthHandler.fromToolContext(
       context,
       this.authScheme,
@@ -182,21 +296,6 @@ export class RestApiTool extends BaseTool {
 
     const credential = authResult.authCredential;
 
-    // Prepare request
-    const method = this.endpoint.method.toUpperCase();
-    const {
-      url: initialUrl,
-      headers,
-      body: parsedBody,
-      bodyData,
-      cookies,
-    } = prepareRequestParams(
-      this.endpoint,
-      this.operationParser.getParameters(),
-      args,
-      this.name,
-    );
-
     // Handle body
     const body = prepareRequestBody(
       this.operation.requestBody,
@@ -209,7 +308,7 @@ export class RestApiTool extends BaseTool {
     // credential against, so the two cannot disagree if this tool's own field
     // was mutated in between. A result with no scheme means the tool has none.
     const url = applyCredential(
-      initialUrl,
+      validatedInitialUrl,
       headers,
       credential,
       authResult.authScheme ?? this.authScheme,
@@ -244,6 +343,7 @@ export class RestApiTool extends BaseTool {
       headers,
       // eslint-disable-next-line no-undef
       body: body as BodyInit,
+      redirect: 'error',
     });
 
     // `raise_for_status()` -> the HTTPError branch (`rest_api_tool.py:471`).
@@ -255,12 +355,7 @@ export class RestApiTool extends BaseTool {
     // yielding `{"text": ""}` on the empty body.
     if (response.status >= 400) {
       const errorDetails = await response.text();
-      return {
-        error:
-          `Tool ${this.name} execution failed. Analyze this execution error ` +
-          `and your inputs. Retry with adjustments if applicable. But make ` +
-          `sure don't retry more than 3 times. Execution Error: ${errorDetails}`,
-      };
+      return formatErrorResponse(this.name, errorDetails);
     }
 
     // `return response.json()` with a `ValueError` fallback to
@@ -613,6 +708,13 @@ export function createRestApiTool(
     preservePropertyNames?: boolean;
     headerProvider?: (context: ReadonlyContext) => Record<string, string>;
     credentialKey?: string;
+    /**
+     * Whether to allow requests to loopback, private, link-local (including
+     * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+     * `false` to prevent SSRF; only set to `true` for trusted internal or
+     * local APIs.
+     */
+    allowPrivateNetworkAccess?: boolean;
     /**
      * @deprecated Emits a whole-body parameter for unconstrained object schemas.
      * Will be removed in a future release.

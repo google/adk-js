@@ -32,6 +32,13 @@ export class OpenAPIToolset extends BaseToolset {
       credentialKey?: string;
       headerProvider?: (context: ReadonlyContext) => Record<string, string>;
       /**
+       * Whether to allow requests to loopback, private, link-local (including
+       * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+       * `false` to prevent SSRF; only set to `true` for trusted internal or
+       * local APIs.
+       */
+      allowPrivateNetworkAccess?: boolean;
+      /**
        * @deprecated Emits a whole-body parameter for unconstrained object schemas.
        * Will be removed in a future release.
        */
@@ -85,6 +92,7 @@ export class OpenAPIToolset extends BaseToolset {
           preservePropertyNames: options.preservePropertyNames,
           headerProvider: options.headerProvider,
           credentialKey: options.credentialKey,
+          allowPrivateNetworkAccess: options.allowPrivateNetworkAccess ?? false,
           unconstrainedObjectBodyAsParameter:
             options.unconstrainedObjectBodyAsParameter,
         },

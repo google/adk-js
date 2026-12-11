@@ -67,6 +67,13 @@ export interface APIHubToolsetOptions {
    * Accepts a list of tool names or a {@link ToolPredicate} function.
    */
   toolFilter?: ToolPredicate | string[];
+  /**
+   * Whether to allow requests to loopback, private, link-local (including
+   * cloud metadata), and `*.internal` / `*.local` endpoints. Defaults to
+   * `false` to prevent SSRF; only set to `true` for trusted internal or
+   * local APIs.
+   */
+  allowPrivateNetworkAccess?: boolean;
 }
 
 /**
@@ -109,6 +116,7 @@ export class APIHubToolset extends BaseToolset {
   private readonly apihubClient: BaseAPIHubClient;
   private readonly authScheme?: OpenAPIV3.SecuritySchemeObject;
   private readonly authCredential?: AuthCredential;
+  private readonly allowPrivateNetworkAccess: boolean;
   private toolsetPromise?: Promise<OpenAPIToolset | undefined>;
 
   constructor(options: APIHubToolsetOptions) {
@@ -119,6 +127,7 @@ export class APIHubToolset extends BaseToolset {
     this.lazyLoadSpec = options.lazyLoadSpec ?? false;
     this.authScheme = options.authScheme;
     this.authCredential = options.authCredential;
+    this.allowPrivateNetworkAccess = options.allowPrivateNetworkAccess ?? false;
     this.apihubClient =
       options.apihubClient ??
       new APIHubClient({
@@ -186,6 +195,7 @@ export class APIHubToolset extends BaseToolset {
       authScheme: this.authScheme,
       authCredential: this.authCredential,
       toolFilter: this.toolFilter,
+      allowPrivateNetworkAccess: this.allowPrivateNetworkAccess,
     });
   }
 }

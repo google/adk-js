@@ -27,9 +27,27 @@ import {
   OpenAPIToolset,
   PluginManager,
   RestApiTool,
+  ServiceAccountCredentialExchanger,
   ToolAuthHandler,
 } from '@google/adk';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 const TEST_AUTH_SCHEME: AuthScheme = {
   type: 'http',
@@ -960,6 +978,226 @@ describe('ApplicationIntegrationToolset', () => {
           'oauth2_auth_code_flow.access_token': 'dynamic_user_token',
         },
       });
+    });
+  });
+
+  describe('SSRF and redirect protections', () => {
+    it.each([
+      'http://127.0.0.1:8080',
+      'http://localhost:8080',
+      'http://[::1]:8080',
+      'http://10.0.0.1',
+      'http://169.254.169.254',
+    ])(
+      'blocks %s in integration mode by default before auth or fetch',
+      async (serverUrl) => {
+        vi.spyOn(
+          IntegrationClient.prototype,
+          'getOpenApiSpecForIntegration',
+        ).mockResolvedValue({
+          ...INTEGRATION_SPEC,
+          servers: [{url: serverUrl}],
+        });
+        const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+
+        const tools = await integrationToolset().getTools();
+        const result = await tools[0].runAsync({
+          args: {},
+          toolContext: toolContext(),
+        });
+
+        expect(result).toEqual({
+          error: expect.stringContaining('Tool get_things execution failed.'),
+        });
+        expect(authSpy).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('blocks DNS-resolved private hosts in integration mode by default', async () => {
+      lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]);
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForIntegration',
+      ).mockResolvedValue({
+        ...INTEGRATION_SPEC,
+        servers: [{url: 'https://private.example.com'}],
+      });
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+
+      const tools = await integrationToolset().getTools();
+      const result = await tools[0].runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining('Tool get_things execution failed.'),
+      });
+      expect(lookupMock).toHaveBeenCalledTimes(1);
+      expect(authSpy).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('allows loopback targets in integration mode when allowPrivateNetworkAccess is true and passes redirect error', async () => {
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForIntegration',
+      ).mockResolvedValue({
+        ...INTEGRATION_SPEC,
+        servers: [{url: 'http://127.0.0.1:8080'}],
+      });
+      fetchMock.mockResolvedValueOnce(jsonResponse({ok: true}));
+
+      const tools = await integrationToolset({
+        allowPrivateNetworkAccess: true,
+      }).getTools();
+      const result = await tools[0].runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(result).toEqual({ok: true});
+      expect(lookupMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8080/things',
+        expect.objectContaining({redirect: 'error'}),
+      );
+    });
+
+    it.each([
+      'http://127.0.0.1:8080',
+      'http://localhost:8080',
+      'http://[::1]:8080',
+      'http://10.0.0.1',
+      'http://169.254.169.254',
+    ])(
+      'blocks %s in connection mode by default before auth or fetch',
+      async (serverUrl) => {
+        vi.spyOn(
+          ConnectionsClient.prototype,
+          'getConnectionDetails',
+        ).mockResolvedValue({
+          name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+          serviceName: 'test-service',
+          host: '',
+          authOverrideEnabled: false,
+        });
+        const spec = connectionSpec();
+        spec.servers = [{url: serverUrl}];
+        vi.spyOn(
+          IntegrationClient.prototype,
+          'getOpenApiSpecForConnection',
+        ).mockResolvedValue(spec);
+        const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+        const exchangeSpy = vi.spyOn(
+          ServiceAccountCredentialExchanger.prototype,
+          'exchange',
+        );
+
+        const tools = await toolset({
+          connection: CONNECTION,
+          entityOperations: {Issues: ['LIST']},
+        }).getTools();
+        const result = await tools[0].runAsync({
+          args: {},
+          toolContext: toolContext(),
+        });
+
+        expect(result).toEqual({
+          error: expect.stringContaining('Tool list_issues execution failed.'),
+        });
+        expect(authSpy).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          undefined,
+          undefined,
+        );
+        expect(exchangeSpy).not.toHaveBeenCalled();
+        expect(fetchMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it('blocks DNS-resolved private hosts in connection mode by default', async () => {
+      lookupMock.mockResolvedValueOnce([{address: '10.0.0.1', family: 4}]);
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        authOverrideEnabled: false,
+      });
+      const spec = connectionSpec();
+      spec.servers = [{url: 'https://private.example.com'}];
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+      const authSpy = vi.spyOn(ToolAuthHandler, 'fromToolContext');
+      const exchangeSpy = vi.spyOn(
+        ServiceAccountCredentialExchanger.prototype,
+        'exchange',
+      );
+
+      const tools = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+      }).getTools();
+      const result = await tools[0].runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(result).toEqual({
+        error: expect.stringContaining('Tool list_issues execution failed.'),
+      });
+      expect(lookupMock).toHaveBeenCalledTimes(1);
+      expect(authSpy).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        undefined,
+        undefined,
+      );
+      expect(exchangeSpy).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('allows loopback targets in connection mode when allowPrivateNetworkAccess is true and passes redirect error', async () => {
+      vi.spyOn(
+        ConnectionsClient.prototype,
+        'getConnectionDetails',
+      ).mockResolvedValue({
+        name: `projects/${PROJECT}/locations/${LOCATION}/connections/${CONNECTION}`,
+        serviceName: 'test-service',
+        host: '',
+        authOverrideEnabled: false,
+      });
+      const spec = connectionSpec();
+      spec.servers = [{url: 'http://127.0.0.1:8080'}];
+      vi.spyOn(
+        IntegrationClient.prototype,
+        'getOpenApiSpecForConnection',
+      ).mockResolvedValue(spec);
+      fetchMock.mockResolvedValueOnce(
+        jsonResponse({connectorOutputPayload: []}),
+      );
+
+      const tools = await toolset({
+        connection: CONNECTION,
+        entityOperations: {Issues: ['LIST']},
+        allowPrivateNetworkAccess: true,
+      }).getTools();
+      const result = await tools[0].runAsync({
+        args: {},
+        toolContext: toolContext(),
+      });
+
+      expect(result).toEqual({connectorOutputPayload: []});
+      expect(lookupMock).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://127.0.0.1:8080/v2/execute',
+        expect.objectContaining({redirect: 'error'}),
+      );
     });
   });
 });

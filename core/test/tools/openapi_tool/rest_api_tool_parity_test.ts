@@ -26,8 +26,9 @@ import {
   ToolAuthHandler,
 } from '@google/adk';
 import {Type} from '@google/genai';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {OpenAPIV3} from 'openapi-types';
-import {afterEach, describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {createApiKeyScheme} from '../../../src/tools/openapi_tool/auth/auth_helpers.js';
 import {
   prepareRequestBody,
@@ -36,6 +37,22 @@ import {
 // `openApiSchemaToGeminiSchema` is internal, like `toGeminiSchema`, so the test
 // imports it the way `core/test/utils/gemini_schema_util_test.ts` does.
 import {openApiSchemaToGeminiSchema} from '../../../src/utils/gemini_schema_util.js';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 const sampleEndpoint: OperationEndpoint = {
   baseUrl: 'https://example.com',

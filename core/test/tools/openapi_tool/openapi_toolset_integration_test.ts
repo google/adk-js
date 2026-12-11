@@ -14,9 +14,26 @@ import {
   PluginManager,
 } from '@google/adk';
 import * as fs from 'fs';
+import type {LookupAddress, LookupAllOptions} from 'node:dns';
 import {OpenAPIV3} from 'openapi-types';
 import * as path from 'path';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
+
+const {lookupMock} = vi.hoisted(() => ({
+  lookupMock:
+    vi.fn<
+      (hostname: string, options: LookupAllOptions) => Promise<LookupAddress[]>
+    >(),
+}));
+
+vi.mock('node:dns/promises', () => ({
+  lookup: lookupMock,
+}));
+
+beforeEach(() => {
+  lookupMock.mockReset();
+  lookupMock.mockResolvedValue([{address: '93.184.216.34', family: 4}]);
+});
 
 describe('OpenAPIToolset Integration', () => {
   let truanonSpec: string;
