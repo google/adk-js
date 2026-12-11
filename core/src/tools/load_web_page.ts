@@ -63,16 +63,54 @@ async function validateResolvedAddresses(hostname: string): Promise<void> {
   }
 }
 
-/** Decodes the small set of HTML entities that survive tag stripping. */
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  nbsp: ' ',
+  quot: '"',
+  lt: '<',
+  gt: '>',
+  amp: '&',
+};
+
+/**
+ * Windows-1252 remapping required by the HTML standard for numeric character
+ * references in the C1 control range (0x80..0x9f).
+ */
+const HTML_C1_CODE_POINTS = [
+  0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6,
+  0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f, 0x0090, 0x2018,
+  0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161,
+  0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
+];
+
+/**
+ * Decodes numeric HTML character references and the small set of common named
+ * entities that survive tag stripping in a single pass.
+ */
 function decodeHtmlEntities(text: string): string {
-  return text
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
+  return text.replace(
+    /&#([xX][0-9a-fA-F]+|\d+);?|&(nbsp|quot|lt|gt|amp);/g,
+    (match, numeric: string | undefined, name: string | undefined) => {
+      if (numeric === undefined) {
+        return name !== undefined
+          ? (NAMED_HTML_ENTITIES[name] ?? match)
+          : match;
+      }
+      let codePoint =
+        numeric[0] === 'x' || numeric[0] === 'X'
+          ? Number.parseInt(numeric.slice(1), 16)
+          : Number.parseInt(numeric, 10);
+      if (
+        codePoint === 0 ||
+        codePoint > 0x10ffff ||
+        (codePoint >= 0xd800 && codePoint <= 0xdfff)
+      ) {
+        codePoint = 0xfffd;
+      } else if (codePoint >= 0x80 && codePoint <= 0x9f) {
+        codePoint = HTML_C1_CODE_POINTS[codePoint - 0x80] ?? codePoint;
+      }
+      return String.fromCodePoint(codePoint);
+    },
+  );
 }
 
 /**
