@@ -1111,10 +1111,17 @@ export class DatabaseSessionService extends BaseSessionService {
       paginationMeta = {page: effectivePage, limit, totalItems, totalPages};
     } else if (offset) {
       const totalItems = await em.count(StorageSession, where);
-      storageSessions = await em.find(StorageSession, where, {
-        orderBy,
-        offset,
-      });
+      // SQLite rejects OFFSET without LIMIT; totalItems keeps this branch
+      // unbounded. A zero limit would make MSSQL emit FETCH NEXT 0 ROWS ONLY,
+      // so skip the query when there is nothing to return.
+      storageSessions =
+        totalItems === 0
+          ? []
+          : await em.find(StorageSession, where, {
+              orderBy,
+              limit: totalItems,
+              offset,
+            });
       paginationMeta = {
         page: 1,
         limit: totalItems,
