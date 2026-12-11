@@ -8,6 +8,7 @@ import {
   BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
+  BuiltInCodeExecutor,
   DatabaseSessionService,
   FileContentEncoding,
   InMemoryArtifactService,
@@ -1315,6 +1316,307 @@ describe('CodeExecutionResponseProcessor', () => {
         initSpy.mockRestore();
         await orm?.close();
       }
+    });
+  });
+
+  describe('InvocationContext codeExecutor override', () => {
+    it('applies BuiltInCodeExecutor override to LlmRequest via CodeExecutionRequestProcessor without mutating agent.codeExecutor', async () => {
+      const rootAgent = new LlmAgent({
+        name: 'rootOverrideAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const builtIn = new BuiltInCodeExecutor();
+      const ctx = new InvocationContext({
+        invocationId: 'inv-builtin-override',
+        agent: rootAgent,
+        session: createSession({
+          id: 'sess-builtin-override',
+          events: [],
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        pluginManager: new PluginManager([]),
+        codeExecutor: builtIn,
+      });
+      const llmRequest = createLlmRequest({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'compute 2+2'}]}],
+      });
+
+      const events = await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+      );
+
+      expect(events).toHaveLength(0);
+      expect(llmRequest.config?.tools).toEqual([{codeExecution: {}}]);
+      expect(rootAgent.codeExecutor).toBeUndefined();
+    });
+
+    it('uses override for runPreProcessor, convertCodeExecutionParts, runPostProcessor, and stateful getOrSetExecutionId', async () => {
+      class CustomStatefulExecutor extends BaseCodeExecutor {
+        readonly executedInputs: CodeExecutionInput[] = [];
+
+        constructor() {
+          super();
+          this.stateful = true;
+          this.optimizeDataFile = true;
+          this.codeBlockDelimiters = [['<run>\n', '\n</run>']];
+          this.executionResultDelimiters = ['<out>\n', '\n</out>'];
+        }
+
+        override async executeCode(
+          params: ExecuteCodeParams,
+        ): Promise<CodeExecutionResult> {
+          this.executedInputs.push(params.codeExecutionInput);
+          return {
+            stdout: 'ok',
+            stderr: '',
+            outputFiles: [],
+          };
+        }
+      }
+
+      const overrideExecutor = new CustomStatefulExecutor();
+      const rootAgent = new LlmAgent({
+        name: 'statefulOverrideAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const session = createSession({
+        id: 'sess-stateful-override',
+        events: [],
+        appName: 'test-app',
+        userId: 'test-user',
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-stateful-override',
+        agent: rootAgent,
+        session,
+        pluginManager: new PluginManager([]),
+        codeExecutor: overrideExecutor,
+      });
+
+      const llmRequest = createLlmRequest({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {text: 'Inspect CSV.'},
+              {
+                inlineData: {
+                  mimeType: 'text/csv',
+                  data: base64Encode(CSV_TEXT),
+                },
+              },
+            ],
+          },
+          {
+            role: 'model',
+            parts: [{executableCode: {code: 'print(1)'}}],
+          },
+        ],
+      });
+
+      const preEvents = await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, llmRequest),
+      );
+      expect(preEvents.length).toBeGreaterThan(0);
+      expect(overrideExecutor.executedInputs).toHaveLength(1);
+      expect(overrideExecutor.executedInputs[0].executionId).toBe(
+        'sess-stateful-override',
+      );
+      expect(llmRequest.contents[1].parts?.[0]).toEqual({
+        text: '<run>\nprint(1)\n</run>',
+      });
+
+      const responseProcessor = new CodeExecutionResponseProcessor();
+      const llmResponse: LlmResponse = {
+        partial: false,
+        content: {
+          role: 'model',
+          parts: [{text: '<run>\nprint(2)\n</run>'}],
+        },
+      };
+      const postEvents = await collectEvents(
+        responseProcessor.runAsync(ctx, llmResponse),
+      );
+      expect(postEvents).toHaveLength(2);
+      expect(overrideExecutor.executedInputs).toHaveLength(2);
+      expect(overrideExecutor.executedInputs[1].executionId).toBe(
+        'sess-stateful-override',
+      );
+      expect(
+        postEvents[1].content?.parts?.[0].codeExecutionResult?.output,
+      ).toBe('Code execution result:\nok\n');
+      expect(llmResponse.content).toBeUndefined();
+
+      if (!postEvents[1].content) {
+        throw new Error('Expected postEvents[1].content to be defined.');
+      }
+      const nextTurnRequest = createLlmRequest({
+        contents: [postEvents[1].content],
+      });
+      await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(ctx, nextTurnRequest),
+      );
+      expect(nextTurnRequest.contents[0].parts?.[0]).toEqual({
+        text: '<out>\nCode execution result:\nok\n\n</out>',
+      });
+      expect(rootAgent.codeExecutor).toBeUndefined();
+    });
+
+    it('isolates the override to the owning agent across spreads, in-place agent reassignment, sub-agent hops, root restoration, and clone clearing', async () => {
+      const subAgent = new LlmAgent({
+        name: 'subOverrideAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const grandchildAgent = new LlmAgent({
+        name: 'grandchildOverrideAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const rootAgent = new LlmAgent({
+        name: 'ownerRootAgent',
+        model: 'gemini-2.5-flash',
+        subAgents: [subAgent],
+      });
+      const overrideExecutor = new BuiltInCodeExecutor();
+      const rootCtx = new InvocationContext({
+        invocationId: 'inv-scope-test',
+        agent: rootAgent,
+        session: createSession({
+          id: 'sess-scope-test',
+          events: [],
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        pluginManager: new PluginManager([]),
+        codeExecutor: overrideExecutor,
+      });
+
+      // Sub-agent context derived via spread drops the override.
+      const subCtx = new InvocationContext({...rootCtx, agent: subAgent});
+      expect(subCtx.codeExecutor).toBeUndefined();
+      const subRequest = createLlmRequest({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'sub'}]}],
+      });
+      await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(subCtx, subRequest),
+      );
+      expect(subRequest.config?.tools).toBeUndefined();
+
+      // Deeper sub-agent hop keeps it suppressed, while returning to root restores it.
+      const grandchildCtx = new InvocationContext({
+        ...subCtx,
+        agent: grandchildAgent,
+      });
+      expect(grandchildCtx.codeExecutor).toBeUndefined();
+      const returnedRootCtx = new InvocationContext({
+        ...grandchildCtx,
+        agent: rootAgent,
+      });
+      expect(returnedRootCtx.codeExecutor).toBe(overrideExecutor);
+
+      // In-place `.agent` reassignment to subAgent also suppresses resolution.
+      const reassignedRequest = createLlmRequest({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'reassigned'}]}],
+      });
+      const mutatedCtx = rootCtx.clone();
+      mutatedCtx.agent = subAgent;
+      await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(
+          mutatedCtx,
+          reassignedRequest,
+        ),
+      );
+      expect(reassignedRequest.config?.tools).toBeUndefined();
+
+      // Explicit `clone({codeExecutor: undefined})` clears the override permanently.
+      const clearedCtx = rootCtx.clone({codeExecutor: undefined});
+      expect(clearedCtx.codeExecutor).toBeUndefined();
+      const clearedSubCtx = new InvocationContext({
+        ...clearedCtx,
+        agent: subAgent,
+      });
+      const clearedReturnCtx = new InvocationContext({
+        ...clearedSubCtx,
+        agent: rootAgent,
+      });
+      expect(clearedReturnCtx.codeExecutor).toBeUndefined();
+    });
+
+    it('treats explicit clone codeExecutor overrides consistently on both active and suppressed contexts', async () => {
+      const subAgent = new LlmAgent({
+        name: 'subCloneOverrideAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const grandchildAgent = new LlmAgent({
+        name: 'grandchildCloneOverrideAgent',
+        model: 'gemini-2.5-flash',
+      });
+      const rootAgent = new LlmAgent({
+        name: 'rootCloneOverrideAgent',
+        model: 'gemini-2.5-flash',
+        subAgents: [subAgent],
+      });
+      const overrideExecutor = new BuiltInCodeExecutor();
+      const rootCtx = new InvocationContext({
+        invocationId: 'inv-clone-override',
+        agent: rootAgent,
+        session: createSession({
+          id: 'sess-clone-override',
+          events: [],
+          appName: 'test-app',
+          userId: 'test-user',
+        }),
+        pluginManager: new PluginManager([]),
+        codeExecutor: overrideExecutor,
+      });
+
+      const subCtx = rootCtx.clone({agent: subAgent});
+      expect(subCtx.codeExecutor).toBeUndefined();
+
+      // Clearing from a suppressed sub-agent context stays cleared on return to root.
+      const clearedFromSub = subCtx.clone({codeExecutor: undefined});
+      expect(clearedFromSub.codeExecutor).toBeUndefined();
+      expect(
+        clearedFromSub.clone({agent: rootAgent}).codeExecutor,
+      ).toBeUndefined();
+
+      const clearedOnReturn = subCtx.clone({
+        agent: rootAgent,
+        codeExecutor: undefined,
+      });
+      expect(clearedOnReturn.codeExecutor).toBeUndefined();
+
+      // Rebinding the same executor to subAgent via clone makes subAgent the new owner.
+      const explicitSubOverride = rootCtx.clone({
+        agent: subAgent,
+        codeExecutor: overrideExecutor,
+      });
+      expect(explicitSubOverride.codeExecutor).toBe(overrideExecutor);
+      const subRequest = createLlmRequest({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'sub override'}]}],
+      });
+      await collectEvents(
+        CODE_EXECUTION_REQUEST_PROCESSOR.runAsync(
+          explicitSubOverride,
+          subRequest,
+        ),
+      );
+      expect(subRequest.config?.tools).toEqual([{codeExecution: {}}]);
+      expect(
+        explicitSubOverride.clone({agent: grandchildAgent}).codeExecutor,
+      ).toBeUndefined();
+      expect(
+        explicitSubOverride.clone({agent: rootAgent}).codeExecutor,
+      ).toBeUndefined();
+      expect(
+        explicitSubOverride
+          .clone({agent: grandchildAgent})
+          .clone({agent: subAgent}).codeExecutor,
+      ).toBe(overrideExecutor);
     });
   });
 });

@@ -5,6 +5,7 @@
  */
 
 import {createEvent, Event} from '../events/event.js';
+import {sha256Hex} from '../utils/hash_utils.js';
 import {BaseAgent, BaseAgentConfig} from './base_agent.js';
 import {InvocationContext} from './invocation_context.js';
 
@@ -67,7 +68,9 @@ export interface LangGraphSystemMessage extends LangGraphMessageLike {
 export interface LangGraphRunnableConfig {
   readonly configurable: {
     /**
-     * Thread identifier expected in `snake_case` by LangGraph.js checkpointers.
+     * Deterministic checkpointer thread identifier in `snake_case`, derived
+     * via SHA-256 from `(appName, userId, session.id)` as expected by
+     * LangGraph.js checkpointers.
      */
     readonly thread_id: string;
   };
@@ -195,8 +198,29 @@ export function isLangGraphAgent(obj: unknown): obj is LangGraphAgent {
   );
 }
 
+function getScopedThreadId({
+  appName,
+  userId,
+  sessionId,
+}: {
+  appName: string;
+  userId: string;
+  sessionId: string;
+}): string {
+  const key = [appName, userId, sessionId]
+    .map((component) => `${[...component].length}:${component}`)
+    .join('|');
+  return sha256Hex(key);
+}
+
 /**
  * An agent that wraps a compiled LangGraph graph for single-turn and multi-turn execution.
+ *
+ * The checkpointer `thread_id` is deterministically derived via SHA-256 from
+ * `(appName, userId, session.id)` because session IDs are only unique within
+ * an `(appName, userId)` pair. Persistent checkpointer threads keyed by raw
+ * `session.id` from earlier releases are not reused and start from empty graph
+ * state on the next turn.
  */
 export class LangGraphAgent extends BaseAgent<LangGraphAgentConfig> {
   readonly [LANGGRAPH_AGENT_SIGNATURE_SYMBOL] = true;
@@ -222,7 +246,13 @@ export class LangGraphAgent extends BaseAgent<LangGraphAgentConfig> {
   ): AsyncGenerator<Event, void, void> {
     const config: LangGraphRunnableConfig = {
       // LangGraph.js checkpointers read `configurable.thread_id`.
-      configurable: {thread_id: ctx.session.id},
+      configurable: {
+        thread_id: getScopedThreadId({
+          appName: ctx.appName ?? ctx.session.appName ?? '',
+          userId: ctx.userId ?? ctx.session.userId ?? '',
+          sessionId: ctx.session.id ?? '',
+        }),
+      },
     };
 
     let currentGraphState: LangGraphStateSnapshot | undefined;

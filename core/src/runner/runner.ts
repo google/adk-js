@@ -56,10 +56,12 @@ import {
 } from '../artifacts/session_artifact_service.js';
 
 import {BaseCredentialService} from '../auth/credential_service/base_credential_service.js';
+import type {BaseCodeExecutor} from '../code_executors/base_code_executor.js';
 import {
   BuiltInCodeExecutor,
   isBuiltInCodeExecutor,
 } from '../code_executors/built_in_code_executor.js';
+import {InputValidationError} from '../errors/input_validation_error.js';
 import {SessionNotFoundError} from '../errors/session_not_found_error.js';
 import {buildAbortEvents, isAbortEvent} from '../events/abort_events.js';
 import {
@@ -93,6 +95,7 @@ import {
   isInvocationCancellation,
   toError,
 } from '../utils/error_utils.js';
+import {assertAllowedInboundUserParts} from '../utils/file_uri_policy.js';
 import {logger} from '../utils/logger.js';
 import {isGemini2OrAbove} from '../utils/model_name.js';
 import {stringifyWithRedactedInlineData} from '../utils/redact_inline_data.js';
@@ -417,10 +420,15 @@ export class Runner implements AsyncDisposable {
     const {userId, sessionId, stateDelta} = params;
     const runConfig = createRunConfig(params.runConfig);
     let newMessage = params.newMessage;
-    if (newMessage && newMessage.role !== 'user') {
+    validateInboundUserMessage(newMessage);
+    if (
+      typeof newMessage === 'object' &&
+      newMessage !== null &&
+      !Array.isArray(newMessage) &&
+      newMessage.role !== 'user'
+    ) {
       newMessage = {...newMessage, role: 'user'};
     }
-    rejectReservedFunctionCalls(newMessage);
 
     // =========================================================================
     // Setup the session and invocation context
@@ -603,6 +611,7 @@ export class Runner implements AsyncDisposable {
   }): InvocationContext {
     const {session, userId, sessionId, runConfig, userContent, abortSignal} =
       params;
+    let codeExecutor: BaseCodeExecutor | undefined;
     if (runConfig.supportCfc && isLlmAgent(this.agent)) {
       const configured = this.agent.configuredModel;
       const modelName =
@@ -616,7 +625,7 @@ export class Runner implements AsyncDisposable {
       }
 
       if (!isBuiltInCodeExecutor(this.agent.codeExecutor)) {
-        this.agent.codeExecutor = new BuiltInCodeExecutor();
+        codeExecutor = new BuiltInCodeExecutor();
       }
     }
 
@@ -639,6 +648,7 @@ export class Runner implements AsyncDisposable {
       session,
       userContent,
       runConfig,
+      codeExecutor,
       a2aMetadata: runConfig.a2aMetadata,
       pluginManager: this.pluginManager,
       abortSignal,
@@ -658,10 +668,10 @@ export class Runner implements AsyncDisposable {
     const {invocationContext, runConfig, stateDelta, customMetadata} = params;
     let message = params.newMessage;
 
+    validateInboundUserMessage(message);
     if (!message.parts?.length) {
       throw new Error('No parts in the newMessage.');
     }
-    rejectReservedFunctionCalls(message);
 
     // Directly saves the artifacts (if applicable) in the user message and
     // replaces the artifact data with a file name placeholder.
@@ -2272,6 +2282,135 @@ function restoreBranchFromHistory({
   }
 }
 
+function isCrossRealmObjectPrototype(proto: object): boolean {
+  if (Object.getPrototypeOf(proto) !== null) {
+    return false;
+  }
+  if (
+    !Object.hasOwn(proto, 'constructor') ||
+    !Object.hasOwn(proto, 'hasOwnProperty')
+  ) {
+    return false;
+  }
+  const ctor: unknown = Reflect.get(proto, 'constructor');
+  if (typeof ctor !== 'function' || Reflect.get(ctor, 'prototype') !== proto) {
+    return false;
+  }
+  return (
+    Object.getOwnPropertySymbols(proto).length === 0 &&
+    Object.getOwnPropertyNames(proto).every((key) =>
+      Object.hasOwn(Object.prototype, key),
+    )
+  );
+}
+
+function isSameRealmPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isCrossRealmPlainObject(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (
+    proto === Object.prototype ||
+    proto === null ||
+    typeof proto !== 'object'
+  ) {
+    return false;
+  }
+  return isCrossRealmObjectPrototype(proto);
+}
+
+function copyOwnPropsToNullProto(source: object): Record<string, unknown> {
+  const copy: Record<string, unknown> = Object.create(null);
+  for (const key of Object.getOwnPropertyNames(source)) {
+    copy[key] = Reflect.get(source, key);
+  }
+  return copy;
+}
+
+function toSameRealmPlainRecord(value: unknown): unknown {
+  return isCrossRealmPlainObject(value)
+    ? copyOwnPropsToNullProto(value)
+    : value;
+}
+
+function normalizeContentForPartValidation(content: unknown): unknown {
+  if (
+    typeof content !== 'object' ||
+    content === null ||
+    Array.isArray(content)
+  ) {
+    return content;
+  }
+  const contentIsCrossRealm = isCrossRealmPlainObject(content);
+  if (!contentIsCrossRealm && !isSameRealmPlainObject(content)) {
+    return content;
+  }
+  const rawParts: unknown = Object.hasOwn(content, 'parts')
+    ? Reflect.get(content, 'parts')
+    : undefined;
+  let hasCrossRealmPart = false;
+  if (Array.isArray(rawParts)) {
+    for (let i = 0; i < rawParts.length; i++) {
+      if (i in rawParts && isCrossRealmPlainObject(rawParts[i])) {
+        hasCrossRealmPart = true;
+        break;
+      }
+    }
+  }
+  if (!contentIsCrossRealm && !hasCrossRealmPart) {
+    return content;
+  }
+  const normalized = copyOwnPropsToNullProto(content);
+  if (Array.isArray(rawParts) && hasCrossRealmPart) {
+    const normalizedParts: unknown[] = new Array(rawParts.length);
+    for (let i = 0; i < rawParts.length; i++) {
+      if (i in rawParts) {
+        normalizedParts[i] = toSameRealmPlainRecord(rawParts[i]);
+      }
+    }
+    normalized['parts'] = normalizedParts;
+  }
+  return normalized;
+}
+
+function hasAllObjectParts(content: unknown): content is Content {
+  if (
+    typeof content !== 'object' ||
+    content === null ||
+    Array.isArray(content)
+  ) {
+    return false;
+  }
+  const parts: unknown = Object.hasOwn(content, 'parts')
+    ? Reflect.get(content, 'parts')
+    : undefined;
+  if (!Array.isArray(parts)) {
+    return false;
+  }
+  for (let i = 0; i < parts.length; i++) {
+    if (!(i in parts)) {
+      return false;
+    }
+    const part: unknown = parts[i];
+    if (typeof part !== 'object' || part === null) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function validateInboundUserMessage(newMessage: Content | undefined): void {
+  if (hasAllObjectParts(newMessage)) {
+    rejectReservedFunctionCalls(newMessage);
+  }
+  assertAllowedInboundUserParts(normalizeContentForPartValidation(newMessage));
+}
+
 /**
  * Refuses a client message that carries one of the framework's own
  * control-plane function calls.
@@ -2285,12 +2424,12 @@ function restoreBranchFromHistory({
  * later checks to sort out.
  *
  * @param newMessage The message about to be appended to the session.
- * @throws {Error} If the message contains a reserved function call.
+ * @throws {InputValidationError} If the message contains a reserved function call.
  */
 function rejectReservedFunctionCalls(newMessage: Content | undefined): void {
   const reserved = reservedFunctionCallName(newMessage);
   if (reserved) {
-    throw new Error(
+    throw new InputValidationError(
       `A client message may not contain a '${reserved}' function call: it is ` +
         'raised by the framework, and can only be answered with a function ' +
         'response.',
