@@ -8,6 +8,7 @@ import {
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
+  allowFileUriPrefixes,
   App,
   type AuthenticatedCaller,
   type AuthRequestLike,
@@ -22,6 +23,7 @@ import {
   createEmptyState,
   createEvent,
   createEventActions,
+  denyAllFileUris,
   EVAL_SESSION_ID_PREFIX,
   EvalCase,
   EvalCaseResult,
@@ -29,6 +31,8 @@ import {
   EvalSetResultsManager,
   EvalSetsManager,
   Event,
+  type FileUriPolicy,
+  type FileUriPolicyContext,
   getFunctionCalls,
   getFunctionResponses,
   getRegisteredEvalMetrics,
@@ -42,6 +46,7 @@ import {
   type ListEvalResultsResponse,
   type ListEvalSetsResponse,
   type ListMetricsInfoResponse,
+  type LiveRequest,
   LiveRequestQueue,
   loadDotenvForAgent,
   LocalEvalSetResultsManager,
@@ -71,6 +76,10 @@ import {
 } from '@google/adk';
 import {
   Aclosing,
+  assertAllowedContentFileUris,
+  assertAllowedInboundUserParts,
+  collectContentFileUris,
+  type CollectedFileUri,
   isCallerAllowedStateKey,
   isStrictlyInside,
   publicState,
@@ -176,6 +185,13 @@ export const AUTH_TOKEN_ENV_VAR = 'ADK_AUTH_TOKEN';
  * command line.
  */
 export const A2A_AUTH_TOKEN_ENV_VAR = 'ADK_A2A_AUTH_TOKEN';
+
+/**
+ * Environment variable holding a comma-separated list of allowed
+ * `fileData.fileUri` prefixes when `ServerOptions.fileUriPolicy` is omitted.
+ */
+export const ALLOWED_FILE_URI_PREFIXES_ENV_VAR =
+  'ADK_ALLOWED_FILE_URI_PREFIXES';
 
 /**
  * HTTP request body for `POST /apps/:appName/users/:userId/sessions` in
@@ -308,6 +324,18 @@ export interface ServerOptions {
    * `serveDebugUI` is `true`.
    */
   logoImageUrl?: string;
+  /**
+   * Policy deciding whether caller-supplied `fileData.fileUri` references
+   * (including nested `functionResponse.parts`) are permitted across HTTP,
+   * Reasoning Engine, WebSocket `/run_live`, session initialization, eval-case
+   * update, and A2A routes.
+   *
+   * Defaults to {@link denyAllFileUris} (fail-closed) when omitted and
+   * {@link ALLOWED_FILE_URI_PREFIXES_ENV_VAR} is unset or blank. Opt in via
+   * `fileUriPolicy`, CLI `--allowed_file_uri_prefixes`, or
+   * {@link ALLOWED_FILE_URI_PREFIXES_ENV_VAR}.
+   */
+  fileUriPolicy?: FileUriPolicy;
 }
 
 function resolveDirectoryBase(dir?: string): string {
@@ -407,6 +435,7 @@ export class AdkApiServer {
   private memoryExporter: InMemoryExporter;
   private readonly logger: Logger;
   private readonly a2a: boolean;
+  private readonly fileUriPolicy: FileUriPolicy;
   private readonly extraPlugins: Array<string | BasePlugin>;
   private readonly logoText?: string;
   private readonly logoImageUrl?: string;
@@ -539,6 +568,28 @@ export class AdkApiServer {
       }
     }
 
+    if (options.fileUriPolicy !== undefined) {
+      if (typeof options.fileUriPolicy !== 'function') {
+        throw new TypeError('AdkApiServer: fileUriPolicy must be a function.');
+      }
+      this.fileUriPolicy = options.fileUriPolicy;
+    } else {
+      const envAllowedPrefixes = process.env[ALLOWED_FILE_URI_PREFIXES_ENV_VAR];
+      if (
+        envAllowedPrefixes !== undefined &&
+        envAllowedPrefixes.trim() !== ''
+      ) {
+        this.fileUriPolicy = allowFileUriPrefixes(
+          parseAllowedFileUriPrefixes(
+            envAllowedPrefixes,
+            ALLOWED_FILE_URI_PREFIXES_ENV_VAR,
+          ),
+        );
+      } else {
+        this.fileUriPolicy = denyAllFileUris;
+      }
+    }
+
     if (!isLoopbackAddress(this.host) && this.authenticator === undefined) {
       this.logger.warn(
         `SECURITY WARNING: ADK server is binding to a non-loopback address (${this.host}) ` +
@@ -649,10 +700,74 @@ export class AdkApiServer {
     };
   }
 
-  private parseAndAuthorizeRunRequest(
+  private async validateInboundUserMessage(
+    rawMessage: unknown,
+    context: Omit<FileUriPolicyContext, 'mimeType'>,
+  ): Promise<Content | undefined> {
+    if (rawMessage === undefined || rawMessage === null) {
+      return undefined;
+    }
+    if (!isPlainRecord(rawMessage)) {
+      throw new InputValidationError('newMessage must be a plain object.');
+    }
+    const rawRole = Object.hasOwn(rawMessage, 'role')
+      ? rawMessage['role']
+      : undefined;
+    if (rawRole !== undefined && rawRole !== 'user') {
+      throw new InputValidationError("Caller message role must be 'user'.");
+    }
+    // Validated above as a plain object at the HTTP wire boundary.
+    const normalized = (
+      rawRole === undefined ? {...rawMessage, role: 'user'} : rawMessage
+    ) as Content;
+    assertAllowedInboundUserParts(normalized);
+    await assertAllowedContentFileUris(normalized, this.fileUriPolicy, context);
+    return normalized;
+  }
+
+  private async assertAllowedSessionInitFileUris(
+    events: readonly Event[],
+    context: Omit<FileUriPolicyContext, 'mimeType'> & {
+      readonly appName: string;
+      readonly userId: string;
+    },
+  ): Promise<void> {
+    for (const event of events) {
+      if (event.content === undefined) {
+        continue;
+      }
+      // Validate fileData and functionResponse.parts shapes before stripping
+      // exempted live-artifact references below.
+      collectContentFileUris(event.content);
+      if (!event.content.parts?.length) {
+        continue;
+      }
+      const partsToValidate = event.content.parts.map((part) => {
+        const fileUri = part.fileData?.fileUri;
+        if (
+          typeof fileUri === 'string' &&
+          isSessionInitArtifactUri(fileUri, {
+            appName: context.appName,
+            userId: context.userId,
+          })
+        ) {
+          const {fileData: _exemptLiveArtifact, ...rest} = part;
+          return rest;
+        }
+        return part;
+      });
+      await assertAllowedContentFileUris(
+        {parts: partsToValidate},
+        this.fileUriPolicy,
+        context,
+      );
+    }
+  }
+
+  private async parseAndAuthorizeRunRequest(
     req: Request,
     res: Response,
-  ): ParsedRunAgentRequest | undefined {
+  ): Promise<ParsedRunAgentRequest | undefined> {
     try {
       const parsed = parseRunAgentRequest(req.body);
       if (!this.authorizeTargetUser(req, res, parsed.userId)) {
@@ -665,7 +780,16 @@ export class AdkApiServer {
           this.getCallerStateOptions(req),
         );
       }
-      return parsed;
+      const newMessage = await this.validateInboundUserMessage(
+        parsed.newMessage,
+        {
+          source: 'http',
+          appName: parsed.appName,
+          userId: parsed.userId,
+          sessionId: parsed.sessionId,
+        },
+      );
+      return newMessage !== undefined ? {...parsed, newMessage} : parsed;
     } catch (e: unknown) {
       if (e instanceof InputValidationError) {
         res.status(400).json({error: e.message});
@@ -716,6 +840,7 @@ export class AdkApiServer {
           app: this.app,
           authentication,
           allowUnauthenticated: authentication === undefined,
+          fileUriPolicy: this.fileUriPolicy,
         });
       } catch (e: unknown) {
         if (!hadCachedRunner && createdRunner) {
@@ -1396,6 +1521,12 @@ export class AdkApiServer {
             req.body,
             this.getCallerStateOptions(req),
           ) satisfies ApiCreateSessionRequest;
+          await this.assertAllowedSessionInitFileUris(events, {
+            source: 'session_init',
+            appName,
+            userId,
+            sessionId,
+          });
 
           const existingSession = await this.sessionService.getSession({
             appName,
@@ -1451,6 +1582,14 @@ export class AdkApiServer {
 
           if (sessionId !== undefined) {
             validateRequestPathSegment(sessionId, 'sessionId');
+          }
+          await this.assertAllowedSessionInitFileUris(events, {
+            source: 'session_init',
+            appName,
+            userId,
+            ...(sessionId !== undefined ? {sessionId} : {}),
+          });
+          if (sessionId !== undefined) {
             const existingSession = await this.sessionService.getSession({
               appName,
               userId,
@@ -2093,6 +2232,16 @@ export class AdkApiServer {
                 this.getCallerStateOptions(req),
               );
             }
+            for (const invocation of updatedEvalCase.conversation) {
+              await assertAllowedContentFileUris(
+                invocation.userContent,
+                this.fileUriPolicy,
+                {
+                  source: 'eval',
+                  appName,
+                },
+              );
+            }
             await this.evalSetsManager.updateEvalCase(
               appName,
               evalSetId,
@@ -2292,7 +2441,7 @@ export class AdkApiServer {
 
     // -------------------------- Run related endpoints ------------------------
     app.post('/run', async (req: Request, res: Response) => {
-      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      const parsed = await this.parseAndAuthorizeRunRequest(req, res);
       if (!parsed) {
         return;
       }
@@ -2464,79 +2613,6 @@ export class AdkApiServer {
       return undefined;
     };
 
-    /** Converts snake_case keys to camelCase, leaving `a2aMetadata` as is. */
-    const snakeToCamelKeys = (value: unknown): unknown => {
-      if (Array.isArray(value)) {
-        return value.map(snakeToCamelKeys);
-      }
-      if (!isJsonRecord(value)) {
-        return value;
-      }
-      return Object.fromEntries(
-        Object.entries(value).map(([key, nested]) => {
-          const camelKey = key.replace(/_([a-z])/g, (_match, letter: string) =>
-            letter.toUpperCase(),
-          );
-          return [
-            camelKey,
-            camelKey === 'a2aMetadata' ? nested : snakeToCamelKeys(nested),
-          ];
-        }),
-      );
-    };
-
-    /**
-     * `RunConfig` fields that only the operator or the transport may set. An
-     * HTTP caller must not turn off a tool-confirmation safeguard, claim a
-     * remote origin for its message, or change telemetry capture.
-     */
-    const operatorOnlyRunConfigKeys: readonly string[] = [
-      'allowRemoteToolConfirmation',
-      'plainTextToolConfirmation',
-      'remoteDelivered',
-      'telemetry',
-    ];
-
-    /**
-     * Converts a caller-supplied run config to camelCase and removes the
-     * fields an HTTP caller may not set. It also removes a `maxLlmCalls` that
-     * is not a positive number, because that value removes the call limit.
-     */
-    const toCallerRunConfig = (
-      raw: Record<string, unknown>,
-    ): Record<string, unknown> => {
-      const converted = snakeToCamelKeys(raw) as Record<string, unknown>;
-      const filtered = Object.fromEntries(
-        Object.entries(converted).filter(
-          ([key]) => !operatorOnlyRunConfigKeys.includes(key),
-        ),
-      );
-      const maxLlmCalls = filtered['maxLlmCalls'];
-      if (
-        maxLlmCalls !== undefined &&
-        !(typeof maxLlmCalls === 'number' && maxLlmCalls > 0)
-      ) {
-        delete filtered['maxLlmCalls'];
-      }
-      return filtered;
-    };
-
-    /** Turns a string message into user `Content`, and defaults the role. */
-    const toReasoningEngineContent = (raw: unknown): Content | undefined => {
-      if (typeof raw === 'string') {
-        return {role: 'user', parts: [{text: raw}]};
-      }
-      if (!isJsonRecord(raw)) {
-        return undefined;
-      }
-      // The request body is untrusted JSON; the runner reads only the
-      // `Content` fields it knows.
-      const content = raw as Content;
-      return content.parts && !content.role
-        ? {...content, role: 'user'}
-        : content;
-    };
-
     const reasoningEngineQueryMethods: ReadonlyArray<string | undefined> = [
       undefined,
       'query',
@@ -2553,7 +2629,7 @@ export class AdkApiServer {
           appName: string;
           userId: string;
           sessionId?: string;
-          newMessage?: Content;
+          rawNewMessage?: unknown;
           stateDelta?: Record<string, unknown>;
           customMetadata?: Record<string, unknown>;
           runConfig?: RunConfig;
@@ -2648,16 +2724,17 @@ export class AdkApiServer {
         appName,
         userId,
         sessionId,
-        newMessage: toReasoningEngineContent(
-          pickField(sources, ['newMessage', 'new_message', 'message']),
-        ),
+        rawNewMessage: pickField(sources, [
+          'newMessage',
+          'new_message',
+          'message',
+        ]),
         stateDelta: isJsonRecord(stateDelta) ? stateDelta : undefined,
         customMetadata: isJsonRecord(customMetadata)
           ? customMetadata
           : undefined,
-        // The runner reads only the `RunConfig` fields it knows.
-        runConfig: isJsonRecord(rawRunConfig)
-          ? (toCallerRunConfig(rawRunConfig) as RunConfig)
+        runConfig: isPlainRecord(rawRunConfig)
+          ? toCallerRunConfig(rawRunConfig)
           : undefined,
         state: isJsonRecord(state) ? state : undefined,
       };
@@ -2750,6 +2827,15 @@ export class AdkApiServer {
         }
 
         const effectiveSessionId = sessionId ?? 'default-session';
+        const newMessage = await this.validateInboundUserMessage(
+          toReasoningEngineContent(request.rawNewMessage),
+          {
+            source: 'reasoning_engine',
+            appName,
+            userId,
+            sessionId: effectiveSessionId,
+          },
+        );
         await this.sessionService.getOrCreateSession({
           appName,
           userId,
@@ -2768,7 +2854,7 @@ export class AdkApiServer {
             sessionId: effectiveSessionId,
             // `Runner.runAsync` accepts a run with no new message, which this
             // route has always allowed.
-            newMessage: request.newMessage,
+            newMessage,
             stateDelta: request.stateDelta,
             customMetadata: request.customMetadata,
             runConfig: request.runConfig,
@@ -2816,10 +2902,20 @@ export class AdkApiServer {
             return;
           }
 
+          const effectiveSessionId = sessionId ?? 'default-session';
+          const newMessage = await this.validateInboundUserMessage(
+            toReasoningEngineContent(request.rawNewMessage),
+            {
+              source: 'reasoning_engine',
+              appName,
+              userId,
+              sessionId: effectiveSessionId,
+            },
+          );
           const session = await this.sessionService.getOrCreateSession({
             appName,
             userId,
-            sessionId: sessionId ?? 'default-session',
+            sessionId: effectiveSessionId,
             state: {},
           });
           const abortController = new AbortController();
@@ -2847,7 +2943,7 @@ export class AdkApiServer {
               userId,
               sessionId: session.id,
               // `Runner.runAsync` accepts a run with no new message.
-              newMessage: request.newMessage,
+              newMessage,
               stateDelta: request.stateDelta,
               customMetadata: request.customMetadata,
               runConfig: request.runConfig,
@@ -2880,7 +2976,7 @@ export class AdkApiServer {
     );
 
     app.post('/run_sse', async (req: Request, res: Response) => {
-      const parsed = this.parseAndAuthorizeRunRequest(req, res);
+      const parsed = await this.parseAndAuthorizeRunRequest(req, res);
       if (!parsed) {
         return;
       }
@@ -3282,30 +3378,41 @@ export class AdkApiServer {
     let closeHandshakeStarted = false;
     let protocolClosed = false;
     let pendingProtocolClose: Promise<void> | null = null;
+    let queuePaused = false;
+    let validationPaused = false;
+    let socketPausedForBackpressure = false;
+
+    const syncInboundPause = (): void => {
+      if (
+        !activeWs ||
+        protocolClosed ||
+        closeHandshakeStarted ||
+        activeWs.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      const shouldPause = queuePaused || validationPaused;
+      if (shouldPause && !socketPausedForBackpressure) {
+        socketPausedForBackpressure = true;
+        activeWs.pause();
+      } else if (!shouldPause && socketPausedForBackpressure) {
+        socketPausedForBackpressure = false;
+        activeWs.resume();
+      }
+    };
+
     const liveRequestQueue = new LiveRequestQueue({
       maxSize: MAX_WS_INBOUND_QUEUE_MESSAGES,
       maxBytes: MAX_WS_INBOUND_QUEUE_BYTES,
       highWaterMark: WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
       highWaterBytes: WS_INBOUND_QUEUE_HIGH_WATER_BYTES,
       onPause: () => {
-        if (
-          activeWs &&
-          !protocolClosed &&
-          !closeHandshakeStarted &&
-          activeWs.readyState === WebSocket.OPEN
-        ) {
-          activeWs.pause();
-        }
+        queuePaused = true;
+        syncInboundPause();
       },
       onResume: () => {
-        if (
-          activeWs &&
-          !protocolClosed &&
-          !closeHandshakeStarted &&
-          activeWs.readyState === WebSocket.OPEN
-        ) {
-          activeWs.resume();
-        }
+        queuePaused = false;
+        syncInboundPause();
       },
     });
 
@@ -3315,6 +3422,10 @@ export class AdkApiServer {
       liveRequestQueue.clearAndClose();
       abortController.abort();
     };
+
+    let pendingValidationMessages = 0;
+    let pendingValidationBytes = 0;
+    let validationTail: Promise<void> = Promise.resolve();
 
     const terminateForOutboundLimit = (
       targetWs: DeferredCloseWebSocket,
@@ -3335,6 +3446,22 @@ export class AdkApiServer {
         }
       })();
       return pendingProtocolClose;
+    };
+
+    const enqueueLiveRequest = (
+      targetWs: DeferredCloseWebSocket,
+      request: LiveRequest,
+      byteLength: number,
+    ): void => {
+      if (!liveRequestQueue.trySend(request, byteLength)) {
+        if (!liveRequestQueue.closed) {
+          this.logger.warn(
+            'Closing run_live WebSocket: inbound message queue limit exceeded.',
+          );
+          abortSession(targetWs);
+          void flushAndClose(1009, 'Inbound message queue limit exceeded');
+        }
+      }
     };
 
     const flushAndReleaseDeferredClose = (): Promise<void> => {
@@ -3430,15 +3557,162 @@ export class AdkApiServer {
             );
             return;
           }
-          if (!liveRequestQueue.trySend(parsed, payload.byteLength)) {
-            if (!liveRequestQueue.closed) {
+
+          const rawContent: unknown = Object.hasOwn(parsed, 'content')
+            ? parsed.content
+            : undefined;
+          let collectedUris: CollectedFileUri[] = [];
+          let validatedContent: Record<string, unknown> | undefined;
+          if (rawContent !== undefined && rawContent !== null) {
+            if (!isPlainRecord(rawContent)) {
               this.logger.warn(
-                'Closing run_live WebSocket: inbound message queue limit exceeded.',
+                'Closing run_live WebSocket: LiveRequest.content must be a plain object.',
               );
               abortSession(upgradedWs);
-              void flushAndClose(1009, 'Inbound message queue limit exceeded');
+              void flushAndClose(1008, 'Invalid live request content');
+              return;
             }
+            const rawRole = Object.hasOwn(rawContent, 'role')
+              ? rawContent['role']
+              : undefined;
+            if (rawRole !== undefined && rawRole !== 'user') {
+              this.logger.warn(
+                "Closing run_live WebSocket: LiveRequest.content.role must be 'user'.",
+              );
+              abortSession(upgradedWs);
+              void flushAndClose(
+                1008,
+                "LiveRequest.content.role must be 'user'",
+              );
+              return;
+            }
+            try {
+              assertAllowedInboundUserParts(rawContent, {
+                allowFunctionResponse: false,
+              });
+              collectedUris = collectContentFileUris(rawContent);
+            } catch (e: unknown) {
+              const reason =
+                e instanceof InputValidationError
+                  ? e.message
+                  : 'Invalid live request content';
+              this.logger.warn(`Closing run_live WebSocket: ${reason}`);
+              abortSession(upgradedWs);
+              void flushAndClose(1008, reason);
+              return;
+            }
+            if (
+              collectedUris.length > 0 &&
+              this.fileUriPolicy === denyAllFileUris
+            ) {
+              this.logger.warn(
+                'Closing run_live WebSocket: fileData.fileUri is not allowed.',
+              );
+              abortSession(upgradedWs);
+              void flushAndClose(1008, 'fileData.fileUri is not allowed');
+              return;
+            }
+            validatedContent = rawContent;
           }
+
+          const frameBytes = payload.byteLength;
+          if (collectedUris.length === 0 && pendingValidationMessages === 0) {
+            enqueueLiveRequest(upgradedWs, parsed, frameBytes);
+            return;
+          }
+
+          if (
+            pendingValidationMessages + 1 > MAX_WS_INBOUND_QUEUE_MESSAGES ||
+            pendingValidationBytes + frameBytes > MAX_WS_INBOUND_QUEUE_BYTES
+          ) {
+            this.logger.warn(
+              'Closing run_live WebSocket: inbound message queue limit exceeded.',
+            );
+            abortSession(upgradedWs);
+            void flushAndClose(1009, 'Inbound message queue limit exceeded');
+            return;
+          }
+
+          pendingValidationMessages++;
+          pendingValidationBytes += frameBytes;
+          if (
+            !validationPaused &&
+            (pendingValidationMessages >=
+              WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES ||
+              pendingValidationBytes >= WS_INBOUND_QUEUE_HIGH_WATER_BYTES)
+          ) {
+            validationPaused = true;
+            syncInboundPause();
+          }
+          const frameContent =
+            collectedUris.length > 0 ? validatedContent : undefined;
+          const previousValidation = validationTail;
+          validationTail = (async () => {
+            try {
+              await previousValidation.catch(() => {});
+              if (
+                protocolClosed ||
+                closeHandshakeStarted ||
+                upgradedWs.readyState !== WebSocket.OPEN
+              ) {
+                return;
+              }
+              if (frameContent !== undefined) {
+                try {
+                  await assertAllowedContentFileUris(
+                    frameContent,
+                    this.fileUriPolicy,
+                    {
+                      source: 'websocket',
+                      appName,
+                      userId,
+                      sessionId,
+                    },
+                  );
+                } catch {
+                  if (
+                    !protocolClosed &&
+                    !closeHandshakeStarted &&
+                    upgradedWs.readyState === WebSocket.OPEN
+                  ) {
+                    this.logger.warn(
+                      'Closing run_live WebSocket: fileData.fileUri is not allowed.',
+                    );
+                    abortSession(upgradedWs);
+                    void flushAndClose(1008, 'fileData.fileUri is not allowed');
+                  }
+                  return;
+                }
+              }
+              if (
+                protocolClosed ||
+                closeHandshakeStarted ||
+                upgradedWs.readyState !== WebSocket.OPEN
+              ) {
+                return;
+              }
+              enqueueLiveRequest(upgradedWs, parsed, frameBytes);
+            } catch (e: unknown) {
+              if (
+                !protocolClosed &&
+                !closeHandshakeStarted &&
+                upgradedWs.readyState === WebSocket.OPEN
+              ) {
+                this.logger.error(
+                  `Error validating run_live WebSocket message: ${getErrorMessage(e)}`,
+                );
+                abortSession(upgradedWs);
+                void flushAndClose(1011, 'Internal server error');
+              }
+            } finally {
+              pendingValidationMessages--;
+              pendingValidationBytes -= frameBytes;
+              if (validationPaused && pendingValidationMessages === 0) {
+                validationPaused = false;
+                syncInboundPause();
+              }
+            }
+          })();
         });
 
         // `ws`'s `socketOnEnd` transitions to CLOSING without emitting 'close'
@@ -3487,6 +3761,27 @@ export class AdkApiServer {
         // `ws` unshifts `head` and resumes the socket on nextTick, so yield
         // one turn to drain buffered bad/close frames before loading.
         await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      if (
+        protocolClosed ||
+        closeHandshakeStarted ||
+        abortController.signal.aborted
+      ) {
+        return;
+      }
+      if (pendingValidationMessages > 0) {
+        let onAbort: () => void = () => {};
+        const aborted = new Promise<void>((resolve) => {
+          onAbort = resolve;
+          abortController.signal.addEventListener('abort', onAbort, {
+            once: true,
+          });
+        });
+        try {
+          await Promise.race([validationTail.catch(() => {}), aborted]);
+        } finally {
+          abortController.signal.removeEventListener('abort', onAbort);
+        }
       }
       if (
         protocolClosed ||
@@ -3911,6 +4206,184 @@ function isJsonRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!isJsonRecord(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const SESSION_INIT_ARTIFACT_URI_PREFIX = 'artifact://';
+const SESSION_INIT_LIVE_ARTIFACT_SEGMENT = '/_adk_live/';
+const PRINTABLE_NON_WHITESPACE_ASCII_RE = /^[\x21-\x7e]+$/;
+const LIVE_ARTIFACT_REVISION_RE = /^[0-9]+$/;
+const FORBIDDEN_ENCODED_URI_RE = /%(?:25|2e|2f|5c|00)/i;
+
+function isSessionInitArtifactUri(
+  uri: string,
+  scope: {readonly appName: string; readonly userId: string},
+): boolean {
+  if (
+    scope.appName.length === 0 ||
+    scope.userId.length === 0 ||
+    !PRINTABLE_NON_WHITESPACE_ASCII_RE.test(uri) ||
+    uri.includes('?') ||
+    uri.includes('\\')
+  ) {
+    return false;
+  }
+  const expectedPrefix = `${SESSION_INIT_ARTIFACT_URI_PREFIX}${scope.appName}/${scope.userId}/`;
+  if (!uri.startsWith(expectedPrefix)) {
+    return false;
+  }
+  const remainder = uri.slice(expectedPrefix.length);
+  const hashIndex = remainder.indexOf('#');
+  let pathPart = remainder;
+  if (hashIndex !== -1) {
+    const fragment = remainder.slice(hashIndex + 1);
+    if (!LIVE_ARTIFACT_REVISION_RE.test(fragment)) {
+      return false;
+    }
+    pathPart = remainder.slice(0, hashIndex);
+  }
+  if (FORBIDDEN_ENCODED_URI_RE.test(pathPart)) {
+    return false;
+  }
+  const liveSegmentIndex = pathPart.indexOf(SESSION_INIT_LIVE_ARTIFACT_SEGMENT);
+  if (liveSegmentIndex <= 0) {
+    return false;
+  }
+  const sessionSegment = pathPart.slice(0, liveSegmentIndex);
+  const filenameSegment = pathPart.slice(
+    liveSegmentIndex + SESSION_INIT_LIVE_ARTIFACT_SEGMENT.length,
+  );
+  if (
+    sessionSegment.length === 0 ||
+    sessionSegment === '.' ||
+    sessionSegment === '..' ||
+    sessionSegment.includes('/')
+  ) {
+    return false;
+  }
+  if (
+    filenameSegment.length === 0 ||
+    filenameSegment === '.' ||
+    filenameSegment === '..' ||
+    filenameSegment.includes('/')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function parseAllowedFileUriPrefixes(
+  raw: string,
+  sourceName: string,
+): string[] {
+  const prefixes = raw.split(',').map((entry) => entry.trim());
+  if (prefixes.some((entry) => entry.length === 0)) {
+    throw new InputValidationError(
+      `${sourceName} must not contain empty prefix entries.`,
+    );
+  }
+  return prefixes;
+}
+
+const CALLER_ALLOWED_RUN_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'streamingMode',
+  'maxLlmCalls',
+  'speechConfig',
+  'responseModalities',
+  'outputAudioTranscription',
+  'inputAudioTranscription',
+  'enableAffectiveDialog',
+  'proactivity',
+  'realtimeInputConfig',
+  'contextWindowCompression',
+]);
+
+const DISALLOWED_CAMEL_CASE_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+function snakeToCamelKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(snakeToCamelKeys);
+  }
+  if (!isPlainRecord(value)) {
+    return value;
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (DISALLOWED_CAMEL_CASE_KEYS.has(key)) {
+      continue;
+    }
+    const camelKey = key.replace(/_([a-z])/g, (_match, letter: string) =>
+      letter.toUpperCase(),
+    );
+    if (DISALLOWED_CAMEL_CASE_KEYS.has(camelKey)) {
+      continue;
+    }
+    result[camelKey] = snakeToCamelKeys(nested);
+  }
+  return result;
+}
+
+function toCallerRunConfig(raw: Record<string, unknown>): RunConfig {
+  const converted = snakeToCamelKeys(raw);
+  if (!isPlainRecord(converted)) {
+    return {};
+  }
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(converted)) {
+    if (CALLER_ALLOWED_RUN_CONFIG_KEYS.has(key)) {
+      filtered[key] = value;
+    }
+  }
+  if (Object.hasOwn(filtered, 'maxLlmCalls')) {
+    const maxLlmCalls = filtered['maxLlmCalls'];
+    if (
+      typeof maxLlmCalls !== 'number' ||
+      !Number.isSafeInteger(maxLlmCalls) ||
+      maxLlmCalls <= 0
+    ) {
+      delete filtered['maxLlmCalls'];
+    }
+  }
+  if (Object.hasOwn(filtered, 'streamingMode')) {
+    const streamingMode = filtered['streamingMode'];
+    if (
+      streamingMode !== StreamingMode.NONE &&
+      streamingMode !== StreamingMode.SSE
+    ) {
+      delete filtered['streamingMode'];
+    }
+  }
+  // Every retained key belongs to CALLER_ALLOWED_RUN_CONFIG_KEYS above.
+  return filtered as RunConfig;
+}
+
+function toReasoningEngineContent(raw: unknown): Content | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw === 'string') {
+    return {role: 'user', parts: [{text: raw}]};
+  }
+  if (!isPlainRecord(raw)) {
+    throw new InputValidationError('message must be a string or plain object.');
+  }
+  const rawRole = Object.hasOwn(raw, 'role') ? raw['role'] : undefined;
+  if (rawRole !== undefined && rawRole !== 'user') {
+    throw new InputValidationError("Caller message role must be 'user'.");
+  }
+  // Validated above as a plain object at the HTTP wire boundary.
+  return (rawRole === undefined ? {...raw, role: 'user'} : raw) as Content;
+}
+
 /**
  * Extracts and validates `evalSetId` from a `POST .../eval-sets`
  * `CreateEvalSetRequest` JSON body, accepting both `camelCase` and `snake_case`
@@ -4076,7 +4549,7 @@ function parseRunAgentRequest(rawBody: unknown): ParsedRunAgentRequest {
   const rawNewMessage = body['newMessage'];
   let newMessage: Content | undefined;
   if (rawNewMessage !== undefined && rawNewMessage !== null) {
-    if (!isJsonRecord(rawNewMessage)) {
+    if (!isPlainRecord(rawNewMessage)) {
       throw new InputValidationError('newMessage must be an object.');
     }
     // Validated above as a plain JSON object at the HTTP wire boundary.
