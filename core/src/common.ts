@@ -644,6 +644,15 @@ export type {
 } from './utils/cache_performance_analyzer.js';
 export {renameReservedKeywords, toSnakeCaseName} from './utils/case_utils.js';
 export {getClientLabels, runWithClientLabel} from './utils/client_labels.js';
+export {
+  allowFileUriPrefixes,
+  denyAllFileUris,
+} from './utils/file_uri_policy.js';
+export type {
+  FileUriPolicy,
+  FileUriPolicyContext,
+  FileUriPolicySource,
+} from './utils/file_uri_policy.js';
 export {toGeminiSchema} from './utils/gemini_schema_util.js';
 export type {MCPToolSchema} from './utils/gemini_schema_util.js';
 export {genaiSchemaToJsonSchema} from './utils/genai_schema_to_json.js';
