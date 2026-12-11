@@ -4,19 +4,43 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import type {ListToolsResult} from '@modelcontextprotocol/sdk/types.js';
 import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {BaseTool} from '../../tools/base_tool.js';
 import {BaseToolset, ToolPredicate} from '../../tools/base_toolset.js';
+import {mergeHeaders} from '../../tools/mcp/mcp_auth_utils.js';
 import {
+  isDisconnectedSessionError,
   MCPSessionManager,
   StreamableHTTPConnectionParams,
 } from '../../tools/mcp/mcp_session_manager.js';
 import {McpTool} from '../../tools/mcp/mcp_tool.js';
+import {headerEntries, HeadersInput} from '../../utils/client_labels.js';
+import {formatError} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
 import {GCP_MCP_SERVER_DESTINATION_ID} from './types.js';
+
+function mergeHeaderInputs(
+  base: HeadersInput | undefined,
+  extra: Record<string, string> | undefined,
+): Record<string, string> {
+  const baseRecord: Record<string, string> = {};
+  for (const [name, value] of headerEntries(base)) {
+    baseRecord[name] = value;
+  }
+  return mergeHeaders(baseRecord, extra);
+}
+
+function serializeHeaders(headers: Record<string, string>): string {
+  return JSON.stringify(
+    Object.entries(headers)
+      .map(([name, value]): [string, string] => [name.toLowerCase(), value])
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+}
 
 /**
  * A specialized BaseToolset subclass designed to represent a single registered MCP server.
@@ -36,6 +60,9 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
   ) => Promise<Record<string, string>> | Record<string, string>;
   readonly authScheme?: AuthScheme;
   readonly authCredential?: AuthCredential;
+  private sessionManager?: MCPSessionManager;
+  private sessionManagerHeadersKey?: string;
+  private readonly createdSessionManagers = new Set<MCPSessionManager>();
 
   /**
    * @param options - Configuration for the MCP toolset.
@@ -69,6 +96,46 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
     this.authCredential = options.authCredential;
   }
 
+  private async runOnceWithSession<T>(
+    sessionManager: MCPSessionManager,
+    operation: (session: Client) => Promise<T>,
+  ): Promise<T> {
+    const session = await sessionManager.acquireSession();
+    try {
+      return await operation(session);
+    } catch (err) {
+      if (isDisconnectedSessionError(err)) {
+        await sessionManager.evictSession(session).catch((evictErr) => {
+          logger.warn(
+            'Failed to evict disconnected MCP session: ' +
+              formatError(evictErr),
+          );
+        });
+      }
+      throw err;
+    } finally {
+      await sessionManager.releaseSession(session);
+    }
+  }
+
+  private async listToolsWithSession(
+    sessionManager: MCPSessionManager,
+  ): Promise<ListToolsResult> {
+    const runList = (session: Client) =>
+      session.listTools(
+        undefined,
+        sessionManager.getRequestOptions(),
+      ) as Promise<ListToolsResult>;
+    try {
+      return await this.runOnceWithSession(sessionManager, runList);
+    } catch (err) {
+      if (isDisconnectedSessionError(err)) {
+        return await this.runOnceWithSession(sessionManager, runList);
+      }
+      throw err;
+    }
+  }
+
   /**
    * Connects to the underlying MCP server, retrieves tool definitions, prefixes
    * tool names, and injects destination telemetry metadata into each tool.
@@ -80,42 +147,44 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
    * @returns The resolved and optionally filtered list of {@link McpTool} instances.
    */
   async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    const headers: Record<string, string> = {};
-
     // Resolve dynamic headers from the header provider (e.g., refreshing GCP tokens)
-    if (this.headerProvider) {
-      const providerHeaders = await this.headerProvider(context);
-      Object.assign(headers, providerHeaders);
-    }
+    const providerHeaders = this.headerProvider
+      ? await this.headerProvider(context)
+      : undefined;
 
-    // Merge resolved headers into transport request options
-    const connectionParamsCopy: StreamableHTTPConnectionParams = {
-      ...this.connectionParams,
-      transportOptions: {
-        ...this.connectionParams.transportOptions,
-        requestInit: {
-          ...this.connectionParams.transportOptions?.requestInit,
-          headers: {
-            ...this.connectionParams.transportOptions?.requestInit?.headers,
-            ...headers,
-          } as Record<string, string>,
+    const mergedHeaders = mergeHeaderInputs(
+      this.connectionParams.transportOptions?.requestInit?.headers as
+        HeadersInput | undefined,
+      providerHeaders,
+    );
+
+    const headersKey = serializeHeaders(mergedHeaders);
+    let sessionManager = this.sessionManager;
+    if (!sessionManager || this.sessionManagerHeadersKey !== headersKey) {
+      const previousManager = sessionManager;
+      // Merge resolved headers into transport request options
+      const connectionParamsCopy: StreamableHTTPConnectionParams = {
+        ...this.connectionParams,
+        transportOptions: {
+          ...this.connectionParams.transportOptions,
+          requestInit: {
+            ...this.connectionParams.transportOptions?.requestInit,
+            headers: mergedHeaders,
+          },
         },
-      },
-    };
-
-    // Establish session using MCPSessionManager
-    const sessionManager = new MCPSessionManager(connectionParamsCopy);
-    const session = await sessionManager.createSession();
-
-    // Retrieve tools from the remote server and close the discovery session
-    let listResult: ListToolsResult;
-    try {
-      listResult = (await session.listTools()) as ListToolsResult;
-    } finally {
-      await sessionManager.closeSession(session).catch((e) => {
-        logger.warn('Failed to close MCP discovery session', e);
-      });
+      };
+      sessionManager = new MCPSessionManager(connectionParamsCopy);
+      this.createdSessionManagers.add(sessionManager);
+      this.sessionManager = sessionManager;
+      this.sessionManagerHeadersKey = headersKey;
+      if (previousManager) {
+        await previousManager.close();
+      }
     }
+
+    // Retrieve tools over the shared session, retaining it during discovery so
+    // a concurrent header refresh defers teardown until listTools() finishes.
+    const listResult = await this.listToolsWithSession(sessionManager);
 
     // Map tool definitions to McpTools
     const tools = listResult.tools.map((tool) => {
@@ -151,5 +220,11 @@ export class AgentRegistrySingleMCPToolset extends BaseToolset {
     return tools.filter((t) => this.isToolSelected(t, context));
   }
 
-  async close(): Promise<void> {}
+  async close(): Promise<void> {
+    this.sessionManager = undefined;
+    this.sessionManagerHeadersKey = undefined;
+    const managers = Array.from(this.createdSessionManagers);
+    this.createdSessionManagers.clear();
+    await Promise.allSettled(managers.map((manager) => manager.close()));
+  }
 }

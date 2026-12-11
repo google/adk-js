@@ -148,6 +148,28 @@ function overlayHeaders(
 }
 
 /**
+ * Serializes extra per-call headers into a canonical case-insensitive key so
+ * shared HTTP/SSE sessions are isolated per credential or header set.
+ */
+function serializeSessionHeaders(
+  headers: Record<string, string> | undefined,
+): string {
+  if (!headers) {
+    return '';
+  }
+  const normalized = mergeHeaders(headers);
+  const entries = Object.entries(normalized);
+  if (entries.length === 0) {
+    return '';
+  }
+  return JSON.stringify(
+    entries
+      .map(([name, value]): [string, string] => [name.toLowerCase(), value])
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+}
+
+/**
  * Builds the options for a streamable HTTP transport, with `extraHeaders` and
  * the ADK tracking headers merged into `requestInit.headers`.
  *
@@ -201,26 +223,82 @@ function buildSseTransportOptions(
   };
 }
 
+const CONNECTION_CLOSED_ERROR_CODE = -32000;
+const INVALID_REQUEST_ERROR_CODE = -32600;
+const LEGACY_SESSION_TERMINATED_ERROR_CODE = 32600;
+const HTTP_NOT_FOUND_STATUS = 404;
+
+/**
+ * Returns whether an MCP call error indicates that the server rejected the
+ * request because the session was already terminated or expired (such as HTTP
+ * 404 on Streamable HTTP or JSON-RPC session-terminated codes), meaning the
+ * operation can be safely retried once on a fresh session.
+ *
+ * @internal
+ */
+export function isSessionTerminatedError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const code = (err as {code?: unknown}).code;
+  const message = (err as {message?: unknown}).message;
+  if (
+    code === HTTP_NOT_FOUND_STATUS ||
+    code === LEGACY_SESSION_TERMINATED_ERROR_CODE
+  ) {
+    return true;
+  }
+  return (
+    code === INVALID_REQUEST_ERROR_CODE &&
+    typeof message === 'string' &&
+    message.includes('Session terminated')
+  );
+}
+
+/**
+ * Returns whether an MCP call error indicates that the underlying transport
+ * disconnected or that a Streamable HTTP server no longer recognizes the
+ * session ID, meaning the cached client should be discarded so the next call
+ * reconnects cleanly.
+ *
+ * @internal
+ */
+export function isDisconnectedSessionError(err: unknown): boolean {
+  if (isSessionTerminatedError(err)) {
+    return true;
+  }
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const code = (err as {code?: unknown}).code;
+  const message = (err as {message?: unknown}).message;
+  return code === CONNECTION_CLOSED_ERROR_CODE || message === 'Not connected';
+}
+
+interface PendingSessionEntry {
+  promise: Promise<Client>;
+  state: {retainCount: number};
+}
+
 /**
  * Manages Model Context Protocol (MCP) client sessions.
  *
- * This class is responsible for establishing and managing connections to MCP
- * servers. It supports different transport protocols like Standard I/O (Stdio)
- * and Server-Sent Events (SSE) over HTTP, determined by the provided
- * connection parameters.
- *
- * The primary purpose of this manager is to abstract away the details of
- * session creation and connection handling, providing a simple interface for
- * creating new MCP client instances that can be used to interact with
- * remote tools.
- *
- * Each call to {@link MCPSessionManager.createSession} opens a new session.
- * HTTP-based sessions can carry extra headers, such as the authentication
- * headers of one tool call; stdio sessions ignore them.
+ * This class establishes and manages connections to MCP servers across stdio,
+ * Streamable HTTP, and HTTP+SSE transports. Call {@link getSession} to reuse a
+ * shared session across tool discovery, resource reads, and tool calls until
+ * {@link close} shuts it down (scoped by normalized per-call HTTP headers so
+ * different credentials never share a session), or {@link createSession} when
+ * an isolated client instance is explicitly needed.
  */
 export class MCPSessionManager {
   private readonly connectionParams: MCPConnectionParams;
   private readonly activeSessions = new Set<Client>();
+  private readonly sessionRefCounts = new Map<Client, number>();
+  private readonly closingSessions = new Set<Client>();
+  private readonly sharedSessions = new Map<string, Client>();
+  private readonly pendingSessions = new Map<string, PendingSessionEntry>();
+  private readonly sessionKeys = new WeakMap<Client, string>();
+  private closeGeneration = 0;
 
   constructor(connectionParams: MCPConnectionParams) {
     this.connectionParams = connectionParams;
@@ -247,6 +325,170 @@ export class MCPSessionManager {
     return options;
   }
 
+  private getSessionKey(headers?: Record<string, string>): string {
+    if (this.connectionParams.type === 'StdioConnectionParams') {
+      return '';
+    }
+    return serializeSessionHeaders(headers);
+  }
+
+  private incrementRefCount(client: Client, delta = 1): void {
+    if (delta <= 0 || !this.activeSessions.has(client)) {
+      return;
+    }
+    this.sessionRefCounts.set(
+      client,
+      (this.sessionRefCounts.get(client) ?? 0) + delta,
+    );
+  }
+
+  private detachSharedSession(client: Client): void {
+    const key = this.sessionKeys.get(client);
+    if (key !== undefined && this.sharedSessions.get(key) === client) {
+      this.sharedSessions.delete(key);
+    }
+  }
+
+  private getOrAcquireSession(
+    headers: Record<string, string> | undefined,
+    retain: boolean,
+  ): Promise<Client> {
+    const key = this.getSessionKey(headers);
+    const existing = this.sharedSessions.get(key);
+    if (existing && this.activeSessions.has(existing)) {
+      if (retain) {
+        this.incrementRefCount(existing);
+      }
+      return Promise.resolve(existing);
+    }
+    if (existing) {
+      this.sharedSessions.delete(key);
+    }
+
+    const pending = this.pendingSessions.get(key);
+    if (pending) {
+      if (retain) {
+        pending.state.retainCount += 1;
+      }
+      return pending.promise;
+    }
+
+    const generation = this.closeGeneration;
+    const state = {retainCount: retain ? 1 : 0};
+
+    const connectPromise: Promise<Client> = this.createSession(headers)
+      .then(async (client) => {
+        if (this.closeGeneration !== generation) {
+          await this.closeSession(client).catch((err) => {
+            logger.warn(
+              'Failed to close canceled MCP session: ' + formatError(err),
+            );
+          });
+          throw new Error('MCP session manager was closed while connecting.');
+        }
+        if (this.pendingSessions.get(key)?.promise === connectPromise) {
+          this.pendingSessions.delete(key);
+        }
+        this.sharedSessions.set(key, client);
+        this.sessionKeys.set(client, key);
+        if (state.retainCount > 0) {
+          this.incrementRefCount(client, state.retainCount);
+        }
+        return client;
+      })
+      .finally(() => {
+        if (this.pendingSessions.get(key)?.promise === connectPromise) {
+          this.pendingSessions.delete(key);
+        }
+      });
+
+    this.pendingSessions.set(key, {
+      promise: connectPromise,
+      state,
+    });
+    return connectPromise;
+  }
+
+  /**
+   * Returns a shared MCP client session for the given normalized HTTP headers,
+   * connecting lazily on first use, de-duplicating concurrent connection
+   * attempts, and reconnecting if the previous session closed.
+   *
+   * @param headers Optional extra HTTP headers that scope the shared session.
+   *     Stdio connections ignore headers and share a single session.
+   * @return The connected MCP client.
+   */
+  async getSession(headers?: Record<string, string>): Promise<Client> {
+    return this.getOrAcquireSession(headers, false);
+  }
+
+  /**
+   * Atomically acquires a shared MCP client session and increments its in-use
+   * reference count before resolving so a concurrent {@link close} or
+   * {@link evictSession} defers teardown until {@link releaseSession} runs.
+   *
+   * @internal
+   */
+  async acquireSession(headers?: Record<string, string>): Promise<Client> {
+    return this.getOrAcquireSession(headers, true);
+  }
+
+  /**
+   * Releases a session previously acquired with {@link acquireSession}, closing
+   * it if {@link close} or {@link evictSession} was called while the session
+   * was in use.
+   *
+   * @internal
+   */
+  async releaseSession(client: Client): Promise<void> {
+    const count = this.sessionRefCounts.get(client) ?? 0;
+    if (count <= 1) {
+      this.sessionRefCounts.delete(client);
+      if (this.closingSessions.delete(client)) {
+        await this.closeSession(client).catch((err) => {
+          logger.warn(
+            'Failed to close deferred MCP session: ' + formatError(err),
+          );
+        });
+      }
+      return;
+    }
+    this.sessionRefCounts.set(client, count - 1);
+  }
+
+  /**
+   * Evicts a cached shared session (or all cached shared sessions when omitted)
+   * so subsequent calls establish a fresh connection. If the evicted session is
+   * currently retained by one or more in-flight operations, closing the
+   * underlying `Client` is deferred until the last holder calls
+   * {@link releaseSession}.
+   */
+  async evictSession(client?: Client): Promise<void> {
+    if (client !== undefined) {
+      this.detachSharedSession(client);
+      if ((this.sessionRefCounts.get(client) ?? 0) > 0) {
+        this.closingSessions.add(client);
+        return;
+      }
+      await this.closeSession(client);
+      return;
+    }
+
+    const sessions = Array.from(this.sharedSessions.values());
+    this.sharedSessions.clear();
+    const idleSessions: Client[] = [];
+    for (const session of sessions) {
+      if ((this.sessionRefCounts.get(session) ?? 0) > 0) {
+        this.closingSessions.add(session);
+      } else {
+        idleSessions.push(session);
+      }
+    }
+    await Promise.allSettled(
+      idleSessions.map((session) => this.closeSession(session)),
+    );
+  }
+
   /**
    * Opens a new MCP client session.
    *
@@ -261,6 +503,13 @@ export class MCPSessionManager {
       () => import('@modelcontextprotocol/sdk/client/index.js'),
     );
     const client = new Client({name: 'MCPClient', version: '1.0.0'});
+    const onDisconnect = () => {
+      this.activeSessions.delete(client);
+      this.sessionRefCounts.delete(client);
+      this.closingSessions.delete(client);
+      this.detachSharedSession(client);
+    };
+    client.onclose = onDisconnect;
 
     try {
       switch (this.connectionParams.type) {
@@ -319,10 +568,39 @@ export class MCPSessionManager {
   }
 
   async closeSession(client: Client): Promise<void> {
-    if (this.activeSessions.has(client)) {
-      this.activeSessions.delete(client);
+    const wasActive = this.activeSessions.delete(client);
+    this.sessionRefCounts.delete(client);
+    this.closingSessions.delete(client);
+    this.detachSharedSession(client);
+    if (wasActive) {
       await client.close();
     }
+  }
+
+  /**
+   * Closes all idle active and in-flight MCP sessions managed by this instance,
+   * and defers closing any session currently held by an in-flight operation
+   * until that operation releases it.
+   */
+  async close(): Promise<void> {
+    this.closeGeneration++;
+    this.sharedSessions.clear();
+    const inFlight = Array.from(this.pendingSessions.values()).map(
+      (entry) => entry.promise,
+    );
+    this.pendingSessions.clear();
+    const idleSessions: Client[] = [];
+    for (const session of this.activeSessions) {
+      if ((this.sessionRefCounts.get(session) ?? 0) > 0) {
+        this.closingSessions.add(session);
+      } else {
+        idleSessions.push(session);
+      }
+    }
+    await Promise.allSettled([
+      ...idleSessions.map((session) => this.closeSession(session)),
+      ...inFlight,
+    ]);
   }
 
   getActiveSessions(): Client[] {

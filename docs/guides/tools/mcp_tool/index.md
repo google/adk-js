@@ -93,14 +93,14 @@ const sseToolset = new McpToolset(sseParams);
 ## How it works
 
 Unlike a static specification parser, `McpToolset` does no network or process
-I/O in its constructor. Discovery and execution happen on demand across short
-sessions managed by `MCPSessionManager`.
+I/O in its constructor. Discovery and execution happen lazily over a shared
+client session managed by `MCPSessionManager`.
 
-**1. Discovery opens a session and lists the server's tools.** When the runner
-or caller invokes `mcpToolset.getTools(context)`, `MCPSessionManager` lazily
+**1. Discovery opens and caches a shared session.** When the runner or caller
+invokes `mcpToolset.getTools(context)`, `MCPSessionManager.getSession()` lazily
 imports `@modelcontextprotocol/sdk`, opens a client connection using the
-configured transport, calls `listTools()`, and closes the discovery session in a
-`finally` block.
+configured transport, caches the connected session on the toolset, and calls
+`listTools()`.
 
 **2. Each remote definition becomes an `McpTool`.** `McpToolset` wraps each
 entry from `listTools()` in an `McpTool` and exposes the wrapped `Tool`
@@ -122,18 +122,23 @@ strings become Gemini `Type` enum values, nullable unions such as
 `integer` or `number`, `'date-time'` and `'enum'` on `string`) are preserved
 while unsupported formats are dropped.
 
-**4. Each tool call runs in its own session.** `McpTool` extends
+**4. Tool and resource calls reuse the shared session.** `McpTool` extends
 `BaseAuthenticatedTool`. When the model invokes it, `runAsync` first resolves a
 credential if the tool has an `authConfig` (see
 [Authenticating tool calls](#authenticating-tool-calls)); without one it goes
-straight to the call. The call opens a session through
-`MCPSessionManager.createSession(headers)`, with the authentication headers if
-there are any, calls `session.callTool` with the unprefixed `originalName`, the
-model's arguments, and
-`this.mcpSessionManager.getRequestOptions(toolContext.abortSignal)`, returns the
-`CallToolResult`, and closes the session in `finally`. Calling
-`mcpToolset.close()` closes any sessions that are still active on the session
-manager.
+straight to the call. The call acquires a cached session through
+`MCPSessionManager.getSession(headers)` scoped by the normalized authentication
+headers (so different credentials or refreshed OAuth2 tokens use separate
+sessions, while unauthenticated calls share the discovery session), calls
+`session.callTool` with the unprefixed `originalName`, the model's arguments,
+and `this.mcpSessionManager.getRequestOptions(toolContext.abortSignal)`, and
+returns the `CallToolResult` while keeping the session open for subsequent tool
+and resource calls. If the transport disconnects, the stale session is evicted
+and the next call reconnects automatically. `Runner.runAsync` calls
+`mcpToolset.close()` in a `finally` block when an invocation finishes, and
+callers using `McpToolset` directly outside `Runner` should call
+`await mcpToolset.close()` when done so stdio subprocesses and HTTP streams
+terminate cleanly.
 
 ## Configuration options
 
@@ -447,13 +452,23 @@ throws an error naming the missing package. Schema helpers such as
 `genaiSchemaToJsonSchema`, `toJsonSchema`, and `toGeminiSchema` run without the
 MCP SDK package installed at runtime.
 
-**Per-operation sessions.** `McpToolset.getTools()`, `listResources()`,
-`getResourceInfo()`, `readResource()`, and `McpTool.runAsync()` each open a
-client session and close it in a `finally` block. In `readResource(name)`,
-resolving the resource name to a URI via `getResourceInfo(name)` and reading the
-resource contents open two sequential sessions. A stdio MCP server therefore
-starts a fresh subprocess for each discovery or tool call unless the server is
-hosted externally over Streamable HTTP or SSE.
+**Session lifecycle and cleanup.** `McpToolset.getTools()`, `listResources()`,
+`getResourceInfo()`, `readResource()`, and `McpTool.runAsync()` reuse one shared
+client session per `McpToolset` instance (scoped by normalized HTTP/SSE
+authentication headers when `authConfig` is configured) until
+`mcpToolset.close()` runs. For
+sequential `Runner.runAsync` runs, `Runner.runAsync` calls `close()` on agent
+toolsets when an invocation ends, so in-memory state held inside a stdio
+subprocess persists across all tool and resource calls within that invocation
+and resets on the next `Runner.runAsync` call unless the server runs externally
+over Streamable HTTP or SSE or persists its state. Because the session lives on
+the `McpToolset` instance, concurrent `Runner.runAsync` invocations on the same
+`Runner` share that session, and when any invocation finishes its `finally`
+block calls `close()` for all of them (deferring transport teardown only until
+currently in-flight tool or resource operations finish, after which subsequent
+calls reconnect on a fresh session). Callers that invoke `McpToolset` methods
+directly outside `Runner` should call `await mcpToolset.close()` when done so
+child processes and open transports do not keep the Node event loop alive.
 
 **Authentication is experimental and covers tool calls only.**
 `McpToolset.getTools()`, `listResources()`, `getResourceInfo()`, and
