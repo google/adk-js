@@ -360,10 +360,16 @@ export class AgentTool extends BaseTool {
     }
 
     const hasOutputSchema = isLlmAgent(this.agent) && this.agent.outputSchema;
-    // Exclude thoughts from the merged text.
     const mergedText = lastContent.parts
       .filter((part) => !part.thought)
-      .map((part) => part.text)
+      .map((part) => {
+        // Keep code and its output out of the JSON passed to schema validation.
+        if (hasOutputSchema || part.text) {
+          return part.text;
+        }
+        const output = part.codeExecutionResult?.output;
+        return output ? output.replace(/\n+$/, '') : part.executableCode?.code;
+      })
       .filter((text) => text)
       .join('\n');
 
