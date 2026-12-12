@@ -3511,6 +3511,82 @@ describe('LlmAgent live streaming tools and supportCfc', () => {
     );
   });
 
+  it('forwards contextWindowCompression from runConfig through runLivePreprocess to BaseLlm.connect', async () => {
+    const connection = new ScriptedLiveConnection([{turnComplete: true}]);
+    const llm = new ScriptedLiveLlm(connection);
+    let observedDuringPreprocess: LlmRequest['liveConnectConfig'] | undefined;
+    class ObserveCompressionTool extends BaseTool {
+      constructor() {
+        super({
+          name: 'observeCompression',
+          description: 'Observes liveConnectConfig during runLivePreprocess.',
+        });
+      }
+      override _getDeclaration() {
+        return {
+          name: this.name,
+          description: this.description,
+          parameters: {type: Type.OBJECT, properties: {}},
+        };
+      }
+      override async processLlmRequest(
+        request: ToolProcessLlmRequest,
+      ): Promise<void> {
+        observedDuringPreprocess = structuredClone(
+          request.llmRequest.liveConnectConfig,
+        );
+        await super.processLlmRequest(request);
+      }
+      async runAsync(_request: RunAsyncToolRequest): Promise<unknown> {
+        return {};
+      }
+    }
+
+    const agent = new LlmAgent({
+      name: 'liveCompressionAgent',
+      model: llm,
+      tools: [new ObserveCompressionTool()],
+    });
+    const session = createSession({
+      id: 'sess-live-compression',
+      appName: 'test-app',
+      userId: 'test-user',
+    });
+    const liveRequestQueue = new LiveRequestQueue();
+    liveRequestQueue.sendRealtime({
+      data: 'audio-bytes',
+      mimeType: 'audio/pcm',
+    });
+    liveRequestQueue.close();
+
+    const contextWindowCompression = {
+      triggerTokens: '1000',
+      slidingWindow: {targetTokens: '500'},
+    };
+    const ctx = new InvocationContext({
+      invocationId: 'inv-live-compression',
+      session,
+      agent,
+      liveRequestQueue,
+      runConfig: createRunConfig({
+        responseModalities: [Modality.AUDIO],
+        contextWindowCompression,
+      }),
+      pluginManager: new PluginManager(),
+    });
+
+    for await (const _event of agent.runLive(ctx)) {
+      // drain
+    }
+
+    expect(observedDuringPreprocess?.contextWindowCompression).toEqual(
+      contextWindowCompression,
+    );
+    expect(
+      llm.lastConnectedRequest?.liveConnectConfig?.contextWindowCompression,
+    ).toEqual(contextWindowCompression);
+  });
+
   it('calls BaseToolset.processLlmRequest before tool hooks in runLivePreprocess', async () => {
     const callOrder: string[] = [];
 
@@ -9784,6 +9860,62 @@ describe('LlmAgent search tool multi-tool bypass wrapping', () => {
       );
       expect(fallbackResolved).toHaveLength(2);
       expect(isGoogleSearchAgentTool(fallbackResolved[1])).toBe(true);
+    } finally {
+      registerGoogleSearchAgentToolFactory(previous);
+    }
+  });
+
+  it('passes the agent BaseLlm instance to the GoogleSearchAgentTool factory during runAsync preprocessing', async () => {
+    const previous = getRegisteredGoogleSearchAgentToolFactory();
+    const receivedModels: Array<string | BaseLlm> = [];
+    const createdStub = new FunctionTool({
+      name: 'runAsyncSearchStub',
+      description: 'Stub Google Search agent tool.',
+      execute: async () => ({ok: true}),
+    });
+    const otherTool = new FunctionTool({
+      name: 'helperTool',
+      description: 'Test helper tool.',
+      execute: async () => ({ok: true}),
+    });
+    const fakeLlm = new MockLlm({
+      content: {role: 'model', parts: [{text: 'final answer'}]},
+    });
+    const agent = new LlmAgent({
+      name: 'runAsyncSearchAgent',
+      model: fakeLlm,
+      tools: [otherTool, new GoogleSearchTool({bypassMultiToolsLimit: true})],
+    });
+    const ctx = new InvocationContext({
+      invocationId: 'inv-run-async-search',
+      agent,
+      session: createSession({
+        id: 'sess-run-async-search',
+        appName: 'test-app',
+        userId: 'test-user',
+        events: [
+          createEvent({
+            invocationId: 'inv-run-async-search',
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'search'}]},
+          }),
+        ],
+      }),
+      pluginManager: new PluginManager(),
+    });
+
+    try {
+      registerGoogleSearchAgentToolFactory((model) => {
+        receivedModels.push(model);
+        return createdStub;
+      });
+      for await (const _event of agent.runAsync(ctx)) {
+        // drain
+      }
+      expect(receivedModels.length).toBeGreaterThanOrEqual(1);
+      for (const model of receivedModels) {
+        expect(model).toBe(fakeLlm);
+      }
     } finally {
       registerGoogleSearchAgentToolFactory(previous);
     }

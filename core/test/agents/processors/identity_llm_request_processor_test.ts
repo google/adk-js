@@ -268,4 +268,35 @@ describe('IdentityLlmRequestProcessor', () => {
       'Your internal name is "my_agent"',
     );
   });
+
+  it('formats identity prompt as a single line without description', async () => {
+    const agent = new LlmAgent({
+      name: 'agent',
+      model: 'gemini-flash-latest',
+    });
+    const invocationContext = createMockInvocationContext(agent);
+    const llmRequest = makeLlmRequest();
+
+    await runProcessor(invocationContext, llmRequest);
+
+    expect(llmRequest.config?.systemInstruction).toBe(
+      'You are an agent. Your internal name is "agent".',
+    );
+  });
+
+  it('formats identity prompt on one line with a trailing period when description is set', async () => {
+    const agent = new LlmAgent({
+      name: 'agent',
+      model: 'gemini-flash-latest',
+      description: 'test description',
+    });
+    const invocationContext = createMockInvocationContext(agent);
+    const llmRequest = makeLlmRequest();
+
+    await runProcessor(invocationContext, llmRequest);
+
+    expect(llmRequest.config?.systemInstruction).toBe(
+      'You are an agent. Your internal name is "agent". The description about you is "test description".',
+    );
+  });
 });

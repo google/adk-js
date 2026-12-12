@@ -51,19 +51,47 @@ export function removeClientFunctionCallId(content: Content): void {
 }
 
 /**
- * Get the contents for the LLM request.
+ * Returns `events` with rewind marker events and rewound invocations removed.
  *
- * @param events A list of all session events.
- * @param agentName The name of the agent.
- * @param currentBranch The current branch of the agent.
- * @param currentIsolationScope The isolation scope of the current node, if any.
- * @param preserveFunctionCallIds Whether to preserve client-generated
- *     `adk-*` function call and response IDs instead of stripping them.
- *
- * @returns A list of processed contents.
+ * Iterates backward: when an event carries `actions.rewindBeforeInvocationId`,
+ * that marker and every event back to the earliest event of that target
+ * invocation (inclusive) are omitted.
  */
-export function getContents(
-  events: Event[],
+export function filterRewoundEvents(events: readonly Event[]): Event[] {
+  if (
+    !events.some((event) => Boolean(event.actions?.rewindBeforeInvocationId))
+  ) {
+    return [...events];
+  }
+
+  const firstIndexByInvocationId = new Map<string, number>();
+  for (let idx = 0; idx < events.length; idx++) {
+    const invocationId = events[idx].invocationId;
+    if (invocationId && !firstIndexByInvocationId.has(invocationId)) {
+      firstIndexByInvocationId.set(invocationId, idx);
+    }
+  }
+
+  const kept: Event[] = [];
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    const rewindTargetId = event.actions?.rewindBeforeInvocationId;
+    if (rewindTargetId) {
+      const rewindIdx = firstIndexByInvocationId.get(rewindTargetId);
+      if (rewindIdx !== undefined && rewindIdx < i) {
+        i = rewindIdx;
+      }
+    } else {
+      kept.push(event);
+    }
+  }
+
+  kept.reverse();
+  return kept;
+}
+
+function buildContents(
+  events: readonly Event[],
   agentName: string,
   currentBranch?: string,
   currentIsolationScope?: string,
@@ -110,6 +138,34 @@ export function getContents(
     contents.push(content);
   }
   return contents;
+}
+
+/**
+ * Get the contents for the LLM request.
+ *
+ * @param events A list of all session events.
+ * @param agentName The name of the agent.
+ * @param currentBranch The current branch of the agent.
+ * @param currentIsolationScope The isolation scope of the current node, if any.
+ * @param preserveFunctionCallIds Whether to preserve client-generated
+ *     `adk-*` function call and response IDs instead of stripping them.
+ *
+ * @returns A list of processed contents.
+ */
+export function getContents(
+  events: Event[],
+  agentName: string,
+  currentBranch?: string,
+  currentIsolationScope?: string,
+  preserveFunctionCallIds = false,
+): Content[] {
+  return buildContents(
+    filterRewoundEvents(events),
+    agentName,
+    currentBranch,
+    currentIsolationScope,
+    preserveFunctionCallIds,
+  );
 }
 
 function isEventBelongsToBranch(event: Event, currentBranch?: string): boolean {
@@ -352,9 +408,11 @@ export function getCurrentTurnContents(
   currentIsolationScope?: string,
   preserveFunctionCallIds = false,
 ): Content[] {
+  const activeEvents = filterRewoundEvents(events);
+
   // Find the latest event that starts the current turn and process from there.
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
+  for (let i = activeEvents.length - 1; i >= 0; i--) {
+    const event = activeEvents[i];
     if (
       isCompactionEvent(event) ||
       !shouldIncludeEventInContext(event, currentBranch, currentIsolationScope)
@@ -369,11 +427,16 @@ export function getCurrentTurnContents(
             isVisibleForeignPart,
           )))
     ) {
-      return getContents(
-        events.slice(
+      return buildContents(
+        activeEvents.slice(
           turnStart(
-            events,
-            spokenTurnStart(events, i, currentBranch, currentIsolationScope),
+            activeEvents,
+            spokenTurnStart(
+              activeEvents,
+              i,
+              currentBranch,
+              currentIsolationScope,
+            ),
           ),
         ),
         agentName,
@@ -397,7 +460,7 @@ export function getCurrentTurnContents(
  * that a request keeps and that is not a part of the same utterance.
  */
 function spokenTurnStart(
-  events: Event[],
+  events: readonly Event[],
   anchor: number,
   currentBranch?: string,
   currentIsolationScope?: string,
@@ -428,7 +491,7 @@ function spokenTurnStart(
  * sits before it. Left split, the model is shown a result for a call it cannot
  * see — it re-issues the call, and the confirmation never resolves.
  */
-function turnStart(events: Event[], anchor: number): number {
+function turnStart(events: readonly Event[], anchor: number): number {
   const answered = new Set<string>();
   for (const event of events.slice(anchor)) {
     for (const part of event.content?.parts ?? []) {

@@ -35,6 +35,7 @@ const MAX_GCS_BUCKET_LABEL_LENGTH = 63;
 /** Maximum allowed hostname length per RFC 1035. */
 export const MAX_HOSTNAME_LENGTH = 255;
 const USER_NAMESPACE_PREFIX = 'user:';
+const RESERVED_METADATA_FILENAME = 'metadata.json';
 
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 const WHITESPACE_RE = /\s/;
@@ -302,6 +303,36 @@ export function validatePathSegment(value: string, fieldName: string): void {
       `${fieldName} '${value}' must not contain traversal segments.`,
     );
   }
+}
+
+/**
+ * Returns whether `value` is a safe single-segment, session-scoped artifact
+ * filename without a `user:` namespace prefix, leading or trailing whitespace,
+ * control characters, path separators, drive prefixes, traversal segments,
+ * dot-only names, or the reserved `metadata.json` name.
+ *
+ * This is a lexical check on the string only. It does not resolve symlinks and
+ * is not a sandbox.
+ */
+export function isSafeSessionArtifactFilename(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value !== value.trim() ||
+    value.toLowerCase().startsWith(USER_NAMESPACE_PREFIX) ||
+    hasControlChar(value)
+  ) {
+    return false;
+  }
+  try {
+    validatePathSegment(value, 'filename');
+  } catch {
+    return false;
+  }
+  const normalizedName = value.replace(/[ .]+$/, '').toLowerCase();
+  return (
+    normalizedName.length > 0 && normalizedName !== RESERVED_METADATA_FILENAME
+  );
 }
 
 /**

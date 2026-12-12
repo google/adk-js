@@ -8,6 +8,7 @@ import {
   BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
+  BuiltInCodeExecutor,
   DatabaseSessionService,
   FileContentEncoding,
   InMemoryArtifactService,
@@ -23,7 +24,7 @@ import {
   createSession,
   logger,
 } from '@google/adk';
-import type {Content} from '@google/genai';
+import {type Content, GenerateContentResponse, type Part} from '@google/genai';
 import {MikroORM} from '@mikro-orm/core';
 import {SqliteDriver} from '@mikro-orm/sqlite';
 import {execFileSync} from 'node:child_process';
@@ -46,6 +47,7 @@ import {
 } from '../../../src/code_executors/code_executor_context.js';
 import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 import {base64Encode} from '../../../src/utils/env_aware_utils.js';
+import {GeminiStreamingResponseAggregator} from '../../../src/utils/streaming_utils.js';
 
 const INPUT_FILE_KEY = tempInternalStateKey('code_executor_input_files');
 const ERROR_COUNT_KEY = tempInternalStateKey('code_executor_error_counts');
@@ -1000,6 +1002,357 @@ describe('CodeExecutionResponseProcessor', () => {
       );
       expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
       expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+    });
+  });
+
+  describe('BuiltInCodeExecutor image artifacts', () => {
+    const FIXED_TIME = new Date(2025, 0, 1, 12, 0, 0);
+
+    function createBuiltInImageAgent(): LlmAgent {
+      return new LlmAgent({
+        name: 'builtInImageAgent',
+        model: 'gemini-flash-latest',
+        codeExecutor: new BuiltInCodeExecutor(),
+      });
+    }
+
+    async function runBuiltInResponse({
+      parts,
+      withArtifacts = true,
+      useFixedTime = false,
+    }: {
+      parts: Part[];
+      withArtifacts?: boolean;
+      useFixedTime?: boolean;
+    }) {
+      const agent = createBuiltInImageAgent();
+      const withService = withArtifacts
+        ? createContextWithArtifacts(agent)
+        : undefined;
+      const ctx = withService?.ctx ?? createMockInvocationContext(agent);
+      const artifactService = withService?.artifactService;
+      const saveSpy = artifactService
+        ? vi.spyOn(artifactService, 'saveArtifact')
+        : undefined;
+      const llmResponse: LlmResponse = {
+        partial: false,
+        content: {role: 'model', parts},
+      };
+
+      if (useFixedTime) {
+        vi.useFakeTimers();
+        vi.setSystemTime(FIXED_TIME);
+      }
+      try {
+        const events = await collectEvents(
+          responseProcessor.runAsync(ctx, llmResponse),
+        );
+        return {events, llmResponse, artifactService, saveSpy};
+      } finally {
+        if (useFixedTime) {
+          vi.useRealTimers();
+        }
+      }
+    }
+
+    it('saves named and timestamped image parts as artifacts and yields one event', async () => {
+      const image1Data = base64Encode('image-one');
+      const image2Data = base64Encode('image-two');
+      const {events, llmResponse, saveSpy} = await runBuiltInResponse({
+        useFixedTime: true,
+        parts: [
+          {
+            inlineData: {
+              mimeType: 'image/png',
+              data: image1Data,
+              displayName: 'chart1.png',
+            },
+          },
+          {text: 'this is text'},
+          {inlineData: {mimeType: 'image/jpeg', data: image2Data}},
+        ],
+      });
+
+      const expectedGeneratedName = '20250101_120000.jpeg';
+      expect(saveSpy).toHaveBeenCalledTimes(2);
+      expect(saveSpy).toHaveBeenCalledWith({
+        filename: 'chart1.png',
+        artifact: {inlineData: {data: image1Data, mimeType: 'image/png'}},
+      });
+      expect(saveSpy).toHaveBeenCalledWith({
+        filename: expectedGeneratedName,
+        artifact: {inlineData: {data: image2Data, mimeType: 'image/jpeg'}},
+      });
+      expect(events).toHaveLength(1);
+      expect(events[0].content).toBeUndefined();
+      expect(events[0].actions.artifactDelta).toEqual({
+        'chart1.png': 0,
+        [expectedGeneratedName]: 0,
+      });
+      expect(llmResponse.content?.parts).toEqual([
+        {text: 'Saved as artifact: chart1.png. '},
+        {text: 'this is text'},
+        {text: `Saved as artifact: ${expectedGeneratedName}. `},
+      ]);
+    });
+
+    it.each([
+      {
+        label: 'unnamed images generated in the same second',
+        displayName: undefined,
+        savedNames: [
+          '20250101_120000.png',
+          '20250101_120000_1.png',
+          '20250101_120000_2.png',
+        ],
+      },
+      {
+        label: 'images sharing the same displayName',
+        displayName: 'chart.png',
+        savedNames: ['chart.png', 'chart_1.png', 'chart_2.png'],
+      },
+      {
+        label: 'images sharing a leading-dot displayName without an extension',
+        displayName: '.hidden',
+        savedNames: ['.hidden', '.hidden_1', '.hidden_2'],
+      },
+    ])(
+      'deduplicates colliding artifact names for $label within one response',
+      async ({displayName, savedNames}) => {
+        const payloads = ['chart one', 'chart two', 'chart three'].map((raw) =>
+          base64Encode(raw),
+        );
+        const {events, llmResponse, artifactService} = await runBuiltInResponse(
+          {
+            useFixedTime: true,
+            parts: payloads.map((data) => ({
+              inlineData: {
+                mimeType: 'image/png',
+                data,
+                ...(displayName !== undefined ? {displayName} : {}),
+              },
+            })),
+          },
+        );
+
+        expect(events).toHaveLength(1);
+        expect(events[0].actions.artifactDelta).toEqual(
+          Object.fromEntries(savedNames.map((name) => [name, 0])),
+        );
+        expect((llmResponse.content?.parts ?? []).map((p) => p.text)).toEqual(
+          savedNames.map((name) => `Saved as artifact: ${name}. `),
+        );
+
+        for (let i = 0; i < savedNames.length; i++) {
+          const loaded = await artifactService?.loadArtifact({
+            filename: savedNames[i],
+          });
+          expect(loaded?.inlineData?.data).toBe(payloads[i]);
+        }
+      },
+    );
+
+    it('emits no event and does not require an artifact service when response has no images', async () => {
+      const withService = await runBuiltInResponse({
+        parts: [{text: 'The answer is 42.'}],
+      });
+      expect(withService.events).toEqual([]);
+      expect(withService.saveSpy).not.toHaveBeenCalled();
+      expect(withService.llmResponse.content?.parts).toEqual([
+        {text: 'The answer is 42.'},
+      ]);
+
+      const withoutService = await runBuiltInResponse({
+        parts: [{text: 'Plain answer'}],
+        withArtifacts: false,
+      });
+      expect(withoutService.events).toEqual([]);
+    });
+
+    it('throws when an image part is present and artifactService is unset', async () => {
+      await expect(
+        runBuiltInResponse({
+          parts: [
+            {inlineData: {mimeType: 'image/png', data: base64Encode('img')}},
+          ],
+          withArtifacts: false,
+        }),
+      ).rejects.toThrow('Artifact service is not initialized.');
+    });
+
+    it('falls back to deduplicated timestamped filenames for invalid displayNames and unsafe MIME subtypes', async () => {
+      const invalidNames: unknown[] = [
+        'user:shared.png',
+        '../../escape.png',
+        'metadata.json',
+        123,
+      ];
+      const parts: Part[] = JSON.parse(
+        JSON.stringify([
+          ...invalidNames.map((displayName, i) => ({
+            inlineData: {
+              mimeType: 'image/png',
+              data: base64Encode(`fallback-${i}`),
+              displayName,
+            },
+          })),
+          {
+            inlineData: {
+              mimeType: 'image/../../x',
+              data: base64Encode('raw-bytes'),
+            },
+          },
+        ]),
+      );
+
+      const {events, llmResponse, artifactService} = await runBuiltInResponse({
+        parts,
+        useFixedTime: true,
+      });
+
+      const expectedNames = [
+        '20250101_120000.png',
+        '20250101_120000_1.png',
+        '20250101_120000_2.png',
+        '20250101_120000_3.png',
+        '20250101_120000.bin',
+      ];
+      expect(events).toHaveLength(1);
+      expect(events[0].actions.artifactDelta).toEqual(
+        Object.fromEntries(expectedNames.map((name) => [name, 0])),
+      );
+      expect((llmResponse.content?.parts ?? []).map((p) => p.text)).toEqual(
+        expectedNames.map((name) => `Saved as artifact: ${name}. `),
+      );
+      await expect(
+        artifactService?.loadArtifact({filename: 'user:shared.png'}),
+      ).resolves.toBeUndefined();
+      const loadedBin = await artifactService?.loadArtifact({
+        filename: '20250101_120000.bin',
+      });
+      expect(loadedBin?.inlineData?.data).toBe(base64Encode('raw-bytes'));
+    });
+
+    it('records an own artifactDelta entry when displayName is __proto__', async () => {
+      const {events} = await runBuiltInResponse({
+        parts: [
+          {
+            inlineData: {
+              mimeType: 'image/png',
+              data: base64Encode('proto-bytes'),
+              displayName: '__proto__',
+            },
+          },
+        ],
+      });
+
+      expect(events).toHaveLength(1);
+      const delta = events[0].actions.artifactDelta;
+      expect(Object.hasOwn(delta, '__proto__')).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(delta, '__proto__')?.value).toBe(
+        0,
+      );
+      expect(Object.getPrototypeOf(delta)).toBe(Object.prototype);
+    });
+
+    it('validates all image parts atomically before saving artifacts or rewriting parts', async () => {
+      const validData = base64Encode('valid-image');
+      const agent = createBuiltInImageAgent();
+      const {ctx, artifactService} = createContextWithArtifacts(agent);
+      const saveSpy = vi.spyOn(artifactService, 'saveArtifact');
+      const llmResponse: LlmResponse = JSON.parse(
+        JSON.stringify({
+          partial: false,
+          content: {
+            role: 'model',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'image/png',
+                  data: validData,
+                  displayName: 'first.png',
+                },
+              },
+              {inlineData: {mimeType: 'image/png', data: 123}},
+            ],
+          },
+        }),
+      );
+
+      await expect(
+        collectEvents(responseProcessor.runAsync(ctx, llmResponse)),
+      ).rejects.toThrow(TypeError);
+
+      expect(saveSpy).not.toHaveBeenCalled();
+      expect(llmResponse.content?.parts?.[0]?.inlineData).toEqual({
+        mimeType: 'image/png',
+        data: validData,
+        displayName: 'first.png',
+      });
+      expect(llmResponse.content?.parts?.[0]?.text).toBeUndefined();
+    });
+
+    it('replaces image parts without mutating already-yielded partial progressive streaming parts', async () => {
+      const {ctx} = createContextWithArtifacts(createBuiltInImageAgent());
+      const imageData = base64Encode('streamed-image');
+      const aggregator = new GeminiStreamingResponseAggregator({
+        isProgressiveMode: true,
+      });
+      const chunk = new GenerateContentResponse();
+      chunk.candidates = [
+        {
+          content: {
+            role: 'model',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'image/png',
+                  data: imageData,
+                  displayName: 'streamed.png',
+                },
+              },
+            ],
+          },
+        },
+      ];
+
+      const partialResponses: LlmResponse[] = [];
+      for await (const res of aggregator.processResponse(chunk)) {
+        partialResponses.push(res);
+      }
+      expect(partialResponses).toHaveLength(1);
+      const partialResponse = partialResponses[0];
+      expect(partialResponse.partial).toBe(true);
+      expect(
+        await collectEvents(responseProcessor.runAsync(ctx, partialResponse)),
+      ).toEqual([]);
+
+      const finalResponse = aggregator.close();
+      expect(finalResponse).toBeDefined();
+      if (!finalResponse) {
+        throw new Error('Expected finalResponse from aggregator.close()');
+      }
+
+      const finalEvents = await collectEvents(
+        responseProcessor.runAsync(ctx, finalResponse),
+      );
+
+      expect(partialResponse.content?.parts?.[0]?.inlineData).toEqual({
+        mimeType: 'image/png',
+        data: imageData,
+        displayName: 'streamed.png',
+      });
+      expect(partialResponse.content?.parts?.[0]?.text).toBeUndefined();
+      expect(finalResponse.content?.parts?.[0]).toEqual({
+        text: 'Saved as artifact: streamed.png. ',
+      });
+      expect(finalResponse.content?.parts?.[0]).not.toBe(
+        partialResponse.content?.parts?.[0],
+      );
+      expect(finalEvents).toHaveLength(1);
+      expect(finalEvents[0].actions.artifactDelta).toEqual({
+        'streamed.png': 0,
+      });
     });
   });
 

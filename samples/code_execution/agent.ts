@@ -12,8 +12,8 @@
  *
  * By default the agent uses `BuiltInCodeExecutor`, so the model runs the code
  * server-side with Gemini's code execution tool. Nothing runs on your
- * machine, and the code and its output come back as parts of the model
- * response.
+ * machine, the code and its output come back as parts of the model
+ * response, and any generated images are saved as session artifacts.
  *
  * Set ADK_SAMPLE_CODE_EXECUTOR to run the code client-side instead. ADK then
  * finds the first ```tool_code or ```python block in the model response, runs
@@ -34,12 +34,6 @@
  *     Optional env vars: ADK_SAMPLE_GKE_NAMESPACE, ADK_SAMPLE_GKE_IMAGE,
  *     ADK_SAMPLE_KUBECONFIG_PATH, and ADK_SAMPLE_KUBECONFIG_CONTEXT.
  * Any other value of ADK_SAMPLE_CODE_EXECUTOR is an error.
- *
- * The model is pinned to `gemini-2.5-flash` rather than the floating
- * `gemini-flash-latest` alias the other samples use. `BuiltInCodeExecutor`
- * accepts only a model name with a Gemini version of 2 or higher in it, and
- * it throws `Gemini code execution tool is not supported for model
- * gemini-flash-latest` for the alias.
  *
  * The instruction is ported verbatim from the main branch of adk-python's
  * `contributing/samples/code_execution/code_execution` sample. That text tells
@@ -189,7 +183,7 @@ function createCodeExecutor(): BaseCodeExecutor {
 
 export const rootAgent = new LlmAgent({
   name: 'data_science_agent',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-flash-latest',
   instruction: INSTRUCTION,
   codeExecutor: createCodeExecutor(),
 });

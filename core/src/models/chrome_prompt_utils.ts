@@ -237,8 +237,7 @@ export function extractSystemInstruction(llmRequest: LlmRequest): string {
  *
  * Turns:
  *
- *     You are an agent. Your internal name is "rerank_11".
- *     The description about you is "..."
+ *     You are an agent. Your internal name is "rerank_11". The description about you is "...".
  *
  *     <the actual instruction>
  *
@@ -249,7 +248,7 @@ export function extractSystemInstruction(llmRequest: LlmRequest): string {
 export function stripAdkIdentityPreamble(systemPrompt: string): string {
   return systemPrompt
     .replace(/^You are an agent\. Your internal name is "[^"]*"\.\s*/m, '')
-    .replace(/^The description about you is "[^"]*"\s*/m, '')
+    .replace(/^The description about you is "[^"]*"\.?\s*/m, '')
     .trimStart();
 }
 
