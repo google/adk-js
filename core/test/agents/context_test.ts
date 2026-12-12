@@ -198,6 +198,32 @@ describe('Context', () => {
       });
     });
 
+    it('forwards customMetadata to artifactService.saveArtifact', async () => {
+      const artifactService = createMockArtifactService({
+        saveArtifact: vi.fn().mockResolvedValue(1),
+      });
+      const context = new Context({
+        invocationContext: createTestInvocationContext({artifactService}),
+      });
+      const testArtifact: Part = {text: 'test content'};
+
+      const version = await context.saveArtifact(
+        'test-file.txt',
+        testArtifact,
+        {source: 'unit'},
+      );
+
+      expect(version).toBe(1);
+      expect(artifactService.saveArtifact).toHaveBeenCalledWith({
+        filename: 'test-file.txt',
+        artifact: testArtifact,
+        customMetadata: {source: 'unit'},
+      });
+      expect(context.eventActions.artifactDelta).toEqual({
+        'test-file.txt': 1,
+      });
+    });
+
     it('delegates loadArtifact to artifactService', async () => {
       const testArtifact: Part = {text: 'test content'};
       const artifactService = createMockArtifactService({
