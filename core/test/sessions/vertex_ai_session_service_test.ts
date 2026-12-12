@@ -15,6 +15,7 @@ import {
   InputValidationError,
   isCompactedEvent,
   State,
+  type VertexAiCreateSessionRequest,
   VertexAiSessionService,
 } from '@google/adk';
 import {ApiError} from '@google/genai';
@@ -456,6 +457,82 @@ describe('VertexAiSessionService', () => {
       expect(mockClient.createInternal).not.toHaveBeenCalled();
     });
 
+    it('allows undefined ttl and expireTime without throwing and omits both from config', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        ttl: undefined,
+        expireTime: undefined,
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.createInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {},
+      });
+      expect('ttl' in sent.config).toBe(false);
+      expect('expireTime' in sent.config).toBe(false);
+    });
+
+    it('forwards displayName and labels to the create config when provided', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        displayName: 'Support Session',
+        labels: {env: 'dev', team: 'core'},
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {
+          displayName: 'Support Session',
+          labels: {env: 'dev', team: 'core'},
+        },
+      });
+    });
+
+    it('omits displayName and labels from the create config when undefined', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        displayName: undefined,
+        labels: undefined,
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.createInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {},
+      });
+      expect('displayName' in sent.config).toBe(false);
+      expect('labels' in sent.config).toBe(false);
+    });
+
+    it('omits displayName and labels from the create config when null at runtime', async () => {
+      const request: VertexAiCreateSessionRequest = {
+        appName: '12345',
+        userId: 'testUser',
+      };
+      Object.assign(request, {displayName: null, labels: null});
+
+      await service.createSession(request);
+
+      expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.createInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {},
+      });
+      expect('displayName' in sent.config).toBe(false);
+      expect('labels' in sent.config).toBe(false);
+    });
+
     it.each([
       ['only temp: keys', {[`${State.TEMP_PREFIX}scratch`]: 'ephemeral'}],
       ['only __adk_internal_* keys', {__adk_internal_checkpoint: 'hidden'}],
@@ -653,6 +730,34 @@ describe('VertexAiSessionService', () => {
 
       expect(session?.events[0].groundingMetadata).toEqual(groundingMetadata);
     });
+
+    it.each(['null', 123, true, [], null])(
+      'decodes non-object fallback content and groundingMetadata (%j) to undefined when rawEvent is absent',
+      async (invalidValue) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'projects/p/locations/l/sessions/s/events/e1',
+              invocationId: 'inv-1',
+              author: 'agent',
+              content: invalidValue,
+              timestamp: '2026-04-09T13:00:00Z',
+              eventMetadata: {groundingMetadata: invalidValue},
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'my-session-id',
+        });
+
+        expect(session?.events).toHaveLength(1);
+        expect(session?.events[0].content).toBeUndefined();
+        expect(session?.events[0].groundingMetadata).toBeUndefined();
+      },
+    );
 
     it('slices events based on numRecentEvents', async () => {
       mockClient.events.listInternal.mockResolvedValue({
@@ -1130,6 +1235,50 @@ describe('VertexAiSessionService', () => {
           config: {},
         }),
       );
+    });
+
+    it('returns sessions across multiple users with each session id and userId preserved when userId is omitted', async () => {
+      mockClient.listInternal.mockResolvedValue({
+        sessions: [
+          {
+            name: 'projects/p/locations/l/sessions/s1',
+            userId: 'user1',
+            sessionState: {topic: 'billing'},
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s2',
+            userId: 'user2',
+            sessionState: {topic: 'shipping'},
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s3',
+            userId: 'user1',
+            sessionState: {topic: 'returns'},
+          },
+        ],
+      });
+
+      const response = await service.listSessions({appName: '12345'});
+
+      expect(mockClient.listInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.listInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        config: {},
+      });
+      expect('filter' in sent.config).toBe(false);
+      expect(response.sessions).toHaveLength(3);
+      expect(
+        response.sessions.map((s) => ({
+          id: s.id,
+          userId: s.userId,
+          state: s.state,
+        })),
+      ).toEqual([
+        {id: 's1', userId: 'user1', state: {topic: 'billing'}},
+        {id: 's2', userId: 'user2', state: {topic: 'shipping'}},
+        {id: 's3', userId: 'user1', state: {topic: 'returns'}},
+      ]);
     });
 
     it('falls back to defaults in listSessions when state or updateTime is missing', async () => {

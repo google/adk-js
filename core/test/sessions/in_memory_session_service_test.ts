@@ -5,6 +5,7 @@
  */
 
 import {
+  AlreadyExistsError,
   InMemorySessionService,
   Session,
   State,
@@ -206,6 +207,24 @@ describe('InMemorySessionService', () => {
       expect('isAdmin' in Object.prototype).toBe(false);
       expect(merged['app:flag']).toBe(true);
       expect(merged['user:pref']).toBe('dark');
+    });
+
+    it('throws AlreadyExistsError when a whitespace-padded sessionId collides with an existing session', async () => {
+      await service.createSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 'existing-id',
+      });
+
+      await expect(
+        service.createSession({
+          appName: 'app',
+          userId: 'user1',
+          sessionId: '  existing-id  ',
+        }),
+      ).rejects.toThrow(
+        new AlreadyExistsError('Session with id existing-id already exists.'),
+      );
     });
   });
 
@@ -507,8 +526,22 @@ describe('InMemorySessionService', () => {
 
     it('lists every user of the app when userId is omitted', async () => {
       const appName = 'app';
-      await service.createSession({appName, userId: 'user1'});
-      await service.createSession({appName, userId: 'user2'});
+      await service.createSession({
+        appName,
+        userId: 'user1',
+        sessionId: 'session1a',
+        state: {
+          key: 'value1a',
+          'app:shared': 'appVal',
+          'user:pref': 'u1Pref',
+        },
+      });
+      await service.createSession({
+        appName,
+        userId: 'user2',
+        sessionId: 'session2a',
+        state: {key: 'value2a', 'user:pref': 'u2Pref'},
+      });
       await service.createSession({appName: 'other-app', userId: 'user1'});
 
       const response = await service.listSessions({appName});
@@ -519,6 +552,17 @@ describe('InMemorySessionService', () => {
         'user2',
       ]);
       expect(response.totalItems).toBe(2);
+      const byId = new Map(response.sessions.map((s) => [s.id, s]));
+      expect(byId.get('session1a')?.state).toEqual({
+        key: 'value1a',
+        'app:shared': 'appVal',
+        'user:pref': 'u1Pref',
+      });
+      expect(byId.get('session2a')?.state).toEqual({
+        key: 'value2a',
+        'app:shared': 'appVal',
+        'user:pref': 'u2Pref',
+      });
     });
 
     it('limit on empty result → returns pagination metadata with zeros', async () => {
@@ -871,6 +915,44 @@ describe('InMemorySessionService', () => {
         }),
       ).resolves.not.toThrow();
     });
+
+    it('prunes empty user and app maps when the last session is deleted', async () => {
+      const s1 = await service.createSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's1',
+      });
+      const s2 = await service.createSession({
+        appName: 'app',
+        userId: 'user2',
+        sessionId: 's2',
+      });
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+
+      try {
+        await service.deleteSession({
+          appName: 'app',
+          userId: 'user2',
+          sessionId: 's2',
+        });
+        await service.appendEvent({session: s2, event: createEvent()});
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Failed to append event to session s2: userId user2 not in sessions[appName]',
+        );
+
+        await service.deleteSession({
+          appName: 'app',
+          userId: 'user1',
+          sessionId: 's1',
+        });
+        await service.appendEvent({session: s1, event: createEvent()});
+        expect(warnSpy).toHaveBeenCalledWith(
+          'Failed to append event to session s1: appName app not in sessions',
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
   });
 
   describe('appendEvent', () => {
@@ -955,22 +1037,43 @@ describe('InMemorySessionService', () => {
         sessionId: session.id,
       });
       expect(stored?.state).toEqual({kept: 'value'});
+      expect(stored?.events[0]?.actions.stateDelta).toEqual({kept: 'value'});
     });
 
     it('handles non-existent app/user/session gracefully', async () => {
-      const session: Session = {
-        id: 'fake-session',
-        appName: 'fake-app',
-        userId: 'fake-user',
-        state: {},
-        events: [],
-        lastUpdateTime: 0,
-      };
-      const event = createEvent({timestamp: Date.now()});
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        const session: Session = {
+          id: 'fake-session',
+          appName: 'fake-app',
+          userId: 'fake-user',
+          state: {existing: 'ok'},
+          events: [],
+          lastUpdateTime: 123,
+        };
+        const event = createEvent({
+          timestamp: 999,
+          actions: createEventActions({
+            stateDelta: {
+              [`${State.TEMP_PREFIX}draft`]: 'ephemeral',
+              kept: 'value',
+            },
+          }),
+        });
 
-      // Should just log warnings and return event
-      const returnedEvent = await service.appendEvent({session, event});
-      expect(returnedEvent).toBe(event);
+        // Should just log warnings and return event without mutating caller objects
+        const returnedEvent = await service.appendEvent({session, event});
+        expect(returnedEvent).toBe(event);
+        expect(session.events).toEqual([]);
+        expect(session.lastUpdateTime).toBe(123);
+        expect(session.state).toEqual({existing: 'ok'});
+        expect(event.actions.stateDelta).toEqual({
+          [`${State.TEMP_PREFIX}draft`]: 'ephemeral',
+          kept: 'value',
+        });
+      } finally {
+        warnSpy.mockRestore();
+      }
     });
 
     it('logs a warning when appName is not in sessions', async () => {
@@ -1044,6 +1147,159 @@ describe('InMemorySessionService', () => {
         'Failed to append event to session unknown-session: sessionId unknown-session not in sessions[appName][userId]',
       );
       warnSpy.mockRestore();
+    });
+
+    it('preserves write-order stamps for out-of-order app:, user:, and session deltas', async () => {
+      const session = await service.createSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's1',
+        state: {'app:k': 'initApp', 'user:k': 'initUser', sk: 'initSession'},
+      });
+
+      const olderDelta: Record<string, unknown> = {};
+      const olderState = new State(session.state, olderDelta);
+      olderState.set('app:k', 'olderApp');
+      olderState.set('user:k', 'olderUser');
+      olderState.set('sk', 'olderSession');
+
+      const newerDelta: Record<string, unknown> = {};
+      const newerState = new State(session.state, newerDelta);
+      newerState.set('app:k', 'newerApp');
+      newerState.set('user:k', 'newerUser');
+      newerState.set('sk', 'newerSession');
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-newer',
+          timestamp: 2000,
+          actions: createEventActions({stateDelta: newerDelta}),
+        }),
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-older',
+          timestamp: 1000,
+          actions: createEventActions({stateDelta: olderDelta}),
+        }),
+      });
+
+      const reloaded = await service.getSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's1',
+      });
+      expect(reloaded?.state).toEqual({
+        'app:k': 'newerApp',
+        'user:k': 'newerUser',
+        sk: 'newerSession',
+      });
+
+      const next = await service.createSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's2',
+      });
+      expect(next.state).toEqual({
+        'app:k': 'newerApp',
+        'user:k': 'newerUser',
+      });
+
+      // Cross-session app: and user: deltas remain independent of another
+      // session's write stamps.
+      const s2Delta: Record<string, unknown> = {};
+      const s2State = new State(next.state, s2Delta);
+      s2State.set('app:k', 'fromS2');
+      s2State.set('user:k', 'fromS2User');
+
+      const s1Delta: Record<string, unknown> = {};
+      const s1State = new State(session.state, s1Delta);
+      s1State.set('app:k', 'fromS1');
+      s1State.set('user:k', 'fromS1User');
+
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          id: 'evt-s1',
+          actions: createEventActions({stateDelta: s1Delta}),
+        }),
+      });
+      await service.appendEvent({
+        session: next,
+        event: createEvent({
+          id: 'evt-s2',
+          actions: createEventActions({stateDelta: s2Delta}),
+        }),
+      });
+
+      const reloadedS2 = await service.getSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's2',
+      });
+      expect(reloadedS2?.state).toMatchObject({
+        'app:k': 'fromS2',
+        'user:k': 'fromS2User',
+      });
+    });
+
+    it('isolates stored events and scoped state from post-call mutations', async () => {
+      const initialAppCfg = {mode: 'safe'};
+      const initialUserCfg = {theme: 'light'};
+      const initialNested = {count: 1};
+      const session = await service.createSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's1',
+        state: {
+          'app:cfg': initialAppCfg,
+          'user:cfg': initialUserCfg,
+          nested: initialNested,
+        },
+      });
+      initialAppCfg.mode = 'mutated';
+      initialUserCfg.theme = 'dark';
+      initialNested.count = 999;
+
+      const deltaNested = {count: 2};
+      const deltaAppCfg = {flag: true};
+      const deltaUserCfg = {level: 1};
+      const event = createEvent({
+        invocationId: 'inv-isolate',
+        author: 'model',
+        content: {role: 'model', parts: [{text: 'original'}]},
+        actions: createEventActions({
+          stateDelta: {
+            'app:deltaCfg': deltaAppCfg,
+            'user:deltaCfg': deltaUserCfg,
+            nested: deltaNested,
+          },
+        }),
+      });
+      await service.appendEvent({session, event});
+
+      deltaNested.count = 888;
+      if (event.content?.parts?.[0]) {
+        event.content.parts[0].text = 'mutated';
+      }
+      deltaAppCfg.flag = false;
+      deltaUserCfg.level = 99;
+
+      const reloaded = await service.getSession({
+        appName: 'app',
+        userId: 'user1',
+        sessionId: 's1',
+      });
+      expect(reloaded?.events[0]?.content?.parts?.[0]?.text).toBe('original');
+      expect(reloaded?.state).toEqual({
+        'app:cfg': {mode: 'safe'},
+        'app:deltaCfg': {flag: true},
+        'user:cfg': {theme: 'light'},
+        'user:deltaCfg': {level: 1},
+        nested: {count: 2},
+      });
     });
   });
 
@@ -1127,20 +1383,29 @@ describe('InMemorySessionService', () => {
       const session = await service.createSession({
         appName: 'app',
         userId: 'user',
+        state: {'app:k': 'v0', 'user:k': 'u0'},
       });
+      const initialUpdateTime = session.lastUpdateTime;
       const event = createEvent({
         invocationId: 'invocation',
         author: 'model',
+        timestamp: initialUpdateTime + 5000,
         content: {
           role: 'model',
           parts: [{text: 'partial_text'}],
         },
         partial: true,
+        actions: createEventActions({
+          stateDelta: {'app:k': 'v1', 'user:k': 'u1', local: 'x'},
+        }),
       });
 
-      await service.appendEvent({session, event});
+      const returned = await service.appendEvent({session, event});
 
+      expect(returned).toBe(event);
       expect(session.events).toEqual([]);
+      expect(session.lastUpdateTime).toBe(initialUpdateTime);
+      expect(session.state).toEqual({'app:k': 'v0', 'user:k': 'u0'});
 
       const retrievedSession = await service.getSession({
         appName: 'app',
@@ -1148,6 +1413,14 @@ describe('InMemorySessionService', () => {
         sessionId: session.id,
       });
       expect(retrievedSession?.events).toEqual([]);
+      expect(retrievedSession?.lastUpdateTime).toBe(initialUpdateTime);
+      expect(retrievedSession?.state).toEqual({'app:k': 'v0', 'user:k': 'u0'});
+
+      const sibling = await service.createSession({
+        appName: 'app',
+        userId: 'user',
+      });
+      expect(sibling.state).toEqual({'app:k': 'v0', 'user:k': 'u0'});
     });
   });
 
@@ -1432,6 +1705,52 @@ describe('InMemorySessionService createSession session id', () => {
     });
     expect(found?.id).toBe(session.id);
   });
+
+  it('finds and deletes a session when getSession or deleteSession receives a padded id', async () => {
+    await service.createSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'abc',
+    });
+
+    const found = await service.getSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: ' abc ',
+    });
+    expect(found?.id).toBe('abc');
+
+    await service.deleteSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: ' abc ',
+    });
+
+    const afterDelete = await service.getSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'abc',
+    });
+    expect(afterDelete).toBeUndefined();
+  });
+
+  it('reuses an existing session when getOrCreateSession receives a padded id', async () => {
+    await service.createSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: 'abc',
+      state: {step: 1},
+    });
+
+    const existing = await service.getOrCreateSession({
+      appName: 'app',
+      userId: 'user',
+      sessionId: ' abc ',
+    });
+
+    expect(existing.id).toBe('abc');
+    expect(existing.state).toEqual({step: 1});
+  });
 });
 
 const initial = {
@@ -1484,6 +1803,14 @@ describe('InMemorySessionService initial scoped state', () => {
 
   it('stores only session-scoped initial keys in the session record', async () => {
     const {service, first} = await seededService();
+    await service.appendEvent({
+      session: first,
+      event: createEvent({
+        actions: createEventActions({
+          stateDelta: {'app:theme': 'light', 'user:language': 'fr'},
+        }),
+      }),
+    });
     const stored = (
       service as unknown as {
         sessions: Record<string, Record<string, Record<string, Session>>>;
@@ -1620,13 +1947,39 @@ describe('InMemorySessionService initial scoped state', () => {
       errorCode: 'ERROR_CODE',
       errorMessage: 'error message',
       interrupted: true,
+      usageMetadata: {
+        promptTokenCount: 4,
+        candidatesTokenCount: 5,
+        totalTokenCount: 9,
+      },
+      citationMetadata: {
+        citations: [
+          {
+            startIndex: 0,
+            endIndex: 10,
+            uri: 'https://example.com/source',
+            title: 'Example Source',
+          },
+        ],
+      },
       groundingMetadata: {webSearchQueries: ['query-1']},
       customMetadata: {
         customKey: 'customValue',
         nested_key: {trace_id: 'trace-123'},
       },
     });
+    const emptyCitationEvent = createEvent({
+      invocationId: 'inv-empty-citation',
+      author: 'model',
+      usageMetadata: {
+        promptTokenCount: 1,
+        candidatesTokenCount: 2,
+        totalTokenCount: 3,
+      },
+      citationMetadata: {},
+    });
     await service.appendEvent({session, event});
+    await service.appendEvent({session, event: emptyCitationEvent});
 
     const retrieved = await service.getSession({
       appName: 'metadata-app',
@@ -1634,7 +1987,8 @@ describe('InMemorySessionService initial scoped state', () => {
       sessionId: session.id,
     });
 
-    expect(retrieved?.events).toHaveLength(1);
+    expect(retrieved?.events).toHaveLength(2);
     expect(retrieved?.events[0]).toEqual(event);
+    expect(retrieved?.events[1]).toEqual(emptyCitationEvent);
   });
 });

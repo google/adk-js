@@ -7,6 +7,7 @@
 import {AGENT_CARD_PATH, AgentCard} from '@a2a-js/sdk';
 import * as adk from '@google/adk';
 import {
+  AlreadyExistsError,
   App,
   BaseAgent,
   BaseArtifactService,
@@ -1053,6 +1054,73 @@ describe('AdkWebServer', () => {
         appName: 'testApp',
         userId: 'testUser',
         sessionId: 'existing',
+      });
+      expect(stored?.state).toEqual({original: true});
+    });
+
+    it('returns 400 when concurrent POST /sessions/:sessionId races with createSession', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-path-id',
+        state: {original: true},
+      });
+
+      const getSessionSpy = vi
+        .spyOn(sessionService, 'getSession')
+        .mockResolvedValueOnce(undefined);
+
+      try {
+        await expect(
+          client.post('/apps/testApp/users/testUser/sessions/race-path-id', {
+            state: {overwritten: true},
+          }),
+        ).rejects.toMatchObject({
+          response: {status: 400},
+          message: 'Session with id race-path-id already exists.',
+        });
+      } finally {
+        getSessionSpy.mockRestore();
+      }
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-path-id',
+      });
+      expect(stored?.state).toEqual({original: true});
+    });
+
+    it('returns 400 when concurrent POST /sessions races with createSession', async () => {
+      await sessionService.createSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-body-id',
+        state: {original: true},
+      });
+
+      const getSessionSpy = vi
+        .spyOn(sessionService, 'getSession')
+        .mockResolvedValueOnce(undefined);
+
+      try {
+        await expect(
+          client.post('/apps/testApp/users/testUser/sessions', {
+            sessionId: 'race-body-id',
+            state: {overwritten: true},
+          }),
+        ).rejects.toMatchObject({
+          response: {status: 400},
+          message: 'Session with id race-body-id already exists.',
+        });
+      } finally {
+        getSessionSpy.mockRestore();
+      }
+
+      const stored = await sessionService.getSession({
+        appName: 'testApp',
+        userId: 'testUser',
+        sessionId: 'race-body-id',
       });
       expect(stored?.state).toEqual({original: true});
     });
@@ -4425,6 +4493,65 @@ describe('AdkWebServer', () => {
         expect(response.data?.output.state).toEqual({count: 1});
       });
 
+      it.each(['async_create_session', 'create_session'])(
+        'returns 409 when %s receives a duplicate session_id',
+        async (classMethod) => {
+          await sessionService.createSession({
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'dup-engine-id',
+            state: {original: true},
+          });
+
+          await expect(
+            client.post('/api/reasoning_engine', {
+              class_method: classMethod,
+              input: {
+                user_id: 'u1',
+                session_id: 'dup-engine-id',
+                state: {overwritten: true},
+              },
+            }),
+          ).rejects.toMatchObject({
+            response: {status: 409},
+            message: 'Session with id dup-engine-id already exists.',
+          });
+
+          const stored = await sessionService.getSession({
+            appName: 'testApp',
+            userId: 'u1',
+            sessionId: 'dup-engine-id',
+          });
+          expect(stored?.state).toEqual({original: true});
+        },
+      );
+
+      it('returns 500 when AlreadyExistsError is thrown after an agent run starts on /api/reasoning_engine', async () => {
+        const runAsyncSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementationOnce(() => {
+            throw new AlreadyExistsError('resource conflict during run');
+          });
+
+        try {
+          await expect(
+            client.post('/api/reasoning_engine', {
+              class_method: 'query',
+              input: {
+                user_id: 'u1',
+                session_id: 'run-conflict-id',
+                message: 'hi',
+              },
+            }),
+          ).rejects.toMatchObject({
+            response: {status: 500},
+            message: expect.stringContaining('resource conflict during run'),
+          });
+        } finally {
+          runAsyncSpy.mockRestore();
+        }
+      });
+
       it('gets a session with async_get_session', async () => {
         await sessionService.createSession({
           appName: 'testApp',
@@ -4844,6 +4971,70 @@ describe('AdkWebServer', () => {
           }
         },
       );
+
+      it('returns 409 when getOrCreateSession throws AlreadyExistsError before streaming', async () => {
+        const getOrCreateSpy = vi
+          .spyOn(sessionService, 'getOrCreateSession')
+          .mockRejectedValueOnce(
+            new AlreadyExistsError(
+              'Session with id dup-stream-id already exists.',
+            ),
+          );
+
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'async_stream_query',
+              input: {
+                user_id: 'u1',
+                session_id: 'dup-stream-id',
+                message: 'Hello',
+              },
+            }),
+          });
+
+          expect(res.status).toBe(409);
+          expect(await res.json()).toEqual({
+            error: 'Session with id dup-stream-id already exists.',
+          });
+        } finally {
+          getOrCreateSpy.mockRestore();
+        }
+      });
+
+      it('returns 500 when AlreadyExistsError is thrown after an agent run starts on /api/stream_reasoning_engine', async () => {
+        const runAsyncSpy = vi
+          .spyOn(Runner.prototype, 'runAsync')
+          .mockImplementationOnce(() => {
+            throw new AlreadyExistsError('resource conflict during stream run');
+          });
+
+        try {
+          const res = await fetch(`${server.url}/api/stream_reasoning_engine`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              class_method: 'async_stream_query',
+              input: {
+                user_id: 'u1',
+                session_id: 'run-conflict-stream-id',
+                message: 'Hello',
+              },
+            }),
+          });
+
+          expect(res.status).toBe(500);
+          expect(await res.json()).toEqual({
+            error: expect.stringContaining(
+              'resource conflict during stream run',
+            ),
+          });
+        } finally {
+          runAsyncSpy.mockRestore();
+        }
+      });
     });
   });
 

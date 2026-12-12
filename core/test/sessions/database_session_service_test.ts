@@ -5,6 +5,7 @@
  */
 
 import {
+  AlreadyExistsError,
   createEvent,
   createEventActions,
   createSession,
@@ -2406,13 +2407,17 @@ describe('DatabaseSessionService', () => {
         appName,
         userId: 'other-user',
         sessionId: 'other-session',
-        state: {[stateKey]: 'other-user'},
+        state: {
+          [stateKey]: 'other-user',
+          [`${State.APP_PREFIX}shared`]: 'appVal',
+          local: 'other',
+        },
       });
       const created = await service.createSession({
         appName,
         userId: '',
         sessionId: 'empty-1',
-        state: {[stateKey]: 'empty-user'},
+        state: {[stateKey]: 'empty-user', local: 'empty-local'},
       });
       await service.createSession({appName, userId: '', sessionId: 'empty-2'});
 
@@ -2431,10 +2436,21 @@ describe('DatabaseSessionService', () => {
         'other-session',
       ]);
       expect(allUsers.totalItems).toBe(3);
-      expect(
-        allUsers.sessions.find((session) => session.userId === 'other-user')
-          ?.state[stateKey],
-      ).toBe('other-user');
+      const allById = new Map(allUsers.sessions.map((s) => [s.id, s]));
+      expect(allById.get('other-session')?.state).toEqual({
+        [stateKey]: 'other-user',
+        [`${State.APP_PREFIX}shared`]: 'appVal',
+        local: 'other',
+      });
+      expect(allById.get('empty-1')?.state).toEqual({
+        [stateKey]: 'empty-user',
+        [`${State.APP_PREFIX}shared`]: 'appVal',
+        local: 'empty-local',
+      });
+      expect(allById.get('empty-2')?.state).toEqual({
+        [stateKey]: 'empty-user',
+        [`${State.APP_PREFIX}shared`]: 'appVal',
+      });
 
       const response = await service.listSessions({
         appName,
@@ -2490,6 +2506,80 @@ describe('DatabaseSessionService', () => {
     await expect(
       service.appendEvent({session: ghostSession, event}),
     ).rejects.toThrow('Session missing not found');
+  });
+
+  it('translates a concurrent UniqueConstraintViolationException on createSession into AlreadyExistsError', async () => {
+    await service.createSession({
+      appName: 'race-app',
+      userId: 'u1',
+      sessionId: 's-race',
+    });
+
+    const origFork = suiteOrm.em.fork.bind(suiteOrm.em);
+    let skippedFirstSessionLookup = false;
+    const forkSpy = vi
+      .spyOn(suiteOrm.em, 'fork')
+      .mockImplementation((...args) => {
+        const em = origFork(...args);
+        if (!skippedFirstSessionLookup) {
+          const origFindOne = em.findOne.bind(em);
+          vi.spyOn(em, 'findOne').mockImplementation(
+            async (entityName, where, options) => {
+              if (!skippedFirstSessionLookup && entityName === StorageSession) {
+                skippedFirstSessionLookup = true;
+                return null;
+              }
+              return origFindOne(entityName, where, options);
+            },
+          );
+        }
+        return em;
+      });
+
+    try {
+      const raceAttempt = service.createSession({
+        appName: 'race-app',
+        userId: 'u1',
+        sessionId: 's-race',
+      });
+      await expect(raceAttempt).rejects.toBeInstanceOf(AlreadyExistsError);
+      await expect(raceAttempt).rejects.toThrow(
+        'Session with id s-race already exists.',
+      );
+    } finally {
+      forkSpy.mockRestore();
+    }
+  });
+
+  it('rethrows UniqueConstraintViolationException on createSession when the session row does not exist', async () => {
+    const simulatedError = Object.assign(
+      new Error('simulated app_states conflict'),
+      {name: 'UniqueConstraintViolationException'},
+    );
+    const origFork = suiteOrm.em.fork.bind(suiteOrm.em);
+    let injectedFlushFailure = false;
+    const forkSpy = vi
+      .spyOn(suiteOrm.em, 'fork')
+      .mockImplementation((...args) => {
+        const em = origFork(...args);
+        if (!injectedFlushFailure) {
+          injectedFlushFailure = true;
+          vi.spyOn(em, 'flush').mockRejectedValueOnce(simulatedError);
+        }
+        return em;
+      });
+
+    try {
+      await expect(
+        service.createSession({
+          appName: 'race-app',
+          userId: 'u1',
+          sessionId: 's-distinct',
+        }),
+      ).rejects.toBe(simulatedError);
+    } finally {
+      forkSpy.mockRestore();
+    }
   });
 
   it('should fail with incompatible schema version', async () => {
@@ -3003,6 +3093,7 @@ describe('DatabaseSessionService', () => {
         invocationId: 'invocation',
         author: 'user',
         branch: 'main',
+        timestamp: 1000,
         content: {
           role: 'user',
           parts: [{text: 'test_text'}],
@@ -3018,12 +3109,40 @@ describe('DatabaseSessionService', () => {
         errorCode: 'error_code',
         errorMessage: 'error_message',
         interrupted: true,
+        usageMetadata: {
+          promptTokenCount: 3,
+          candidatesTokenCount: 4,
+          totalTokenCount: 7,
+        },
+        citationMetadata: {
+          citations: [
+            {
+              startIndex: 0,
+              endIndex: 12,
+              uri: 'https://example.com',
+              title: 'Example',
+            },
+          ],
+        },
         groundingMetadata: {
           webSearchQueries: ['query1'],
         },
+        customMetadata: {customKey: 'customValue'},
+      });
+      const emptyCitationEvent = createEvent({
+        invocationId: 'inv-empty-citation',
+        author: 'model',
+        timestamp: 2000,
+        usageMetadata: {
+          promptTokenCount: 1,
+          candidatesTokenCount: 1,
+          totalTokenCount: 2,
+        },
+        citationMetadata: {},
       });
 
       await service.appendEvent({session, event});
+      await service.appendEvent({session, event: emptyCitationEvent});
 
       const loadedSession = await service.getSession({
         appName: 'test-app',
@@ -3031,9 +3150,51 @@ describe('DatabaseSessionService', () => {
         sessionId: session.id,
       });
 
-      expect(loadedSession?.events).toHaveLength(1);
+      expect(loadedSession?.events).toHaveLength(2);
       expect(loadedSession?.events[0]).toEqual(
         Object.fromEntries(Object.entries(event)),
+      );
+      expect(loadedSession?.events[1]).toEqual(
+        Object.fromEntries(Object.entries(emptyCitationEvent)),
+      );
+
+      const rows = await suiteOrm.driver
+        .getConnection()
+        .execute<Array<{event_data: string}>>(
+          'select event_data from events where session_id = ? order by timestamp asc',
+          ['s-complete-event'],
+        );
+      expect(rows).toHaveLength(2);
+      expect(JSON.parse(rows[0].event_data)).toEqual(
+        expect.objectContaining({
+          usage_metadata: {
+            prompt_token_count: 3,
+            candidates_token_count: 4,
+            total_token_count: 7,
+          },
+          citation_metadata: {
+            citations: [
+              {
+                start_index: 0,
+                end_index: 12,
+                uri: 'https://example.com',
+                title: 'Example',
+              },
+            ],
+          },
+          grounding_metadata: {web_search_queries: ['query1']},
+          custom_metadata: {customKey: 'customValue'},
+        }),
+      );
+      expect(JSON.parse(rows[1].event_data)).toEqual(
+        expect.objectContaining({
+          usage_metadata: {
+            prompt_token_count: 1,
+            candidates_token_count: 1,
+            total_token_count: 2,
+          },
+          citation_metadata: {},
+        }),
       );
     });
 

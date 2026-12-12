@@ -6,6 +6,7 @@
 
 import {cloneDeep} from 'lodash-es';
 
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
 
 import {defineStateProperty} from './internal_state.js';
@@ -140,14 +141,29 @@ export abstract class BaseSessionService {
     if (session) {
       return session;
     }
-    return this.createSession(request);
+    try {
+      return await this.createSession(request);
+    } catch (error: unknown) {
+      if (error instanceof AlreadyExistsError) {
+        const existingSession = await this.getSession({
+          appName: request.appName,
+          userId: request.userId,
+          sessionId: request.sessionId,
+        });
+        if (existingSession) {
+          return existingSession;
+        }
+      }
+      throw error;
+    }
   }
 
   /**
-   * Lists sessions for a user.
+   * Lists sessions for an application, optionally filtered by user.
    *
-   * @param request The request to list sessions.
-   * @return A promise that resolves to a list of sessions for the user.
+   * @param request The request to list sessions. If `userId` is omitted, lists
+   *     sessions for all users of the application.
+   * @return A promise that resolves to a list of sessions.
    */
   abstract listSessions(
     request: ListSessionsRequest,
