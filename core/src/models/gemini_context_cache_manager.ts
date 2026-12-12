@@ -22,6 +22,7 @@ import {
   formatCacheTtlString,
 } from '../agents/context_cache_config.js';
 import {InputValidationError} from '../errors/input_validation_error.js';
+import {recordCacheCreation} from '../telemetry/api/instrumentation.js';
 import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
 import {sha256Hex, stableStringify} from '../utils/hash_utils.js';
 import {logger} from '../utils/logger.js';
@@ -1023,86 +1024,95 @@ export class GeminiContextCacheManager {
   ): Promise<CacheMetadata | undefined> {
     const cacheConfig = requireCacheConfig(llmRequest);
     const model = requireModel(llmRequest);
-    const cacheContents = llmRequest.contents.slice(0, cacheContentsCount);
+    return recordCacheCreation(
+      {
+        cacheContentsCount,
+        model,
+        ttlSeconds: cacheConfig.ttlSeconds,
+      },
+      async () => {
+        const cacheContents = llmRequest.contents.slice(0, cacheContentsCount);
 
-    const createConfig: CreateCachedContentConfig = {
-      contents: cacheContents.length > 0 ? cacheContents : undefined,
-      ttl: formatCacheTtlString(cacheConfig),
-      displayName: `adk-cache-${Math.floor(this.now() / 1000)}-${cacheContentsCount}contents`,
-    };
+        const createConfig: CreateCachedContentConfig = {
+          contents: cacheContents.length > 0 ? cacheContents : undefined,
+          ttl: formatCacheTtlString(cacheConfig),
+          displayName: `adk-cache-${Math.floor(this.now() / 1000)}-${cacheContentsCount}contents`,
+        };
 
-    if (llmRequest.config?.systemInstruction) {
-      createConfig.systemInstruction = llmRequest.config.systemInstruction;
-      logger.debug(
-        `Added system instruction to cache config (length=${contentUnionCharacterCount(llmRequest.config.systemInstruction)})`,
-      );
-    }
+        if (llmRequest.config?.systemInstruction) {
+          createConfig.systemInstruction = llmRequest.config.systemInstruction;
+          logger.debug(
+            `Added system instruction to cache config (length=${contentUnionCharacterCount(llmRequest.config.systemInstruction)})`,
+          );
+        }
 
-    if (llmRequest.config?.tools) {
-      const tools = llmRequest.config.tools.filter(
-        (tool): tool is Tool => !isCallableTool(tool),
-      );
-      if (tools.length > 0) {
-        createConfig.tools = tools;
-      }
-    }
+        if (llmRequest.config?.tools) {
+          const tools = llmRequest.config.tools.filter(
+            (tool): tool is Tool => !isCallableTool(tool),
+          );
+          if (tools.length > 0) {
+            createConfig.tools = tools;
+          }
+        }
 
-    if (llmRequest.config?.toolConfig) {
-      createConfig.toolConfig = llmRequest.config.toolConfig;
-    }
+        if (llmRequest.config?.toolConfig) {
+          createConfig.toolConfig = llmRequest.config.toolConfig;
+        }
 
-    if (cacheConfig.createHttpOptions) {
-      createConfig.httpOptions = cacheConfig.createHttpOptions;
-    }
+        if (cacheConfig.createHttpOptions) {
+          createConfig.httpOptions = cacheConfig.createHttpOptions;
+        }
 
-    if (abortSignal) {
-      createConfig.abortSignal = abortSignal;
-    }
+        if (abortSignal) {
+          createConfig.abortSignal = abortSignal;
+        }
 
-    // Credentials can live in per-request headers, so httpOptions stay out of logs.
-    const {
-      httpOptions: _omittedHttpOptions,
-      abortSignal: _omittedAbortSignal,
-      ...loggableConfig
-    } = createConfig;
-    logger.debug(
-      `Creating cache with model ${model} and config: ${safeCanonicalString(loggableConfig)}`,
+        // Credentials can live in per-request headers, so httpOptions stay out of logs.
+        const {
+          httpOptions: _omittedHttpOptions,
+          abortSignal: _omittedAbortSignal,
+          ...loggableConfig
+        } = createConfig;
+        logger.debug(
+          `Creating cache with model ${model} and config: ${safeCanonicalString(loggableConfig)}`,
+        );
+
+        const cachedContent = await this.genaiClient.caches.create({
+          model,
+          config: createConfig,
+        });
+        const createdAt = this.now() / 1000;
+        const expireTime =
+          parseServerExpireTimeSeconds(cachedContent.expireTime) ??
+          createdAt + cacheConfig.ttlSeconds;
+        const cacheName = cachedContent.name;
+        if (!cacheName) {
+          throw new Error('The cache service returned no cache name.');
+        }
+        let cacheMetadata: CacheMetadata;
+        try {
+          cacheMetadata = createCacheMetadata({
+            cacheName,
+            expireTime,
+            fingerprint: generateCacheFingerprint(
+              llmRequest,
+              cacheContentsCount,
+              this.genaiClient,
+            ),
+            invocationsUsed: 1,
+            contentsCount: cacheContentsCount,
+            createdAt,
+          });
+        } catch (err: unknown) {
+          logger.warn(
+            `Cache service returned an invalid cache name; leaving the unvalidated remote cache to expire after its TTL (${cacheConfig.ttlSeconds}s): ${formatError(err)}`,
+          );
+          return undefined;
+        }
+        logger.info(`Cache created successfully: ${cacheName}`);
+
+        return cacheMetadata;
+      },
     );
-
-    const cachedContent = await this.genaiClient.caches.create({
-      model,
-      config: createConfig,
-    });
-    const createdAt = this.now() / 1000;
-    const expireTime =
-      parseServerExpireTimeSeconds(cachedContent.expireTime) ??
-      createdAt + cacheConfig.ttlSeconds;
-    const cacheName = cachedContent.name;
-    if (!cacheName) {
-      throw new Error('The cache service returned no cache name.');
-    }
-    let cacheMetadata: CacheMetadata;
-    try {
-      cacheMetadata = createCacheMetadata({
-        cacheName,
-        expireTime,
-        fingerprint: generateCacheFingerprint(
-          llmRequest,
-          cacheContentsCount,
-          this.genaiClient,
-        ),
-        invocationsUsed: 1,
-        contentsCount: cacheContentsCount,
-        createdAt,
-      });
-    } catch (err: unknown) {
-      logger.warn(
-        `Cache service returned an invalid cache name; leaving the unvalidated remote cache to expire after its TTL (${cacheConfig.ttlSeconds}s): ${formatError(err)}`,
-      );
-      return undefined;
-    }
-    logger.info(`Cache created successfully: ${cacheName}`);
-
-    return cacheMetadata;
   }
 }

@@ -100,6 +100,8 @@ stopped, before the agent acts on that response.
 | `invoke_node <name>`                 | One plain node in a workflow. An agent or workflow node is traced by its own span instead.                                                                         |
 | `compact_events <trigger>`           | One context compaction.                                                                                                                                            |
 | `send_data`                          | Replaying session history to a live model connection in `runLive`.                                                                                                 |
+| `handle_context_caching`             | Explicit context-cache lookup, reuse, or creation in `Gemini.generateContentAsync`.                                                                                |
+| `create_cache`                       | Explicit Gemini cache creation in `GeminiContextCacheManager`, nested under `handle_context_caching`.                                                              |
 
 A workflow passed to the `Runner` as its root runs inside the turn's
 `invoke_workflow` span rather than opening a second one. Any other workflow
@@ -117,6 +119,8 @@ span below it carries `gen_ai.workflow.nested = true`.
 | `invoke_node <name>`       | `gen_ai.operation.name`, `gen_ai.conversation.id`, and `gcp.vertex.agent.associated_event_ids`, the ids of the events the node emitted.                                                                                                                                                                                                                                                                    |
 | `compact_events <trigger>` | `gen_ai.operation.name`, `gen_ai.conversation.id`, `gen_ai.compaction.trigger`, and for a compaction that added a summary `gen_ai.compaction.result_event_id`, `gen_ai.compaction.event_count`, `gen_ai.compaction.start_timestamp` and `gen_ai.compaction.end_timestamp`.                                                                                                                                 |
 | `send_data`                | `gcp.vertex.agent.invocation_id`, `gcp.vertex.agent.event_id`, and `gcp.vertex.agent.data`, the replayed `Content[]` as JSON (or `'{}'` when suppressed via `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS` or `RunConfig.telemetry.captureMessageContent`).                                                                                                                                                        |
+| `handle_context_caching`   | `cache_action` (`'active_cache'` or `'fingerprint_only'`), and `cache_name` when an active cache is reused or created.                                                                                                                                                                                                                                                                                    |
+| `create_cache`             | `cache_contents_count`, `model`, `ttl_seconds`, and `cache_name` when explicit cache creation succeeds with a validated cache name.                                                                                                                                                                                                                                                                         |
 
 A few values follow rules worth knowing when you query them:
 

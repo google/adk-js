@@ -5,7 +5,12 @@
  */
 import {afterAll, afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 
-import {GoogleGenAI, HttpOptions} from '@google/genai';
+import {
+  GoogleGenAI,
+  HttpOptions,
+  Session,
+  type SpeechConfig,
+} from '@google/genai';
 
 import {
   ApigeeLlm,
@@ -23,6 +28,7 @@ const defaultProxyUrl = 'https://proxy.example.com';
 
 describe('ApigeeLlm', () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     delete process.env['APIGEE_PROXY_URL'];
     delete process.env['GOOGLE_GENAI_API_KEY'];
     delete process.env['GOOGLE_GENAI_USE_VERTEXAI'];
@@ -319,6 +325,56 @@ describe('ApigeeLlm', () => {
       expect(connectSpy).toHaveBeenCalledTimes(1);
       const calledRequest = connectSpy.mock.lastCall![0];
       expect(calledRequest.model).toBe('other-model-connect');
+    });
+
+    it('stores speechConfig and applies it to liveApiClient.live.connect', async () => {
+      const speechConfig: SpeechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: 'Puck',
+          },
+        },
+      };
+      const llm = new ApigeeLlm({
+        model: geminiModelString,
+        proxyUrl: defaultProxyUrl,
+        speechConfig,
+      });
+      expect(llm.speechConfig).toEqual(speechConfig);
+
+      const fakeSession: Session = Object.create(Session.prototype);
+      const liveConnectSpy = vi
+        .spyOn(llm.liveApiClient.live, 'connect')
+        .mockResolvedValue(fakeSession);
+
+      const request: LlmRequest = {
+        contents: [{parts: [{text: 'Hello'}]}],
+        liveConnectConfig: {
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: {
+                voiceName: 'Zephyr',
+              },
+            },
+          },
+        },
+        toolsDict: {},
+      };
+
+      const connection = await llm.connect(request);
+
+      expect(connection).toBeDefined();
+      expect(liveConnectSpy).toHaveBeenCalledTimes(1);
+      const connectParams = liveConnectSpy.mock.lastCall?.[0];
+      expect(connectParams?.model).toBe('gemini-1.5-flash');
+      expect(
+        connectParams?.config?.speechConfig?.voiceConfig?.prebuiltVoiceConfig
+          ?.voiceName,
+      ).toBe('Puck');
+      expect(
+        request.liveConnectConfig.speechConfig?.voiceConfig?.prebuiltVoiceConfig
+          ?.voiceName,
+      ).toBe('Zephyr');
     });
   });
 
