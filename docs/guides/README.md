@@ -112,7 +112,7 @@ Runner-wide callbacks: a plugin observes or changes the user message, the run, e
 
 Conversations and their state: the events of each session, and the `app:`, `user:` and `temp:` scopes that state keys can carry.
 
-- [Sessions](sessions/index.md) - `Session`, `State`, `BaseSessionService`, `InMemorySessionService`, `DatabaseSessionService`, `VertexAiSessionService`, and `getSessionServiceFromUri`.
+- [Sessions](sessions/index.md) - `Session`, `State`, `BaseSessionService`, `InMemorySessionService`, `DatabaseSessionService`, `VertexAiSessionService`, `getSessionServiceFromUri`, and `AlreadyExistsError`.
 
 ### Tools
 

@@ -8,6 +8,7 @@ import {
   AddSessionToEvalSetRequest,
   type AdkRequestAuthenticator,
   type AgentRuntimeRequestHooks,
+  AlreadyExistsError,
   App,
   type AuthenticatedCaller,
   type AuthRequestLike,
@@ -1430,6 +1431,10 @@ export class AdkApiServer {
             res.status(400).json({error: e.message});
             return;
           }
+          if (e instanceof AlreadyExistsError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
           const error = `Failed to create session: ${e}`;
 
           res.status(500).json({error});
@@ -1481,6 +1486,10 @@ export class AdkApiServer {
           res.json(publicSession(createdSession));
         } catch (e: unknown) {
           if (e instanceof InputValidationError) {
+            res.status(400).json({error: e.message});
+            return;
+          }
+          if (e instanceof AlreadyExistsError) {
             res.status(400).json({error: e.message});
             return;
           }
@@ -2783,6 +2792,10 @@ export class AdkApiServer {
           res.status(400).json({error: e.message});
           return;
         }
+        if (!runStarted && e instanceof AlreadyExistsError) {
+          res.status(409).json({error: e.message});
+          return;
+        }
         if (events.length === 0 && e instanceof SessionNotFoundError) {
           res.status(404).json({error: getErrorMessage(e)});
           return;
@@ -2862,6 +2875,10 @@ export class AdkApiServer {
         } catch (e: unknown) {
           if (!runStarted && e instanceof InputValidationError) {
             res.status(400).json({error: e.message});
+            return;
+          }
+          if (!runStarted && e instanceof AlreadyExistsError) {
+            res.status(409).json({error: e.message});
             return;
           }
           if (!streaming && e instanceof SessionNotFoundError) {

@@ -13,8 +13,6 @@ import {
 import {RunConfig} from '../agents/run_config.js';
 import {Event as AdkEvent} from '../events/event.js';
 import {isRunner, Runner, RunnerConfig} from '../runner/runner.js';
-import {BaseSessionService} from '../sessions/base_session_service.js';
-import {Session} from '../sessions/session.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
@@ -124,12 +122,11 @@ export class A2AAgentExecutor implements AgentExecutor {
     );
     const sessionId = ctx.contextId;
     const adkRunner = await this.resolveRunner();
-    const session = await getAdkSession(
+    const session = await adkRunner.sessionService.getOrCreateSession({
+      appName: adkRunner.appName,
       userId,
       sessionId,
-      adkRunner.sessionService,
-      adkRunner.appName,
-    );
+    });
     const a2aMetadata = getA2aRequestMetadata(ctx);
     const executorContext = createExecutorContext({
       session,
@@ -384,31 +381,6 @@ export function resolveA2aUserId(
   }
 
   return `A2A_USER_${ctx.contextId}`;
-}
-
-/**
- * Gets or creates new ADK session.
- */
-async function getAdkSession(
-  userId: string,
-  sessionId: string,
-  sessionService: BaseSessionService,
-  appName: string,
-): Promise<Session> {
-  const session = await sessionService.getSession({
-    appName,
-    userId,
-    sessionId,
-  });
-  if (session) {
-    return session;
-  }
-
-  return sessionService.createSession({
-    appName,
-    userId,
-    sessionId,
-  });
 }
 
 /**

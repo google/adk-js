@@ -383,6 +383,7 @@ describe('A2A Request Metadata Propagation', () => {
           events: [],
           state: {},
         }),
+        getOrCreateSession: BaseSessionService.prototype.getOrCreateSession,
       } as unknown as Mocked<BaseSessionService>;
 
       let passedRunConfig: RunConfig | undefined;

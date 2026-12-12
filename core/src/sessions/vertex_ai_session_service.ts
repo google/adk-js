@@ -229,11 +229,15 @@ export interface VertexAiSessionServiceOptions {
 /**
  * The parameters for `VertexAiSessionService.createSession`.
  *
- * Extends the common {@link CreateSessionRequest} with the mutually exclusive
- * session-expiration options supported by Vertex AI Agent Engine Sessions. See
+ * Extends the common {@link CreateSessionRequest} with the session
+ * configuration options supported by Vertex AI Agent Engine Sessions. See
  * https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1beta1/projects.locations.reasoningEngines.sessions
  */
 export interface VertexAiCreateSessionRequest extends CreateSessionRequest {
+  /** Human-readable display name for the session. */
+  displayName?: string;
+  /** User-defined labels to organize the session. */
+  labels?: Record<string, string>;
   /** Lifetime relative to creation, in seconds, e.g. `'7200s'`. */
   ttl?: string;
   /** Absolute RFC 3339 UTC expiration, e.g. `'2025-10-01T00:00:00Z'`. */
@@ -372,6 +376,8 @@ export class VertexAiSessionService extends BaseSessionService {
     userId,
     state,
     sessionId,
+    displayName,
+    labels,
     ttl,
     expireTime,
   }: VertexAiCreateSessionRequest): Promise<Session> {
@@ -403,6 +409,8 @@ export class VertexAiSessionService extends BaseSessionService {
           ? {sessionState: filteredState}
           : {}),
         ...(safeSessionId ? {sessionId: safeSessionId} : {}),
+        ...(displayName != null ? {displayName} : {}),
+        ...(labels != null ? {labels} : {}),
         ...(ttl != null ? {ttl} : {}),
         ...(expireTime != null ? {expireTime} : {}),
       },
@@ -1323,7 +1331,11 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     invocationId: apiEventObj.invocationId || '',
     author: apiEventObj.author,
     actions: eventActions,
-    content: apiEventObj.content as unknown as Content,
+    // @google-cloud/vertexai uses an older @google/genai Content type; narrow
+    // out corrupted primitive values before bridging to the local SDK type.
+    content: isPlainRecord(apiEventObj.content)
+      ? (apiEventObj.content as Content)
+      : undefined,
     timestamp: apiEventObj.timestamp
       ? new Date(apiEventObj.timestamp).getTime()
       : Date.now(),
@@ -1336,8 +1348,9 @@ function fromApiEvent(apiEventObj: VertexAiSessionEvent): Event {
     customMetadata,
     longRunningToolIds: eventMetadata['longRunningToolIds'] as
       string[] | undefined,
-    groundingMetadata: eventMetadata['groundingMetadata'] as
-      GroundingMetadata | undefined,
+    groundingMetadata: isPlainRecord(eventMetadata['groundingMetadata'])
+      ? (eventMetadata['groundingMetadata'] as GroundingMetadata)
+      : undefined,
     usageMetadata:
       usageMetadataData as unknown as GenerateContentResponseUsageMetadata,
   };
