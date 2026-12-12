@@ -69,8 +69,10 @@ export function getUserFunctionCallAt(
     }
 
     const metadata = request.customMetadata || {};
-    const taskId = (metadata[AdkMetadataKeys.TASK_ID] as string) || '';
-    const contextId = (metadata[AdkMetadataKeys.CONTEXT_ID] as string) || '';
+    const rawTaskId = metadata[AdkMetadataKeys.TASK_ID];
+    const rawContextId = metadata[AdkMetadataKeys.CONTEXT_ID];
+    const taskId = typeof rawTaskId === 'string' ? rawTaskId : '';
+    const contextId = typeof rawContextId === 'string' ? rawContextId : '';
 
     return {
       response: candidate,
@@ -347,7 +349,8 @@ export function toMissingRemoteSessionParts(
     if (event.author === peerName && !isLocalErrorEvent(event)) {
       lastRemoteResponseIndex = i;
       const metadata = event.customMetadata || {};
-      contextId = metadata[AdkMetadataKeys.CONTEXT_ID] as string;
+      const rawContextId = metadata[AdkMetadataKeys.CONTEXT_ID];
+      contextId = typeof rawContextId === 'string' ? rawContextId : undefined;
       break;
     }
   }

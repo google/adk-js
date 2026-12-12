@@ -27,6 +27,7 @@ import {getErrorMessage} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   A2AEvent,
+  createTaskArtifactUpdateEvent,
   getEventMetadata,
   getFailedTaskStatusUpdateEventError,
   isAuthRequiredTaskStatusUpdateEvent,
@@ -40,6 +41,7 @@ import {
   MessageRole,
   TaskState,
 } from './a2a_event.js';
+import type {ExecutorContext} from './executor_context.js';
 import {
   A2AMetadataKeys,
   getA2AEventMetadata,
@@ -48,9 +50,88 @@ import {
   type A2APartToGenAIPartConverter,
   type GenAIPartToA2APartConverter,
   normalizeConvertedParts,
+  toA2APart,
   toA2AParts,
   toGenAIPart,
 } from './part_converter_utils.js';
+
+/**
+ * Input parameters passed to an {@link AdkEventToA2AEventsConverter}.
+ */
+export interface AdkEventToA2AEventsConverterParams {
+  /** Source ADK `Event` to convert. */
+  readonly adkEvent: AdkEvent;
+  /** Execution context carrying session and request metadata. */
+  readonly executorContext: ExecutorContext;
+  /** Target A2A task identifier. */
+  readonly taskId: string;
+  /** Target A2A context identifier. */
+  readonly contextId: string;
+  /** Converter from a GenAI `Part` to one or more A2A `Part` values. */
+  readonly partConverter: GenAIPartToA2APartConverter;
+  /** Per-author map tracking active streaming artifact IDs across partial chunks. */
+  readonly partialArtifactIds?: Map<string, string>;
+}
+
+/**
+ * Converts a single ADK `Event` into zero or more {@link A2AEvent} values to
+ * publish on the A2A event bus.
+ */
+export type AdkEventToA2AEventsConverter = (
+  params: AdkEventToA2AEventsConverterParams,
+) => readonly A2AEvent[];
+
+/**
+ * Default converter that maps an ADK `Event` into zero or one A2A
+ * `TaskArtifactUpdateEvent` values.
+ *
+ * @param params - Event, executor context, identifiers, and optional part
+ *   converter and partial-artifact tracker.
+ * @returns An array containing the converted `TaskArtifactUpdateEvent`, or an
+ *   empty array when the event produces no A2A parts.
+ */
+export function convertEventToA2AEvents({
+  adkEvent,
+  executorContext,
+  taskId,
+  contextId,
+  partConverter = toA2APart,
+  partialArtifactIds,
+}: Omit<AdkEventToA2AEventsConverterParams, 'partConverter'> & {
+  readonly partConverter?: GenAIPartToA2APartConverter;
+}): A2AEvent[] {
+  const a2aParts = toA2AParts(
+    adkEvent.content?.parts,
+    adkEvent.longRunningToolIds,
+    partConverter,
+  );
+  if (a2aParts.length === 0) {
+    return [];
+  }
+
+  const author = adkEvent.author ?? '';
+  const artifactId = partialArtifactIds?.get(author) ?? randomUUID();
+
+  const a2aEvent = createTaskArtifactUpdateEvent({
+    taskId,
+    contextId,
+    artifactId,
+    parts: a2aParts,
+    metadata: getA2AEventMetadata(adkEvent, executorContext),
+    append: adkEvent.partial,
+    lastChunk: !adkEvent.partial,
+  });
+
+  if (partialArtifactIds) {
+    if (adkEvent.partial) {
+      partialArtifactIds.set(author, artifactId);
+    } else {
+      partialArtifactIds.delete(author);
+    }
+  }
+
+  return [a2aEvent];
+}
 
 /**
  * Converts a session Event to an A2A Message.
