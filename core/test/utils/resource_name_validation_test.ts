@@ -20,6 +20,7 @@ import {
   buildGcpResourceName,
   buildGcsArtifactKey,
   GCS_BUCKET_NAME_RE,
+  isSafeSessionArtifactFilename,
   matchesConfiguredProject,
   parseReasoningEngineResourceName,
   parseSandboxResourceName,
@@ -72,6 +73,46 @@ describe('validatePathSegment', () => {
     expect(() =>
       validatePathSegment(value as unknown as string, 'appName'),
     ).toThrow(InputValidationError);
+  });
+});
+
+describe('isSafeSessionArtifactFilename', () => {
+  it.each([
+    'chart1.png',
+    'chart.v2.png',
+    '.hidden',
+    '..child',
+    'my chart.png',
+    '__proto__',
+  ])('accepts valid session artifact filename %j', (value) => {
+    expect(isSafeSessionArtifactFilename(value)).toBe(true);
+  });
+
+  it.each([
+    undefined,
+    null,
+    123,
+    {},
+    '',
+    '   ',
+    ' chart.png',
+    'chart.png ',
+    'user:shared.png',
+    'USER:shared.png',
+    '../../escape.png',
+    '/abs.png',
+    'sub/dir.png',
+    'a\\b.png',
+    'C:chart.png',
+    '.',
+    '..',
+    '...',
+    'metadata.json',
+    'METADATA.JSON.',
+    'bad\x00name.png',
+    'bad\nname.png',
+  ])('rejects unsafe or non-session artifact filename %j', (value) => {
+    expect(isSafeSessionArtifactFilename(value)).toBe(false);
   });
 });
 

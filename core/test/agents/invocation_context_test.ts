@@ -1625,4 +1625,52 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
       ),
     ).toEqual({isPaused: false, hasUserEventAfterCall: true});
   });
+
+  it('resets states of sibling and nested sub-agents without clearing root state or failing on missing agents', () => {
+    const subSubAgent1 = new LoopAgent({name: 'subSubAgent1'});
+    const subAgent1 = new LoopAgent({
+      name: 'subAgent1',
+      subAgents: [subSubAgent1],
+    });
+    const subAgent2 = new LoopAgent({name: 'subAgent2'});
+    const rootAgent = new LoopAgent({
+      name: 'rootAgent',
+      subAgents: [subAgent1, subAgent2],
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-reset-sub',
+      agent: rootAgent,
+      session: createSession({id: 'sess-reset-sub', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 0}});
+    ctx.setAgentState('subAgent1', {agentState: {step: 1}});
+    ctx.setAgentState('subAgent2', {endOfAgent: true});
+    ctx.setAgentState('subSubAgent1', {agentState: {step: 2}});
+
+    ctx.resetSubAgentStates('rootAgent');
+
+    expect(Object.hasOwn(ctx.agentStates, 'rootAgent')).toBe(true);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subSubAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subSubAgent1')).toBe(false);
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 3}});
+    ctx.resetSubAgentStates('unknownAgent');
+    expect(ctx.agentStates['rootAgent']).toEqual({step: 3});
+
+    const agentLessCtx = new InvocationContext({
+      invocationId: 'inv-no-agent',
+      session: createSession({id: 'sess-no-agent', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    expect(() => agentLessCtx.resetSubAgentStates('rootAgent')).not.toThrow();
+  });
 });

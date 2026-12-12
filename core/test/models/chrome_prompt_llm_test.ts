@@ -484,6 +484,18 @@ describe('stripAdkIdentityPreamble', () => {
     );
   });
 
+  it('removes a single-line identity preamble with a trailing period', () => {
+    const prompt = [
+      'You are an agent. Your internal name is "rerank11". The description about you is "scores one candidate".',
+      '',
+      'Score the page from 0 to 3.',
+    ].join('\n');
+
+    expect(stripAdkIdentityPreamble(prompt)).toBe(
+      'Score the page from 0 to 3.',
+    );
+  });
+
   it('leaves a prompt without the preamble untouched', () => {
     expect(stripAdkIdentityPreamble('Just do the thing.')).toBe(
       'Just do the thing.',

@@ -366,6 +366,50 @@ describe('BasicLlmRequestProcessor', () => {
     expect(llmRequest.liveConnectConfig.sessionResumption).toBeUndefined();
   });
 
+  it('populates liveConnectConfig.contextWindowCompression from runConfig', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const contextWindowCompression = {
+      triggerTokens: '1000',
+      slidingWindow: {targetTokens: '500'},
+    };
+    const invocationContext = createMockInvocationContext(
+      agent,
+      createRunConfig({contextWindowCompression}),
+    );
+    const llmRequest = makeLlmRequest();
+
+    await runProcessor(invocationContext, llmRequest);
+
+    expect(llmRequest.liveConnectConfig.contextWindowCompression).toEqual(
+      contextWindowCompression,
+    );
+  });
+
+  it('clears prior liveConnectConfig.contextWindowCompression when runConfig omits it', async () => {
+    const agent = new LlmAgent({
+      name: 'testAgent',
+      model: 'test-basic-processor-model',
+    });
+    const invocationContext = createMockInvocationContext(
+      agent,
+      createRunConfig(),
+    );
+    const llmRequest = makeLlmRequest();
+    llmRequest.liveConnectConfig.contextWindowCompression = {
+      triggerTokens: '2000',
+      slidingWindow: {targetTokens: '1000'},
+    };
+
+    await runProcessor(invocationContext, llmRequest);
+
+    expect(
+      llmRequest.liveConnectConfig.contextWindowCompression,
+    ).toBeUndefined();
+  });
+
   it('omits undefined and runtime null audio transcription configs from liveConnectConfig and clears prior values', async () => {
     const agent = new LlmAgent({
       name: 'testAgent',
@@ -462,6 +506,9 @@ describe('BasicLlmRequestProcessor', () => {
     expect(llmRequest.liveConnectConfig.enableAffectiveDialog).toBeUndefined();
     expect(llmRequest.liveConnectConfig.proactivity).toBeUndefined();
     expect(llmRequest.liveConnectConfig.sessionResumption).toBeUndefined();
+    expect(
+      llmRequest.liveConnectConfig.contextWindowCompression,
+    ).toBeUndefined();
   });
 
   it('should yield no events', async () => {

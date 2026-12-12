@@ -242,4 +242,16 @@ describe('createRunConfig', () => {
     expect(createRunConfig().saveLiveBlob).toBe(false);
     expect(createRunConfig({saveLiveBlob: true}).saveLiveBlob).toBe(true);
   });
+
+  it('defaults contextWindowCompression to undefined and preserves a configured value', () => {
+    expect(createRunConfig().contextWindowCompression).toBeUndefined();
+
+    const contextWindowCompression = {
+      triggerTokens: '1000',
+      slidingWindow: {targetTokens: '500'},
+    };
+    const config = createRunConfig({contextWindowCompression});
+
+    expect(config.contextWindowCompression).toEqual(contextWindowCompression);
+  });
 });

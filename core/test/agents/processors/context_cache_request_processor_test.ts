@@ -1152,4 +1152,75 @@ describe('ContextCacheRequestProcessor', () => {
     expect(outOfOrderRequest.cacheMetadata).toBeUndefined();
     expect(outOfOrderRequest.cacheableContentsTokenCount).toBeUndefined();
   });
+
+  it('ignores cacheMetadata and usageMetadata from rewound invocations while reusing surviving history', async () => {
+    const agent = new LlmAgent({name: 'testAgent'});
+    const survivingCache = buildActiveCacheMetadata({
+      invocationsUsed: 2,
+      cacheName: 'surviving-cache',
+    });
+    const rewoundCache = buildActiveCacheMetadata({
+      invocationsUsed: 9,
+      cacheName: 'rewound-cache',
+    });
+
+    const partialRewindContext = createContext({
+      agent,
+      contextCacheConfig: TEST_CACHE_CONFIG,
+      invocationId: 'inv-4',
+      sessionEvents: [
+        createEvent({
+          author: 'testAgent',
+          cacheMetadata: survivingCache,
+          usageMetadata: {promptTokenCount: 1024},
+          invocationId: 'inv-1',
+        }),
+        createEvent({
+          author: 'testAgent',
+          cacheMetadata: rewoundCache,
+          usageMetadata: {promptTokenCount: 4096},
+          invocationId: 'inv-2',
+        }),
+        createEvent({
+          author: 'testAgent',
+          invocationId: 'inv-rewind',
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+        }),
+      ],
+    });
+    const partialRequest = createRequest();
+
+    await runProcessor(partialRewindContext, partialRequest);
+
+    expect(partialRequest.cacheMetadata?.cacheName).toBe(
+      survivingCache.cacheName,
+    );
+    expect(partialRequest.cacheMetadata?.invocationsUsed).toBe(3);
+    expect(partialRequest.cacheableContentsTokenCount).toBe(1024);
+
+    const allRewoundContext = createContext({
+      agent,
+      contextCacheConfig: TEST_CACHE_CONFIG,
+      invocationId: 'inv-3',
+      sessionEvents: [
+        createEvent({
+          author: 'testAgent',
+          cacheMetadata: rewoundCache,
+          usageMetadata: {promptTokenCount: 4096},
+          invocationId: 'inv-1',
+        }),
+        createEvent({
+          author: 'testAgent',
+          invocationId: 'inv-rewind',
+          actions: createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+        }),
+      ],
+    });
+    const allRewoundRequest = createRequest();
+
+    await runProcessor(allRewoundContext, allRewoundRequest);
+
+    expect(allRewoundRequest.cacheMetadata).toBeUndefined();
+    expect(allRewoundRequest.cacheableContentsTokenCount).toBeUndefined();
+  });
 });

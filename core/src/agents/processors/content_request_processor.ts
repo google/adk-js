@@ -19,6 +19,7 @@ import {InvocationContext} from '../invocation_context.js';
 import {isLlmAgent, LlmAgent} from '../llm_agent.js';
 import {BaseLlmRequestProcessor} from './base_llm_processor.js';
 import {
+  filterRewoundEvents,
   getContents,
   getCurrentTurnContents,
 } from './content_processor_utils.js';
@@ -130,14 +131,15 @@ export function addInstructionsToUserContent(
 /**
  * Populates {@link LlmRequest.contents} from the session event history.
  *
- * When one or more {@link CompactedEvent}s exist in the session, non-subsumed
- * compacted summaries are included in chronological order: range-based
- * summaries elide raw events within `[startTime, endTime]`, cumulative
- * summaries elide all covered history through `endTime`, and any compacted
- * `functionCall` referenced by a surviving `functionResponse` is recovered. The extent of context
- * included depends on the agent's `includeContents` setting: `'default'` sends
- * the full visible history while any other value sends only the current-turn
- * context.
+ * Rewound invocations (`actions.rewindBeforeInvocationId`) are filtered out
+ * before compaction ranges and content assembly. When one or more
+ * {@link CompactedEvent}s exist in the session, non-subsumed compacted
+ * summaries are included in chronological order: range-based summaries elide raw
+ * events within `[startTime, endTime]`, cumulative summaries elide all covered
+ * history through `endTime`, and any compacted `functionCall` referenced by a
+ * surviving `functionResponse` is recovered. The extent of context included
+ * depends on the agent's `includeContents` setting: `'default'` sends the full
+ * visible history while any other value sends only the current-turn context.
  */
 export class ContentRequestProcessor implements BaseLlmRequestProcessor {
   /**
@@ -160,7 +162,7 @@ export class ContentRequestProcessor implements BaseLlmRequestProcessor {
     const instructionRelatedContents = llmRequest.contents;
 
     const events = applyCompactionRanges(
-      invocationContext.session.events,
+      filterRewoundEvents(invocationContext.session.events),
       invocationContext.isolationScope,
     );
     const preserveFunctionCallIds = shouldPreserveFunctionCallIds(
