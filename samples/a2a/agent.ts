@@ -26,11 +26,17 @@ import type {Client} from '@a2a-js/sdk/client';
 import {ExecutionEventBus, RequestContext} from '@a2a-js/sdk/server';
 import {
   A2AAgentExecutor,
+  type A2AEvent,
   type A2APartToGenAIPartConverter,
+  type A2ARequestToAgentRunRequestConverter,
   A2AStreamEventData,
+  type AdkEventToA2AEventsConverter,
   AGENT_CARD_PATH,
   AgentCardBuilder,
+  type AgentRunRequest,
   BaseAgent,
+  convertA2ARequestToAgentRunRequest,
+  convertEventToA2AEvents,
   createEvent,
   Event,
   type GenAIPartToA2APartConverter,
@@ -92,13 +98,16 @@ class OrderStatusWorkerAgent extends BaseAgent {
       },
     });
 
+    const source = ctx.session.state['orderLookupSource'];
+    const suffix = typeof source === 'string' ? ` (via ${source})` : '';
+
     yield createEvent({
       invocationId: ctx.invocationId,
       author: this.name,
       branch: ctx.branch,
       content: {
         role: 'model',
-        parts: [{text: 'Order ORD-42 has status SHIPPED.'}],
+        parts: [{text: `Order ORD-42 has status SHIPPED${suffix}.`}],
       },
     });
   }
@@ -282,7 +291,43 @@ class A2AShowcaseAgent extends BaseAgent {
       agent: worker,
       appName: worker.name,
     });
-    const executor = new A2AAgentExecutor({runner: workerRunner});
+    const requestConverter: A2ARequestToAgentRunRequestConverter = (
+      request,
+      partConverter,
+    ): AgentRunRequest => ({
+      ...convertA2ARequestToAgentRunRequest(request, partConverter),
+      stateDelta: {orderLookupSource: 'a2a'},
+    });
+    const eventConverter: AdkEventToA2AEventsConverter = (
+      params,
+    ): readonly A2AEvent[] => {
+      const calls = getFunctionCalls(params.adkEvent);
+      const events = convertEventToA2AEvents(params);
+      if (calls.length === 0) {
+        return events;
+      }
+      const workingUpdate: A2AEvent = {
+        kind: 'status-update',
+        taskId: params.taskId,
+        contextId: params.contextId,
+        final: false,
+        status: {
+          state: 'working',
+          message: {
+            kind: 'message',
+            messageId: `status-${params.adkEvent.id}`,
+            role: 'agent',
+            parts: [{kind: 'text', text: `Running ${calls[0].name}...`}],
+          },
+        },
+      };
+      return [workingUpdate, ...events];
+    };
+    const executor = new A2AAgentExecutor({
+      runner: workerRunner,
+      requestConverter,
+      eventConverter,
+    });
     const a2aEvents: A2AStreamEventData[] = [];
     const client = createInMemoryA2AClient(executor, a2aEvents);
 
@@ -319,6 +364,11 @@ class A2AShowcaseAgent extends BaseAgent {
     const responseNames = reconstructedEvents.flatMap((event) =>
       getFunctionResponses(event).map((resp) => resp.name),
     );
+    const progressThoughts = reconstructedEvents.flatMap((event) =>
+      (event.content?.parts ?? [])
+        .filter((part) => part.thought && part.text)
+        .map((part) => part.text ?? ''),
+    );
     const finalText = reconstructedEvents
       .map((event) => stringifyContent(event))
       .filter((text) => text.length > 0)
@@ -331,6 +381,7 @@ class A2AShowcaseAgent extends BaseAgent {
       `Agent card: ${card.name} (${card.preferredTransport}, skills: ${card.skills.map((s) => s.id).join(', ')})`,
       `A2A stream events published: ${a2aEvents.map((e) => e.kind).join(', ')}`,
       `Reconstructed ADK events: ${reconstructedEvents.length} (calls: ${callNames.join(', ')}; responses: ${responseNames.join(', ')})`,
+      `In-progress thoughts: ${progressThoughts.join(', ')}`,
       `Remote reply: ${finalText}`,
       `Custom converter reply: ${customConverterReply}`,
     ];
