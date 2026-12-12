@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.7.0](https://github.com/google/adk-js/compare/adk-v2.6.0...adk-v2.7.0) (2026-12-12)
+
+
+### Features
+
+* add EventActions.rewindBeforeInvocationId and span content controls ([#1564](https://github.com/google/adk-js/issues/1564)) ([f08b049](https://github.com/google/adk-js/commit/f08b0491ecfb5374ab7f952767e3e7b3f0d82af9))
+* **artifacts:** add artifact URI utilities and align service metadata ([#1563](https://github.com/google/adk-js/issues/1563)) ([5d8b746](https://github.com/google/adk-js/commit/5d8b74696f3a20823e5dd629bf86869371d6fa1a))
+* **core:** save built-in executor images, filter rewinds, and align flows ([#1611](https://github.com/google/adk-js/issues/1611)) ([8de4641](https://github.com/google/adk-js/commit/8de4641460e5e55b126027a2d829d3e95634e7ea))
+* **models:** add Gemini speechConfig and context-cache telemetry spans ([#1605](https://github.com/google/adk-js/issues/1605)) ([6cadad3](https://github.com/google/adk-js/commit/6cadad39676e543f30abea17d6d1c4264735f402))
+* **sessions:** add Vertex AI session options, throw AlreadyExistsError, and fix appendEvent ([#1608](https://github.com/google/adk-js/issues/1608)) ([f69b944](https://github.com/google/adk-js/commit/f69b944d6d2b6e5a205f844aaf6d907d92e66c4f))
+
 ## [2.6.0](https://github.com/google/adk-js/compare/adk-v2.5.0...adk-v2.6.0) (2026-12-10)
 
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.7.0](https://github.com/google/adk-js/compare/devtools-v2.6.0...devtools-v2.7.0) (2026-12-12)
+
+
+### Features
+
+* add EventActions.rewindBeforeInvocationId and span content controls ([#1564](https://github.com/google/adk-js/issues/1564)) ([f08b049](https://github.com/google/adk-js/commit/f08b0491ecfb5374ab7f952767e3e7b3f0d82af9))
+* **sessions:** add Vertex AI session options, throw AlreadyExistsError, and fix appendEvent ([#1608](https://github.com/google/adk-js/issues/1608)) ([f69b944](https://github.com/google/adk-js/commit/f69b944d6d2b6e5a205f844aaf6d907d92e66c4f))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.6.0 to ^2.7.0
+
 ## [2.6.0](https://github.com/google/adk-js/compare/devtools-v2.5.0...devtools-v2.6.0) (2026-12-10)
 
 
