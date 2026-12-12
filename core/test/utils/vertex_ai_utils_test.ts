@@ -96,5 +96,55 @@ describe('vertex_ai_utils', () => {
       const result = getExpressModeApiKey();
       expect(result).toBeUndefined();
     });
+
+    it('should prefer explicit expressModeApiKey over GOOGLE_API_KEY when GOOGLE_GENAI_USE_VERTEXAI is "1"', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = '1';
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      expect(getExpressModeApiKey(undefined, undefined, 'express-key')).toBe(
+        'express-key',
+      );
+    });
+
+    it('should prefer explicit expressModeApiKey over GOOGLE_API_KEY when GOOGLE_GENAI_USE_ENTERPRISE is "1"', () => {
+      process.env['GOOGLE_GENAI_USE_ENTERPRISE'] = '1';
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      expect(getExpressModeApiKey(undefined, undefined, 'express-key')).toBe(
+        'express-key',
+      );
+    });
+
+    it('should return undefined when GOOGLE_GENAI_USE_VERTEXAI is "1" and no key is available', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = '1';
+      expect(getExpressModeApiKey()).toBeUndefined();
+    });
+
+    it('should return undefined when GOOGLE_GENAI_USE_VERTEXAI is "false" even if expressModeApiKey is provided', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = 'false';
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      expect(
+        getExpressModeApiKey(undefined, undefined, 'express-key'),
+      ).toBeUndefined();
+    });
+
+    it('should return undefined when GOOGLE_GENAI_USE_VERTEXAI is "0" even if expressModeApiKey is provided', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = '0';
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      expect(
+        getExpressModeApiKey(undefined, undefined, 'express-key'),
+      ).toBeUndefined();
+    });
+
+    it('should return undefined when GOOGLE_GENAI_USE_VERTEXAI is "0" and only GOOGLE_API_KEY is set', () => {
+      process.env['GOOGLE_GENAI_USE_VERTEXAI'] = '0';
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      expect(getExpressModeApiKey()).toBeUndefined();
+    });
+
+    it('should return undefined when neither enterprise mode variable is set even if expressModeApiKey is provided', () => {
+      process.env['GOOGLE_API_KEY'] = 'env-api-key';
+      expect(
+        getExpressModeApiKey(undefined, undefined, 'express-key'),
+      ).toBeUndefined();
+    });
   });
 });

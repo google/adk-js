@@ -100,6 +100,22 @@ const statusToolset = new McpToolset({
   connectionParams,
   toolFilter: ['lookup_service_status'],
   toolNamePrefix: 'ops',
+  headerProvider: (readonlyContext) => ({
+    'X-Session-Id': readonlyContext.sessionId,
+  }),
+});
+```
+
+**Supply dynamic headers or require confirmation.** `headerProvider` receives a
+`ReadonlyContext` during `getTools(context)` and tool execution (with explicit
+auth headers taking case-insensitive precedence). Pass `requireConfirmation` as
+a boolean or `(args, toolContext?) => boolean` predicate when calls need human
+approval before reaching the MCP server:
+
+```ts
+const gatedToolset = new McpToolset({
+  connectionParams,
+  requireConfirmation: (args) => args['action'] === 'restart',
 });
 ```
 

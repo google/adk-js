@@ -615,6 +615,60 @@ describe('runCompactionForSlidingWindow', () => {
     ).toEqual(['inv-1', 'inv-2']);
   });
 
+  it('excludes rewound invocations and rewind markers from sliding-window compaction', async () => {
+    const expectedCompacted = createSummaryEvent(3, 4, 'Active only');
+    const summarizer = new RecordingSummarizer(async () => expectedCompacted);
+    const app = new App({
+      name: 'rewoundEventsApp',
+      rootAgent: new DummyAgent(),
+      eventsCompactionConfig: createEventsCompactionConfig({
+        summarizer,
+        compactionInterval: 2,
+        overlapSize: 0,
+      }),
+    });
+    const rewoundEvent = createUserEvent(1, 'inv-1', 'rewound-turn');
+    const rewindMarker = createEvent({
+      invocationId: 'inv-rewind',
+      author: 'user',
+      timestamp: 2,
+      actions: createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+    });
+    const activeTurnOne = createUserEvent(3, 'inv-2', 'kept-1');
+    const activeTurnTwo = createUserEvent(4, 'inv-3', 'kept-2');
+
+    const beforeThreshold = await collectCompactedEvents(
+      runCompactionForSlidingWindow({
+        app,
+        session: createSession({
+          id: 'sess-1',
+          appName: 'rewoundEventsApp',
+          userId: 'user-1',
+          events: [rewoundEvent, rewindMarker, activeTurnOne],
+        }),
+      }),
+    );
+    expect(beforeThreshold).toEqual([]);
+    expect(summarizer.calls).toHaveLength(0);
+
+    const afterThreshold = await collectCompactedEvents(
+      runCompactionForSlidingWindow({
+        app,
+        session: createSession({
+          id: 'sess-1',
+          appName: 'rewoundEventsApp',
+          userId: 'user-1',
+          events: [rewoundEvent, rewindMarker, activeTurnOne, activeTurnTwo],
+        }),
+      }),
+    );
+    expect(afterThreshold).toEqual([expectedCompacted]);
+    expect(summarizer.calls).toHaveLength(1);
+    expect(
+      summarizer.calls[0]?.events.map((event) => event.invocationId),
+    ).toEqual(['inv-2', 'inv-3']);
+  });
+
   it('uses the maximum non-NaN compacted endTime across out-of-order and NaN-bounded ranges', async () => {
     const outOfOrderSummarizer = new RecordingSummarizer(async () =>
       createSummaryEvent(10, 40, 'Unexpected re-compaction'),

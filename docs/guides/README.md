@@ -12,7 +12,7 @@ This index is the only table of contents. A guide that is not listed here is unr
 
 Exposing ADK agents as A2A servers, unifying HTTP and A2A authentication (`AdkRequestAuthenticator`, `AuthenticatedCaller`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`), and calling remote A2A peers (`toA2a`, `AgentCardBuilder`, `getA2AAgentCard`, `A2AAgentExecutor`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, and `AGENT_CARD_PATH`).
 
-- [A2A](a2a/index.md) - `toA2a`, `ToA2aOptions`, `AdkRequestAuthenticator`, `AuthenticatedCaller`, `AuthRequestLike`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`, `A2aUserBuilder`, `AgentCardBuilder`, `AgentCardBuilderOptions`, `isAgentCardBuilder`, `SkillSecurity`, `getA2AAgentCard`, `GetA2AAgentCardOptions`, `ResolveAgentCardOptions`, `AgentCardResolutionError`, `isAgentCardResolutionError`, `A2AAgentExecutor`, `AgentExecutorConfig`, `ExecutorContext`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, `RemoteA2AAgentConfig`, `A2APartToGenAIPartConverter`, `GenAIPartToA2APartConverter`, `toA2APart`, `toGenAIPart`, and `AGENT_CARD_PATH`.
+- [A2A](a2a/index.md) - `toA2a`, `ToA2aOptions`, `AdkRequestAuthenticator`, `AuthenticatedCaller`, `AuthRequestLike`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `toA2aUserBuilder`, `isUserAuthorizedForTarget`, `bearerTokenUserBuilder`, `A2aUserBuilder`, `AgentCardBuilder`, `AgentCardBuilderOptions`, `isAgentCardBuilder`, `SkillSecurity`, `getA2AAgentCard`, `GetA2AAgentCardOptions`, `ResolveAgentCardOptions`, `AgentCardResolutionError`, `isAgentCardResolutionError`, `A2AAgentExecutor`, `AgentExecutorConfig`, `ExecutorContext`, `AgentRunRequest`, `A2ARequestToAgentRunRequestConverter`, `convertA2ARequestToAgentRunRequest`, `AdkEventToA2AEventsConverter`, `AdkEventToA2AEventsConverterParams`, `convertEventToA2AEvents`, `A2AEvent`, `AdkDefaultRequestHandler`, `getA2aRequestMetadata`, `RemoteA2AAgent`, `RemoteA2AAgentConfig`, `A2APartToGenAIPartConverter`, `GenAIPartToA2APartConverter`, `toA2APart`, `toGenAIPart`, and `AGENT_CARD_PATH`.
 
 ### Agents
 
@@ -42,7 +42,7 @@ Credentials for tools that call protected APIs: how a credential is described, h
 
 Environment loading, server authentication and authorization (`--auth_token`, `ADK_AUTH_TOKEN`), dev/eval route gating (`--enable_dev_routes`), WebSocket `/run_live` security, session-to-eval conversion, instruction placeholder initialization, log routing, runner cleanup, hardened container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation utilities backing the ADK CLI and development server.
 
-- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `UpdateMemoryRequest`, `UpdateSessionRequest`, `AdkApiClient`, `RunAgentRequest`, `AdkWebServerClient`, `AdkWebServerClientOptions`, `RunAgentConformanceOptions`, `ConformanceRunMode`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `isBasePlugin`, `--auth_token`, `--enable_dev_routes`, `--extra_plugins`, `--logo-text`, `--logo-image-url`, `--otel_to_cloud` / `OTEL_EXPORTER_OTLP_*`, `adk conformance` (`record` and `test`), WebSocket `/run_live` security, `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, `invocationId` resume, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `prettyPrintEvalResult`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, `adk deploy agent_engine`, `RecordingsPlugin`, `RecordingsPluginOptions`, `isRecordingsPlugin`, `ReplayPlugin`, `ReplayPluginOptions`, `isReplayPlugin`, `ReplayConfigError`, `isReplayConfigError`, `ReplayVerificationError`, `isReplayVerificationError`, `Recordings`, `Recording`, `LlmRecording`, and `ToolRecording`.
+- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `UpdateMemoryRequest`, `UpdateSessionRequest`, `AdkApiClient`, `RunAgentRequest`, `AdkWebServerClient`, `AdkWebServerClientOptions`, `RunAgentConformanceOptions`, `ConformanceRunMode`, `ServiceRegistry`, `isServiceRegistry`, `getServiceRegistry`, `ServiceFactory`, `ServiceFactoryOptions`, `SessionServiceFactoryOptions`, `SessionServiceFactory`, `ArtifactServiceFactory`, `MemoryServiceFactory`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `isBasePlugin`, `--auth_token`, `--enable_dev_routes`, `--extra_plugins`, `--logo-text`, `--logo-image-url`, `--otel_to_cloud` / `OTEL_EXPORTER_OTLP_*`, `adk eval_set` (`create`, `add_eval_case`), `adk conformance` (`record` and `test`), WebSocket `/run_live` security, `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, `invocationId` resume, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `prettyPrintEvalResult`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvalSetsManager`, `GetEvalSetsManagerOptions`, `ConversationScenario`, `ConversationScenarios`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, `adk deploy agent_engine`, `RecordingsPlugin`, `RecordingsPluginOptions`, `isRecordingsPlugin`, `ReplayPlugin`, `ReplayPluginOptions`, `isReplayPlugin`, `ReplayConfigError`, `isReplayConfigError`, `ReplayVerificationError`, `isReplayVerificationError`, `Recordings`, `Recording`, `LlmRecording`, and `ToolRecording`.
 
 ### Code executors
 
@@ -106,7 +106,7 @@ Runner-wide callbacks: a plugin observes or changes the user message, the run, e
 
 ### Runners
 
-- [Runner](runners/index.md) - Running an agent for an application, the entry points, invocation resumption (`invocationId`, function-response inference, and branch stamping), post-invocation sliding-window event compaction (`EventsCompactionConfig`), `SessionNotFoundError`, `ContextCacheConfig` forwarding, non-mutating message role normalization, which agent answers a resumed conversation, archiving a finished conversation into memory, and closing toolsets with `runner.close()` or `AsyncDisposable` (`await using`).
+- [Runner](runners/index.md) - Running an agent for an application, the entry points, `rewindAsync` (`RewindAsyncParams`, `InvocationNotFoundError`), invocation resumption (`invocationId`, function-response inference, and branch stamping), post-invocation sliding-window event compaction (`EventsCompactionConfig`), `SessionNotFoundError`, `ContextCacheConfig` forwarding, non-mutating message role normalization, which agent answers a resumed conversation, archiving a finished conversation into memory, and closing toolsets with `runner.close()` or `AsyncDisposable` (`await using`).
 
 ### Sessions
 
@@ -130,7 +130,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### OpenAPI Tool
 
-- [OpenAPI tool](tools/openapi_tool/index.md) - Turning an OpenAPI specification into one tool per operation, selecting the operations an agent gets, and configuring the credential the requests carry.
+- [OpenAPI tool](tools/openapi_tool/index.md) - Turning an OpenAPI specification into one tool per operation, selecting the operations an agent gets, setting default headers with `RestApiTool.setDefaultHeaders`, and configuring the credential the requests carry.
 
 #### Application Integration Tool
 
@@ -138,7 +138,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### Google API Tool
 
-- [Google API tool](tools/google_api_tool/index.md) - Converting Google API Discovery documents into OpenAPI v3 tools, configuring OpenID Connect or service account credentials, and using pre-configured Google API toolsets.
+- [Google API tool](tools/google_api_tool/index.md) - Converting Google API Discovery documents into OpenAPI v3 tools, configuring OpenID Connect or service account credentials, sending `additionalHeaders`, and using pre-configured Google API toolsets.
 
 #### API Hub Tool
 
@@ -146,7 +146,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix` and `prefix`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix`, `prefix`, `headerProvider`, and `requireConfirmation`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 

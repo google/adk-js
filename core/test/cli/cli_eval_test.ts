@@ -8,6 +8,8 @@ import {
   BaseAgent,
   BaseTool,
   Context,
+  type ConversationScenario,
+  type ConversationScenarios,
   convertEvalSetToSchema,
   type CreateEvalSetRequest,
   createEvent,
@@ -41,6 +43,7 @@ import {
   type MetricInterval,
   type MetricValueInfo,
   MISSING_EVAL_DEPENDENCIES_MESSAGE,
+  normalizeEvalCase,
   NotFoundError,
   parseAndGetEvalsToRun,
   prettyPrintEvalResult,
@@ -53,6 +56,10 @@ import {
   TOOL_TRAJECTORY_SCORE_KEY,
   tryGetResetFunc,
 } from '@google/adk';
+import {
+  parseConversationScenariosJson,
+  parseSessionInputJson,
+} from '@google/adk/internal';
 import {MikroORM} from '@mikro-orm/core';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -693,6 +700,44 @@ describe('cli/cli_eval', () => {
         runAsyncSpy.mockRestore();
       }
     });
+
+    it('rejects scenario-only EvalCase objects lacking a static conversation', async () => {
+      const gen = runEvals({
+        evalCasesByEvalSetId: {
+          scenarioSet: [
+            {
+              evalId: 'scenarioCase',
+              conversationScenario: {
+                startingPrompt: 'hello',
+                conversationPlan: 'ask about the weather',
+              },
+            },
+          ],
+        },
+        rootAgent: new DeterministicEvalAgent(),
+      });
+
+      await expect(gen.next()).rejects.toThrow(
+        new InputValidationError(
+          "EvalCase 'scenarioCase' uses conversationScenario without a static conversation, which is not yet supported by runEvals.",
+        ),
+      );
+    });
+
+    it('rejects EvalCase objects lacking both conversation and conversationScenario', async () => {
+      const gen = runEvals({
+        evalCasesByEvalSetId: {
+          emptySet: [{evalId: 'emptyCase'}],
+        },
+        rootAgent: new DeterministicEvalAgent(),
+      });
+
+      await expect(gen.next()).rejects.toThrow(
+        new InputValidationError(
+          "EvalCase 'emptyCase' must provide a conversation to run with runEvals.",
+        ),
+      );
+    });
   });
 
   describe('LocalEvalSetResultsManager', () => {
@@ -973,10 +1018,10 @@ describe('cli/cli_eval', () => {
       expect(evalSet.evalCases[0].conversation).toHaveLength(2);
       expect(evalSet.evalCases[0].sessionInput?.appName).toBe('hello_world');
       expect(
-        evalSet.evalCases[0].conversation[1].intermediateData?.toolUses,
+        evalSet.evalCases[0].conversation?.[1]?.intermediateData?.toolUses,
       ).toHaveLength(2);
       expect(
-        evalSet.evalCases[0].conversation[1].intermediateData
+        evalSet.evalCases[0].conversation?.[1]?.intermediateData
           ?.intermediateResponses,
       ).toEqual([['agent1', [{text: 'thought1'}]]]);
     });
@@ -994,10 +1039,10 @@ describe('cli/cli_eval', () => {
       expect(evalSet.evalCases[0].evalId).toBe('minimal_case');
       expect(evalSet.evalCases[0].conversation).toHaveLength(1);
       expect(
-        evalSet.evalCases[0].conversation[0].userContent.parts?.[0]?.text,
+        evalSet.evalCases[0].conversation?.[0]?.userContent.parts?.[0]?.text,
       ).toBe('Hello');
       expect(
-        evalSet.evalCases[0].conversation[0].finalResponse?.parts?.[0]?.text,
+        evalSet.evalCases[0].conversation?.[0]?.finalResponse?.parts?.[0]?.text,
       ).toBe('World');
     });
 
@@ -1019,10 +1064,10 @@ describe('cli/cli_eval', () => {
       expect(evalSet.evalSetId).toBe('test_eval_set');
       expect(evalSet.evalCases).toHaveLength(1);
       expect(
-        evalSet.evalCases[0].conversation[0].intermediateData?.toolUses,
+        evalSet.evalCases[0].conversation?.[0]?.intermediateData?.toolUses,
       ).toEqual([]);
       expect(
-        evalSet.evalCases[0].conversation[0].intermediateData
+        evalSet.evalCases[0].conversation?.[0]?.intermediateData
           ?.intermediateResponses,
       ).toEqual([]);
     });
@@ -1062,7 +1107,7 @@ describe('cli/cli_eval', () => {
       ]);
 
       const intermediateData =
-        evalSet.evalCases[0].conversation[0].intermediateData;
+        evalSet.evalCases[0].conversation?.[0]?.intermediateData;
       const [mockedToolUse, plainToolUse] = intermediateData?.toolUses ?? [];
       expect(mockedToolUse.id).toEqual(expect.any(String));
       expect(plainToolUse.id).toBeUndefined();
@@ -1147,10 +1192,11 @@ describe('cli/cli_eval', () => {
       const loaded = loadEvalSetFromFile(filePath, 'sparse_set');
       expect(loaded).not.toHaveProperty('creationTimestamp');
       expect(loaded.evalCases[0]).not.toHaveProperty('creationTimestamp');
-      expect(loaded.evalCases[0].conversation[0]).not.toHaveProperty(
+      expect(loaded.evalCases[0].conversation).toHaveLength(1);
+      expect(loaded.evalCases[0].conversation?.[0]).not.toHaveProperty(
         'invocationId',
       );
-      expect(loaded.evalCases[0].conversation[0]).not.toHaveProperty(
+      expect(loaded.evalCases[0].conversation?.[0]).not.toHaveProperty(
         'creationTimestamp',
       );
     });
@@ -1173,10 +1219,10 @@ describe('cli/cli_eval', () => {
       expect(loaded.evalCases).toHaveLength(1);
       expect(loaded.evalCases[0].evalId).toBe('old_format_case');
       expect(
-        loaded.evalCases[0].conversation[0].userContent.parts?.[0]?.text,
+        loaded.evalCases[0].conversation?.[0]?.userContent.parts?.[0]?.text,
       ).toBe('Old Format Query');
       expect(
-        loaded.evalCases[0].conversation[0].finalResponse?.parts?.[0]?.text,
+        loaded.evalCases[0].conversation?.[0]?.finalResponse?.parts?.[0]?.text,
       ).toBe('Old Format Reference');
     });
 
@@ -1277,7 +1323,7 @@ describe('cli/cli_eval', () => {
         'legacy_set',
         'legacy_case',
       );
-      const intermediateData = legacyCase?.conversation[0].intermediateData;
+      const intermediateData = legacyCase?.conversation?.[0]?.intermediateData;
       expect(intermediateData?.toolResponses).toEqual([
         {
           id: intermediateData?.toolUses[0].id,
@@ -1449,6 +1495,170 @@ describe('cli/cli_eval', () => {
       ).toThrow(
         /Eval Set `test_eval_set` or Eval id `missing_case` not found\./,
       );
+    });
+  });
+
+  describe('normalizeEvalCase, parseConversationScenariosJson, and parseSessionInputJson', () => {
+    it('normalizes camelCase and snake_case conversationScenario eval cases without setting conversation', () => {
+      const camelCase = normalizeEvalCase({
+        evalId: 'scenarioCamel',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Ask for help',
+        },
+      });
+      expect(camelCase).toEqual({
+        evalId: 'scenarioCamel',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Ask for help',
+        },
+      });
+      expect('conversation' in camelCase).toBe(false);
+
+      const snakeCase = normalizeEvalCase({
+        eval_id: 'scenarioSnake',
+        conversation_scenario: {
+          starting_prompt: 'Hello',
+          conversation_plan: 'Book a trip',
+        },
+      });
+      expect(snakeCase).toEqual({
+        evalId: 'scenarioSnake',
+        conversationScenario: {
+          startingPrompt: 'Hello',
+          conversationPlan: 'Book a trip',
+        },
+      });
+      expect('conversation' in snakeCase).toBe(false);
+    });
+
+    it('enforces the XOR constraint and prefers camelCase keys via nullish coalescing', () => {
+      expect(() => normalizeEvalCase({evalId: 'missingBoth'})).toThrow(
+        new InputValidationError(
+          'Exactly one of conversation and conversationScenario must be provided in an EvalCase.',
+        ),
+      );
+
+      expect(() =>
+        normalizeEvalCase({
+          evalId: 'bothProvided',
+          conversation: [],
+          conversationScenario: {
+            startingPrompt: 'Hi',
+            conversationPlan: 'Plan',
+          },
+        }),
+      ).toThrow(
+        new InputValidationError(
+          'Exactly one of conversation and conversationScenario must be provided in an EvalCase.',
+        ),
+      );
+
+      expect(
+        normalizeEvalCase({
+          evalId: 'camelWins',
+          conversationScenario: {
+            startingPrompt: 'Hi',
+            conversationPlan: 'Plan A',
+          },
+          conversation_scenario: {
+            starting_prompt: 'Hey',
+            conversation_plan: 'Plan B',
+          },
+        }),
+      ).toEqual({
+        evalId: 'camelWins',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Plan A',
+        },
+      });
+
+      expect(() =>
+        normalizeEvalCase({
+          evalId: 'invalidField',
+          conversationScenario: {
+            startingPrompt: 123,
+            conversationPlan: 'Plan',
+          },
+        }),
+      ).toThrow(InputValidationError);
+    });
+
+    it('parses ConversationScenarios JSON in camelCase and snake_case and rejects invalid payloads', () => {
+      const scenario: ConversationScenario = {
+        startingPrompt: 'hello',
+        conversationPlan: 'world',
+      };
+      const expected: ConversationScenarios = {scenarios: [scenario]};
+
+      expect(parseConversationScenariosJson(JSON.stringify(expected))).toEqual(
+        expected,
+      );
+      expect(
+        parseConversationScenariosJson(
+          JSON.stringify({
+            scenarios: [{starting_prompt: 'hello', conversation_plan: 'world'}],
+          }),
+        ),
+      ).toEqual(expected);
+      expect(parseConversationScenariosJson('{}')).toEqual({scenarios: []});
+
+      expect(() => parseConversationScenariosJson('not json')).toThrow(
+        InputValidationError,
+      );
+      expect(() => parseConversationScenariosJson('[]')).toThrow(
+        InputValidationError,
+      );
+      expect(() =>
+        parseConversationScenariosJson('{"scenarios": "nope"}'),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        parseConversationScenariosJson(
+          '{"scenarios": [{"startingPrompt": "a"}]}',
+        ),
+      ).toThrow(InputValidationError);
+    });
+
+    it('parses EvalSessionInput JSON and validates required fields and state', () => {
+      expect(
+        parseSessionInputJson(
+          JSON.stringify({
+            appName: 'myApp',
+            userId: 'user-1',
+            state: {locale: 'en-US'},
+          }),
+        ),
+      ).toEqual({
+        appName: 'myApp',
+        userId: 'user-1',
+        state: {locale: 'en-US'},
+      });
+
+      expect(
+        parseSessionInputJson(
+          JSON.stringify({app_name: 'myApp', user_id: 'user-1'}),
+        ),
+      ).toEqual({
+        appName: 'myApp',
+        userId: 'user-1',
+        state: {},
+      });
+
+      expect(() => parseSessionInputJson('{bad')).toThrow(InputValidationError);
+      expect(() => parseSessionInputJson('[]')).toThrow(InputValidationError);
+      expect(() =>
+        parseSessionInputJson(JSON.stringify({userId: 'user-1'})),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        parseSessionInputJson(JSON.stringify({appName: 'myApp'})),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        parseSessionInputJson(
+          JSON.stringify({appName: 'myApp', userId: 'user-1', state: []}),
+        ),
+      ).toThrow(InputValidationError);
     });
   });
 

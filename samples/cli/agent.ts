@@ -39,6 +39,7 @@ import {
   EvalStatus,
   Event,
   FunctionTool,
+  getEvalSetsManager,
   getRegisteredEvalMetrics,
   InMemoryRunner,
   InvocationContext,
@@ -63,7 +64,7 @@ import {
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 
 class OrderSupportAgent extends BaseAgent {
   constructor() {
@@ -321,6 +322,29 @@ async function main() {
       });
     }
     setsManager.deleteEvalCase(appName, 'support', 'order_flow');
+
+    const scenarioStorageDir = path.join(tempAgentsDir, 'scenario-storage');
+    const scenarioManager = await getEvalSetsManager({
+      evalStorageUri: pathToFileURL(scenarioStorageDir).href,
+      agentsDir: tempAgentsDir,
+    });
+    await scenarioManager.createEvalSet(appName, 'scenarioDemo');
+    await scenarioManager.addEvalCase(appName, 'scenarioDemo', {
+      evalId: 'scenario1',
+      conversationScenario: {
+        startingPrompt: 'I need help with my order.',
+        conversationPlan: 'Ask for order status and confirm shipping.',
+      },
+      sessionInput: {appName, userId, state: initialState},
+    });
+    const storedScenarioCase = await scenarioManager.getEvalCase(
+      appName,
+      'scenarioDemo',
+      'scenario1',
+    );
+    process.stdout.write(
+      `Stored scenario eval case: ${storedScenarioCase?.evalId} (${storedScenarioCase?.conversationScenario?.startingPrompt})\n`,
+    );
 
     const resultsManager = new LocalEvalSetResultsManager(tempAgentsDir);
     const savedSetResult = resultsManager.saveEvalSetResult({

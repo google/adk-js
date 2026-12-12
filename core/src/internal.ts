@@ -15,7 +15,23 @@
  * `@google/adk/internal`.
  */
 
-export {isStrictlyInside} from './cli/utils/path_validation.js';
+export {
+  parseConversationScenariosJson,
+  parseSessionInputJson,
+} from './cli/cli_eval.js';
+export {
+  ADK_EVAL_STORAGE_URI_ENV,
+  createEvalManagers,
+  resolveEvalStorageUri,
+} from './cli/eval_storage.js';
+export type {
+  CreateEvalManagersOptions,
+  EvalManagers,
+} from './cli/eval_storage.js';
+export {
+  isStrictlyInside,
+  parseLocalFileUri,
+} from './cli/utils/path_validation.js';
 export {isTransientUserContent} from './models/llm_request.js';
 export {resolveCacheConfig, useOneHourTtl} from './models/prompt_cache.js';
 export {

@@ -10,6 +10,7 @@
  */
 
 export {toA2aUserBuilder} from '../auth/server_auth.js';
+export type {A2AEvent} from './a2a_event.js';
 export {AGENT_CARD_PATH, RemoteA2AAgent} from './a2a_remote_agent.js';
 export type {
   A2AStreamEventData,
@@ -45,6 +46,11 @@ export {
 } from './agent_to_a2a.js';
 export type {A2aUserBuilder, ToA2aOptions} from './agent_to_a2a.js';
 export {bearerTokenUserBuilder} from './auth.js';
+export {
+  convertEventToA2AEvents,
+  type AdkEventToA2AEventsConverter,
+  type AdkEventToA2AEventsConverterParams,
+} from './event_converter_utils.js';
 export type {ExecutorContext} from './executor_context.js';
 export {
   toA2APart,
@@ -52,3 +58,8 @@ export {
   type A2APartToGenAIPartConverter,
   type GenAIPartToA2APartConverter,
 } from './part_converter_utils.js';
+export {
+  convertA2ARequestToAgentRunRequest,
+  type A2ARequestToAgentRunRequestConverter,
+  type AgentRunRequest,
+} from './request_converter_utils.js';

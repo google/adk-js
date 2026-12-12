@@ -11,15 +11,20 @@ import {
   TaskArtifactUpdateEvent,
   TaskStatusUpdateEvent,
 } from '@a2a-js/sdk';
+import {RequestContext} from '@a2a-js/sdk/server';
 import {
+  type A2AEvent,
   type A2APartToGenAIPartConverter,
+  type AdkEventToA2AEventsConverter,
+  type AdkEventToA2AEventsConverterParams,
   type GenAIPartToA2APartConverter,
+  convertEventToA2AEvents,
   createEvent,
   createEventActions,
 } from '@google/adk';
 import {afterEach, describe, expect, it, vi} from 'vitest';
-import {A2AEvent} from '../../src/a2a/a2a_event.js';
 import {toA2AMessage, toAdkEvent} from '../../src/a2a/event_converter_utils.js';
+import type {ExecutorContext} from '../../src/a2a/executor_context.js';
 import * as envAwareUtils from '../../src/utils/env_aware_utils.js';
 import {logger} from '../../src/utils/logger.js';
 
@@ -1470,6 +1475,95 @@ describe('event_converter_utils', () => {
         ]);
         expect(seenTexts).toEqual(['kept-history']);
       });
+    });
+  });
+
+  describe('convertEventToA2AEvents', () => {
+    it('converts ADK events, skips empty parts, and tracks partial artifact IDs', () => {
+      vi.mocked(envAwareUtils.randomUUID).mockReturnValue('art-uuid-1');
+      const executorContext: ExecutorContext = {
+        userId: 'user-1',
+        sessionId: 'session-1',
+        appName: 'app-1',
+        readonlyState: {},
+        events: [],
+        userContent: {role: 'user', parts: [{text: 'hi'}]},
+        requestContext: new RequestContext(
+          {kind: 'message', messageId: 'm-1', role: 'user', parts: []},
+          'ctx-task-id',
+          'ctx-context-id',
+        ),
+      };
+      const partialArtifactIds = new Map<string, string>();
+      const converter: AdkEventToA2AEventsConverter = convertEventToA2AEvents;
+
+      expect(
+        convertEventToA2AEvents({
+          adkEvent: createEvent({
+            author: 'agent',
+            content: {role: 'model', parts: []},
+          }),
+          executorContext,
+          taskId: 'task-1',
+          contextId: 'ctx-1',
+        }),
+      ).toEqual([]);
+
+      const partialParams: AdkEventToA2AEventsConverterParams = {
+        adkEvent: createEvent({
+          invocationId: 'inv-1',
+          author: 'agent',
+          content: {role: 'model', parts: [{text: 'chunk'}]},
+          partial: true,
+        }),
+        executorContext,
+        taskId: 'explicit-task',
+        contextId: 'explicit-ctx',
+        partConverter: (part) =>
+          part.text ? {kind: 'text', text: part.text} : undefined,
+        partialArtifactIds,
+      };
+      const partialEvents: readonly A2AEvent[] = converter(partialParams);
+
+      expect(partialEvents).toMatchObject([
+        {
+          kind: 'artifact-update',
+          taskId: 'explicit-task',
+          contextId: 'explicit-ctx',
+          append: true,
+          lastChunk: false,
+          artifact: {
+            artifactId: 'art-uuid-1',
+            parts: [{kind: 'text', text: 'chunk'}],
+          },
+        },
+      ]);
+      expect(partialArtifactIds.get('agent')).toBe('art-uuid-1');
+
+      const finalEvents = convertEventToA2AEvents({
+        adkEvent: createEvent({
+          author: 'agent',
+          content: {role: 'model', parts: [{text: 'done'}]},
+          partial: false,
+        }),
+        executorContext,
+        taskId: 'explicit-task',
+        contextId: 'explicit-ctx',
+        partialArtifactIds,
+      });
+
+      expect(finalEvents).toMatchObject([
+        {
+          kind: 'artifact-update',
+          append: false,
+          lastChunk: true,
+          artifact: {
+            artifactId: 'art-uuid-1',
+            parts: [{kind: 'text', text: 'done'}],
+          },
+        },
+      ]);
+      expect(partialArtifactIds.size).toBe(0);
     });
   });
 });
