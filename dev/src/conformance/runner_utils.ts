@@ -10,6 +10,7 @@ import fg from 'fast-glob';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type {UserMessage} from '../integration/test_types.js';
+import {getErrnoCode} from '../utils/error_utils.js';
 import type {
   AdkWebServerClient,
   ConformanceRunMode,
@@ -32,18 +33,6 @@ export interface RunConformanceUserMessagesOptions {
   mode: ConformanceRunMode;
   /** Streaming mode (`none` or `sse`) for this run. */
   streamingMode: StreamingMode;
-}
-
-function getErrnoCode(error: unknown): string | undefined {
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    typeof error.code === 'string'
-  ) {
-    return error.code;
-  }
-  return undefined;
 }
 
 /**

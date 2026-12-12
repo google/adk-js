@@ -79,12 +79,32 @@ export interface EvalSessionInput {
 }
 
 /**
- * A structured evaluation case containing a multi-turn conversation and
- * optional initial session state.
+ * Scenario for a conversation between a simulated user and the agent under test.
+ */
+export interface ConversationScenario {
+  /** Starting prompt sent as the fixed first user message. */
+  startingPrompt: string;
+  /** Plan the simulated user follows across subsequent turns. */
+  conversationPlan: string;
+}
+
+/**
+ * Container for a list of {@link ConversationScenario} entries.
+ */
+export interface ConversationScenarios {
+  /** List of conversation scenarios in the dataset. */
+  scenarios: ConversationScenario[];
+}
+
+/**
+ * A structured evaluation case containing either a multi-turn static
+ * conversation or a conversation scenario (not both), with optional initial
+ * session state.
  */
 export interface EvalCase {
   evalId: string;
-  conversation: EvalInvocation[];
+  conversation?: EvalInvocation[];
+  conversationScenario?: ConversationScenario;
   sessionInput?: EvalSessionInput;
   creationTimestamp?: number;
 }

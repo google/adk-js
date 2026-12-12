@@ -790,6 +790,8 @@ export {
   convertSessionToEvalInvocations,
 } from './cli/utils/evals.js';
 export type {
+  ConversationScenario,
+  ConversationScenarios,
   EvalCase,
   EvalIntermediateData,
   EvalInvocation,

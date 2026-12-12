@@ -9,27 +9,20 @@ import {
   BaseArtifactService,
   BaseMemoryService,
   BaseSessionService,
-  createGcsEvalManagersFromUri,
   type DatabaseSessionServiceOptions,
   EvalCase,
   EvalMetric,
   EvalResult,
   EvalSet,
-  EvalSetResultsManager,
   EvalSetsManager,
   EvalStatus,
-  GcsEvalManagers,
-  getArtifactServiceFromUri,
   getEvaluationCriteriaOrDefault,
   getSessionServiceFromUri,
-  InMemoryMemoryService,
   InputValidationError,
   isApp,
   isBaseAgent,
   loadDotenvForAgent,
   loadEvalSetFromFile,
-  LocalEvalSetResultsManager,
-  LocalEvalSetsManager,
   LogLevel,
   logToTmpFolder,
   parseAndGetEvalsToRun,
@@ -38,12 +31,13 @@ import {
   setLogLevel as setAdkCoreLogLevel,
   setupAdkLogger,
   StreamingMode,
-  VertexAiMemoryBankService,
-  VertexAiRagMemoryService,
-  VertexAiSessionService,
-  walkToRootUntilFound,
 } from '@google/adk';
-import {Aclosing} from '@google/adk/internal';
+import {
+  Aclosing,
+  createEvalManagers,
+  type EvalManagers,
+  resolveEvalStorageUri,
+} from '@google/adk/internal';
 import {Argument, Command, InvalidArgumentError, Option} from 'commander';
 import dotenv from 'dotenv';
 import * as fs from 'node:fs';
@@ -56,12 +50,13 @@ import {
 import {runIntegrationTests} from '../integration/run_integration_tests.js';
 import {AdkApiServer} from '../server/adk_api_server.js';
 import {AgentFile, FileModuleType} from '../utils/agent_loader.js';
-import {getErrorMessage} from '../utils/error_utils.js';
+import {getErrnoCode, getErrorMessage} from '../utils/error_utils.js';
 import {getAbsolutePath} from '../utils/file_utils.js';
 import {AdkLogger} from '../utils/logger.js';
 import {redactUriPassword} from '../utils/redact_uri.js';
 import {version} from '../version.js';
 import {createAgent} from './cli_create.js';
+import {addEvalCase, createEvalSet} from './cli_eval_set.js';
 import {runAgent} from './cli_run.js';
 import {deployToAgentEngine} from './deploy/cli_deploy_agent_engine.js';
 import {deployToCloudRun} from './deploy/cli_deploy_cloud_run.js';
@@ -70,6 +65,10 @@ import {
   GKE_SERVICE_TYPES,
   type GkeServiceType,
 } from './deploy/cli_deploy_gke.js';
+import {
+  getServiceRegistry,
+  loadDotenvFromDirectory,
+} from './service_registry.js';
 
 dotenv.config({quiet: true});
 
@@ -112,63 +111,6 @@ function getLogLevelFromOptions(
     : LogLevel.INFO;
 }
 
-const AGENT_ENGINE_URI_SCHEME = 'agentengine://';
-
-/** The Agent Engine that an `agentengine://` URI names. */
-interface AgentEngineResource {
-  projectId: string;
-  location: string;
-  agentEngineId: string;
-}
-
-/**
- * Parses an `agentengine://` URI.
- *
- * Accepts a bare resource ID, which reads the project and location from
- * `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`, or a full resource name
- * of the form
- * `projects/{project}/locations/{location}/reasoningEngines/{id}`.
- *
- * @param uri A URI that starts with `agentengine://`.
- * @returns The project, location, and Agent Engine ID.
- * @throws Error if the URI is empty or malformed, or a bare ID is given
- *     without the environment variables set.
- */
-function parseAgentEngineUri(uri: string): AgentEngineResource {
-  const uriPart = uri.slice(AGENT_ENGINE_URI_SCHEME.length);
-  if (!uriPart || uriPart.trim() === '') {
-    throw new Error(
-      'Agent engine resource name or resource id cannot be empty.',
-    );
-  }
-  if (!uriPart.includes('/')) {
-    const projectId = process.env['GOOGLE_CLOUD_PROJECT'];
-    const location = process.env['GOOGLE_CLOUD_LOCATION'];
-    if (!projectId || !location) {
-      throw new Error('GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION not set.');
-    }
-    return {projectId, location, agentEngineId: uriPart};
-  }
-
-  const segments = uriPart.split('/');
-  const [projects, projectId, locations, location, engines, agentEngineId] =
-    segments;
-  if (
-    segments.length !== 6 ||
-    projects !== 'projects' ||
-    !projectId ||
-    locations !== 'locations' ||
-    !location ||
-    engines !== 'reasoningEngines' ||
-    !agentEngineId
-  ) {
-    throw new Error(
-      'Agent engine resource name is mal-formatted. It should be of format: projects/{project_id}/locations/{location}/reasoningEngines/{resource_id}',
-    );
-  }
-  return {projectId, location, agentEngineId};
-}
-
 /** Options that select the session service the CLI commands use. */
 export interface SessionServiceOptions {
   sessionServiceUri?: string;
@@ -202,33 +144,31 @@ export function getSessionServiceFromOptions(
     loadDotenvFromDirectory(dir);
   }
 
-  if (uri && uri.startsWith(AGENT_ENGINE_URI_SCHEME)) {
-    return new VertexAiSessionService(parseAgentEngineUri(uri));
-  }
-
-  return getSessionServiceFromUri(
-    uri || process.env.DATABASE_URL || 'memory://',
-    sessionDbOptions,
-  );
+  const effectiveUri = uri || process.env['DATABASE_URL'] || 'memory://';
+  const service = getServiceRegistry().createSessionService(effectiveUri, {
+    ...(dir ? {agentsDir: dir} : {}),
+    ...(sessionDbOptions ? {sessionDbOptions} : {}),
+  });
+  return service ?? getSessionServiceFromUri(effectiveUri, sessionDbOptions);
 }
 
-function getArtifactServiceFromOptions(options: {
-  artifact_service_uri?: string;
-}): BaseArtifactService | undefined {
-  return getArtifactServiceFromUri(
-    options['artifact_service_uri'] || 'memory://',
+function getArtifactServiceFromOptions(
+  options: {
+    artifact_service_uri?: string;
+  },
+  baseDir?: string,
+): BaseArtifactService {
+  const uri = options['artifact_service_uri'] || 'memory://';
+  const service = getServiceRegistry().createArtifactService(
+    uri,
+    baseDir ? {agentsDir: baseDir} : undefined,
   );
-}
-
-function loadDotenvFromDirectory(dir: string): void {
-  try {
-    const dotenvFilePath = walkToRootUntilFound(path.resolve(dir));
-    if (dotenvFilePath && fs.existsSync(dotenvFilePath)) {
-      dotenv.config({path: dotenvFilePath, override: true, quiet: true});
-    }
-  } catch {
-    // Ignore error loading .env
+  if (!service) {
+    throw new Error(
+      `Unsupported artifact service URI: ${redactUriPassword(uri)}`,
+    );
   }
+  return service;
 }
 
 export interface MemoryServiceOptions {
@@ -260,50 +200,33 @@ export function getMemoryServiceFromOptions(
     loadDotenvFromDirectory(dir);
   }
 
-  if (!uri || uri === 'memory://') {
-    return new InMemoryMemoryService();
+  const effectiveUri = uri || 'memory://';
+  const service = getServiceRegistry().createMemoryService(
+    effectiveUri,
+    dir ? {agentsDir: dir} : undefined,
+  );
+  if (!service) {
+    throw new Error(
+      `Unsupported memory service URI: ${redactUriPassword(effectiveUri)}`,
+    );
   }
-
-  if (uri.startsWith('rag://')) {
-    const uriPart = uri.slice('rag://'.length);
-    if (!uriPart || uriPart.trim() === '') {
-      throw new Error('Rag corpus can not be empty.');
-    }
-    if (uriPart.includes('/')) {
-      const parts = uriPart.split('/');
-      if (
-        parts.length !== 6 ||
-        parts[0] !== 'projects' ||
-        !parts[1] ||
-        parts[2] !== 'locations' ||
-        !parts[3] ||
-        parts[4] !== 'ragCorpora' ||
-        !parts[5]
-      ) {
-        throw new Error(
-          `Malformed RAG corpus resource name: ${redactUriPassword(uri)}. Expected a bare corpus ID or 'projects/{project}/locations/{location}/ragCorpora/{id}'.`,
-        );
-      }
-    }
-    return new VertexAiRagMemoryService({ragCorpus: uriPart});
-  }
-
-  if (uri.startsWith(AGENT_ENGINE_URI_SCHEME)) {
-    return new VertexAiMemoryBankService(parseAgentEngineUri(uri));
-  }
-
-  throw new Error(`Unsupported memory service URI: ${redactUriPassword(uri)}`);
+  return service;
 }
 
 /**
- * Builds the GCS eval managers that `--eval_storage_uri` names, or returns
- * `undefined` when the option is not set.
+ * Builds the eval managers for `--eval_storage_uri` or `ADK_EVAL_STORAGE_URI`,
+ * or returns `undefined` when neither is configured.
  */
-async function getEvalManagersFromOptions(options: {
-  eval_storage_uri?: string;
-}): Promise<GcsEvalManagers | undefined> {
-  const uri = options['eval_storage_uri'];
-  return uri ? createGcsEvalManagersFromUri(uri) : undefined;
+async function getEvalManagersFromOptions(
+  options: {
+    eval_storage_uri?: string;
+  },
+  agentsDir: string,
+): Promise<EvalManagers | undefined> {
+  const evalStorageUri = resolveEvalStorageUri(options['eval_storage_uri']);
+  return evalStorageUri === undefined
+    ? undefined
+    : createEvalManagers({evalStorageUri, agentsDir});
 }
 
 /**
@@ -480,18 +403,6 @@ function parseConformanceTestMode(value: string): ConformanceTestMode {
   throw new InvalidArgumentError(
     `Invalid conformance test mode '${value}'. Expected 'replay' or 'live'.`,
   );
-}
-
-function getErrnoCode(error: unknown): string | undefined {
-  if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    typeof error.code === 'string'
-  ) {
-    return error.code;
-  }
-  return undefined;
 }
 
 function resolveConformanceDirectoryPaths(
@@ -729,7 +640,7 @@ const SESSION_SERVICE_URI_OPTION = new Option(
 );
 const ARTIFACT_SERVICE_URI_OPTION = new Option(
   '--artifact-service-uri, --artifact_service_uri <string>',
-  'Optional. The URI of the artifact service. Supported URIs: gs://<bucket name> for GCS artifact service.',
+  'Optional. The URI of the artifact service. Supported URIs: memory:// for in-memory artifact service, gs://<bucket name> for GCS artifact service, file://<path> for local filesystem artifact service.',
 );
 const MEMORY_SERVICE_URI_OPTION = new Option(
   '--memory-service-uri, --memory_service_uri <string>',
@@ -766,8 +677,20 @@ export function webOptions(cmd: Command): Command {
 }
 const EVAL_STORAGE_URI_OPTION = new Option(
   '--eval-storage-uri, --eval_storage_uri <string>',
-  'Optional. The evals storage URI to store agent evals, supported URIs: gs://<bucket name>.',
+  'Optional. The evals storage URI to store agent evals, supported URIs: gs://<bucket name> or file://<path>. When omitted, ADK_EVAL_STORAGE_URI is used if set.',
 );
+
+/**
+ * Adds common evaluation options (`--eval_storage_uri`, `--verbose`, `--log_level`) to a command.
+ * @param cmd The command to configure.
+ * @returns The configured command.
+ */
+export function evalOptions(cmd: Command): Command {
+  return cmd
+    .addOption(EVAL_STORAGE_URI_OPTION)
+    .addOption(VERBOSE_OPTION)
+    .addOption(LOG_LEVEL_OPTION);
+}
 const OTEL_TO_CLOUD_OPTION = new Option(
   '--otel-to-cloud, --otel_to_cloud [boolean]',
   'Optional. Whether to write OpenTelemetry data to Google Cloud Observability services (Cloud Trace, Cloud Logging, and Cloud Monitoring).',
@@ -961,12 +884,15 @@ export function createProgram(): Command {
               {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
             ),
-            artifactService: getArtifactServiceFromOptions(options),
+            artifactService: getArtifactServiceFromOptions(
+              options,
+              absAgentsDir,
+            ),
             memoryService: getMemoryServiceFromOptions(
               {memoryServiceUri: options.memory_service_uri},
               absAgentsDir,
             ),
-            ...(await getEvalManagersFromOptions(options)),
+            ...(await getEvalManagersFromOptions(options, absAgentsDir)),
             otelToCloud: getBoolean(options.otel_to_cloud),
             agentFileLoadOptions: getAgentFileOptions(options),
             a2a: getBoolean(options.a2a),
@@ -1040,12 +966,15 @@ export function createProgram(): Command {
               {sessionServiceUri: options.session_service_uri},
               absAgentsDir,
             ),
-            artifactService: getArtifactServiceFromOptions(options),
+            artifactService: getArtifactServiceFromOptions(
+              options,
+              absAgentsDir,
+            ),
             memoryService: getMemoryServiceFromOptions(
               {memoryServiceUri: options.memory_service_uri},
               absAgentsDir,
             ),
-            ...(await getEvalManagersFromOptions(options)),
+            ...(await getEvalManagersFromOptions(options, absAgentsDir)),
             otelToCloud: getBoolean(options.otel_to_cloud),
             agentFileLoadOptions: getAgentFileOptions(options),
             a2a: getBoolean(options.a2a),
@@ -1155,7 +1084,10 @@ export function createProgram(): Command {
               {sessionServiceUri: options['session_service_uri']},
               path.dirname(absAgentPath),
             ),
-            artifactService: getArtifactServiceFromOptions(options),
+            artifactService: getArtifactServiceFromOptions(
+              options,
+              path.dirname(absAgentPath),
+            ),
             memoryService: getMemoryServiceFromOptions(
               {memoryServiceUri: options['memory_service_uri']},
               path.dirname(absAgentPath),
@@ -1171,7 +1103,7 @@ export function createProgram(): Command {
       },
     );
 
-  program
+  const evalCommand = program
     .command('eval')
     .description('Evaluates an agent given the eval sets.')
     .argument(
@@ -1184,7 +1116,7 @@ export function createProgram(): Command {
         'and IDs is not allowed), each optionally followed by ' +
         ':eval_1,eval_2. Existing files take precedence over eval set IDs ' +
         'with the same name; otherwise values are read from local storage ' +
-        'or the --eval_storage_uri bucket.',
+        'or the configured --eval_storage_uri / ADK_EVAL_STORAGE_URI storage.',
     )
     .option(
       '--config-file-path, --config_file_path <string>',
@@ -1194,10 +1126,8 @@ export function createProgram(): Command {
       '--print-detailed-results, --print_detailed_results [boolean]',
       'Optional. Whether to print detailed results on console or not.',
       false,
-    )
-    .addOption(EVAL_STORAGE_URI_OPTION)
-    .addOption(VERBOSE_OPTION)
-    .addOption(LOG_LEVEL_OPTION)
+    );
+  evalOptions(evalCommand)
     .addOption(COMPILE_AGENT_FILE)
     .addOption(BUNDLE_AGENT_FILE)
     .addOption(AGENT_FILE_MODULE_TYPE)
@@ -1246,10 +1176,11 @@ export function createProgram(): Command {
             ? path.basename(absAgentPath, path.extname(absAgentPath))
             : path.basename(absAgentPath);
           const agentsDir = path.dirname(absAgentPath);
-          const evalManagers = await getEvalManagersFromOptions(options);
-          const evalSetsManager: EvalSetsManager =
-            evalManagers?.evalSetsManager ??
-            new LocalEvalSetsManager(agentsDir);
+          const {evalSetsManager, evalSetResultsManager} =
+            await createEvalManagers({
+              evalStorageUri: options['eval_storage_uri'],
+              agentsDir,
+            });
           const evalCasesByEvalSetId = await loadEvalCasesToRun({
             evalSetToEvals: parseAndGetEvalsToRun(evalSetFilePathsOrIds),
             evalSetsManager,
@@ -1269,9 +1200,6 @@ export function createProgram(): Command {
             evalResults.push(result);
           }
 
-          const evalSetResultsManager: EvalSetResultsManager =
-            evalManagers?.evalSetResultsManager ??
-            new LocalEvalSetResultsManager(agentsDir);
           const evalSetIdToEvalResults = new Map<string, EvalResult[]>();
           for (const evalResult of evalResults) {
             const rawSetId = evalResult.eval_set_id;
@@ -1335,6 +1263,86 @@ export function createProgram(): Command {
         }
       },
     );
+
+  const evalSetCommand = program
+    .command('eval_set')
+    .alias('eval-set')
+    .description('Manage Eval Sets.');
+
+  const createEvalSetCommand = evalSetCommand
+    .command('create')
+    .description(
+      'Creates an empty EvalSet given the agent_module_file_path and eval_set_id.',
+    )
+    .argument('<agent_module_file_path>', 'The path to the agent directory.')
+    .argument('<eval_set_id>', 'Identifier of the eval set to create.');
+  evalOptions(createEvalSetCommand).action(
+    async (
+      agentModuleFilePath: string,
+      evalSetId: string,
+      options: {
+        eval_storage_uri?: string;
+        verbose?: boolean | string;
+        log_level?: string;
+      },
+      command: Command,
+    ) => {
+      setAdkCoreLogLevel(getLogLevelFromOptions(options, command));
+      try {
+        await createEvalSet({
+          agentModuleFilePath,
+          evalSetId,
+          evalStorageUri: options.eval_storage_uri,
+        });
+      } catch (error: unknown) {
+        logger.error('Error creating eval set:', getErrorMessage(error));
+        process.exitCode = 1;
+      }
+    },
+  );
+
+  const addEvalCaseCommand = evalSetCommand
+    .command('add_eval_case')
+    .alias('add-eval-case')
+    .description('Adds eval cases to the given eval set.')
+    .argument('<agent_module_file_path>', 'The path to the agent directory.')
+    .argument('<eval_set_id>', 'Identifier of the target eval set.')
+    .requiredOption(
+      '--scenarios-file, --scenarios_file <string>',
+      'A path to file containing JSON serialized ConversationScenarios.',
+    )
+    .requiredOption(
+      '--session-input-file, --session_input_file <string>',
+      'Path to session file containing SessionInput in JSON format.',
+    );
+  evalOptions(addEvalCaseCommand).action(
+    async (
+      agentModuleFilePath: string,
+      evalSetId: string,
+      options: {
+        scenarios_file: string;
+        session_input_file: string;
+        eval_storage_uri?: string;
+        verbose?: boolean | string;
+        log_level?: string;
+      },
+      command: Command,
+    ) => {
+      setAdkCoreLogLevel(getLogLevelFromOptions(options, command));
+      try {
+        await addEvalCase({
+          agentModuleFilePath,
+          evalSetId,
+          scenariosFile: options.scenarios_file,
+          sessionInputFile: options.session_input_file,
+          evalStorageUri: options.eval_storage_uri,
+        });
+      } catch (error: unknown) {
+        logger.error('Error adding eval case:', getErrorMessage(error));
+        process.exitCode = 1;
+      }
+    },
+  );
 
   const DEPLOY_COMMAND = program.command('deploy').description('Deploy agent');
 
