@@ -297,6 +297,8 @@ export type {
   RunEvalsOptions,
   SaveEvalSetResultParams,
 } from './cli/cli_eval.js';
+export {getEvalSetsManager} from './cli/eval_storage.js';
+export type {GetEvalSetsManagerOptions} from './cli/eval_storage.js';
 export {
   createGcsEvalManagersFromUri,
   GcsEvalSetResultsManager,
