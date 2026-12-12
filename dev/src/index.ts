@@ -19,6 +19,19 @@ export type {
   GoogleIapAuthenticatorOptions,
   GoogleIdTokenAuthenticatorOptions,
 } from '@google/adk';
+export {
+  ServiceRegistry,
+  getServiceRegistry,
+  isServiceRegistry,
+} from './cli/service_registry.js';
+export type {
+  ArtifactServiceFactory,
+  MemoryServiceFactory,
+  ServiceFactory,
+  ServiceFactoryOptions,
+  SessionServiceFactory,
+  SessionServiceFactoryOptions,
+} from './cli/service_registry.js';
 export {AdkWebServerClient} from './conformance/adk_web_server_client.js';
 export type {
   AdkWebServerClientOptions,

@@ -730,20 +730,24 @@ describe('AdkWebServer', () => {
       expect(response.data?.state).toEqual({foo: 'bar'});
     });
 
-    it('should return 400 if session with given id already exists', async () => {
+    it('returns 409 if session with given id already exists', async () => {
       await sessionService.createSession({
         appName: 'testApp',
         userId: 'testUser',
         sessionId: 'sessionId',
       });
 
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
       try {
-        await client.post(
-          '/apps/testApp/users/testUser/sessions/sessionId',
-          {},
-        );
-      } catch (e: unknown) {
-        expect((e as {response: {status: number}}).response.status).toBe(400);
+        await expect(
+          client.post('/apps/testApp/users/testUser/sessions/sessionId', {}),
+        ).rejects.toMatchObject({
+          response: {status: 409},
+          message: 'Session already exists: sessionId',
+        });
+        expect(getSessionSpy).not.toHaveBeenCalled();
+      } finally {
+        getSessionSpy.mockRestore();
       }
     });
 
@@ -1027,7 +1031,7 @@ describe('AdkWebServer', () => {
           state: {},
         }),
       ).rejects.toMatchObject({
-        response: {status: 400},
+        response: {status: 409},
         message: expect.stringContaining('Session already exists'),
       });
     });
@@ -1046,7 +1050,7 @@ describe('AdkWebServer', () => {
           state: {overwritten: true},
         }),
       ).rejects.toMatchObject({
-        response: {status: 400},
+        response: {status: 409},
         message: expect.stringContaining('Session already exists: existing'),
       });
 
@@ -1058,7 +1062,7 @@ describe('AdkWebServer', () => {
       expect(stored?.state).toEqual({original: true});
     });
 
-    it('returns 400 when concurrent POST /sessions/:sessionId races with createSession', async () => {
+    it('returns 409 when POST /sessions/:sessionId creates a duplicate without pre-checking getSession', async () => {
       await sessionService.createSession({
         appName: 'testApp',
         userId: 'testUser',
@@ -1066,9 +1070,7 @@ describe('AdkWebServer', () => {
         state: {original: true},
       });
 
-      const getSessionSpy = vi
-        .spyOn(sessionService, 'getSession')
-        .mockResolvedValueOnce(undefined);
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
 
       try {
         await expect(
@@ -1076,9 +1078,10 @@ describe('AdkWebServer', () => {
             state: {overwritten: true},
           }),
         ).rejects.toMatchObject({
-          response: {status: 400},
-          message: 'Session with id race-path-id already exists.',
+          response: {status: 409},
+          message: 'Session already exists: race-path-id',
         });
+        expect(getSessionSpy).not.toHaveBeenCalled();
       } finally {
         getSessionSpy.mockRestore();
       }
@@ -1091,7 +1094,7 @@ describe('AdkWebServer', () => {
       expect(stored?.state).toEqual({original: true});
     });
 
-    it('returns 400 when concurrent POST /sessions races with createSession', async () => {
+    it('returns 409 when POST /sessions creates a duplicate without pre-checking getSession', async () => {
       await sessionService.createSession({
         appName: 'testApp',
         userId: 'testUser',
@@ -1099,9 +1102,7 @@ describe('AdkWebServer', () => {
         state: {original: true},
       });
 
-      const getSessionSpy = vi
-        .spyOn(sessionService, 'getSession')
-        .mockResolvedValueOnce(undefined);
+      const getSessionSpy = vi.spyOn(sessionService, 'getSession');
 
       try {
         await expect(
@@ -1110,9 +1111,10 @@ describe('AdkWebServer', () => {
             state: {overwritten: true},
           }),
         ).rejects.toMatchObject({
-          response: {status: 400},
-          message: 'Session with id race-body-id already exists.',
+          response: {status: 409},
+          message: 'Session already exists: race-body-id',
         });
+        expect(getSessionSpy).not.toHaveBeenCalled();
       } finally {
         getSessionSpy.mockRestore();
       }
@@ -3268,6 +3270,54 @@ describe('AdkWebServer', () => {
         );
       } catch (e: unknown) {
         expect((e as {response: {status: number}}).response.status).toBe(404);
+      }
+    });
+
+    it('unwraps App instances before building the event graph', async () => {
+      class GraphAppAgent extends BaseAgent {
+        protected override async *runAsyncImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+        protected override async *runLiveImpl(): AsyncGenerator<
+          Event,
+          void,
+          void
+        > {}
+      }
+      const rootAgent = new GraphAppAgent({name: 'wrappedGraphAgent'});
+      const appInstance = new App({name: 'wrappedApp', rootAgent});
+      const appSessionService = new InMemorySessionService();
+      const created = await appSessionService.createSession({
+        appName: 'wrappedApp',
+        userId: 'testUser',
+        sessionId: 'appGraphSession',
+      });
+      const event = createEvent({
+        id: 'appGraphEvent',
+        author: 'wrappedGraphAgent',
+      });
+      await appSessionService.appendEvent({session: created, event});
+
+      const appServer = new AdkApiServer({
+        agentLoader: new MapAgentLoader(new Map([['wrappedApp', appInstance]])),
+        sessionService: appSessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+      });
+      await appServer.start();
+      const appClient = new HttpClient(appServer.url);
+
+      try {
+        const response = await appClient.get<{dotSrc: string}>(
+          '/apps/wrappedApp/users/testUser/sessions/appGraphSession/events/appGraphEvent/graph',
+        );
+        expect(response.status).toBe(200);
+        expect(response.data?.dotSrc).toContain('wrappedGraphAgent');
+      } finally {
+        await appServer.stop();
       }
     });
   });
@@ -6651,10 +6701,10 @@ describe('AdkWebServer', () => {
         expect(getCaseRes.data?.evalId).toBe('case_1');
         expect(getCaseRes.data?.conversation).toHaveLength(1);
         expect(
-          getCaseRes.data?.conversation[0].userContent.parts[0]?.text,
+          getCaseRes.data?.conversation?.[0]?.userContent.parts[0]?.text,
         ).toBe('Hi');
         expect(
-          getCaseRes.data?.conversation[0].finalResponse?.parts[0]?.text,
+          getCaseRes.data?.conversation?.[0]?.finalResponse?.parts[0]?.text,
         ).toBe('Event 2');
 
         // 6b. Return 404 when getting a missing eval case or missing eval set
@@ -7190,6 +7240,174 @@ describe('AdkWebServer', () => {
         }
       },
     );
+
+    it('unwraps App instances in add-session and eval run endpoints', async () => {
+      class AppEvalAgent extends BaseAgent {
+        protected override async *runAsyncImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield createEvent({
+            invocationId: ctx.invocationId,
+            author: this.name,
+            content: {role: 'model', parts: [{text: 'App eval reply'}]},
+          });
+        }
+
+        protected override async *runLiveImpl(
+          ctx: InvocationContext,
+        ): AsyncGenerator<Event, void, void> {
+          yield* this.runAsyncImpl(ctx);
+        }
+      }
+
+      const placeholderSubAgent = new LlmAgent({
+        name: 'helperSub',
+        model: 'gemini-flash-latest',
+        instruction: 'Use {topic}.',
+      });
+      const rootAgent = new AppEvalAgent({
+        name: 'wrappedEvalAgent',
+        subAgents: [placeholderSubAgent],
+      });
+      const appInstance = new App({name: 'wrappedEvalApp', rootAgent});
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-app-eval-test-'),
+      );
+      const appSessionService = new InMemorySessionService();
+      const appServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader: new MapAgentLoader(
+          new Map([['wrappedEvalApp', appInstance]]),
+        ),
+        sessionService: appSessionService,
+        memoryService,
+        artifactService,
+        enableDevRoutes: true,
+      });
+      await appServer.start();
+      const appClient = new HttpClient(appServer.url);
+
+      try {
+        await appClient.post('/apps/wrappedEvalApp/eval-sets', {
+          evalSet: {evalSetId: 'appSet', evalCases: []},
+        });
+
+        const sess = await appSessionService.createSession({
+          appName: 'wrappedEvalApp',
+          userId: 'testUser',
+          sessionId: 'appSess1',
+        });
+        await appSessionService.appendEvent({
+          session: sess,
+          event: createEvent({
+            author: 'user',
+            content: {role: 'user', parts: [{text: 'Hello'}]},
+          }),
+        });
+        await appSessionService.appendEvent({
+          session: sess,
+          event: createEvent({
+            author: 'wrappedEvalAgent',
+            content: {role: 'model', parts: [{text: 'App eval reply'}]},
+          }),
+        });
+
+        const addRes = await appClient.post(
+          '/apps/wrappedEvalApp/eval-sets/appSet/add-session',
+          {
+            evalId: 'appCase1',
+            sessionId: 'appSess1',
+            userId: 'testUser',
+          },
+        );
+        expect(addRes.status).toBe(200);
+
+        const storedCase = await appClient.get<EvalCase>(
+          '/apps/wrappedEvalApp/eval-sets/appSet/eval-cases/appCase1',
+        );
+        expect(storedCase.data?.sessionInput?.state).toEqual({topic: ''});
+
+        const runRes = await appClient.post<RunEvalResponse>(
+          '/apps/wrappedEvalApp/eval-sets/appSet/run',
+          {
+            evalCaseIds: ['appCase1'],
+            evalMetrics: [
+              {metric_name: 'response_match_score', threshold: 0.8},
+            ],
+          },
+        );
+        expect(runRes.status).toBe(200);
+        expect(runRes.data?.runEvalResults).toHaveLength(1);
+        expect(runRes.data?.runEvalResults[0]?.finalEvalStatus).toBe(
+          EvalStatus.PASSED,
+        );
+      } finally {
+        await appServer.stop();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
+
+    it('returns HTTP 400 when running evals on a scenario-only EvalCase', async () => {
+      const tempAgentsDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'adk-scenario-eval-400-'),
+      );
+      const scenarioEvalSetsManager = new LocalEvalSetsManager(tempAgentsDir);
+      scenarioEvalSetsManager.createEvalSet('testApp', 'scenarioOnlySet');
+      scenarioEvalSetsManager.addEvalCase('testApp', 'scenarioOnlySet', {
+        evalId: 'scenarioOnlyCase',
+        conversationScenario: {
+          startingPrompt: 'Hi',
+          conversationPlan: 'Ask for status',
+        },
+      });
+      const scenarioServer = new AdkApiServer({
+        agentsDir: tempAgentsDir,
+        agentLoader,
+        sessionService,
+        memoryService,
+        artifactService,
+        evalSetsManager: scenarioEvalSetsManager,
+        enableDevRoutes: true,
+      });
+      await scenarioServer.start();
+      const scenarioClient = new HttpClient(scenarioServer.url);
+
+      try {
+        await expect(
+          scenarioClient.post('/apps/testApp/eval-sets/scenarioOnlySet/run', {
+            evalCaseIds: ['scenarioOnlyCase'],
+          }),
+        ).rejects.toMatchObject({
+          response: {
+            status: 400,
+            data: {
+              error:
+                "EvalCase 'scenarioOnlyCase' uses conversationScenario without a static conversation, which is not yet supported by runEvals.",
+            },
+          },
+        });
+
+        await expect(
+          scenarioClient.post(
+            '/apps/testApp/eval_sets/scenarioOnlySet/run_eval',
+            {
+              evalIds: ['scenarioOnlyCase'],
+            },
+          ),
+        ).rejects.toMatchObject({
+          response: {
+            status: 400,
+            data: {
+              error:
+                "EvalCase 'scenarioOnlyCase' uses conversationScenario without a static conversation, which is not yet supported by runEvals.",
+            },
+          },
+        });
+      } finally {
+        await scenarioServer.stop();
+        fs.rmSync(tempAgentsDir, {recursive: true, force: true});
+      }
+    });
 
     it.each(['/apps/testApp', '/dev/apps/testApp'])(
       'evaluates bundled web UI run payload with snake_case keys and camelCase metricName at %s/eval-sets/setOne/run',
