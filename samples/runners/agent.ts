@@ -5,18 +5,20 @@
  */
 
 /**
- * Archive a finished conversation with memoryService.addSessionToMemory
+ * Archive a finished conversation with memoryService.addSessionToMemory and
+ * roll back tentative session state with runner.rewindAsync
  * ../../docs/guides/runners/index.md
  *
  * `addSessionToMemory` hands a finished session to the memory service, which is
  * what makes the conversation searchable later. The call produces no output of
- * its own, so this sample archives a past conversation at startup and gives the
- * agent a tool that searches the same memory service.
+ * its own, so this sample archives a past conversation at startup, rewinds a
+ * tentative state-only invocation on the runner, and gives the agent a tool
+ * that searches the same memory service.
  *
  * A real caller reaches the same place by running a conversation with
- * `runAsync` and calling `addSessionToMemory` when it ends. The transcript is
- * replayed from a file here so the sample stays deterministic and needs no
- * second model call.
+ * `runAsync`, optionally rewinding a turn with `rewindAsync`, and calling
+ * `addSessionToMemory` when it ends. The transcript is replayed from a file
+ * here so the sample stays deterministic and needs no second model call.
  *
  * REQUIRES an API key. Set GEMINI_API_KEY, then:
  *   npm run sample -- samples/runners/agent.ts
@@ -28,6 +30,7 @@ import {fileURLToPath} from 'node:url';
 
 import {
   createEvent,
+  createEventActions,
   FunctionTool,
   InMemoryMemoryService,
   InMemorySessionService,
@@ -100,7 +103,7 @@ const archiveRunner = new Runner({
   memoryService,
 });
 
-/** Replays the transcript into a session, then archives that session. */
+/** Replays the transcript into a session, archives it, and rewinds a tentative note. */
 async function archivePastConversation(): Promise<void> {
   const session = await archiveRunner.sessionService.createSession({
     appName: APP_NAME,
@@ -121,6 +124,22 @@ async function archivePastConversation(): Promise<void> {
   }
 
   await memoryService.addSessionToMemory(session);
+
+  const tentativeEvent = createEvent({
+    invocationId: 'inv-tentative-upgrade',
+    author: 'archive_assistant',
+    actions: createEventActions({stateDelta: {roomUpgrade: 'suite'}}),
+  });
+  await archiveRunner.sessionService.appendEvent({
+    session,
+    event: tentativeEvent,
+  });
+  await archiveRunner.rewindAsync({
+    userId: USER_ID,
+    sessionId: session.id,
+    rewindBeforeInvocationId: tentativeEvent.invocationId,
+  });
+
   await archiveRunner.close();
 }
 
