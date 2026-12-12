@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.7.0](https://github.com/google/adk-js/compare/integrations-v2.6.0...integrations-v2.7.0) (2026-12-12)
+
+
+### Miscellaneous Chores
+
+* **integrations:** Synchronize adk versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @google/adk bumped from ^2.6.0 to ^2.7.0
+
 ## [2.6.0](https://github.com/google/adk-js/compare/integrations-v2.5.0...integrations-v2.6.0) (2026-12-10)
 
 
