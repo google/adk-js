@@ -56,6 +56,7 @@ import {
 import {
   BaseLlm,
   BaseLlmConnection,
+  type CacheMetadata,
   createEvent,
   createEventActions,
   createSession,
@@ -82,7 +83,9 @@ import {
   type McpFetch,
   propagateTraceContext,
   recordAgentInvocation,
+  recordCacheCreation,
   recordCompaction,
+  recordContextCaching,
   recordInference,
   recordInvocation,
   recordMergedToolCalls,
@@ -2055,6 +2058,153 @@ describe('recordCompaction', () => {
       'gen_ai.compaction.start_timestamp': 10,
       'gen_ai.compaction.end_timestamp': 20,
     });
+  });
+});
+
+describe('recordContextCaching', () => {
+  it('records active_cache and cache_name when active CacheMetadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/c1',
+      expireTime: 2000,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 2,
+    };
+
+    const result = await recordContextCaching(async () => metadata);
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes['cache_action']).toBe('active_cache');
+    expect(span.attributes['cache_name']).toBe(metadata.cacheName);
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('records fingerprint_only without cache_name when fingerprint-only metadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      fingerprint: 'fp123',
+      contentsCount: 3,
+    };
+
+    const result = await recordContextCaching(async () => metadata);
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes['cache_action']).toBe('fingerprint_only');
+    expect(span.attributes).not.toHaveProperty('cache_name');
+  });
+
+  it('omits cache_action and cache_name when undefined is returned', async () => {
+    const result = await recordContextCaching(async () => undefined);
+
+    expect(result).toBeUndefined();
+    const span = onlySpan('handle_context_caching');
+    expect(span.attributes).not.toHaveProperty('cache_action');
+    expect(span.attributes).not.toHaveProperty('cache_name');
+  });
+
+  it('records exception and error status before rethrowing when the callback rejects', async () => {
+    const boom = new TypeError('cache lookup failed');
+
+    await expect(
+      recordContextCaching(async () => {
+        throw boom;
+      }),
+    ).rejects.toThrow(boom);
+
+    const span = onlySpan('handle_context_caching');
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('TypeError');
+    expect(span.events.some((event) => event.name === 'exception')).toBe(true);
+  });
+});
+
+describe('recordCacheCreation', () => {
+  it('records request attributes and cache_name when active CacheMetadata is returned', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/created1',
+      expireTime: 2800,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 4,
+      createdAt: 1000,
+    };
+
+    const result = await recordCacheCreation(
+      {cacheContentsCount: 4, model: 'gemini-2.5-flash', ttlSeconds: 1800},
+      async () => metadata,
+    );
+
+    expect(result).toBe(metadata);
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(4);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(1800);
+    expect(span.attributes['cache_name']).toBe(metadata.cacheName);
+  });
+
+  it('records request attributes without cache_name when undefined is returned', async () => {
+    const result = await recordCacheCreation(
+      {cacheContentsCount: 2, model: 'gemini-2.5-flash', ttlSeconds: 600},
+      async () => undefined,
+    );
+
+    expect(result).toBeUndefined();
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(2);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(600);
+    expect(span.attributes).not.toHaveProperty('cache_name');
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+  });
+
+  it('retains request attributes and records error status when creation rejects', async () => {
+    const failure = new RangeError('cache create failed');
+
+    await expect(
+      recordCacheCreation(
+        {cacheContentsCount: 5, model: 'gemini-2.5-flash', ttlSeconds: 900},
+        async () => {
+          throw failure;
+        },
+      ),
+    ).rejects.toThrow(failure);
+
+    const span = onlySpan('create_cache');
+    expect(span.attributes['cache_contents_count']).toBe(5);
+    expect(span.attributes['model']).toBe('gemini-2.5-flash');
+    expect(span.attributes['ttl_seconds']).toBe(900);
+    expect(span.attributes).not.toHaveProperty('cache_name');
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.status.message).toBe('RangeError');
+    expect(span.events.some((event) => event.name === 'exception')).toBe(true);
+  });
+
+  it('nests create_cache under handle_context_caching when invoked inside recordContextCaching', async () => {
+    const metadata: CacheMetadata = {
+      cacheName: 'projects/test/locations/us-central1/cachedContents/nested1',
+      expireTime: 2800,
+      fingerprint: 'fp123',
+      invocationsUsed: 1,
+      contentsCount: 1,
+      createdAt: 1000,
+    };
+
+    await recordContextCaching(() =>
+      recordCacheCreation(
+        {cacheContentsCount: 1, model: 'gemini-2.5-flash', ttlSeconds: 1800},
+        async () => metadata,
+      ),
+    );
+
+    const handleSpan = onlySpan('handle_context_caching');
+    const createSpan = onlySpan('create_cache');
+    expect(createSpan.parentSpanContext?.spanId).toBe(
+      handleSpan.spanContext().spanId,
+    );
+    expect(createSpan.spanContext().traceId).toBe(
+      handleSpan.spanContext().traceId,
+    );
   });
 });
 

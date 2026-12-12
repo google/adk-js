@@ -82,6 +82,15 @@ export enum McpAttr {
   PROTOCOL_VERSION = 'mcp.protocol.version',
 }
 
+/** Context-caching span attribute keys. */
+export enum ContextCacheAttr {
+  CACHE_ACTION = 'cache_action',
+  CACHE_NAME = 'cache_name',
+  CACHE_CONTENTS_COUNT = 'cache_contents_count',
+  MODEL = 'model',
+  TTL_SECONDS = 'ttl_seconds',
+}
+
 /** Standard OpenTelemetry error classification attribute key. */
 export const ERROR_TYPE_ATTR = 'error.type';
 
