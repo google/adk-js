@@ -216,6 +216,21 @@ describe('extractModelName', () => {
   });
 
   it.each([
+    ['models/gemini-2.5-pro', 'gemini-2.5-pro'],
+    ['models/gemini-1.5-flash', 'gemini-1.5-flash'],
+    ['models/claude-3-sonnet', 'claude-3-sonnet'],
+    ['models/', ''],
+  ])('strips the models/ prefix from %s', (input, expected) => {
+    expect(extractModelName(input)).toBe(expected);
+  });
+
+  it('leaves a non-leading models/ segment unchanged', () => {
+    expect(extractModelName('foo/models/gemini-2.5-pro')).toBe(
+      'foo/models/gemini-2.5-pro',
+    );
+  });
+
+  it.each([
     'projects/invalid/path/format',
     'invalid/path/format',
     'projects/123/locations/us-central1/models/gemini-2.0-flash',
@@ -384,6 +399,19 @@ describe('model name predicates together', () => {
     expect(isGeminiModel(path)).toBe(isGeminiModel(model));
     expect(isGemini1Model(path)).toBe(isGemini1Model(model));
     expect(isGemini2OrAbove(path)).toBe(isGemini2OrAbove(model));
+  });
+
+  it.each([
+    'models/gemini-2.5-pro',
+    'models/gemini-1.5-flash',
+    'models/claude-3-sonnet',
+  ])('classifies %s identically to its unprefixed name', (prefixed) => {
+    const bare = prefixed.slice('models/'.length);
+
+    expect(isGeminiModel(prefixed)).toBe(isGeminiModel(bare));
+    expect(isGemini1Model(prefixed)).toBe(isGemini1Model(bare));
+    expect(isGemini2OrAbove(prefixed)).toBe(isGemini2OrAbove(bare));
+    expect(getGeminiMajorVersion(prefixed)).toBe(getGeminiMajorVersion(bare));
   });
 });
 
