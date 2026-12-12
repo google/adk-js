@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Context} from '../agents/context.js';
+
 // BEGIN_GENERATED_CODE: ToolConfirmation
 // Do not edit, code generation overwrites it.
 /**
@@ -105,4 +107,35 @@ export class IntentMismatchError extends Error {
  */
 export function isIntentMismatchError(e: unknown): e is IntentMismatchError {
   return e instanceof Error && e.name === 'IntentMismatchError';
+}
+
+/**
+ * Evaluates the confirmation gate for a tool call that requires human
+ * approval.
+ *
+ * Returns `undefined` when the call is already approved; otherwise requests
+ * confirmation (disabling summarization so the turn pauses) or returns a
+ * rejection payload.
+ */
+export function evaluateToolConfirmation(params: {
+  toolName: string;
+  toolContext: Context;
+}): {error: string} | undefined {
+  const {toolName, toolContext} = params;
+  if (!toolContext.toolConfirmation) {
+    toolContext.requestConfirmation({
+      hint:
+        `Please approve or reject the tool call ${toolName}() by ` +
+        'responding with a FunctionResponse with an expected ' +
+        'ToolConfirmation payload.',
+    });
+    toolContext.actions.skipSummarization = true;
+    return {
+      error: 'This tool call requires confirmation, please approve or reject.',
+    };
+  }
+  if (!toolContext.toolConfirmation.confirmed) {
+    return {error: 'This tool call is rejected.'};
+  }
+  return undefined;
 }

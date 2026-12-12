@@ -12,6 +12,8 @@ import {AuthCredential} from '../../auth/auth_credential.js';
 import {experimental} from '../../utils/experimental.js';
 import {openApiSchemaToGeminiSchema} from '../../utils/gemini_schema_util.js';
 import {
+  mergeDefaultHeaders,
+  mergeHeadersCaseInsensitive,
   sanitizeHeaderValue,
   setHeaderCaseInsensitive,
 } from '../../utils/http_header_utils.js';
@@ -95,6 +97,7 @@ export class RestApiTool extends BaseTool {
   private operationParser: OperationParser;
 
   private headerProvider?: (context: ReadonlyContext) => Record<string, string>;
+  private defaultHeaders: Record<string, string> = {};
   private credentialKey?: string;
 
   constructor(
@@ -147,6 +150,18 @@ export class RestApiTool extends BaseTool {
   @experimental
   public configureCredentialKey(credentialKey: string) {
     this.credentialKey = credentialKey;
+  }
+
+  /**
+   * Sets default HTTP headers merged into every request without overwriting
+   * headers already set by the operation, request body, credentials, or
+   * dynamic header provider.
+   *
+   * @throws {InputValidationError} If any header name or value is invalid.
+   */
+  @experimental
+  public setDefaultHeaders(headers: Record<string, string>): void {
+    this.defaultHeaders = mergeHeadersCaseInsensitive(headers);
   }
 
   @experimental
@@ -215,14 +230,6 @@ export class RestApiTool extends BaseTool {
       authResult.authScheme ?? this.authScheme,
     );
 
-    // Apply dynamic headers from provider
-    if (this.headerProvider) {
-      const providerHeaders = this.headerProvider(context);
-      for (const [key, value] of Object.entries(providerHeaders ?? {})) {
-        setHeaderCaseInsensitive(headers, key, value);
-      }
-    }
-
     const hasCookieHeader = Object.keys(headers).some(
       (header) => header.toLowerCase() === 'cookie',
     );
@@ -232,6 +239,20 @@ export class RestApiTool extends BaseTool {
         'Cookie',
         serializeCookieHeader(cookies),
       );
+    }
+
+    const skipHeaderNames =
+      body instanceof FormData || body instanceof URLSearchParams
+        ? ['content-type']
+        : undefined;
+    mergeDefaultHeaders(headers, this.defaultHeaders, {skipHeaderNames});
+
+    // Apply dynamic headers from provider
+    if (this.headerProvider) {
+      const providerHeaders = this.headerProvider(context);
+      for (const [key, value] of Object.entries(providerHeaders ?? {})) {
+        setHeaderCaseInsensitive(headers, key, value);
+      }
     }
 
     // The reference issues the request OUTSIDE its try (`rest_api_tool.py:465`),

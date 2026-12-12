@@ -24,6 +24,11 @@ export interface GoogleApiToolOptions {
   clientId?: string;
   clientSecret?: string;
   serviceAccount?: ServiceAccount;
+  /**
+   * Default HTTP headers merged into every request executed by this tool
+   * without overwriting headers already set on the request.
+   */
+  additionalHeaders?: Record<string, string>;
 }
 
 /**
@@ -57,6 +62,12 @@ export class GoogleApiTool extends BaseTool {
     });
     this.restApiTool = restApiTool;
     this.initialAuthScheme = restApiTool.getAuthScheme();
+    if (
+      options.additionalHeaders &&
+      Object.keys(options.additionalHeaders).length > 0
+    ) {
+      this.restApiTool.setDefaultHeaders(options.additionalHeaders);
+    }
     if (options.serviceAccount !== undefined) {
       this.configureSaAuth(options.serviceAccount);
     } else if (
