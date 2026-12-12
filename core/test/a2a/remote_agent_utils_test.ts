@@ -174,9 +174,44 @@ describe('remote_agent_utils', () => {
           parts: [{functionResponse: {id: 'call-123', name: 'tool'}}],
         },
       });
-      const session = {events: [requestEvent, responseEvent]} as Session;
+      const session = createSession({
+        id: 'session-1',
+        appName: 'test-app',
+        events: [requestEvent, responseEvent],
+      });
 
       expect(getUserFunctionCallAt(session, 1, 'agent')).toBeUndefined();
+    });
+
+    it('ignores non-string taskId and contextId values in customMetadata', () => {
+      const requestEvent = createEvent({
+        author: 'agent',
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'call-non-str', name: 'tool'}}],
+        },
+        customMetadata: {
+          [AdkMetadataKeys.TASK_ID]: 123,
+          [AdkMetadataKeys.CONTEXT_ID]: {nested: true},
+        },
+      });
+      const responseEvent = createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{functionResponse: {id: 'call-non-str', name: 'tool'}}],
+        },
+      });
+      const session = createSession({
+        id: 'session-1',
+        appName: 'test-app',
+        events: [requestEvent, responseEvent],
+      });
+
+      const result = getUserFunctionCallAt(session, 1, 'agent');
+      expect(result).toBeDefined();
+      expect(result?.taskId).toBe('');
+      expect(result?.contextId).toBe('');
     });
   });
 
@@ -292,14 +327,40 @@ describe('remote_agent_utils', () => {
         content: {role: 'user', parts: [{text: 'new message'}]},
       });
 
-      const session = {
+      const session = createSession({
+        id: 'session-1',
+        appName: 'test-app',
         events: [remoteResponse, newUserMessage],
-      } as unknown as Session;
+      });
 
       const result = toMissingRemoteSessionParts(mockCtx, session);
       expect(result.parts.length).toBe(1);
       expect((result.parts[0] as TextPart).text).toBe('new message');
       expect(result.contextId).toBe('ctx-remote');
+    });
+
+    it('ignores non-string contextId values in customMetadata', () => {
+      const remoteResponse = createEvent({
+        author: 'test-agent',
+        content: {role: 'model', parts: [{text: 'response'}]},
+        customMetadata: {
+          [AdkMetadataKeys.CONTEXT_ID]: 404,
+        },
+      });
+      const newUserMessage = createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'follow up'}]},
+      });
+
+      const session = createSession({
+        id: 'session-1',
+        appName: 'test-app',
+        events: [remoteResponse, newUserMessage],
+      });
+
+      const result = toMissingRemoteSessionParts(mockCtx, session);
+      expect(result.parts.length).toBe(1);
+      expect(result.contextId).toBeUndefined();
     });
 
     it('should wrap other agent messages as user message', () => {

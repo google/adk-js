@@ -34,8 +34,11 @@ import {fetchWithTimeout} from '../utils/fetch_utils.js';
 import {logger} from '../utils/logger.js';
 import {
   getEventMetadata,
+  isTask,
   isTaskArtifactUpdateEvent,
+  isTaskStatusUpdateEvent,
   MessageRole,
+  TaskState,
 } from './a2a_event.js';
 import {A2ARemoteAgentRunProcessor} from './a2a_remote_agent_run_processor.js';
 import {
@@ -222,6 +225,35 @@ function createTracePropagatingClientFactory(timeoutMs: number): ClientFactory {
       ],
     }),
   );
+}
+
+function isInProgressTaskState(state: string | undefined): boolean {
+  return state === TaskState.SUBMITTED || state === TaskState.WORKING;
+}
+
+/**
+ * Marks all parts on in-progress (`submitted` or `working`) `Task` and
+ * `TaskStatusUpdateEvent` responses as thoughts using shallow copies so shared
+ * converter part instances are never mutated.
+ */
+function markInProgressPartsAsThought(
+  adkEvent: AdkEvent,
+  a2aEvent: A2AStreamEventData,
+): void {
+  if (
+    (!isTask(a2aEvent) && !isTaskStatusUpdateEvent(a2aEvent)) ||
+    !isInProgressTaskState(a2aEvent.status?.state)
+  ) {
+    return;
+  }
+  const parts = adkEvent.content?.parts;
+  if (!parts?.length) {
+    return;
+  }
+  adkEvent.content = {
+    ...adkEvent.content,
+    parts: parts.map((part) => ({...part, thought: true})),
+  };
 }
 
 /**
@@ -468,6 +500,7 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
             continue;
           }
 
+          markInProgressPartsAsThought(adkEvent, chunk);
           processor.updateCustomMetadata(adkEvent, chunk);
 
           const eventsToEmit = processor.aggregatePartial(
@@ -496,6 +529,7 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           this.a2aConfig.a2aPartConverter,
         );
         if (adkEvent) {
+          markInProgressPartsAsThought(adkEvent, result);
           processor.updateCustomMetadata(adkEvent, result);
           yield adkEvent;
         }
