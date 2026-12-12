@@ -43,7 +43,7 @@ console.log('Function responses:', getFunctionResponses(modelEvent).length);
 1. **Event creation (`createEvent`)**: Generates an `Event` with an automatic unique 8-character ID (`newEventId()`), the current Unix timestamp in milliseconds (`Date.now()`), and normalized default `EventActions` (`createEventActions()`).
 2. **Final response detection (`isFinalResponse`)**: Determines whether an event is ready to be surfaced as the terminal response for a turn. An event is final when `actions.skipSummarization` is `true`, when `longRunningToolIds` is non-empty, or when `actions.requestedAuthConfigs` is non-empty. Otherwise it is final only when it contains no function calls, no function responses, is not `partial`, and has no trailing code execution result (`hasTrailingCodeExecutionResult`). The `longRunningToolIds` and `requestedAuthConfigs` branches are the behavior that separates this implementation from adk-python v0.1.0.
 3. **Tool inspection (`getFunctionCalls`, `getFunctionResponses`)**: Extracts structured `FunctionCall` and `FunctionResponse` parts from `event.content.parts`.
-4. **Side effects (`EventActions`)**: Expresses session state mutations (`stateDelta`), artifact version updates (`artifactDelta`), agent handoffs (`transferToAgent`), loop escalation (`escalate`), long-running tool authorization requests (`requestedAuthConfigs`), tool confirmation requests (`requestedToolConfirmations`), workflow checkpoint state (`agentState`), and end-of-agent completion markers (`endOfAgent`).
+4. **Side effects (`EventActions`)**: Expresses session state mutations (`stateDelta`), artifact version updates (`artifactDelta`), agent handoffs (`transferToAgent`), loop escalation (`escalate`), long-running tool authorization requests (`requestedAuthConfigs`), tool confirmation requests (`requestedToolConfirmations`), workflow checkpoint state (`agentState`), end-of-agent completion markers (`endOfAgent`), structured model responses (`setModelResponse`), and rewind invocation targets (`rewindBeforeInvocationId`).
 
 ## Configuration Options
 
@@ -86,6 +86,7 @@ console.log('Function responses:', getFunctionResponses(modelEvent).length);
 | `agentState`                 | `Record<string, unknown>`          | `undefined` | Workflow-managed serialized node or agent state snapshot used for resumable checkpointing.                                        |
 | `endOfAgent`                 | `boolean`                          | `undefined` | Workflow-managed signal marking that the emitting agent finished its run; multiple events can set it within a loop.               |
 | `setModelResponse`           | `unknown`                          | `undefined` | Validated structured payload captured by `SetModelResponseTool` for emitting the final model response and populating `outputKey`. |
+| `rewindBeforeInvocationId`   | `string`                           | `undefined` | Target invocation ID to rewind before when emitting a rewind event.                                                               |
 
 ### `CompactedEvent`
 
@@ -111,6 +112,7 @@ This is a deliberate divergence from adk-python, which uses `EventCompaction` on
 
 - `partial: true` events are transient streaming chunks and are ignored when persisting state deltas in `SessionService.appendEvent`.
 - `temp:` keys in `actions.stateDelta` are stripped before persistence and exist only for the current invocation context.
+- `actions.rewindBeforeInvocationId` is carried for event and analytics serialization compatibility; runtime session rewinding and request-processor filtering of rewound events are not yet implemented.
 
 ## Related Samples
 

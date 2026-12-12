@@ -104,6 +104,7 @@ import {logger} from '../../src/utils/logger.js';
 import {version} from '../../src/version.js';
 
 const CAPTURE_ENV = 'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT';
+const LEGACY_CAPTURE_ENV = 'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS';
 const INFERENCE_EVENT = 'gen_ai.client.inference.operation.details';
 const INVOCATION_ID = 'invocation-1';
 const SESSION_ID = 'session-1';
@@ -170,6 +171,7 @@ beforeEach(async () => {
   logExporter.reset();
   await metricReader.collect();
   vi.stubEnv(CAPTURE_ENV, undefined);
+  vi.stubEnv(LEGACY_CAPTURE_ENV, undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY', undefined);
   vi.stubEnv('ADK_EXPERIMENTAL_TELEMETRY_FEATURES', undefined);
   vi.stubEnv('GOOGLE_GENAI_USE_VERTEXAI', undefined);
@@ -2104,6 +2106,119 @@ describe('recordSendData', () => {
       parsed[0].parts[0].functionResponse.response['nonSerializableBigInt'],
     ).toBe('<not serializable>');
   });
+
+  async function runSendData({
+    env,
+    ignoreRunConfig,
+    telemetry,
+  }: {
+    env?: string;
+    ignoreRunConfig?: string;
+    telemetry?: TelemetryConfig;
+  }): Promise<{span: ReadableSpan; data: Content[]}> {
+    vi.stubEnv(LEGACY_CAPTURE_ENV, env);
+    if (ignoreRunConfig !== undefined) {
+      vi.stubEnv('ADK_TELEMETRY_IGNORE_RUN_CONFIG', ignoreRunConfig);
+    }
+    const invocationContext = createInvocationContext();
+    if (telemetry !== undefined) {
+      invocationContext.runConfig = {telemetry};
+    }
+    const data: Content[] = [{role: 'user', parts: [{text: 'payload'}]}];
+    await recordSendData(
+      {invocationContext, eventId: EVENT_ID, data},
+      async () => {},
+    );
+    return {span: onlySpan('send_data'), data};
+  }
+
+  it.each([
+    {name: 'env is "false"', env: 'false', captures: false},
+    {name: 'env is "FALSE"', env: 'FALSE', captures: false},
+    {name: 'env is "0"', env: '0', captures: false},
+    {name: 'env is " false "', env: ' false ', captures: false},
+    {name: 'env is " 0 "', env: ' 0 ', captures: false},
+    {name: 'env is unset', env: undefined, captures: true},
+    {name: 'env is ""', env: '', captures: true},
+    {name: 'env is "true"', env: 'true', captures: true},
+    {name: 'env is "TRUE"', env: 'TRUE', captures: true},
+    {name: 'env is " true "', env: ' true ', captures: true},
+    {name: 'env is "1"', env: '1', captures: true},
+    {name: 'env is "yes"', env: 'yes', captures: true},
+    {
+      name: 'run sets NO_CONTENT over env "true"',
+      env: 'true',
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: false,
+    },
+    {
+      name: 'run sets EVENT_ONLY over env "true"',
+      env: 'true',
+      telemetry: {captureMessageContent: 'EVENT_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'run sets NO_CONTENT over unset env',
+      env: undefined,
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: false,
+    },
+    {
+      name: 'run sets EVENT_ONLY over unset env',
+      env: undefined,
+      telemetry: {captureMessageContent: 'EVENT_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'run sets SPAN_ONLY over env "false"',
+      env: 'false',
+      telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      captures: true,
+    },
+    {
+      name: 'run sets SPAN_AND_EVENT over env "0"',
+      env: '0',
+      telemetry: {captureMessageContent: 'SPAN_AND_EVENT'},
+      captures: true,
+    },
+    {
+      name: 'run omits captureMessageContent with env "false"',
+      env: 'false',
+      telemetry: {adkExperimentalTelemetryOptIn: true},
+      captures: false,
+    },
+    {
+      name: 'ADK_TELEMETRY_IGNORE_RUN_CONFIG keeps env "false" over SPAN_ONLY',
+      env: 'false',
+      ignoreRunConfig: 'true',
+      telemetry: {captureMessageContent: 'SPAN_ONLY'},
+      captures: false,
+    },
+    {
+      name: 'ADK_TELEMETRY_IGNORE_RUN_CONFIG keeps unset env over NO_CONTENT',
+      env: undefined,
+      ignoreRunConfig: 'true',
+      telemetry: {captureMessageContent: 'NO_CONTENT'},
+      captures: true,
+    },
+  ] satisfies Array<{
+    name: string;
+    env?: string;
+    ignoreRunConfig?: string;
+    telemetry?: TelemetryConfig;
+    captures: boolean;
+  }>)(
+    'controls gcp.vertex.agent.data capture when $name',
+    async ({captures, ...options}) => {
+      const {span, data} = await runSendData(options);
+
+      if (captures) {
+        expect(parseJsonAttribute(span, 'gcp.vertex.agent.data')).toEqual(data);
+      } else {
+        expect(span.attributes['gcp.vertex.agent.data']).toBe('{}');
+      }
+    },
+  );
 });
 
 describe('metrics', () => {
