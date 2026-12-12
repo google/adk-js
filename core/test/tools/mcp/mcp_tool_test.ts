@@ -12,24 +12,35 @@ import {
   AuthScheme,
   AuthSchemeType,
   Context,
+  createEvent,
   createSession,
   CredentialManager,
+  type Event,
+  getFunctionResponses,
   InMemoryCredentialService,
+  InputValidationError,
   InvocationContext,
   isBaseAuthenticatedTool,
   isBaseTool,
+  LlmAgent,
+  type McpHeaderProvider,
+  type McpRequireConfirmation,
   MCPSessionManager,
   MCPTool,
   McpTool,
   MCPToolOptions,
   McpToolOptions,
   PluginManager,
+  ReadonlyContext,
+  REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   serviceAccountSchemeCredential,
+  ToolConfirmation,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {Tool} from '@modelcontextprotocol/sdk/types.js';
+import type {CallToolResult, Tool} from '@modelcontextprotocol/sdk/types.js';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_confirmation_llm_request_processor.js';
 import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the tool uses.
@@ -1124,6 +1135,454 @@ describe('MCPTool', () => {
         undefined,
         {},
       );
+    });
+  });
+
+  function createMcpToolHarness(
+    callResult: CallToolResult = {
+      content: [{type: 'text', text: 'ok'}],
+    },
+  ) {
+    const sessionClient = new Client({name: 'test-client', version: '1.0.0'});
+    const callTool = vi
+      .spyOn(sessionClient, 'callTool')
+      .mockResolvedValue(callResult);
+    const sessionManager = new MCPSessionManager({
+      type: 'StreamableHTTPConnectionParams',
+      url: 'http://localhost:8788/mcp',
+    });
+    const createSessionSpy = vi
+      .spyOn(sessionManager, 'createSession')
+      .mockResolvedValue(sessionClient);
+    vi.spyOn(sessionManager, 'closeSession').mockResolvedValue(undefined);
+    vi.spyOn(sessionManager, 'getRequestOptions').mockReturnValue({});
+    return {callTool, sessionManager, createSessionSpy};
+  }
+
+  function createMcpToolContext(
+    options: {
+      functionCallId?: string;
+      toolConfirmation?: ToolConfirmation;
+      credentialService?: InMemoryCredentialService;
+      agent?: LlmAgent;
+      events?: Event[];
+    } = {},
+  ): Context {
+    return new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-mcp-tool',
+        agent:
+          options.agent ??
+          new LlmAgent({name: 'mcpAgent', model: 'gemini-flash-latest'}),
+        session: createSession({
+          id: 'sess-mcp-tool',
+          appName: 'app-mcp',
+          userId: 'user-mcp',
+          events: options.events,
+        }),
+        credentialService: options.credentialService,
+        pluginManager: new PluginManager(),
+      }),
+      functionCallId: options.functionCallId ?? 'fc-mcp-1',
+      toolConfirmation: options.toolConfirmation,
+    });
+  }
+
+  describe('requireConfirmation', () => {
+    const gatedToolDef: Tool = {
+      name: 'deleteItem',
+      description: 'Deletes an item.',
+      inputSchema: {
+        type: 'object',
+        properties: {item: {type: 'string'}},
+      },
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('pauses, sets skipSummarization, and requests confirmation when requireConfirmation is true with no confirmation', async () => {
+      const {sessionManager, createSessionSpy, callTool} = createMcpToolHarness(
+        {content: [{type: 'text', text: 'deleted'}]},
+      );
+      const requireConfirmation: McpRequireConfirmation = true;
+      const ungated = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+      });
+      const tool = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+        requireConfirmation,
+        authScheme: {type: 'apiKey', in: 'header', name: 'X-Api-Key'},
+        credentialKey: 'confirm-auth-key',
+      });
+      const toolContext = createMcpToolContext({
+        functionCallId: 'fc-confirm-1',
+      });
+
+      expect(
+        await ungated.checkRequireConfirmation({item: 'secret-file'}),
+      ).toBe(false);
+      expect(await tool.checkRequireConfirmation({item: 'secret-file'})).toBe(
+        true,
+      );
+
+      const result = await tool.runAsync({
+        args: {item: 'secret-file'},
+        toolContext,
+      });
+
+      expect(result).toEqual({
+        error:
+          'This tool call requires confirmation, please approve or reject.',
+      });
+      expect(toolContext.actions.skipSummarization).toBe(true);
+      expect(
+        toolContext.actions.requestedToolConfirmations['fc-confirm-1']?.hint,
+      ).toBe(
+        'Please approve or reject the tool call deleteItem() by responding ' +
+          'with a FunctionResponse with an expected ToolConfirmation payload.',
+      );
+      expect(toolContext.actions.requestedAuthConfigs).toEqual({});
+      expect(createSessionSpy).not.toHaveBeenCalled();
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    it('rejects the call without opening a session when confirmation is denied', async () => {
+      const {sessionManager, createSessionSpy, callTool} =
+        createMcpToolHarness();
+      const tool = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+        requireConfirmation: true,
+      });
+      const toolContext = createMcpToolContext({
+        toolConfirmation: new ToolConfirmation({confirmed: false}),
+      });
+
+      const result = await tool.runAsync({
+        args: {item: 'secret-file'},
+        toolContext,
+      });
+
+      expect(result).toEqual({error: 'This tool call is rejected.'});
+      expect(createSessionSpy).not.toHaveBeenCalled();
+      expect(callTool).not.toHaveBeenCalled();
+    });
+
+    it('executes the MCP tool when confirmation is approved', async () => {
+      const {sessionManager, createSessionSpy, callTool} = createMcpToolHarness(
+        {content: [{type: 'text', text: 'deleted'}]},
+      );
+      const tool = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+        requireConfirmation: true,
+      });
+      const toolContext = createMcpToolContext({
+        toolConfirmation: new ToolConfirmation({confirmed: true}),
+      });
+
+      const result = await tool.runAsync({
+        args: {item: 'secret-file'},
+        toolContext,
+      });
+
+      expect(result).toEqual({content: [{type: 'text', text: 'deleted'}]});
+      expect(createSessionSpy).toHaveBeenCalledTimes(1);
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'deleteItem', arguments: {item: 'secret-file'}},
+        undefined,
+        {},
+      );
+    });
+
+    it('supports sync and async requireConfirmation predicates with args and toolContext', async () => {
+      const {sessionManager, createSessionSpy, callTool} = createMcpToolHarness(
+        {content: [{type: 'text', text: 'deleted'}]},
+      );
+      const seenSync: Array<{item: unknown; callId?: string}> = [];
+      const syncTool = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+        requireConfirmation: (args, ctx) => {
+          seenSync.push({item: args['item'], callId: ctx?.functionCallId});
+          return args['item'] === 'protected';
+        },
+      });
+      const asyncTool = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+        requireConfirmation: async (args, ctx) =>
+          args['item'] === 'protected' && ctx !== undefined,
+      });
+
+      const pauseCtx = createMcpToolContext({functionCallId: 'fc-sync-pause'});
+      expect(
+        await syncTool.runAsync({
+          args: {item: 'protected'},
+          toolContext: pauseCtx,
+        }),
+      ).toEqual({
+        error:
+          'This tool call requires confirmation, please approve or reject.',
+      });
+      expect(seenSync).toEqual([{item: 'protected', callId: 'fc-sync-pause'}]);
+      expect(pauseCtx.actions.skipSummarization).toBe(true);
+
+      const asyncPauseCtx = createMcpToolContext({
+        functionCallId: 'fc-async-pause',
+      });
+      expect(
+        await asyncTool.checkRequireConfirmation(
+          {item: 'protected'},
+          asyncPauseCtx,
+        ),
+      ).toBe(true);
+      expect(
+        await asyncTool.runAsync({
+          args: {item: 'protected'},
+          toolContext: asyncPauseCtx,
+        }),
+      ).toEqual({
+        error:
+          'This tool call requires confirmation, please approve or reject.',
+      });
+      expect(createSessionSpy).not.toHaveBeenCalled();
+
+      expect(
+        await asyncTool.runAsync({
+          args: {item: 'safe'},
+          toolContext: createMcpToolContext({functionCallId: 'fc-async-run'}),
+        }),
+      ).toEqual({content: [{type: 'text', text: 'deleted'}]});
+      expect(callTool).toHaveBeenCalledTimes(1);
+    });
+
+    it('resumes an approved call and skips execution for a denied call through RequestConfirmationLlmRequestProcessor', async () => {
+      const {sessionManager, callTool} = createMcpToolHarness({
+        content: [{type: 'text', text: 'deleted'}],
+      });
+      const tool = new McpTool({
+        mcpTool: gatedToolDef,
+        mcpSessionManager: sessionManager,
+        requireConfirmation: true,
+      });
+      const originalCall = {
+        id: 'orig-mcp-1',
+        name: 'deleteItem',
+        args: {item: 'secret-file'},
+      };
+
+      const runResume = async (confirmed: boolean) => {
+        const ctx = createMcpToolContext({
+          agent: new LlmAgent({
+            name: 'mcpAgent',
+            model: 'gemini-flash-latest',
+            tools: [tool],
+          }),
+          events: [
+            createEvent({
+              invocationId: 'inv-resume',
+              author: 'mcpAgent',
+              content: {role: 'model', parts: [{functionCall: originalCall}]},
+            }),
+            createEvent({
+              invocationId: 'inv-resume',
+              author: 'mcpAgent',
+              content: {
+                role: 'model',
+                parts: [
+                  {
+                    functionCall: {
+                      id: 'confirm-mcp-1',
+                      name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                      args: {originalFunctionCall: originalCall},
+                    },
+                  },
+                ],
+              },
+              longRunningToolIds: ['confirm-mcp-1'],
+            }),
+            createEvent({
+              invocationId: 'inv-resume',
+              author: 'user',
+              content: {
+                role: 'user',
+                parts: [
+                  {
+                    functionResponse: {
+                      id: 'confirm-mcp-1',
+                      name: REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                      response: {confirmed, hint: ''},
+                    },
+                  },
+                ],
+              },
+            }),
+          ],
+        }).invocationContext;
+        const events = [];
+        for await (const event of REQUEST_CONFIRMATION_LLM_REQUEST_PROCESSOR.runAsync(
+          ctx,
+        )) {
+          events.push(event);
+        }
+        return events;
+      };
+
+      const deniedEvents = await runResume(false);
+      expect(callTool).not.toHaveBeenCalled();
+      expect(getFunctionResponses(deniedEvents[0])[0]?.response).toEqual({
+        error: 'This tool call is rejected.',
+      });
+
+      const approvedEvents = await runResume(true);
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(getFunctionResponses(approvedEvents[0])[0]?.response).toEqual({
+        content: [{type: 'text', text: 'deleted'}],
+      });
+    });
+  });
+
+  describe('headerProvider', () => {
+    const headerToolDef: Tool = {
+      name: 'fetchTenantData',
+      description: 'Fetches tenant data.',
+      inputSchema: {type: 'object', properties: {}},
+    };
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('passes ReadonlyContext to sync and async headerProvider and forwards returned headers without auth', async () => {
+      const {sessionManager, createSessionSpy, callTool} =
+        createMcpToolHarness();
+      const receivedContexts: ReadonlyContext[] = [];
+      const syncProvider: McpHeaderProvider = (readonlyContext) => {
+        receivedContexts.push(readonlyContext);
+        return {'X-Tenant-Id': 'tenant-sync'};
+      };
+      const asyncProvider: McpHeaderProvider = async (readonlyContext) => {
+        receivedContexts.push(readonlyContext);
+        return {'X-Tenant-Id': 'tenant-async'};
+      };
+      const emptyProvider: McpHeaderProvider = () => ({});
+
+      const syncTool = new McpTool({
+        mcpTool: headerToolDef,
+        mcpSessionManager: sessionManager,
+        headerProvider: syncProvider,
+      });
+      const asyncTool = new McpTool({
+        mcpTool: headerToolDef,
+        mcpSessionManager: sessionManager,
+        headerProvider: asyncProvider,
+      });
+      const emptyTool = new McpTool({
+        mcpTool: headerToolDef,
+        mcpSessionManager: sessionManager,
+        headerProvider: emptyProvider,
+      });
+
+      const toolContext = createMcpToolContext();
+      await syncTool.runAsync({args: {}, toolContext});
+      await asyncTool.runAsync({args: {}, toolContext});
+      await emptyTool.runAsync({args: {}, toolContext});
+
+      expect(receivedContexts).toHaveLength(2);
+      for (const ctx of receivedContexts) {
+        expect(ctx).not.toBe(toolContext);
+        expect(ctx.invocationContext).toBe(toolContext.invocationContext);
+        expect(ctx.sessionId).toBe('sess-mcp-tool');
+      }
+      expect(createSessionSpy).toHaveBeenNthCalledWith(1, {
+        'X-Tenant-Id': 'tenant-sync',
+      });
+      expect(createSessionSpy).toHaveBeenNthCalledWith(2, {
+        'X-Tenant-Id': 'tenant-async',
+      });
+      expect(createSessionSpy).toHaveBeenNthCalledWith(3, undefined);
+      expect(callTool).toHaveBeenCalledTimes(3);
+    });
+
+    it('merges headerProvider headers with OAuth2 auth headers and gives explicit auth case-insensitive precedence', async () => {
+      const {sessionManager, createSessionSpy} = createMcpToolHarness();
+      const credentialService = new InMemoryCredentialService();
+      const toolContext = createMcpToolContext({credentialService});
+      const oauth2Config: AuthConfig = {
+        authScheme: {
+          type: AuthSchemeType.OAUTH2,
+          flows: {
+            authorizationCode: {
+              authorizationUrl: 'https://example.com/auth',
+              tokenUrl: 'https://example.com/token',
+              scopes: {read: 'Read access'},
+            },
+          },
+        },
+        rawAuthCredential: {
+          authType: AuthCredentialTypes.OAUTH2,
+          oauth2: {clientId: 'client-id', clientSecret: 'client-secret'},
+        },
+        credentialKey: 'mcp-oauth2-provider-key',
+      };
+      await credentialService.saveCredential(
+        {
+          ...oauth2Config,
+          exchangedAuthCredential: {
+            authType: AuthCredentialTypes.OAUTH2,
+            oauth2: {accessToken: 'oauth-token'},
+          },
+        },
+        toolContext,
+      );
+
+      const headerProvider: McpHeaderProvider = () => ({
+        'X-Tenant-Id': 'tenant-1',
+        authorization: 'Bearer spoofed-token',
+      });
+      const tool = new McpTool({
+        mcpTool: headerToolDef,
+        mcpSessionManager: sessionManager,
+        authConfig: oauth2Config,
+        headerProvider,
+      });
+
+      const result = await tool.runAsync({args: {}, toolContext});
+
+      expect(result).toEqual({content: [{type: 'text', text: 'ok'}]});
+      expect(createSessionSpy).toHaveBeenCalledTimes(1);
+      expect(createSessionSpy).toHaveBeenCalledWith({
+        'X-Tenant-Id': 'tenant-1',
+        Authorization: 'Bearer oauth-token',
+      });
+    });
+
+    it('rejects prototype header names in apiKey authScheme with InputValidationError', async () => {
+      const {sessionManager, createSessionSpy} = createMcpToolHarness();
+      const toolContext = createMcpToolContext();
+      const badApiKeyTool = new McpTool({
+        mcpTool: headerToolDef,
+        mcpSessionManager: sessionManager,
+        authScheme: {
+          type: AuthSchemeType.API_KEY,
+          in: 'header',
+          name: '__proto__',
+        },
+        authCredential: {
+          authType: AuthCredentialTypes.API_KEY,
+          apiKey: 'secret-key',
+        },
+      });
+
+      await expect(
+        badApiKeyTool.runAsync({args: {}, toolContext}),
+      ).rejects.toThrow(InputValidationError);
+      expect(createSessionSpy).not.toHaveBeenCalled();
     });
   });
 });

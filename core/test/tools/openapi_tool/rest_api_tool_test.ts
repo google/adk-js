@@ -18,6 +18,7 @@ import {
   OpenApiSpecParser,
   OperationParser,
   PluginManager,
+  type ReadonlyContext,
   RestApiTool,
   ToolAuthHandler,
   version,
@@ -2511,6 +2512,282 @@ describe('RestApiTool default User-Agent header', () => {
     expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
       'User-Agent': `google-adk/${version} (tool: overrideContentTypeOp)`,
       'content-type': 'application/vnd.custom+json',
+    });
+  });
+});
+
+describe('setDefaultHeaders', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function createGetTool(
+    name: string,
+    options: {
+      headerProvider?: (context: ReadonlyContext) => Record<string, string>;
+      parameters?: ApiParameter[];
+    } = {},
+  ): RestApiTool {
+    return createRestApiTool(
+      {
+        name,
+        description: `Runs ${name}.`,
+        endpoint: {
+          baseUrl: 'https://example.com',
+          path: '/items',
+          method: 'GET',
+        },
+        operation: {operationId: name, responses: {}},
+        parameters: options.parameters ?? [],
+      },
+      options.headerProvider
+        ? {headerProvider: options.headerProvider}
+        : undefined,
+    );
+  }
+
+  it('merges default headers into outgoing requests alongside User-Agent', async () => {
+    const tool = createGetTool('defaultHeadersOp');
+    tool.setDefaultHeaders({'developer-token': 'token-1'});
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: defaultHeadersOp)`,
+      'developer-token': 'token-1',
+    });
+  });
+
+  it('preserves existing Content-Type, operation header parameters, and auth headers case-insensitively', async () => {
+    const tool = createRestApiTool({
+      name: 'preserveHeadersOp',
+      description: 'Preserves higher-precedence headers.',
+      endpoint: {
+        baseUrl: 'https://example.com',
+        path: '/items',
+        method: 'POST',
+      },
+      operation: {
+        operationId: 'preserveHeadersOp',
+        requestBody: {
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {payload: {type: 'string'}},
+              },
+            },
+          },
+        },
+        responses: {},
+      },
+      parameters: [
+        {
+          originalName: 'User-Agent',
+          name: 'userAgent',
+          paramLocation: 'header',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          originalName: 'payload',
+          name: 'payload',
+          paramLocation: 'body',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+      ],
+      authScheme: {type: 'http', scheme: 'bearer'},
+      authCredential: {
+        authType: AuthCredentialTypes.HTTP,
+        http: {scheme: 'bearer', credentials: {token: 'real-token'}},
+      },
+    });
+    tool.setDefaultHeaders({
+      'content-type': 'text/plain',
+      'user-agent': 'custom-default',
+      authorization: 'Bearer default-token',
+      'developer-token': 'token-1',
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {payload: 'value', userAgent: 'api-client'},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': 'api-client',
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer real-token',
+      'developer-token': 'token-1',
+    });
+  });
+
+  it.each([
+    {
+      mimeType: 'multipart/form-data',
+      matchesBody: (body: unknown) => body instanceof FormData,
+    },
+    {
+      mimeType: 'application/x-www-form-urlencoded',
+      matchesBody: (body: unknown) => body instanceof URLSearchParams,
+    },
+  ])(
+    'skips default Content-Type for $mimeType bodies while still merging other default headers',
+    async ({mimeType, matchesBody}) => {
+      const tool = createRestApiTool({
+        name: 'formBodyOp',
+        description: 'Sends form body.',
+        endpoint: {
+          baseUrl: 'https://example.com',
+          path: '/upload',
+          method: 'POST',
+        },
+        operation: {
+          operationId: 'formBodyOp',
+          requestBody: {
+            content: {
+              [mimeType]: {
+                schema: {
+                  type: 'object',
+                  properties: {field: {type: 'string'}},
+                },
+              },
+            },
+          },
+          responses: {},
+        },
+        parameters: [
+          {
+            originalName: 'field',
+            name: 'field',
+            paramLocation: 'body',
+            paramSchema: {type: 'string'},
+            required: false,
+          },
+        ],
+      });
+      tool.setDefaultHeaders({
+        'CONTENT-TYPE': 'application/json',
+        'developer-token': 'token-1',
+      });
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+      await tool.runAsync({
+        args: {field: 'value'},
+        toolContext: createParityToolContext(),
+      });
+
+      const requestInit = fetchSpy.mock.calls[0]?.[1];
+      expect(matchesBody(requestInit?.body)).toBe(true);
+      expect(requestInit?.headers).toEqual({
+        'User-Agent': `google-adk/${version} (tool: formBodyOp)`,
+        'developer-token': 'token-1',
+      });
+    },
+  );
+
+  it('lets headerProvider override default headers case-insensitively', async () => {
+    const tool = createGetTool('overrideDefaultsOp', {
+      headerProvider: () => ({'x-tenant-id': 'dynamic-tenant'}),
+    });
+    tool.setDefaultHeaders({
+      'X-Tenant-Id': 'default-tenant',
+      'developer-token': 'token-1',
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: overrideDefaultsOp)`,
+      'developer-token': 'token-1',
+      'x-tenant-id': 'dynamic-tenant',
+    });
+  });
+
+  it('replaces previous default headers and defensively copies caller input', async () => {
+    const tool = createGetTool('replaceDefaultsOp');
+    const initialHeaders: Record<string, string> = {'X-First': 'one'};
+    tool.setDefaultHeaders(initialHeaders);
+    initialHeaders['X-First'] = 'mutated';
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: replaceDefaultsOp)`,
+      'X-First': 'one',
+    });
+
+    tool.setDefaultHeaders({'X-Second': 'two'});
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: replaceDefaultsOp)`,
+      'X-Second': 'two',
+    });
+  });
+
+  it('preserves serialized cookie parameters over default Cookie headers and falls back when omitted', async () => {
+    const tool = createGetTool('cookiePrecedenceOp', {
+      parameters: [
+        {
+          originalName: 'session_id',
+          name: 'sessionId',
+          paramLocation: 'cookie',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+      ],
+    });
+    tool.setDefaultHeaders({cookie: 'fallback=1'});
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {sessionId: 'abc'},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: cookiePrecedenceOp)`,
+      Cookie: 'session_id=abc',
+    });
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: cookiePrecedenceOp)`,
+      cookie: 'fallback=1',
     });
   });
 });

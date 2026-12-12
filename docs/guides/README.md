@@ -130,7 +130,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### OpenAPI Tool
 
-- [OpenAPI tool](tools/openapi_tool/index.md) - Turning an OpenAPI specification into one tool per operation, selecting the operations an agent gets, and configuring the credential the requests carry.
+- [OpenAPI tool](tools/openapi_tool/index.md) - Turning an OpenAPI specification into one tool per operation, selecting the operations an agent gets, setting default headers with `RestApiTool.setDefaultHeaders`, and configuring the credential the requests carry.
 
 #### Application Integration Tool
 
@@ -138,7 +138,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### Google API Tool
 
-- [Google API tool](tools/google_api_tool/index.md) - Converting Google API Discovery documents into OpenAPI v3 tools, configuring OpenID Connect or service account credentials, and using pre-configured Google API toolsets.
+- [Google API tool](tools/google_api_tool/index.md) - Converting Google API Discovery documents into OpenAPI v3 tools, configuring OpenID Connect or service account credentials, sending `additionalHeaders`, and using pre-configured Google API toolsets.
 
 #### API Hub Tool
 
@@ -146,7 +146,7 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 #### MCP Tool
 
-- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix` and `prefix`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
+- [MCP tool](tools/mcp_tool/index.md) - Connecting `McpToolset` (`@deprecated` alias `MCPToolset`, with `toolNamePrefix`, `prefix`, `headerProvider`, and `requireConfirmation`) over stdio, Streamable HTTP, or SSE, inspecting `McpTool.rawMcpTool`, loading MCP resources with `LoadMcpResourceTool`, and converting schemas with `toGeminiSchema` and `genaiSchemaToJsonSchema`.
 
 #### Computer Use
 

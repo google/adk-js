@@ -71,6 +71,15 @@ const prefixedTools = await prefixedToolset.getToolsWithPrefix();
 prefixedTools.map((tool) => tool.name); // ['work_calendar_calendars_get']
 ```
 
+**Attach additional HTTP headers.** Pass `additionalHeaders` to inject default headers into every tool request without overwriting operation or auth headers:
+
+```ts
+const headersToolset = new CalendarToolset({
+  toolFilter: ['calendar_calendars_get'],
+  additionalHeaders: {'X-Goog-User-Project': 'example-quota-project'},
+});
+```
+
 ## Related Guides
 
 - [Google API tool](../../../docs/guides/tools/google_api_tool/index.md) - Converting Google Discovery specifications into `GoogleApiToolset` instances and configuring OpenID Connect or service account credentials.

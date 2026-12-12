@@ -13,6 +13,7 @@ import {
   GoogleApiToolset,
   GoogleApiToolsetOptions,
   isGoogleApiToolset,
+  RestApiTool,
   ServiceAccount,
   SheetsToolset,
   SlidesToolset,
@@ -180,6 +181,33 @@ describe('GoogleApiToolset prebuilt service classes', () => {
 
       fetchSpy.mockRestore();
       configureSaAuthSpy.mockRestore();
+    }
+  });
+
+  it('forwards additionalHeaders constructor option from each prebuilt toolset', async () => {
+    for (const {ToolsetClass, apiName, apiVersion} of PREBUILT_TOOLSETS) {
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify(createDiscoverySpecFor(apiName, apiVersion)),
+          ),
+        );
+      const setDefaultHeadersSpy = vi.spyOn(
+        RestApiTool.prototype,
+        'setDefaultHeaders',
+      );
+
+      const additionalHeaders = {'developer-token': `${apiName}-token`};
+      const toolset = new ToolsetClass({additionalHeaders});
+      const tools = await toolset.getTools();
+
+      expect(tools.map((t) => t.name)).toEqual([`${apiName}_items_list`]);
+      expect(setDefaultHeadersSpy).toHaveBeenCalledTimes(1);
+      expect(setDefaultHeadersSpy).toHaveBeenCalledWith(additionalHeaders);
+
+      fetchSpy.mockRestore();
+      setDefaultHeadersSpy.mockRestore();
     }
   });
 });

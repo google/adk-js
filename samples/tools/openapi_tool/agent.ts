@@ -13,8 +13,9 @@
  * from a single inline spec:
  *
  *   - `tools: [httpbinToolset]` hands `httpbin_agent` every operation.
- *   - `toolset.getTool('get_uuid')` selects exactly one, so the sub-agent
- *     `uuid_agent` can call that operation and nothing else.
+ *   - `toolset.getTool('get_uuid')` selects exactly one, configures default
+ *     fallback headers via `setDefaultHeaders(...)`, and hands it to the
+ *     sub-agent `uuid_agent` so it can call that operation and nothing else.
  *   - `tokenToSchemeCredential` builds the scheme and credential pair the
  *     toolset puts on every request, and `get_bearer` is the operation that
  *     proves the header arrived: httpbin answers 401 without it.
@@ -70,6 +71,7 @@ const uuidTool = httpbinToolset.getTool('get_uuid');
 if (!uuidTool) {
   throw new Error('The httpbin spec did not produce a get_uuid tool.');
 }
+uuidTool.setDefaultHeaders({'X-Client-Name': 'adk-openapi-sample'});
 
 /** Exactly one operation from the spec, selected by name. */
 const uuidAgent = new LlmAgent({
