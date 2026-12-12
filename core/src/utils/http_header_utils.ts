@@ -91,6 +91,15 @@ export function sanitizeHeaderValue(value: string): string {
   return sanitized;
 }
 
+/** Options for {@link mergeDefaultHeaders}. */
+export interface MergeDefaultHeadersOptions {
+  /**
+   * Header names (matched case-insensitively) that must not be populated
+   * from `defaultHeaders`, even when absent from `headers`.
+   */
+  skipHeaderNames?: ReadonlyArray<string>;
+}
+
 /**
  * Sets an HTTP header on `headers`, removing any existing own header whose
  * name matches case-insensitively while preserving `__proto__` own-property
@@ -119,4 +128,56 @@ export function setHeaderCaseInsensitive(
     enumerable: true,
     configurable: true,
   });
+}
+
+/**
+ * Merges HTTP header records into a fresh validated record, matching header
+ * names case-insensitively so later entries win without duplicate spellings.
+ *
+ * @throws {InputValidationError} If any header name or value is invalid.
+ */
+export function mergeHeadersCaseInsensitive(
+  ...records: Array<Record<string, string> | undefined>
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  for (const record of records) {
+    if (!record) {
+      continue;
+    }
+    for (const [key, value] of Object.entries(record)) {
+      setHeaderCaseInsensitive(merged, key, value);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Adds default HTTP headers to `headers` without replacing any header already
+ * present on `headers` or listed in `options.skipHeaderNames` (matched
+ * case-insensitively).
+ *
+ * @throws {InputValidationError} If any merged default header name or value
+ *   is invalid.
+ */
+export function mergeDefaultHeaders(
+  headers: Record<string, string>,
+  defaultHeaders: Record<string, string>,
+  options: MergeDefaultHeadersOptions = {},
+): void {
+  if (Object.keys(defaultHeaders).length === 0) {
+    return;
+  }
+  const existingLower = new Set(
+    Object.keys(headers).map((key) => key.toLowerCase()),
+  );
+  if (options.skipHeaderNames) {
+    for (const name of options.skipHeaderNames) {
+      existingLower.add(name.toLowerCase());
+    }
+  }
+  for (const [key, value] of Object.entries(defaultHeaders)) {
+    if (!existingLower.has(key.toLowerCase())) {
+      setHeaderCaseInsensitive(headers, key, value);
+    }
+  }
 }
