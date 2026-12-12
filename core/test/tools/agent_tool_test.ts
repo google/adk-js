@@ -1001,7 +1001,12 @@ describe('AgentTool', () => {
           author: 'multi_part_schema_agent',
           content: {
             role: 'model',
-            parts: [{text: '{"status": "ok",'}, {text: '"count": 2}'}],
+            parts: [
+              {executableCode: {code: 'print(2)'}},
+              {codeExecutionResult: {output: '2\n'}},
+              {text: '{"status": "ok",'},
+              {text: '"count": 2}'},
+            ],
           },
         });
       };
@@ -1573,7 +1578,7 @@ describe('AgentTool', () => {
     }
   }
 
-  describe('trailing content-less events', () => {
+  describe('child responses', () => {
     async function createParentToolContext(
       invocationId: string,
     ): Promise<Context> {
@@ -1592,6 +1597,45 @@ describe('AgentTool', () => {
         }),
       });
     }
+
+    it.each([
+      {
+        name: 'execution output without its trailing newlines',
+        parts: [{codeExecutionResult: {output: '\n 42 \n\n'}}],
+        expected: '\n 42 ',
+      },
+      {
+        name: 'executable code verbatim',
+        parts: [{executableCode: {code: 'print(42)\n'}}],
+        expected: 'print(42)\n',
+      },
+      {
+        name: 'visible text, code and output in order',
+        parts: [
+          {text: 'Calculating.'},
+          {thought: true, executableCode: {code: 'hidden'}},
+          {executableCode: {code: 'print(42)'}},
+          {thought: true, codeExecutionResult: {output: 'hidden'}},
+          {codeExecutionResult: {output: '\n\n'}},
+          {codeExecutionResult: {output: '42\n'}},
+          {text: 'Done.'},
+        ],
+        expected: 'Calculating.\nprint(42)\n42\nDone.',
+      },
+    ])('returns $name', async ({parts, expected}) => {
+      await runWithRealRunner(async () => {
+        const agent = new LlmAgent({
+          name: 'calculator',
+          beforeAgentCallback: async () => ({role: 'model', parts}),
+        });
+        const result = await new AgentTool({agent}).runAsync({
+          args: {request: 'calculate'},
+          toolContext: await createParentToolContext('inv-code'),
+        });
+
+        expect(result).toBe(expected);
+      });
+    });
 
     it('returns the text from the last event with content when followed by a content-less event', async () => {
       await runWithRealRunner(async () => {
