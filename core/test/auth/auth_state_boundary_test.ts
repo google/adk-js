@@ -17,7 +17,6 @@ import {
   FunctionTool,
   getFunctionCalls,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   LlmAgent,
   type LlmRequest,
@@ -28,11 +27,14 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Runner,
   SessionStateCredentialService,
-  tempInternalStateKey,
   ToolContextCredentialStore,
 } from '@google/adk';
 import {describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v4';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 vi.mock('node:dns/promises', () => ({
   lookup: async () => [{address: '93.184.216.34', family: 4}],

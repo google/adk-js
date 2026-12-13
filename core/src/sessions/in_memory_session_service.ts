@@ -5,6 +5,7 @@
  */
 import {cloneDeep} from 'lodash-es';
 
+import {AlreadyExistsError} from '../errors/already_exists_error.js';
 import {Event} from '../events/event.js';
 import {newId} from '../utils/id_provider.js';
 import {logger} from '../utils/logger.js';
@@ -18,10 +19,14 @@ import {
   ListSessionsRequest,
   ListSessionsResponse,
   mergeStates,
+  trimTempDeltaState,
+  upsertSessionEvent,
 } from './base_session_service.js';
-import {withoutInternalState} from './internal_state.js';
+import {defineStateProperty, withoutInternalState} from './internal_state.js';
 import {createSession, Session} from './session.js';
+import {extractStateDelta} from './session_util.js';
 import {State} from './state.js';
+import {shouldApplyDeltaWrite} from './state_write_order.js';
 
 /**
  * Checks if the given URI is an in-memory memory service URI.
@@ -71,25 +76,50 @@ export class InMemorySessionService extends BaseSessionService {
     state,
     sessionId,
   }: CreateSessionRequest): Promise<Session> {
+    const normalizedSessionId = sessionId?.trim() || undefined;
+    if (
+      normalizedSessionId &&
+      this.sessions[appName]?.[userId]?.[normalizedSessionId]
+    ) {
+      throw new AlreadyExistsError(
+        `Session with id ${normalizedSessionId} already exists.`,
+      );
+    }
+
     const cleanedState = withoutInternalState(state);
-    const sessionState: Record<string, unknown> = Object.create(null);
-    for (const [key, value] of Object.entries(cleanedState ?? {})) {
-      if (key.startsWith(State.APP_PREFIX)) {
-        this.appState[appName] ??= Object.create(null);
-        this.appState[appName][key.slice(State.APP_PREFIX.length)] = value;
-      } else if (key.startsWith(State.USER_PREFIX)) {
-        this.userState[appName] ??= Object.create(null);
-        this.userState[appName][userId] ??= Object.create(null);
-        this.userState[appName][userId][key.slice(State.USER_PREFIX.length)] =
-          value;
-      } else if (!key.startsWith(State.TEMP_PREFIX)) {
-        sessionState[key] = value;
+    const {
+      app: appStateDelta,
+      user: userStateDelta,
+      session: sessionStateDelta,
+    } = extractStateDelta(cleanedState);
+
+    const appDeltaEntries = Object.entries(appStateDelta);
+    if (appDeltaEntries.length > 0) {
+      const appBucket = (this.appState[appName] ??= Object.create(null));
+      for (const [key, value] of appDeltaEntries) {
+        appBucket[key] = cloneDeep(value);
       }
     }
+
+    const userDeltaEntries = Object.entries(userStateDelta);
+    if (userDeltaEntries.length > 0) {
+      this.userState[appName] ??= Object.create(null);
+      const userBucket = (this.userState[appName][userId] ??=
+        Object.create(null));
+      for (const [key, value] of userDeltaEntries) {
+        userBucket[key] = cloneDeep(value);
+      }
+    }
+
+    const sessionState: Record<string, unknown> = Object.create(null);
+    for (const [key, value] of Object.entries(sessionStateDelta)) {
+      sessionState[key] = cloneDeep(value);
+    }
+
     const session = createSession({
       // Surrounding whitespace is dropped so that a later lookup by the bare
       // id finds the session, and a blank id gets a generated one.
-      id: sessionId?.trim() || newId(),
+      id: normalizedSessionId ?? newId(),
       appName,
       userId,
       state: sessionState,
@@ -122,15 +152,17 @@ export class InMemorySessionService extends BaseSessionService {
     sessionId,
     config,
   }: GetSessionRequest): Promise<Session | undefined> {
+    const normalizedSessionId = sessionId.trim();
     if (
       !this.sessions[appName] ||
       !this.sessions[appName][userId] ||
-      !this.sessions[appName][userId][sessionId]
+      !this.sessions[appName][userId][normalizedSessionId]
     ) {
       return Promise.resolve(undefined);
     }
 
-    const session: Session = this.sessions[appName][userId][sessionId];
+    const session: Session =
+      this.sessions[appName][userId][normalizedSessionId];
     const copiedSession = cloneDeep(session);
 
     if (config) {
@@ -280,21 +312,32 @@ export class InMemorySessionService extends BaseSessionService {
     userId,
     sessionId,
   }: DeleteSessionRequest): Promise<void> {
-    const session = await this.getSession({appName, userId, sessionId});
-
-    if (!session) {
+    const normalizedSessionId = sessionId.trim();
+    const appSessions = this.sessions[appName];
+    if (!appSessions) {
+      return;
+    }
+    const userSessions = appSessions[userId];
+    if (!userSessions?.[normalizedSessionId]) {
       return;
     }
 
-    delete this.sessions[appName][userId][sessionId];
+    delete userSessions[normalizedSessionId];
+    if (Object.keys(userSessions).length === 0) {
+      delete appSessions[userId];
+      if (Object.keys(appSessions).length === 0) {
+        delete this.sessions[appName];
+      }
+    }
   }
 
   override async appendEvent({
     session,
     event,
   }: AppendEventRequest): Promise<Event> {
-    await super.appendEvent({session, event});
-    session.lastUpdateTime = event.timestamp;
+    if (event.partial) {
+      return event;
+    }
 
     const appName = session.appName;
     const userId = session.userId;
@@ -314,35 +357,55 @@ export class InMemorySessionService extends BaseSessionService {
       return event;
     }
 
-    if (!this.sessions[appName][userId][sessionId]) {
+    const storageSession = this.sessions[appName][userId][sessionId];
+    if (!storageSession) {
       warning(`sessionId ${sessionId} not in sessions[appName][userId]`);
       return event;
     }
 
-    if (event.actions && event.actions.stateDelta) {
-      for (const key of Object.keys(event.actions.stateDelta)) {
-        if (key.startsWith(State.APP_PREFIX)) {
-          this.appState[appName] =
-            this.appState[appName] || Object.create(null);
-          this.appState[appName][key.replace(State.APP_PREFIX, '')] =
-            event.actions.stateDelta[key];
-        }
+    this.applyTempState({session, event});
+    event = trimTempDeltaState(event);
+    event = this.commitEventToSession({session, event});
 
-        if (key.startsWith(State.USER_PREFIX)) {
-          this.userState[appName] =
-            this.userState[appName] || Object.create(null);
-          this.userState[appName][userId] =
-            this.userState[appName][userId] || Object.create(null);
-          this.userState[appName][userId][key.replace(State.USER_PREFIX, '')] =
-            event.actions.stateDelta[key];
+    session.lastUpdateTime = event.timestamp;
+    upsertSessionEvent(storageSession, cloneDeep(event));
+    storageSession.lastUpdateTime = event.timestamp;
+
+    const stateDelta = event.actions?.stateDelta;
+    if (stateDelta) {
+      const {
+        app: appStateDelta,
+        user: userStateDelta,
+        session: sessionStateDelta,
+      } = extractStateDelta(stateDelta);
+
+      // Track write order against the per-session map (stored in an external
+      // WeakMap without adding properties to storageSession.state) so
+      // cross-session app:/user: writes match DatabaseSessionService.
+      for (const [key, value] of Object.entries(appStateDelta)) {
+        const fullKey = State.APP_PREFIX + key;
+        if (shouldApplyDeltaWrite(storageSession.state, stateDelta, fullKey)) {
+          const appBucket = (this.appState[appName] ??= Object.create(null));
+          appBucket[key] = cloneDeep(value);
+        }
+      }
+
+      for (const [key, value] of Object.entries(userStateDelta)) {
+        const fullKey = State.USER_PREFIX + key;
+        if (shouldApplyDeltaWrite(storageSession.state, stateDelta, fullKey)) {
+          this.userState[appName] ??= Object.create(null);
+          const userBucket = (this.userState[appName][userId] ??=
+            Object.create(null));
+          userBucket[key] = cloneDeep(value);
+        }
+      }
+
+      for (const [key, value] of Object.entries(sessionStateDelta)) {
+        if (shouldApplyDeltaWrite(storageSession.state, stateDelta, key)) {
+          defineStateProperty(storageSession.state, key, cloneDeep(value));
         }
       }
     }
-
-    const storageSession: Session = this.sessions[appName][userId][sessionId];
-    await super.appendEvent({session: storageSession, event});
-
-    storageSession.lastUpdateTime = event.timestamp;
 
     return event;
   }

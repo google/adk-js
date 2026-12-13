@@ -20,9 +20,9 @@
  * This sample exports `rootAgent` for `adk web` and `npm run sample`, and also
  * includes a direct `InMemoryRunner` driver (`main()`) because the CLI only
  * prints conversational text. Running the file directly creates a session
- * with a padded id to show that the id is trimmed, runs turns in two sessions
- * for one user, and prints the state that `getSession` returns after each
- * turn.
+ * with a padded id to show that the id is trimmed, runs turns across two
+ * users, and lists all sessions in the application by calling `listSessions`
+ * without `userId`.
  *
  * Run (offline, no API key):
  *   npx tsx samples/sessions/agent.ts
@@ -150,6 +150,28 @@ async function main() {
   const second = await runner.sessionService.createSession({appName, userId});
   process.stdout.write(`Created session id: ${JSON.stringify(second.id)}\n`);
   await runTurn(runner, userId, second.id, 'Hello from a new session');
+
+  const otherUserSession = await runner.sessionService.createSession({
+    appName,
+    userId: 'user-2',
+  });
+  process.stdout.write(
+    `Created session id: ${JSON.stringify(otherUserSession.id)}\n`,
+  );
+  await runTurn(
+    runner,
+    otherUserSession.userId,
+    otherUserSession.id,
+    'Hello from another user',
+  );
+
+  const allSessions = await runner.sessionService.listSessions({appName});
+  process.stdout.write(`Listed ${allSessions.sessions.length} app sessions:\n`);
+  for (const session of allSessions.sessions) {
+    process.stdout.write(
+      `  ${session.userId}/${session.id}: ${JSON.stringify(session.state)}\n`,
+    );
+  }
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

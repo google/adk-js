@@ -11,6 +11,7 @@ import {
   BaseLlm,
   type BaseLlmConnection,
   BasePlugin,
+  type BaseSessionService,
   Context,
   createContextCacheConfig,
   createEvent,
@@ -22,7 +23,6 @@ import {
   InMemoryCredentialService,
   InMemoryRunner,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   LlmAgent,
   type LlmRequest,
@@ -31,13 +31,15 @@ import {
   Runner,
   type SingleAgentCallback,
   State,
-  tempInternalStateKey,
 } from '@google/adk';
 import {Content, Type} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../../src/sessions/internal_state.js';
 
 import {z} from 'zod/v4';
-import {deriveChildAppName} from '../../src/tools/agent_tool.js';
 
 vi.mock('../../src/runner/runner.js', async (importOriginal) => {
   const actual =
@@ -59,6 +61,10 @@ afterEach(() => {
 });
 
 describe('AgentTool', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('propagates session context and state delta', async () => {
     const mockAgent = {
       name: 'sub-agent',
@@ -68,6 +74,7 @@ describe('AgentTool', () => {
 
     const mockSessionService = new InMemorySessionService();
     vi.spyOn(mockSessionService, 'getOrCreateSession');
+    vi.spyOn(mockSessionService, 'createSession');
 
     const session = createSession({
       id: 'parent-session',
@@ -100,7 +107,12 @@ describe('AgentTool', () => {
       });
     };
 
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    let capturedAppName: string | undefined;
+    let capturedSessionService: BaseSessionService | undefined;
     vi.mocked(Runner).mockImplementation(function (config) {
+      capturedAppName = config?.appName;
+      capturedSessionService = config?.sessionService;
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -108,28 +120,98 @@ describe('AgentTool', () => {
       } as unknown as Runner;
     });
 
-    const result = await tool.runAsync({
-      args: {request: 'hello'},
-      toolContext,
-    });
+    try {
+      const result = await tool.runAsync({
+        args: {request: 'hello'},
+        toolContext,
+      });
 
-    expect(result).toBe('hello');
+      expect(result).toBe('hello');
+      expect(capturedAppName).toBe('parent-app');
+      expect(capturedSessionService).toBeInstanceOf(InMemorySessionService);
+      expect(capturedSessionService).not.toBe(mockSessionService);
+      expect(mockSessionService.getOrCreateSession).not.toHaveBeenCalled();
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
 
-    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledWith(
-      expect.objectContaining({
-        appName: deriveChildAppName('parent-app', 'sub-agent'),
+      const childSessions = await capturedSessionService?.listSessions({
+        appName: 'parent-app',
         userId: 'parent-user',
-        sessionId: 'parent-session',
-      }),
-    );
+      });
+      expect(childSessions?.sessions).toHaveLength(1);
+      expect(childSessions?.sessions[0]?.appName).toBe('parent-app');
+      expect(childSessions?.sessions[0]?.userId).toBe('parent-user');
 
-    // Verify state update called with sub-agent's state delta
-    expect(toolContext.state.update).toHaveBeenCalledWith({
-      someKey: 'someValue',
-    });
+      // Verify state update called with sub-agent's state delta
+      expect(toolContext.state.update).toHaveBeenCalledWith({
+        someKey: 'someValue',
+      });
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
   });
 
-  it('reuses existing session on second invocation within the same parent session', async () => {
+  it('falls back to the wrapped agent name when parent appName is absent', async () => {
+    const subAgent = new LlmAgent({
+      name: 'sub-agent',
+    });
+
+    const tool = new AgentTool({agent: subAgent});
+    const session = createSession({
+      id: 'parent-session',
+      appName: '',
+      userId: 'parent-user',
+    });
+    const invocationContext = new InvocationContext({
+      invocationId: 'test-invocation',
+      agent: subAgent,
+      session,
+      pluginManager: new PluginManager([]),
+    });
+    const toolContext = new Context({invocationContext});
+
+    const mockRunAsync = async function* () {
+      yield createEvent({
+        author: 'sub-agent',
+        content: {role: 'model', parts: [{text: 'fallback'}]},
+      });
+    };
+
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    let capturedAppName: string | undefined;
+    let capturedSessionService: BaseSessionService | undefined;
+    vi.mocked(Runner).mockImplementation(function (config) {
+      capturedAppName = config?.appName;
+      capturedSessionService = config?.sessionService;
+      return {
+        appName: config?.appName,
+        sessionService: config?.sessionService,
+        runAsync: mockRunAsync,
+      } as unknown as Runner;
+    });
+
+    try {
+      const result = await tool.runAsync({
+        args: {request: 'hello'},
+        toolContext,
+      });
+
+      expect(result).toBe('fallback');
+      expect(capturedAppName).toBe('sub-agent');
+      const childSessions = await capturedSessionService?.listSessions({
+        appName: 'sub-agent',
+        userId: 'parent-user',
+      });
+      expect(childSessions?.sessions).toHaveLength(1);
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
+  });
+
+  it('creates a fresh in-memory session service and ephemeral session on each invocation', async () => {
     const mockAgent = {
       name: 'sub-agent',
     } as unknown as LlmAgent;
@@ -137,13 +219,8 @@ describe('AgentTool', () => {
     const tool = new AgentTool({agent: mockAgent});
 
     const mockSessionService = new InMemorySessionService();
-    vi.spyOn(mockSessionService, 'getOrCreateSession').mockResolvedValue(
-      createSession({
-        id: 'parent-session',
-        appName: 'sub-agent',
-        userId: 'parent-user',
-      }),
-    );
+    vi.spyOn(mockSessionService, 'getOrCreateSession');
+    vi.spyOn(mockSessionService, 'createSession');
 
     const session = createSession({
       id: 'parent-session',
@@ -161,14 +238,19 @@ describe('AgentTool', () => {
 
     const toolContext = new Context({invocationContext});
 
-    const mockRunAsync = async function* () {
+    const capturedServices: Array<BaseSessionService | undefined> = [];
+    const capturedSessionIds: string[] = [];
+    const mockRunAsync = async function* (params: {sessionId: string}) {
+      capturedSessionIds.push(params.sessionId);
       yield createEvent({
         author: 'sub-agent',
         content: {role: 'model', parts: [{text: 'result'}]},
       });
     };
 
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
     vi.mocked(Runner).mockImplementation(function (config) {
+      capturedServices.push(config?.sessionService);
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -176,16 +258,30 @@ describe('AgentTool', () => {
       } as unknown as Runner;
     });
 
-    // Invoke twice simulating two turns in the same parent session
-    await tool.runAsync({args: {request: 'first'}, toolContext});
-    await tool.runAsync({args: {request: 'second'}, toolContext});
+    try {
+      // Invoke twice simulating two turns in the same parent session.
+      await tool.runAsync({args: {request: 'first'}, toolContext});
+      await tool.runAsync({args: {request: 'second'}, toolContext});
 
-    // getOrCreateSession should be called twice, returning the existing
-    // session on the second call rather than throwing a duplicate-session error
-    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledTimes(2);
-    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledWith(
-      expect.objectContaining({sessionId: 'parent-session'}),
-    );
+      expect(capturedServices).toHaveLength(2);
+      expect(capturedServices[0]).toBeInstanceOf(InMemorySessionService);
+      expect(capturedServices[1]).toBeInstanceOf(InMemorySessionService);
+      expect(capturedServices[0]).not.toBe(mockSessionService);
+      expect(capturedServices[1]).not.toBe(mockSessionService);
+      expect(capturedServices[0]).not.toBe(capturedServices[1]);
+
+      expect(capturedSessionIds).toHaveLength(2);
+      expect(capturedSessionIds[0]).not.toBe('parent-session');
+      expect(capturedSessionIds[1]).not.toBe('parent-session');
+      expect(capturedSessionIds[0]).not.toBe(capturedSessionIds[1]);
+
+      expect(mockSessionService.getOrCreateSession).not.toHaveBeenCalled();
+      expect(mockSessionService.createSession).not.toHaveBeenCalled();
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
   });
 
   it('strips thought parts from the merged result', async () => {
@@ -503,7 +599,11 @@ describe('AgentTool', () => {
       invocationContext,
     });
 
-    const mockRunAsync = async function* () {
+    const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+    let capturedChildSessionService: BaseSessionService | undefined;
+    let capturedSessionId = '';
+    const mockRunAsync = async function* (params: {sessionId: string}) {
+      capturedSessionId = params.sessionId;
       yield createEvent({
         author: 'sub-agent',
         content: {role: 'model', parts: [{text: 'hello'}]},
@@ -511,6 +611,7 @@ describe('AgentTool', () => {
     };
 
     vi.mocked(Runner).mockImplementation(function (config) {
+      capturedChildSessionService = config?.sessionService;
       return {
         appName: config?.appName,
         sessionService: config?.sessionService,
@@ -518,22 +619,33 @@ describe('AgentTool', () => {
       } as unknown as Runner;
     });
 
-    await tool.runAsync({
-      args: {request: 'hello'},
-      toolContext,
-    });
+    try {
+      await tool.runAsync({
+        args: {request: 'hello'},
+        toolContext,
+      });
 
-    const subAgentSession = await mockSessionService.getSession({
-      appName: deriveChildAppName('parent-app', 'sub-agent'),
-      userId: 'parent-user',
-      sessionId: 'parent-session',
-    });
+      const subAgentSession = await capturedChildSessionService?.getSession({
+        appName: 'parent-app',
+        userId: 'parent-user',
+        sessionId: capturedSessionId,
+      });
 
-    expect(subAgentSession).toBeDefined();
-    expect(subAgentSession?.state).toHaveProperty('normalKey', 'parentValue');
-    expect(subAgentSession?.state).not.toHaveProperty(
-      `${State.TEMP_PREFIX}tempKey`,
-    );
+      expect(subAgentSession).toBeDefined();
+      expect(subAgentSession?.state).toHaveProperty('normalKey', 'parentValue');
+      expect(subAgentSession?.state).not.toHaveProperty(
+        `${State.TEMP_PREFIX}tempKey`,
+      );
+      const parentSessions = await mockSessionService.listSessions({
+        appName: 'parent-app',
+        userId: 'parent-user',
+      });
+      expect(parentSessions.sessions).toHaveLength(0);
+    } finally {
+      if (previousRunnerImpl) {
+        vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+      }
+    }
   });
 
   it('forwards credentialService from parent invocationContext to the child Runner', async () => {
@@ -785,11 +897,13 @@ describe('AgentTool', () => {
       });
       const toolContext = new Context({invocationContext});
 
-      const mockRunAsync = async function* () {
-        const subSession = await sessionService.getSession({
-          appName: deriveChildAppName('parent-app', 'tool_agent'),
+      const previousRunnerImpl = vi.mocked(Runner).getMockImplementation();
+      let capturedChildSessionService: BaseSessionService | undefined;
+      const mockRunAsync = async function* (params: {sessionId: string}) {
+        const subSession = await capturedChildSessionService?.getSession({
+          appName: 'parent-app',
           userId: 'parent-user',
-          sessionId: 'parent-session',
+          sessionId: params.sessionId,
         });
         expect(subSession?.state['state_1']).toBe('state1_value');
         yield createEvent({
@@ -805,6 +919,7 @@ describe('AgentTool', () => {
       };
 
       vi.mocked(Runner).mockImplementation(function (config) {
+        capturedChildSessionService = config?.sessionService;
         return {
           appName: config?.appName,
           sessionService: config?.sessionService,
@@ -812,13 +927,24 @@ describe('AgentTool', () => {
         } as unknown as Runner;
       });
 
-      const result = await tool.runAsync({
-        args: {request: 'test1'},
-        toolContext,
-      });
+      try {
+        const result = await tool.runAsync({
+          args: {request: 'test1'},
+          toolContext,
+        });
 
-      expect(result).toBe('{"custom_output": "response1"}');
-      expect(toolContext.state.get('state_1')).toBe('changed_value');
+        expect(result).toBe('{"custom_output": "response1"}');
+        expect(toolContext.state.get('state_1')).toBe('changed_value');
+        const parentSessions = await sessionService.listSessions({
+          appName: 'parent-app',
+          userId: 'parent-user',
+        });
+        expect(parentSessions.sessions).toHaveLength(0);
+      } finally {
+        if (previousRunnerImpl) {
+          vi.mocked(Runner).mockImplementation(previousRunnerImpl);
+        }
+      }
     });
 
     it('concatenates multiple non-thought text parts from the final event', async () => {
@@ -1171,6 +1297,7 @@ describe('AgentTool', () => {
         expect(reply2).toBe('child done 2');
 
         expect(childObservedStates[1]['app:mode']).toBe('v2');
+        expect(childObservedStates[1]['app:fromChild']).toBe('child-1');
         expect(
           childObservedStates[1][internalStateKey('parentSecret')],
         ).toBeUndefined();
@@ -1178,10 +1305,9 @@ describe('AgentTool', () => {
           childObservedStates[1][`app:${internalStateKey('parentAppSecret')}`],
         ).toBeUndefined();
         expect(childObservedStates[1]['temp:parentTemp']).toBeUndefined();
-        // Child's own non-temp internal key persisted inside its own session.
-        expect(childObservedStates[1][internalStateKey('childSecret')]).toBe(
-          'c-secret-1',
-        );
+        expect(
+          childObservedStates[1][internalStateKey('childSecret')],
+        ).toBeUndefined();
       } finally {
         if (previousRunnerImpl) {
           vi.mocked(Runner).mockImplementation(previousRunnerImpl);
@@ -1923,7 +2049,7 @@ describe('AgentTool', () => {
       });
     });
 
-    it('reuses the child session across repeated AgentTool calls while capping TTL at 300s', async () => {
+    it('uses a fresh ephemeral child session across repeated AgentTool calls while capping TTL at 300s', async () => {
       await runWithRealRunner(async () => {
         const childModel = new CapturingMockLlm([
           {
@@ -2009,7 +2135,9 @@ describe('AgentTool', () => {
           childModel.requests[0].cacheableContentsTokenCount,
         ).toBeUndefined();
         expect(childModel.requests[1].cacheConfig?.ttlSeconds).toBe(300);
-        expect(childModel.requests[1].cacheableContentsTokenCount).toBe(2048);
+        expect(
+          childModel.requests[1].cacheableContentsTokenCount,
+        ).toBeUndefined();
       });
     });
   });
@@ -2186,10 +2314,17 @@ async function runTool(
     args: {request: 'go'},
     toolContext,
   });
-  const childSession = await sessions.getSession({
-    appName: deriveChildAppName(session.appName, agent.name),
-    userId: session.userId,
-    sessionId: session.id,
+  // AgentTool creates a fresh session in the child runner's own store.
+  const childService = vi.mocked(Runner).mock.calls[0]?.[0]?.sessionService;
+  if (!childService) expect.fail('Expected a child session service');
+  expect(childService).not.toBe(sessions);
+  const scope = {appName: session.appName, userId: session.userId};
+  const {sessions: children} = await childService.listSessions(scope);
+  expect(children).toHaveLength(1);
+  // listSessions omits events, so reload the child to check its trailing event.
+  const childSession = await childService.getSession({
+    ...scope,
+    sessionId: children[0].id,
   });
   return {result, toolContext, childSession};
 }

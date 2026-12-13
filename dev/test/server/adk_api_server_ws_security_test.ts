@@ -24,6 +24,7 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 import {Duplex, PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {WebSocket, WebSocketServer} from 'ws';
 
 import {
   AdkApiServer,
@@ -31,22 +32,22 @@ import {
 } from '../../src/server/adk_api_server.js';
 import {WWW_AUTHENTICATE_BEARER_HEADER} from '../../src/server/server_auth_middleware.js';
 import {
-  BoundedLiveRequestQueue,
+  DeferredCloseWebSocket,
   MAX_WS_CLOSE_REASON_BYTES,
   MAX_WS_INBOUND_QUEUE_MESSAGES,
+  MAX_WS_OUTBOUND_BUFFER_BYTES,
   MAX_WS_PAYLOAD_BYTES,
+  WS_CLOSE_FLUSH_TIMEOUT_MS,
   WS_INBOUND_QUEUE_HIGH_WATER_MESSAGES,
-  WebSocketFrameParser,
-  encodeWsCloseFrame,
-  encodeWsPongFrame,
+  closeWebSocketWithTimeout,
   endSocketWithTimeout,
   isLiveRequestObject,
   parseUpgradeRequestUrl,
+  rawDataToBuffer,
   rejectUpgrade,
+  sendWebSocketPong,
+  sendWebSocketText,
   truncateUtf8Bytes,
-  tryWriteWsPong,
-  tryWriteWsText,
-  validateWebSocketHandshakeHeaders,
 } from '../../src/server/websocket_utils.js';
 import {
   type AgentFileHandle,
@@ -67,10 +68,18 @@ interface DecodedServerFrame {
 class LiveEchoAgent extends BaseAgent {
   readonly receivedRequests: LiveRequest[] = [];
   private readonly throwMessage?: string;
+  private readonly completeAfterText?: string;
 
-  constructor(options: {name?: string; throwMessage?: string} = {}) {
+  constructor(
+    options: {
+      name?: string;
+      throwMessage?: string;
+      completeAfterText?: string;
+    } = {},
+  ) {
     super({name: options.name ?? 'liveEchoAgent'});
     this.throwMessage = options.throwMessage;
+    this.completeAfterText = options.completeAfterText;
   }
 
   protected override async *runAsyncImpl(
@@ -88,6 +97,14 @@ class LiveEchoAgent extends BaseAgent {
   ): AsyncGenerator<Event, void, void> {
     if (this.throwMessage !== undefined) {
       throw new Error(this.throwMessage);
+    }
+    if (this.completeAfterText !== undefined) {
+      yield createEvent({
+        invocationId: ctx.invocationId,
+        author: this.name,
+        content: {role: 'model', parts: [{text: this.completeAfterText}]},
+      });
+      return;
     }
     const queue = ctx.liveRequestQueue;
     if (!queue) {
@@ -116,11 +133,14 @@ class LiveEchoAgent extends BaseAgent {
 
 class AbortOnlyLiveAgent extends BaseAgent {
   abortObserved = false;
+  runLiveExited = false;
 
   constructor(
     private readonly options: {
       readonly yieldAfterAbort?: boolean;
       readonly throwAfterAbort?: boolean;
+      readonly onWaitingForAbort?: () => void;
+      readonly onExit?: () => void;
     } = {},
   ) {
     super({name: 'abortOnlyLiveAgent'});
@@ -139,28 +159,34 @@ class AbortOnlyLiveAgent extends BaseAgent {
   protected override async *runLiveImpl(
     ctx: InvocationContext,
   ): AsyncGenerator<Event, void, void> {
-    yield createEvent({
-      invocationId: ctx.invocationId,
-      author: this.name,
-      content: {role: 'model', parts: [{text: 'live-ready'}]},
-    });
-    if (!ctx.abortSignal?.aborted) {
-      await new Promise<void>((resolve) => {
-        ctx.abortSignal?.addEventListener('abort', () => resolve(), {
-          once: true,
-        });
-      });
-    }
-    this.abortObserved = true;
-    if (this.options.throwAfterAbort) {
-      throw new Error('aborted live stream');
-    }
-    if (this.options.yieldAfterAbort) {
+    try {
       yield createEvent({
         invocationId: ctx.invocationId,
         author: this.name,
-        content: {role: 'model', parts: [{text: 'should-not-be-sent'}]},
+        content: {role: 'model', parts: [{text: 'live-ready'}]},
       });
+      if (!ctx.abortSignal?.aborted) {
+        await new Promise<void>((resolve) => {
+          ctx.abortSignal?.addEventListener('abort', () => resolve(), {
+            once: true,
+          });
+          this.options.onWaitingForAbort?.();
+        });
+      }
+      this.abortObserved = true;
+      if (this.options.throwAfterAbort) {
+        throw new Error('aborted live stream');
+      }
+      if (this.options.yieldAfterAbort) {
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          content: {role: 'model', parts: [{text: 'should-not-be-sent'}]},
+        });
+      }
+    } finally {
+      this.runLiveExited = true;
+      this.options.onExit?.();
     }
   }
 }
@@ -454,6 +480,7 @@ async function createRunningServer(
   } = {},
 ): Promise<{
   server: AdkApiServer;
+  httpServer: http.Server;
   agent: LiveEchoAgent;
   agentLoader: MapAgentLoader;
   sessionService: InMemorySessionService;
@@ -476,8 +503,99 @@ async function createRunningServer(
     artifactService: new InMemoryArtifactService(),
     ...options.serverOptions,
   });
-  await server.start();
-  return {server, agent, agentLoader, sessionService};
+  const listenSpy = vi.spyOn(server.app, 'listen');
+  let httpServer: http.Server;
+  try {
+    await server.start();
+    const listenResult = listenSpy.mock.results[0];
+    if (listenResult?.type !== 'return') {
+      throw new Error(
+        'Expected AdkApiServer.start() to create an http.Server.',
+      );
+    }
+    httpServer = listenResult.value;
+  } finally {
+    listenSpy.mockRestore();
+  }
+  return {server, httpServer, agent, agentLoader, sessionService};
+}
+
+async function createTestDeferredWebSocket(
+  options: {
+    readonly writableHighWaterMark?: number;
+    readonly holdFinal?: boolean;
+    readonly onWrite?: (
+      chunk: Buffer,
+      callback: (error?: Error | null) => void,
+    ) => void;
+  } = {},
+): Promise<{ws: DeferredCloseWebSocket; socket: Duplex; written: Buffer[]}> {
+  const written: Buffer[] = [];
+  let skipHandshakeWrite = true;
+  const socket = new Duplex({
+    writableHighWaterMark: options.writableHighWaterMark,
+    read() {},
+    final: options.holdFinal ? () => {} : undefined,
+    write(chunk, _encoding, callback) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (
+        skipHandshakeWrite &&
+        buf.toString('utf-8').startsWith('HTTP/1.1 101 ')
+      ) {
+        skipHandshakeWrite = false;
+        callback();
+        return;
+      }
+      written.push(buf);
+      if (options.onWrite) {
+        options.onWrite(buf, callback);
+      } else {
+        callback();
+      }
+    },
+    writev(chunks, callback) {
+      const combined = Buffer.concat(
+        chunks.map(({chunk}) =>
+          Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk),
+        ),
+      );
+      if (
+        skipHandshakeWrite &&
+        combined.toString('utf-8').startsWith('HTTP/1.1 101 ')
+      ) {
+        skipHandshakeWrite = false;
+        callback();
+        return;
+      }
+      written.push(combined);
+      if (options.onWrite) {
+        options.onWrite(combined, callback);
+      } else {
+        callback();
+      }
+    },
+  });
+  const req = new http.IncomingMessage(new net.Socket());
+  req.method = 'GET';
+  req.url = '/run_live';
+  req.headers = {
+    upgrade: 'websocket',
+    connection: 'Upgrade',
+    'sec-websocket-key': DEFAULT_WS_KEY,
+    'sec-websocket-version': '13',
+  };
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    clientTracking: false,
+    WebSocket: DeferredCloseWebSocket,
+  });
+  const ws = await new Promise<DeferredCloseWebSocket>((resolve) => {
+    wss.handleUpgrade(req, socket, Buffer.alloc(0), (upgraded) => {
+      resolve(upgraded);
+    });
+  });
+  return {ws, socket, written};
 }
 
 describe('websocket_utils', () => {
@@ -495,23 +613,7 @@ describe('websocket_utils', () => {
       expect(truncated.length).toBeLessThanOrEqual(MAX_WS_CLOSE_REASON_BYTES);
       expect(truncated.length).toBe(expectedBytes);
       expect(() => STRICT_UTF8_DECODER.decode(truncated)).not.toThrow();
-
-      const closeFrame = encodeWsCloseFrame(1011, input);
-      expect(closeFrame[0]).toBe(0x88);
-      expect(closeFrame[1]).toBe(2 + expectedBytes);
-      expect(closeFrame.readUInt16BE(2)).toBe(1011);
-      expect(() =>
-        STRICT_UTF8_DECODER.decode(closeFrame.subarray(4)),
-      ).not.toThrow();
     }
-  });
-
-  it('rejects Pong payloads larger than 125 bytes', () => {
-    expect(() => encodeWsPongFrame(Buffer.alloc(126))).toThrow(RangeError);
-    const validPong = encodeWsPongFrame(Buffer.from('ping-ok'));
-    expect(validPong[0]).toBe(0x8a);
-    expect(validPong[1]).toBe(7);
-    expect(validPong.subarray(2).toString('utf-8')).toBe('ping-ok');
   });
 
   it('accepts only plain non-null objects as LiveRequest payloads', () => {
@@ -528,57 +630,6 @@ describe('websocket_utils', () => {
     expect(isLiveRequestObject(true)).toBe(false);
     expect(isLiveRequestObject([])).toBe(false);
     expect(isLiveRequestObject(new Date())).toBe(false);
-  });
-
-  it('validates WebSocketFrameParser numeric options', () => {
-    expect(() => new WebSocketFrameParser({maxPayloadBytes: 0})).toThrow(
-      RangeError,
-    );
-    expect(() => new WebSocketFrameParser({maxPayloadBytes: -1})).toThrow(
-      RangeError,
-    );
-    expect(() => new WebSocketFrameParser({maxPayloadBytes: 1.5})).toThrow(
-      RangeError,
-    );
-    expect(
-      () => new WebSocketFrameParser({maxBufferBytes: Number.NaN}),
-    ).toThrow(RangeError);
-  });
-
-  it('rejects unmasked, RSV-set, unknown-opcode, 1-byte close, and invalid control frames with 1002', () => {
-    const invalidFrames = [
-      buildClientFrame({
-        opcode: 0x01,
-        masked: false,
-        payload: Buffer.from('a'),
-      }),
-      buildClientFrame({opcode: 0x01, rsv: 0x40, payload: Buffer.from('a')}),
-      buildClientFrame({opcode: 0x03, payload: Buffer.from('a')}),
-      buildClientFrame({opcode: 0x08, payload: Buffer.from([0x03])}),
-      buildClientFrame({
-        opcode: 0x09,
-        fin: false,
-        payload: Buffer.from('hi'),
-      }),
-      buildClientFrame({
-        opcode: 0x09,
-        payload: Buffer.alloc(126, 0x61),
-        forceExtendedLength: 126,
-      }),
-      buildOversized64BitHeader(1n << 63n),
-    ];
-
-    for (const frame of invalidFrames) {
-      const parser = new WebSocketFrameParser();
-      const events = parser.push(frame);
-      expect(events).toHaveLength(1);
-      expect(events[0]).toMatchObject({type: 'error', code: 1002});
-      expect(
-        parser.push(
-          buildClientFrame({opcode: 0x01, payload: Buffer.from('x')}),
-        ),
-      ).toEqual([]);
-    }
   });
 
   it('rejects missing or malformed Host headers in parseUpgradeRequestUrl', () => {
@@ -649,465 +700,342 @@ describe('websocket_utils', () => {
     expect(valid?.searchParams.get('app_name')).toBe('testApp');
   });
 
-  it('bounds outbound Pong and text writes when the socket is backpressured', () => {
-    const stream = new PassThrough({highWaterMark: 32});
-    // Fill past highWaterMark without draining so writableNeedDrain is true.
-    expect(stream.write(Buffer.alloc(40, 0x78))).toBe(false);
-    expect(stream.writableNeedDrain).toBe(true);
-    const bufferedBefore = stream.writableLength;
-
+  it('normalizes RawData payloads via rawDataToBuffer and bounds sendWebSocketText writes', async () => {
+    const singleBuf = Buffer.from('hello');
+    expect(rawDataToBuffer(singleBuf)).toBe(singleBuf);
     expect(
-      tryWriteWsPong({socket: stream, payload: Buffer.from('ping-flood')}),
-    ).toBe(false);
-    expect(stream.writableLength).toBe(bufferedBefore);
-
-    expect(
-      tryWriteWsText({
-        socket: stream,
-        text: 'too-large-while-stalled',
-        maxOutboundBytes: 48,
-      }),
-    ).toBe(false);
-
-    // Drain the stream and confirm writes resume normally.
-    stream.read();
-    expect(stream.writableNeedDrain).toBe(false);
-    expect(stream.writableLength).toBe(0);
-
-    // An idle socket (writableLength === 0) permits one frame larger than
-    // maxOutboundBytes, then rejects subsequent writes while queued.
-    expect(
-      tryWriteWsText({
-        socket: stream,
-        text: 'x'.repeat(64),
-        maxOutboundBytes: 48,
-      }),
-    ).toBe(true);
-    const queuedAfterLarge = stream.writableLength;
-    expect(queuedAfterLarge).toBeGreaterThan(48);
-    expect(
-      tryWriteWsText({
-        socket: stream,
-        text: 'follow-up-while-queued',
-        maxOutboundBytes: 48,
-      }),
-    ).toBe(false);
-    expect(stream.writableLength).toBe(queuedAfterLarge);
-    stream.read();
-    expect(stream.writableLength).toBe(0);
-
-    expect(
-      tryWriteWsPong({socket: stream, payload: Buffer.from('pong-ok')}),
-    ).toBe(true);
-    expect(
-      tryWriteWsText({socket: stream, text: 'hello', maxOutboundBytes: 128}),
-    ).toBe(true);
-    const out: unknown = stream.read();
-    expect(Buffer.isBuffer(out)).toBe(true);
-    if (Buffer.isBuffer(out)) {
-      const {frames} = parseServerFrames(out);
-      expect(frames).toHaveLength(2);
-      expect(frames[0]).toMatchObject({
-        opcode: 0x0a,
-        payload: Buffer.from('pong-ok'),
-      });
-      expect(frames[1]).toMatchObject({
-        opcode: 0x01,
-        payload: Buffer.from('hello'),
-      });
-    }
-    stream.destroy();
-  });
-
-  it('validates client Close status codes and UTF-8 close reasons per RFC 6455', () => {
-    for (const invalidCode of [999, 1004, 1005, 1006, 1015, 2999, 5000]) {
-      const payload = Buffer.alloc(2);
-      payload.writeUInt16BE(invalidCode, 0);
-      const parser = new WebSocketFrameParser();
-      expect(
-        parser.push(buildClientFrame({opcode: 0x08, payload})),
-      ).toMatchObject([{type: 'error', code: 1002}]);
-    }
-
-    const badUtf8Parser = new WebSocketFrameParser();
-    expect(
-      badUtf8Parser.push(
-        buildClientFrame({
-          opcode: 0x08,
-          payload: Buffer.from([0x03, 0xe8, 0xff, 0xfe]),
-        }),
+      rawDataToBuffer([Buffer.from('hel'), Buffer.from('lo')]).toString(
+        'utf-8',
       ),
-    ).toMatchObject([{type: 'error', code: 1007}]);
-
-    const emptyCloseParser = new WebSocketFrameParser();
+    ).toBe('hello');
     expect(
-      emptyCloseParser.push(
-        buildClientFrame({opcode: 0x08, payload: Buffer.alloc(0)}),
+      rawDataToBuffer(new Uint8Array(Buffer.from('array-buf')).buffer).toString(
+        'utf-8',
       ),
-    ).toEqual([{type: 'close', code: undefined, reason: ''}]);
+    ).toBe('array-buf');
 
-    for (const validCode of [1000, 1001, 3000, 4000]) {
-      const reason = Buffer.from('bye', 'utf-8');
-      const payload = Buffer.alloc(2 + reason.length);
-      payload.writeUInt16BE(validCode, 0);
-      reason.copy(payload, 2);
-      const parser = new WebSocketFrameParser();
-      expect(parser.push(buildClientFrame({opcode: 0x08, payload}))).toEqual([
-        {type: 'close', code: validCode, reason: 'bye'},
-      ]);
-    }
-  });
-
-  it('rejects oversized 64-bit payloadLength and buffer overflow with 1009 while draining valid pipelined frames', () => {
-    const payloadParser = new WebSocketFrameParser();
-    const oversizedHeader = buildOversized64BitHeader(
-      BigInt(MAX_WS_PAYLOAD_BYTES) + 1n,
-    );
-    expect(payloadParser.push(oversizedHeader)).toEqual([
-      {type: 'error', code: 1009, reason: 'WebSocket frame payload too large'},
-    ]);
-
-    // A frame whose total size (2 + 4 + 124 = 130) exceeds maxBufferBytes (128).
-    const oversizeFrameParser = new WebSocketFrameParser({
-      maxPayloadBytes: 200,
-      maxBufferBytes: 128,
-    });
-    const tooWideFrame = buildClientFrame({
-      opcode: 0x01,
-      payload: Buffer.alloc(124, 0x61),
-    });
-    expect(oversizeFrameParser.push(tooWideFrame.subarray(0, 10))).toEqual([
-      {
-        type: 'error',
-        code: 1009,
-        reason: 'WebSocket frame exceeds buffer limit',
+    const pendingCallbacks: Array<() => void> = [];
+    const {ws, written} = await createTestDeferredWebSocket({
+      writableHighWaterMark: 16,
+      onWrite: (_chunk, callback) => {
+        pendingCallbacks.push(callback);
       },
-    ]);
-
-    // A header that fills maxBufferBytes (6) before 10 bytes are available to parse length.
-    const stalledHeaderParser = new WebSocketFrameParser({
-      maxPayloadBytes: 4,
-      maxBufferBytes: 6,
-    });
-    expect(stalledHeaderParser.push(buildOversized64BitHeader(4n))).toEqual([
-      {type: 'error', code: 1009, reason: 'WebSocket buffer limit exceeded'},
-    ]);
-
-    // Two valid 80-byte frames pushed together in one 160-byte chunk with maxBufferBytes 128.
-    const pipelinedParser = new WebSocketFrameParser({
-      maxPayloadBytes: 120,
-      maxBufferBytes: 128,
-    });
-    const frameA = buildClientFrame({
-      opcode: 0x01,
-      payload: Buffer.alloc(74, 0x41),
-    });
-    const frameB = buildClientFrame({
-      opcode: 0x01,
-      payload: Buffer.alloc(74, 0x42),
-    });
-    expect(frameA.length).toBe(80);
-    expect(frameB.length).toBe(80);
-    expect(pipelinedParser.push(Buffer.concat([frameA, frameB]))).toEqual([
-      {type: 'message', opcode: 0x01, payload: Buffer.alloc(74, 0x41)},
-      {type: 'message', opcode: 0x01, payload: Buffer.alloc(74, 0x42)},
-    ]);
-
-    // A near-max 126-byte frame whose last bytes arrive alongside the next frame.
-    const straddleParser = new WebSocketFrameParser({
-      maxPayloadBytes: 120,
-      maxBufferBytes: 128,
-    });
-    const nearMaxFrame = buildClientFrame({
-      opcode: 0x01,
-      payload: Buffer.alloc(120, 0x61),
-    });
-    expect(nearMaxFrame.length).toBe(126);
-    expect(straddleParser.push(nearMaxFrame.subarray(0, 119))).toEqual([]);
-    expect(
-      straddleParser.push(Buffer.concat([nearMaxFrame.subarray(119), frameB])),
-    ).toEqual([
-      {type: 'message', opcode: 0x01, payload: Buffer.alloc(120, 0x61)},
-      {type: 'message', opcode: 0x01, payload: Buffer.alloc(74, 0x42)},
-    ]);
-  });
-
-  it('reassembles fragmented messages with interleaved Ping and enforces fragmentation invariants', () => {
-    const parser = new WebSocketFrameParser({maxPayloadBytes: 32});
-    const part1 = buildClientFrame({
-      fin: false,
-      opcode: 0x01,
-      payload: Buffer.from('hello '),
-    });
-    const ping = buildClientFrame({
-      fin: true,
-      opcode: 0x09,
-      payload: Buffer.from('keepalive'),
-    });
-    const part2 = buildClientFrame({
-      fin: true,
-      opcode: 0x00,
-      payload: Buffer.from('world'),
     });
 
-    // Feed trickled bytes across chunk boundaries to exercise multi-chunk peeking and consumption.
-    const combined = Buffer.concat([part1, ping, part2]);
-    const events = [];
-    for (let i = 0; i < combined.length; i += 3) {
-      events.push(...parser.push(combined.subarray(i, i + 3)));
-    }
-    expect(events).toEqual([
-      {type: 'ping', payload: Buffer.from('keepalive')},
-      {type: 'message', opcode: 0x01, payload: Buffer.from('hello world')},
-    ]);
-
-    const strayContParser = new WebSocketFrameParser();
-    expect(
-      strayContParser.push(
-        buildClientFrame({opcode: 0x00, payload: Buffer.from('stray')}),
-      ),
-    ).toMatchObject([{type: 'error', code: 1002}]);
-
-    const nestedDataParser = new WebSocketFrameParser();
-    expect(
-      nestedDataParser.push(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x01,
-          payload: Buffer.from('start'),
-        }),
-      ),
-    ).toEqual([]);
-    expect(
-      nestedDataParser.push(
-        buildClientFrame({
-          fin: true,
-          opcode: 0x01,
-          payload: Buffer.from('nested'),
-        }),
-      ),
-    ).toMatchObject([{type: 'error', code: 1002}]);
-
-    const overflowFragParser = new WebSocketFrameParser({maxPayloadBytes: 10});
-    expect(
-      overflowFragParser.push(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x02,
-          payload: Buffer.alloc(6, 0x01),
-        }),
-      ),
-    ).toEqual([]);
-    expect(
-      overflowFragParser.push(
-        buildClientFrame({
-          fin: true,
-          opcode: 0x00,
-          payload: Buffer.alloc(5, 0x02),
-        }),
-      ),
-    ).toMatchObject([{type: 'error', code: 1009}]);
-  });
-
-  it('compacts remaining bytes and detaches from the larger backing buffer', () => {
-    const parser = new WebSocketFrameParser();
-    const firstFrame = buildClientFrame({
-      opcode: 0x01,
-      payload: Buffer.alloc(70 * 1024, 0x61),
-    });
-    const secondFrame = buildClientFrame({
-      opcode: 0x01,
-      payload: Buffer.from('tail-message'),
-    });
-    const combined = Buffer.concat([firstFrame, secondFrame.subarray(0, 4)]);
-    const firstEvents = parser.push(combined);
-    expect(firstEvents).toHaveLength(1);
-    expect(firstEvents[0]).toMatchObject({type: 'message', opcode: 0x01});
-
-    // Mutate the original slab in place; if the parser retained a subarray
-    // referencing the 70 KiB backing ArrayBuffer instead of copying the 4-byte
-    // remainder, decoding the next frame would fail with protocol error 1002.
-    combined.fill(0, firstFrame.length);
-
-    const secondEvents = parser.push(secondFrame.subarray(4));
-    expect(secondEvents).toEqual([
-      {type: 'message', opcode: 0x01, payload: Buffer.from('tail-message')},
-    ]);
-
-    // Also verify the push() tail-compaction path detaches a >= 4 KiB slice
-    // whose byteOffset exceeds the compaction threshold.
-    const tailParser = new WebSocketFrameParser();
-    const payload = Buffer.alloc(6000, 0x63);
-    const frame = buildClientFrame({opcode: 0x01, payload});
-    const slab = Buffer.alloc(80 * 1024, 0x55);
-    const sliceStart = 70 * 1024;
-    frame.subarray(0, 5000).copy(slab, sliceStart);
-    expect(
-      tailParser.push(slab.subarray(sliceStart, sliceStart + 5000)),
-    ).toEqual([]);
-    slab.fill(0, sliceStart, sliceStart + 5000);
-    expect(tailParser.push(frame.subarray(5000))).toEqual([
-      {type: 'message', opcode: 0x01, payload},
-    ]);
-  });
-
-  it('rejects non-minimal 16-bit and 64-bit extended lengths with 1002 and accepts minimal encodings', () => {
-    const nonMinimal16Parser = new WebSocketFrameParser();
-    expect(
-      nonMinimal16Parser.push(
-        buildClientFrame({
-          opcode: 0x01,
-          payload: Buffer.alloc(125, 0x61),
-          forceExtendedLength: 126,
-        }),
-      ),
-    ).toEqual([
-      {
-        type: 'error',
-        code: 1002,
-        reason: 'Non-minimal 16-bit WebSocket payload length',
-      },
-    ]);
-
-    const nonMinimal64Parser = new WebSocketFrameParser();
-    expect(
-      nonMinimal64Parser.push(
-        buildClientFrame({
-          opcode: 0x01,
-          payload: Buffer.alloc(65535, 0x62),
-          forceExtendedLength: 127,
-        }),
-      ),
-    ).toEqual([
-      {
-        type: 'error',
-        code: 1002,
-        reason: 'Non-minimal 64-bit WebSocket payload length',
-      },
-    ]);
-
-    const minimal16Payload = Buffer.alloc(126, 0x63);
-    const minimal16Parser = new WebSocketFrameParser();
-    expect(
-      minimal16Parser.push(
-        buildClientFrame({opcode: 0x01, payload: minimal16Payload}),
-      ),
-    ).toEqual([{type: 'message', opcode: 0x01, payload: minimal16Payload}]);
-
-    const minimal64Payload = Buffer.alloc(65536, 0x64);
-    const minimal64Parser = new WebSocketFrameParser();
-    expect(
-      minimal64Parser.push(
-        buildClientFrame({opcode: 0x01, payload: minimal64Payload}),
-      ),
-    ).toEqual([{type: 'message', opcode: 0x01, payload: minimal64Payload}]);
-  });
-
-  it('bounds BoundedLiveRequestQueue with pause/resume backpressure and hard byte/message caps', async () => {
-    expect(() => new BoundedLiveRequestQueue({maxBytes: 0})).toThrow(
-      RangeError,
-    );
-    expect(() => new BoundedLiveRequestQueue({maxMessages: -1})).toThrow(
-      RangeError,
-    );
-    expect(
-      () => new BoundedLiveRequestQueue({maxBytes: 100, highWaterBytes: 101}),
-    ).toThrow(RangeError);
-    expect(
-      () => new BoundedLiveRequestQueue({maxMessages: 4, highWaterMessages: 5}),
-    ).toThrow(RangeError);
-
-    let pauseCount = 0;
-    let resumeCount = 0;
-    const queue = new BoundedLiveRequestQueue({
-      maxBytes: 100,
-      maxMessages: 4,
-      highWaterBytes: 60,
-      highWaterMessages: 3,
-      onPause: () => pauseCount++,
-      onResume: () => resumeCount++,
-    });
-
-    // A parked get() waiter receives the request directly without buffering.
-    const directPromise = queue.get();
-    expect(
-      queue.tryEnqueue(
-        {content: {role: 'user', parts: [{text: 'direct'}]}},
-        90,
-      ),
-    ).toBe('enqueued');
-    await expect(directPromise).resolves.toEqual({
-      content: {role: 'user', parts: [{text: 'direct'}]},
-    });
-    expect(pauseCount).toBe(0);
-
-    // Enqueue up to highWaterBytes -> pauses once; exceeding maxBytes -> overflow.
-    expect(
-      queue.tryEnqueue({content: {role: 'user', parts: [{text: 'm1'}]}}, 35),
-    ).toBe('enqueued');
-    expect(pauseCount).toBe(0);
-    expect(
-      queue.tryEnqueue({content: {role: 'user', parts: [{text: 'm2'}]}}, 35),
-    ).toBe('enqueued');
-    expect(pauseCount).toBe(1);
-    expect(
-      queue.tryEnqueue({content: {role: 'user', parts: [{text: 'm3'}]}}, 35),
-    ).toBe('overflow');
-    expect(pauseCount).toBe(1);
-
-    // Draining one entry brings queuedBytes to 35 (> lowWaterBytes 30): still paused.
-    await expect(queue.get()).resolves.toEqual({
-      content: {role: 'user', parts: [{text: 'm1'}]},
-    });
-    expect(resumeCount).toBe(0);
-
-    // Draining the second entry brings queuedBytes to 0 (<= 30): resumes.
-    await expect(queue.get()).resolves.toEqual({
-      content: {role: 'user', parts: [{text: 'm2'}]},
-    });
-    expect(resumeCount).toBe(1);
-
-    // Invalid byteLength values throw RangeError and do not corrupt byte tracking.
-    for (const invalidBytes of [
-      Number.NaN,
-      -1,
-      Number.POSITIVE_INFINITY,
-      1.5,
-    ]) {
-      expect(() => queue.tryEnqueue({}, invalidBytes)).toThrow(RangeError);
-    }
-
-    // Hard message cap rejects the 5th queued message even when bytes fit.
-    for (let i = 0; i < 4; i++) {
-      expect(
-        queue.tryEnqueue(
-          {content: {role: 'user', parts: [{text: `c${i}`}]}},
-          1,
-        ),
-      ).toBe('enqueued');
-    }
-    expect(
-      queue.tryEnqueue({content: {role: 'user', parts: [{text: 'c4'}]}}, 1),
-    ).toBe('overflow');
-
-    // Internal send() / sendContent() bypasses hard caps to preserve base
-    // LiveRequestQueue.send semantics for streaming tools even at capacity.
     expect(() =>
-      queue.sendContent({role: 'user', parts: [{text: 'internal-tool'}]}),
-    ).not.toThrow();
-    const drained: LiveRequest[] = [];
-    for (let i = 0; i < 5; i++) {
-      drained.push(await queue.get());
+      sendWebSocketText({ws, text: 'hi', maxOutboundBytes: 0}),
+    ).toThrow(RangeError);
+    expect(() =>
+      sendWebSocketText({ws, text: 'hi', maxOutboundBytes: 1.5}),
+    ).toThrow(RangeError);
+
+    // An idle socket permits one message larger than maxOutboundBytes, then
+    // rejects follow-ups while buffered bytes remain above the ceiling.
+    expect(
+      sendWebSocketText({ws, text: 'x'.repeat(64), maxOutboundBytes: 48}),
+    ).toBe(true);
+    expect(ws.bufferedAmount).toBeGreaterThan(48);
+    expect(sendWebSocketText({ws, text: 'blocked', maxOutboundBytes: 48})).toBe(
+      false,
+    );
+
+    while (pendingCallbacks.length > 0) {
+      pendingCallbacks.shift()?.();
     }
-    expect(drained[4]).toEqual({
-      content: {role: 'user', parts: [{text: 'internal-tool'}]},
+    expect(ws.bufferedAmount).toBe(0);
+
+    expect(sendWebSocketText({ws, text: 'resumed', maxOutboundBytes: 48})).toBe(
+      true,
+    );
+    while (pendingCallbacks.length > 0) {
+      pendingCallbacks.shift()?.();
+    }
+    const {frames} = parseServerFrames(Buffer.concat(written));
+    expect(frames.map((f) => f.payload.toString('utf-8'))).toEqual([
+      'x'.repeat(64),
+      'resumed',
+    ]);
+
+    ws.terminate();
+    expect(sendWebSocketText({ws, text: 'after-close'})).toBe(false);
+
+    // Frame-header boundary check: 10-byte text + 2-byte header = 12 buffered bytes;
+    // a follow-up 11-byte text (12 + 11 + 2 = 25 > 24) is rejected while 10-byte succeeds.
+    const headerCallbacks: Array<() => void> = [];
+    const {ws: headerWs} = await createTestDeferredWebSocket({
+      writableHighWaterMark: 16,
+      onWrite: (_chunk, callback) => {
+        headerCallbacks.push(callback);
+      },
+    });
+    expect(
+      sendWebSocketText({
+        ws: headerWs,
+        text: 'a'.repeat(10),
+        maxOutboundBytes: 24,
+      }),
+    ).toBe(true);
+    expect(headerWs.bufferedAmount).toBe(12);
+    expect(
+      sendWebSocketText({
+        ws: headerWs,
+        text: 'b'.repeat(11),
+        maxOutboundBytes: 24,
+      }),
+    ).toBe(false);
+    expect(
+      sendWebSocketText({
+        ws: headerWs,
+        text: 'b'.repeat(10),
+        maxOutboundBytes: 24,
+      }),
+    ).toBe(true);
+    expect(headerWs.bufferedAmount).toBe(24);
+    while (headerCallbacks.length > 0) {
+      headerCallbacks.shift()?.();
+    }
+    headerWs.terminate();
+  });
+
+  it('bounds sendWebSocketPong writes when outbound buffered bytes exceed maxOutboundBytes', async () => {
+    const pendingCallbacks: Array<() => void> = [];
+    const {ws, written} = await createTestDeferredWebSocket({
+      writableHighWaterMark: 16,
+      onWrite: (_chunk, callback) => {
+        pendingCallbacks.push(callback);
+      },
     });
 
-    // clearAndClose discards queued entries immediately and rejects new writes.
-    queue.clearAndClose();
-    expect(queue.tryEnqueue({}, 1)).toBe('closed');
-    expect(() => queue.send({})).toThrow('Cannot send to a closed queue.');
-    await expect(queue.get()).resolves.toEqual({close: true});
+    expect(() =>
+      sendWebSocketPong({
+        ws,
+        data: Buffer.from('ping'),
+        maxOutboundBytes: 0,
+      }),
+    ).toThrow(RangeError);
+
+    expect(
+      sendWebSocketPong({
+        ws,
+        data: Buffer.from('ping-ok'),
+        maxOutboundBytes: 12,
+      }),
+    ).toBe(true);
+    expect(ws.bufferedAmount).toBe(9);
+    expect(
+      sendWebSocketPong({
+        ws,
+        data: Buffer.from('drop'),
+        maxOutboundBytes: 12,
+      }),
+    ).toBe(false);
+
+    while (pendingCallbacks.length > 0) {
+      pendingCallbacks.shift()?.();
+    }
+    expect(ws.bufferedAmount).toBe(0);
+
+    expect(
+      sendWebSocketPong({
+        ws,
+        data: Buffer.from('resumed'),
+        maxOutboundBytes: 12,
+      }),
+    ).toBe(true);
+    while (pendingCallbacks.length > 0) {
+      pendingCallbacks.shift()?.();
+    }
+
+    const {frames} = parseServerFrames(Buffer.concat(written));
+    expect(frames.map((f) => [f.opcode, f.payload.toString('utf-8')])).toEqual([
+      [0x0a, 'ping-ok'],
+      [0x0a, 'resumed'],
+    ]);
+
+    ws.terminate();
+    expect(sendWebSocketPong({ws, data: Buffer.from('after-close')})).toBe(
+      false,
+    );
+  });
+
+  it('truncates UTF-8 close reasons and enforces a bounded terminate timeout in closeWebSocketWithTimeout', async () => {
+    const {ws: validationWs} = await createTestDeferredWebSocket();
+    for (const badTimeout of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        closeWebSocketWithTimeout({
+          ws: validationWs,
+          code: 1000,
+          timeoutMs: badTimeout,
+        }),
+      ).toThrow(RangeError);
+    }
+    validationWs.terminate();
+
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+    try {
+      // Unresponsive peer never sends a Close reply -> terminated at timeoutMs.
+      const {
+        ws: stalledWs,
+        socket: stalledSocket,
+        written: stalledWritten,
+      } = await createTestDeferredWebSocket();
+      const stalledClosed = new Promise<void>((resolve) => {
+        stalledWs.once('close', () => resolve());
+      });
+      closeWebSocketWithTimeout({
+        ws: stalledWs,
+        code: 1011,
+        reason: 'a'.repeat(121) + '😀',
+        timeoutMs: 500,
+      });
+      const {frames} = parseServerFrames(Buffer.concat(stalledWritten));
+      expect(frames).toHaveLength(1);
+      expect(frames[0].opcode).toBe(0x08);
+      expect(frames[0].payload.readUInt16BE(0)).toBe(1011);
+      expect(frames[0].payload.subarray(2).toString('utf-8')).toBe(
+        'a'.repeat(121),
+      );
+      expect(stalledWs.readyState).toBe(WebSocket.CLOSING);
+      expect(stalledSocket.destroyed).toBe(false);
+
+      vi.advanceTimersByTime(499);
+      expect(stalledSocket.destroyed).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(stalledSocket.destroyed).toBe(true);
+      await stalledClosed;
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Responsive peer closes before timeout -> timer clears immediately.
+      const {ws: responsiveWs, socket: responsiveSocket} =
+        await createTestDeferredWebSocket();
+      const closedPromise = new Promise<void>((resolve) => {
+        responsiveWs.once('close', () => resolve());
+      });
+      closeWebSocketWithTimeout({
+        ws: responsiveWs,
+        code: 1000,
+        timeoutMs: 500,
+      });
+      responsiveSocket.destroy();
+      await closedPromise;
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Already-closed socket is a no-op with zero armed timers.
+      closeWebSocketWithTimeout({ws: responsiveWs, code: 1000, timeoutMs: 500});
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Paused OPEN socket is resumed so the closing handshake can read the reply.
+      const {ws: pausedOpenWs, socket: pausedOpenSocket} =
+        await createTestDeferredWebSocket({holdFinal: true});
+      const pausedOpenClosed = new Promise<void>((resolve) => {
+        pausedOpenWs.once('close', () => resolve());
+      });
+      pausedOpenWs.pause();
+      expect(pausedOpenWs.isPaused).toBe(true);
+      closeWebSocketWithTimeout({ws: pausedOpenWs, code: 1007, timeoutMs: 500});
+      expect(pausedOpenWs.isPaused).toBe(false);
+      expect(pausedOpenWs.readyState).toBe(WebSocket.CLOSING);
+      pausedOpenSocket.destroy();
+      await pausedOpenClosed;
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Paused CLOSING socket is also resumed and terminated at timeoutMs.
+      const {ws: pausedClosingWs, socket: pausedClosingSocket} =
+        await createTestDeferredWebSocket({holdFinal: true});
+      const pausedClosingClosed = new Promise<void>((resolve) => {
+        pausedClosingWs.once('close', () => resolve());
+      });
+      pausedClosingWs.pause();
+      pausedClosingSocket.emit('end');
+      expect(pausedClosingWs.readyState).toBe(WebSocket.CLOSING);
+      expect(pausedClosingWs.isPaused).toBe(true);
+      closeWebSocketWithTimeout({
+        ws: pausedClosingWs,
+        code: 1000,
+        timeoutMs: 500,
+      });
+      expect(pausedClosingWs.isPaused).toBe(false);
+      expect(pausedClosingSocket.destroyed).toBe(false);
+      vi.advanceTimersByTime(500);
+      expect(pausedClosingSocket.destroyed).toBe(true);
+      await pausedClosingClosed;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers ws close replies until flushDeferredClose in DeferredCloseWebSocket', async () => {
+    const {ws, written} = await createTestDeferredWebSocket();
+    let initiatedCount = 0;
+    ws.setCloseHooks(() => {
+      initiatedCount++;
+    });
+
+    expect(ws.hasDeferredClose).toBe(false);
+    expect(ws.flushDeferredClose()).toBe(false);
+
+    ws.setCloseHooks(() => {
+      initiatedCount++;
+    });
+    ws.close(1000, 'bye');
+    ws.close(1002, 'ignored');
+    expect(initiatedCount).toBe(1);
+    expect(ws.hasDeferredClose).toBe(true);
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(written).toHaveLength(0);
+
+    expect(ws.flushDeferredClose()).toBe(true);
+    expect(ws.hasDeferredClose).toBe(false);
+    expect(ws.readyState).toBe(WebSocket.CLOSING);
+    const {frames} = parseServerFrames(Buffer.concat(written));
+    expect(frames).toHaveLength(1);
+    expect(frames[0].opcode).toBe(0x08);
+    expect(frames[0].payload.readUInt16BE(0)).toBe(1000);
+    expect(frames[0].payload.subarray(2).toString('utf-8')).toBe('bye');
+    ws.terminate();
+
+    const {ws: releasedWs} = await createTestDeferredWebSocket();
+    let rearmedCount = 0;
+    releasedWs.setCloseHooks(() => {
+      rearmedCount++;
+    });
+    releasedWs.close(1000, 'discard');
+    expect(rearmedCount).toBe(1);
+    expect(releasedWs.hasDeferredClose).toBe(true);
+    releasedWs.releaseCloseGate();
+    expect(releasedWs.hasDeferredClose).toBe(false);
+    expect(releasedWs.flushDeferredClose()).toBe(false);
+
+    releasedWs.setCloseHooks(() => {
+      rearmedCount++;
+    });
+    releasedWs.close(1000, 'second');
+    expect(rearmedCount).toBe(2);
+    expect(releasedWs.hasDeferredClose).toBe(true);
+    releasedWs.terminate();
+
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+    try {
+      const {ws: closingDeferredWs, socket: closingDeferredSocket} =
+        await createTestDeferredWebSocket({holdFinal: true});
+      closingDeferredWs.setCloseHooks(() => {});
+      closingDeferredWs.close(1002, 'deferred');
+      closingDeferredWs.pause();
+      closingDeferredSocket.emit('end');
+      expect(closingDeferredWs.readyState).toBe(WebSocket.CLOSING);
+      expect(closingDeferredWs.isPaused).toBe(true);
+      expect(closingDeferredWs.flushDeferredClose(500)).toBe(true);
+      expect(closingDeferredWs.isPaused).toBe(false);
+      expect(closingDeferredSocket.destroyed).toBe(false);
+      vi.advanceTimersByTime(499);
+      expect(closingDeferredSocket.destroyed).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(closingDeferredSocket.destroyed).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('destroys backpressured or stalled sockets via endSocketWithTimeout and rejectUpgrade', async () => {
@@ -1152,7 +1080,7 @@ describe('websocket_utils', () => {
       });
       endSocketWithTimeout({
         socket: stalledCloseSocket,
-        payload: encodeWsCloseFrame(1000),
+        payload: 'close-payload',
         timeoutMs: 500,
       });
       expect(stalledCloseSocket.writableEnded).toBe(true);
@@ -1192,7 +1120,7 @@ describe('websocket_utils', () => {
       });
       endSocketWithTimeout({
         socket: healthySocket,
-        payload: encodeWsCloseFrame(1000),
+        payload: 'close-payload',
         timeoutMs: 500,
       });
       await healthyClosed;
@@ -1200,240 +1128,6 @@ describe('websocket_utils', () => {
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
-    }
-  });
-
-  it('handles many single-byte trickled chunks across consecutive frames', () => {
-    const parser = new WebSocketFrameParser();
-    const firstPayload = Buffer.alloc(512, 0x41);
-    const secondPayload = Buffer.from('after-trickle');
-    const stream = Buffer.concat([
-      buildClientFrame({opcode: 0x01, payload: firstPayload}),
-      buildClientFrame({opcode: 0x01, payload: secondPayload}),
-    ]);
-
-    const events = [];
-    for (let i = 0; i < stream.length; i++) {
-      events.push(...parser.push(stream.subarray(i, i + 1)));
-    }
-    expect(events).toEqual([
-      {type: 'message', opcode: 0x01, payload: firstPayload},
-      {type: 'message', opcode: 0x01, payload: secondPayload},
-    ]);
-  });
-
-  it('coalesces trickled 1-byte chunks and mixed small/large chunks across 4 KiB blocks', () => {
-    const parser = new WebSocketFrameParser();
-    const largePayload = Buffer.alloc(20_000, 0x61);
-    const largeFrame = buildClientFrame({opcode: 0x01, payload: largePayload});
-
-    const events = [];
-    for (let i = 0; i < largeFrame.length; i++) {
-      events.push(...parser.push(largeFrame.subarray(i, i + 1)));
-    }
-    expect(events).toEqual([
-      {type: 'message', opcode: 0x01, payload: largePayload},
-    ]);
-
-    // Exercise partial tail + boundary-straddling small chunk + large (>= 4 KiB) chunk.
-    const mixedPayload = Buffer.alloc(12_000, 0x62);
-    const mixedFrame = buildClientFrame({opcode: 0x01, payload: mixedPayload});
-    const mixedEvents = [
-      ...parser.push(mixedFrame.subarray(0, 3000)),
-      ...parser.push(mixedFrame.subarray(3000, 5000)),
-      ...parser.push(mixedFrame.subarray(5000, 10_000)),
-      ...parser.push(mixedFrame.subarray(10_000)),
-    ];
-    expect(mixedEvents).toEqual([
-      {type: 'message', opcode: 0x01, payload: mixedPayload},
-    ]);
-  });
-
-  it('coalesces thousands of 1-byte continuation frames into a reassembled message', () => {
-    const totalBytes = 20_000;
-    const parser = new WebSocketFrameParser({maxPayloadBytes: totalBytes});
-    const expected = Buffer.alloc(totalBytes);
-    for (let i = 0; i < totalBytes; i++) {
-      expected[i] = 0x41 + (i % 26);
-    }
-
-    const events = [];
-    // Start with a 0-byte initial fragment, then 1-byte continuations across resizes.
-    events.push(
-      ...parser.push(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x01,
-          payload: Buffer.alloc(0),
-        }),
-      ),
-    );
-    for (let i = 0; i < totalBytes; i++) {
-      events.push(
-        ...parser.push(
-          buildClientFrame({
-            fin: i === totalBytes - 1,
-            opcode: 0x00,
-            payload: expected.subarray(i, i + 1),
-          }),
-        ),
-      );
-    }
-
-    expect(events).toEqual([
-      {type: 'message', opcode: 0x01, payload: expected},
-    ]);
-
-    // Verify overflow at maxPayloadBytes + 1 still closes with 1009.
-    const overflowParser = new WebSocketFrameParser({maxPayloadBytes: 5000});
-    expect(
-      overflowParser.push(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x02,
-          payload: Buffer.alloc(1, 0x01),
-        }),
-      ),
-    ).toEqual([]);
-    for (let i = 1; i < 5000; i++) {
-      expect(
-        overflowParser.push(
-          buildClientFrame({
-            fin: false,
-            opcode: 0x00,
-            payload: Buffer.alloc(1, 0x01),
-          }),
-        ),
-      ).toEqual([]);
-    }
-    expect(
-      overflowParser.push(
-        buildClientFrame({
-          fin: true,
-          opcode: 0x00,
-          payload: Buffer.alloc(1, 0x01),
-        }),
-      ),
-    ).toMatchObject([{type: 'error', code: 1009}]);
-  });
-
-  it('rejects invalid UTF-8 in text frames with 1007 while allowing split UTF-8 and binary frames', () => {
-    const singleParser = new WebSocketFrameParser();
-    expect(
-      singleParser.push(
-        buildClientFrame({
-          opcode: 0x01,
-          payload: Buffer.from([0xff, 0xfe]),
-        }),
-      ),
-    ).toEqual([
-      {type: 'error', code: 1007, reason: 'Invalid UTF-8 in text message'},
-    ]);
-
-    const fragmentedInvalidParser = new WebSocketFrameParser();
-    expect(
-      fragmentedInvalidParser.push(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x01,
-          payload: Buffer.from([0xff]),
-        }),
-      ),
-    ).toEqual([]);
-    expect(
-      fragmentedInvalidParser.push(
-        buildClientFrame({
-          fin: true,
-          opcode: 0x00,
-          payload: Buffer.from([0xfe]),
-        }),
-      ),
-    ).toEqual([
-      {type: 'error', code: 1007, reason: 'Invalid UTF-8 in text message'},
-    ]);
-
-    // Multi-byte UTF-8 sequence ('é' = 0xc3 0xa9) split across fragments is valid.
-    const splitUtf8Parser = new WebSocketFrameParser();
-    expect(
-      splitUtf8Parser.push(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x01,
-          payload: Buffer.from([0xc3]),
-        }),
-      ),
-    ).toEqual([]);
-    expect(
-      splitUtf8Parser.push(
-        buildClientFrame({
-          fin: true,
-          opcode: 0x00,
-          payload: Buffer.from([0xa9]),
-        }),
-      ),
-    ).toEqual([
-      {type: 'message', opcode: 0x01, payload: Buffer.from('é', 'utf-8')},
-    ]);
-
-    // Binary frames (0x02) may contain arbitrary non-UTF-8 bytes.
-    const binaryParser = new WebSocketFrameParser();
-    expect(
-      binaryParser.push(
-        buildClientFrame({
-          opcode: 0x02,
-          payload: Buffer.from([0xff, 0xfe]),
-        }),
-      ),
-    ).toEqual([
-      {type: 'message', opcode: 0x02, payload: Buffer.from([0xff, 0xfe])},
-    ]);
-  });
-
-  it('requires Connection: Upgrade and a canonical 16-byte base64 Sec-WebSocket-Key in validateWebSocketHandshakeHeaders', () => {
-    const baseHeaders = {
-      connection: 'Upgrade',
-      upgrade: 'websocket',
-      'sec-websocket-version': '13',
-    };
-    expect(
-      validateWebSocketHandshakeHeaders({
-        ...baseHeaders,
-        'sec-websocket-key': `  ${DEFAULT_WS_KEY}  `,
-      }),
-    ).toBe(DEFAULT_WS_KEY);
-    expect(
-      validateWebSocketHandshakeHeaders({
-        ...baseHeaders,
-        connection: 'keep-alive, Upgrade',
-        'sec-websocket-key': DEFAULT_WS_KEY,
-      }),
-    ).toBe(DEFAULT_WS_KEY);
-
-    for (const badConnection of [undefined, '', 'keep-alive', 'close']) {
-      expect(
-        validateWebSocketHandshakeHeaders({
-          ...baseHeaders,
-          connection: badConnection,
-          'sec-websocket-key': DEFAULT_WS_KEY,
-        }),
-      ).toBeNull();
-    }
-
-    for (const badKey of [
-      '',
-      '   ',
-      'not-base64',
-      Buffer.from('short').toString('base64'),
-      'MTIzNDU2Nzg5MDEyMzQ1Nh==',
-      `${DEFAULT_WS_KEY}, ${DEFAULT_WS_KEY}`,
-      `${DEFAULT_WS_KEY}\r\nX-Injected: 1`,
-    ]) {
-      expect(
-        validateWebSocketHandshakeHeaders({
-          ...baseHeaders,
-          'sec-websocket-key': badKey,
-        }),
-      ).toBeNull();
     }
   });
 });
@@ -1775,6 +1469,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
     it.each([
       ['wrong Upgrade value', {Upgrade: 'h2c'}],
       ['wrong Sec-WebSocket-Version', {'Sec-WebSocket-Version': '8'}],
+      ['unsupported Sec-WebSocket-Version 12', {'Sec-WebSocket-Version': '12'}],
       ['missing Sec-WebSocket-Version', {'Sec-WebSocket-Version': undefined}],
       ['empty Sec-WebSocket-Key', {'Sec-WebSocket-Key': '   '}],
       ['non-base64 Sec-WebSocket-Key', {'Sec-WebSocket-Key': 'not-a-ws-key'}],
@@ -1783,17 +1478,78 @@ describe('AdkApiServer /run_live WebSocket security', () => {
         {'Sec-WebSocket-Key': `${DEFAULT_WS_KEY}, ${DEFAULT_WS_KEY}`},
       ],
       ['missing Sec-WebSocket-Key', {'Sec-WebSocket-Key': undefined}],
-    ])('returns 400 before 101 for %s', async (_label, headerOverrides) => {
-      const {server} = await startTrackedServer();
+    ])(
+      'returns 400 before 101 and before getSession for %s',
+      async (_label, headerOverrides) => {
+        const {server, sessionService} = await startTrackedServer();
+        const getSessionSpy = vi.spyOn(sessionService, 'getSession');
+        const result = await sendUpgradeRequest({
+          baseUrl: server.url,
+          path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
+          headers: headerOverrides,
+        });
+
+        expect(result.upgraded).toBe(false);
+        if (!result.upgraded) {
+          expect(result.status).toBe(400);
+        }
+        expect(getSessionSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('flushes telemetry before sending 400 when ws handshake header validation fails', async () => {
+      vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', 'agent-ws-client-err');
+      const order: string[] = [];
+      const forceFlush = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        order.push('flushed');
+      });
+      const spanProcessor: SpanProcessor = {
+        forceFlush,
+        onStart: () => {},
+        onEnd: () => {},
+        shutdown: async () => {},
+      };
+      vi.spyOn(adk, 'getGcpProjectId').mockResolvedValue('test-project');
+      vi.spyOn(adk, 'getGcpExporters').mockResolvedValue({
+        spanProcessors: [spanProcessor],
+      });
+      vi.spyOn(adk, 'getGcpResource').mockResolvedValue(emptyResource());
+      vi.spyOn(adk, 'maybeSetOtelProviders').mockReturnValue(undefined);
+
+      const {server} = await startTrackedServer({
+        serverOptions: {otelToCloud: true},
+      });
       const result = await sendUpgradeRequest({
         baseUrl: server.url,
         path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-        headers: headerOverrides,
+        headers: {'Sec-WebSocket-Protocol': 'chat, chat'},
       });
+      order.push('response');
 
       expect(result.upgraded).toBe(false);
       if (!result.upgraded) {
         expect(result.status).toBe(400);
+      }
+      expect(order).toEqual(['flushed', 'response']);
+      expect(forceFlush).toHaveBeenCalledTimes(1);
+    });
+
+    it('omits Sec-WebSocket-Protocol from the 101 response when a client offers subprotocols', async () => {
+      const {server} = await startTrackedServer();
+      const result = await sendUpgradeRequest({
+        baseUrl: server.url,
+        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
+        headers: {'Sec-WebSocket-Protocol': 'custom-proto, fallback-proto'},
+      });
+
+      expect(result.upgraded).toBe(true);
+      if (result.upgraded) {
+        try {
+          expect(result.res.headers['sec-websocket-protocol']).toBeUndefined();
+        } finally {
+          result.socket.destroy();
+        }
       }
     });
 
@@ -1982,36 +1738,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
     );
   });
 
-  describe('RFC 6455 framing, DoS, and LiveRequest validation post-101', () => {
-    it('closes with 1002 on unmasked client frame', async () => {
-      const {server} = await startTrackedServer();
-      const upgrade = await sendUpgradeRequest({
-        baseUrl: server.url,
-        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-      });
-      expect(upgrade.upgraded).toBe(true);
-      if (!upgrade.upgraded) {
-        return;
-      }
-
-      const framesPromise = readServerFramesUntilClose({
-        socket: upgrade.socket,
-        head: upgrade.head,
-      });
-      upgrade.socket.write(
-        buildClientFrame({
-          opcode: 0x01,
-          masked: false,
-          payload: Buffer.from('{}'),
-        }),
-      );
-
-      const frames = await framesPromise;
-      const closeFrame = frames.find((f) => f.opcode === 0x08);
-      expect(closeFrame).toBeDefined();
-      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1002);
-    });
-
+  describe('Post-101 framing, DoS, LiveRequest validation, and completion', () => {
     it('closes immediately with 1009 on oversized 64-bit payloadLength header', async () => {
       const {server} = await startTrackedServer();
       const upgrade = await sendUpgradeRequest({
@@ -2037,7 +1764,7 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       expect(closeFrame?.payload.readUInt16BE(0)).toBe(1009);
     });
 
-    it('aborts before loading the agent when a pipelined head frame fails validation', async () => {
+    it('aborts before loading the agent with zero unhandled rejections when a pipelined head frame fails validation', async () => {
       const {server, agentLoader} = await startTrackedServer();
       const target = new URL(server.url);
       const badHead = buildClientFrame({
@@ -2045,115 +1772,173 @@ describe('AdkApiServer /run_live WebSocket security', () => {
         masked: false,
         payload: Buffer.from('{}'),
       });
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
 
-      const responseBytes = await new Promise<Buffer>((resolve, reject) => {
-        const socket = net.createConnection({
-          host: target.hostname,
-          port: Number(target.port),
+      try {
+        const responseBytes = await new Promise<Buffer>((resolve, reject) => {
+          const socket = net.createConnection({
+            host: target.hostname,
+            port: Number(target.port),
+          });
+          const chunks: Buffer[] = [];
+          socket.on('connect', () => {
+            const reqHeader = Buffer.from(
+              'GET /run_live?app_name=testApp&user_id=alice&session_id=session-1 HTTP/1.1\r\n' +
+                `Host: ${target.host}\r\n` +
+                'Connection: Upgrade\r\n' +
+                'Upgrade: websocket\r\n' +
+                `Sec-WebSocket-Key: ${DEFAULT_WS_KEY}\r\n` +
+                'Sec-WebSocket-Version: 13\r\n\r\n',
+              'utf-8',
+            );
+            socket.write(Buffer.concat([reqHeader, badHead]));
+          });
+          socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+          socket.on('close', () => resolve(Buffer.concat(chunks)));
+          socket.on('error', reject);
         });
-        const chunks: Buffer[] = [];
-        socket.on('connect', () => {
-          const reqHeader = Buffer.from(
-            'GET /run_live?app_name=testApp&user_id=alice&session_id=session-1 HTTP/1.1\r\n' +
-              `Host: ${target.host}\r\n` +
-              'Connection: Upgrade\r\n' +
-              'Upgrade: websocket\r\n' +
-              `Sec-WebSocket-Key: ${DEFAULT_WS_KEY}\r\n` +
-              'Sec-WebSocket-Version: 13\r\n\r\n',
-            'utf-8',
-          );
-          socket.write(Buffer.concat([reqHeader, badHead]));
-        });
-        socket.on('data', (chunk: Buffer) => chunks.push(chunk));
-        socket.on('close', () => resolve(Buffer.concat(chunks)));
-        socket.on('error', reject);
-      });
 
-      const headerEnd = responseBytes.indexOf('\r\n\r\n');
-      expect(headerEnd).toBeGreaterThan(0);
-      expect(responseBytes.subarray(0, headerEnd).toString('utf-8')).toMatch(
-        /^HTTP\/1\.1 101 Switching Protocols/,
-      );
-      const {frames} = parseServerFrames(responseBytes.subarray(headerEnd + 4));
-      const closeFrame = frames.find((f) => f.opcode === 0x08);
-      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1002);
-      expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+        const headerEnd = responseBytes.indexOf('\r\n\r\n');
+        expect(headerEnd).toBeGreaterThan(0);
+        expect(responseBytes.subarray(0, headerEnd).toString('utf-8')).toMatch(
+          /^HTTP\/1\.1 101 Switching Protocols/,
+        );
+        const {frames} = parseServerFrames(
+          responseBytes.subarray(headerEnd + 4),
+        );
+        const closeFrame = frames.find((f) => f.opcode === 0x08);
+        expect(closeFrame?.payload.readUInt16BE(0)).toBe(1002);
+        expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+      expect(unhandled).toEqual([]);
     });
 
-    it('closes with 1002 on >125-byte Ping or fragmented Ping without sending Pong, and echoes valid Ping', async () => {
-      const {server} = await startTrackedServer();
+    it('aborts before loading the agent when a bad frame is buffered on the socket with an empty head', async () => {
+      const {server, agentLoader} = await startTrackedServer();
+      const target = new URL(server.url);
+      const badFrame = buildClientFrame({
+        opcode: 0x01,
+        masked: false,
+        payload: Buffer.from('{}'),
+      });
+      const clientSocket = net.createConnection({
+        host: target.hostname,
+        port: Number(target.port),
+      });
+      const originalHandleUpgrade = WebSocketServer.prototype.handleUpgrade;
+      vi.spyOn(WebSocketServer.prototype, 'handleUpgrade').mockImplementation(
+        function (
+          this: WebSocketServer,
+          req: http.IncomingMessage,
+          socket: Duplex,
+          head: Buffer,
+          cb: (client: WebSocket, request: http.IncomingMessage) => void,
+        ) {
+          expect(head.length).toBe(0);
+          clientSocket.write(badFrame);
+          const ready =
+            socket.readableLength > 0
+              ? Promise.resolve()
+              : new Promise<void>((resolve) => {
+                  socket.once('readable', () => resolve());
+                });
+          void ready.then(() => {
+            expect(socket.readableLength).toBeGreaterThan(0);
+            originalHandleUpgrade.call(this, req, socket, head, cb);
+          });
+        },
+      );
 
-      const oversizedPingUpgrade = await sendUpgradeRequest({
+      try {
+        const responseBytes = await new Promise<Buffer>((resolve, reject) => {
+          const chunks: Buffer[] = [];
+          clientSocket.on('connect', () => {
+            clientSocket.write(
+              'GET /run_live?app_name=testApp&user_id=alice&session_id=session-1 HTTP/1.1\r\n' +
+                `Host: ${target.host}\r\n` +
+                'Connection: Upgrade\r\n' +
+                'Upgrade: websocket\r\n' +
+                `Sec-WebSocket-Key: ${DEFAULT_WS_KEY}\r\n` +
+                'Sec-WebSocket-Version: 13\r\n\r\n',
+              'utf-8',
+            );
+          });
+          clientSocket.on('data', (chunk: Buffer) => chunks.push(chunk));
+          clientSocket.on('close', () => resolve(Buffer.concat(chunks)));
+          clientSocket.on('error', reject);
+        });
+
+        const headerEnd = responseBytes.indexOf('\r\n\r\n');
+        expect(headerEnd).toBeGreaterThan(0);
+        expect(responseBytes.subarray(0, headerEnd).toString('utf-8')).toMatch(
+          /^HTTP\/1\.1 101 Switching Protocols/,
+        );
+        const {frames} = parseServerFrames(
+          responseBytes.subarray(headerEnd + 4),
+        );
+        const closeFrame = frames.find((f) => f.opcode === 0x08);
+        expect(closeFrame?.payload.readUInt16BE(0)).toBe(1002);
+        expect(agentLoader.getAgentFileSpy).not.toHaveBeenCalled();
+      } finally {
+        clientSocket.destroy();
+      }
+    });
+
+    it('closes with 1007 Invalid live request on malformed JSON without logging user payload', async () => {
+      const warnMessages: string[] = [];
+      const errorMessages: string[] = [];
+      const testLogger: adk.Logger = {
+        setLogLevel: () => {},
+        log: () => {},
+        debug: () => {},
+        info: () => {},
+        warn: (...args) => warnMessages.push(args.map(String).join(' ')),
+        error: (...args) => errorMessages.push(args.map(String).join(' ')),
+      };
+      const {server} = await startTrackedServer({
+        serverOptions: {logger: testLogger},
+      });
+      const upgrade = await sendUpgradeRequest({
         baseUrl: server.url,
         path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
       });
-      expect(oversizedPingUpgrade.upgraded).toBe(true);
-      if (!oversizedPingUpgrade.upgraded) {
+      expect(upgrade.upgraded).toBe(true);
+      if (!upgrade.upgraded) {
         return;
       }
-      const oversizedFramesPromise = readServerFramesUntilClose({
-        socket: oversizedPingUpgrade.socket,
-        head: oversizedPingUpgrade.head,
+
+      const framesPromise = readServerFramesUntilClose({
+        socket: upgrade.socket,
+        head: upgrade.head,
       });
-      oversizedPingUpgrade.socket.write(
+      const secretPayload = 'not-json-secret-payload';
+      upgrade.socket.write(
         buildClientFrame({
-          opcode: 0x09,
-          payload: Buffer.alloc(126, 0x70),
-          forceExtendedLength: 126,
+          opcode: 0x01,
+          payload: Buffer.from(secretPayload, 'utf-8'),
         }),
       );
-      const oversizedFrames = await oversizedFramesPromise;
-      expect(oversizedFrames.some((f) => f.opcode === 0x0a)).toBe(false);
-      expect(
-        oversizedFrames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
-      ).toBe(1002);
 
-      const fragPingUpgrade = await sendUpgradeRequest({
-        baseUrl: server.url,
-        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-      });
-      expect(fragPingUpgrade.upgraded).toBe(true);
-      if (!fragPingUpgrade.upgraded) {
-        return;
-      }
-      const fragFramesPromise = readServerFramesUntilClose({
-        socket: fragPingUpgrade.socket,
-        head: fragPingUpgrade.head,
-      });
-      fragPingUpgrade.socket.write(
-        buildClientFrame({
-          fin: false,
-          opcode: 0x09,
-          payload: Buffer.from('frag'),
-        }),
+      const frames = await framesPromise;
+      const closeFrame = frames.find((f) => f.opcode === 0x08);
+      expect(closeFrame).toBeDefined();
+      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1007);
+      expect(closeFrame?.payload.subarray(2).toString('utf-8')).toBe(
+        'Invalid live request',
       );
-      const fragFrames = await fragFramesPromise;
-      expect(fragFrames.some((f) => f.opcode === 0x0a)).toBe(false);
+      expect(warnMessages.some((m) => m.includes('Invalid WebSocket'))).toBe(
+        true,
+      );
       expect(
-        fragFrames.find((f) => f.opcode === 0x08)?.payload.readUInt16BE(0),
-      ).toBe(1002);
-
-      const validPingUpgrade = await sendUpgradeRequest({
-        baseUrl: server.url,
-        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-      });
-      expect(validPingUpgrade.upgraded).toBe(true);
-      if (!validPingUpgrade.upgraded) {
-        return;
-      }
-      const pongPromise = waitForServerFrame({
-        socket: validPingUpgrade.socket,
-        head: validPingUpgrade.head,
-        predicate: (f) => f.opcode === 0x0a,
-      });
-      validPingUpgrade.socket.write(
-        buildClientFrame({opcode: 0x09, payload: Buffer.from('ping-payload')}),
-      );
-      const pong = await pongPromise;
-      expect(pong.fin).toBe(true);
-      expect(pong.masked).toBe(false);
-      expect(pong.payload.toString('utf-8')).toBe('ping-payload');
-      validPingUpgrade.socket.destroy();
+        [...warnMessages, ...errorMessages].some((m) =>
+          m.includes(secretPayload),
+        ),
+      ).toBe(false);
     });
 
     it('sends a fixed 1011 close reason without leaking internal error details', async () => {
@@ -2499,88 +2284,6 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       upgrade.socket.destroy();
     });
 
-    it('closes with 1002 on stray continuation frame', async () => {
-      const {server} = await startTrackedServer();
-      const upgrade = await sendUpgradeRequest({
-        baseUrl: server.url,
-        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-      });
-      expect(upgrade.upgraded).toBe(true);
-      if (!upgrade.upgraded) {
-        return;
-      }
-
-      const framesPromise = readServerFramesUntilClose({
-        socket: upgrade.socket,
-        head: upgrade.head,
-      });
-      upgrade.socket.write(
-        buildClientFrame({
-          fin: true,
-          opcode: 0x00,
-          payload: Buffer.from('unexpected'),
-        }),
-      );
-
-      const frames = await framesPromise;
-      const closeFrame = frames.find((f) => f.opcode === 0x08);
-      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1002);
-    });
-
-    it('closes with 1007 when client Close frame contains invalid UTF-8 reason', async () => {
-      const {server} = await startTrackedServer();
-      const upgrade = await sendUpgradeRequest({
-        baseUrl: server.url,
-        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-      });
-      expect(upgrade.upgraded).toBe(true);
-      if (!upgrade.upgraded) {
-        return;
-      }
-
-      const framesPromise = readServerFramesUntilClose({
-        socket: upgrade.socket,
-        head: upgrade.head,
-      });
-      upgrade.socket.write(
-        buildClientFrame({
-          opcode: 0x08,
-          payload: Buffer.from([0x03, 0xe8, 0xff, 0xfe]),
-        }),
-      );
-
-      const frames = await framesPromise;
-      const closeFrame = frames.find((f) => f.opcode === 0x08);
-      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1007);
-    });
-
-    it('closes with 1007 when client text frame contains invalid UTF-8', async () => {
-      const {server} = await startTrackedServer();
-      const upgrade = await sendUpgradeRequest({
-        baseUrl: server.url,
-        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
-      });
-      expect(upgrade.upgraded).toBe(true);
-      if (!upgrade.upgraded) {
-        return;
-      }
-
-      const framesPromise = readServerFramesUntilClose({
-        socket: upgrade.socket,
-        head: upgrade.head,
-      });
-      upgrade.socket.write(
-        buildClientFrame({
-          opcode: 0x01,
-          payload: Buffer.from([0xff, 0xfe]),
-        }),
-      );
-
-      const frames = await framesPromise;
-      const closeFrame = frames.find((f) => f.opcode === 0x08);
-      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1007);
-    });
-
     it('aborts runLive and suppresses trailing text frames on client Close when agent ignores queue closure', async () => {
       const abortOnlyAgent = new AbortOnlyLiveAgent({yieldAfterAbort: true});
       const {server} = await startTrackedServer({customAgent: abortOnlyAgent});
@@ -2730,6 +2433,561 @@ describe('AdkApiServer /run_live WebSocket security', () => {
       expect(closeCode).toBe(1002);
       expect(order).toEqual(['flushed', 'closeFrame']);
       expect(forceFlush).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends a 1000 Close frame when runLive completes normally', async () => {
+      const completingAgent = new LiveEchoAgent({
+        completeAfterText: 'done-live',
+      });
+      const {server} = await startTrackedServer({agent: completingAgent});
+      const wsUrl = `${server.url.replace(/^http:/, 'ws:')}/run_live?app_name=testApp&user_id=alice&session_id=session-1`;
+
+      const client = new WebSocket(wsUrl);
+      const messages: string[] = [];
+      const closed = await new Promise<{code: number; reason: string}>(
+        (resolve, reject) => {
+          client.on('message', (data) => {
+            messages.push(rawDataToBuffer(data).toString('utf-8'));
+          });
+          client.on('close', (code, reason) => {
+            resolve({code, reason: reason.toString('utf-8')});
+          });
+          client.on('error', reject);
+        },
+      );
+
+      expect(messages).toHaveLength(1);
+      const parsedEvent: Event = JSON.parse(messages[0]);
+      expect(parsedEvent.content?.parts?.[0]?.text).toBe('done-live');
+      expect(closed).toEqual({code: 1000, reason: ''});
+    });
+
+    it('terminates unresponsive peers within the bounded close timeout when 1000 Close is unacknowledged', async () => {
+      const completingAgent = new LiveEchoAgent({
+        completeAfterText: 'done-no-ack',
+      });
+      const {server} = await startTrackedServer({agent: completingAgent});
+      const upgrade = await sendUpgradeRequest({
+        baseUrl: server.url,
+        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
+      });
+      expect(upgrade.upgraded).toBe(true);
+      if (!upgrade.upgraded) {
+        return;
+      }
+
+      // Read server frames without sending a Close reply or closing the socket.
+      const frames = await readServerFramesUntilClose({
+        socket: upgrade.socket,
+        head: upgrade.head,
+      });
+      const closeFrame = frames.find((f) => f.opcode === 0x08);
+      expect(closeFrame).toBeDefined();
+      expect(closeFrame?.payload.readUInt16BE(0)).toBe(1000);
+    });
+
+    it('caps outbound buffered bytes and terminates when an unreading client floods Ping frames', async () => {
+      const {server} = await startTrackedServer();
+      let terminatedBufferedBytes: number | undefined;
+      const originalTerminate = DeferredCloseWebSocket.prototype.terminate;
+      const terminateSpy = vi
+        .spyOn(DeferredCloseWebSocket.prototype, 'terminate')
+        .mockImplementation(function (this: DeferredCloseWebSocket) {
+          terminatedBufferedBytes ??= this.bufferedAmount;
+          return originalTerminate.call(this);
+        });
+
+      const upgrade = await sendUpgradeRequest({
+        baseUrl: server.url,
+        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
+      });
+      expect(upgrade.upgraded).toBe(true);
+      if (!upgrade.upgraded) {
+        return;
+      }
+
+      // Pause client reads so Pong replies accumulate until the outbound cap.
+      upgrade.socket.pause();
+      const pingFrame = buildClientFrame({
+        opcode: 0x09,
+        payload: Buffer.alloc(125, 0x70),
+      });
+      const pingChunk = Buffer.concat(
+        Array.from({length: 1_000}, () => pingFrame),
+      );
+      const maxClientBytes = MAX_WS_OUTBOUND_BUFFER_BYTES * 4;
+      let writing = true;
+      let sentBytes = 0;
+      let closedByServer = false;
+
+      try {
+        await new Promise<void>((resolve) => {
+          const pump = () => {
+            while (writing && sentBytes < maxClientBytes) {
+              sentBytes += pingChunk.length;
+              if (!upgrade.socket.write(pingChunk)) {
+                return;
+              }
+            }
+            if (writing) {
+              writing = false;
+              resolve();
+            }
+          };
+          upgrade.socket.on('drain', pump);
+          upgrade.socket.on('error', () => {
+            writing = false;
+          });
+          upgrade.socket.on('close', () => {
+            closedByServer = true;
+            writing = false;
+            resolve();
+          });
+          pump();
+        });
+      } finally {
+        writing = false;
+        upgrade.socket.destroy();
+      }
+
+      expect(closedByServer).toBe(true);
+      expect(terminateSpy).toHaveBeenCalledTimes(1);
+      expect(terminatedBufferedBytes).toBeGreaterThan(
+        MAX_WS_OUTBOUND_BUFFER_BYTES - 128,
+      );
+      expect(terminatedBufferedBytes).toBeLessThanOrEqual(
+        MAX_WS_OUTBOUND_BUFFER_BYTES,
+      );
+    });
+
+    it('completes 1007 and 1009 close handshakes with a real ws client without hitting the close timeout', async () => {
+      const terminateSpy = vi.spyOn(
+        DeferredCloseWebSocket.prototype,
+        'terminate',
+      );
+      const {server, agentLoader} = await startTrackedServer();
+      const wsUrl = `${server.url.replace(/^http:/, 'ws:')}/run_live?app_name=testApp&user_id=alice&session_id=session-1`;
+
+      // 1007 malformed JSON closes cleanly without hitting the 2,000 ms timeout.
+      const invalidClient = new WebSocket(wsUrl);
+      await new Promise<void>((resolve, reject) => {
+        invalidClient.once('open', () => resolve());
+        invalidClient.once('error', reject);
+      });
+      const close1007Promise = new Promise<{code: number; reason: string}>(
+        (resolve, reject) => {
+          invalidClient.once('close', (code, reason) => {
+            resolve({code, reason: reason.toString('utf-8')});
+          });
+          invalidClient.once('error', reject);
+        },
+      );
+      invalidClient.send('not-json');
+      const close1007 = await close1007Promise;
+      expect(close1007).toEqual({code: 1007, reason: 'Invalid live request'});
+      expect(terminateSpy).not.toHaveBeenCalled();
+
+      // 1009 inbound queue overflow closes cleanly without hitting the 2,000 ms timeout.
+      let releaseAgentLoad: () => void = () => {};
+      const agentLoadGate = new Promise<void>((resolve) => {
+        releaseAgentLoad = resolve;
+      });
+      const originalGetAgentFile = agentLoader.getAgentFile.bind(agentLoader);
+      vi.spyOn(agentLoader, 'getAgentFile').mockImplementation(async (name) => {
+        await agentLoadGate;
+        return originalGetAgentFile(name);
+      });
+
+      const overflowClient = new WebSocket(wsUrl);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          overflowClient.once('open', () => resolve());
+          overflowClient.once('error', reject);
+        });
+        const firstPayload = JSON.stringify({
+          content: {
+            role: 'user',
+            parts: [{text: 'a'.repeat(3 * 1024 * 1024)}],
+          },
+        });
+        const secondPayload = JSON.stringify({
+          content: {
+            role: 'user',
+            parts: [{text: 'b'.repeat(14 * 1024 * 1024)}],
+          },
+        });
+        const close1009Promise = new Promise<{code: number; reason: string}>(
+          (resolve, reject) => {
+            overflowClient.once('close', (code, reason) => {
+              resolve({code, reason: reason.toString('utf-8')});
+            });
+            overflowClient.once('error', reject);
+          },
+        );
+        overflowClient.send(firstPayload);
+        overflowClient.send(secondPayload);
+        const close1009 = await close1009Promise;
+        expect(close1009).toEqual({
+          code: 1009,
+          reason: 'Inbound message queue limit exceeded',
+        });
+        expect(terminateSpy).not.toHaveBeenCalled();
+      } finally {
+        releaseAgentLoad();
+        overflowClient.terminate();
+      }
+    });
+
+    it('ignores in-flight malformed messages arriving after 1000 Close places ws in CLOSING', async () => {
+      const warnMessages: string[] = [];
+      const testLogger: adk.Logger = {
+        setLogLevel: () => {},
+        log: () => {},
+        debug: () => {},
+        info: () => {},
+        warn: (...args) => warnMessages.push(args.map(String).join(' ')),
+        error: () => {},
+      };
+      const terminateSpy = vi.spyOn(
+        DeferredCloseWebSocket.prototype,
+        'terminate',
+      );
+      const completingAgent = new LiveEchoAgent({
+        completeAfterText: 'done-live',
+      });
+      const {server} = await startTrackedServer({
+        agent: completingAgent,
+        serverOptions: {logger: testLogger},
+      });
+      const upgrade = await sendUpgradeRequest({
+        baseUrl: server.url,
+        path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
+      });
+      expect(upgrade.upgraded).toBe(true);
+      if (!upgrade.upgraded) {
+        return;
+      }
+
+      const closeFrame = await waitForServerFrame({
+        socket: upgrade.socket,
+        head: upgrade.head,
+        predicate: (f) => f.opcode === 0x08,
+      });
+      expect(closeFrame.payload.readUInt16BE(0)).toBe(1000);
+
+      const remainingFramesPromise = readServerFramesUntilClose({
+        socket: upgrade.socket,
+        head: Buffer.alloc(0),
+      });
+      upgrade.socket.write(
+        Buffer.concat([
+          buildClientFrame({
+            opcode: 0x01,
+            payload: Buffer.from('not-json', 'utf-8'),
+          }),
+          buildClientFrame({
+            opcode: 0x08,
+            payload: Buffer.from([0x03, 0xe8]),
+          }),
+        ]),
+      );
+
+      const remainingFrames = await remainingFramesPromise;
+      expect(remainingFrames.filter((f) => f.opcode === 0x08)).toHaveLength(0);
+      expect(warnMessages.some((m) => m.includes('Invalid WebSocket'))).toBe(
+        false,
+      );
+      expect(terminateSpy).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      {
+        label: 'catch 1011 path',
+        agentOptions: {throwMessage: 'boom'},
+        expectedCode: 1011,
+        expectedReason: 'Internal server error',
+      },
+      {
+        label: 'finally normal completion path',
+        agentOptions: {completeAfterText: 'done'},
+        expectedCode: 1002,
+        expectedReason: '',
+      },
+    ])(
+      'avoids premature terminate() when a protocol error arrives during endRequest on $label',
+      async ({agentOptions, expectedCode, expectedReason}) => {
+        vi.stubEnv('GOOGLE_CLOUD_AGENT_ENGINE_ID', 'agent-ws-race');
+        const order: string[] = [];
+        let flushEntered = false;
+        let resolveFlushEntered: () => void = () => {};
+        const flushEnteredPromise = new Promise<void>((resolve) => {
+          resolveFlushEntered = resolve;
+        });
+        let releaseFlush: () => void = () => {};
+        const releaseFlushPromise = new Promise<void>((resolve) => {
+          releaseFlush = resolve;
+        });
+        const forceFlush = vi.fn(async () => {
+          flushEntered = true;
+          resolveFlushEntered();
+          await releaseFlushPromise;
+          order.push('flushed');
+        });
+        const spanProcessor: SpanProcessor = {
+          forceFlush,
+          onStart: () => {},
+          onEnd: () => {},
+          shutdown: async () => {},
+        };
+        vi.spyOn(adk, 'getGcpProjectId').mockResolvedValue('test-project');
+        vi.spyOn(adk, 'getGcpExporters').mockResolvedValue({
+          spanProcessors: [spanProcessor],
+        });
+        vi.spyOn(adk, 'getGcpResource').mockResolvedValue(emptyResource());
+        vi.spyOn(adk, 'maybeSetOtelProviders').mockReturnValue(undefined);
+
+        let resolveDeferredCaptured: () => void = () => {};
+        const deferredCapturedPromise = new Promise<void>((resolve) => {
+          resolveDeferredCaptured = resolve;
+        });
+        const originalClose = DeferredCloseWebSocket.prototype.close;
+        vi.spyOn(DeferredCloseWebSocket.prototype, 'close').mockImplementation(
+          function (
+            this: DeferredCloseWebSocket,
+            code?: number,
+            data?: string | Buffer,
+          ) {
+            const result = originalClose.call(this, code, data);
+            if (flushEntered && this.hasDeferredClose) {
+              resolveDeferredCaptured();
+            }
+            return result;
+          },
+        );
+        const terminateSpy = vi.spyOn(
+          DeferredCloseWebSocket.prototype,
+          'terminate',
+        );
+
+        const {server} = await startTrackedServer({
+          agent: new LiveEchoAgent(agentOptions),
+          serverOptions: {otelToCloud: true},
+        });
+        const upgrade = await sendUpgradeRequest({
+          baseUrl: server.url,
+          path: '/run_live?app_name=testApp&user_id=alice&session_id=session-1',
+        });
+        expect(upgrade.upgraded).toBe(true);
+        if (!upgrade.upgraded) {
+          releaseFlush();
+          return;
+        }
+
+        const framesPromise = new Promise<DecodedServerFrame[]>(
+          (resolve, reject) => {
+            let buf: Buffer =
+              upgrade.head.length > 0
+                ? Buffer.from(upgrade.head)
+                : Buffer.alloc(0);
+            const allFrames: DecodedServerFrame[] = [];
+            let recordedClose = false;
+            const drain = () => {
+              const parsed = parseServerFrames(buf);
+              buf = parsed.remainder;
+              for (const frame of parsed.frames) {
+                allFrames.push(frame);
+                if (frame.opcode === 0x08 && !recordedClose) {
+                  recordedClose = true;
+                  order.push('closeFrame');
+                }
+              }
+            };
+            drain();
+            upgrade.socket.on('data', (chunk: Buffer) => {
+              buf = Buffer.concat([buf, Buffer.from(chunk)]);
+              drain();
+            });
+            upgrade.socket.on('close', () => {
+              drain();
+              resolve(allFrames);
+            });
+            upgrade.socket.on('error', reject);
+          },
+        );
+
+        try {
+          await flushEnteredPromise;
+          // Send an unmasked frame while endRequest() is suspended so ws defers a 1002 close.
+          upgrade.socket.write(
+            buildClientFrame({
+              opcode: 0x01,
+              masked: false,
+              payload: Buffer.from('{}'),
+            }),
+          );
+          await deferredCapturedPromise;
+          releaseFlush();
+
+          const frames = await framesPromise;
+          const closeFrame = frames.find((f) => f.opcode === 0x08);
+          expect(closeFrame).toBeDefined();
+          expect(closeFrame?.payload.readUInt16BE(0)).toBe(expectedCode);
+          expect(closeFrame?.payload.subarray(2).toString('utf-8')).toBe(
+            expectedReason,
+          );
+          expect(order).toEqual(['flushed', 'closeFrame']);
+          expect(forceFlush).toHaveBeenCalledTimes(1);
+          expect(terminateSpy).not.toHaveBeenCalled();
+        } finally {
+          releaseFlush();
+          upgrade.socket.destroy();
+        }
+      },
+    );
+
+    it('aborts runLive and terminates the socket when an unreading client half-closes TCP with buffered outbound data', async () => {
+      let serverWs: DeferredCloseWebSocket | undefined;
+      let resolveServerWsClosed: () => void = () => {};
+      const serverWsClosedPromise = new Promise<void>((resolve) => {
+        resolveServerWsClosed = resolve;
+      });
+      const captureServerWs = (ws: DeferredCloseWebSocket) => {
+        serverWs = ws;
+        ws.once('close', () => resolveServerWsClosed());
+      };
+      const originalSetCloseHooks =
+        DeferredCloseWebSocket.prototype.setCloseHooks;
+      vi.spyOn(
+        DeferredCloseWebSocket.prototype,
+        'setCloseHooks',
+      ).mockImplementation(function (
+        this: DeferredCloseWebSocket,
+        onCloseInitiated: () => void,
+      ) {
+        captureServerWs(this);
+        return originalSetCloseHooks.call(this, onCloseInitiated);
+      });
+      const terminateSpy = vi.spyOn(
+        DeferredCloseWebSocket.prototype,
+        'terminate',
+      );
+
+      let resolveWaitingForAbort: () => void = () => {};
+      const waitingForAbortPromise = new Promise<void>((resolve) => {
+        resolveWaitingForAbort = resolve;
+      });
+      let resolveRunLiveExited: () => void = () => {};
+      const runLiveExitedPromise = new Promise<void>((resolve) => {
+        resolveRunLiveExited = resolve;
+      });
+
+      const abortOnlyAgent = new AbortOnlyLiveAgent({
+        onWaitingForAbort: () => resolveWaitingForAbort(),
+        onExit: () => resolveRunLiveExited(),
+      });
+      const {server, httpServer} = await startTrackedServer({
+        customAgent: abortOnlyAgent,
+      });
+
+      let resolveFrameBuffered: () => void = () => {};
+      const frameBufferedPromise = new Promise<void>((resolve) => {
+        resolveFrameBuffered = resolve;
+      });
+      let handshakeWritten = false;
+      const handleWrite = (
+        buf: Buffer,
+        callback: (error?: Error | null) => void,
+      ) => {
+        if (
+          !handshakeWritten &&
+          buf.toString('utf-8').startsWith('HTTP/1.1 101 ')
+        ) {
+          handshakeWritten = true;
+          callback();
+          return;
+        }
+        // Hold frame write callbacks to simulate a TCP zero-window stall.
+        resolveFrameBuffered();
+      };
+      const stalledSocket = new Duplex({
+        read() {},
+        write(chunk, _encoding, callback) {
+          handleWrite(
+            Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk),
+            callback,
+          );
+        },
+        writev(chunks, callback) {
+          const combined = Buffer.concat(
+            chunks.map(({chunk}) =>
+              Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk),
+            ),
+          );
+          handleWrite(combined, callback);
+        },
+      });
+
+      const target = new URL(server.url);
+      const reqSocket = new net.Socket();
+      const req = new http.IncomingMessage(reqSocket);
+      req.method = 'GET';
+      req.url = '/run_live?app_name=testApp&user_id=alice&session_id=session-1';
+      req.headers = {
+        host: target.host,
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-key': DEFAULT_WS_KEY,
+        'sec-websocket-version': '13',
+      };
+      req.rawHeaders = [
+        'Host',
+        target.host,
+        'Connection',
+        'Upgrade',
+        'Upgrade',
+        'websocket',
+        'Sec-WebSocket-Key',
+        DEFAULT_WS_KEY,
+        'Sec-WebSocket-Version',
+        '13',
+      ];
+
+      httpServer.emit('upgrade', req, stalledSocket, Buffer.alloc(0));
+      await Promise.all([frameBufferedPromise, waitingForAbortPromise]);
+
+      expect(serverWs).toBeDefined();
+      expect(serverWs?.readyState).toBe(WebSocket.OPEN);
+      expect(serverWs?.bufferedAmount).toBeGreaterThan(0);
+      expect(terminateSpy).not.toHaveBeenCalled();
+
+      vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+      try {
+        stalledSocket.push(null);
+        await runLiveExitedPromise;
+        // Let handleWebSocketUpgrade's finally flush endRequest() and arm the
+        // bounded close timeout before advancing the clock.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+
+        expect(abortOnlyAgent.abortObserved).toBe(true);
+        expect(abortOnlyAgent.runLiveExited).toBe(true);
+        expect(serverWs?.readyState).toBe(WebSocket.CLOSING);
+        expect(vi.getTimerCount()).toBe(1);
+
+        vi.advanceTimersByTime(WS_CLOSE_FLUSH_TIMEOUT_MS - 1);
+        expect(stalledSocket.destroyed).toBe(false);
+        expect(terminateSpy).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(1);
+        await serverWsClosedPromise;
+        expect(terminateSpy).toHaveBeenCalledTimes(1);
+        expect(serverWs?.readyState).toBe(WebSocket.CLOSED);
+        expect(stalledSocket.destroyed).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+        stalledSocket.destroy();
+        reqSocket.destroy();
+      }
     });
   });
 });

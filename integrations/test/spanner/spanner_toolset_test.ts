@@ -12,24 +12,26 @@ import {
   type Skill,
   SkillToolset,
   createSession,
-  internalStateKey,
   isGoogleTool,
 } from '@google/adk';
 import {
-  DEFAULT_SPANNER_TOOL_NAME_PREFIX,
-  type GetSpannerClientOptions,
   SpannerCapabilities,
-  SpannerClient,
   SpannerCredentialsConfig,
   SpannerToolSettings,
   SpannerToolset,
-  getSpannerClient,
   isSpannerToolset,
 } from '@google/adk-integrations';
+import {internalStateKey} from '@google/adk/internal';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {DEFAULT_SPANNER_TOOL_NAME_PREFIX} from '../../src/spanner/spanner_toolset.js';
 
-import type {InternalGetSpannerClientOptions} from '../../src/spanner/client.js';
+import {
+  type GetSpannerClientOptions,
+  type InternalGetSpannerClientOptions,
+  SpannerClient,
+  getSpannerClient,
+} from '../../src/spanner/client.js';
 
 const realWithDatabase = SpannerClient.prototype.withDatabase;
 

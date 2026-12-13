@@ -6,12 +6,12 @@
 
 import {InvocationContext, requireAgent} from '../agents/invocation_context.js';
 import {getContents} from '../agents/processors/content_processor_utils.js';
-import {isCompactedEvent} from '../events/compacted_event.js';
 import {Event} from '../events/event.js';
 import {BaseContextCompactor} from './base_context_compactor.js';
 import {
   applyCompactionRanges,
   calculateRetainStartIndex,
+  isCompactionEvent,
 } from './compaction_utils.js';
 import {BaseSummarizer} from './summarizers/base_summarizer.js';
 
@@ -59,7 +59,7 @@ export class TokenBasedContextCompactor implements BaseContextCompactor {
       events,
       invocationContext.isolationScope,
     );
-    const rawEvents = activeEvents.filter((e) => !isCompactedEvent(e));
+    const rawEvents = activeEvents.filter((e) => !isCompactionEvent(e));
 
     if (rawEvents.length <= this.eventRetentionSize) {
       return false;
@@ -93,7 +93,7 @@ export class TokenBasedContextCompactor implements BaseContextCompactor {
     const rawEvents: Event[] = [];
     const rawEventIndices: number[] = [];
     for (let i = 0; i < activeEvents.length; i++) {
-      if (!isCompactedEvent(activeEvents[i])) {
+      if (!isCompactionEvent(activeEvents[i])) {
         rawEvents.push(activeEvents[i]);
         rawEventIndices.push(i);
       }
@@ -154,7 +154,7 @@ function latestPromptTokenCount(
   invocationContext: InvocationContext,
 ): number | undefined {
   for (let i = activeEvents.length - 1; i >= 0; i--) {
-    if (isCompactedEvent(activeEvents[i])) {
+    if (isCompactionEvent(activeEvents[i])) {
       // Usage on a compaction summary measures the summarizer prompt, and any
       // earlier counts describe a prompt the summary already replaced.
       break;

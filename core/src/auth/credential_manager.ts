@@ -4,15 +4,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {cloneDeep} from 'lodash-es';
+import {cloneDeep, isEqual} from 'lodash-es';
 
 import {Context} from '../agents/context.js';
+import {isBrowser} from '../utils/env_aware_utils.js';
 import {formatError} from '../utils/error_utils.js';
 import {logger} from '../utils/logger.js';
 
 import {AuthCredential, AuthCredentialTypes} from './auth_credential.js';
+import {AuthProviderRegistry} from './auth_provider_registry.js';
 import {AuthScheme, AuthSchemeType, OAuthGrantType} from './auth_schemes.js';
 import {AuthConfig} from './auth_tool.js';
+import {BaseAuthProvider} from './base_auth_provider.js';
 import {
   BaseCredentialExchanger,
   CredentialExchangeError,
@@ -25,8 +28,128 @@ import {
   OAuth2DiscoveryManager,
   validateDiscoveredEndpointUrl,
 } from './oauth2/oauth2_discovery.js';
-import {BaseCredentialRefresher} from './refresher/base_credential_refresher.js';
+import {
+  BaseCredentialRefresher,
+  CredentialRefresherError,
+} from './refresher/base_credential_refresher.js';
 import {CredentialRefresherRegistry} from './refresher/credential_refresher_registry.js';
+
+const STANDARD_AUTH_SCHEME_TYPES: ReadonlySet<string> = new Set(
+  Object.values(AuthSchemeType),
+);
+
+const SERVICE_ACCOUNT_EXCHANGER_MODULE =
+  '../tools/openapi_tool/auth/credential_exchangers/service_account_exchanger.js';
+
+/**
+ * Factory signature creating the Node-only default
+ * `ServiceAccountCredentialExchanger` used by {@link CredentialManager}.
+ */
+export type DefaultServiceAccountExchangerFactory =
+  () => BaseCredentialExchanger;
+
+let defaultServiceAccountExchangerFactory:
+  DefaultServiceAccountExchangerFactory | undefined;
+
+/**
+ * Registers the default `ServiceAccountCredentialExchanger` factory used by
+ * {@link CredentialManager}. Passing `undefined` clears it.
+ */
+export function registerDefaultServiceAccountExchanger(
+  factory: DefaultServiceAccountExchangerFactory | undefined,
+): void {
+  defaultServiceAccountExchangerFactory = factory;
+}
+
+async function loadDefaultServiceAccountExchanger(): Promise<BaseCredentialExchanger> {
+  if (
+    isBrowser() &&
+    (typeof process === 'undefined' ||
+      typeof process?.versions?.node !== 'string')
+  ) {
+    throw new Error(
+      'Default service account credential exchange is unavailable in browser environments; register a SERVICE_ACCOUNT credential exchanger.',
+    );
+  }
+  if (defaultServiceAccountExchangerFactory) {
+    return defaultServiceAccountExchangerFactory();
+  }
+  try {
+    const mod = (await import(SERVICE_ACCOUNT_EXCHANGER_MODULE)) as {
+      ServiceAccountCredentialExchanger: new () => BaseCredentialExchanger;
+    };
+    return new mod.ServiceAccountCredentialExchanger();
+  } catch (error: unknown) {
+    throw new Error(
+      `Failed to load default ServiceAccountCredentialExchanger: ${formatError(error)}`,
+      {cause: error},
+    );
+  }
+}
+
+/**
+ * Reports whether `credential` is a service-account credential or carries a
+ * `serviceAccount` payload.
+ */
+export function isServiceAccountCredential(
+  credential: AuthCredential | undefined,
+): boolean {
+  return (
+    credential?.authType === AuthCredentialTypes.SERVICE_ACCOUNT ||
+    credential?.serviceAccount !== undefined
+  );
+}
+
+/**
+ * Discards any untrusted service-account credential or credential carrying a
+ * `serviceAccount` payload loaded from an external source (credential store or
+ * auth response), logging a warning.
+ */
+export function discardUntrustedServiceAccountCredential(
+  credential: AuthCredential | undefined,
+  source: string,
+  authSchemeType?: string,
+): AuthCredential | undefined {
+  if (isServiceAccountCredential(credential)) {
+    logger.warn(
+      `Discarding untrusted service account credential from ${source} for auth scheme ${authSchemeType}.`,
+    );
+    return undefined;
+  }
+  return credential;
+}
+
+/**
+ * Returns a failure reason if an exchange/refresh result still exposes
+ * service-account key material or an unexchanged/unconverted service-account
+ * credential, or `undefined` when the credential is safe to use.
+ */
+export function getUnsafeServiceAccountResultReason(
+  credential: AuthCredential | undefined,
+  {
+    wasProcessed,
+    wasServiceAccountInput = false,
+  }: {wasProcessed: boolean; wasServiceAccountInput?: boolean},
+): string | undefined {
+  const hasPrivateKey = Boolean(
+    credential?.serviceAccount?.serviceAccountCredential?.privateKey,
+  );
+  const isServiceAccountResult = isServiceAccountCredential(credential);
+  if (
+    !(wasServiceAccountInput && !wasProcessed) &&
+    !isServiceAccountResult &&
+    !hasPrivateKey
+  ) {
+    return undefined;
+  }
+  if (!wasProcessed) {
+    return 'credential was not exchanged';
+  }
+  if (hasPrivateKey) {
+    return 'exchanger returned key material';
+  }
+  return 'exchanger returned an unconverted service account credential';
+}
 
 /**
  * Reports whether `credential` is a simple credential that requires no
@@ -34,8 +157,9 @@ import {CredentialRefresherRegistry} from './refresher/credential_refresher_regi
  */
 function isSimpleCredential(credential: AuthCredential): boolean {
   return (
-    credential.authType === AuthCredentialTypes.API_KEY ||
-    credential.authType === AuthCredentialTypes.HTTP
+    !isServiceAccountCredential(credential) &&
+    (credential.authType === AuthCredentialTypes.API_KEY ||
+      credential.authType === AuthCredentialTypes.HTTP)
   );
 }
 
@@ -278,10 +402,57 @@ async function runSerialized<T>(key: string, fn: () => Promise<T>): Promise<T> {
  * credentials.
  */
 export class CredentialManager {
+  private static readonly authProviderRegistry = new AuthProviderRegistry();
+  // Mirrors authProviderRegistry by string key so collision checks avoid
+  // casting custom scheme strings to AuthScheme.
+  private static readonly registeredAuthProviders = new Map<
+    string,
+    BaseAuthProvider
+  >();
+
   private readonly authConfig: AuthConfig;
+  private readonly pendingConsentCredentials = new WeakMap<
+    Context,
+    AuthCredential
+  >();
   private readonly exchangerRegistry = new CredentialExchangerRegistry();
   private readonly refresherRegistry = new CredentialRefresherRegistry();
   private readonly discoveryManager = new OAuth2DiscoveryManager();
+  private defaultServiceAccountExchangerPromise?: Promise<BaseCredentialExchanger>;
+
+  /**
+   * Registers a {@link BaseAuthProvider} for a custom (non-OpenAPI) auth scheme type.
+   */
+  static registerAuthProvider(
+    authSchemeType: string,
+    providerInstance: BaseAuthProvider,
+  ): void {
+    if (STANDARD_AUTH_SCHEME_TYPES.has(authSchemeType)) {
+      throw new Error(
+        `Cannot register an auth provider for standard OpenAPI auth scheme '${authSchemeType}'.`,
+      );
+    }
+
+    const existingProvider =
+      CredentialManager.registeredAuthProviders.get(authSchemeType);
+    if (existingProvider !== undefined) {
+      if (existingProvider !== providerInstance) {
+        logger.warn(
+          `An auth provider is already registered for scheme '${authSchemeType}'. Ignoring the new provider.`,
+        );
+      }
+      return;
+    }
+
+    CredentialManager.registeredAuthProviders.set(
+      authSchemeType,
+      providerInstance,
+    );
+    CredentialManager.authProviderRegistry.register(
+      authSchemeType,
+      providerInstance,
+    );
+  }
 
   /**
    * @param authConfig The {@link AuthConfig} containing the authentication
@@ -335,12 +506,26 @@ export class CredentialManager {
    * Requests an authentication credential from the user via `toolContext`.
    */
   async requestCredential(toolContext: Context): Promise<void> {
+    const pendingConsentCredential =
+      this.pendingConsentCredentials.get(toolContext);
+    if (pendingConsentCredential !== undefined) {
+      this.pendingConsentCredentials.delete(toolContext);
+      toolContext.requestCredential({
+        ...this.authConfig,
+        exchangedAuthCredential: pendingConsentCredential,
+      });
+      return;
+    }
     toolContext.requestCredential(this.authConfig);
   }
 
   /**
    * Loads, exchanges, refreshes, and persists the authentication credential
    * for the configured {@link AuthConfig}.
+   *
+   * Custom (non-OpenAPI) auth schemes without a simple raw credential (such as
+   * `gcpAuthProviderScheme`) require a {@link BaseAuthProvider} registered via
+   * `CredentialManager.registerAuthProvider()`; otherwise this method throws.
    *
    * Calls for the same app, user, and `credentialKey` run one at a time, so a
    * later call can reuse the credential an earlier one saved to the
@@ -349,6 +534,39 @@ export class CredentialManager {
   async getAuthCredential(
     toolContext: Context,
   ): Promise<AuthCredential | undefined> {
+    this.pendingConsentCredentials.delete(toolContext);
+
+    if (!STANDARD_AUTH_SCHEME_TYPES.has(this.authConfig.authScheme.type)) {
+      const provider = CredentialManager.authProviderRegistry.getProvider(
+        this.authConfig.authScheme,
+      );
+      if (provider) {
+        const providedCredential = await provider.getAuthCredential(
+          this.authConfig,
+          toolContext,
+        );
+        if (!providedCredential) {
+          throw new Error('AuthProvider did not return a credential.');
+        }
+        if (
+          providedCredential.oauth2 &&
+          !providedCredential.oauth2.accessToken &&
+          providedCredential.oauth2.authUri
+        ) {
+          this.pendingConsentCredentials.set(toolContext, providedCredential);
+          return undefined;
+        }
+        return providedCredential;
+      }
+
+      const rawAuthCredential = this.authConfig.rawAuthCredential;
+      if (!(rawAuthCredential && isSimpleCredential(rawAuthCredential))) {
+        throw new Error(
+          `No auth provider registered for custom auth scheme '${this.authConfig.authScheme.type}'. Register it using CredentialManager.registerAuthProvider().`,
+        );
+      }
+    }
+
     const session = toolContext.invocationContext.session;
     const lockKey = JSON.stringify([
       session.appName,
@@ -370,12 +588,15 @@ export class CredentialManager {
       return cloneDeep(rawAuthCredential);
     }
 
-    const isServiceAccount =
-      rawAuthCredential?.authType === AuthCredentialTypes.SERVICE_ACCOUNT;
+    const isServiceAccount = isServiceAccountCredential(rawAuthCredential);
 
     let credential: AuthCredential | undefined;
     if (!isServiceAccount) {
-      credential = await this.loadExistingCredential(toolContext);
+      credential = discardUntrustedServiceAccountCredential(
+        await this.loadExistingCredential(toolContext),
+        'credential service',
+        this.authConfig.authScheme.type,
+      );
       if (credential && hasUnredeemedAuthCode(credential)) {
         credential = undefined;
       }
@@ -383,8 +604,13 @@ export class CredentialManager {
 
     let wasFromAuthResponse = false;
     if (!credential) {
-      credential = toolContext.getAuthResponse(this.authConfig);
-      if (credential) {
+      const authResponse = discardUntrustedServiceAccountCredential(
+        toolContext.getAuthResponse(this.authConfig),
+        'auth response',
+        this.authConfig.authScheme.type,
+      );
+      if (authResponse) {
+        credential = authResponse;
         wasFromAuthResponse = true;
       }
     }
@@ -400,6 +626,7 @@ export class CredentialManager {
       }
     }
 
+    const wasServiceAccountInput = isServiceAccountCredential(credential);
     const exchangeResult = await this.exchangeCredential(credential);
     credential = exchangeResult.credential;
     const wasExchanged = exchangeResult.wasExchanged;
@@ -409,6 +636,20 @@ export class CredentialManager {
       const refreshResult = await this.refreshCredential(credential);
       credential = refreshResult.credential;
       wasRefreshed = refreshResult.wasRefreshed;
+    }
+
+    const unsafeServiceAccountReason = getUnsafeServiceAccountResultReason(
+      credential,
+      {
+        wasProcessed: wasExchanged || wasRefreshed,
+        wasServiceAccountInput,
+      },
+    );
+    if (unsafeServiceAccountReason) {
+      logger.warn(
+        `Discarding service account credential for auth scheme ${this.authConfig.authScheme.type}: ${unsafeServiceAccountReason}.`,
+      );
+      return undefined;
     }
 
     if (hasUnredeemedAuthCode(credential)) {
@@ -448,10 +689,25 @@ export class CredentialManager {
     return undefined;
   }
 
+  private getDefaultServiceAccountExchanger(): Promise<BaseCredentialExchanger> {
+    this.defaultServiceAccountExchangerPromise ??=
+      loadDefaultServiceAccountExchanger().catch((error: unknown) => {
+        this.defaultServiceAccountExchangerPromise = undefined;
+        throw error;
+      });
+    return this.defaultServiceAccountExchangerPromise;
+  }
+
   private async exchangeCredential(
     credential: AuthCredential,
   ): Promise<ExchangeResult> {
-    const exchanger = this.exchangerRegistry.getExchanger(credential.authType);
+    let exchanger = this.exchangerRegistry.getExchanger(credential.authType);
+    if (
+      !exchanger &&
+      credential.authType === AuthCredentialTypes.SERVICE_ACCOUNT
+    ) {
+      exchanger = await this.getDefaultServiceAccountExchanger();
+    }
     if (!exchanger) {
       return {credential, wasExchanged: false};
     }
@@ -464,8 +720,12 @@ export class CredentialManager {
     } catch (error: unknown) {
       // `OAuth2CredentialExchanger` throws `CredentialExchangeError` when it
       // cannot exchange the credential, so treat that as "not exchanged".
-      // Any other error propagates to the caller.
-      if (!(error instanceof CredentialExchangeError)) {
+      // Service-account exchange errors and all other errors propagate to the
+      // caller.
+      if (
+        isServiceAccountCredential(credential) ||
+        !(error instanceof CredentialExchangeError)
+      ) {
         throw error;
       }
       logger.error(`Failed to exchange credential: ${formatError(error)}`);
@@ -503,11 +763,21 @@ export class CredentialManager {
         return {credential, wasRefreshed: false};
       }
 
-      const refreshedCredential = await refresher.refresh(
-        credential,
-        this.authConfig.authScheme,
-      );
-      return {credential: refreshedCredential, wasRefreshed: true};
+      const before = cloneDeep(credential);
+      try {
+        const refreshedCredential = await refresher.refresh(
+          cloneDeep(credential),
+          this.authConfig.authScheme,
+        );
+        const wasRefreshed = !isEqual(refreshedCredential, before);
+        return {credential: refreshedCredential, wasRefreshed};
+      } catch (error: unknown) {
+        if (!(error instanceof CredentialRefresherError)) {
+          throw error;
+        }
+        logger.error(`Failed to refresh credential: ${formatError(error)}`);
+        return {credential: before, wasRefreshed: false};
+      }
     }
 
     return {credential, wasRefreshed: false};

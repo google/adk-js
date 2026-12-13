@@ -1133,6 +1133,13 @@ export interface AnalyzeContributionArgs {
   settings?: BigQueryToolConfig | BigQueryToolConfigOptions;
 
   /**
+   * Tool configuration specifying write mode and query settings.
+   *
+   * @deprecated Use {@link settings} instead.
+   */
+  config?: BigQueryToolConfig | BigQueryToolConfigOptions;
+
+  /**
    * Tool execution context used for cancellation and BigQuery session scoping.
    */
   toolContext?: Context;
@@ -1143,11 +1150,12 @@ export interface AnalyzeContributionArgs {
  * `CONTRIBUTION_ANALYSIS` model and querying `ML.GET_INSIGHTS` in the same
  * BigQuery session.
  *
- * Requires `settings.writeMode` to be {@link WriteMode.PROTECTED} or
- * {@link WriteMode.ALLOWED}. When {@link WriteMode.ALLOWED} is configured, the
- * queries run with a copied {@link BigQueryToolConfig} using
- * {@link WriteMode.PROTECTED} so temporary model creation and insight retrieval
- * share one BigQuery session without mutating the caller's configuration.
+ * Requires `settings.writeMode` (or deprecated `config.writeMode`) to be
+ * {@link WriteMode.PROTECTED} or {@link WriteMode.ALLOWED}. When
+ * {@link WriteMode.ALLOWED} is configured, the queries run with a copied
+ * {@link BigQueryToolConfig} using {@link WriteMode.PROTECTED} so temporary
+ * model creation and insight retrieval share one BigQuery session without
+ * mutating the caller's configuration.
  */
 export async function analyzeContribution(
   args: AnalyzeContributionArgs,
@@ -1157,9 +1165,7 @@ export async function analyzeContribution(
   const signal = effectiveToolContext?.abortSignal;
   try {
     throwIfAborted(signal);
-    const validatedSettings = resolveValidatedBigQueryConfig({
-      settings: args.settings,
-    });
+    const validatedSettings = resolveValidatedBigQueryConfig(args);
     const effectiveProjectId = resolveValidatedProjectId(
       args.project_id,
       process.env['GOOGLE_CLOUD_PROJECT'],

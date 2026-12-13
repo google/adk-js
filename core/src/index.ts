@@ -40,6 +40,22 @@ export {FileArtifactService} from './artifacts/file_artifact_service.js';
 export {GcsArtifactService} from './artifacts/gcs_artifact_service.js';
 export {getArtifactServiceFromUri} from './artifacts/registry.js';
 export {
+  bearerTokenAuthenticator,
+  extractBearerToken,
+  googleIapAuthenticator,
+  googleIdTokenAuthenticator,
+  isUserAuthorizedForTarget,
+  timingSafeEqualStrings,
+} from './auth/server_auth.js';
+export type {
+  AdkRequestAuthenticator,
+  AuthenticatedCaller,
+  AuthRequestLike,
+  BearerTokenAuthenticatorOptions,
+  GoogleIapAuthenticatorOptions,
+  GoogleIdTokenAuthenticatorOptions,
+} from './auth/server_auth.js';
+export {
   AgentEngineSandboxCodeExecutor,
   type AgentEngineSandboxCodeExecutorOptions,
 } from './code_executors/agent_engine_sandbox_code_executor.js';
@@ -71,10 +87,7 @@ export {
 export {DatabaseSessionService} from './sessions/database_session_service.js';
 export type {DatabaseSessionServiceOptions} from './sessions/database_session_service.js';
 export {getSessionServiceFromUri} from './sessions/registry.js';
-export {
-  isVertexAiSessionService,
-  VertexAiSessionService,
-} from './sessions/vertex_ai_session_service.js';
+export {VertexAiSessionService} from './sessions/vertex_ai_session_service.js';
 export type {
   VertexAiCreateSessionRequest,
   VertexAiSessionServiceOptions,
@@ -224,6 +237,7 @@ export {
 export {RunSkillScriptTool} from './tools/skill/run_skill_script_tool.js';
 export {SkillToolset} from './tools/skill/skill_toolset.js';
 export type {JsonObject} from './utils/json_utils.js';
+export {validatePathSegment} from './utils/resource_name_validation.js';
 
 export * from './integrations/agent_registry/agent_registry.js';
 export {runWithAgentEngineContext} from './telemetry/export/agent_engine.js';
@@ -296,7 +310,4 @@ export {
   setupAdkLogger,
 } from './cli/utils/logs.js';
 export type {LogToTmpFolderOptions} from './cli/utils/logs.js';
-export {isStrictlyInside} from './cli/utils/path_validation.js';
 export * from './tools/mcp/index.js';
-export {assertSafeOutboundUrl} from './utils/resource_name_validation.js';
-export type {AssertSafeOutboundUrlOptions} from './utils/resource_name_validation.js';

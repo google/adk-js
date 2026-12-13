@@ -10,12 +10,12 @@ import {
   AuthSchemeType,
   createCacheMetadata,
   createEvent,
+  createEventActions,
   createSession,
-  InMemorySessionService,
   InputValidationError,
   isCompactedEvent,
-  isVertexAiSessionService,
   State,
+  type VertexAiCreateSessionRequest,
   VertexAiSessionService,
 } from '@google/adk';
 import {ApiError} from '@google/genai';
@@ -28,6 +28,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest';
+import {createCompactedEvent} from '../../src/events/compacted_event.js';
 import {
   isFastForwardable,
   reconstructNodeStates,
@@ -58,34 +59,6 @@ import {
   quoteFilterLiteral,
 } from '@google/adk/sessions/vertex_ai_session_service.js';
 import {logger} from '@google/adk/utils/logger.js';
-
-describe('isVertexAiSessionService', () => {
-  it('returns true for VertexAiSessionService instances and symbol-branded copies', () => {
-    const vertexService = new VertexAiSessionService({
-      projectId: 'test-project',
-      location: 'us-central1',
-    });
-    const crossCopy = {
-      [Symbol.for('google.adk.vertexAiSessionService')]: true,
-    };
-
-    expect(isVertexAiSessionService(vertexService)).toBe(true);
-    expect(isVertexAiSessionService(crossCopy)).toBe(true);
-  });
-
-  it('returns false for other session services, non-matching symbols, and non-objects', () => {
-    expect(isVertexAiSessionService(new InMemorySessionService())).toBe(false);
-    expect(
-      isVertexAiSessionService({
-        [Symbol.for('google.adk.vertexAiSessionService')]: false,
-      }),
-    ).toBe(false);
-    expect(isVertexAiSessionService({})).toBe(false);
-    expect(isVertexAiSessionService(null)).toBe(false);
-    expect(isVertexAiSessionService(undefined)).toBe(false);
-    expect(isVertexAiSessionService('vertexai')).toBe(false);
-  });
-});
 
 describe('isVertexAiConnectionString', () => {
   it('returns true for vertexai://', () => {
@@ -484,6 +457,82 @@ describe('VertexAiSessionService', () => {
       expect(mockClient.createInternal).not.toHaveBeenCalled();
     });
 
+    it('allows undefined ttl and expireTime without throwing and omits both from config', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        ttl: undefined,
+        expireTime: undefined,
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.createInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {},
+      });
+      expect('ttl' in sent.config).toBe(false);
+      expect('expireTime' in sent.config).toBe(false);
+    });
+
+    it('forwards displayName and labels to the create config when provided', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        displayName: 'Support Session',
+        labels: {env: 'dev', team: 'core'},
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledWith({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {
+          displayName: 'Support Session',
+          labels: {env: 'dev', team: 'core'},
+        },
+      });
+    });
+
+    it('omits displayName and labels from the create config when undefined', async () => {
+      await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        displayName: undefined,
+        labels: undefined,
+      });
+
+      expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.createInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {},
+      });
+      expect('displayName' in sent.config).toBe(false);
+      expect('labels' in sent.config).toBe(false);
+    });
+
+    it('omits displayName and labels from the create config when null at runtime', async () => {
+      const request: VertexAiCreateSessionRequest = {
+        appName: '12345',
+        userId: 'testUser',
+      };
+      Object.assign(request, {displayName: null, labels: null});
+
+      await service.createSession(request);
+
+      expect(mockClient.createInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.createInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        userId: 'testUser',
+        config: {},
+      });
+      expect('displayName' in sent.config).toBe(false);
+      expect('labels' in sent.config).toBe(false);
+    });
+
     it.each([
       ['only temp: keys', {[`${State.TEMP_PREFIX}scratch`]: 'ephemeral'}],
       ['only __adk_internal_* keys', {__adk_internal_checkpoint: 'hidden'}],
@@ -681,6 +730,34 @@ describe('VertexAiSessionService', () => {
 
       expect(session?.events[0].groundingMetadata).toEqual(groundingMetadata);
     });
+
+    it.each(['null', 123, true, [], null])(
+      'decodes non-object fallback content and groundingMetadata (%j) to undefined when rawEvent is absent',
+      async (invalidValue) => {
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            {
+              name: 'projects/p/locations/l/sessions/s/events/e1',
+              invocationId: 'inv-1',
+              author: 'agent',
+              content: invalidValue,
+              timestamp: '2026-04-09T13:00:00Z',
+              eventMetadata: {groundingMetadata: invalidValue},
+            },
+          ],
+        });
+
+        const session = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'my-session-id',
+        });
+
+        expect(session?.events).toHaveLength(1);
+        expect(session?.events[0].content).toBeUndefined();
+        expect(session?.events[0].groundingMetadata).toBeUndefined();
+      },
+    );
 
     it('slices events based on numRecentEvents', async () => {
       mockClient.events.listInternal.mockResolvedValue({
@@ -1158,6 +1235,50 @@ describe('VertexAiSessionService', () => {
           config: {},
         }),
       );
+    });
+
+    it('returns sessions across multiple users with each session id and userId preserved when userId is omitted', async () => {
+      mockClient.listInternal.mockResolvedValue({
+        sessions: [
+          {
+            name: 'projects/p/locations/l/sessions/s1',
+            userId: 'user1',
+            sessionState: {topic: 'billing'},
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s2',
+            userId: 'user2',
+            sessionState: {topic: 'shipping'},
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s3',
+            userId: 'user1',
+            sessionState: {topic: 'returns'},
+          },
+        ],
+      });
+
+      const response = await service.listSessions({appName: '12345'});
+
+      expect(mockClient.listInternal).toHaveBeenCalledTimes(1);
+      const sent = mockClient.listInternal.mock.calls[0]?.[0];
+      expect(sent).toStrictEqual({
+        name: 'reasoningEngines/12345',
+        config: {},
+      });
+      expect('filter' in sent.config).toBe(false);
+      expect(response.sessions).toHaveLength(3);
+      expect(
+        response.sessions.map((s) => ({
+          id: s.id,
+          userId: s.userId,
+          state: s.state,
+        })),
+      ).toEqual([
+        {id: 's1', userId: 'user1', state: {topic: 'billing'}},
+        {id: 's2', userId: 'user2', state: {topic: 'shipping'}},
+        {id: 's3', userId: 'user1', state: {topic: 'returns'}},
+      ]);
     });
 
     it('falls back to defaults in listSessions when state or updateTime is missing', async () => {
@@ -3129,6 +3250,443 @@ describe('VertexAiSessionService', () => {
     );
   });
 
+  describe('actions.compaction persistence', () => {
+    interface SentAppendParams {
+      author?: string;
+      invocationId?: string;
+      timestamp?: string;
+      config?: {
+        actions?: unknown;
+        eventMetadata?: unknown;
+        rawEvent?: unknown;
+      };
+    }
+
+    const compactionSession = () =>
+      createSession({
+        id: 'compaction-session',
+        appName: '12345',
+        userId: 'testUser',
+        events: [],
+        lastUpdateTime: Date.now(),
+      });
+
+    const toStoredApiEvent = ({
+      sent,
+      eventId,
+      includeRawEvent = false,
+    }: {
+      sent: SentAppendParams | undefined;
+      eventId: string;
+      includeRawEvent?: boolean;
+    }): unknown =>
+      JSON.parse(
+        JSON.stringify({
+          name: `projects/p/locations/l/reasoningEngines/12345/sessions/compaction-session/events/${eventId}`,
+          author: sent?.author,
+          invocationId: sent?.invocationId,
+          timestamp: sent?.timestamp,
+          actions: sent?.config?.actions,
+          eventMetadata: sent?.config?.eventMetadata,
+          ...(includeRawEvent ? {rawEvent: sent?.config?.rawEvent} : {}),
+        }),
+      );
+
+    it('strips compaction from API actions and preserves EventCompaction across 400 fallback without rawEvent', async () => {
+      const loggerSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      try {
+        mockClient.events.append
+          .mockRejectedValueOnce(
+            new ApiError({message: 'Unknown name rawEvent', status: 400}),
+          )
+          .mockResolvedValueOnce({});
+
+        const slidingSummary = createCompactedEvent({
+          id: 'evt-sliding-summary',
+          author: 'user',
+          invocationId: 'inv-compact',
+          timestamp: 2500,
+          startTime: 1000,
+          endTime: 2000,
+          compactedContent: 'Sliding window summary',
+          actions: createEventActions({
+            compaction: {
+              startTimestamp: 1000,
+              endTimestamp: 2000,
+              compactedContent: {
+                role: 'model',
+                parts: [{text: 'Sliding window summary'}],
+              },
+            },
+          }),
+        });
+
+        await service.appendEvent({
+          session: compactionSession(),
+          event: slidingSummary,
+        });
+
+        expect(mockClient.events.append).toHaveBeenCalledTimes(2);
+        const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+        expect(sent?.config.rawEvent).toBeUndefined();
+        expect('compaction' in (sent?.config.actions ?? {})).toBe(false);
+        expect(sent?.config.eventMetadata.customMetadata).toEqual({
+          _compaction: {
+            startTimestamp: 1,
+            endTimestamp: 2,
+            compactedContent: {
+              role: 'model',
+              parts: [{text: 'Sliding window summary'}],
+            },
+          },
+        });
+
+        mockClient.events.listInternal.mockResolvedValue({
+          sessionEvents: [
+            toStoredApiEvent({sent, eventId: 'server-compact-1'}),
+          ],
+        });
+
+        const retrieved = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: 'compaction-session',
+        });
+
+        const restored = retrieved?.events[0];
+        expect(retrieved?.events).toHaveLength(1);
+        expect(restored?.actions.compaction).toEqual({
+          startTimestamp: 1000,
+          endTimestamp: 2000,
+          compactedContent: {
+            role: 'model',
+            parts: [{text: 'Sliding window summary'}],
+          },
+        });
+        expect(restored && isCompactedEvent(restored)).toBe(false);
+        expect(restored?.customMetadata).toBeUndefined();
+      } finally {
+        loggerSpy.mockRestore();
+      }
+    });
+
+    it('persists actions.compaction-only events with millisecond bounds across rawEvent and structured fallback', async () => {
+      const actionOnly = createEvent({
+        id: 'evt-action-only',
+        author: 'user',
+        invocationId: 'inv-action-only',
+        timestamp: 1700000000290,
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 1001,
+            endTimestamp: 1700000000290,
+            compactedContent: {
+              role: 'model',
+              parts: [{text: 'Action-only summary'}],
+            },
+          },
+        }),
+      });
+
+      await service.appendEvent({
+        session: compactionSession(),
+        event: actionOnly,
+      });
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect('compaction' in (sent?.config.actions ?? {})).toBe(false);
+      const expectedWireCompaction = {
+        startTimestamp: 1.001,
+        endTimestamp: 1700000000.29,
+        compactedContent: {
+          role: 'model',
+          parts: [{text: 'Action-only summary'}],
+        },
+      };
+      expect(sent?.config.rawEvent?.actions?.compaction).toEqual(
+        expectedWireCompaction,
+      );
+      expect(sent?.config.eventMetadata.customMetadata).toEqual({
+        _compaction: expectedWireCompaction,
+      });
+      expect(actionOnly.actions.compaction?.startTimestamp).toBe(1001);
+      expect(actionOnly.actions.compaction?.endTimestamp).toBe(1700000000290);
+
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          toStoredApiEvent({sent, eventId: 'e-raw', includeRawEvent: true}),
+          toStoredApiEvent({sent, eventId: 'e-structured'}),
+        ],
+      });
+
+      const retrieved = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'compaction-session',
+      });
+
+      const events = retrieved?.events ?? [];
+      expect(events).toHaveLength(2);
+      expect(events[0]?.actions.compaction).toEqual(
+        actionOnly.actions.compaction,
+      );
+      expect(events[1]?.actions.compaction).toEqual(
+        actionOnly.actions.compaction,
+      );
+      expect(isCompactedEvent(events[1])).toBe(false);
+    });
+
+    it('restores legacy startTime/endTime _compaction payloads as CompactedEvent without actions.compaction', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-legacy-str',
+            invocationId: 'inv-legacy-str',
+            author: 'user',
+            timestamp: '2026-04-09T13:01:00Z',
+            eventMetadata: {
+              customMetadata: {
+                _compaction: {
+                  startTime: 300,
+                  endTime: 400,
+                  compactedContent: 'Legacy string summary',
+                },
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-legacy-content',
+            invocationId: 'inv-legacy-content',
+            author: 'user',
+            timestamp: '2026-04-09T13:02:00Z',
+            eventMetadata: {
+              customMetadata: {
+                _compaction: {
+                  startTime: 500,
+                  endTime: 600,
+                  compactedContent: {
+                    role: 'user',
+                    parts: [
+                      {thought: true, text: 'hidden'},
+                      {text: 'Legacy content summary'},
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-legacy-invalid',
+            invocationId: 'inv-legacy-invalid',
+            author: 'user',
+            timestamp: '2026-04-09T13:03:00Z',
+            eventMetadata: {
+              customMetadata: {
+                _compaction: {
+                  startTime: 700,
+                  endTime: 800,
+                  compactedContent: {unexpected: true},
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      const retrieved = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'compaction-session',
+      });
+
+      expect(retrieved?.events).toHaveLength(3);
+      const stringEvent = retrieved?.events[0];
+      if (!stringEvent || !isCompactedEvent(stringEvent)) {
+        expect.unreachable('Expected stringEvent to be a CompactedEvent');
+      }
+      expect(stringEvent.actions.compaction).toBeUndefined();
+      expect(stringEvent.startTime).toBe(300);
+      expect(stringEvent.endTime).toBe(400);
+      expect(stringEvent.compactedContent).toBe('Legacy string summary');
+
+      const contentEvent = retrieved?.events[1];
+      if (!contentEvent || !isCompactedEvent(contentEvent)) {
+        expect.unreachable('Expected contentEvent to be a CompactedEvent');
+      }
+      expect(contentEvent.actions.compaction).toBeUndefined();
+      expect(contentEvent.startTime).toBe(500);
+      expect(contentEvent.endTime).toBe(600);
+      expect(contentEvent.compactedContent).toBe('Legacy content summary');
+
+      const invalidEvent = retrieved?.events[2];
+      if (!invalidEvent) {
+        expect.unreachable('Expected invalidEvent to be restored');
+      }
+      expect(invalidEvent.actions.compaction).toBeUndefined();
+      expect(isCompactedEvent(invalidEvent)).toBe(false);
+    });
+
+    it('normalizes second-scale rawEvent and snake_case _compaction payloads into milliseconds and drops non-finite bounds', async () => {
+      mockClient.events.listInternal.mockResolvedValue({
+        sessionEvents: [
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-raw-seconds',
+            invocationId: 'inv-raw-seconds',
+            author: 'user',
+            timestamp: '2023-11-14T22:13:20.123456Z',
+            rawEvent: {
+              id: 'e-raw-seconds',
+              invocationId: 'inv-raw-seconds',
+              author: 'user',
+              actions: {
+                compaction: {
+                  startTimestamp: 1700000000.123456,
+                  endTimestamp: 1700000100.1237,
+                  compactedContent: {
+                    role: 'model',
+                    parts: [{text: 'Raw seconds summary'}],
+                  },
+                },
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-snake-seconds',
+            invocationId: 'inv-snake-seconds',
+            author: 'user',
+            timestamp: '2023-11-14T22:13:20.123700Z',
+            eventMetadata: {
+              customMetadata: {
+                _compaction: {
+                  start_timestamp: 1700000000.123456,
+                  end_timestamp: 1700000100.1237,
+                  compacted_content: {
+                    role: 'model',
+                    parts: [
+                      {text: 'Snake seconds summary'},
+                      {
+                        function_call: {
+                          id: 'fc-snake-1',
+                          name: 'lookupItem',
+                          args: {keep_key: 1},
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-raw-nonfinite',
+            invocationId: 'inv-raw-nonfinite',
+            author: 'user',
+            timestamp: '2023-11-14T22:13:21Z',
+            rawEvent: {
+              id: 'e-raw-nonfinite',
+              invocationId: 'inv-raw-nonfinite',
+              author: 'user',
+              actions: {
+                compaction: {
+                  startTimestamp: 1e308,
+                  endTimestamp: 1700000100,
+                  compactedContent: {
+                    role: 'model',
+                    parts: [{text: 'Overflowing seconds'}],
+                  },
+                },
+              },
+            },
+          },
+          {
+            name: 'projects/p/locations/l/sessions/s/events/e-structured-nonfinite',
+            invocationId: 'inv-structured-nonfinite',
+            author: 'user',
+            timestamp: '2023-11-14T22:13:22Z',
+            eventMetadata: {
+              customMetadata: {
+                _compaction: {
+                  startTimestamp: 1700000000,
+                  endTimestamp: Number.POSITIVE_INFINITY,
+                  compactedContent: {
+                    role: 'model',
+                    parts: [{text: 'Invalid non-finite'}],
+                  },
+                },
+              },
+            },
+          },
+        ],
+      });
+
+      const retrieved = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: 'compaction-session',
+      });
+
+      const events = retrieved?.events ?? [];
+      const expectedStartMs = new Date('2023-11-14T22:13:20.123456Z').getTime();
+      expect(events).toHaveLength(4);
+      expect(events[0]?.timestamp).toBe(expectedStartMs);
+      expect(events[0]?.actions.compaction).toEqual({
+        startTimestamp: expectedStartMs,
+        endTimestamp: 1700000100123,
+        compactedContent: {
+          role: 'model',
+          parts: [{text: 'Raw seconds summary'}],
+        },
+      });
+      expect(events[1]?.actions.compaction).toEqual({
+        startTimestamp: expectedStartMs,
+        endTimestamp: 1700000100123,
+        compactedContent: {
+          role: 'model',
+          parts: [
+            {text: 'Snake seconds summary'},
+            {
+              functionCall: {
+                id: 'fc-snake-1',
+                name: 'lookupItem',
+                args: {keep_key: 1},
+              },
+            },
+          ],
+        },
+      });
+      expect(events[1]?.customMetadata).toBeUndefined();
+      expect(events[2]?.actions.compaction).toBeUndefined();
+      expect(events[3]?.actions.compaction).toBeUndefined();
+      expect(events[3]?.customMetadata).toBeUndefined();
+      expect(events[3] && isCompactedEvent(events[3])).toBe(false);
+    });
+
+    it('drops non-finite actions.compaction bounds on appendEvent without writing _compaction', async () => {
+      const nonFiniteCompaction = createEvent({
+        id: 'evt-nonfinite-append',
+        author: 'user',
+        invocationId: 'inv-nonfinite-append',
+        timestamp: 2500,
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: Number.POSITIVE_INFINITY,
+            endTimestamp: 2000,
+            compactedContent: {role: 'model', parts: [{text: 'Summary'}]},
+          },
+        }),
+      });
+
+      await service.appendEvent({
+        session: compactionSession(),
+        event: nonFiniteCompaction,
+      });
+
+      const sent = mockClient.events.append.mock.calls.at(-1)?.[0];
+      expect(sent?.config.eventMetadata.customMetadata).toBeUndefined();
+      expect(sent?.config.rawEvent?.actions?.compaction).toBeUndefined();
+    });
+  });
+
   describe('legacy read path', () => {
     it('restores transferToAgent from a legacy transferToAgent key', async () => {
       // Sessions written by earlier adk-js versions stored ADK's own
@@ -3390,7 +3948,16 @@ describe('VertexAiSessionService', () => {
       expect(mockClient.createInternal).not.toHaveBeenCalled();
     });
 
-    it.each(['../other', 'foo?bar', 'foo#bar', 'foo:bar', '..', '.', ''])(
+    it.each([
+      '../other',
+      'foo?bar',
+      'foo#bar',
+      'foo:bar',
+      '..',
+      '.',
+      '',
+      's'.repeat(257),
+    ])(
       'rejects invalid sessionId %j in getSession, deleteSession, and appendEvent without API calls or state mutation',
       async (badSessionId) => {
         const loggerSpy = vi
@@ -3548,7 +4115,16 @@ describe('VertexAiSessionService', () => {
       ).rejects.toThrow(InputValidationError);
     });
 
-    it.each(['../other', 'foo?bar', 'foo#bar', 'foo:bar', '..', '.', ''])(
+    it.each([
+      '../other',
+      'foo?bar',
+      'foo#bar',
+      'foo:bar',
+      '..',
+      '.',
+      '',
+      's'.repeat(257),
+    ])(
       'rejects invalid caller-supplied sessionId %j in createSession without calling createInternal',
       async (badSessionId) => {
         await expect(
@@ -3562,6 +4138,58 @@ describe('VertexAiSessionService', () => {
       },
     );
 
+    it('accepts 256-character sessionId across createSession, getSession, deleteSession, and appendEvent', async () => {
+      const longSessionId = 's'.repeat(256);
+      mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+        done: true,
+        response: {
+          name: `projects/p/locations/l/sessions/${longSessionId}`,
+          sessionState: {},
+        },
+      });
+      const created = await service.createSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(created.id).toBe(longSessionId);
+
+      const fetched = await service.getSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(fetched?.id).toBe(longSessionId);
+
+      await service.deleteSession({
+        appName: '12345',
+        userId: 'testUser',
+        sessionId: longSessionId,
+      });
+      expect(mockClient.delete).toHaveBeenCalledWith({
+        name: `reasoningEngines/12345/sessions/${longSessionId}`,
+      });
+
+      const session = createSession({
+        id: longSessionId,
+        appName: '12345',
+        userId: 'testUser',
+        state: {},
+      });
+      await service.appendEvent({
+        session,
+        event: createEvent({
+          invocationId: 'inv-long-session',
+          author: 'user',
+        }),
+      });
+      expect(mockClient.events.append).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: `reasoningEngines/12345/sessions/${longSessionId}`,
+        }),
+      );
+    });
+
     it('rejects createSession LRO error, missing response name, and invalid response session id', async () => {
       mockClient.createInternal.mockResolvedValueOnce({
         name: 'operations/err-op',
@@ -3571,6 +4199,15 @@ describe('VertexAiSessionService', () => {
       await expect(
         service.createSession({appName: '12345', userId: 'testUser'}),
       ).rejects.toThrow('session quota exceeded');
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/err-op-json',
+        done: true,
+        error: {code: 7, reason: 'QUOTA_EXCEEDED'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow('{"code":7,"reason":"QUOTA_EXCEEDED"}');
 
       mockClient.createInternal.mockResolvedValueOnce({
         name: 'operations/missing-name',
@@ -3585,6 +4222,17 @@ describe('VertexAiSessionService', () => {
         name: 'operations/bad-response-name',
         done: true,
         response: {name: 'projects/p/locations/l/sessions/bad?x=1'},
+      });
+      await expect(
+        service.createSession({appName: '12345', userId: 'testUser'}),
+      ).rejects.toThrow(InputValidationError);
+
+      mockClient.createInternal.mockResolvedValueOnce({
+        name: 'operations/too-long-response-name',
+        done: true,
+        response: {
+          name: `projects/p/locations/l/sessions/${'s'.repeat(257)}`,
+        },
       });
       await expect(
         service.createSession({appName: '12345', userId: 'testUser'}),
@@ -3708,6 +4356,204 @@ describe('VertexAiSessionService', () => {
       ).toThrow(InputValidationError);
       expect(clientConstructor).not.toHaveBeenCalled();
     });
+
+    it.each(['_session-1', '-session_2', 'sess_3-abc'])(
+      'accepts session ID %j with leading underscores or hyphens across lifecycle operations',
+      async (validSessionId) => {
+        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+          done: true,
+          response: {
+            name: `projects/p/locations/l/sessions/${validSessionId}`,
+            sessionState: {},
+          },
+        });
+        const created = await service.createSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: validSessionId,
+        });
+        expect(created.id).toBe(validSessionId);
+        expect(mockClient.createInternal).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({sessionId: validSessionId}),
+          }),
+        );
+
+        const fetched = await service.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: validSessionId,
+        });
+        expect(fetched?.id).toBe(validSessionId);
+        expect(mockClient.get).toHaveBeenLastCalledWith({
+          name: `reasoningEngines/12345/sessions/${validSessionId}`,
+        });
+
+        await service.deleteSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: validSessionId,
+        });
+        expect(mockClient.delete).toHaveBeenLastCalledWith({
+          name: `reasoningEngines/12345/sessions/${validSessionId}`,
+        });
+
+        const session = createSession({
+          id: validSessionId,
+          appName: '12345',
+          userId: 'testUser',
+          state: {},
+        });
+        await service.appendEvent({
+          session,
+          event: createEvent({
+            invocationId: 'inv-underscore',
+            author: 'user',
+          }),
+        });
+        expect(mockClient.events.append).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            name: `reasoningEngines/12345/sessions/${validSessionId}`,
+          }),
+        );
+      },
+    );
+
+    function createScopedService(): VertexAiSessionService {
+      return new VertexAiSessionService({
+        projectId: 'my-project',
+        location: 'us-central1',
+        sessions: mockClient as unknown as Sessions,
+      });
+    }
+
+    it.each(['_session-1', '-session_2'])(
+      'polls session-scoped createSession operation names for session ID %j',
+      async (validSessionId) => {
+        const scopedService = createScopedService();
+        const operationName = `projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/${validSessionId}/operations/op-1`;
+        mockClient.createInternal.mockResolvedValueOnce({
+          name: operationName,
+          done: false,
+        });
+        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+          done: true,
+          response: {
+            name: `projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/${validSessionId}`,
+            sessionState: {},
+          },
+        });
+
+        vi.useFakeTimers();
+        try {
+          const promise = scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: validSessionId,
+          });
+          await vi.runAllTimersAsync();
+          const created = await promise;
+          expect(created.id).toBe(validSessionId);
+        } finally {
+          vi.useRealTimers();
+        }
+        expect(mockClient.getSessionOperationInternal).toHaveBeenLastCalledWith(
+          {operationName},
+        );
+      },
+    );
+
+    it.each([
+      'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/_sess-1',
+      'projects/my-project/locations/us-central1/sessions/_sess-1',
+      'reasoningEngines/12345/sessions/_sess-1',
+    ])(
+      'extracts the short session ID from full resource name %s in createSession, getSession, and deleteSession',
+      async (fullSessionName) => {
+        const scopedService = createScopedService();
+        mockClient.getSessionOperationInternal.mockResolvedValueOnce({
+          done: true,
+          response: {
+            name: 'projects/my-project/locations/us-central1/reasoningEngines/12345/sessions/_sess-1',
+            sessionState: {},
+          },
+        });
+
+        const created = await scopedService.createSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: fullSessionName,
+        });
+        expect(created.id).toBe('_sess-1');
+        expect(mockClient.createInternal).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            config: expect.objectContaining({sessionId: '_sess-1'}),
+          }),
+        );
+
+        const fetched = await scopedService.getSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: fullSessionName,
+        });
+        expect(fetched?.id).toBe('_sess-1');
+        expect(mockClient.get).toHaveBeenLastCalledWith({
+          name: 'reasoningEngines/12345/sessions/_sess-1',
+        });
+
+        await scopedService.deleteSession({
+          appName: '12345',
+          userId: 'testUser',
+          sessionId: fullSessionName,
+        });
+        expect(mockClient.delete).toHaveBeenLastCalledWith({
+          name: 'reasoningEngines/12345/sessions/_sess-1',
+        });
+      },
+    );
+
+    it.each([
+      'invalid/id',
+      'projects/my-project/locations/us-central1/reasoningEngines/99999/sessions/sess-1',
+      'reasoningEngines/99999/sessions/sess-1',
+      'projects/other-project/locations/us-central1/reasoningEngines/12345/sessions/sess-1',
+      'projects/my-project/locations/europe-west4/reasoningEngines/12345/sessions/sess-1',
+      'projects/my-project/locations/us-central1/endpoints/12345/sessions/sess-1',
+      'projects/../locations/us-central1/sessions/sess-1',
+      'projects/my-project/locations/us-central1/sessions/bad?x=1',
+      'projects/my-project/locations/us-central1/sessions/',
+    ])(
+      'rejects mismatched or malformed session resource name %j before calling API',
+      async (badSessionName) => {
+        const scopedService = createScopedService();
+
+        await expect(
+          scopedService.createSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionName,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          scopedService.getSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionName,
+          }),
+        ).rejects.toThrow(InputValidationError);
+        await expect(
+          scopedService.deleteSession({
+            appName: '12345',
+            userId: 'testUser',
+            sessionId: badSessionName,
+          }),
+        ).rejects.toThrow(InputValidationError);
+
+        expect(mockClient.createInternal).not.toHaveBeenCalled();
+        expect(mockClient.get).not.toHaveBeenCalled();
+        expect(mockClient.delete).not.toHaveBeenCalled();
+      },
+    );
   });
 });
 

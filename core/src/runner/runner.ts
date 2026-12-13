@@ -604,7 +604,11 @@ export class Runner implements AsyncDisposable {
     const {session, userId, sessionId, runConfig, userContent, abortSignal} =
       params;
     if (runConfig.supportCfc && isLlmAgent(this.agent)) {
-      const modelName = this.agent.canonicalModel.model;
+      const configured = this.agent.configuredModel;
+      const modelName =
+        typeof configured === 'string'
+          ? configured
+          : (configured?.model ?? this.agent.canonicalModel.model);
       if (!isGemini2OrAbove(modelName)) {
         throw new Error(
           `CFC is not supported for model: ${modelName} in agent: ${this.agent.name}`,

@@ -18,12 +18,12 @@ import {
   createEvent,
   createEventActions,
   createSession,
-  internalStateKey,
   node,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
 import {z} from 'zod/v3';
 import {REQUEST_INPUT_LLM_REQUEST_PROCESSOR} from '../../../src/agents/processors/request_input_llm_request_processor.js';
+import {internalStateKey} from '../../../src/sessions/internal_state.js';
 
 const AGENT_NAME = 'assistant';
 

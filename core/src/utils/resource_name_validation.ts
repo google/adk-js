@@ -17,6 +17,7 @@ import {InputValidationError} from '../errors/input_validation_error.js';
 import {isBrowser} from './env_aware_utils.js';
 import {
   isHttpUrl,
+  isInternalDomainHostname,
   isIpAddress,
   isLocalhostHostname,
   isNonGlobalAddress,
@@ -27,28 +28,52 @@ import {
 
 const DEFAULT_MAX_URL_SEGMENT_LENGTH = 256;
 const DEFAULT_MAX_GCP_RESOURCE_ID_LENGTH = 128;
+const MAX_GCP_PROJECT_ID_LENGTH = 128;
 const MAX_RESOURCE_NAME_LENGTH = 256;
 const MAX_GCP_RESOURCE_PATH_LENGTH = 2048;
+const MAX_GCS_BUCKET_LABEL_LENGTH = 63;
 /** Maximum allowed hostname length per RFC 1035. */
 export const MAX_HOSTNAME_LENGTH = 255;
 const USER_NAMESPACE_PREFIX = 'user:';
+const RESERVED_METADATA_FILENAME = 'metadata.json';
 
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 const WHITESPACE_RE = /\s/;
 const GCP_PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const GCP_DOMAIN_LABEL_PATTERN = '[A-Za-z0-9]+(?:-+[A-Za-z0-9]+)*';
+/**
+ * Regex source for a legacy GCP domain prefix (`example.com`) composed of two
+ * or more dot-separated, alphanumeric-bounded labels.
+ */
+export const GCP_DOMAIN_PREFIX_PATTERN = `${GCP_DOMAIN_LABEL_PATTERN}(?:\\.${GCP_DOMAIN_LABEL_PATTERN})+`;
+const GCP_DOMAIN_SCOPED_PROJECT_ID_RE = new RegExp(
+  `^${GCP_DOMAIN_PREFIX_PATTERN}:[A-Za-z0-9][A-Za-z0-9._-]*$`,
+);
 const GCP_LOCATION_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const GCP_RESOURCE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const GCP_RESOURCE_ID_ALLOW_DOT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const GCP_COLLECTION_LITERAL_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const GCP_ACTION_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const NUMERIC_ID_RE = /^\d+$/;
+/** Pattern matching valid Vertex AI Agent Engine short session IDs. */
+export const VERTEX_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
 
 /**
  * Pattern matching safe single-segment identifiers for artifact `appName`,
  * `userId`, and `sessionId` keys.
+ *
+ * Allows identifier characters such as `+`, `:`, spaces, Unicode, and
+ * non-traversal leading dots while rejecting `.`, `..`, empty or
+ * whitespace-only values, drive prefixes (`^[A-Za-z]:`), `/`, `\`, and
+ * control characters.
  */
 export const SAFE_ARTIFACT_SEGMENT_RE =
-  /^[a-zA-Z0-9_@-][a-zA-Z0-9_.@-]{0,255}$/;
+  /^(?!\.\.?$)(?!\s*$)(?![A-Za-z]:)[^/\\\p{Cc}]{1,256}$/u;
+
+/**
+ * Pattern matching valid Google Cloud Storage bucket names.
+ */
+export const GCS_BUCKET_NAME_RE = /^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/;
 
 /** Options for {@link assertSafeUrlSegment}. */
 export interface AssertSafeUrlSegmentOptions {
@@ -137,6 +162,11 @@ export interface AssertSafeOutboundUrlOptions {
    * brackets and trailing dots stripped). SSRF checks still apply.
    */
   allowedHosts?: ReadonlySet<string>;
+  /**
+   * Whether to allow non-IP hostnames without DNS resolution when running in
+   * a non-Node browser runtime. Defaults to `false`.
+   */
+  allowUnresolvedInBrowser?: boolean;
 }
 
 /** Returns whether `value` contains any ASCII control character (`0x00-0x1f`, `0x7f`). */
@@ -172,13 +202,13 @@ function findFirstDelimiterIndex(
 }
 
 /**
- * Returns whether the authority section of a trimmed URL string contains a
- * backslash before WHATWG `new URL` can normalize it into a path separator.
+ * Extracts the authority section of a trimmed URL string before WHATWG
+ * `new URL` normalizes extra slashes, backslashes, or empty userinfo markers.
  */
-export function hasAuthorityBackslash(trimmedUrl: string): boolean {
+export function extractUrlAuthority(trimmedUrl: string): string {
   const colonIdx = trimmedUrl.indexOf(':');
   if (colonIdx === -1) {
-    return false;
+    return '';
   }
   let authorityStart = colonIdx + 1;
   while (trimmedUrl[authorityStart] === '/') {
@@ -189,11 +219,17 @@ export function hasAuthorityBackslash(trimmedUrl: string): boolean {
     ['/', '?', '#'],
     authorityStart,
   );
-  const authority =
-    authorityEnd === -1
-      ? trimmedUrl.slice(authorityStart)
-      : trimmedUrl.slice(authorityStart, authorityEnd);
-  return authority.includes('\\');
+  return authorityEnd === -1
+    ? trimmedUrl.slice(authorityStart)
+    : trimmedUrl.slice(authorityStart, authorityEnd);
+}
+
+/**
+ * Returns whether the authority section of a trimmed URL string contains a
+ * backslash before WHATWG `new URL` can normalize it into a path separator.
+ */
+export function hasAuthorityBackslash(trimmedUrl: string): boolean {
+  return extractUrlAuthority(trimmedUrl).includes('\\');
 }
 
 export {stripTrailingDots};
@@ -270,6 +306,36 @@ export function validatePathSegment(value: string, fieldName: string): void {
 }
 
 /**
+ * Returns whether `value` is a safe single-segment, session-scoped artifact
+ * filename without a `user:` namespace prefix, leading or trailing whitespace,
+ * control characters, path separators, drive prefixes, traversal segments,
+ * dot-only names, or the reserved `metadata.json` name.
+ *
+ * This is a lexical check on the string only. It does not resolve symlinks and
+ * is not a sandbox.
+ */
+export function isSafeSessionArtifactFilename(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value !== value.trim() ||
+    value.toLowerCase().startsWith(USER_NAMESPACE_PREFIX) ||
+    hasControlChar(value)
+  ) {
+    return false;
+  }
+  try {
+    validatePathSegment(value, 'filename');
+  } catch {
+    return false;
+  }
+  const normalizedName = value.replace(/[ .]+$/, '').toLowerCase();
+  return (
+    normalizedName.length > 0 && normalizedName !== RESERVED_METADATA_FILENAME
+  );
+}
+
+/**
  * Validates that `value` is a safe single URL path segment without traversal,
  * delimiters, whitespace, control characters, or percent-encoding (`%`).
  *
@@ -322,8 +388,19 @@ export function assertSafeUrlSegment(
   return value;
 }
 
+function isSafeGcpProjectId(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= MAX_GCP_PROJECT_ID_LENGTH &&
+    !value.includes('..') &&
+    (GCP_PROJECT_ID_RE.test(value) ||
+      GCP_DOMAIN_SCOPED_PROJECT_ID_RE.test(value))
+  );
+}
+
 /**
- * Validates a Google Cloud project ID or numeric project number.
+ * Validates a Google Cloud project ID, legacy domain-scoped project ID, or
+ * numeric project number.
  *
  * @throws {InputValidationError} If `value` is not a valid GCP project ID.
  */
@@ -334,13 +411,9 @@ export function assertSafeGcpProjectId(
   if (typeof value !== 'string' || value.length === 0) {
     throw new InputValidationError(`${label} must be a non-empty string.`);
   }
-  if (
-    value.includes('..') ||
-    value.includes(':') ||
-    !GCP_PROJECT_ID_RE.test(value)
-  ) {
+  if (!isSafeGcpProjectId(value)) {
     throw new InputValidationError(
-      `Invalid ${label}: must be 1 to 128 characters matching ${GCP_PROJECT_ID_RE.source} without '..' or ':'.`,
+      `Invalid ${label}: must be 1 to ${MAX_GCP_PROJECT_ID_LENGTH} characters matching ${GCP_PROJECT_ID_RE.source} or a domain-scoped project ID without '..'.`,
     );
   }
   return value;
@@ -439,10 +512,39 @@ function parseEngineNameParts(
   return {parts, parsed: {projectId, location, reasoningEngineId}};
 }
 
-function assertSafeArtifactSegment(value: unknown, label: string): string {
+/**
+ * Validates that an artifact segment (`appName`, `userId`, or `sessionId`)
+ * matches {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ *
+ * @throws {InputValidationError} If `value` is not a string matching
+ *     {@link SAFE_ARTIFACT_SEGMENT_RE}.
+ */
+export function assertSafeArtifactSegment(
+  value: unknown,
+  label: string,
+): string {
   if (typeof value !== 'string' || !SAFE_ARTIFACT_SEGMENT_RE.test(value)) {
     throw new InputValidationError(
       `Invalid ${label}: value contains disallowed characters.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Validates that `value` is a valid Google Cloud Storage bucket name.
+ *
+ * @throws {InputValidationError} If `value` is not a valid GCS bucket name.
+ */
+export function assertSafeGcsBucketName(value: unknown, label: string): string {
+  if (
+    typeof value !== 'string' ||
+    !GCS_BUCKET_NAME_RE.test(value) ||
+    value.includes('..') ||
+    value.split('.').some((part) => part.length > MAX_GCS_BUCKET_LABEL_LENGTH)
+  ) {
+    throw new InputValidationError(
+      `Invalid ${label}: must be a valid Google Cloud Storage bucket name.`,
     );
   }
   return value;
@@ -536,6 +638,13 @@ export function buildGcpResourceName(
  * Validates a relative Google Cloud resource path for length, strict segment
  * characters, traversal, injection, and disallowed delimiter characters.
  *
+ * When the path starts with `projects/`, the second segment may use a legacy
+ * domain-scoped project ID (`{domain}:{project}`, e.g.
+ * `projects/google.com:my-proj`). In two-segment `projects/<segment>` paths,
+ * any `<segment>` matching a valid domain-scoped project ID (such as
+ * `projects/my.proj:cancel`) is accepted as a project ID before trailing-action
+ * parsing, even when `allowedTrailingAction` is `false`.
+ *
  * @throws {InputValidationError} If `path` fails validation.
  */
 export function validateGcpResourcePath(
@@ -583,6 +692,13 @@ export function validateGcpResourcePath(
     }
     const colonIndex = segment.indexOf(':');
     if (colonIndex !== -1) {
+      if (
+        i === 1 &&
+        segments[0] === 'projects' &&
+        isSafeGcpProjectId(segment)
+      ) {
+        continue;
+      }
       if (i !== segments.length - 1 || !allowTrailingAction) {
         throw new InputValidationError("Resource path must not contain ':'.");
       }
@@ -647,6 +763,10 @@ export function matchesConfiguredProject(
  * or `projects/{project}/locations/{location}/reasoningEngines/{reasoningEngineId}/.../operations/{operationId}`
  * and belongs to the configured project, location, and reasoning engine.
  *
+ * In session-scoped operation paths
+ * (`.../sessions/{sessionId}/operations/{operationId}`), `{sessionId}` may
+ * begin with `_` or `-` (matching `^[A-Za-z0-9_-]{1,256}$`).
+ *
  * @throws {InputValidationError} If `rawName` is malformed or outside the
  *     configured project, location, or reasoning engine scope.
  */
@@ -656,8 +776,27 @@ export function validateScopedOperationName({
   configuredLocation,
   configuredReasoningEngineId,
 }: ValidateScopedOperationNameParams): string {
-  const operationName = validateGcpResourcePath(rawName);
+  const operationName =
+    typeof rawName === 'string' ? rawName : validateGcpResourcePath(rawName);
   const parts = operationName.split('/');
+  if (
+    parts.length === 10 &&
+    parts[0] === 'projects' &&
+    parts[2] === 'locations' &&
+    parts[4] === 'reasoningEngines' &&
+    parts[6] === 'sessions' &&
+    parts[8] === 'operations'
+  ) {
+    validateGcpResourcePath(parts.slice(0, 6).join('/'));
+    if (!VERTEX_SESSION_ID_RE.test(parts[7])) {
+      throw new InputValidationError(
+        'Resource path contains invalid session ID characters.',
+      );
+    }
+    assertSafeGcpResourceId(parts[9], 'operationId', {allowDot: true});
+  } else {
+    validateGcpResourcePath(operationName);
+  }
 
   if (parts[0] === 'operations') {
     if (parts.length !== 2) {
@@ -732,6 +871,9 @@ export function validateScopedOperationName({
  * Validates artifact key components and constructs a GCS object key matching
  * {@link GcsArtifactService}'s layout.
  *
+ * Rejects `sessionId: 'user'` for non-`user:` filenames to prevent aliasing
+ * user-scoped artifacts, while allowing it for `user:`-prefixed filenames.
+ *
  * @throws {InputValidationError} If any key component fails validation.
  */
 export function buildGcsArtifactKey(params: BuildGcsArtifactKeyParams): string {
@@ -795,18 +937,21 @@ export function buildGcsArtifactKey(params: BuildGcsArtifactKeyParams): string {
 /**
  * Validates that an outbound URL uses an allowed HTTP(S) scheme, has no
  * embedded credentials or backslash in its authority, satisfies any
- * `allowedHosts` restriction, and resolves exclusively to globally routable
- * IP addresses.
+ * `allowedHosts` restriction, does not target blocked internal or metadata
+ * hostnames, and resolves exclusively to globally routable IP addresses.
  *
- * This check performs pre-flight DNS resolution in Node.js and is not a
- * sandbox. Browsers cannot resolve hostnames via `node:dns/promises`, so in
- * browser environments hostname checks are limited to lexical validation,
- * `allowedHosts`, blocked hostnames, and IP literals. Because `fetch()`
- * resolves DNS again at connect time, callers remain exposed to DNS-rebinding
- * TOCTOU unless they pin the resolved IP on the transport. Callers must also
- * pass `redirect: 'error'` or `redirect: 'manual'` and re-validate each
- * redirect target so a validated host cannot redirect to a private or metadata
- * address.
+ * This check performs pre-flight DNS resolution in Node.js (including Node SSR
+ * and jsdom environments where `window` is defined alongside
+ * `process.versions.node`) and is not a sandbox. True non-Node browsers cannot
+ * resolve hostnames via `node:dns/promises`, so when
+ * `allowUnresolvedInBrowser` is `true` in a non-Node browser runtime, non-IP
+ * hostname checks are limited to lexical validation, `allowedHosts`, blocked
+ * hostnames (`localhost`, cloud metadata, `*.local`, `*.internal`), and IP
+ * literals. Because `fetch()` resolves DNS again at connect time, callers
+ * remain exposed to DNS-rebinding TOCTOU unless they pin the resolved IP on
+ * the transport. Callers must also pass `redirect: 'error'` or
+ * `redirect: 'manual'` and re-validate each redirect target so a validated
+ * host cannot redirect to a private or metadata address.
  *
  * @throws {InputValidationError} If the URL is malformed, carries embedded
  *     credentials, uses a disallowed scheme or host, or resolves to a
@@ -871,7 +1016,11 @@ export async function assertSafeOutboundUrl(
     );
   }
 
-  if (isLocalhostHostname(host) || isCloudMetadataHostname(host)) {
+  if (
+    isLocalhostHostname(host) ||
+    isCloudMetadataHostname(host) ||
+    isInternalDomainHostname(host)
+  ) {
     throw new InputValidationError(`Blocked outbound URL host '${host}'.`);
   }
 
@@ -881,7 +1030,14 @@ export async function assertSafeOutboundUrl(
     );
   }
 
-  if (isBrowser() && !isIpAddress(rawHost)) {
+  if (
+    options?.allowUnresolvedInBrowser &&
+    isBrowser() &&
+    (typeof process === 'undefined' ||
+      process === null ||
+      typeof process.versions?.node !== 'string') &&
+    !isIpAddress(host)
+  ) {
     return url;
   }
 

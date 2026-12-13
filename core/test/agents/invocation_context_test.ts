@@ -26,6 +26,8 @@ import {
   PluginManager,
   type RealtimeCacheEntry,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
   Session,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
@@ -701,9 +703,15 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
       pluginManager: new PluginManager(),
       resumabilityConfig: createResumabilityConfig({isResumable: false}),
     });
+    const defaultCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({id: 'sess-pause', appName: 'pause-app'}),
+      pluginManager: new PluginManager(),
+    });
 
     expect(resumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
-    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
+    expect(defaultCtx.shouldPauseInvocation(longRunningEvent)).toBe(true);
     expect(
       resumableCtx.shouldPauseInvocation({
         ...longRunningEvent,
@@ -726,28 +734,111 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
       resumableCtx.shouldPauseInvocation({...longRunningEvent, partial: true}),
     ).toBe(false);
 
+    // Legacy adk_request_input and adk_request_credential calls pause even when
+    // longRunningToolIds was omitted on serialized events.
+    const legacyRequestInputEvent = createEvent({
+      id: 'evt-legacy-input',
+      invocationId: 'inv-pause',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-legacy-input',
+              name: REQUEST_INPUT_FUNCTION_CALL_NAME,
+              args: {},
+            },
+          },
+        ],
+      },
+    });
+    const legacyRequestCredentialEvent = createEvent({
+      id: 'evt-legacy-cred',
+      invocationId: 'inv-pause',
+      author: 'agent',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            functionCall: {
+              id: 'fc-legacy-cred',
+              name: REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+              args: {},
+            },
+          },
+        ],
+      },
+    });
+    expect(resumableCtx.shouldPauseInvocation(legacyRequestInputEvent)).toBe(
+      true,
+    );
+    expect(nonResumableCtx.shouldPauseInvocation(legacyRequestInputEvent)).toBe(
+      true,
+    );
+    expect(
+      resumableCtx.shouldPauseInvocation({
+        ...legacyRequestInputEvent,
+        partial: true,
+      }),
+    ).toBe(false);
+    expect(
+      resumableCtx.shouldPauseInvocation(legacyRequestCredentialEvent),
+    ).toBe(true);
+    expect(
+      nonResumableCtx.shouldPauseInvocation(legacyRequestCredentialEvent),
+    ).toBe(true);
+    expect(
+      nonResumableCtx.shouldPauseInvocation({
+        ...legacyRequestCredentialEvent,
+        partial: true,
+      }),
+    ).toBe(false);
+
     // Resolved by a later user event on a sub-branch whose run ID matches fc-lro-1.
+    const subBranchEvents = [
+      longRunningEvent,
+      createEvent({
+        invocationId: 'inv-pause',
+        author: 'user',
+        branch: 'agent.nodeTool@fc-lro-1',
+        content: {role: 'user', parts: [{text: 'resumed input'}]},
+      }),
+    ];
     const subBranchCtx = new InvocationContext({
       invocationId: 'inv-pause',
       session: createSession({
         id: 'sess-sub-branch',
         appName: 'pause-app',
-        events: [
-          longRunningEvent,
-          createEvent({
-            invocationId: 'inv-pause',
-            author: 'user',
-            branch: 'agent.nodeTool@fc-lro-1',
-            content: {role: 'user', parts: [{text: 'resumed input'}]},
-          }),
-        ],
+        events: subBranchEvents,
       }),
       pluginManager: new PluginManager(),
       resumabilityConfig: createResumabilityConfig({isResumable: true}),
     });
+    const subBranchNonResumableCtx = new InvocationContext({
+      invocationId: 'inv-pause',
+      session: createSession({
+        id: 'sess-sub-branch-non-resumable',
+        appName: 'pause-app',
+        events: subBranchEvents,
+      }),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: false}),
+    });
     expect(subBranchCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
+    expect(
+      subBranchNonResumableCtx.shouldPauseInvocation(longRunningEvent),
+    ).toBe(false);
 
-    // PauseTracker stays paused for unresolved calls and clears synchronously completed NodeTool calls.
+    // PauseTracker pauses only for resumable contexts and clears synchronously completed NodeTool calls.
+    const nonResumableTracker = new PauseTracker();
+    nonResumableTracker.observe(nonResumableCtx, longRunningEvent);
+    expect(nonResumableTracker.shouldPause).toBe(false);
+
+    const defaultTracker = new PauseTracker();
+    defaultTracker.observe(defaultCtx, longRunningEvent);
+    expect(defaultTracker.shouldPause).toBe(false);
+
     const tracker = new PauseTracker();
     tracker.observe(resumableCtx, longRunningEvent);
     expect(tracker.shouldPause).toBe(true);
@@ -756,6 +847,9 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
     childCtx.markCompletedNodeToolCall('fc-lro-1');
     expect(resumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
     expect(tracker.shouldPause).toBe(false);
+
+    nonResumableCtx.markCompletedNodeToolCall('fc-lro-1');
+    expect(nonResumableCtx.shouldPauseInvocation(longRunningEvent)).toBe(false);
   });
 
   it('detects paused trailing events across single, mixed, pending, user-resolved, and descendant-branch LROs', () => {
@@ -1530,5 +1624,53 @@ describe('InvocationContext resumability, agent states, getEvents, and pause det
         ]),
       ),
     ).toEqual({isPaused: false, hasUserEventAfterCall: true});
+  });
+
+  it('resets states of sibling and nested sub-agents without clearing root state or failing on missing agents', () => {
+    const subSubAgent1 = new LoopAgent({name: 'subSubAgent1'});
+    const subAgent1 = new LoopAgent({
+      name: 'subAgent1',
+      subAgents: [subSubAgent1],
+    });
+    const subAgent2 = new LoopAgent({name: 'subAgent2'});
+    const rootAgent = new LoopAgent({
+      name: 'rootAgent',
+      subAgents: [subAgent1, subAgent2],
+    });
+
+    const ctx = new InvocationContext({
+      invocationId: 'inv-reset-sub',
+      agent: rootAgent,
+      session: createSession({id: 'sess-reset-sub', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 0}});
+    ctx.setAgentState('subAgent1', {agentState: {step: 1}});
+    ctx.setAgentState('subAgent2', {endOfAgent: true});
+    ctx.setAgentState('subSubAgent1', {agentState: {step: 2}});
+
+    ctx.resetSubAgentStates('rootAgent');
+
+    expect(Object.hasOwn(ctx.agentStates, 'rootAgent')).toBe(true);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subAgent2')).toBe(false);
+    expect(Object.hasOwn(ctx.agentStates, 'subSubAgent1')).toBe(false);
+    expect(Object.hasOwn(ctx.endOfAgents, 'subSubAgent1')).toBe(false);
+
+    ctx.setAgentState('rootAgent', {agentState: {step: 3}});
+    ctx.resetSubAgentStates('unknownAgent');
+    expect(ctx.agentStates['rootAgent']).toEqual({step: 3});
+
+    const agentLessCtx = new InvocationContext({
+      invocationId: 'inv-no-agent',
+      session: createSession({id: 'sess-no-agent', appName: 'states-app'}),
+      pluginManager: new PluginManager(),
+      resumabilityConfig: createResumabilityConfig({isResumable: true}),
+    });
+    expect(() => agentLessCtx.resetSubAgentStates('rootAgent')).not.toThrow();
   });
 });

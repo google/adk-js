@@ -5,11 +5,15 @@
  */
 
 import {
+  BaseLlm,
+  type BaseLlmConnection,
   BasePlugin,
   BaseTool,
   Context,
   InvocationContext,
   isAgentTool,
+  isBaseLlm,
+  type LlmAgent,
   LlmRequest,
   LlmResponse,
   logger,
@@ -40,16 +44,6 @@ const REPLAY_VERIFICATION_ERROR_SIGNATURE_SYMBOL = Symbol.for(
 const REPLAY_CONFIG_ERROR_SIGNATURE_SYMBOL = Symbol.for(
   'google.adk.replayConfigError',
 );
-
-const TRAILING_METADATA_FIELDS = [
-  'usageMetadata',
-  'cacheMetadata',
-  'groundingMetadata',
-  'citationMetadata',
-  'avgLogprobs',
-  'logprobsResult',
-  'finishReason',
-] as const satisfies readonly (keyof LlmResponse)[];
 
 /**
  * Error thrown when a replayed LLM request or tool call does not match the recorded interaction.
@@ -139,105 +133,136 @@ interface LegacyReplayState {
   readonly consumed: WeakSet<Recording>;
 }
 
-function hasContentParts(response: LlmResponse): boolean {
-  return Boolean(response.content?.parts && response.content.parts.length > 0);
-}
+type ReplayLlmMode =
+  | {readonly kind: 'config'; readonly state: InvocationReplayState}
+  | {readonly kind: 'legacy'; readonly legacyState: LegacyReplayState};
 
-function isSubstantiveLlmResponse(
-  response: LlmResponse,
-  hasEarlierContent: boolean,
-): boolean {
-  if (
-    hasContentParts(response) ||
-    response.interrupted ||
-    response.liveSessionResumptionUpdate ||
-    response.goAway ||
-    response.inputTranscription ||
-    response.outputTranscription
-  ) {
-    return true;
-  }
-  // In non-progressive SSE, GeminiStreamingResponseAggregator.close() emits a
-  // content-less trailing aggregate carrying errorCode/errorMessage whenever
-  // finishReason !== STOP; treat that trailing chunk as metadata when an
-  // earlier non-partial chunk already delivered content.
-  if (!hasEarlierContent) {
-    return Boolean(response.errorCode || response.errorMessage);
-  }
-  return false;
-}
-
-function copyUnsetMetadataField<
-  K extends (typeof TRAILING_METADATA_FIELDS)[number],
->(target: LlmResponse, source: LlmResponse, field: K): void {
-  if (target[field] === undefined && source[field] !== undefined) {
-    target[field] = source[field];
-  }
-}
-
-function mergeTrailingMetadata(
-  base: LlmResponse,
-  trailingChunks: readonly LlmResponse[],
-): LlmResponse {
-  const merged = snapshotLlmResponse(base);
-  for (const chunk of trailingChunks) {
-    const clonedChunk = snapshotLlmResponse(chunk);
-    for (const field of TRAILING_METADATA_FIELDS) {
-      copyUnsetMetadataField(merged, clonedChunk, field);
-    }
-  }
-  return merged;
-}
-
-function selectReplayLlmResponse(
+function extractRecordedResponses(
   llmRecording: LlmRecording,
   agentName: string,
-): LlmResponse {
+): readonly LlmResponse[] {
   if (llmRecording.llmResponses !== undefined) {
     if (llmRecording.llmResponses.length === 0) {
       throw new ReplayConfigError(
         `LLM recording for agent '${agentName}' has empty llmResponses.`,
       );
     }
-    const nonPartial = llmRecording.llmResponses.filter((r) => !r.partial);
-    if (nonPartial.length === 0) {
-      throw new ReplayConfigError(
-        `LLM recording for agent '${agentName}' has no non-partial llmResponses.`,
-      );
-    }
-    const substantive: LlmResponse[] = [];
-    let hasEarlierContent = false;
-    for (const response of nonPartial) {
-      if (isSubstantiveLlmResponse(response, hasEarlierContent)) {
-        substantive.push(response);
-      }
-      if (hasContentParts(response)) {
-        hasEarlierContent = true;
-      }
-    }
-    if (substantive.length > 1) {
-      throw new ReplayConfigError(
-        `LLM recording for agent '${agentName}' contains ${substantive.length} substantive non-partial responses; multi-response SSE turns require model-level streaming replay.`,
-      );
-    }
-    if (substantive.length === 1) {
-      const selected = substantive[0];
-      const selectedIndex = nonPartial.indexOf(selected);
-      return mergeTrailingMetadata(
-        selected,
-        nonPartial.slice(selectedIndex + 1),
-      );
-    }
-    return mergeTrailingMetadata(nonPartial[0], nonPartial.slice(1));
+    return llmRecording.llmResponses;
   }
 
   if (llmRecording.llmResponse !== undefined) {
-    return snapshotLlmResponse(llmRecording.llmResponse);
+    return [llmRecording.llmResponse];
   }
 
   throw new ReplayConfigError(
     `LLM recording for agent '${agentName}' has no llmResponses.`,
   );
+}
+
+class ReplayLlm extends BaseLlm {
+  private readonly agentName: string;
+  private readonly replayMode: ReplayLlmMode;
+
+  constructor(params: {
+    model: string;
+    agentName: string;
+    replayMode: ReplayLlmMode;
+  }) {
+    super({model: params.model});
+    this.agentName = params.agentName;
+    this.replayMode = params.replayMode;
+  }
+
+  override async *generateContentAsync(
+    llmRequest: LlmRequest,
+    _stream = false,
+    abortSignal?: AbortSignal,
+  ): AsyncGenerator<LlmResponse, void, void> {
+    if (abortSignal?.aborted) {
+      return;
+    }
+
+    let responses: readonly LlmResponse[];
+    switch (this.replayMode.kind) {
+      case 'legacy': {
+        const {legacyState} = this.replayMode;
+        const rec = legacyState.recordings.find(
+          (r) =>
+            r.userMessageIndex === legacyState.context.userMessageIndex &&
+            r.agentName === this.agentName &&
+            (Boolean(r.llmRecording?.llmResponses?.length) ||
+              Boolean(r.llmRecording?.llmResponse)) &&
+            !legacyState.consumed.has(r),
+        );
+        if (!rec?.llmRecording) {
+          throw new Error(
+            `No LLM recording found for agent ${this.agentName} at turn ${legacyState.context.userMessageIndex}`,
+          );
+        }
+        legacyState.consumed.add(rec);
+        responses = extractRecordedResponses(rec.llmRecording, this.agentName);
+        break;
+      }
+      case 'config': {
+        const {state} = this.replayMode;
+        const agentLlmRecordings = state.recordings.recordings.flatMap((r) =>
+          r.agentName === this.agentName &&
+          r.userMessageIndex === state.userMessageIndex &&
+          r.llmRecording
+            ? [r.llmRecording]
+            : [],
+        );
+        const currentIndex =
+          state.agentLlmReplayIndices.get(this.agentName) ?? 0;
+        if (currentIndex >= agentLlmRecordings.length) {
+          throw new ReplayVerificationError(
+            `Runtime sent more LLM requests than expected for agent '${this.agentName}' at userMessageIndex ${state.userMessageIndex}. Expected ${agentLlmRecordings.length}, but got request at index ${currentIndex}`,
+          );
+        }
+
+        state.agentLlmReplayIndices.set(this.agentName, currentIndex + 1);
+        const llmRecording = agentLlmRecordings[currentIndex];
+        if (!llmRecording.llmRequest) {
+          throw new ReplayConfigError(
+            `LLM recording for agent '${this.agentName}' at index ${currentIndex} has no llmRequest.`,
+          );
+        }
+
+        const normalizedRecorded = normalizeLlmRequestForComparison(
+          llmRecording.llmRequest,
+        );
+        const normalizedCurrent = normalizeLlmRequestForComparison(llmRequest);
+        if (!isDeepStrictEqual(normalizedRecorded, normalizedCurrent)) {
+          throw new ReplayVerificationError(
+            `LLM request mismatch in turn ${state.userMessageIndex} for agent '${this.agentName}' (index ${currentIndex}):\nrecorded: ${JSON.stringify(normalizedRecorded)}\ncurrent: ${JSON.stringify(normalizedCurrent)}`,
+          );
+        }
+
+        logger.debug(
+          `Verified and replaying LLM response for agent ${this.agentName} (index ${currentIndex})`,
+        );
+        responses = extractRecordedResponses(llmRecording, this.agentName);
+        break;
+      }
+      default: {
+        const exhaustive: never = this.replayMode;
+        throw new Error(
+          `Unsupported replay mode: ${JSON.stringify(exhaustive)}`,
+        );
+      }
+    }
+
+    for (const chunk of responses) {
+      if (abortSignal?.aborted) {
+        return;
+      }
+      yield snapshotLlmResponse(chunk);
+    }
+  }
+
+  override async connect(_llmRequest: LlmRequest): Promise<BaseLlmConnection> {
+    throw new ReplayConfigError('ReplayLlm does not support live connections.');
+  }
 }
 
 function cloneToolResponse(response: unknown): Record<string, unknown> {
@@ -435,43 +460,42 @@ export class ReplayPlugin extends BasePlugin {
     return undefined;
   }
 
-  /** Verifies the outgoing `LlmRequest` and returns the recorded `LlmResponse`. */
-  override async beforeModelCallback({
-    callbackContext,
-    llmRequest,
+  /**
+   * Returns a `ReplayLlm` instance for active replay invocations before
+   * `LLMRegistry.newLlm` constructs a live model.
+   *
+   * @internal
+   */
+  override async resolveModelOverride({
+    invocationContext,
+    agent,
   }: {
-    callbackContext: Context;
-    llmRequest: LlmRequest;
-  }): Promise<LlmResponse | undefined> {
-    const agentName = callbackContext.agentName;
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    const configured = agent.configuredModel;
+    if (configured === undefined) {
+      return undefined;
+    }
+    const model = isBaseLlm(configured) ? configured.model : configured;
+
     const legacyState = this.legacyState;
     if (legacyState) {
-      const rec = legacyState.recordings.find(
-        (r) =>
-          r.userMessageIndex === legacyState.context.userMessageIndex &&
-          r.agentName === agentName &&
-          (Boolean(r.llmRecording?.llmResponses?.length) ||
-            Boolean(r.llmRecording?.llmResponse)) &&
-          !legacyState.consumed.has(r),
-      );
-      if (!rec?.llmRecording) {
-        throw new Error(
-          `No LLM recording found for agent ${agentName} at turn ${legacyState.context.userMessageIndex}`,
-        );
-      }
-      legacyState.consumed.add(rec);
-      return selectReplayLlmResponse(rec.llmRecording, agentName);
+      return new ReplayLlm({
+        model,
+        agentName: agent.name,
+        replayMode: {kind: 'legacy', legacyState},
+      });
     }
 
     if (!this.invocationStates) {
       return undefined;
     }
 
+    const ctx = new Context({invocationContext});
     let config;
     try {
-      config = parseRecordingSessionConfig(
-        callbackContext.state.get(REPLAY_CONFIG_KEY),
-      );
+      config = parseRecordingSessionConfig(ctx.state.get(REPLAY_CONFIG_KEY));
     } catch (error: unknown) {
       throw new ReplayConfigError(formatErrorDetail(error), {cause: error});
     }
@@ -479,49 +503,18 @@ export class ReplayPlugin extends BasePlugin {
       return undefined;
     }
 
-    const state = this.invocationStates.get(callbackContext.invocationId);
+    const state = this.invocationStates.get(invocationContext.invocationId);
     if (!state) {
       throw new ReplayConfigError(
         'Replay state not initialized. Ensure beforeRunCallback created it.',
       );
     }
 
-    const agentLlmRecordings = state.recordings.recordings.flatMap((r) =>
-      r.agentName === agentName &&
-      r.userMessageIndex === state.userMessageIndex &&
-      r.llmRecording
-        ? [r.llmRecording]
-        : [],
-    );
-    const currentIndex = state.agentLlmReplayIndices.get(agentName) ?? 0;
-    if (currentIndex >= agentLlmRecordings.length) {
-      throw new ReplayVerificationError(
-        `Runtime sent more LLM requests than expected for agent '${agentName}' at userMessageIndex ${state.userMessageIndex}. Expected ${agentLlmRecordings.length}, but got request at index ${currentIndex}`,
-      );
-    }
-
-    state.agentLlmReplayIndices.set(agentName, currentIndex + 1);
-    const llmRecording = agentLlmRecordings[currentIndex];
-    if (!llmRecording.llmRequest) {
-      throw new ReplayConfigError(
-        `LLM recording for agent '${agentName}' at index ${currentIndex} has no llmRequest.`,
-      );
-    }
-
-    const normalizedRecorded = normalizeLlmRequestForComparison(
-      llmRecording.llmRequest,
-    );
-    const normalizedCurrent = normalizeLlmRequestForComparison(llmRequest);
-    if (!isDeepStrictEqual(normalizedRecorded, normalizedCurrent)) {
-      throw new ReplayVerificationError(
-        `LLM request mismatch in turn ${state.userMessageIndex} for agent '${agentName}' (index ${currentIndex}):\nrecorded: ${JSON.stringify(normalizedRecorded)}\ncurrent: ${JSON.stringify(normalizedCurrent)}`,
-      );
-    }
-
-    logger.debug(
-      `Verified and replaying LLM response for agent ${agentName} (index ${currentIndex})`,
-    );
-    return selectReplayLlmResponse(llmRecording, agentName);
+    return new ReplayLlm({
+      model,
+      agentName: agent.name,
+      replayMode: {kind: 'config', state},
+    });
   }
 
   /** Verifies the tool call, invokes non-`AgentTool` tools for side effects, and returns a cloned recorded response. */

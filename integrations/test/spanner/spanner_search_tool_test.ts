@@ -16,7 +16,6 @@ import {
   zodObjectToSchema,
 } from '@google/adk';
 import {
-  type GetSpannerClientOptions,
   type SimilaritySearchArgs,
   type SimilaritySearchDistanceType,
   type SimilaritySearchEmbeddingOptions,
@@ -24,11 +23,8 @@ import {
   type SimilaritySearchOptions,
   type SimilaritySearchResult,
   type SimilaritySearchSuccessResult,
-  SpannerClient,
   type SpannerQueryParameterType,
-  getSpannerClient,
   similaritySearch,
-  similaritySearchParameters,
 } from '@google/adk-integrations';
 import {
   type EmbedContentParameters,
@@ -40,13 +36,19 @@ import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import type {InternalGetSpannerClientOptions} from '../../src/spanner/client.js';
+import {
+  type GetSpannerClientOptions,
+  type InternalGetSpannerClientOptions,
+  SpannerClient,
+  getSpannerClient,
+} from '../../src/spanner/client.js';
 import {
   generateSqlForAnn,
   generateSqlForEmbedding,
   generateSqlForKnn,
   parseOptionalIntOption,
   parseOptionalStringOption,
+  similaritySearchParameters,
   validateAdditionalFilter,
   validateColumnList,
   validateIdentifier,

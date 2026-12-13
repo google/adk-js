@@ -27,7 +27,6 @@ import {
   getFunctionCalls,
   getFunctionResponses,
   InMemorySessionService,
-  internalStateKey,
   InvocationContext,
   LlmAgent,
   LongRunningFunctionTool,
@@ -54,6 +53,7 @@ import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   SecurityPlugin,
 } from '../../src/plugins/security_plugin.js';
+import {internalStateKey} from '../../src/sessions/internal_state.js';
 import {
   getDeltaWriteStamp,
   getStateWriteStamp,

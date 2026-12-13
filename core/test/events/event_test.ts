@@ -496,6 +496,27 @@ describe('Event Utils', () => {
         contentsCount: 0,
       });
     });
+
+    it('round-trips actions.rewindBeforeInvocationId across snake_case and camelCase', () => {
+      const original = createEvent({
+        id: 'evt-rewind-1',
+        invocationId: 'inv-2',
+        author: 'user',
+        actions: createEventActions({
+          rewindBeforeInvocationId: 'inv-1',
+        }),
+      });
+
+      const snake = transformToSnakeCaseEvent(original);
+      expect(snake['actions']).toEqual(
+        expect.objectContaining({
+          rewind_before_invocation_id: 'inv-1',
+        }),
+      );
+
+      const restored = transformToCamelCaseEvent(snake);
+      expect(restored.actions.rewindBeforeInvocationId).toBe('inv-1');
+    });
   });
 
   describe('generateClientFunctionCallId', () => {

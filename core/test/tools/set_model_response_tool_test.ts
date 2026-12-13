@@ -8,16 +8,18 @@ import {
   Context,
   createSession,
   InvocationContext,
-  isSetModelResponseTool,
   LlmAgent,
   PluginManager,
-  SET_MODEL_RESPONSE_TOOL_NAME,
-  SetModelResponseTool,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {z as z3} from 'zod/v3';
 import {z as z4} from 'zod/v4';
+import {
+  isSetModelResponseTool,
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../../src/tools/set_model_response_tool.js';
 
 function createTestToolContext(): Context {
   const session = createSession({

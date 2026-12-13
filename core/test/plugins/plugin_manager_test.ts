@@ -6,16 +6,19 @@
 
 import {
   BaseAgent,
+  BaseLlm,
   BaseNode,
   BasePlugin,
   BaseTool,
   Context,
   Event,
   InvocationContext,
+  LlmAgent,
   LlmRequest,
   LlmResponse,
   NodeContext,
   PluginManager,
+  type BaseLlmConnection,
   type PluginCallbackName,
 } from '@google/adk';
 import {Content} from '@google/genai';
@@ -200,6 +203,38 @@ class TestPlugin extends BasePlugin {
   }): Promise<void> {
     await this.handleCallback('afterContextCompaction');
   }
+
+  override async resolveModelOverride(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+  }): Promise<BaseLlm | undefined> {
+    return (await this.handleCallback('resolveModelOverride')) as
+      BaseLlm | undefined;
+  }
+
+  override async beforeModelCall(_params: {
+    invocationContext: InvocationContext;
+    agent: LlmAgent;
+    llmRequest: LlmRequest;
+  }): Promise<void> {
+    await this.handleCallback('beforeModelCall');
+  }
+}
+
+class StubOverrideLlm extends BaseLlm {
+  constructor(model = 'stub-override-llm') {
+    super({model});
+  }
+
+  override async *generateContentAsync(): AsyncGenerator<
+    LlmResponse,
+    void,
+    void
+  > {}
+
+  override async connect(): Promise<BaseLlmConnection> {
+    throw new Error('Live connect is not used in StubOverrideLlm.');
+  }
 }
 
 describe('PluginManager', () => {
@@ -365,6 +400,11 @@ describe('PluginManager', () => {
   it('should support all callbacks', async () => {
     service.registerPlugin(plugin1);
 
+    const realAgent = new LlmAgent({
+      name: 'testLlmAgent',
+      model: 'gemini-flash-latest',
+    });
+
     await service.runOnUserMessageCallback({
       userMessage: mockUserMessage,
       invocationContext: mockInvocationContext,
@@ -406,6 +446,15 @@ describe('PluginManager', () => {
     });
     await service.runBeforeModelCallback({
       callbackContext: mockCallbackContext,
+      llmRequest: mockLlmRequest,
+    });
+    await service.runResolveModelOverride({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+    });
+    await service.runBeforeModelCall({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
       llmRequest: mockLlmRequest,
     });
     await service.runAfterModelCallback({
@@ -460,6 +509,8 @@ describe('PluginManager', () => {
       'afterToolCallback',
       'onToolErrorCallback',
       'beforeModelCallback',
+      'resolveModelOverride',
+      'beforeModelCall',
       'afterModelCallback',
       'onModelErrorCallback',
       'onAgentErrorCallback',
@@ -477,5 +528,93 @@ describe('PluginManager', () => {
     expectTypeOf<PluginCallbackName>().toEqualTypeOf<
       Exclude<keyof BasePlugin, 'name'>
     >();
+  });
+
+  it('runs resolveModelOverride in registration order, skips unimplemented hooks, validates BaseLlm, and wraps errors with cause', async () => {
+    class MinimalPlugin extends BasePlugin {}
+    const minimal = new MinimalPlugin('minimal');
+    const overrideLlm = new StubOverrideLlm();
+    const realAgent = new LlmAgent({
+      name: 'overrideAgent',
+      model: 'gemini-flash-latest',
+    });
+
+    plugin1.returnValues['resolveModelOverride'] = overrideLlm;
+    service.registerPlugin(minimal);
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    const resolved = await service.runResolveModelOverride({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+    });
+    expect(resolved).toBe(overrideLlm);
+    expect(plugin1.callLog).toEqual(['resolveModelOverride']);
+    expect(plugin2.callLog).toEqual([]);
+
+    const badService = new PluginManager();
+    const badPlugin = new TestPlugin('badOverridePlugin');
+    badPlugin.returnValues['resolveModelOverride'] = {notALlm: true};
+    badService.registerPlugin(badPlugin);
+    await expect(
+      badService.runResolveModelOverride({
+        invocationContext: mockInvocationContext,
+        agent: realAgent,
+      }),
+    ).rejects.toThrow(TypeError);
+
+    const failingService = new PluginManager();
+    const failingPlugin = new TestPlugin('failingOverridePlugin');
+    const cause = new Error('override failure');
+    failingPlugin.exceptionsToRaise['resolveModelOverride'] = cause;
+    failingService.registerPlugin(failingPlugin);
+    const caught = await failingService
+      .runResolveModelOverride({
+        invocationContext: mockInvocationContext,
+        agent: realAgent,
+      })
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+    expect(caught).toBeInstanceOf(Error);
+    if (caught instanceof Error) {
+      expect(caught.message).toContain(
+        "Error in plugin 'failingOverridePlugin' during 'resolveModelOverride' callback",
+      );
+      expect(caught.cause).toBe(cause);
+    }
+  });
+
+  it('runs beforeModelCall for every plugin in order and short-circuits on abortSignal', async () => {
+    class MinimalPlugin extends BasePlugin {}
+    const minimal = new MinimalPlugin('minimal');
+    const realAgent = new LlmAgent({
+      name: 'beforeCallAgent',
+      model: 'gemini-flash-latest',
+    });
+    service.registerPlugin(minimal);
+    service.registerPlugin(plugin1);
+    service.registerPlugin(plugin2);
+
+    await service.runBeforeModelCall({
+      invocationContext: mockInvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
+    expect(plugin1.callLog).toEqual(['beforeModelCall']);
+    expect(plugin2.callLog).toEqual(['beforeModelCall']);
+
+    const abortController = new AbortController();
+    abortController.abort();
+    await service.runBeforeModelCall({
+      invocationContext: {
+        abortSignal: abortController.signal,
+      } as InvocationContext,
+      agent: realAgent,
+      llmRequest: mockLlmRequest,
+    });
+    expect(plugin1.callLog).toEqual(['beforeModelCall']);
+    expect(plugin2.callLog).toEqual(['beforeModelCall']);
   });
 });

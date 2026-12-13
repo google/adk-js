@@ -4,9 +4,147 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {
+  extractEventInterruptIds,
+  type InvocationContext,
+} from '../agents/invocation_context.js';
+import {isAbortEvent} from '../events/abort_events.js';
+import {getFunctionCalls, getFunctionResponses} from '../events/event.js';
+import {isJsonObject} from '../utils/json_utils.js';
+import {branchPathFromString} from '../workflow/branch_path.js';
+
 export const REFLECT_AND_RETRY_RESPONSE_TYPE =
   'ERROR_HANDLED_BY_REFLECT_AND_RETRY_PLUGIN';
 export const GLOBAL_SCOPE_KEY = '__global_reflect_and_retry_scope__';
+
+function isNodeToolCall(
+  ctx: InvocationContext,
+  author: string | undefined,
+  name: string | undefined,
+): boolean {
+  const agent = author ? ctx.agent?.rootAgent.findAgent(author) : ctx.agent;
+  return Boolean(name && agent?.isNodeToolName(name));
+}
+
+/**
+ * Returns whether an invocation ended paused on an unanswered interrupt.
+ *
+ * Bare `Workflow` roots mint a fresh invocation ID per turn, so they return
+ * `false`.
+ */
+export function isPausedInvocation(ctx: InvocationContext): boolean {
+  if (
+    ctx.abortSignal?.aborted ||
+    !ctx.invocationId ||
+    (ctx.agent &&
+      Object.hasOwn(ctx.endOfAgents, ctx.agent.name) &&
+      ctx.endOfAgents[ctx.agent.name])
+  ) {
+    return false;
+  }
+  const events = (ctx.session?.events ?? []).filter(
+    (e) => !e.partial && e.invocationId === ctx.invocationId,
+  );
+  if (!events.length || (!ctx.agent && events.some((e) => e.nodeInfo?.path))) {
+    return false;
+  }
+
+  const open = new Map<
+    string,
+    {author?: string; ancestors: string[]; runIds?: ReadonlySet<string>}
+  >();
+  const callInfo = new Map<string, {author?: string; name?: string}>();
+  const seenBranchRunIds = new Set<string>();
+
+  for (const event of events) {
+    if (isAbortEvent(event)) {
+      open.clear();
+      continue;
+    }
+    const runIds = event.branch
+      ? branchPathFromString(event.branch).getRunIds()
+      : undefined;
+    if (runIds) {
+      for (const runId of runIds) seenBranchRunIds.add(runId);
+    }
+    const eventCallIds = new Set<string>();
+    for (const fc of getFunctionCalls(event)) {
+      if (!fc.id) continue;
+      eventCallIds.add(fc.id);
+      callInfo.set(fc.id, {
+        author: event.author !== 'user' ? event.author : undefined,
+        name: fc.name,
+      });
+    }
+
+    const frs = getFunctionResponses(event);
+    for (const fr of frs) {
+      if (!fr.id) continue;
+      const info = callInfo.get(fr.id);
+      const isRetryFailure =
+        isJsonObject(fr.response) &&
+        fr.response['response_type'] === REFLECT_AND_RETRY_RESPONSE_TYPE;
+      const settledByAgent =
+        isRetryFailure ||
+        (event.author !== 'user' &&
+          (ctx.isCompletedNodeToolCall(fr.id) ||
+            seenBranchRunIds.has(fr.id) ||
+            isNodeToolCall(
+              ctx,
+              info?.author ?? event.author,
+              info?.name ?? fr.name,
+            )));
+      if (
+        event.author === 'user' ||
+        event.errorCode !== undefined ||
+        settledByAgent
+      ) {
+        open.delete(fr.id);
+        if (settledByAgent) {
+          for (const [id, entry] of open) {
+            if (entry.runIds?.has(fr.id)) open.delete(id);
+          }
+        }
+      }
+    }
+
+    if (event.errorCode !== undefined && frs.length === 0) {
+      for (const [id, entry] of open) {
+        if (
+          !event.author ||
+          entry.author === event.author ||
+          entry.ancestors.includes(event.author)
+        ) {
+          open.delete(id);
+        }
+      }
+    }
+
+    if (event.author === 'user' && runIds?.size && frs.length > 0) {
+      for (const id of open.keys()) {
+        if (runIds.has(id)) open.delete(id);
+      }
+    }
+
+    const interruptIds = eventCallIds.size
+      ? extractEventInterruptIds(event)
+      : undefined;
+    if (!interruptIds?.size) continue;
+    const ancestors = runIds
+      ? [...runIds]
+          .reverse()
+          .map((id) => callInfo.get(id)?.author)
+          .filter((a): a is string => Boolean(a))
+      : [];
+    for (const id of interruptIds) {
+      if (eventCallIds.has(id) && !ctx.isCompletedNodeToolCall(id)) {
+        open.set(id, {author: event.author, ancestors, runIds});
+      }
+    }
+  }
+
+  return open.size > 0;
+}
 
 /**
  * Defines the lifecycle scope for tracking failure counts.

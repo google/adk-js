@@ -21,7 +21,6 @@ This example initializes state placeholders with `createEmptyState`, runs one tu
 
 ```ts
 import {
-  Aclosing,
   BaseAgent,
   convertSessionToEvalInvocations,
   createEmptyState,
@@ -78,13 +77,11 @@ const session = await runner.sessionService.createSession({
   state: initialState,
 });
 
-for await (const _event of new Aclosing(
-  runner.runAsync({
-    userId: 'user-1',
-    sessionId: session.id,
-    newMessage: {role: 'user', parts: [{text: 'check status'}]},
-  }),
-)) {
+for await (const _event of runner.runAsync({
+  userId: 'user-1',
+  sessionId: session.id,
+  newMessage: {role: 'user', parts: [{text: 'check status'}]},
+})) {
   // Consume events.
 }
 
@@ -95,14 +92,12 @@ const updatedSession = await runner.sessionService.getSession({
 });
 const conversation = convertSessionToEvalInvocations(updatedSession);
 
-for await (const result of new Aclosing(
-  runEvals({
-    evalCasesByEvalSetId: {
-      demoSet: [{evalId: 'statusCase', conversation}],
-    },
-    rootAgent: agent,
-  }),
-)) {
+for await (const result of runEvals({
+  evalCasesByEvalSetId: {
+    demoSet: [{evalId: 'statusCase', conversation}],
+  },
+  rootAgent: agent,
+})) {
   process.stdout.write(
     `${result.eval_id}: ${EvalStatus[result.final_eval_status]}\n`,
   );
@@ -123,7 +118,7 @@ When `agentParentFolder` is given, `agentName` must be a single path segment ins
 
 When deploying to Vertex AI Agent Engine (`adk deploy agent_engine`, `adk deploy agent-engine`, `adk deploy reasoning_engine`, or `adk deploy reasoning-engine`), `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` defined in the agent directory's `.env` file are automatically resolved as the target Google Cloud project and region when `--project` or `--region` flags are omitted. If `--project` or `--region` is explicitly specified on the command line, the explicit CLI option takes precedence. Agent Engine deployments also set `spec.agentFramework` to `'google-adk'` when creating or updating a Reasoning Engine resource, and include `'spec.agent_framework'` in `updateMask` on updates.
 
-Because Vertex AI IAM fronts the deployed container, `adk deploy agent_engine` / `adk deploy reasoning_engine` automatically passes `--allow_unauthenticated_api` to the container startup command when `ADK_AUTH_TOKEN` is unset or empty across the resolved deployment environment (`.agent_engine_config.json`, the agent directory's `.env` file, and programmatic `DeployToAgentEngineOptions.env`). To add container-level bearer authentication, configure `ADK_AUTH_TOKEN` (which protects both the HTTP API and A2A and omits `--allow_unauthenticated_api`) or `ADK_A2A_AUTH_TOKEN` (which protects only `/a2a/*` routes) in the agent directory's `.env` file (or `.agent_engine_config.json` / `DeployToAgentEngineOptions.env`); the CLI validates non-empty tokens before staging and rejects CLI auth flags (`--auth_token`, `--a2a_auth_token`, `--auth_token_secret`, `--auth_token_secret_name`, and `--allow_unauthenticated_api`) on `adk deploy agent_engine` / `reasoning_engine`. Set `--adk_version` (default: this CLI's version) to a `@google/adk-devtools` version that supports the emitted server flags such as `--allow_unauthenticated_api`.
+Because Vertex AI IAM fronts the deployed container, `adk deploy agent_engine` / `adk deploy reasoning_engine` starts the container without ADK bearer authentication by default (logging a startup `SECURITY WARNING` when binding `0.0.0.0` without `ADK_AUTH_TOKEN`). To add container-level bearer authentication, configure `ADK_AUTH_TOKEN` (which protects both the HTTP API and A2A) or `ADK_A2A_AUTH_TOKEN` (which protects only `/a2a/*` routes) in the agent directory's `.env` file (or `.agent_engine_config.json` / `DeployToAgentEngineOptions.env`); the CLI validates non-empty tokens before staging, rejects unsupported CLI auth flags (`--auth_token`, `--a2a_auth_token`, `--auth_token_secret`, `--auth_token_secret_name`) on `adk deploy agent_engine` / `reasoning_engine`, redacts `=<value>` from unknown-option stderr errors, and displays `.env` / `.agent_engine_config.json` setup guidance. Set `--adk_version` (default: this CLI's version) to a `@google/adk-devtools` version compatible with the generated server flags.
 
 ### Agent Engine config file (`--agent_engine_config_file`)
 
@@ -154,21 +149,19 @@ The ADK CLI commands (`run`, `web`, `api_server` / `api-server`, `deploy cloud_r
 
 - `--auth-token, --auth_token <string>` (env `ADK_AUTH_TOKEN`, exported as `AUTH_TOKEN_ENV_VAR`): Configures a shared bearer token for HTTP API requests (and for A2A requests when `--a2a_auth_token` / `ADK_A2A_AUTH_TOKEN` is unset). Callers must send `Authorization: Bearer <token>`. Note that the bundled dev UI does not send bearer tokens, so `adk web --auth_token` is meant for API clients only. Both `adk web` and `adk api_server` also load `ADK_AUTH_TOKEN` and `ADK_A2A_AUTH_TOKEN` from the nearest `.env` file (with `override: true`), so a token added to `.env` for Agent Engine also takes effect locally where the dev UI cannot send bearer tokens.
 - `--a2a-auth-token, --a2a_auth_token <string>` (env `ADK_A2A_AUTH_TOKEN`, exported as `A2A_AUTH_TOKEN_ENV_VAR`): Sets an A2A-specific shared bearer token for `/a2a/*` routes, overriding the primary HTTP API authenticator on A2A paths.
-- `--allow-unauthenticated-api, --allow_unauthenticated_api` (default `false`): Explicit escape hatch allowing `adk api_server` or `adk web` to bind to a non-loopback host (such as `0.0.0.0`) without authentication configured. Logs a security warning at startup.
 
 In TypeScript, `ServerOptions` accepts:
 
 - `authentication?: AdkRequestAuthenticator`: Custom or built-in authenticator function (mutually exclusive with `authToken`).
 - `authToken?: string`: Shared bearer token (mutually exclusive with `authentication`; falls back to `ADK_AUTH_TOKEN`). Passing an explicit empty or whitespace-only string throws, whereas an empty `ADK_AUTH_TOKEN` environment variable counts as unset.
 - `a2aAuthToken?: string`: Shared bearer token for `/a2a/*` only (falls back to `ADK_A2A_AUTH_TOKEN`, then to `authentication` / `authToken` / `ADK_AUTH_TOKEN`). Passing an explicit empty or whitespace-only string throws, whereas an empty `ADK_A2A_AUTH_TOKEN` counts as unset.
-- `allowUnauthenticated?: boolean` (default `false`): Escape hatch for non-loopback binds without authentication.
 
 On the client side, `AdkApiClient` (`new AdkApiClient({backendUrl, authToken})`) attaches `Authorization: Bearer <token>` on all HTTP and SSE requests when `AdkApiClientConfig.authToken` is set, and `AdkApiClient.runAsync` forwards optional `invocationId` (making `newMessage` optional when resuming a paused invocation). `AdkApiClient.createSession` accepts `ApiCreateSessionRequest` (`{sessionId?, state?, events?}`) alongside `appName` and `userId` and sends them in the JSON body of `POST /apps/:appName/users/:userId/sessions` (`POST /apps/:appName/users/:userId/sessions/:sessionId` on `AdkApiServer` is deprecated). For conformance testing, `AdkWebServerClient` (`new AdkWebServerClient({baseUrl, timeoutMs, authToken}: AdkWebServerClientOptions)` implementing `AsyncDisposable`) provides `getSession`, `createSession`, `updateSession`, `deleteSession`, streaming `runAgent(request: RunAgentRequest, options?: RunAgentConformanceOptions)` over `POST /run_sse` (forwarding `invocationId` and omitting `newMessage` when undefined), and `close()`, applying `timeoutMs` per HTTP request and per header/chunk read phase in `runAgent`. `updateSession({appName, userId, sessionId, stateDelta})` sends `PATCH /apps/:appName/users/:userId/sessions/:sessionId` with `{stateDelta}` and returns the updated `Session`. When `options.mode` is `'record'` or `'replay'`, `runAgent` requires both `testCaseDir` and a non-negative safe integer `userMessageIndex` and attaches `_adk_recordings_config` or `_adk_replay_config` (`{dir, user_message_index, streaming_mode}`) to a shallow copy of `request.stateDelta` without mutating `request`.
 
-#### Loopback compatibility, fail-closed non-loopback binds, and public routes
+#### Loopback compatibility, non-loopback bind warnings, and public routes
 
-- **Loopback vs. non-loopback hosts:** The default `--host localhost` (as well as `127.0.0.0/8` and `::1`) permits unauthenticated local development when no authenticator or token is configured. Binding to a non-loopback host such as `--host 0.0.0.0` fails closed and throws in `new AdkApiServer(...)` unless `authentication`, `authToken`, `ADK_AUTH_TOKEN`, or `allowUnauthenticated: true` (`--allow_unauthenticated_api`) is configured.
-- **Public routes:** When authentication is active, the following routes remain public: `GET`/`HEAD /health`, `GET /` when `serveDebugUI` is `false`, `GET`/`HEAD /dev-ui/*` when `serveDebugUI` is `true`, and `GET /a2a/:appName/.well-known/agent-card.json` when `a2a` is enabled.
+- **Loopback vs. non-loopback hosts:** The default `--host localhost` (as well as `127.0.0.0/8` and `::1`) permits unauthenticated local development when no authenticator or token is configured. Binding to a non-loopback host such as `--host 0.0.0.0` without `authentication`, `authToken`, or `ADK_AUTH_TOKEN` logs a startup `SECURITY WARNING` and continues starting.
+- **Public routes:** When authentication is active, the following routes remain public: `GET`/`HEAD /health`, `GET`/`HEAD /`, `GET`/`HEAD /dev-ui/*` when `serveDebugUI` is `true`, and `GET /a2a/:appName/.well-known/agent-card.json` when `a2a` is enabled.
 - **Unauthorized responses:** Requests to any other route without valid credentials receive HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer realm="adk-api-server"` and `{error: 'Unauthorized'}`.
 
 #### Shared deployment tokens vs. per-user authenticators
@@ -228,7 +221,7 @@ When authentication is active and `enableDevRoutes` is `true`, all debug trace, 
 
 `AdkApiServer` exposes `PATCH /apps/:appName/users/:userId/sessions/:sessionId` on both `adk web` and `adk api_server` (regardless of `enableDevRoutes`) to update session state without running an agent.
 
-- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed `app:*`, `user:*`, `temp:*`, internal, or `__proto__` keys (checked via `assertCallerAllowedStateKeys`), return HTTP `400` before session lookup.
+- **Request body (`UpdateSessionRequest`):** Accepts `{stateDelta: Record<string, unknown>}` (or `{state_delta: ...}` at the JSON wire boundary). Missing, non-object, null, or conflicting aliases, as well as disallowed internal `__adk_internal_*` keys (bare or `app:`/`user:`/`temp:`-scoped), dangerous prototype keys (`__proto__`, `constructor`, `prototype`, bare or scoped), or nested own `__proto__` keys, return HTTP `400` before session lookup. Ordinary, `user:*`, and `temp:*` keys are allowed for all callers, while `app:*` keys are allowed only when authentication is disabled or the authenticated caller has `kind: 'service'` (returning HTTP `400` to `kind: 'user'` callers).
 - **Authorization, persistence, and response:** Enforces authentication (`401`) and `isUserAuthorizedForTarget(caller, userId)` (`403` before lookup), returns HTTP `404` (`{error: 'Session not found: <sessionId>'}`) when missing, appends a `p-<uuid>` user event with `actions.stateDelta`, and returns `publicSession(session)`.
 
 ### Resuming invocations over HTTP (`POST /run`, `POST /run_sse`)
@@ -277,7 +270,7 @@ Remaining limitations: `AdkApiServer` does not mount `RecordingsPlugin` or `Repl
 - **`ReplayPlugin` verification and tool execution:** `new ReplayPlugin(options?)` attaches loaded recordings at `_adk_replay_config._adk_replay_recordings`, verifies `LlmRequest` snapshots (ignoring `liveConnectConfig`, `toolsDict`, `config.httpOptions`, `config.labels`, `config.abortSignal`, `cacheConfig.createHttpOptions`, `cacheConfig.httpOptions`/`abortSignal`, empty `config`/`cacheConfig` objects, and nullish SDK fields) and strict per-agent tool call names/args/counts, skips `AgentTool` execution while invoking non-`AgentTool` tools for side effects (allowing throws only when the recorded `toolResponse.response` carries `'error'` and the throw is not an abort/cancellation), and returns deep-cloned tool responses so downstream `afterToolCallback` mutations do not alter cached recordings. Passing `(recordings, context)` directly to `new ReplayPlugin(recordings, context)` remains supported as a `@deprecated` legacy overload for `TestRunner`.
 - **Inner `AgentTool` runner isolation:** `AgentTool` strips `_adk*` state keys when initializing child sessions, so nested `AgentTool` runners do not inherit `_adk_recordings_config` or `_adk_replay_config`.
 - **Server usage with `--extra_plugins`:** `AdkApiServer` does not register `RecordingsPlugin` or `ReplayPlugin` by default. For local or CI `adk conformance` server runs, pass `--extra_plugins @google/adk-devtools#RecordingsPlugin` or `--extra_plugins @google/adk-devtools#ReplayPlugin` (or `ServerOptions.extraPlugins`).
-- **Trust-boundary guidance:** `_adk_recordings_config` and `_adk_replay_config` read filesystem paths (`dir`) from caller-writable session state, which is not blocked by `isCallerAllowedStateKey` or `assertCallerAllowedStateKeys`. Register `RecordingsPlugin` and `ReplayPlugin` (including via `--extra_plugins`) only in local or CI conformance test runners, never on shared or untrusted multi-tenant servers.
+- **Trust-boundary guidance:** `_adk_recordings_config` and `_adk_replay_config` read filesystem paths (`dir`) from caller-writable session state, which is permitted by caller state-key validation. Register `RecordingsPlugin` and `ReplayPlugin` (including via `--extra_plugins`) only in local or CI conformance test runners, never on shared or untrusted multi-tenant servers.
 
 ```bash
 # Attach RecordingsPlugin or ReplayPlugin to a local/CI conformance test server
@@ -289,7 +282,6 @@ The programmatic example below uses a deterministic `BaseLlm` stub so it runs of
 
 ```ts
 import {
-  Aclosing,
   BaseLlm,
   type BaseLlmConnection,
   closeRunners,
@@ -343,13 +335,11 @@ try {
       _adk_recordings_config: {dir: recordingsDir, user_message_index: 0},
     },
   });
-  for await (const _event of new Aclosing(
-    recordRunner.runAsync({
-      userId: 'user-1',
-      sessionId: recordSession.id,
-      newMessage: {role: 'user', parts: [{text: 'hello'}]},
-    }),
-  )) {
+  for await (const _event of recordRunner.runAsync({
+    userId: 'user-1',
+    sessionId: recordSession.id,
+    newMessage: {role: 'user', parts: [{text: 'hello'}]},
+  })) {
     // Drain recorded events.
   }
 
@@ -366,13 +356,11 @@ try {
       _adk_replay_config: {dir: recordingsDir, user_message_index: 0},
     },
   });
-  for await (const _event of new Aclosing(
-    replayRunner.runAsync({
-      userId: 'user-1',
-      sessionId: replaySession.id,
-      newMessage: {role: 'user', parts: [{text: 'hello'}]},
-    }),
-  )) {
+  for await (const _event of replayRunner.runAsync({
+    userId: 'user-1',
+    sessionId: replaySession.id,
+    newMessage: {role: 'user', parts: [{text: 'hello'}]},
+  })) {
     // Drain replayed events.
   }
 } finally {
@@ -412,7 +400,7 @@ adk web path/to/agents --reload_agents
 - **Custom `agent.json` card preservation:** When `<agents dir>/<appName>/agent.json` exists in directory mode — or `<dirname(agents_dir)>/agent.json` exists in single-file mode — `AdkApiServer` passes that file to `toA2a` so `GET /a2a/<appName>/.well-known/agent-card.json` preserves the card's configured `url` and metadata instead of overwriting `url` with `--host` and `--port`. `toA2a` requires an absolute `url` on the card (for example `http://localhost:8000/a2a/<appName>/jsonrpc` or `http://localhost:8000/a2a/<appName>/rest`).
 - **Auto-generated fallback and error isolation:** When no `agent.json` file exists — or when a custom `BaseAgentLoader` has no `agentsDir` or serves a multi-segment `appName` — `AdkApiServer` falls back to generating the `AgentCard` automatically from the agent definition. If loading `agent.json` or mounting one agent fails, `AdkApiServer` closes and evicts any newly created `Runner`, logs the error, and continues mounting the remaining A2A agents.
 
-`--a2a-auth-token, --a2a_auth_token <string>` sets an A2A-specific shared bearer token for `/a2a/*`, and callers must send `Authorization: Bearer <token>`. The `ADK_A2A_AUTH_TOKEN` environment variable sets the same token when the option is absent. Setting only `--a2a_auth_token` / `ADK_A2A_AUTH_TOKEN` protects `/a2a/*` without authenticating the primary HTTP API, so non-loopback binds still require primary API authentication (`--auth_token`, `ADK_AUTH_TOKEN`, or `authentication`) or `--allow_unauthenticated_api`. When neither `--a2a_auth_token` nor `ADK_A2A_AUTH_TOKEN` is set, A2A falls back to the server's primary `--auth_token` / `ADK_AUTH_TOKEN` or programmatic `authentication`. Without any configured authentication, loopback binds allow unauthenticated local testing, while non-loopback binds require `--allow_unauthenticated_api`.
+`--a2a-auth-token, --a2a_auth_token <string>` sets an A2A-specific shared bearer token for `/a2a/*`, and callers must send `Authorization: Bearer <token>`. The `ADK_A2A_AUTH_TOKEN` environment variable sets the same token when the option is absent. Setting only `--a2a_auth_token` / `ADK_A2A_AUTH_TOKEN` protects `/a2a/*` without authenticating the primary HTTP API, so non-loopback binds still log a startup `SECURITY WARNING` unless primary API authentication (`--auth_token`, `ADK_AUTH_TOKEN`, or `authentication`) is also configured. When neither `--a2a_auth_token` nor `ADK_A2A_AUTH_TOKEN` is set, A2A falls back to the server's primary `--auth_token` / `ADK_AUTH_TOKEN` or programmatic `authentication`. Without any configured authentication, loopback binds allow unauthenticated local testing, while non-loopback binds log a startup `SECURITY WARNING`.
 
 ```bash
 export ADK_A2A_AUTH_TOKEN=<token>
@@ -425,7 +413,7 @@ adk api_server path/to/agents --a2a
 
 `adk deploy cloud_run [agents_dir]` (`cloud-run`) stages bundled agent files into a private temporary directory, generates a `Dockerfile` starting `adk api_server` (or `adk web` with `--with_ui`) on `--host=0.0.0.0`, and runs `gcloud run deploy`. When `[agents_dir]` is omitted, `agentPath` defaults to `process.cwd()`.
 
-API authentication fails closed by default: `adk deploy cloud_run` refuses to deploy unless you provide application-level authentication or explicitly opt out with `--allow_unauthenticated_api`.
+ADK bearer-token authentication (`--auth_token`, `--auth_token_secret`, and `--a2a_auth_token`) is opt-in. If you pass `-- --allow-unauthenticated` without configuring API authentication (`--auth_token`, `--auth_token_secret`, or `ADK_AUTH_TOKEN` via `gcloud` flags before `--`), the CLI logs a `SECURITY WARNING`.
 
 ```bash
 # Recommended: mount ADK_AUTH_TOKEN from Secret Manager and require Cloud Run IAM
@@ -437,17 +425,17 @@ adk deploy cloud_run path/to/agent \
   -- --no-allow-unauthenticated --memory=1Gi --labels=env=prod
 ```
 
-When combining Cloud Run IAM (`-- --no-allow-unauthenticated`) with an ADK bearer token (`--auth_token_secret` or `--auth_token`), callers must send the Google IAM identity token in `X-Serverless-Authorization: Bearer <id_token>` and the ADK bearer token in `Authorization: Bearer <adk_token>`. Sending the Google IAM identity token in `Authorization` causes ADK's `bearerTokenAuthenticator` to compare it against `ADK_AUTH_TOKEN` and return `401 Unauthorized`. To rely solely on Cloud Run IAM without an ADK bearer token, deploy with `adk deploy cloud_run path/to/agent --allow_unauthenticated_api -- --no-allow-unauthenticated` instead.
+When combining Cloud Run IAM (`-- --no-allow-unauthenticated`) with an ADK bearer token (`--auth_token_secret` or `--auth_token`), callers must send the Google IAM identity token in `X-Serverless-Authorization: Bearer <id_token>` and the ADK bearer token in `Authorization: Bearer <adk_token>`. Sending the Google IAM identity token in `Authorization` causes ADK's `bearerTokenAuthenticator` to compare it against `ADK_AUTH_TOKEN` and return `401 Unauthorized`. To rely solely on Cloud Run IAM without an ADK bearer token, deploy with `adk deploy cloud_run path/to/agent -- --no-allow-unauthenticated` instead.
 
 Key options (all accept both `--snake_case` and `--kebab-case` spellings):
 
-- `--auth-token, --auth_token <string>`: Shared bearer token forwarded to Cloud Run as `ADK_AUTH_TOKEN` via `--update-env-vars` (never written into the generated `Dockerfile` or container image). Mutually exclusive with `--auth_token_secret`, and cannot contain commas (or Windows `cmd.exe` metacharacters `% ^ & | < > "` on Windows). Also protects `/a2a/*` when `--a2a_auth_token` is omitted.
+- `--auth-token, --auth_token <string>`: Shared bearer token forwarded to Cloud Run as `ADK_AUTH_TOKEN` via a `0o600` YAML `--flags-file` (`--update-env-vars`) stored inside a separate `0o700` temporary directory outside `tempFolder` (never written into `tempFolder`, the `Dockerfile`, or `--env-vars-file`, which wipes existing service env vars). Supports commas and Windows `cmd.exe` metacharacters on all platforms, is mutually exclusive with `--auth_token_secret`, and protects `/a2a/*` when `--a2a_auth_token` is omitted.
 - `--auth-token-secret, --auth_token_secret <secret:version>`: Secret Manager reference (`<secret>:<version>` or `projects/<project>/secrets/<secret>:<version>`) mounted as `ADK_AUTH_TOKEN` via Cloud Run `--update-secrets`. When migrating an existing service from `--auth_token`, remove the plain environment variable first (`gcloud run services update <service> --remove-env-vars=ADK_AUTH_TOKEN`) before switching.
-- `--a2a-auth-token, --a2a_auth_token <string>`: Optional A2A-specific shared bearer token forwarded as `ADK_A2A_AUTH_TOKEN` via `--update-env-vars` (never written into the image; same comma and Windows metacharacter restrictions as `--auth_token`). Whenever inline bearer tokens are passed via `--auth_token`, `--a2a_auth_token`, or `gcloud` env-var flags, `adk deploy cloud_run` caps `gcloud --verbosity` at `info` and sets `CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1` so `gcloud` does not log plaintext tokens to `stderr` or `~/.config/gcloud/logs`. If `--a2a` is enabled without any configured API or A2A token, the CLI prints a security warning.
-- `--allow-unauthenticated-api, --allow_unauthenticated_api`: Explicit opt-out that passes `--allow_unauthenticated_api` to the container startup command so the server binds to `0.0.0.0` without `ADK_AUTH_TOKEN` (for example, when relying solely on Cloud Run IAM, passing `ADK_AUTH_TOKEN` via `--env-vars-file`, or keeping an existing `ADK_AUTH_TOKEN` already set on the service). Because `--allow_unauthenticated_api` is baked into the container command, startup fail-closed protection is disabled if `ADK_AUTH_TOKEN` is omitted or misspelled in `--env-vars-file` or later removed from the Cloud Run service. Cannot be combined with API authentication (`--auth_token`, `--auth_token_secret`, or `ADK_AUTH_TOKEN` passed via `gcloud` flags). Passing `ADK_AUTH_TOKEN` directly via extra `gcloud` flags (`--set-env-vars`, `--update-env-vars`, `--set-secrets`, or `--update-secrets`) also satisfies the fail-closed check, while configuring `ADK_AUTH_TOKEN` or `ADK_A2A_AUTH_TOKEN` as both an environment variable and a secret binding is rejected.
-- **Extra `gcloud` flags and Cloud Run IAM passthrough (`-- --no-allow-unauthenticated` / `-- --allow-unauthenticated`):** Pass extra `gcloud` flags after `--` (or as `-`/`--flag=value` flags before `--`; space-separated extra `gcloud` option values must follow `--`). Cloud Run's `--no-allow-unauthenticated` and `--allow-unauthenticated` control Google Cloud IAM ingress to the service and are separate from ADK's application-level `--allow_unauthenticated_api` flag. For example, to require Cloud Run IAM without an additional ADK bearer token, run `adk deploy cloud_run . --allow_unauthenticated_api -- --no-allow-unauthenticated`; to expose the service publicly with ADK bearer-token auth, run `adk deploy cloud_run . --auth_token_secret <secret:version> -- --allow-unauthenticated`.
-  - **Conflict checks**: Extra arguments cannot override ADK-managed flags (`--source`, `--project`, `--port`, `--verbosity`, `--flags-file`, `--region` when set, env-var flags when `--auth_token` or `--a2a_auth_token` is set, or secret flags when `--auth_token_secret` is set).
-  - **Label merging**: Both `--labels=k1=v1,k2=v2` (single or repeated) and space-separated `--labels k1=v1` are merged with `created-by=adk` into a single `--labels` flag. Empty `--labels=` values are ignored without trailing commas, and `--labels` without a value throws `InputValidationError`.
+- `--a2a-auth-token, --a2a_auth_token <string>`: Optional A2A-specific shared bearer token forwarded as `ADK_A2A_AUTH_TOKEN` through the same private `--flags-file` (`--update-env-vars`, never written into the image). Whenever inline bearer tokens are passed via `--auth_token`, `--a2a_auth_token`, or `gcloud` env-var flags, `adk deploy cloud_run` caps `gcloud --verbosity` at `info` and sets `CLOUDSDK_CORE_DISABLE_FILE_LOGGING=1` and `CLOUDSDK_CORE_LOG_HTTP=0` so `gcloud` does not log plaintext tokens to `stderr` or `~/.config/gcloud/logs`. If `--a2a` is enabled without any configured API or A2A token, the CLI prints a security warning.
+- **Extra `gcloud` flags and Cloud Run IAM passthrough (`-- --no-allow-unauthenticated` / `-- --allow-unauthenticated`):** Pass extra `gcloud` flags after `--` (unknown flags before `--` are rejected by the CLI). Cloud Run's `--no-allow-unauthenticated` and `--allow-unauthenticated` control Google Cloud IAM ingress to the service. For example, to require Cloud Run IAM without an additional ADK bearer token, run `adk deploy cloud_run . -- --no-allow-unauthenticated`; to expose the service publicly with ADK bearer-token auth, run `adk deploy cloud_run . --auth_token_secret <secret:version> -- --allow-unauthenticated`.
+  - **Conflict checks**: Extra arguments before any nested `--` cannot override ADK-managed flags (`--source`, `--project`, `--port`, `--verbosity`, `--flags-file`, `--region` when set, `--log-http` when redacting logs, env-var flags when `--auth_token` or `--a2a_auth_token` is set, or secret flags when `--auth_token_secret` is set) or assign `ADK_AUTH_TOKEN` / `ADK_A2A_AUTH_TOKEN` as both an environment variable and a Secret Manager binding.
+  - **Label merging**: Both `--labels=k1=v1,k2=v2` (single or repeated) and space-separated `--labels k1=v1` before any nested `--` are merged with `created-by=adk` into a single `--labels` flag. Empty `--labels=` values are ignored without trailing commas, and `--labels` without a value throws `InputValidationError`.
+- **Windows `gcloud` execution:** On Windows, native `.exe`/`.com` tools (such as `kubectl`) spawn directly with `shell: false`, and `gcloud` runs directly through `CLOUDSDK_PYTHON` (or `<cloud-sdk>/platform/bundledpython/python.exe`) plus `<cloud-sdk>/lib/gcloud.py` with `shell: false`. If Python cannot be resolved and execution falls back to `gcloud.cmd`, the deployer fails closed on paths or arguments containing spaces (such as user temp directories with spaces) or `cmd.exe` metacharacters unless `CLOUDSDK_PYTHON` or a space-free `--temp_folder` is configured.
 - `--allow-origins, --allow_origins <string>`, `--log-level, --log_level <string>` (or `-v, --verbose`), `--a2a [boolean]`, `--otel-to-cloud` / `--with-cloud-trace`, `--adk-version`, and the `--session-service-uri`, `--artifact-service-uri`, and `--memory-service-uri` options.
 - `--with-ui, --with_ui [boolean]`: Deploys `adk web` instead of `adk api_server` and logs a warning because ADK Web is intended for development only and has access to all data.
 
@@ -455,7 +443,7 @@ Key options (all accept both `--snake_case` and `--kebab-case` spellings):
 
 `adk deploy gke [agents_dir]` stages compiled agent bundles into a private temporary directory (`0o700`), builds and pushes a timestamp-tagged container image (`gcr.io/<project>/<serviceName>:<YYYYMMDD-HHMMSS>`) with Cloud Build (`gcloud builds submit`), writes a Kubernetes manifest (`deployment.yaml`, mode `0o600` without following symlinks where supported) containing an `apps/v1` `Deployment`, a `v1` `Service`, and (when inline tokens are supplied) an `Opaque` `Secret`, fetches cluster credentials via `gcloud container clusters get-credentials`, applies the manifest with `kubectl apply -f`, and removes temporary staging files on exit. Because each deploy builds a new timestamp-tagged image, `kubectl apply` rolls out the updated Pods automatically; no token-derived hash annotation is written into `Deployment` metadata (preserving the `deployments/get` vs. `secrets/get` RBAC boundary), so after rotating a `Secret` in place without rebuilding the image, run `kubectl rollout restart deployment/<serviceName>` (printed after authenticated deploys).
 
-API authentication fails closed by default: `adk deploy gke` refuses to deploy unless `--auth_token`, `--auth_token_secret_name`, or `--allow_unauthenticated_api` is provided.
+ADK bearer-token authentication (`--auth_token` and `--auth_token_secret_name`) is opt-in. `adk deploy gke` defaults to `'ClusterIP'` and logs a `SECURITY WARNING` when deploying a `LoadBalancer` or `NodePort` `Service` without API authentication (or when `--a2a` is enabled without authentication).
 
 ```bash
 adk deploy gke path/to/agent \
@@ -476,7 +464,6 @@ Key options (all accept both `--snake_case` and `--kebab-case` spellings):
 - `--auth-token, --auth_token <string>`: Shared bearer token for the HTTP API (and A2A fallback). Emits a Kubernetes `Opaque` `Secret` named `<serviceName>-auth` (hashed if needed to fit the 63-character label limit) and mounts `ADK_AUTH_TOKEN` via `valueFrom.secretKeyRef`. Mutually exclusive with `--auth_token_secret_name`. Tokens are never written into the `Dockerfile` or image.
 - `--auth-token-secret-name, --auth_token_secret_name <string>`: Name of an existing Kubernetes `Secret` (valid RFC 1123 DNS subdomain) containing an `ADK_AUTH_TOKEN` key to mount via `valueFrom.secretKeyRef` instead of generating a new `Secret`.
 - `--a2a-auth-token, --a2a_auth_token <string>`: Optional A2A-specific shared bearer token. Stored in the generated `<serviceName>-auth` `Secret` (or a separate `<serviceName>-auth-a2a` `Secret` when combined with `--auth_token_secret_name`) and mounted as `ADK_A2A_AUTH_TOKEN` via `valueFrom.secretKeyRef`.
-- `--allow-unauthenticated-api, --allow_unauthenticated_api`: Explicit opt-out that passes `--allow_unauthenticated_api` to the container startup command so the server binds to `0.0.0.0` without `ADK_AUTH_TOKEN`. Cannot be combined with `--auth_token` or `--auth_token_secret_name`.
 - **Health probes and `--with_ui`:** API-server deployments include HTTP `/health` `startupProbe` (`periodSeconds: 5`, `failureThreshold: 24`), `readinessProbe`, and `livenessProbe` on the container port. `--with-ui, --with_ui [boolean]` omits those probes and logs a development-only security warning.
 - `--port <number>` (default `8000`), `--app-name, --app_name <string>`, `--temp-folder, --temp_folder <string>`, `--adk-version, --adk_version [string]`, `--allow-origins, --allow_origins <string>`, `--otel-to-cloud, --otel_to_cloud [boolean]`, `--trace-to-cloud, --trace_to_cloud [boolean]`, `--a2a [boolean]`, and the `--session-service-uri`, `--artifact-service-uri`, and `--memory-service-uri` options.
 
@@ -558,11 +545,11 @@ On the CLI, `adk web`, `adk api_server` (`api-server`), `adk run`, `adk eval`, `
 
 1. Calls `resetFunc()` when provided.
 2. Creates an isolated session whose id starts with `EVAL_SESSION_ID_PREFIX` (`'___eval___session___'`) and whose state is populated via `createEmptyState`.
-3. Runs every user turn in the case through a `Runner` (consuming each `runner.runAsync` stream inside `Aclosing` so `return(undefined)` runs deterministically on early exit or rejection) and converts the recorded session with `convertSessionToEvalFormat`.
+3. Runs every user turn in the case through a `Runner` (closing each `runner.runAsync` stream deterministically on early exit or rejection) and converts the recorded session with `convertSessionToEvalFormat`.
 4. Scores each requested `EvalMetric`:
    - `TOOL_TRAJECTORY_SCORE_KEY` (`'tool_trajectory_avg_score'`): `1.0` for a turn when the actual `expected_tool_use` list matches the expected list in length, `tool_name`, and deep `tool_input`; `0.0` otherwise.
    - `RESPONSE_MATCH_SCORE_KEY` (`'response_match_score'`) and `RESPONSE_EVALUATION_SCORE_KEY` (`'response_evaluation_score'`): unigram ROUGE-1 F1 score in `[0, 1]` between the expected `reference` and the actual `reference`.
-5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also wrap its generator in `Aclosing` for deterministic stream cleanup.
+5. Yields an `EvalResult` (`EvalCaseResult`) with `eval_set_id`, `session_details`, per-invocation and overall metric results, and sets `final_eval_status` to `EvalStatus.PASSED`, `EvalStatus.FAILED`, or `EvalStatus.NOT_EVALUATED`. Callers consuming `runEvals` (including `adk eval` and `AdkApiServer`) also finalize its generator deterministically on early exit.
 
 `prettyPrintEvalResult(evalResult)` formats an `EvalCaseResult` (`EvalResult`) as wrapped vertical plain-text sections on `process.stdout` with case status, overall metric lines (`Metric: ..., Status: ..., Score: ..., Threshold: ...`), and per-invocation prompt, expected/actual responses, formatted tool calls, and metric statuses (using `(none)` for empty strings and `'N/A'` when `score` is `undefined`). Passing `--print_detailed_results` (`--print-detailed-results`) to `adk eval` prints the `Eval Run Summary` followed by `prettyPrintEvalResult` output for each case.
 

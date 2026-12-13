@@ -7,7 +7,10 @@
 import {GcsArtifactService, InputValidationError} from '@google/adk';
 import type {Part} from '@google/genai';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
-import {runArtifactServiceTests} from './artifact_service_test_utils.js';
+import {
+  runArtifactReferenceAndValidationTests,
+  runArtifactServiceTests,
+} from './artifact_service_test_utils.js';
 
 const {StorageMock, storageMock} = vi.hoisted(() => {
   class FakeGcsFile {
@@ -35,6 +38,7 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
         data: Buffer.isBuffer(data) ? data : Buffer.from(data),
         metadata,
         contentType: options?.metadata?.contentType ?? options?.contentType,
+        timeCreated: new Date().toISOString(),
       });
     }
 
@@ -47,13 +51,25 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
     }
 
     async getMetadata(): Promise<
-      [{contentType?: string; metadata?: Record<string, unknown>}]
+      [
+        {
+          contentType?: string;
+          metadata?: Record<string, unknown>;
+          timeCreated?: string;
+        },
+      ]
     > {
       const file = this.bucket.files.get(this.name);
       if (!file) {
         throw new Error(`File not found: ${this.name}`);
       }
-      return [{contentType: file.contentType, metadata: file.metadata}];
+      return [
+        {
+          contentType: file.contentType,
+          metadata: file.metadata,
+          timeCreated: file.timeCreated,
+        },
+      ];
     }
 
     async delete(): Promise<void> {
@@ -76,6 +92,7 @@ const {StorageMock, storageMock} = vi.hoisted(() => {
         data: Buffer;
         metadata: Record<string, unknown>;
         contentType?: string;
+        timeCreated?: string;
       }
     >();
 
@@ -129,7 +146,17 @@ describe('GcsArtifactService', () => {
     async () => {
       storageMock.buckets.clear();
     },
-    true,
+    {stringifiesCustomMetadata: true, invalidVersionBehavior: 'reject'},
+  );
+
+  runArtifactReferenceAndValidationTests(
+    async () => {
+      storageMock.buckets.clear();
+      return new GcsArtifactService(bucketName);
+    },
+    async () => {
+      storageMock.buckets.clear();
+    },
   );
 
   describe('customMetadata GCS shape', () => {
@@ -722,36 +749,106 @@ describe('GcsArtifactService', () => {
       },
     );
 
-    it('rejects reserved sessionId user across session-scoped operations and listArtifactKeys before contacting GCS', async () => {
+    it('rejects reserved sessionId user for non-user-prefixed files across session-scoped operations before contacting GCS', async () => {
       const reservedRequest = {...validRequest, sessionId: 'user'};
+      const expectedError = new InputValidationError(
+        "Invalid sessionId: 'user' is reserved for user-scoped artifacts.",
+      );
 
       await expect(
         service.saveArtifact({...reservedRequest, artifact: {text: 'payload'}}),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.loadArtifact(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.deleteArtifact(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.listVersions(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
+      ).rejects.toThrow(expectedError);
+      await expect(service.loadArtifact(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(service.deleteArtifact(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
+      await expect(service.listVersions(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
       await expect(
         service.listArtifactVersions(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.getArtifactVersion(reservedRequest),
-      ).rejects.toBeInstanceOf(InputValidationError);
-      await expect(
-        service.listArtifactKeys({
-          appName: validRequest.appName,
-          userId: validRequest.userId,
-          sessionId: 'user',
-        }),
-      ).rejects.toBeInstanceOf(InputValidationError);
+      ).rejects.toThrow(expectedError);
+      await expect(service.getArtifactVersion(reservedRequest)).rejects.toThrow(
+        expectedError,
+      );
 
       expect(StorageMock).not.toHaveBeenCalled();
+    });
+
+    it('allows user-scoped artifacts and single-listing listArtifactKeys when sessionId is user', async () => {
+      const userScopedRequest = {
+        ...validRequest,
+        sessionId: 'user',
+        filename: 'user:pref.txt',
+      };
+
+      await expect(
+        service.saveArtifact({
+          ...userScopedRequest,
+          artifact: {text: 'user-pref'},
+        }),
+      ).resolves.toBe(0);
+
+      const bucket = storageMock.bucket(bucketName);
+      const getFilesSpy = vi.spyOn(bucket, 'getFiles');
+
+      try {
+        expect((await service.loadArtifact(userScopedRequest))?.text).toBe(
+          'user-pref',
+        );
+        expect(await service.listVersions(userScopedRequest)).toEqual([0]);
+        expect(
+          await service.listArtifactVersions(userScopedRequest),
+        ).toHaveLength(1);
+        expect(
+          (await service.getArtifactVersion(userScopedRequest))?.version,
+        ).toBe(0);
+        getFilesSpy.mockClear();
+        expect(
+          await service.listArtifactKeys({
+            appName: validRequest.appName,
+            userId: validRequest.userId,
+            sessionId: 'user',
+          }),
+        ).toEqual(['user:pref.txt']);
+        expect(getFilesSpy).toHaveBeenCalledTimes(1);
+        expect(getFilesSpy).toHaveBeenLastCalledWith({
+          prefix: `${validRequest.appName}/${validRequest.userId}/user/`,
+        });
+
+        await service.deleteArtifact(userScopedRequest);
+        expect(await service.loadArtifact(userScopedRequest)).toBeUndefined();
+      } finally {
+        getFilesSpy.mockRestore();
+      }
+    });
+
+    it('accepts +, :, Unicode, spaces, and non-traversal leading dots in appName, userId, and sessionId', async () => {
+      const request = {
+        appName: 'app:v1+prod',
+        userId: 'alice+work@example.com',
+        sessionId: '.hidden session José',
+        filename: 'notes.txt',
+      };
+
+      const version = await service.saveArtifact({
+        ...request,
+        artifact: {text: 'hello unicode'},
+      });
+
+      expect(version).toBe(0);
+      expect((await service.loadArtifact(request))?.text).toBe('hello unicode');
+      expect(
+        await service.listArtifactKeys({
+          appName: request.appName,
+          userId: request.userId,
+          sessionId: request.sessionId,
+        }),
+      ).toEqual(['notes.txt']);
+      await service.deleteArtifact(request);
+      expect(await service.loadArtifact(request)).toBeUndefined();
     });
 
     it.each([-1, 1.5])(
@@ -887,6 +984,271 @@ describe('GcsArtifactService', () => {
       } finally {
         getFilesSpy.mockRestore();
       }
+    });
+  });
+
+  describe('version metadata, internal key filtering, and pre-flight validation', () => {
+    const scope = {
+      appName: 'test-app',
+      userId: 'test-user',
+      sessionId: 'test-session',
+    };
+
+    beforeEach(() => {
+      storageMock.buckets.clear();
+      StorageMock.mockClear();
+    });
+
+    it('populates createTime from metadata.timeCreated and falls back to adkFileMimeType', async () => {
+      const fixedTimeMs = Date.UTC(2025, 0, 1, 12, 0, 0);
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(fixedTimeMs);
+        const service = new GcsArtifactService(bucketName);
+
+        await service.saveArtifact({
+          ...scope,
+          filename: 'note.txt',
+          artifact: {text: 'v0'},
+          customMetadata: {tag: 'first'},
+        });
+        await service.saveArtifact({
+          ...scope,
+          filename: 'note.txt',
+          artifact: {text: 'v1'},
+          customMetadata: {tag: 'second'},
+        });
+
+        const versions = await service.listArtifactVersions({
+          ...scope,
+          filename: 'note.txt',
+        });
+        expect(versions).toEqual([
+          {
+            version: 0,
+            mimeType: 'text/plain',
+            createTime: fixedTimeMs,
+            customMetadata: {tag: 'first'},
+            canonicalUri:
+              'https://storage.googleapis.com/test-bucket/test-app/test-user/test-session/note.txt/0',
+          },
+          {
+            version: 1,
+            mimeType: 'text/plain',
+            createTime: fixedTimeMs,
+            customMetadata: {tag: 'second'},
+            canonicalUri:
+              'https://storage.googleapis.com/test-bucket/test-app/test-user/test-session/note.txt/1',
+          },
+        ]);
+
+        // When timeCreated is absent and contentType is omitted, createTime is
+        // undefined and mimeType falls back to adkFileMimeType.
+        storageMock
+          .bucket(bucketName)
+          .files.set('test-app/test-user/test-session/legacy.pdf/0', {
+            data: Buffer.alloc(0),
+            metadata: {
+              adkFileUri: 'gs://bucket/legacy.pdf',
+              adkFileMimeType: 'application/pdf',
+            },
+          });
+
+        const legacyVersion = await service.getArtifactVersion({
+          ...scope,
+          filename: 'legacy.pdf',
+          version: 0,
+        });
+        expect(legacyVersion?.createTime).toBeUndefined();
+        expect(legacyVersion?.mimeType).toBe('application/pdf');
+
+        // When both adkFileMimeType and a default contentType exist, adkFileMimeType wins.
+        storageMock
+          .bucket(bucketName)
+          .files.set('test-app/test-user/test-session/override.pdf/0', {
+            data: Buffer.alloc(0),
+            metadata: {
+              adkFileUri: 'gs://bucket/override.pdf',
+              adkFileMimeType: 'application/pdf',
+            },
+            contentType: 'application/octet-stream',
+          });
+
+        const overrideVersion = await service.getArtifactVersion({
+          ...scope,
+          filename: 'override.pdf',
+          version: 0,
+        });
+        const overrideVersions = await service.listArtifactVersions({
+          ...scope,
+          filename: 'override.pdf',
+        });
+        const overrideLoaded = await service.loadArtifact({
+          ...scope,
+          filename: 'override.pdf',
+          version: 0,
+        });
+        expect(overrideVersion?.mimeType).toBe('application/pdf');
+        expect(overrideVersions[0]?.mimeType).toBe('application/pdf');
+        expect(overrideLoaded?.fileData?.mimeType).toBe('application/pdf');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('strips internal bookkeeping keys from customMetadata on save and read', async () => {
+      const service = new GcsArtifactService(bucketName);
+      const binaryData = Buffer.from('REAL BYTES').toString('base64');
+
+      await service.saveArtifact({
+        ...scope,
+        filename: 'data.bin',
+        artifact: {
+          inlineData: {data: binaryData, mimeType: 'application/octet-stream'},
+        },
+        customMetadata: {
+          adkDisplayName: 'spoofed',
+          adkIsText: 'true',
+          adkFileUri: 'gs://attacker/other.bin',
+          adkFileMimeType: 'text/plain',
+          file_uri: 'gs://attacker/legacy.bin',
+          origin: 'unit-test',
+        },
+      });
+
+      const loaded = await service.loadArtifact({
+        ...scope,
+        filename: 'data.bin',
+      });
+      expect(loaded).toEqual({
+        inlineData: {
+          data: binaryData,
+          mimeType: 'application/octet-stream',
+        },
+      });
+
+      const entry = storageMock
+        .bucket(bucketName)
+        .files.get('test-app/test-user/test-session/data.bin/0');
+      expect(entry?.metadata).toEqual({origin: 'unit-test'});
+
+      // Inject legacy file_uri directly on the blob and verify reads hide it.
+      if (entry) {
+        entry.metadata['file_uri'] = 'gs://legacy-bucket/data.bin';
+      }
+      const versionMeta = await service.getArtifactVersion({
+        ...scope,
+        filename: 'data.bin',
+      });
+      expect(versionMeta?.customMetadata).toEqual({origin: 'unit-test'});
+      const allVersions = await service.listArtifactVersions({
+        ...scope,
+        filename: 'data.bin',
+      });
+      expect(allVersions.map((v) => v.customMetadata)).toEqual([
+        {origin: 'unit-test'},
+      ]);
+    });
+
+    it('preserves fileData displayName and normalizes empty adkDisplayName to undefined', async () => {
+      const service = new GcsArtifactService(bucketName);
+
+      await service.saveArtifact({
+        ...scope,
+        filename: 'report.pdf',
+        artifact: {
+          fileData: {
+            fileUri: 'gs://my-bucket/report.pdf',
+            mimeType: 'application/pdf',
+            displayName: 'Quarterly report (final).pdf',
+          },
+        },
+      });
+
+      const loaded = await service.loadArtifact({
+        ...scope,
+        filename: 'report.pdf',
+      });
+      expect(loaded).toEqual({
+        fileData: {
+          fileUri: 'gs://my-bucket/report.pdf',
+          mimeType: 'application/pdf',
+          displayName: 'Quarterly report (final).pdf',
+        },
+      });
+
+      storageMock
+        .bucket(bucketName)
+        .files.set('test-app/test-user/test-session/empty-name.pdf/0', {
+          data: Buffer.alloc(0),
+          metadata: {
+            adkFileUri: 'gs://my-bucket/empty-name.pdf',
+            adkDisplayName: '',
+          },
+          contentType: 'application/pdf',
+        });
+
+      const loadedEmptyName = await service.loadArtifact({
+        ...scope,
+        filename: 'empty-name.pdf',
+      });
+      expect(loadedEmptyName).toEqual({
+        fileData: {
+          fileUri: 'gs://my-bucket/empty-name.pdf',
+          mimeType: 'application/pdf',
+        },
+      });
+      expect(loadedEmptyName?.fileData?.displayName).toBeUndefined();
+    });
+
+    it('falls back to legacy file_uri metadata when adkFileUri is absent', async () => {
+      const service = new GcsArtifactService(bucketName);
+
+      storageMock
+        .bucket(bucketName)
+        .files.set('test-app/test-user/test-session/old-report.pdf/0', {
+          data: Buffer.alloc(0),
+          metadata: {file_uri: 'gs://my-bucket/old-report.pdf'},
+          contentType: 'application/pdf',
+        });
+
+      const loaded = await service.loadArtifact({
+        ...scope,
+        filename: 'old-report.pdf',
+      });
+      expect(loaded).toEqual({
+        fileData: {
+          fileUri: 'gs://my-bucket/old-report.pdf',
+          mimeType: 'application/pdf',
+        },
+      });
+    });
+
+    it('rejects invalid payloads and out-of-scope artifact:// references before contacting GCS', async () => {
+      const service = new GcsArtifactService(bucketName);
+      const invalidPayloads: Part[] = [
+        {inlineData: {mimeType: 'image/png'}},
+        {fileData: {fileUri: ''}},
+        {fileData: {fileUri: 'artifact://apps/app/invalid'}},
+        {
+          fileData: {
+            fileUri:
+              'artifact://apps/other-app/users/test-user/artifacts/user:secret.txt/versions/0',
+          },
+        },
+      ];
+
+      for (const artifact of invalidPayloads) {
+        await expect(
+          service.saveArtifact({
+            ...scope,
+            filename: 'ref.txt',
+            artifact,
+          }),
+        ).rejects.toBeInstanceOf(InputValidationError);
+      }
+
+      expect(StorageMock).not.toHaveBeenCalled();
     });
   });
 });

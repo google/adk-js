@@ -84,6 +84,7 @@ export class ApigeeLlm extends Gemini {
     project,
     headers,
     retryOptions,
+    speechConfig,
   }: ApigeeLlmParams) {
     if (!validateModel(model)) {
       throw new Error(
@@ -97,6 +98,7 @@ export class ApigeeLlm extends Gemini {
       ...apigeeToGeminiInitParams({model, vertexai, project, location, apiKey}),
       headers,
       retryOptions,
+      speechConfig,
     });
 
     this.proxyUrl = proxyUrl ?? '';

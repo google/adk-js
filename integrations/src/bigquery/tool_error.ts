@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-const MAX_CAUSE_DEPTH = 32;
+import {isInvocationCancellation} from '@google/adk/internal';
+
+export {isInvocationCancellation};
 
 /**
  * Structured error result returned by BigQuery tools on failure.
@@ -50,46 +52,6 @@ function createAbortError(signal: AbortSignal): Error {
   const error = new Error(message, {cause: signal.reason});
   error.name = 'AbortError';
   return error;
-}
-
-/**
- * Returns true when `error` represents an invocation cancellation after
- * `signal` has aborted, walking up to 32 `cause` levels.
- */
-export function isInvocationCancellation(
-  error: unknown,
-  signal?: AbortSignal,
-): boolean {
-  if (!signal?.aborted) {
-    return false;
-  }
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < MAX_CAUSE_DEPTH && !seen.has(current); depth++) {
-    if (Object.is(current, signal.reason)) {
-      return true;
-    }
-    seen.add(current);
-    if (typeof current !== 'object' || current === null) {
-      return false;
-    }
-    try {
-      if (
-        'name' in current &&
-        (current.name === 'AbortError' ||
-          current.name === 'InvocationAbortedError')
-      ) {
-        return true;
-      }
-      if (!('cause' in current)) {
-        return false;
-      }
-      current = current.cause;
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 /**

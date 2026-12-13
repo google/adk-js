@@ -7,25 +7,27 @@
 import {
   ComputerUseTool,
   Context,
+  createCacheMetadata,
+  createContextCacheConfig,
+  createSession,
   Gemini,
   GeminiContextCacheManager,
+  geminiInitParams,
   GeminiParams,
   GoogleLLMVariant,
   InputValidationError,
   InvocationContext,
-  LLMRegistry,
   LlmAgent,
+  LLMRegistry,
   LlmRequest,
   LlmResponse,
   PluginManager,
-  createCacheMetadata,
-  createContextCacheConfig,
-  createSession,
-  geminiInitParams,
   version,
 } from '@google/adk';
 import {
   type CallableTool,
+  type Content,
+  type ContentUnion,
   Environment,
   FinishReason,
   FunctionCallingConfigMode,
@@ -34,13 +36,41 @@ import {
   HttpOptions,
   Modality,
   Part,
+  type SpeechConfig,
   type Tool,
   Type,
 } from '@google/genai';
-import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {context, trace} from '@opentelemetry/api';
+import {AsyncLocalStorageContextManager} from '@opentelemetry/context-async-hooks';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import {generateCacheFingerprint} from '../../src/models/gemini_context_cache_manager.js';
-import {buildRequestLog} from '../../src/models/google_llm.js';
-import {logger} from '../../src/utils/logger.js';
+import {
+  buildRequestLog,
+  sanitizeForJson,
+  type SanitizeForJsonOptions,
+} from '../../src/models/google_llm.js';
+import {
+  getLogger,
+  type Logger,
+  logger,
+  LogLevel,
+  setLogger,
+  setLogLevel,
+} from '../../src/utils/logger.js';
 import {GeminiStreamingResponseAggregator} from '../../src/utils/streaming_utils.js';
 
 vi.mock('@google/genai', async (importOriginal) => {
@@ -169,6 +199,21 @@ describe('GoogleLlm', () => {
         }),
       }),
     );
+  });
+
+  it('stores speechConfig when provided and leaves it undefined when omitted', () => {
+    const speechConfig: SpeechConfig = {
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: 'Kore',
+        },
+      },
+    };
+    const configured = new Gemini({apiKey: 'test-key', speechConfig});
+    const unconfigured = new Gemini({apiKey: 'test-key'});
+
+    expect(configured.speechConfig).toEqual(speechConfig);
+    expect(unconfigured.speechConfig).toBeUndefined();
   });
 
   it('should initialize liveApiClient with only tracking headers and apiVersion', () => {
@@ -2181,6 +2226,71 @@ describe('GoogleLlm', () => {
         }),
       );
     });
+
+    function voiceConfig(voiceName: string): SpeechConfig {
+      return {
+        voiceConfig: {
+          prebuiltVoiceConfig: {voiceName},
+        },
+      };
+    }
+
+    it.each<{
+      label: string;
+      geminiVoice?: string;
+      requestVoice?: string;
+      expectedVoice?: string;
+    }>([
+      {
+        label:
+          'uses Gemini speechConfig when liveConnectConfig.speechConfig is unset',
+        geminiVoice: 'Kore',
+        expectedVoice: 'Kore',
+      },
+      {
+        label:
+          'uses liveConnectConfig.speechConfig when Gemini speechConfig is unset',
+        requestVoice: 'Kore',
+        expectedVoice: 'Kore',
+      },
+      {
+        label:
+          'overrides liveConnectConfig.speechConfig with Gemini speechConfig when both are set',
+        geminiVoice: 'Puck',
+        requestVoice: 'Zephyr',
+        expectedVoice: 'Puck',
+      },
+      {
+        label:
+          'leaves liveConnectConfig.speechConfig undefined when neither Gemini nor request sets it',
+      },
+    ])('$label', async ({geminiVoice, requestVoice, expectedVoice}) => {
+      const llm = new TestGemini({
+        apiKey: 'test-key',
+        ...(geminiVoice ? {speechConfig: voiceConfig(geminiVoice)} : {}),
+      });
+      const request: LlmRequest = {
+        model: 'gemini-2.5-flash',
+        contents: [],
+        liveConnectConfig: requestVoice
+          ? {speechConfig: voiceConfig(requestVoice)}
+          : {},
+        config: {},
+        toolsDict: {},
+      };
+
+      const connection = await llm.connect(request);
+
+      expect(connection).toBeDefined();
+      const connectMock = vi.mocked(llm.liveApiClient.live.connect);
+      expect(connectMock).toHaveBeenCalledTimes(1);
+      expect(connectMock.mock.calls[0]?.[0]?.config?.speechConfig).toEqual(
+        expectedVoice ? voiceConfig(expectedVoice) : undefined,
+      );
+      expect(request.liveConnectConfig.speechConfig).toEqual(
+        requestVoice ? voiceConfig(requestVoice) : undefined,
+      );
+    });
   });
 
   describe('liveApiVersion', () => {
@@ -2204,54 +2314,42 @@ describe('GoogleLlm', () => {
   });
 
   describe('supportedModels', () => {
-    it('defines regex patterns matching supported Gemini model names and Vertex endpoints', () => {
-      expect(Gemini.supportedModels).toEqual(
-        expect.arrayContaining([
-          /^gemini-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
-          /^model-optimizer-[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
-          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/endpoints\/[a-zA-Z0-9_-]+$/,
-          /^projects\/[a-zA-Z0-9_-]+\/locations\/[a-zA-Z0-9_-]+\/publishers\/google\/models\/gemini[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/,
-        ]),
+    const matchesSupportedModel = (model: string) =>
+      Gemini.supportedModels.some((pattern) =>
+        typeof pattern === 'string' ? pattern === model : pattern.test(model),
       );
 
-      const isSupported = (model: string) =>
-        Gemini.supportedModels.some((pattern) =>
-          typeof pattern === 'string' ? pattern === model : pattern.test(model),
-        );
-
-      expect(isSupported('gemini-1.5-flash')).toBe(true);
-      expect(isSupported('gemini-1.5-pro')).toBe(true);
-      expect(isSupported('model-optimizer-exp-04-09')).toBe(true);
-      expect(isSupported('custom-model-optimizer-foo')).toBe(false);
-      expect(LLMRegistry.resolve('model-optimizer-exp-04-09')).toBe(Gemini);
-      expect(isSupported('projects/p/locations/l/endpoints/e')).toBe(true);
-      expect(
-        isSupported(
-          'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
-        ),
-      ).toBe(true);
-      expect(isSupported('unsupported-model')).toBe(false);
-    });
-
-    it('accepts valid Gemini, model-optimizer, and Vertex model names and rejects traversal or delimiter injection across all supportedModels patterns', () => {
-      const matchesSupportedModel = (model: string) =>
-        Gemini.supportedModels.some((pattern) =>
-          typeof pattern === 'string' ? pattern === model : pattern.test(model),
-        );
-
+    it('matches Gemini, model-optimizer, dotted/domain-scoped Vertex projects, and @-pinned publisher models', () => {
       const validModels = [
         'gemini-1.5-flash',
+        'gemini-1.5-pro',
         'gemini-2.5-flash',
         'model-optimizer-exp-04-09',
+        'projects/p/locations/l/endpoints/e',
         'projects/my-project_1/locations/us-central1/endpoints/123456',
+        'projects/my.project/locations/us-central1/endpoints/123456',
+        'projects/google.com:my-proj/locations/us-central1/endpoints/123456',
+        'projects/my-sub.example.com:my-proj/locations/us-central1/endpoints/123456',
+        'projects/p/locations/l/publishers/google/models/gemini-1.5-pro',
         'projects/my-project_1/locations/us-central1/publishers/google/models/gemini-1.5-pro',
         'projects/my-project_1/locations/global/publishers/google/models/gemini-2.5-flash',
+        'projects/my.project/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/google.com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@v1.0',
+        'projects/google.com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash@001',
       ];
       for (const model of validModels) {
         expect(matchesSupportedModel(model)).toBe(true);
         expect(LLMRegistry.resolve(model)).toBe(Gemini);
       }
 
+      expect(matchesSupportedModel('custom-model-optimizer-foo')).toBe(false);
+      expect(matchesSupportedModel('unsupported-model')).toBe(false);
+      expect(() => LLMRegistry.resolve('unsupported-model')).toThrow();
+    });
+
+    it('rejects traversal, malformed @-pins, non-domain colons, and delimiter injection across all supportedModels patterns', () => {
       const invalidModels = [
         'prefix/gemini-2.5-flash',
         'gemini-2.5-flash/../../endpoints/123?q=1#frag:predict',
@@ -2268,23 +2366,72 @@ describe('GoogleLlm', () => {
         'prefix/projects/p/locations/l/endpoints/e',
         'projects/p/locations/l/endpoints/e/extra',
         'projects/../locations/l/endpoints/e',
+        'projects/p..q/locations/l/endpoints/e',
+        'projects/google..com:my-proj/locations/us-central1/endpoints/e',
+        'projects/-.-:p/locations/l/endpoints/e',
+        'projects/-example.com:my-proj/locations/us-central1/endpoints/e',
+        'projects/example-.com:my-proj/locations/us-central1/endpoints/e',
+        'projects/my-proj:action/locations/us-central1/endpoints/e',
+        'projects/C:evil/locations/us-central1/endpoints/e',
+        'projects/-bad/locations/us-central1/endpoints/e',
+        'projects/_bad/locations/us-central1/endpoints/e',
+        'projects/google.com:-bad/locations/us-central1/endpoints/e',
+        'projects/google.com:_bad/locations/us-central1/publishers/google/models/gemini-2.0-flash',
         'projects/p/locations/../endpoints/e',
         'projects/p/locations/l/endpoints/e?foo=1',
         'projects/p/locations/l/endpoints/e#frag',
+        'projects/p/locations/l/endpoints/e%20',
         'projects/p/locations/l/endpoints/e:predict',
+        'projects/p/locations/l/endpoints/e with space',
+        'projects/p/locations/l/endpoints/e\n',
+        'projects/p\\evil/locations/l/endpoints/e',
         'prefix/projects/p/locations/l/publishers/google/models/gemini-2.5-flash',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash/extra',
+        'projects/my-proj:action/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/google..com:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
+        'projects/example.com-:my-proj/locations/us-central1/publishers/google/models/gemini-2.0-flash',
         'projects/p/locations/../publishers/google/models/gemini-2.5-flash',
         'projects/p/locations/../publishers/google/models/gemini-2.5-flash?q=1',
         'projects/p/locations/l/publishers/google/models/gemini-1..5',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash.',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash?q=1',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash#frag',
+        'projects/p/locations/l/publishers/google/models/gemini-2.5-flash%20',
         'projects/p/locations/l/publishers/google/models/gemini-2.5-flash:generateContent',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001..2',
+        'projects/p/locations/l/publishers/google/models/gemini-2.0-flash@001:predict',
       ];
       for (const model of invalidModels) {
         expect(matchesSupportedModel(model)).toBe(false);
         expect(() => LLMRegistry.resolve(model)).toThrow();
+      }
+    });
+
+    it('matches gemma-4 models and rejects gemma-3 and malformed gemma-4 names', () => {
+      for (const model of [
+        'gemma-4',
+        'gemma-4-31b-it',
+        'gemma-4n-e4b-it',
+        'gemma-4.1-it',
+      ]) {
+        expect(matchesSupportedModel(model)).toBe(true);
+        expect(LLMRegistry.resolve(model)).toBe(Gemini);
+      }
+
+      expect(matchesSupportedModel('gemma-3-27b-it')).toBe(false);
+      expect(LLMRegistry.resolve('gemma-3-27b-it')).not.toBe(Gemini);
+
+      for (const invalidGemma4 of [
+        'gemma-4/evil',
+        'gemma-4..1',
+        'gemma-4.',
+        'gemma-4?q=1',
+        'gemma-4#frag',
+        'gemma-4:generateContent',
+      ]) {
+        expect(matchesSupportedModel(invalidGemma4)).toBe(false);
+        expect(() => LLMRegistry.resolve(invalidGemma4)).toThrow();
       }
     });
   });
@@ -3134,7 +3281,15 @@ describe('Gemini context caching integration', () => {
 });
 
 describe('buildRequestLog', () => {
+  let savedLogger: Logger;
+
+  beforeEach(() => {
+    savedLogger = getLogger();
+  });
+
   afterEach(() => {
+    setLogger(savedLogger);
+    setLogLevel(LogLevel.INFO);
     vi.restoreAllMocks();
   });
 
@@ -3399,6 +3554,7 @@ describe('buildRequestLog', () => {
       toolsDict: {},
     };
 
+    setLogLevel(LogLevel.DEBUG);
     for await (const _ of gemini.generateContentAsync(request, false)) {
       // consume response
     }
@@ -3477,7 +3633,7 @@ describe('buildRequestLog', () => {
   });
 
   it('does not fail Gemini.generateContentAsync when debug logging throws', async () => {
-    vi.spyOn(logger, 'debug').mockImplementation(() => {
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {
       throw new Error('debug logger unavailable');
     });
     const gemini = new Gemini({apiKey: 'test-key', model: 'gemini-2.5-flash'});
@@ -3491,6 +3647,7 @@ describe('buildRequestLog', () => {
     });
 
     const responses: LlmResponse[] = [];
+    setLogLevel(LogLevel.DEBUG);
     for await (const response of gemini.generateContentAsync(
       {
         model: 'gemini-2.5-flash',
@@ -3503,7 +3660,437 @@ describe('buildRequestLog', () => {
       responses.push(response);
     }
 
+    expect(debugSpy).toHaveBeenCalledTimes(2);
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.stringContaining('LLM Request:'),
+    );
+    expect(debugSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'Failed to build request log: debug logger unavailable',
+      ),
+    );
     expect(responses).toHaveLength(1);
     expect(responses[0]?.content?.parts?.[0]?.text).toBe('ok');
+  });
+
+  const inlineSystemData = {
+    data: 'secret-system-inline-bytes',
+    mimeType: 'image/png',
+    displayName: 'system-diagram.png',
+  };
+
+  it.each<{label: string; systemInstruction: ContentUnion}>([
+    {
+      label: 'Content',
+      systemInstruction: {
+        role: 'system',
+        parts: [{text: 'Follow diagram.'}, {inlineData: inlineSystemData}],
+      },
+    },
+    {label: 'single Part', systemInstruction: {inlineData: inlineSystemData}},
+    {
+      label: 'PartUnion array',
+      systemInstruction: ['Follow diagram.', {inlineData: inlineSystemData}],
+    },
+  ])(
+    'redacts inlineData.data in buildSystemInstructionLog for $label systemInstruction',
+    ({systemInstruction}) => {
+      const logOutput = buildRequestLog({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {systemInstruction},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+
+      const sysSection = logOutput
+        .split('System Instruction:')[1]
+        ?.split('---')[0];
+      expect(sysSection).toContain('"mimeType":"image/png"');
+      expect(sysSection).toContain('"displayName":"system-diagram.png"');
+      expect(sysSection).not.toContain('secret-system-inline-bytes');
+      expect(inlineSystemData.data).toBe('secret-system-inline-bytes');
+    },
+  );
+
+  it.each<{label: string; systemInstruction: ContentUnion}>([
+    {
+      label: 'Content.parts',
+      systemInstruction: Object.defineProperty<Content>(
+        {role: 'system'},
+        'parts',
+        {
+          enumerable: true,
+          get() {
+            throw new Error('parts getter failed');
+          },
+        },
+      ),
+    },
+    {
+      label: 'Part.inlineData',
+      systemInstruction: [
+        Object.defineProperty<Part>({}, 'inlineData', {
+          enumerable: true,
+          get() {
+            throw new Error('inlineData getter failed');
+          },
+        }),
+      ],
+    },
+  ])(
+    'returns <error building system instruction log> when $label getter throws',
+    ({systemInstruction}) => {
+      const logOutput = buildRequestLog({
+        model: 'gemini-2.5-flash',
+        contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+        config: {systemInstruction},
+        liveConnectConfig: {},
+        toolsDict: {},
+      });
+      expect(logOutput).toContain('<error building system instruction log>');
+    },
+  );
+
+  function createMockGeminiWithSchemaProbe() {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+    });
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+    const schemaGetterSpy = vi.fn(() => ({type: 'object'}));
+    const config: NonNullable<LlmRequest['config']> = {};
+    Object.defineProperty(config, 'responseJsonSchema', {
+      enumerable: true,
+      get: schemaGetterSpy,
+    });
+    const request: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      config,
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    return {gemini, request, schemaGetterSpy};
+  }
+
+  const customLoggerWithoutIsLevelEnabled: Logger = {
+    setLogLevel: () => {},
+    log: () => {},
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  };
+
+  it.each([
+    {
+      label: 'LogLevel.INFO',
+      configure: () => setLogLevel(LogLevel.INFO),
+      expectedCalls: 0,
+    },
+    {
+      label: 'setLogger(null)',
+      configure: () => setLogger(null),
+      expectedCalls: 0,
+    },
+    {
+      label: 'custom logger without isLevelEnabled',
+      configure: () => setLogger(customLoggerWithoutIsLevelEnabled),
+      expectedCalls: 1,
+    },
+  ])(
+    'gates buildRequestLog and logger.debug ($label)',
+    async ({configure, expectedCalls}) => {
+      const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => {});
+      const {gemini, request, schemaGetterSpy} =
+        createMockGeminiWithSchemaProbe();
+
+      configure();
+      for await (const _ of gemini.generateContentAsync(request, false)) {
+        // consume response
+      }
+
+      expect(debugSpy).toHaveBeenCalledTimes(expectedCalls);
+      expect(schemaGetterSpy).toHaveBeenCalledTimes(expectedCalls);
+    },
+  );
+});
+
+describe('sanitizeForJson', () => {
+  const paddedBuffer = new Uint8Array([0, 1, 2, 3]).buffer;
+
+  it.each<{
+    name: string;
+    input: () => unknown;
+    options?: SanitizeForJsonOptions;
+    expected: unknown;
+  }>([
+    {
+      name: 'masks binary views as [Binary] in log mode',
+      input: () => new Int16Array(paddedBuffer, 2, 1),
+      expected: '[Binary]',
+    },
+    {
+      name: 'base64-encodes sliced ArrayBufferView honoring byteOffset in functionResponse mode',
+      input: () => new Int16Array(paddedBuffer, 2, 1),
+      options: {mode: 'functionResponse'},
+      expected: 'AgM=',
+    },
+    {
+      name: 'falls back to error name for empty-message Error in log mode',
+      input: () => new Error(''),
+      expected: 'Error',
+    },
+    {
+      name: 'formats Error via formatError in functionResponse mode',
+      input: () => new Error(''),
+      options: {mode: 'functionResponse'},
+      expected: 'Unknown error',
+    },
+    {
+      name: 'formats AbortSignal and CallableTool placeholders in log mode',
+      input: () => ({
+        signal: new AbortController().signal,
+        tool: {tool: async () => ({}), callTool: async () => []},
+      }),
+      expected: {signal: '[AbortSignal]', tool: '[CallableTool]'},
+    },
+    {
+      name: 'serializes Map as entry tuples in log mode',
+      input: () => new Map([['a', 1]]),
+      expected: [['a', 1]],
+    },
+    {
+      name: 'ignores toJSON in log mode',
+      input: () =>
+        new (class {
+          raw = 'kept';
+          toJSON() {
+            return {ignored: true};
+          }
+        })(),
+      expected: {raw: 'kept'},
+    },
+    {
+      name: 'maps undefined toJSON return value to null in functionResponse mode',
+      input: () => ({toJSON: () => undefined}),
+      options: {mode: 'functionResponse'},
+      expected: null,
+    },
+    {
+      name: 'falls through when toJSON returns this in functionResponse mode',
+      input: () =>
+        new (class {
+          kept = 'value';
+          toJSON() {
+            return this;
+          }
+        })(),
+      options: {mode: 'functionResponse'},
+      expected: {kept: 'value'},
+    },
+  ])('$name', ({input, options, expected}) => {
+    expect(sanitizeForJson(input(), options)).toEqual(expected);
+  });
+
+  it('replaces throwing getters by default, rethrows when configured, and propagates throwing toJSON in functionResponse mode', () => {
+    const throwingObj: Record<string, unknown> = {ok: 1};
+    Object.defineProperty(throwingObj, 'bad', {
+      enumerable: true,
+      get() {
+        throw new Error('getter boom');
+      },
+    });
+    const throwingToJson = Object.defineProperty({}, 'toJSON', {
+      get() {
+        throw new Error('toJSON boom');
+      },
+    });
+
+    expect(sanitizeForJson(throwingObj)).toEqual({ok: 1, bad: '[Unreadable]'});
+    expect(() =>
+      sanitizeForJson(throwingObj, {rethrowGetterErrors: true}),
+    ).toThrow('getter boom');
+    expect(sanitizeForJson(throwingToJson)).toEqual({});
+    expect(() =>
+      sanitizeForJson(throwingToJson, {mode: 'functionResponse'}),
+    ).toThrow('toJSON boom');
+  });
+});
+
+describe('Gemini context caching telemetry', () => {
+  const spanExporter = new InMemorySpanExporter();
+  const contextManager = new AsyncLocalStorageContextManager();
+  const tracerProvider = new BasicTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(spanExporter)],
+  });
+
+  beforeAll(() => {
+    context.setGlobalContextManager(contextManager.enable());
+    trace.setGlobalTracerProvider(tracerProvider);
+  });
+
+  afterAll(async () => {
+    await tracerProvider.shutdown();
+    trace.disable();
+    context.disable();
+    contextManager.disable();
+  });
+
+  beforeEach(() => {
+    spanExporter.reset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function createCachingRequest(
+    cacheMetadata?: LlmRequest['cacheMetadata'],
+  ): LlmRequest {
+    return {
+      model: 'gemini-2.5-flash',
+      contents: [
+        {role: 'user', parts: [{text: 'Earlier question'}]},
+        {role: 'model', parts: [{text: 'Earlier answer'}]},
+        {role: 'user', parts: [{text: 'Current question'}]},
+      ],
+      config: {
+        systemInstruction: 'You are a helpful assistant.',
+        tools: [
+          {functionDeclarations: [{name: 'lookup', description: 'Lookup'}]},
+        ],
+      },
+      liveConnectConfig: {},
+      toolsDict: {},
+      cacheConfig: createContextCacheConfig({
+        cacheIntervals: 10,
+        ttlSeconds: 1800,
+        minTokens: 100,
+      }),
+      cacheMetadata,
+    };
+  }
+
+  function createStubbedGemini(useInteractionsApi = false): Gemini {
+    const gemini = new Gemini({
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+      useInteractionsApi,
+    });
+    gemini.apiClient.models.generateContent = vi.fn().mockResolvedValue({
+      candidates: [
+        {
+          content: {role: 'model', parts: [{text: 'ok'}]},
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    });
+    return gemini;
+  }
+
+  it('emits fingerprint_only on turn 1 and nests create_cache under active_cache handle_context_caching on turn 2', async () => {
+    const gemini = createStubbedGemini();
+    const createdCacheName =
+      'projects/test/locations/us-central1/cachedContents/created123';
+    gemini.apiClient.caches.create = vi
+      .fn()
+      .mockResolvedValue({name: createdCacheName});
+
+    const turn1Responses: LlmResponse[] = [];
+    for await (const response of gemini.generateContentAsync(
+      createCachingRequest(),
+      false,
+    )) {
+      turn1Responses.push(response);
+    }
+
+    const turn1HandleSpans = spanExporter
+      .getFinishedSpans()
+      .filter((span) => span.name === 'handle_context_caching');
+    expect(turn1HandleSpans).toHaveLength(1);
+    expect(turn1HandleSpans[0].attributes['cache_action']).toBe(
+      'fingerprint_only',
+    );
+    expect(turn1HandleSpans[0].attributes).not.toHaveProperty('cache_name');
+    expect(
+      spanExporter
+        .getFinishedSpans()
+        .filter((span) => span.name === 'create_cache'),
+    ).toHaveLength(0);
+
+    spanExporter.reset();
+    const turn2Request = createCachingRequest(turn1Responses[0]?.cacheMetadata);
+    turn2Request.cacheableContentsTokenCount = 30_000;
+
+    for await (const _ of gemini.generateContentAsync(turn2Request, false)) {
+      // consume response
+    }
+
+    const spans = spanExporter.getFinishedSpans();
+    const handleSpans = spans.filter(
+      (span) => span.name === 'handle_context_caching',
+    );
+    const createSpans = spans.filter((span) => span.name === 'create_cache');
+    expect(handleSpans).toHaveLength(1);
+    expect(createSpans).toHaveLength(1);
+    expect(handleSpans[0].attributes['cache_action']).toBe('active_cache');
+    expect(handleSpans[0].attributes['cache_name']).toBe(createdCacheName);
+    expect(createSpans[0].parentSpanContext?.spanId).toBe(
+      handleSpans[0].spanContext().spanId,
+    );
+    expect(createSpans[0].attributes['cache_contents_count']).toBe(2);
+    expect(createSpans[0].attributes['model']).toBe('gemini-2.5-flash');
+    expect(createSpans[0].attributes['ttl_seconds']).toBe(1800);
+    expect(createSpans[0].attributes['cache_name']).toBe(createdCacheName);
+  });
+
+  it('does not emit handle_context_caching when cacheConfig is unset or useInteractionsApi is true', async () => {
+    const gemini = createStubbedGemini();
+    const requestWithoutCacheConfig: LlmRequest = {
+      model: 'gemini-2.5-flash',
+      contents: [{role: 'user', parts: [{text: 'Hello'}]}],
+      liveConnectConfig: {},
+      toolsDict: {},
+    };
+    for await (const _ of gemini.generateContentAsync(
+      requestWithoutCacheConfig,
+      false,
+    )) {
+      // consume response
+    }
+
+    const interactionsGemini = createStubbedGemini(true);
+    Reflect.set(
+      interactionsGemini.apiClient.interactions,
+      'create',
+      vi.fn().mockResolvedValue({
+        id: 'inter-1',
+        status: 'completed',
+        steps: [{type: 'model_output', content: [{type: 'text', text: 'ok'}]}],
+      }),
+    );
+    for await (const _ of interactionsGemini.generateContentAsync(
+      createCachingRequest(),
+      false,
+    )) {
+      // consume response
+    }
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(
+      spans.filter((span) => span.name === 'handle_context_caching'),
+    ).toHaveLength(0);
+    expect(spans.filter((span) => span.name === 'create_cache')).toHaveLength(
+      0,
+    );
   });
 });

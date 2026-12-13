@@ -5,10 +5,18 @@
  */
 
 import {
+  App,
+  BaseLlm,
+  type BaseLlmConnection,
   createEvent,
+  createResumabilityConfig,
   createSession,
+  type Event,
+  getFunctionCalls,
+  InMemoryRunner,
   InvocationContext,
   LlmAgent,
+  LongRunningFunctionTool,
   PluginManager,
 } from '@google/adk';
 import {Content, FinishReason, FunctionCall, Part} from '@google/genai';
@@ -394,7 +402,7 @@ describe('ReflectAndRetryModelPlugin', () => {
       ).toBe(1);
     });
 
-    it('preserves GLOBAL and custom user scopes while dropping INVOCATION counts even after a paused run', async () => {
+    it('preserves GLOBAL, custom user, and paused INVOCATION scopes until the resumed run completes', async () => {
       // GLOBAL scope survives afterRunCallback.
       const globalPlugin = new ReflectAndRetryModelPlugin({
         maxRetries: 3,
@@ -447,8 +455,8 @@ describe('ReflectAndRetryModelPlugin', () => {
         secondUser?.content?.parts?.[0]?.functionCall?.args?.['retry_count'],
       ).toBe(2);
 
-      // Paused invocation drops INVOCATION scope on afterRunCallback so paused
-      // turns do not leak entries when Runner.runAsync mints a new invocation ID.
+      // Paused invocation with a pending agent LRO response keeps INVOCATION
+      // scope on afterRunCallback until a user response answers it.
       const pausedPlugin = new ReflectAndRetryModelPlugin({maxRetries: 3});
       const pausedRun = createRealModelContext({
         invocationId: 'inv-model-paused',
@@ -464,6 +472,22 @@ describe('ReflectAndRetryModelPlugin', () => {
               ],
             },
           }),
+          createEvent({
+            invocationId: 'inv-model-paused',
+            author: 'rootAgent',
+            content: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: 'lro-1',
+                    name: 'waitTool',
+                    response: {status: 'pending'},
+                  },
+                },
+              ],
+            },
+          }),
         ],
       });
       await pausedPlugin.afterModelCallback({
@@ -473,16 +497,153 @@ describe('ReflectAndRetryModelPlugin', () => {
       await pausedPlugin.afterRunCallback({
         invocationContext: pausedRun.invocationContext,
       });
-      const afterPauseClear = await pausedPlugin.afterModelCallback({
+      const whilePaused = await pausedPlugin.afterModelCallback({
         callbackContext: pausedRun.callbackContext,
         llmResponse: malformedResponse,
       });
       expect(
-        afterPauseClear?.content?.parts?.[0]?.functionCall?.args?.[
-          'retry_count'
-        ],
+        whilePaused?.content?.parts?.[0]?.functionCall?.args?.['retry_count'],
+      ).toBe(2);
+
+      pausedRun.invocationContext.session.events.push(
+        createEvent({
+          invocationId: 'inv-model-paused',
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: 'lro-1',
+                  name: 'waitTool',
+                  response: {approved: true},
+                },
+              },
+            ],
+          },
+        }),
+      );
+      await pausedPlugin.afterRunCallback({
+        invocationContext: pausedRun.invocationContext,
+      });
+      const afterClear = await pausedPlugin.afterModelCallback({
+        callbackContext: pausedRun.callbackContext,
+        llmResponse: malformedResponse,
+      });
+      expect(
+        afterClear?.content?.parts?.[0]?.functionCall?.args?.['retry_count'],
       ).toBe(1);
     });
+
+    it.each([true, false])(
+      'retains INVOCATION retry counts across LRO pause and clears after resumed completion (isResumable=%s)',
+      async (isResumable) => {
+        class ScriptedModelLlm extends BaseLlm {
+          private index = 0;
+          constructor(private readonly responses: readonly LlmResponse[]) {
+            super({model: 'gemini-flash-latest'});
+          }
+          override async *generateContentAsync(): AsyncGenerator<
+            LlmResponse,
+            void,
+            void
+          > {
+            yield this.responses[this.index++] ?? {
+              content: {role: 'model', parts: [{text: 'done'}]},
+            };
+          }
+          override async connect(): Promise<BaseLlmConnection> {
+            throw new Error('Live connection not used in this test.');
+          }
+        }
+        const plugin = new ReflectAndRetryModelPlugin({maxRetries: 1});
+        const waitForApproval = new LongRunningFunctionTool({
+          name: 'waitForApproval',
+          description: 'Pauses.',
+          execute: () => undefined,
+        });
+        let step = 0;
+        const runner = new InMemoryRunner({
+          app: new App({
+            name: 'model-lro-pause-app',
+            rootAgent: new LlmAgent({
+              name: 'rootAgent',
+              model: new ScriptedModelLlm([
+                malformedResponse,
+                malformedResponse,
+              ]),
+              tools: [waitForApproval],
+              beforeModelCallback: () =>
+                ++step === 2
+                  ? {
+                      content: {
+                        role: 'model',
+                        parts: [
+                          {functionCall: {name: 'waitForApproval', args: {}}},
+                        ],
+                      },
+                    }
+                  : undefined,
+            }),
+            plugins: [plugin],
+            resumabilityConfig: isResumable
+              ? createResumabilityConfig({isResumable: true})
+              : undefined,
+          }),
+        });
+        const session = await runner.sessionService.createSession({
+          appName: 'model-lro-pause-app',
+          userId: 'user-1',
+        });
+        const collect = async (s: AsyncGenerator<Event, void, undefined>) => {
+          const out: Event[] = [];
+          for await (const e of s) out.push(e);
+          return out;
+        };
+        const turn1 = await collect(
+          runner.runAsync({
+            userId: 'user-1',
+            sessionId: session.id,
+            newMessage: {role: 'user', parts: [{text: 'go'}]},
+          }),
+        );
+        const invId = turn1[0]?.invocationId ?? '';
+        const waitFc = turn1
+          .flatMap(getFunctionCalls)
+          .find((fc) => fc.name === 'waitForApproval');
+        const turn2 = await collect(
+          runner.runAsync({
+            userId: 'user-1',
+            sessionId: session.id,
+            newMessage: {
+              role: 'user',
+              parts: [
+                {
+                  functionResponse: {
+                    id: waitFc?.id,
+                    name: 'waitForApproval',
+                    response: {approved: true},
+                  },
+                },
+              ],
+            },
+          }),
+        );
+        expect(turn2[0]?.invocationId).toBe(invId);
+        expect(turn2.find((e) => e.errorCode !== undefined)?.errorCode).toBe(
+          'UNKNOWN_ERROR',
+        );
+
+        const probe = await plugin.afterModelCallback({
+          callbackContext: createRealModelContext({invocationId: invId})
+            .callbackContext,
+          llmResponse: malformedResponse,
+        });
+        expect(
+          probe?.content?.parts?.[0]?.functionCall?.args?.['retry_count'],
+        ).toBe(1);
+      },
+    );
 
     it('linearizes afterRunCallback cleanup behind a queued increment on the same invocation scope', async () => {
       const plugin = new ReflectAndRetryModelPlugin({maxRetries: 3});

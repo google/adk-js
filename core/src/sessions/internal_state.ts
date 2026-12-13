@@ -266,23 +266,33 @@ export function publicState(
 }
 
 /**
- * Returns whether `key` is safe for an untrusted caller to set in session
- * state, rejecting scoped (`app:`, `user:`, `temp:`), ADK-internal, and
- * prototype-polluting keys.
+ * Returns whether `key` is safe for a caller to set in session state, allowing
+ * ordinary, `user:`, and `temp:` keys while rejecting ADK-internal
+ * (`__adk_internal_*`) and prototype-polluting keys (bare or scoped).
+ *
+ * App-scoped (`app:`) keys are shared across every user of an app, so they are
+ * rejected unless `options?.allowAppState` is explicitly `true` (for
+ * `kind: 'service'` callers or unauthenticated local servers).
  */
-export function isCallerAllowedStateKey(key: string): boolean {
-  if (SCOPE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+export function isCallerAllowedStateKey(
+  key: string,
+  options?: {readonly allowAppState?: boolean},
+): boolean {
+  if (!options?.allowAppState && key.startsWith('app:')) {
     return false;
   }
   if (isInternalStateKey(key)) {
     return false;
   }
-  return !DANGEROUS_PROTOTYPE_KEYS.has(key);
+  return !isDangerousPrototypeKey(key);
 }
 
 /**
  * Validates that `state` is a plain object whose top-level keys are allowed for
- * untrusted callers and that contains no nested own `__proto__` properties.
+ * callers and that contains no nested own `__proto__` properties.
+ *
+ * Rejects `app:`-scoped keys unless `options?.allowAppState` is explicitly
+ * `true`.
  *
  * @throws {InputValidationError} When `state` is not a plain object or contains
  *     a disallowed top-level key or nested own `__proto__` key.
@@ -290,6 +300,7 @@ export function isCallerAllowedStateKey(key: string): boolean {
 export function assertCallerAllowedStateKeys(
   state: unknown,
   fieldName: string,
+  options?: {readonly allowAppState?: boolean},
 ): asserts state is Record<string, unknown> {
   if (!isPlainObject(state)) {
     throw new InputValidationError(`${fieldName} must be a plain object.`);
@@ -300,7 +311,7 @@ export function assertCallerAllowedStateKeys(
     );
   }
   for (const key of Object.keys(state)) {
-    if (!isCallerAllowedStateKey(key)) {
+    if (!isCallerAllowedStateKey(key, options)) {
       throw new InputValidationError(
         `${fieldName} contains disallowed state key ${JSON.stringify(key)}.`,
       );

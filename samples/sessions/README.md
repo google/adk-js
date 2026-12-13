@@ -12,7 +12,7 @@ This sample demonstrates how session state is scoped. One agent writes a session
 - `app:totalTurns`, an app key, so it counts turns across every user of the app.
 - `temp:lastMessage`, a temporary key, so the session service never stores it.
 
-The `main()` driver creates a session with the padded id `'  first-session  '`, which the service stores as `'first-session'`. It runs two turns in that session and one in a second session for the same user, and prints the state that `getSession` returns after each turn. In the second session, `user:visits` and `app:totalTurns` continue from the first session, `user:locale` keeps its value, `turnCount` starts again at `1`, and `temp:lastMessage` is absent everywhere.
+The `main()` driver creates a session with the padded id `'  first-session  '`, which the service stores as `'first-session'`. It runs two turns in that session, one turn in a second session for `'user-1'`, and one turn for `'user-2'`, printing the state that `getSession` returns after each turn. In `'user-1'`'s second session, `user:visits` and `app:totalTurns` continue from the first session, `user:locale` keeps its value, `turnCount` starts again at `1`, and `temp:lastMessage` is absent everywhere. In `'user-2'`'s session, `app:totalTurns` continues from `'user-1'`, while `user:visits` and `turnCount` start at `1`. Finally, `main()` calls `listSessions({appName})` without `userId` to list sessions across both users.
 
 ## Sample Inputs
 

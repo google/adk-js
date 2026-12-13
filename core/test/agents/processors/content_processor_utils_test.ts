@@ -3182,3 +3182,220 @@ describe('getCurrentTurnContents with live session events', () => {
     expect(getCurrentTurnContents(events, LIVE_AGENT_NAME)).toEqual(expected);
   });
 });
+
+describe('actions.compaction events', () => {
+  it('emits actions.compaction.compactedContent as native model content without content or isCompacted', () => {
+    const compactionEvent = createEvent({
+      invocationId: 'inv-compaction',
+      author: 'user',
+      timestamp: 200,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 200,
+          compactedContent: {
+            role: 'model',
+            parts: [{text: 'Native model summary'}],
+          },
+        },
+      }),
+    });
+
+    const contents = getContents([compactionEvent], 'myAgent');
+
+    expect(contents).toEqual([
+      {role: 'model', parts: [{text: 'Native model summary'}]},
+    ]);
+  });
+
+  it('defaults omitted compactedContent role to model and avoids foreign-agent wrapping', () => {
+    const foreignAuthoredCompaction = createEvent({
+      invocationId: 'inv-compaction',
+      author: 'otherAgent',
+      timestamp: 300,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 300,
+          compactedContent: {
+            parts: [{text: 'Summary without explicit role'}],
+          },
+        },
+      }),
+    });
+
+    expect(getContents([foreignAuthoredCompaction], 'myAgent')).toEqual([
+      {role: 'model', parts: [{text: 'Summary without explicit role'}]},
+    ]);
+    expect(getContents([foreignAuthoredCompaction], '')).toEqual([
+      {role: 'model', parts: [{text: 'Summary without explicit role'}]},
+    ]);
+  });
+
+  it('respects branch visibility and isolationScope on actions.compaction events', () => {
+    const hiddenBranchSummary = createEvent({
+      invocationId: 'inv-branch-b',
+      author: 'user',
+      branch: 'root.agentB',
+      timestamp: 100,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 50,
+          endTimestamp: 100,
+          compactedContent: {role: 'model', parts: [{text: 'Agent B summary'}]},
+        },
+      }),
+    });
+    const peerScopeSummary = createEvent({
+      invocationId: 'inv-peer',
+      author: 'user',
+      isolationScope: 'peerScope',
+      timestamp: 150,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 150,
+          compactedContent: {role: 'model', parts: [{text: 'Peer summary'}]},
+        },
+      }),
+    });
+    const visibleAncestorSummary = createEvent({
+      invocationId: 'inv-root',
+      author: 'user',
+      branch: 'root',
+      timestamp: 200,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 150,
+          endTimestamp: 200,
+          compactedContent: {role: 'model', parts: [{text: 'Root summary'}]},
+        },
+      }),
+    });
+
+    const contents = getContents(
+      [hiddenBranchSummary, peerScopeSummary, visibleAncestorSummary],
+      'agentA',
+      'root.agentA',
+      'currentScope',
+    );
+
+    expect(contents).toEqual([
+      {role: 'model', parts: [{text: 'Root summary'}]},
+    ]);
+  });
+
+  it('skips user-authored actions.compaction events when finding the current turn start', () => {
+    const compactionOnly = [
+      createEvent({
+        invocationId: 'inv-c1',
+        author: 'user',
+        timestamp: 200,
+        content: {role: 'model', parts: [{text: 'Summary text'}]},
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 100,
+            endTimestamp: 200,
+            compactedContent: {role: 'model', parts: [{text: 'Summary text'}]},
+          },
+        }),
+      }),
+    ];
+
+    expect(getCurrentTurnContents(compactionOnly, 'myAgent')).toEqual([]);
+
+    const withTrailingCompaction = [
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        timestamp: 100,
+        content: {role: 'user', parts: [{text: 'First turn'}]},
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'user',
+        timestamp: 300,
+        content: {role: 'user', parts: [{text: 'Current turn'}]},
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'myAgent',
+        timestamp: 350,
+        content: {role: 'model', parts: [{text: 'Agent reply'}]},
+      }),
+      ...compactionOnly,
+    ];
+
+    expect(getCurrentTurnContents(withTrailingCompaction, 'myAgent')).toEqual([
+      {role: 'user', parts: [{text: 'Current turn'}]},
+      {role: 'model', parts: [{text: 'Agent reply'}]},
+      {role: 'model', parts: [{text: 'Summary text'}]},
+    ]);
+  });
+
+  it('omits unrenderable actions.compaction events without splitting utterances and strips live-artifact parts non-mutatingly', () => {
+    const events = [
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        inputTranscription: {text: 'Hello ', finished: false},
+      }),
+      createEvent({
+        invocationId: 'inv-compact-thought',
+        author: 'user',
+        timestamp: 200,
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 100,
+            endTimestamp: 200,
+            compactedContent: {
+              role: 'model',
+              parts: [{thought: true, text: 'hidden'}],
+            },
+          },
+        }),
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'user',
+        inputTranscription: {text: 'world', finished: true},
+      }),
+    ];
+    const expected: Content[] = [
+      {role: 'user', parts: [{text: 'Hello world'}]},
+    ];
+
+    expect(getContents(events, 'myAgent')).toEqual(expected);
+    expect(getCurrentTurnContents(events, 'myAgent')).toEqual(expected);
+
+    const liveArtifactPart: Part = {
+      fileData: {
+        fileUri: 'artifact://app/user/sess/_adk_live/audio.pcm',
+        mimeType: 'audio/pcm',
+      },
+    };
+    const compactionEvent = createEvent({
+      invocationId: 'inv-compact-live',
+      author: 'user',
+      timestamp: 300,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 200,
+          endTimestamp: 300,
+          compactedContent: {
+            role: 'model',
+            parts: [liveArtifactPart, {text: 'Summary text'}],
+          },
+        },
+      }),
+    });
+
+    expect(getContents([compactionEvent], 'myAgent')).toEqual([
+      {role: 'model', parts: [{text: 'Summary text'}]},
+    ]);
+    expect(compactionEvent.actions.compaction?.compactedContent.parts).toEqual([
+      liveArtifactPart,
+      {text: 'Summary text'},
+    ]);
+  });
+});

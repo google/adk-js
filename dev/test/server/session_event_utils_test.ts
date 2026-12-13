@@ -47,15 +47,54 @@ describe('parseCreateSessionBody', () => {
     });
   });
 
+  it('accepts user: and temp: keys by default and accepts app: only when allowAppState is true', () => {
+    const userTempState = {
+      'user:role': 'viewer',
+      'temp:scratch': 'x',
+    };
+    expect(() =>
+      assertCallerAllowedStateKeys(userTempState, 'state'),
+    ).not.toThrow();
+    expect(parseCreateSessionBody({state: userTempState})).toEqual({
+      state: userTempState,
+      events: [],
+    });
+
+    const appScopedState = {
+      'app:tenant': 'acme',
+      ...userTempState,
+    };
+    expect(() => parseCreateSessionBody({state: appScopedState})).toThrow(
+      InputValidationError,
+    );
+    expect(
+      parseCreateSessionBody({state: appScopedState}, {allowAppState: true}),
+    ).toEqual({
+      state: appScopedState,
+      events: [],
+    });
+  });
+
   it.each([
-    ['app: scoped key', '{"state":{"app:tenant":"bad"}}'],
-    ['user: scoped key', '{"state":{"user:role":"admin"}}'],
-    ['temp: scoped key', '{"state":{"temp:scratch":"x"}}'],
     ['bare __adk_internal_* key', '{"state":{"__adk_internal_flag":true}}'],
-    ['scoped __adk_internal_* key', '{"state":{"app:__adk_internal_flag":1}}'],
+    [
+      'scoped app:__adk_internal_* key',
+      '{"state":{"app:__adk_internal_flag":1}}',
+    ],
+    [
+      'scoped user:__adk_internal_* key',
+      '{"state":{"user:__adk_internal_flag":1}}',
+    ],
+    [
+      'scoped temp:__adk_internal_* key',
+      '{"state":{"temp:__adk_internal_flag":1}}',
+    ],
     ['top-level __proto__', '{"state":{"__proto__":{"polluted":true}}}'],
     ['top-level constructor', '{"state":{"constructor":"bad"}}'],
     ['top-level prototype', '{"state":{"prototype":"bad"}}'],
+    ['scoped app:__proto__', '{"state":{"app:__proto__":{"polluted":true}}}'],
+    ['scoped user:constructor', '{"state":{"user:constructor":"bad"}}'],
+    ['scoped temp:prototype', '{"state":{"temp:prototype":"bad"}}'],
     [
       'nested __proto__ in object',
       '{"state":{"profile":{"__proto__":{"polluted":true}}}}',
@@ -66,7 +105,9 @@ describe('parseCreateSessionBody', () => {
     ],
   ])('throws InputValidationError when state contains %s', (_label, raw) => {
     const body = JSON.parse(raw) as unknown;
-    expect(() => parseCreateSessionBody(body)).toThrow(InputValidationError);
+    expect(() => parseCreateSessionBody(body, {allowAppState: true})).toThrow(
+      InputValidationError,
+    );
   });
 });
 

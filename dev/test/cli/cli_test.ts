@@ -312,6 +312,34 @@ describe('CLI Entrypoint', () => {
     }
   };
 
+  const parseWithCapturedErrors = async (
+    args: string[],
+  ): Promise<{stderr: string; error: CommanderError | undefined}> => {
+    let stderr = '';
+    const capture = (cmd: Command) => {
+      cmd.configureOutput({
+        writeOut: () => {},
+        writeErr: (str) => {
+          stderr += str;
+        },
+      });
+      cmd.exitOverride();
+      cmd.commands.forEach(capture);
+    };
+    capture(program);
+
+    let error: CommanderError | undefined;
+    try {
+      await parse(args);
+    } catch (e: unknown) {
+      if (!(e instanceof CommanderError)) {
+        throw e;
+      }
+      error = e;
+    }
+    return {stderr, error};
+  };
+
   describe('command: version', () => {
     it('should output version', async () => {
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -839,7 +867,7 @@ describe('CLI Entrypoint', () => {
       ).toBeUndefined();
     });
 
-    it('should pass args to deployToCloudRun including unknowns', async () => {
+    it('should pass args to deployToCloudRun including args after --', async () => {
       const args = [
         'deploy',
         'cloud_run',
@@ -850,14 +878,11 @@ describe('CLI Entrypoint', () => {
         '--service_name=my-service',
         '--with_ui',
         '--adk_version=1.0.0',
+        '--',
         '--extra-arg=foo',
       ];
 
-      try {
-        await parse(args);
-      } catch (e) {
-        console.log(e);
-      }
+      await parse(args);
 
       expect((deployToCloudRun as Mock).mock.calls[0][0]).toMatchObject({
         agentPath: expect.stringContaining('my-agent-path'),
@@ -911,7 +936,7 @@ describe('CLI Entrypoint', () => {
     });
 
     it.each(['--allow-unauthenticated', '--no-allow-unauthenticated'])(
-      'passes %s through to extraGcloudArgs while consuming ADK auth flags',
+      'passes %s after -- through to extraGcloudArgs while consuming ADK auth flags',
       async (gcloudIamFlag) => {
         await parse([
           'deploy',
@@ -919,7 +944,7 @@ describe('CLI Entrypoint', () => {
           './my-agent-path',
           '--auth_token=api-tok',
           '--auth_token_secret=my-sec:1',
-          '--allow_unauthenticated_api',
+          '--',
           gcloudIamFlag,
         ]);
 
@@ -927,7 +952,6 @@ describe('CLI Entrypoint', () => {
         expect(args).toMatchObject({
           authToken: 'api-tok',
           authTokenSecret: 'my-sec:1',
-          allowUnauthenticated: true,
           extraGcloudArgs: [gcloudIamFlag],
         });
       },
@@ -1016,29 +1040,93 @@ describe('CLI Entrypoint', () => {
       });
     });
 
-    it('resolves positional agents_dir when unknown gcloud flags precede it', async () => {
-      await parse(['deploy', 'cloud_run', '--min-instances=2', './agent']);
+    it.each(['--min-instances=2', '--allow-unauthenticated'])(
+      'rejects unknown option %s before -- on deploy cloud_run',
+      async (unknownFlag) => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'cloud_run',
+          unknownFlag,
+          './agent',
+        ]);
 
-      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
-        agentPath: path.resolve('agent'),
-        extraGcloudArgs: ['--min-instances=2'],
-      });
-    });
+        expect(error?.code).toBe('commander.unknownOption');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToCloudRun).not.toHaveBeenCalled();
+      },
+    );
 
-    it('resolves positional agents_dir when unknown flags precede it and forwards args after --', async () => {
+    it('treats -- as an option value rather than the gcloud separator when preceded by a value-taking option', async () => {
       await parse([
         'deploy',
         'cloud_run',
-        '--min-instances=2',
+        '--session_service_uri',
+        '--',
         './agent',
         '--',
-        '--memory=1Gi',
-        '--cpu=1',
+        '--labels',
+        'a=b',
       ]);
 
       expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
         agentPath: path.resolve('agent'),
-        extraGcloudArgs: ['--min-instances=2', '--memory=1Gi', '--cpu=1'],
+        sessionServiceUri: '--',
+        extraGcloudArgs: ['--labels', 'a=b'],
+      });
+    });
+
+    it('handles combined short-option clusters before -- on deploy cloud_run', async () => {
+      await parse(['deploy', 'cloud_run', '-vp8081', '--', '--labels', 'a=b']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        port: 8081,
+        logLevel: 'debug',
+        extraGcloudArgs: ['--labels', 'a=b'],
+      });
+
+      (deployToCloudRun as Mock).mockClear();
+
+      await parse([
+        'deploy',
+        'cloud_run',
+        '-vp',
+        '--',
+        './agent',
+        '--',
+        '--foo',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        logLevel: 'debug',
+        extraGcloudArgs: ['--foo'],
+      });
+
+      (deployToCloudRun as Mock).mockClear();
+
+      await parse(['deploy', 'cloud_run', '--project', '--', '--labels=a=b']);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: process.cwd(),
+        project: true,
+        extraGcloudArgs: ['--labels=a=b'],
+      });
+    });
+
+    it('forwards non-flag tokens after -- verbatim to extraGcloudArgs', async () => {
+      await parse([
+        'deploy',
+        'cloud_run',
+        './agent',
+        '--',
+        'positional-token',
+        '--labels=a=b',
+      ]);
+
+      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
+        agentPath: path.resolve('agent'),
+        extraGcloudArgs: ['positional-token', '--labels=a=b'],
       });
     });
 
@@ -1094,11 +1182,11 @@ describe('CLI Entrypoint', () => {
       });
     });
 
-    it('preserves a second -- when unknown options precede the first separator', async () => {
+    it('preserves a second -- when options precede the first separator', async () => {
       await parse([
         'deploy',
         'cloud_run',
-        '--min-instances=2',
+        '--project=my-proj',
         './my-agent',
         '--',
         '--labels',
@@ -1109,22 +1197,8 @@ describe('CLI Entrypoint', () => {
 
       expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
         agentPath: path.resolve('my-agent'),
-        extraGcloudArgs: [
-          '--min-instances=2',
-          '--labels',
-          'a=b',
-          '--',
-          '--foo',
-        ],
-      });
-    });
-
-    it('preserves -- separator after an unknown short-option cluster ending in a known short flag', async () => {
-      await parse(['deploy', 'cloud_run', '-xp', '--', '--labels', 'a=b']);
-
-      expect((deployToCloudRun as Mock).mock.calls[0]?.[0]).toMatchObject({
-        agentPath: process.cwd(),
-        extraGcloudArgs: ['-xp', '--labels', 'a=b'],
+        project: 'my-proj',
+        extraGcloudArgs: ['--labels', 'a=b', '--', '--foo'],
       });
     });
 
@@ -1132,7 +1206,14 @@ describe('CLI Entrypoint', () => {
       const originalExitCode = process.exitCode;
       process.exitCode = undefined;
       try {
-        await parse(['deploy', 'cloud_run', '--min-instances', '2', './agent']);
+        await parse([
+          'deploy',
+          'cloud_run',
+          './agent-one',
+          './agent-two',
+          '--',
+          '--labels=a=b',
+        ]);
 
         expect(deployToCloudRun).not.toHaveBeenCalled();
         expect(process.exitCode).toBe(1);
@@ -1232,48 +1313,47 @@ describe('CLI Entrypoint', () => {
     });
 
     it.each([
-      {flag: '--min_instances', field: 'minInstances', raw: '1.5'},
-      {flag: '--min_instances', field: 'minInstances', raw: '2abc'},
-      {flag: '--min_instances', field: 'minInstances', raw: '0x5'},
-      {flag: '--min_instances', field: 'minInstances', raw: '1e1'},
-      {flag: '--min_instances', field: 'minInstances', raw: ''},
-      {flag: '--max_instances', field: 'maxInstances', raw: '2.5'},
-      {flag: '--max_instances', field: 'maxInstances', raw: '3xyz'},
-      {flag: '--max_instances', field: 'maxInstances', raw: '0x10'},
-      {flag: '--max_instances', field: 'maxInstances', raw: '1e2'},
-      {flag: '--max_instances', field: 'maxInstances', raw: '   '},
+      {flag: '--min_instances', raw: '1.5'},
+      {flag: '--min_instances', raw: '2abc'},
+      {flag: '--min_instances', raw: '0x5'},
+      {flag: '--min_instances', raw: '1e1'},
+      {flag: '--min_instances', raw: '-1'},
+      {flag: '--min_instances', raw: ''},
+      {flag: '--min_instances', raw: '99999999999999999999'},
+      {flag: '--max_instances', raw: '2.5'},
+      {flag: '--max_instances', raw: '3xyz'},
+      {flag: '--max_instances', raw: '0x10'},
+      {flag: '--max_instances', raw: '1e2'},
+      {flag: '--max_instances', raw: '   '},
+      {flag: '--max_instances', raw: '99999999999999999999'},
     ])(
-      'rejects non-decimal $flag=$raw as NaN without parseInt truncation',
-      async ({flag, field, raw}) => {
-        await parse(['deploy', 'agent_engine', flag, raw]);
+      'rejects invalid integer $flag=$raw as commander.invalidArgument',
+      async ({flag, raw}) => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'agent_engine',
+          flag,
+          raw,
+        ]);
 
-        const actual = (deployToAgentEngine as Mock).mock.calls[0]?.[0]?.[
-          field
-        ] as number | undefined;
-        expect(Number.isNaN(actual)).toBe(true);
+        expect(error?.code).toBe('commander.invalidArgument');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToAgentEngine).not.toHaveBeenCalled();
       },
     );
 
-    it.each([
-      {flag: '--min_instances', field: 'minInstances'},
-      {flag: '--max_instances', field: 'maxInstances'},
-    ])(
-      'forwards NaN to deployToAgentEngine without crashing when bare $flag has no value',
-      async ({flag, field}) => {
-        const originalExitCode = process.exitCode;
-        process.exitCode = undefined;
-        try {
-          await parse(['deploy', 'agent_engine', flag]);
+    it.each([{flag: '--min_instances'}, {flag: '--max_instances'}])(
+      'rejects bare $flag without an argument as commander.optionMissingArgument',
+      async ({flag}) => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'agent_engine',
+          flag,
+        ]);
 
-          expect(process.exitCode).toBeUndefined();
-          expect(deployToAgentEngine).toHaveBeenCalledTimes(1);
-          const actual = (deployToAgentEngine as Mock).mock.calls[0]?.[0]?.[
-            field
-          ] as number | undefined;
-          expect(Number.isNaN(actual)).toBe(true);
-        } finally {
-          process.exitCode = originalExitCode;
-        }
+        expect(error?.code).toBe('commander.optionMissingArgument');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToAgentEngine).not.toHaveBeenCalled();
       },
     );
 
@@ -1359,9 +1439,10 @@ describe('CLI Entrypoint', () => {
           'deploy',
           'agent_engine',
           './my-agent-path',
-          '--auth_token=super-secret-ae-token',
+          "--auth_token=super-secret-ae'token\r\nFAKE=1",
         ],
-        expectedFlag: '--auth_token',
+        expectedStderrFragment: "error: unknown option '--auth_token=<value>'",
+        leakedFragments: ['super-secret-ae', 'FAKE=1'],
       },
       {
         label: 'agent_engine with --auth-token <secret>',
@@ -1372,7 +1453,8 @@ describe('CLI Entrypoint', () => {
           '--auth-token',
           'super-secret-ae-token',
         ],
-        expectedFlag: '--auth-token',
+        expectedStderrFragment: "error: unknown option '--auth-token'",
+        leakedFragments: ['super-secret-ae-token'],
       },
       {
         label: 'agent_engine with --a2a_auth_token=<secret>',
@@ -1382,7 +1464,9 @@ describe('CLI Entrypoint', () => {
           './my-agent-path',
           '--a2a_auth_token=super-secret-ae-token',
         ],
-        expectedFlag: '--a2a_auth_token',
+        expectedStderrFragment:
+          "error: unknown option '--a2a_auth_token=<value>'",
+        leakedFragments: ['super-secret-ae-token'],
       },
       {
         label: 'agent_engine with --auth_token_secret',
@@ -1392,7 +1476,9 @@ describe('CLI Entrypoint', () => {
           './my-agent-path',
           '--auth_token_secret=my-secret:1',
         ],
-        expectedFlag: '--auth_token_secret',
+        expectedStderrFragment:
+          "error: unknown option '--auth_token_secret=<value>'",
+        leakedFragments: ['my-secret:1'],
       },
       {
         label: 'agent_engine with --allow_unauthenticated_api',
@@ -1402,7 +1488,9 @@ describe('CLI Entrypoint', () => {
           './my-agent-path',
           '--allow_unauthenticated_api',
         ],
-        expectedFlag: '--allow_unauthenticated_api',
+        expectedStderrFragment:
+          "error: unknown option '--allow_unauthenticated_api'",
+        leakedFragments: [],
       },
       {
         label: 'reasoning_engine with --auth_token=<secret>',
@@ -1412,31 +1500,45 @@ describe('CLI Entrypoint', () => {
           './my-agent-path',
           '--auth_token=super-secret-ae-token',
         ],
-        expectedFlag: '--auth_token',
+        expectedStderrFragment: "error: unknown option '--auth_token=<value>'",
+        leakedFragments: ['super-secret-ae-token'],
       },
     ])(
-      'rejects unsupported auth option on $label without calling deployToAgentEngine or echoing the token',
-      async ({args, expectedFlag}) => {
-        const errorSpy = vi
-          .spyOn(AdkLogger.prototype, 'error')
-          .mockImplementation(() => {});
-        const originalExitCode = process.exitCode;
-        try {
-          await parse(args);
+      'rejects unsupported option on $label with redacted value and auth help',
+      async ({args, expectedStderrFragment, leakedFragments}) => {
+        const {stderr, error} = await parseWithCapturedErrors(args);
 
-          expect(deployToAgentEngine).not.toHaveBeenCalled();
-          expect(process.exitCode).toBe(1);
-          const errorText = errorSpy.mock.calls.flat().join(' ');
-          expect(errorText).toContain(`Unsupported option ${expectedFlag}`);
-          expect(errorText).toContain('ADK_AUTH_TOKEN');
-          expect(errorText).toContain('.env');
-          expect(errorText).not.toContain('super-secret-ae-token');
-        } finally {
-          process.exitCode = originalExitCode;
-          errorSpy.mockRestore();
+        expect(deployToAgentEngine).not.toHaveBeenCalled();
+        expect(error?.code).toBe('commander.unknownOption');
+        expect(error?.exitCode).toBe(1);
+        expect(stderr).toContain(expectedStderrFragment);
+        expect(stderr).toContain('ADK_AUTH_TOKEN');
+        expect(stderr).toContain('ADK_A2A_AUTH_TOKEN');
+        expect(stderr).toContain('.env');
+        expect(stderr).toContain('.agent_engine_config.json');
+        for (const secretFragment of leakedFragments) {
+          expect(stderr).not.toContain(secretFragment);
         }
       },
     );
+
+    it('rejects unknown deploy subcommand instead of allowing unknown options or excess args', async () => {
+      const {error} = await parseWithCapturedErrors(['deploy', './extra']);
+
+      expect(error?.code).toBe('commander.unknownCommand');
+      expect(error?.exitCode).toBe(1);
+    });
+
+    it.each([
+      ['deploy agent_engine', ['deploy', 'agent_engine', './a', './b']],
+      ['deploy reasoning_engine', ['deploy', 'reasoning_engine', './a', './b']],
+      ['deploy gke', ['deploy', 'gke', './a', './b']],
+    ])('rejects excess positional arguments on %s', async (_label, cmdArgs) => {
+      const {error} = await parseWithCapturedErrors(cmdArgs);
+
+      expect(error?.code).toBe('commander.excessArguments');
+      expect(error?.exitCode).toBe(1);
+    });
 
     it.each([
       {
@@ -3212,7 +3314,7 @@ describe('CLI Entrypoint', () => {
         );
       });
 
-      it('filters recognized kebab-case flags at index >= 5 out of extraGcloudArgs', async () => {
+      it('filters recognized kebab-case flags out of extraGcloudArgs and forwards flags after --', async () => {
         await parse([
           'deploy',
           'cloud-run',
@@ -3223,6 +3325,7 @@ describe('CLI Entrypoint', () => {
           '--app-name=my-app',
           '--a2a-auth-token=tok',
           '--with-cloud-trace',
+          '--',
           '--extra-flag=passthrough',
         ]);
 
@@ -3238,6 +3341,19 @@ describe('CLI Entrypoint', () => {
         expect(args.extraGcloudArgs).not.toContain('--app-name=my-app');
         expect(args.extraGcloudArgs).not.toContain('--a2a-auth-token=tok');
         expect(args.extraGcloudArgs).not.toContain('--with-cloud-trace');
+      });
+
+      it('rejects unknown flags before -- on deploy cloud-run', async () => {
+        const {error} = await parseWithCapturedErrors([
+          'deploy',
+          'cloud-run',
+          './my-agent-path',
+          '--extra-flag=passthrough',
+        ]);
+
+        expect(error?.code).toBe('commander.unknownOption');
+        expect(error?.exitCode).toBe(1);
+        expect(deployToCloudRun).not.toHaveBeenCalled();
       });
     });
 
@@ -3633,6 +3749,7 @@ describe('CLI Entrypoint', () => {
           '-v',
           '-p',
           '8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -3651,6 +3768,7 @@ describe('CLI Entrypoint', () => {
           '--region=us-west1',
           '-v',
           '-p8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -3668,6 +3786,7 @@ describe('CLI Entrypoint', () => {
           '--project=my-proj',
           '--region=us-west1',
           '-vp8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -3688,6 +3807,7 @@ describe('CLI Entrypoint', () => {
           'us-west1',
           '-vp',
           '8080',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -3705,6 +3825,7 @@ describe('CLI Entrypoint', () => {
           '-v',
           '--log_level',
           'error',
+          '--',
           '--extra-flag=passthrough',
         ],
         expected: {
@@ -4031,7 +4152,6 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
-        'allow_unauthenticated_api',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4105,7 +4225,6 @@ describe('CLI Entrypoint', () => {
         'web-token',
         '--auth_token',
         'web-auth-token',
-        '--allow_unauthenticated_api',
         '--reload_agents',
         '--logo_text',
         'ACME',
@@ -4140,7 +4259,6 @@ describe('CLI Entrypoint', () => {
         a2a: true,
         a2aAuthToken: 'web-token',
         authToken: 'web-auth-token',
-        allowUnauthenticated: true,
         reloadAgents: true,
         extraPlugins: ['@google/adk#LoggingPlugin'],
         logoText: 'ACME',
@@ -4156,7 +4274,6 @@ describe('CLI Entrypoint', () => {
         'a2a',
         'a2a_auth_token',
         'allow_origins',
-        'allow_unauthenticated_api',
         'allowed_hosts',
         'artifact_service_uri',
         'auth_token',
@@ -4229,7 +4346,6 @@ describe('CLI Entrypoint', () => {
         'api-token',
         '--auth_token',
         'api-auth-token',
-        '--allow_unauthenticated_api',
         '--enable_dev_routes',
         '--reload_agents',
       ]);
@@ -4261,7 +4377,6 @@ describe('CLI Entrypoint', () => {
         a2a: true,
         a2aAuthToken: 'api-token',
         authToken: 'api-auth-token',
-        allowUnauthenticated: true,
         enableDevRoutes: true,
         reloadAgents: true,
         extraPlugins: ['@google/adk#LoggingPlugin'],
@@ -4271,7 +4386,6 @@ describe('CLI Entrypoint', () => {
     it('parses kebab-case auth and dev-route flags without consuming positional agents_dir', async () => {
       await parse([
         'api_server',
-        '--allow-unauthenticated-api',
         '--enable-dev-routes',
         '--auth-token=kebab-api-token',
         './my-api-agents',
@@ -4281,7 +4395,6 @@ describe('CLI Entrypoint', () => {
         expect.objectContaining({
           agentsDir: path.resolve('my-api-agents'),
           authToken: 'kebab-api-token',
-          allowUnauthenticated: true,
           enableDevRoutes: true,
         }),
       );
@@ -4290,7 +4403,6 @@ describe('CLI Entrypoint', () => {
 
       await parse([
         'web',
-        '--allow-unauthenticated-api',
         '--auth-token',
         'kebab-web-token',
         './my-web-agents',
@@ -4300,7 +4412,6 @@ describe('CLI Entrypoint', () => {
         expect.objectContaining({
           agentsDir: path.resolve('my-web-agents'),
           authToken: 'kebab-web-token',
-          allowUnauthenticated: true,
         }),
       );
     });
@@ -4315,7 +4426,6 @@ describe('CLI Entrypoint', () => {
         'a2a_auth_token',
         'adk_version',
         'allow_origins',
-        'allow_unauthenticated_api',
         'app_name',
         'artifact_service_uri',
         'auth_token',
@@ -4379,7 +4489,6 @@ describe('CLI Entrypoint', () => {
         'cr-api-token',
         '--auth_token_secret',
         'cr-secret:1',
-        '--allow_unauthenticated_api',
       ]);
 
       expect(vi.mocked(deployToCloudRun)).toHaveBeenCalledWith({
@@ -4408,7 +4517,6 @@ describe('CLI Entrypoint', () => {
         a2aAuthToken: 'cr-token',
         authToken: 'cr-api-token',
         authTokenSecret: 'cr-secret:1',
-        allowUnauthenticated: true,
         extraGcloudArgs: [],
       });
     });
@@ -4538,7 +4646,6 @@ describe('CLI Entrypoint', () => {
         'a2a_auth_token',
         'adk_version',
         'allow_origins',
-        'allow_unauthenticated_api',
         'app_name',
         'artifact_service_uri',
         'auth_token',
@@ -4608,7 +4715,6 @@ describe('CLI Entrypoint', () => {
         'gke-api-token',
         '--auth_token_secret_name',
         'gke-existing-secret',
-        '--allow_unauthenticated_api',
       ]);
 
       expect(vi.mocked(deployToGke)).toHaveBeenCalledWith({
@@ -4639,7 +4745,6 @@ describe('CLI Entrypoint', () => {
         a2aAuthToken: 'gke-a2a-token',
         authToken: 'gke-api-token',
         authTokenSecretName: 'gke-existing-secret',
-        allowUnauthenticated: true,
       });
     });
 
@@ -4861,6 +4966,53 @@ describe('usage errors', () => {
       "missing required argument 'paths_and_streaming_mode'",
     );
     expect(conformanceRecordCalls).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['web --allow_unauthenticated_api', ['web', '--allow_unauthenticated_api']],
+    ['web --allow-unauthenticated-api', ['web', '--allow-unauthenticated-api']],
+    [
+      'api_server --allow_unauthenticated_api',
+      ['api_server', '--allow_unauthenticated_api'],
+    ],
+    [
+      'api_server --allow-unauthenticated-api',
+      ['api_server', '--allow-unauthenticated-api'],
+    ],
+    [
+      'deploy cloud_run --allow_unauthenticated_api',
+      ['deploy', 'cloud_run', '--allow_unauthenticated_api'],
+    ],
+    [
+      'deploy cloud_run --allow-unauthenticated-api',
+      ['deploy', 'cloud_run', '--allow-unauthenticated-api'],
+    ],
+    [
+      'deploy gke --allow_unauthenticated_api',
+      ['deploy', 'gke', '--allow_unauthenticated_api'],
+    ],
+    [
+      'deploy gke --allow-unauthenticated-api',
+      ['deploy', 'gke', '--allow-unauthenticated-api'],
+    ],
+  ])('rejects removed flag on %s', async (_label, args) => {
+    const {stderr, error} = await runWithUsageError(args);
+
+    expect(error?.exitCode).toBe(1);
+    expect(error?.code).toBe('commander.unknownOption');
+    expect(stderr).toContain('unknown option');
+  });
+
+  it('redacts unknown-option values containing quotes or newlines in stderr', async () => {
+    const {stderr, error} = await runWithUsageError([
+      'web',
+      "--unknown-flag=raw'secret\nMORE=1",
+    ]);
+
+    expect(error?.code).toBe('commander.unknownOption');
+    expect(stderr).toContain("error: unknown option '--unknown-flag=<value>'");
+    expect(stderr).not.toContain('secret');
+    expect(stderr).not.toContain('MORE=1');
   });
 });
 

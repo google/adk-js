@@ -119,6 +119,15 @@ export function isLocalhostHostname(hostname: string): boolean {
   return normalized === 'localhost' || normalized.endsWith('.localhost');
 }
 
+/**
+ * Returns `true` for `*.local` and `*.internal` hostnames (case-insensitive,
+ * ignoring trailing dots).
+ */
+export function isInternalDomainHostname(hostname: string): boolean {
+  const normalized = stripTrailingDots(hostname).toLowerCase();
+  return normalized.endsWith('.local') || normalized.endsWith('.internal');
+}
+
 /** Strips the surrounding brackets from an IPv6 URL hostname (`[::1]` → `::1`). */
 export function normalizeHost(hostname: string): string {
   return hostname.startsWith('[') && hostname.endsWith(']')

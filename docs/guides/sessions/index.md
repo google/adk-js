@@ -120,7 +120,7 @@ Each service has its own constructor, so the options are listed per service.
 
 `InMemorySessionService` takes no options. Sessions, app state and user state live in maps inside the instance, so two instances do not share anything.
 
-`createSession` removes leading and trailing whitespace from `sessionId`, so a session created as `' abc '` is stored and found as `'abc'`. An id that is empty or only whitespace gets a generated UUID instead. Appending an event to a session the service does not hold logs a warning and returns the event without storing it.
+`createSession`, `getSession` and `deleteSession` remove leading and trailing whitespace from `sessionId`, so `' abc '` is stored, looked up and deleted as `'abc'`. An id passed to `createSession` that is empty or only whitespace gets a generated UUID instead. Calling `createSession` with a `sessionId` that already exists for the same `(appName, userId)` throws `AlreadyExistsError` without mutating state. Appending a partial event (`partial: true`) returns the event without modifying `session` or stored state. Appending an event to a session the service does not hold logs a warning and returns the event without mutating the caller's `session` or `event`.
 
 ### DatabaseSessionService
 
@@ -143,7 +143,7 @@ The supported URI schemes and the driver package each one needs are below. The d
 
 For SQLite, `sqlite://:memory:` and `sqlite:///:memory:` both open a private in-memory database, so two services on that URI do not see each other's sessions. For any other SQLite URI, everything after `sqlite://` is the file path. `sqlite:///var/data/sessions.db` opens the absolute path `/var/data/sessions.db`, and `sqlite://sessions.db` opens `sessions.db` relative to the working directory. `DatabaseSessionService` ensures `PRAGMA foreign_keys = ON` is active on SQLite connections.
 
-The service connects, creates missing tables and checks the schema version the first time a method runs. Newly created `events` tables include a composite foreign key `(session_id, app_name, user_id)` referencing `sessions(id, app_name, user_id)` with `ON DELETE CASCADE` and `ON UPDATE CASCADE`. Existing tables are left unaltered, so older databases keep their `events` table without a foreign key. Call `init()` yourself to surface a connection error at startup instead of on the first request. `createSession` rejects an id that already exists.
+The service connects, creates missing tables and checks the schema version the first time a method runs. Newly created `events` tables include a composite foreign key `(session_id, app_name, user_id)` referencing `sessions(id, app_name, user_id)` with `ON DELETE CASCADE` and `ON UPDATE CASCADE`. Existing tables are left unaltered, so older databases keep their `events` table without a foreign key. Call `init()` yourself to surface a connection error at startup instead of on the first request. `createSession` throws `AlreadyExistsError` when an id already exists.
 
 ### VertexAiSessionService
 
@@ -165,7 +165,7 @@ The Agent Engine client cannot send an API key, so the constructor throws when i
 
 `sessions` replaces the client the service would build, and the project, location and Express Mode checks are skipped. Use it to inject a mock in tests or to share a configured client.
 
-`createSession` on this service takes a `VertexAiCreateSessionRequest`, which adds `ttl`, a lifetime such as `'7200s'`, and `expireTime`, an RFC 3339 UTC time. The two are mutually exclusive, and the service throws before the request when both are set.
+`createSession` on this service takes a `VertexAiCreateSessionRequest`, which adds `displayName`, `labels`, `ttl` (a lifetime such as `'7200s'`), and `expireTime` (an RFC 3339 UTC time). `ttl` and `expireTime` are mutually exclusive, and the service throws before the request when both are set.
 
 ### getSessionServiceFromUri
 
@@ -185,7 +185,7 @@ These patterns build on the contract above.
 
 ### Share settings across sessions
 
-Write a `user:` key to keep a preference across every session of one user, and an `app:` key to share a value across every user. The service applies the key to the shared store when the event is appended, and every session read afterwards includes it. The sample linked below runs two sessions for one user and shows which keys carry over.
+Write a `user:` key to keep a preference across every session of one user, and an `app:` key to share a value across every user. The service applies the key to the shared store when the event is appended, and every session read afterwards includes it. The sample linked below runs sessions across two users, shows which keys carry over, and calls `listSessions({appName})` without `userId`.
 
 ### Concurrent writes in DatabaseSessionService
 
@@ -198,14 +198,14 @@ Callers should re-read the session with `getSession` and retry. For backward com
 These limits apply today.
 
 - `DatabaseSessionService` needs the MikroORM driver package for its scheme. A missing driver surfaces as an error the first time the service connects, not at import.
-- Only `InMemorySessionService.createSession` trims whitespace from a session id. Lookups, `DatabaseSessionService` and `VertexAiSessionService` use the id as given.
+- Only `InMemorySessionService` trims whitespace from a session id (`createSession`, `getSession` and `deleteSession`). `DatabaseSessionService` and `VertexAiSessionService` use the id as given.
 - `DatabaseSessionService` reads `sqlite:///path` as an absolute path. A relative file needs the two-slash form, `sqlite://path`.
 - `InMemorySessionService` keeps everything in the process, so sessions do not survive a restart and are not shared between processes.
 - `VertexAiSessionService` is experimental and logs a warning when constructed. Its behavior can change in a later release, and it does not support Express Mode.
 
 ## Related samples
 
-- [samples/sessions/](../../../samples/sessions/README.md) - A deterministic agent that writes session, `user:`, `app:` and `temp:` state, run across two sessions with `InMemorySessionService`.
+- [samples/sessions/](../../../samples/sessions/README.md) - A deterministic agent that writes session, `user:`, `app:` and `temp:` state, run across two users with `InMemorySessionService` and `listSessions({appName})`.
 
 ## Related guides
 

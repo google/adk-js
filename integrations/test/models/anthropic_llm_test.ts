@@ -7,12 +7,21 @@
 import type {Anthropic} from '@anthropic-ai/sdk';
 import {
   BaseLlm,
+  Context,
   type ContextCacheConfig,
+  createEvent,
+  createSession,
   FunctionTool,
+  InMemoryArtifactService,
+  InvocationContext,
+  LlmAgent,
   LLMRegistry,
   type LlmRequest,
   type LlmResponse,
+  LOAD_ARTIFACTS,
   logger,
+  PluginManager,
+  ScopedArtifactService,
 } from '@google/adk';
 import {
   AnthropicLlm,
@@ -22,7 +31,7 @@ import {
   isClaude,
   MAX_TOKEN,
 } from '@google/adk-integrations';
-import {FinishReason, Type} from '@google/genai';
+import {type ContentUnion, FinishReason, Type} from '@google/genai';
 import {
   afterEach,
   beforeAll,
@@ -4529,5 +4538,178 @@ describe('AnthropicLlm', () => {
 
       expect(request).toEqual(snapshot);
     });
+
+    const testImagePart = {
+      inlineData: {mimeType: 'image/png', data: 'aGVsbG8='},
+    };
+
+    async function runAgentCacheParams({
+      turnCount,
+      staticInstruction = 'Static baseline',
+    }: {
+      turnCount: 0 | 2 | 3;
+      staticInstruction?: ContentUnion;
+    }): Promise<Anthropic.MessageCreateParams> {
+      const llm = new AnthropicLlm({model: 'claude-sonnet-5-5'});
+      mockMessagesCreate.mockReset();
+      mockMessagesCreate.mockResolvedValueOnce(
+        createSampleAnthropicMessage({model: llm.model}),
+      );
+      const events = (
+        [
+          ['user', 'user', 'Turn 1'],
+          ['cachedAgent', 'model', 'Reply 1'],
+          ['user', 'user', 'Turn 2'],
+        ] as const
+      )
+        .slice(0, turnCount)
+        .map(([author, role, text], i) =>
+          createEvent({
+            invocationId: `i${i + 1}`,
+            author,
+            content: {role, parts: [{text}]},
+          }),
+        );
+      const agent = new LlmAgent({
+        name: 'cachedAgent',
+        model: llm,
+        staticInstruction,
+        instruction: 'Dynamic guidance',
+        tools: [
+          new FunctionTool({
+            name: 'lookupPolicy',
+            description: 'Look up policy.',
+            execute: () => 'ok',
+          }),
+        ],
+        disallowTransferToParent: true,
+        disallowTransferToPeers: true,
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-cache-agent',
+        agent,
+        session: createSession({
+          id: 'sess-cache',
+          appName: 'cache-app',
+          userId: 'user-1',
+          events,
+        }),
+        contextCacheConfig: {},
+        pluginManager: new PluginManager([]),
+      });
+      for await (const _event of agent.runAsync(ctx)) {
+        // Consume all emitted events.
+      }
+      expect(mockMessagesCreate).toHaveBeenCalledTimes(1);
+      return mockMessagesCreate.mock.calls[0]?.[0];
+    }
+
+    it.each([
+      {
+        label: 'mid-conversation dynamic instruction',
+        turnCount: 3 as const,
+        expectedRoles: ['user', 'assistant', 'user', 'user'],
+        messageBreakpoint: 'messages[1][0]',
+      },
+      {
+        label: 'trailing dynamic instruction after model turn',
+        turnCount: 2 as const,
+        expectedRoles: ['user', 'assistant', 'user'],
+        messageBreakpoint: 'messages[1][0]',
+      },
+      {
+        label: 'transient-only contents',
+        turnCount: 0 as const,
+        expectedRoles: ['user'],
+      },
+      {
+        label: 'multimodal staticInstruction paired with dynamic instruction',
+        staticInstruction: {
+          role: 'user',
+          parts: [{text: 'Static baseline'}, testImagePart],
+        },
+        turnCount: 3 as const,
+        expectedRoles: ['user', 'user', 'user', 'assistant', 'user'],
+        messageBreakpoint: 'messages[0][1]',
+      },
+    ])(
+      'excludes transient dynamic instructions from message breakpoints for $label',
+      async ({
+        staticInstruction,
+        turnCount,
+        expectedRoles,
+        messageBreakpoint,
+      }) => {
+        const sentParams = await runAgentCacheParams({
+          staticInstruction,
+          turnCount,
+        });
+        expect(sentParams.messages.map((m) => m.role)).toEqual(expectedRoles);
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': ephemeralDefault,
+          'tools[0]': ephemeralDefault,
+          ...(messageBreakpoint ? {[messageBreakpoint]: ephemeralDefault} : {}),
+        });
+      },
+    );
+
+    it.each([false, true])(
+      'excludes trailing LoadArtifactsTool content after a dropped turn (frozenRequest=%s)',
+      async (freezeRequest) => {
+        const session = createSession({
+          id: 'sess-artifacts',
+          appName: 'cache-app',
+          userId: 'user-1',
+        });
+        const scopedArtifacts = new ScopedArtifactService(
+          new InMemoryArtifactService(),
+          session.appName,
+          session.userId,
+          session.id,
+        );
+        await scopedArtifacts.saveArtifact({
+          filename: 'notes.txt',
+          artifact: {text: 'artifact notes'},
+        });
+        const ctx = new InvocationContext({
+          invocationId: 'inv-artifacts',
+          session,
+          artifactService: scopedArtifacts,
+          pluginManager: new PluginManager([]),
+        });
+        const callBase = {id: 'call-load', name: 'load_artifacts'};
+        const responsePart = {
+          functionResponse: {
+            ...callBase,
+            response: {artifact_names: ['notes.txt']},
+          },
+        };
+        const request = createCacheTestRequest({
+          contents: [
+            {role: 'user', parts: [{text: 'Load notes'}]},
+            {role: 'model', parts: [testImagePart]},
+            {role: 'model', parts: [{functionCall: {...callBase, args: {}}}]},
+            {role: 'user', parts: [responsePart]},
+          ],
+        });
+        if (freezeRequest) {
+          Object.freeze(request);
+        }
+
+        await LOAD_ARTIFACTS.processLlmRequest({
+          toolContext: new Context({invocationContext: ctx}),
+          llmRequest: request,
+        });
+        const sentParams = await sendAndCaptureParams({llmRequest: request});
+
+        const roles = sentParams.messages.map((m) => m.role);
+        expect(roles).toEqual(['user', 'assistant', 'user', 'user']);
+        expect(collectBreakpoints(sentParams)).toEqual({
+          'system[0]': ephemeralDefault,
+          'tools[2]': ephemeralDefault,
+          'messages[2][0]': ephemeralDefault,
+        });
+      },
+    );
   });
 });

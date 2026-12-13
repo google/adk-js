@@ -10,14 +10,22 @@ import {
   applyCompactionRanges,
   calculateRetainStartIndex,
   getActiveEvents,
+  getCompactionEndTimestamp,
   getCompactionRanges,
-  markRangeCompactedEvent,
+  getCompactionStartTimestamp,
+  hasVisibleCompactedParts,
+  isCompactionEvent,
+  isEventCompaction,
 } from '../../src/context/compaction_utils.js';
 import {
   type CompactedEvent,
   createCompactedEvent,
 } from '../../src/events/compacted_event.js';
 import {createEvent, Event} from '../../src/events/event.js';
+import {
+  createEventActions,
+  type EventCompaction,
+} from '../../src/events/event_actions.js';
 
 type Tags = Pick<Event, 'branch' | 'isolationScope'>;
 
@@ -230,18 +238,22 @@ function compactedRange(
   startTime: number,
   endTime: number,
   tags: Tags = {},
-): CompactedEvent {
-  return markRangeCompactedEvent(
-    createCompactedEvent({
-      id,
-      author: 'user',
-      timestamp: endTime,
-      startTime,
-      endTime,
-      compactedContent: id,
-      ...tags,
+): Event {
+  const event = createEvent({
+    id,
+    author: 'user',
+    timestamp: endTime,
+    actions: createEventActions({
+      compaction: {
+        startTimestamp: startTime,
+        endTimestamp: endTime,
+        compactedContent: {role: 'model', parts: [{text: id}]},
+      },
     }),
-  );
+    ...tags,
+  });
+  event.timestamp = endTime;
+  return event;
 }
 
 function legacyCompacted(
@@ -536,4 +548,320 @@ describe('getCompactionRanges and applyCompactionRanges', () => {
       ),
     ).toEqual(['c-early', 'call-early', 'resp-early', 'call-later']);
   });
+
+  function createRawActionsWithCompaction(
+    rawCompaction: unknown,
+  ): Event['actions'] {
+    return createEventActions({
+      compaction: JSON.parse(JSON.stringify(rawCompaction)) as EventCompaction,
+    });
+  }
+
+  it.each([
+    {
+      label: 'actions.compaction event',
+      event: compactedRange('c-action', 0, 10),
+      expectedIsCompaction: true,
+      expectedStart: 0,
+      expectedEnd: 10,
+    },
+    {
+      label: 'legacy CompactedEvent',
+      event: legacyCompacted('c-legacy', 5, 15, 20),
+      expectedIsCompaction: true,
+      expectedStart: 5,
+      expectedEnd: 15,
+    },
+    {
+      label: 'raw Event',
+      event: timedEvent('raw', 25),
+      expectedIsCompaction: false,
+      expectedStart: undefined,
+      expectedEnd: undefined,
+    },
+  ])(
+    'extracts compaction status and bounds for $label',
+    ({event, expectedIsCompaction, expectedStart, expectedEnd}) => {
+      expect(isCompactionEvent(event)).toBe(expectedIsCompaction);
+      expect(getCompactionStartTimestamp(event)).toBe(expectedStart);
+      expect(getCompactionEndTimestamp(event)).toBe(expectedEnd);
+    },
+  );
+
+  it.each([
+    {
+      label: 'missing compactedContent',
+      rawCompaction: {startTimestamp: 1, endTimestamp: 2},
+    },
+    {
+      label: 'non-numeric startTimestamp',
+      rawCompaction: {
+        startTimestamp: '1',
+        endTimestamp: 2,
+        compactedContent: {role: 'model', parts: [{text: 'bad'}]},
+      },
+    },
+    {
+      label: 'non-array compactedContent.parts',
+      rawCompaction: {
+        startTimestamp: 1,
+        endTimestamp: 2,
+        compactedContent: {role: 'model', parts: 'not-an-array'},
+      },
+    },
+    {
+      label: 'null entry in compactedContent.parts',
+      rawCompaction: {
+        startTimestamp: 1,
+        endTimestamp: 2,
+        compactedContent: {role: 'model', parts: [null, {text: 'ok'}]},
+      },
+    },
+    {
+      label: 'non-string compactedContent.role',
+      rawCompaction: {
+        startTimestamp: 1,
+        endTimestamp: 2,
+        compactedContent: {role: 123, parts: [{text: 'ok'}]},
+      },
+    },
+  ])('skips malformed actions.compaction with $label', ({rawCompaction}) => {
+    const malformedEvent = createEvent({
+      id: 'c-malformed',
+      author: 'user',
+      timestamp: 5,
+      actions: createRawActionsWithCompaction(rawCompaction),
+    });
+    const events = [timedEvent('e1', 1), malformedEvent];
+
+    expect(isEventCompaction(malformedEvent.actions.compaction)).toBe(false);
+    expect(getCompactionStartTimestamp(malformedEvent)).toBeUndefined();
+    expect(getCompactionEndTimestamp(malformedEvent)).toBeUndefined();
+    expect(getCompactionRanges(events)).toEqual([]);
+    expect(applyCompactionRanges(events).map((e) => e.id)).toEqual(['e1']);
+    expect(getActiveEvents(events).map((e) => e.id)).toEqual(['e1']);
+  });
+
+  it('skips a trailing malformed actions.compaction event on getActiveEvents', () => {
+    const malformedTrailing = createEvent({
+      id: 'c-malformed-trailing',
+      author: 'user',
+      timestamp: 4,
+      actions: createRawActionsWithCompaction({
+        startTimestamp: 3,
+        endTimestamp: 4,
+        compactedContent: {role: 'model', parts: 'not-an-array'},
+      }),
+    });
+    const events = [
+      timedEvent('e1', 1),
+      compactedRange('c-valid', 1, 2),
+      timedEvent('e2', 3),
+      malformedTrailing,
+    ];
+
+    expect(getActiveEvents(events).map((e) => e.id)).toEqual(['c-valid', 'e2']);
+  });
+
+  it('combines legacy cumulative summaries and actions.compaction range summaries', () => {
+    const mixedHistory = [
+      timedEvent('e1', 1),
+      timedEvent('e2', 2),
+      legacyCompacted('c-legacy', 1, 2, 2.5),
+      timedEvent('e3', 3),
+      timedEvent('e4', 4),
+      compactedRange('c-range', 4, 4),
+      timedEvent('e5', 5),
+    ];
+
+    expect(applyCompactionRanges(mixedHistory).map((e) => e.id)).toEqual([
+      'c-legacy',
+      'e3',
+      'c-range',
+      'e5',
+    ]);
+  });
+
+  it('preserves legacy adkCompactionMode range semantics and skips ranges missing startTime', () => {
+    const legacyRange = (
+      id: string,
+      startTime: number,
+      endTime: number,
+    ): CompactedEvent =>
+      createCompactedEvent({
+        id,
+        author: 'user',
+        timestamp: endTime,
+        startTime,
+        endTime,
+        compactedContent: id,
+        customMetadata: {adkCompactionMode: 'range'},
+      });
+
+    const eventsWithLegacyRanges: Event[] = [
+      timedEvent('e0', 0),
+      timedEvent('e1', 1),
+      timedEvent('e2', 2),
+      legacyRange('s1', 1, 2),
+      timedEvent('e25', 2.5),
+      timedEvent('e3', 3),
+      timedEvent('e4', 4),
+      legacyRange('s2', 3, 4),
+    ];
+
+    expect(getCompactionRanges(eventsWithLegacyRanges)).toEqual([
+      {index: 3, startTime: 1, endTime: 2},
+      {index: 7, startTime: 3, endTime: 4},
+    ]);
+    expect(
+      applyCompactionRanges(eventsWithLegacyRanges).map((e) => e.id),
+    ).toEqual(['e0', 's1', 'e25', 's2']);
+
+    const legacyRangeMissingStart = JSON.parse(
+      JSON.stringify({
+        ...legacyRange('s-bad-start', 1, 2),
+        startTime: undefined,
+      }),
+    ) as Event;
+    expect(
+      getCompactionRanges([timedEvent('e1', 1), legacyRangeMissingStart]),
+    ).toEqual([]);
+  });
+
+  it.each([
+    {
+      label: 'legacy startTime/endTime string payload',
+      rawCompaction: {
+        startTime: 10,
+        endTime: 20,
+        compactedContent: 'Legacy vertex summary',
+      },
+    },
+    {
+      label: 'string compactedContent with startTimestamp/endTimestamp',
+      rawCompaction: {
+        startTimestamp: 10,
+        endTimestamp: 20,
+        compactedContent: 'Legacy string summary',
+      },
+    },
+  ])(
+    'falls back to cumulative CompactedEvent semantics for $label',
+    ({rawCompaction}) => {
+      const dualEvent = createCompactedEvent({
+        id: 'c-legacy-fallback',
+        author: 'user',
+        timestamp: 20,
+        startTime: 10,
+        endTime: 20,
+        compactedContent: 'Legacy summary',
+        actions: createRawActionsWithCompaction(rawCompaction),
+      });
+      const events = [timedEvent('raw0', 5), timedEvent('raw1', 15), dualEvent];
+
+      expect(isCompactionEvent(dualEvent)).toBe(true);
+      expect(getCompactionStartTimestamp(dualEvent)).toBe(10);
+      expect(getCompactionEndTimestamp(dualEvent)).toBe(20);
+      expect(getCompactionRanges(events)).toEqual([
+        {index: 2, startTime: Number.NEGATIVE_INFINITY, endTime: 20},
+      ]);
+      expect(applyCompactionRanges(events).map((e) => e.id)).toEqual([
+        'c-legacy-fallback',
+      ]);
+    },
+  );
+
+  it.each([
+    {
+      label: 'non-empty text part',
+      content: {role: 'model', parts: [{text: 'summary'}]},
+      expected: true,
+    },
+    {
+      label: 'functionCall part',
+      content: {
+        role: 'model',
+        parts: [{functionCall: {name: 'work', args: {}}}],
+      },
+      expected: true,
+    },
+    {
+      label: 'non-live fileData part',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            fileData: {
+              fileUri: 'gs://bucket/doc.pdf',
+              mimeType: 'application/pdf',
+            },
+          },
+        ],
+      },
+      expected: true,
+    },
+    {
+      label: 'inlineData part',
+      content: {
+        role: 'model',
+        parts: [{inlineData: {mimeType: 'image/png', data: 'abc'}}],
+      },
+      expected: true,
+    },
+    {
+      label: 'undefined content',
+      content: undefined,
+      expected: false,
+    },
+    {
+      label: 'omitted parts',
+      content: {role: 'model'},
+      expected: false,
+    },
+    {
+      label: 'empty parts array',
+      content: {role: 'model', parts: []},
+      expected: false,
+    },
+    {
+      label: 'empty text part',
+      content: {role: 'model', parts: [{text: ''}]},
+      expected: false,
+    },
+    {
+      label: 'thought-only part',
+      content: {role: 'model', parts: [{thought: true, text: 'hidden'}]},
+      expected: false,
+    },
+    {
+      label: 'signature-only part',
+      content: {role: 'model', parts: [{thoughtSignature: 'sig-1'}]},
+      expected: false,
+    },
+    {
+      label: 'partMetadata-only part',
+      content: {role: 'model', parts: [{partMetadata: {source: 'internal'}}]},
+      expected: false,
+    },
+    {
+      label: 'live-artifact fileData part',
+      content: {
+        role: 'model',
+        parts: [
+          {
+            fileData: {
+              fileUri: 'artifact://app/user/sess/_adk_live/audio.pcm',
+              mimeType: 'audio/pcm',
+            },
+          },
+        ],
+      },
+      expected: false,
+    },
+  ])(
+    'hasVisibleCompactedParts returns $expected for $label',
+    ({content, expected}) => {
+      expect(hasVisibleCompactedParts(content)).toBe(expected);
+    },
+  );
 });

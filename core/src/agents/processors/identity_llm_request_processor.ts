@@ -44,11 +44,11 @@ export class IdentityLlmRequestProcessor extends BaseLlmRequestProcessor {
     ) {
       return;
     }
-    const si = [`You are an agent. Your internal name is "${agent.name}".`];
+    let si = `You are an agent. Your internal name is "${agent.name}".`;
     if (agent.description) {
-      si.push(`The description about you is "${agent.description}"`);
+      si += ` The description about you is "${agent.description}".`;
     }
-    appendInstructions(llmRequest, si);
+    appendInstructions(llmRequest, [si]);
   }
 }
 

@@ -30,7 +30,7 @@ Top-level application container (`App`) bundling a validated name, root agent or
 
 Versioned binary and text storage (`Part` payloads) scoped to an individual session or shared across a user's sessions via the `user:` prefix.
 
-- [Artifacts](artifacts/index.md) - `BaseArtifactService`, `InMemoryArtifactService`, `FileArtifactService`, `GcsArtifactService`, and session-bound `ctx.artifactService` (`SessionArtifactService`).
+- [Artifacts](artifacts/index.md) - `BaseArtifactService`, `ArtifactVersion`, `InMemoryArtifactService`, `FileArtifactService`, `GcsArtifactService`, session-bound `ctx.artifactService` (`SessionArtifactService`), and `artifact://` URI utilities (`getArtifactUri`, `parseArtifactUri`, `isArtifactRef`, `GetArtifactUriParams`, `ParsedArtifactUri`).
 
 ### Auth
 
@@ -40,9 +40,9 @@ Credentials for tools that call protected APIs: how a credential is described, h
 
 ### CLI
 
-Environment loading, server authentication and authorization (`--auth_token`, `ADK_AUTH_TOKEN`, `--allow_unauthenticated_api`), dev/eval route gating (`--enable_dev_routes`), WebSocket `/run_live` security, session-to-eval conversion, instruction placeholder initialization, log routing, runner cleanup, hardened container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation utilities backing the ADK CLI and development server.
+Environment loading, server authentication and authorization (`--auth_token`, `ADK_AUTH_TOKEN`), dev/eval route gating (`--enable_dev_routes`), WebSocket `/run_live` security, session-to-eval conversion, instruction placeholder initialization, log routing, runner cleanup, hardened container deployment (`adk deploy cloud_run`, `adk deploy agent_engine`, `adk deploy gke`), and batch evaluation utilities backing the ADK CLI and development server.
 
-- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `UpdateMemoryRequest`, `UpdateSessionRequest`, `AdkApiClient`, `RunAgentRequest`, `AdkWebServerClient`, `AdkWebServerClientOptions`, `RunAgentConformanceOptions`, `ConformanceRunMode`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `isBasePlugin`, `--auth_token`, `--allow_unauthenticated_api`, `--enable_dev_routes`, `--extra_plugins`, `--logo-text`, `--logo-image-url`, `--otel_to_cloud` / `OTEL_EXPORTER_OTLP_*`, `adk conformance` (`record` and `test`), WebSocket `/run_live` security, `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, `invocationId` resume, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `prettyPrintEvalResult`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, `adk deploy agent_engine`, `RecordingsPlugin`, `RecordingsPluginOptions`, `isRecordingsPlugin`, `ReplayPlugin`, `ReplayPluginOptions`, `isReplayPlugin`, `ReplayConfigError`, `isReplayConfigError`, `ReplayVerificationError`, `isReplayVerificationError`, `Recordings`, `Recording`, `LlmRecording`, and `ToolRecording`.
+- [CLI and Evaluation Utilities](cli/index.md) - `AdkApiServer`, `ServerOptions`, `ApiCreateSessionRequest`, `UpdateMemoryRequest`, `UpdateSessionRequest`, `AdkApiClient`, `RunAgentRequest`, `AdkWebServerClient`, `AdkWebServerClientOptions`, `RunAgentConformanceOptions`, `ConformanceRunMode`, `AUTH_TOKEN_ENV_VAR`, `A2A_AUTH_TOKEN_ENV_VAR`, `bearerTokenAuthenticator`, `googleIdTokenAuthenticator`, `googleIapAuthenticator`, `isUserAuthorizedForTarget`, `isBasePlugin`, `--auth_token`, `--enable_dev_routes`, `--extra_plugins`, `--logo-text`, `--logo-image-url`, `--otel_to_cloud` / `OTEL_EXPORTER_OTLP_*`, `adk conformance` (`record` and `test`), WebSocket `/run_live` security, `PATCH /apps/:appName/users/:userId/sessions/:sessionId`, `invocationId` resume, `loadDotenvForAgent`, `walkToRootUntilFound`, `createEmptyState`, `convertSessionToEvalInvocations`, `convertSessionToEvalFormat`, `setupAdkLogger`, `logToTmpFolder`, `closeRunners`, `runEvals`, `prettyPrintEvalResult`, `getRegisteredEvalMetrics`, `MetricInfo`, `MetricValueInfo`, `MetricInterval`, `ListMetricsInfoResponse`, `CreateEvalSetRequest`, `ListEvalSetsResponse`, `RunEvalRequest`, `RunEvalResponse`, `ListEvalResultsResponse`, `LocalEvalSetsManager`, `LocalEvalSetResultsManager`, `EvalSetsManager`, `EvalSetResultsManager`, `GcsEvalSetsManager`, `GcsEvalSetResultsManager`, `createGcsEvalManagersFromUri`, `getEvaluationCriteriaOrDefault`, `parseAndGetEvalsToRun`, `--agent_engine_config_file` / `.agent_engine_config.json`, `adk deploy cloud_run` (including extra `gcloud` args), `adk deploy gke`, `adk deploy agent_engine`, `RecordingsPlugin`, `RecordingsPluginOptions`, `isRecordingsPlugin`, `ReplayPlugin`, `ReplayPluginOptions`, `isReplayPlugin`, `ReplayConfigError`, `isReplayConfigError`, `ReplayVerificationError`, `isReplayVerificationError`, `Recordings`, `Recording`, `LlmRecording`, and `ToolRecording`.
 
 ### Code executors
 
@@ -54,7 +54,7 @@ Executors that let an agent answer by writing code and running it, either server
 
 The record of everything that happens during an invocation, and the side effects attached to it.
 
-- [Event](events/event/index.md) - The `Event` and `EventActions` shapes (including `agentState` and `endOfAgent`), `CompactedEvent` (`isCompactedEvent` and `isScratchpadEvent`), `isFinalResponse`, and the fields that diverge from adk-python.
+- [Event](events/event/index.md) - The `Event` and `EventActions` shapes (including `agentState`, `endOfAgent`, `setModelResponse`, and `rewindBeforeInvocationId`), `CompactedEvent` (`isCompactedEvent` and `isScratchpadEvent`), `isFinalResponse`, and the fields that diverge from adk-python.
 
 ### Examples
 
@@ -64,9 +64,9 @@ Few-shot example structures (`Example`), dynamic example providers (`BaseExample
 
 ### Flows
 
-The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `isContextCacheRequestProcessor`), `staticInstruction` and fenced dynamic-instruction routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools (`SetModelResponseTool` and `isAgentTransferLlmRequestProcessor`), deterministic `Aclosing` stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
+The `LlmAgent` request/response processor pipeline, context caching (`CONTEXT_CACHE_REQUEST_PROCESSOR` and `isContextCacheRequestProcessor`), `staticInstruction` and fenced dynamic-instruction routing, concurrent parallel tool-call execution and `stateDelta` merging, `outputSchema` with tools, deterministic stream cleanup, live session resumption (`sessionResumption`), live streaming function-call dispatch (`handleFunctionCallsLive` and `stop_streaming`), and Compositional Function Calling (`supportCfc`).
 
-- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `isAgentTransferLlmRequestProcessor`, `SetModelResponseTool`, `Aclosing`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
+- [Flows](flows/index.md) - `BaseLlmRequestProcessor`, `BaseLlmResponseProcessor`, `CONTENT_REQUEST_PROCESSOR`, `CONTEXT_CACHE_REQUEST_PROCESSOR`, `ContextCacheRequestProcessor`, `isContextCacheRequestProcessor`, `staticInstruction`, `AgentTransferLlmRequestProcessor`, `CodeExecutionResponseProcessor`, `injectSessionState`, `handleFunctionCallsLive`, `sessionResumption`, `supportCfc`, and `saveLiveBlob`.
 
 ### Integrations
 
@@ -77,8 +77,8 @@ Third-party model and ecosystem integrations packaged in `@google/adk-integratio
 - [CrewAI tool](integrations/crewai/index.md) - `CrewaiTool`, `isCrewaiTool`, and adapting CrewAI tools into ADK tools.
 - [LangChain tool](integrations/langchain/index.md) - `LangchainTool`, `isLangchainTool`, and adapting LangChain structured and simple tools into ADK tools.
 - [BigQuery agent analytics](integrations/plugins/bigquery_agent_analytics_plugin/index.md) - `BigQueryAgentAnalyticsPlugin` from `@google/adk-integrations/bigquery`, logging agent events to BigQuery through the Storage Write API.
-- [Spanner toolset](integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, `getSpannerClient`, `executeSpannerSql`, `executeSpannerQuery`, `similaritySearch`, and the first-party Cloud Spanner schema inspection, read-only SQL query, parameterized custom `GoogleTool` queries, and vector similarity search tools.
-- [Bigtable toolset](integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `getBigtableAdminClient`, `getBigtableDataClient`, `executeBigtableSql`, and the first-party Cloud Bigtable instance/table metadata and GoogleSQL query tools.
+- [Spanner toolset](integrations/spanner/index.md) - `SpannerToolset`, `SpannerCredentialsConfig`, `SpannerToolSettings`, `SpannerCapabilities`, `executeSpannerSql`, `executeSpannerQuery`, `similaritySearch`, and the first-party Cloud Spanner schema inspection, read-only SQL query, parameterized custom `GoogleTool` queries, and vector similarity search tools.
+- [Bigtable toolset](integrations/bigtable/index.md) - `BigtableToolset`, `BigtableCredentialsConfig`, `BigtableToolSettings`, `executeBigtableSql`, and the first-party Cloud Bigtable instance/table metadata and GoogleSQL query tools.
 
 ### Memory
 
@@ -112,13 +112,13 @@ Runner-wide callbacks: a plugin observes or changes the user message, the run, e
 
 Conversations and their state: the events of each session, and the `app:`, `user:` and `temp:` scopes that state keys can carry.
 
-- [Sessions](sessions/index.md) - `Session`, `State`, `BaseSessionService`, `InMemorySessionService`, `DatabaseSessionService`, `VertexAiSessionService`, and `getSessionServiceFromUri`.
+- [Sessions](sessions/index.md) - `Session`, `State`, `BaseSessionService`, `InMemorySessionService`, `DatabaseSessionService`, `VertexAiSessionService`, `getSessionServiceFromUri`, and `AlreadyExistsError`.
 
 ### Tools
 
-Function, authenticated, Google, agent, structured-output, ecosystem-adapter, Discovery Engine search, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `SetModelResponseTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
+Function, authenticated, Google, agent, structured-output, ecosystem-adapter, Discovery Engine search, and built-in model tools (`BaseTool`, `BaseAuthenticatedTool`, `BaseToolset`, `FunctionTool`, `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool`, `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool`, `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in grounding and control-flow tools).
 
-- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `SetModelResponseTool`, `AgentTool` (with `inputSchema`, `outputSchema`, and `propagateGroundingMetadata`), `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in utility tools.
+- [Tools](tools/index.md) - `BaseTool`, `BaseAuthenticatedTool`, `BaseToolset` (with `toolNamePrefix` and `getToolsWithPrefix`), `FunctionTool` (with `response` schema and `_callLive` streaming), `AuthenticatedFunctionTool`, `LongRunningFunctionTool`, `GoogleTool` and `GoogleCredentialsManager`, `GoogleMapsGroundingTool`, `AgentTool` (with `inputSchema`, `outputSchema`, and `propagateGroundingMetadata`), `GoogleSearchAgentTool`, `createGoogleSearchAgent`, `DiscoveryEngineSearchTool`, `ToolContext`, `ToolboxToolset`, and built-in utility tools.
 
 #### Retrieval
 
@@ -154,4 +154,4 @@ Client-side retrieval tools. The agent calls a one-argument search function, you
 
 ### Telemetry
 
-- [Telemetry](telemetry/index.md) - The spans and attributes ADK writes, attaching exporters with `maybeSetOtelProviders`, and turning off message content in spans.
+- [Telemetry](telemetry/index.md) - The spans and attributes ADK writes, attaching exporters with `maybeSetOtelProviders`, `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS`, and turning off message content in spans.

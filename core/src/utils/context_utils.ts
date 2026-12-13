@@ -7,17 +7,8 @@
 import {formatError} from './error_utils.js';
 import {logger} from './logger.js';
 
-declare global {
-  interface SymbolConstructor {
-    readonly dispose: unique symbol;
-    readonly asyncDispose: unique symbol;
-  }
-  interface Disposable {
-    [Symbol.dispose](): void;
-  }
-  interface AsyncDisposable {
-    [Symbol.asyncDispose](): PromiseLike<void>;
-  }
+interface SymbolWithAsyncDispose {
+  readonly asyncDispose?: symbol;
 }
 
 const ACLOSING_SIGNATURE_SYMBOL = Symbol.for('google.adk.aclosing');
@@ -86,9 +77,10 @@ export class Aclosing<T = unknown, TReturn = unknown, TNext = unknown>
 
     this.asyncGenerator = asyncGenerator;
 
+    const nativeAsyncDispose = (Symbol as SymbolWithAsyncDispose).asyncDispose;
     const asyncDisposeSymbol =
-      typeof Symbol.asyncDispose === 'symbol'
-        ? Symbol.asyncDispose
+      typeof nativeAsyncDispose === 'symbol'
+        ? nativeAsyncDispose
         : Symbol.for('Symbol.asyncDispose');
     Object.defineProperty(this, asyncDisposeSymbol, {
       value: () => this.close(),

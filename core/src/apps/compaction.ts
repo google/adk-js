@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Content} from '@google/genai';
+
 import {
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
@@ -12,17 +14,17 @@ import {
 import {isLlmAgent} from '../agents/llm_agent.js';
 import {
   getCompactionRanges,
-  markRangeCompactedEvent,
+  hasVisibleCompactedParts,
+  isCompactionEvent,
+  isEventCompaction,
 } from '../context/compaction_utils.js';
-import {
-  type CompactedEvent,
-  isCompactedEvent,
-} from '../events/compacted_event.js';
+import {type CompactedEvent} from '../events/compacted_event.js';
 import {
   type Event,
   getFunctionCalls,
   getFunctionResponses,
 } from '../events/event.js';
+import {createEventActions} from '../events/event_actions.js';
 import type {Session} from '../sessions/session.js';
 import {Aclosing} from '../utils/context_utils.js';
 import {formatError, isInvocationCancellation} from '../utils/error_utils.js';
@@ -267,7 +269,7 @@ export function longestSelfContainedPrefix(
   let newestInvocationId: string | undefined;
   for (let index = allEvents.length - 1; index >= 0; index--) {
     const event = allEvents[index];
-    if (event.invocationId && !isCompactedEvent(event)) {
+    if (event.invocationId && !isCompactionEvent(event)) {
       newestInvocationId = event.invocationId;
       break;
     }
@@ -282,6 +284,56 @@ export function longestSelfContainedPrefix(
     0,
     Math.max(safeLength, measureSelfContainedPrefix(events, deadIds)),
   );
+}
+
+function normalizeCompactedEvent(
+  event: CompactedEvent,
+  eventsToCompact: readonly Event[],
+): CompactedEvent | undefined {
+  if (isEventCompaction(event.actions?.compaction)) {
+    return hasVisibleCompactedParts(event.actions.compaction.compactedContent)
+      ? event
+      : undefined;
+  }
+  const startTimestamp =
+    typeof event.startTime === 'number'
+      ? event.startTime
+      : eventsToCompact[0]?.timestamp;
+  const endTimestamp =
+    typeof event.endTime === 'number'
+      ? event.endTime
+      : eventsToCompact[eventsToCompact.length - 1]?.timestamp;
+  if (typeof startTimestamp !== 'number' || typeof endTimestamp !== 'number') {
+    return undefined;
+  }
+  const {content, ...rest} = event;
+  let compactedContent: Content;
+  if (hasVisibleCompactedParts(content)) {
+    compactedContent = {...content, role: 'model'};
+  } else if (
+    typeof event.compactedContent === 'string' &&
+    event.compactedContent.length > 0
+  ) {
+    compactedContent = {
+      role: 'model',
+      parts: [{text: event.compactedContent}],
+    };
+  } else {
+    return undefined;
+  }
+  return {
+    ...rest,
+    startTime: startTimestamp,
+    endTime: endTimestamp,
+    actions: createEventActions({
+      ...(event.actions ?? {}),
+      compaction: {
+        startTimestamp,
+        endTimestamp,
+        compactedContent,
+      },
+    }),
+  };
 }
 
 /**
@@ -331,7 +383,7 @@ export async function* runCompactionForSlidingWindowConfig({
 
   const invocationLatestTimestamps = new Map<string, number>();
   for (const event of events) {
-    if (event.invocationId && !isCompactedEvent(event)) {
+    if (event.invocationId && !isCompactionEvent(event)) {
       const existing = invocationLatestTimestamps.get(event.invocationId);
       invocationLatestTimestamps.set(
         event.invocationId,
@@ -367,7 +419,7 @@ export async function* runCompactionForSlidingWindowConfig({
   let lastEventIdx = -1;
   for (let index = events.length - 1; index >= 0; index--) {
     if (
-      !isCompactedEvent(events[index]) &&
+      !isCompactionEvent(events[index]) &&
       events[index].invocationId === endInvId
     ) {
       lastEventIdx = index;
@@ -379,7 +431,7 @@ export async function* runCompactionForSlidingWindowConfig({
   if (lastEventIdx !== -1) {
     for (let index = 0; index <= lastEventIdx; index++) {
       if (
-        !isCompactedEvent(events[index]) &&
+        !isCompactionEvent(events[index]) &&
         events[index].invocationId === startInvId
       ) {
         firstEventStartInvIdx = index;
@@ -394,7 +446,7 @@ export async function* runCompactionForSlidingWindowConfig({
 
   const candidateEvents = events
     .slice(firstEventStartInvIdx, lastEventIdx + 1)
-    .filter((event) => !isCompactedEvent(event));
+    .filter((event) => !isCompactionEvent(event));
   const eventsToCompact = longestSelfContainedPrefix(candidateEvents, {
     allEvents: events,
     afterTimestamp: lastCompactedEndTimestamp,
@@ -438,7 +490,10 @@ export async function* runCompactionForSlidingWindowConfig({
 
   logger.debug('Event compactor finished.');
   if (compactedEvent !== undefined && !abortSignal?.aborted) {
-    yield markRangeCompactedEvent(compactedEvent);
+    const normalized = normalizeCompactedEvent(compactedEvent, eventsToCompact);
+    if (normalized !== undefined) {
+      yield normalized;
+    }
   }
 }
 

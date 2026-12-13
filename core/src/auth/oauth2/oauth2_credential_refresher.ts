@@ -79,6 +79,7 @@ export class OAuth2CredentialRefresher implements BaseCredentialRefresher {
     try {
       const validatedEndpoint = await assertSafeOutboundUrl(tokenEndpoint, {
         requireHttps: true,
+        allowUnresolvedInBrowser: true,
       });
 
       const body = new URLSearchParams();

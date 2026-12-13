@@ -5,7 +5,6 @@
  */
 
 import {
-  Aclosing,
   App,
   BaseArtifactService,
   BaseCredentialService,
@@ -13,6 +12,7 @@ import {
   BaseSessionService,
   createEventActions,
   Event,
+  type EventActions,
   getPendingUserInputRequests,
   getUserInputRequests,
   InMemoryArtifactService,
@@ -27,11 +27,11 @@ import {
   RunnableRoot,
   Runner,
   Session,
-  type ToolConfirmation,
   UserInputKind,
   UserInputRequest,
   validatePathSegment,
 } from '@google/adk';
+import {Aclosing, isCallerAllowedStateKey} from '@google/adk/internal';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
@@ -225,30 +225,101 @@ async function getUserInput(prompt: string): Promise<string> {
 
 const PROTOTYPE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+function isRestoredCallerStateKey(key: string): boolean {
+  return isCallerAllowedStateKey(key, {allowAppState: true});
+}
+
+function isNonPrototypeKey(key: string): boolean {
+  return !PROTOTYPE_KEYS.has(key);
+}
+
 /**
- * Strips state-mutating and other non-confirmation actions from a restored
- * saved-session event while safely retaining non-prototype
- * `requestedToolConfirmations` entries so paused dynamic confirmations still
- * resume.
+ * Removes own `'__proto__'` properties from JSON-parsed arrays and objects so
+ * restored session payloads cannot re-parent prototypes when copied.
  */
-function sanitizeRestoredEvent(event: Event): Event {
-  const rawConfirmations = event.actions?.requestedToolConfirmations;
-  const requestedToolConfirmations: Record<string, ToolConfirmation> = {};
-  if (isRecord(rawConfirmations)) {
-    for (const [key, value] of Object.entries(rawConfirmations)) {
-      if (!PROTOTYPE_KEYS.has(key)) {
-        Object.defineProperty(requestedToolConfirmations, key, {
-          value,
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
+function stripProtoKeys(root: unknown): void {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current !== 'object' || current === null) {
+      continue;
+    }
+    if (Object.hasOwn(current, '__proto__')) {
+      Reflect.deleteProperty(current, '__proto__');
+    }
+    for (const value of Object.values(current)) {
+      if (typeof value === 'object' && value !== null) {
+        stack.push(value);
       }
     }
   }
+}
+
+function filterRestoredRecord<V>(
+  record: Record<string, V> | undefined,
+  allowKey: (key: string) => boolean,
+): Record<string, V> {
+  const filtered: Record<string, V> = {};
+  if (!isRecord(record)) {
+    return filtered;
+  }
+  for (const [key, value] of Object.entries(record)) {
+    if (allowKey(key)) {
+      Object.defineProperty(filtered, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Sanitizes a restored saved-session event while preserving legitimate
+ * metadata and event actions, stripping ADK-internal state keys and
+ * prototype-polluting keys.
+ */
+function sanitizeRestoredEvent(event: Event): Event {
+  const actions = isRecord(event.actions) ? event.actions : undefined;
+  const sanitizedActions: Partial<EventActions> = {
+    ...actions,
+    stateDelta: filterRestoredRecord(
+      actions?.stateDelta,
+      isRestoredCallerStateKey,
+    ),
+    artifactDelta: filterRestoredRecord(
+      actions?.artifactDelta,
+      isNonPrototypeKey,
+    ),
+    requestedAuthConfigs: filterRestoredRecord(
+      actions?.requestedAuthConfigs,
+      isNonPrototypeKey,
+    ),
+    requestedToolConfirmations: filterRestoredRecord(
+      actions?.requestedToolConfirmations,
+      isNonPrototypeKey,
+    ),
+  };
+  if (actions?.agentState !== undefined) {
+    sanitizedActions.agentState = filterRestoredRecord(
+      actions.agentState,
+      isNonPrototypeKey,
+    );
+  }
+
   return {
     ...event,
-    actions: createEventActions({requestedToolConfirmations}),
+    ...(event.customMetadata !== undefined
+      ? {
+          customMetadata: filterRestoredRecord(
+            event.customMetadata,
+            isNonPrototypeKey,
+          ),
+        }
+      : {}),
+    actions: createEventActions(sanitizedActions),
   };
 }
 
@@ -514,11 +585,7 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
     const rootAgent = isApp(loaded) ? loaded.rootAgent : loaded;
     const app = isApp(loaded) ? loaded : undefined;
 
-    let session = await sessionService.createSession({
-      appName: app?.name ?? rootAgent.name,
-      userId,
-    });
-
+    const appName = app?.name ?? rootAgent.name;
     const reloadSubscribers: Array<(reloaded: RunnableRoot | App) => void> = [];
 
     if (options.reloadAgents) {
@@ -545,10 +612,11 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
       reloadSubscribers.push(subscribe);
     };
 
+    let session: Session;
     if (options.inputFile) {
       session =
         (await runFromInputFile({
-          appName: app?.name ?? rootAgent.name,
+          appName,
           userId,
           agent: rootAgent,
           app,
@@ -557,14 +625,27 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
           memoryService,
           credentialService,
           fileContent: inputFileContent,
-        })) || session;
+        })) ??
+        (await sessionService.createSession({
+          appName,
+          userId,
+        }));
     } else if (options.savedSessionFile) {
       const loadedSession = await loadFileData<Session>(
         options.savedSessionFile,
       );
+      stripProtoKeys(loadedSession);
+      const restoredState = isRecord(loadedSession?.state)
+        ? filterRestoredRecord(loadedSession.state, isRestoredCallerStateKey)
+        : undefined;
+      session = await sessionService.createSession({
+        appName,
+        userId,
+        ...(restoredState !== undefined ? {state: restoredState} : {}),
+      });
       if (loadedSession) {
         const sanitizedEvents: Event[] = [];
-        for (const event of loadedSession.events) {
+        for (const event of loadedSession.events ?? []) {
           const sanitized = sanitizeRestoredEvent(event);
           sanitizedEvents.push(sanitized);
           await sessionService.appendEvent({
@@ -594,6 +675,10 @@ export async function runAgent(options: RunAgentOptions): Promise<void> {
           : undefined,
       });
     } else {
+      session = await sessionService.createSession({
+        appName,
+        userId,
+      });
       console.log(
         `Running ${app ? `app ${app.name}` : `agent ${rootAgent.name}`}, type exit to exit.`,
       );

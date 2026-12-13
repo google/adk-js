@@ -10,9 +10,9 @@ import {
   LoadSkillTool,
   Skill,
   SkillToolset,
-  internalStateKey,
 } from '@google/adk';
 import {describe, expect, it} from 'vitest';
+import {internalStateKey} from '../../../src/sessions/internal_state.js';
 
 describe('LoadSkillTool', () => {
   const mockSkill: Skill = {

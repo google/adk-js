@@ -38,6 +38,8 @@ export function setSendDataAttributes(
 
   span.setAttribute(
     GcpAttr.DATA,
-    shouldAddRequestResponseToSpans() ? safeJsonSerialize(data) : '{}',
+    shouldAddRequestResponseToSpans(invocationContext.runConfig?.telemetry)
+      ? safeJsonSerialize(data)
+      : '{}',
   );
 }

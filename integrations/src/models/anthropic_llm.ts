@@ -9,12 +9,15 @@ import type {AnthropicVertex} from '@anthropic-ai/vertex-sdk';
 import {
   BaseLlm,
   type BaseLlmConnection,
-  JsonPathTracker,
   type LlmRequest,
   type LlmResponse,
   logger,
-  resolveCacheConfig,
 } from '@google/adk';
+import {
+  isTransientUserContent,
+  JsonPathTracker,
+  resolveCacheConfig,
+} from '@google/adk/internal';
 import type {Part, PartialArg} from '@google/genai';
 
 import {
@@ -89,9 +92,21 @@ function buildAnthropicRequestParams({
   defaultMaxTokens,
 }: BuildAnthropicRequestParamsOptions): Anthropic.MessageCreateParamsNonStreaming {
   const sanitizer = new ToolUseIdSanitizer();
-  let messages = (llmRequest.contents ?? [])
-    .map((content) => contentToMessageParam(content, sanitizer))
-    .filter((message) => message.content.length > 0);
+  let messages: Anthropic.MessageParam[] = [];
+  let firstTransientMessageIndex: number | undefined;
+  for (const content of llmRequest.contents ?? []) {
+    const message = contentToMessageParam(content, sanitizer);
+    if (message.content.length === 0) {
+      continue;
+    }
+    if (
+      firstTransientMessageIndex === undefined &&
+      isTransientUserContent(llmRequest, content)
+    ) {
+      firstTransientMessageIndex = messages.length;
+    }
+    messages.push(message);
+  }
   const functionDeclarations = collectFunctionDeclarations(llmRequest);
   let tools: Anthropic.Tool[] | undefined =
     functionDeclarations.length > 0
@@ -104,12 +119,17 @@ function buildAnthropicRequestParams({
 
   const cacheConfig = resolveCacheConfig(llmRequest);
   if (cacheConfig !== undefined) {
+    const cacheEnd = firstTransientMessageIndex ?? messages.length;
+    const uncachedTail = messages.slice(cacheEnd);
     ({system, messages, tools} = applyCacheBreakpoints({
       cacheConfig,
       system,
-      messages,
+      messages: messages.slice(0, cacheEnd),
       tools,
     }));
+    if (uncachedTail.length > 0) {
+      messages = [...messages, ...uncachedTail];
+    }
   }
 
   const toolChoice: Anthropic.ToolChoiceAuto | undefined =

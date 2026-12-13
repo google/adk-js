@@ -21,10 +21,10 @@ import {
   createEvent,
   createSession,
   isSessionArtifactService,
-  tempInternalStateKey,
 } from '@google/adk';
 import type {Content, Part} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {tempInternalStateKey} from '../../src/sessions/internal_state.js';
 import {base64Encode} from '../../src/utils/env_aware_utils.js';
 import {logger} from '../../src/utils/logger.js';
 

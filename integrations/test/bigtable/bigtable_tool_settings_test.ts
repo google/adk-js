@@ -7,11 +7,13 @@
 import {
   BigtableToolSettings,
   type BigtableToolSettingsOptions,
-  DEFAULT_BIGTABLE_MAX_EXECUTED_QUERY_RESULT_ROWS,
   isBigtableToolSettings,
-  resolveBigtableMaxQueryResultRows,
 } from '@google/adk-integrations';
 import {describe, expect, it} from 'vitest';
+import {
+  DEFAULT_BIGTABLE_MAX_EXECUTED_QUERY_RESULT_ROWS,
+  resolveBigtableMaxQueryResultRows,
+} from '../../src/bigtable/settings.js';
 
 describe('BigtableToolSettings', () => {
   it('defaults maxQueryResultRows to 50 and exposes DEFAULT_BIGTABLE_MAX_EXECUTED_QUERY_RESULT_ROWS', () => {

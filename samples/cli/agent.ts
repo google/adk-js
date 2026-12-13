@@ -27,7 +27,6 @@
  */
 
 import {
-  Aclosing,
   BaseAgent,
   BaseLlm,
   type BaseLlmConnection,
@@ -239,13 +238,11 @@ async function main() {
 
   const queries = ['Check my order status', 'Thank you'];
   for (const text of queries) {
-    for await (const event of new Aclosing(
-      runner.runAsync({
-        userId,
-        sessionId: session.id,
-        newMessage: {role: 'user', parts: [{text}]},
-      }),
-    )) {
+    for await (const event of runner.runAsync({
+      userId,
+      sessionId: session.id,
+      newMessage: {role: 'user', parts: [{text}]},
+    })) {
       const rendered = stringifyContent(event);
       if (rendered) {
         process.stdout.write(`[${event.author}]: ${rendered}\n`);
@@ -286,14 +283,12 @@ async function main() {
   );
 
   const evalResults: EvalResult[] = [];
-  for await (const result of new Aclosing(
-    runEvals({
-      evalCasesByEvalSetId: {
-        'support.evalset.json': [orderFlowCase],
-      },
-      rootAgent,
-    }),
-  )) {
+  for await (const result of runEvals({
+    evalCasesByEvalSetId: {
+      'support.evalset.json': [orderFlowCase],
+    },
+    rootAgent,
+  })) {
     evalResults.push(result);
     process.stdout.write(
       `Eval ${result.eval_id}: ${EvalStatus[result.final_eval_status]}\n`,
@@ -377,13 +372,11 @@ async function main() {
         },
       },
     });
-    for await (const _event of new Aclosing(
-      recordRunner.runAsync({
-        userId,
-        sessionId: recordSession.id,
-        newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
-      }),
-    )) {
+    for await (const _event of recordRunner.runAsync({
+      userId,
+      sessionId: recordSession.id,
+      newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
+    })) {
       // Drain recorded events.
     }
 
@@ -403,13 +396,11 @@ async function main() {
       },
     });
     const replayOutputs: string[] = [];
-    for await (const event of new Aclosing(
-      replayRunner.runAsync({
-        userId,
-        sessionId: replaySession.id,
-        newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
-      }),
-    )) {
+    for await (const event of replayRunner.runAsync({
+      userId,
+      sessionId: replaySession.id,
+      newMessage: {role: 'user', parts: [{text: 'Check SKU-42'}]},
+    })) {
       const text = stringifyContent(event);
       if (text) {
         replayOutputs.push(text);

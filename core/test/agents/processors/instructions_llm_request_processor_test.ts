@@ -34,6 +34,10 @@ import {
   SET_MODEL_RESPONSE_INSTRUCTION,
 } from '../../../src/agents/processors/instructions_llm_request_processor.js';
 import {
+  isTransientUserContent,
+  lastNonTransientContent,
+} from '../../../src/models/llm_request.js';
+import {
   INSTRUCTION_BEGIN,
   INSTRUCTION_END,
   QUOTED_CONTENT_ELIDED,
@@ -1406,5 +1410,65 @@ describe('InstructionsLlmRequestProcessor', () => {
       expect(request.contents[0]?.parts).toHaveLength(2);
       expect(request.contents[1]?.parts).toHaveLength(2);
     });
+
+    it.each<{
+      label: string;
+      staticInstruction: ContentUnion;
+      expectedStaticCount: number;
+    }>([
+      {
+        label: 'text-only staticInstruction',
+        staticInstruction: 'Static baseline',
+        expectedStaticCount: 0,
+      },
+      {
+        label: 'multimodal staticInstruction',
+        staticInstruction: {
+          role: 'user',
+          parts: [
+            {text: 'Static baseline'},
+            {inlineData: {data: 'ZGF0YQ==', mimeType: 'image/png'}},
+          ],
+        },
+        expectedStaticCount: 1,
+      },
+    ])(
+      'marks only dynamic instruction user content transient ($label)',
+      async ({staticInstruction, expectedStaticCount}) => {
+        const agent = new LlmAgent({
+          name: 'transientDynamicAgent',
+          model: 'gemini-flash-latest',
+          staticInstruction,
+          instruction: 'Follow dynamic policy for {tier}.',
+        });
+        const request = createEmptyRequest();
+        const context = createStaticContext(agent, {tier: 'pro'});
+
+        await runInstructionsProcessor(context, request);
+        expect(
+          isTransientUserContent(
+            request,
+            request.contents[expectedStaticCount],
+          ),
+        ).toBe(true);
+        await runContentsProcessor(context, request);
+
+        expect(request.contents).toHaveLength(expectedStaticCount + 1);
+        for (let i = 0; i < expectedStaticCount; i++) {
+          expect(isTransientUserContent(request, request.contents[i])).toBe(
+            false,
+          );
+        }
+        const dynamicContent = request.contents[expectedStaticCount];
+        expect(dynamicContent?.role).toBe('user');
+        expect(isTransientUserContent(request, dynamicContent)).toBe(true);
+        expect(
+          extractFencedBody(dynamicContent?.parts?.[0]?.text ?? '').trim(),
+        ).toBe('Follow dynamic policy for pro.');
+        expect(lastNonTransientContent(request)).toBe(
+          expectedStaticCount > 0 ? request.contents[0] : undefined,
+        );
+      },
+    );
   });
 });

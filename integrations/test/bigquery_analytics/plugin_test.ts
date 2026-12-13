@@ -16,14 +16,13 @@ import {
   type Event,
   FunctionTool,
   InMemoryRunner,
-  internalStateKey,
   type InvocationContext,
   LlmAgent,
   type LlmRequest,
   type LlmResponse,
   LongRunningFunctionTool,
-  tempInternalStateKey,
 } from '@google/adk';
+import {internalStateKey, tempInternalStateKey} from '@google/adk/internal';
 import {FinishReason} from '@google/genai';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import {z} from 'zod/v3';

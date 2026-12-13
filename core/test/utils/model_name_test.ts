@@ -25,6 +25,8 @@ const MODEL_PATH_PREFIX =
 describe('isGemini2OrAbove', () => {
   describe('valid models', () => {
     const validModels = [
+      'gemini-2.9-experimental',
+      'gemini-3.0-pro',
       'gemini-3-flash-preview',
       'gemini-3-pro-preview',
       'gemini-3-pro-image-preview',
@@ -34,6 +36,7 @@ describe('isGemini2OrAbove', () => {
       'gemini-2.5-flash-preview-09-2025',
       'gemini-2.5-flash-lite',
       'gemini-2.5-flash-lite-preview-09-2025',
+      'gemini-2.0-flash',
       'gemini-2.0-flash-001',
       'gemini-2.0-flash-lite-001',
     ];
@@ -60,6 +63,7 @@ describe('isGemini2OrAbove', () => {
       'qwen3-next-80b-a3b-instruct-maas',
       'gemini-1.5-pro',
       'gemini-1.0-pro',
+      'claude-3-sonnet',
     ];
 
     for (const model of invalidModels) {
@@ -350,8 +354,10 @@ describe('model name predicates together', () => {
     'gemini-1.5-flash',
     'gemini-2.0-flash',
     'gemini-2.5-pro',
+    'gemini-3.0-pro',
     `${MODEL_PATH_PREFIX}gemini-1.5-pro`,
     `${MODEL_PATH_PREFIX}gemini-2.0-flash`,
+    `${MODEL_PATH_PREFIX}gemini-3.0-pro`,
   ])('puts %s in exactly one Gemini generation', (model) => {
     expect(isGeminiModel(model)).toBe(true);
     expect(isGemini1Model(model)).not.toBe(isGemini2OrAbove(model));
@@ -370,6 +376,7 @@ describe('model name predicates together', () => {
     'gemini-1.5-flash',
     'gemini-2.0-flash',
     'gemini-2.5-pro',
+    'gemini-3.0-pro',
     'claude-3-sonnet',
   ])('classifies %s and its full model path the same way', (model) => {
     const path = `${MODEL_PATH_PREFIX}${model}`;

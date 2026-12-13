@@ -103,26 +103,14 @@ export function isGemini1Model(modelString: string | undefined): boolean {
 }
 
 /**
- * Check if the model is a Gemini 2.x model using regex patterns.
+ * Check if the model is a Gemini 2.0 or newer model using semantic versions.
  *
- * @param modelString Either a simple model name or path - based model name
- * @return true if it's a Gemini 2.x model, false otherwise.
+ * @param modelString Either a simple model name or path-based model name.
+ * @return true if it's a Gemini 2.0+ model, false otherwise.
  */
 export function isGemini2OrAbove(modelString: string | undefined): boolean {
-  if (!modelString) {
-    return false;
-  }
-
-  const modelName = extractModelName(modelString);
-
-  if (!modelName.startsWith('gemini-')) {
-    return false;
-  }
-
-  const versionString = modelName.slice('gemini-'.length).split('-', 1)[0];
-
-  const parsedVersion = parseVersion(versionString);
-  return parsedVersion.valid && parsedVersion.major >= 2;
+  const major = getGeminiMajorVersion(modelString);
+  return major !== undefined && major >= 2;
 }
 
 /**

@@ -5,24 +5,24 @@
  */
 
 import type {GoogleAuthClient, GoogleOAuthCredentials} from '@google/adk';
-import {
-  BIGTABLE_USER_AGENT,
-  BigtableAdminClient,
-  BigtableDataClient,
-  type GetBigtableClientOptions,
-  getBigtableAdminClient,
-  getBigtableDataClient,
-  isBigtableAdminClient,
-  isBigtableDataClient,
-  version,
-} from '@google/adk-integrations';
+import {version} from '@google/adk-integrations';
 import {GoogleAuth, JWT, OAuth2Client} from 'google-auth-library';
 import {EventEmitter} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 
-import type {InternalGetBigtableClientOptions} from '../../src/bigtable/client.js';
+import {
+  type GetBigtableClientOptions,
+  type InternalGetBigtableClientOptions,
+  BIGTABLE_USER_AGENT,
+  BigtableAdminClient,
+  BigtableDataClient,
+  getBigtableAdminClient,
+  getBigtableDataClient,
+  isBigtableAdminClient,
+  isBigtableDataClient,
+} from '../../src/bigtable/client.js';
 
 const missingBigtableCause = vi.hoisted(
   () => new Error("Cannot find package '@google-cloud/bigtable'"),
@@ -1131,5 +1131,36 @@ describe('BigtableAdminClient and BigtableDataClient', () => {
     ).resolves.toEqual({rows: [{ok: true}], truncated: false});
     expect(dataLoader).toHaveBeenCalledTimes(2);
     await dataClient.close();
+  });
+
+  it('normalizes rejecting non-native thenables without unhandledRejection on abort', async () => {
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandledRejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const abortController = new AbortController();
+      const abortReason = new DOMException('Aborted RPC', 'AbortError');
+      const adminClient = createAdminWithSdk({projectId: 'proj'}, async () => ({
+        Bigtable: class {
+          getInstances = () => {
+            abortController.abort(abortReason);
+            return {
+              then: (_resolve: unknown, reject: (err: unknown) => void) =>
+                queueMicrotask(() => reject(new Error('late rejection'))),
+            };
+          };
+          close = async () => {};
+        },
+      }));
+
+      await expect(
+        adminClient.listInstances({abortSignal: abortController.signal}),
+      ).rejects.toBe(abortReason);
+      await adminClient.close();
+      await new Promise<void>((r) => setImmediate(r));
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

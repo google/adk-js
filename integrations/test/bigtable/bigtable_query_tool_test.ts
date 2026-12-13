@@ -14,19 +14,23 @@ import {
   logger,
 } from '@google/adk';
 import {
-  BigtableDataClient,
   BigtableToolSettings,
-  type GetBigtableClientOptions,
   executeBigtableSql,
-  executeBigtableSqlParameters,
-  getBigtableDataClient,
-  getExecuteBigtableSqlDescription,
 } from '@google/adk-integrations';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {
+  executeBigtableSqlParameters,
+  getExecuteBigtableSqlDescription,
+} from '../../src/bigtable/query_tool.js';
 
-import type {InternalGetBigtableClientOptions} from '../../src/bigtable/client.js';
+import {
+  BigtableDataClient,
+  type GetBigtableClientOptions,
+  type InternalGetBigtableClientOptions,
+  getBigtableDataClient,
+} from '../../src/bigtable/client.js';
 
 const realExecuteQuery = BigtableDataClient.prototype.executeQuery;
 const realDataClose = BigtableDataClient.prototype.close;

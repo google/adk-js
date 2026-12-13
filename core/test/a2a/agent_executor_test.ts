@@ -11,6 +11,7 @@ import {
   TextPart,
 } from '@a2a-js/sdk';
 import {
+  DefaultExecutionEventBus,
   ExecutionEventBus,
   RequestContext,
   ServerCallContext,
@@ -20,11 +21,14 @@ import {
   A2AAgentExecutor,
   type A2APartToGenAIPartConverter,
   Event as AdkEvent,
+  BaseAgent,
   BaseSessionService,
   createEvent,
   createEventActions,
   createSession,
   type GenAIPartToA2APartConverter,
+  InMemorySessionService,
+  type InvocationContext,
   Runner,
   RunnerConfig,
   Session,
@@ -56,6 +60,24 @@ const EXPECTED_SESSION_METADATA = {
   'adk_session_id': 'session-id',
 };
 
+class StubAgent extends BaseAgent {
+  protected async *runAsyncImpl(
+    _context: InvocationContext,
+  ): AsyncGenerator<AdkEvent, void, void> {
+    yield createEvent({
+      author: this.name,
+      content: {role: 'model', parts: [{text: 'ok'}]},
+      actions: createEventActions(),
+    });
+  }
+
+  protected runLiveImpl(
+    _context: InvocationContext,
+  ): AsyncGenerator<AdkEvent, void, void> {
+    throw new Error('Not implemented.');
+  }
+}
+
 describe('A2AAgentExecutor', () => {
   let mockSessionService: Mocked<BaseSessionService>;
   let mockEventBus: Mocked<ExecutionEventBus>;
@@ -66,7 +88,9 @@ describe('A2AAgentExecutor', () => {
     mockSessionService = {
       getSession: vi.fn(),
       createSession: vi.fn(),
-      getOrCreateSession: vi.fn(),
+      getOrCreateSession: vi.fn(
+        BaseSessionService.prototype.getOrCreateSession,
+      ),
       listSessions: vi.fn(),
       deleteSession: vi.fn(),
       appendEvent: vi.fn(),
@@ -450,6 +474,9 @@ describe('A2AAgentExecutor', () => {
       userId: 'A2A_USER_test-context',
       sessionId: 'test-context',
     };
+    expect(mockSessionService.getOrCreateSession).toHaveBeenCalledWith(
+      expectedSessionKey,
+    );
     expect(mockSessionService.getSession).toHaveBeenCalledWith(
       expectedSessionKey,
     );
@@ -463,6 +490,73 @@ describe('A2AAgentExecutor', () => {
         newMessage: {role: 'user', parts: [{text: 'hello', thought: false}]},
       }),
     );
+  });
+
+  it('returns the winning session when concurrent requests arrive for the same new contextId', async () => {
+    const sessionService = new InMemorySessionService();
+    const {Runner: ActualRunner} = await vi.importActual<
+      typeof import('../../src/runner/runner.js')
+    >('../../src/runner/runner.js');
+    const runner = new ActualRunner({
+      appName: 'test-app',
+      agent: new StubAgent({name: 'stubAgent'}),
+      sessionService,
+    });
+
+    const executor = new A2AAgentExecutor({runner});
+    const bus1 = new DefaultExecutionEventBus();
+    const bus2 = new DefaultExecutionEventBus();
+    const published1: Array<
+      Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+    > = [];
+    const published2: Array<
+      Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
+    > = [];
+    bus1.on('event', (event) => {
+      if (event.kind !== 'message') {
+        published1.push(event);
+      }
+    });
+    bus2.on('event', (event) => {
+      if (event.kind !== 'message') {
+        published2.push(event);
+      }
+    });
+
+    await Promise.all([
+      executor.execute(
+        createRequestContext({
+          taskId: 'task-1',
+          contextId: 'concurrent-context',
+        }),
+        bus1,
+      ),
+      executor.execute(
+        createRequestContext({
+          taskId: 'task-2',
+          contextId: 'concurrent-context',
+        }),
+        bus2,
+      ),
+    ]);
+
+    expect(published1.at(-1)).toMatchObject({
+      kind: 'status-update',
+      final: true,
+      status: {state: 'completed'},
+      metadata: {adk_session_id: 'concurrent-context'},
+    });
+    expect(published2.at(-1)).toMatchObject({
+      kind: 'status-update',
+      final: true,
+      status: {state: 'completed'},
+      metadata: {adk_session_id: 'concurrent-context'},
+    });
+    const listed = await sessionService.listSessions({
+      appName: 'test-app',
+      userId: 'A2A_USER_concurrent-context',
+    });
+    expect(listed.sessions).toHaveLength(1);
   });
 
   it('should fail cancelTask because it is not implemented', async () => {

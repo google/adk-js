@@ -40,6 +40,8 @@ import {
   extractConfirmationResponseFields,
   NEGATIVE_CONFIRMATION_WORDS,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+  REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
+  REQUEST_INPUT_FUNCTION_CALL_NAME,
 } from './framework_function_calls.js';
 import {LiveRequestQueue} from './live_request_queue.js';
 import {RunConfig} from './run_config.js';
@@ -690,17 +692,20 @@ export class InvocationContext {
 
   /**
    * Returns the long-running function call IDs on `event` that are still
-   * unresolved and should pause a resumable invocation.
+   * unresolved (including legacy `adk_request_input` / `adk_request_credential`
+   * calls omitted from `longRunningToolIds`, and excluding synchronously
+   * completed `NodeTool` calls and calls already answered on a descendant user
+   * sub-branch).
    *
    * @internal
    */
   getUnresolvedLongRunningCallIds(event: Event): string[] {
-    if (!this.isResumable || event.partial) {
+    if (event.partial) {
       return [];
     }
 
-    const longRunningToolIds = event.longRunningToolIds;
-    if (!longRunningToolIds?.length) {
+    const interruptIds = extractEventInterruptIds(event);
+    if (interruptIds.size === 0) {
       return [];
     }
 
@@ -709,7 +714,6 @@ export class InvocationContext {
       return [];
     }
 
-    const longRunningIdSet = new Set(longRunningToolIds);
     const events = this.session?.events ?? [];
     let eventIndex = -1;
     for (let i = events.length - 1; i >= 0; i--) {
@@ -721,7 +725,7 @@ export class InvocationContext {
 
     const unresolved: string[] = [];
     for (const fc of functionCalls) {
-      if (!fc.id || !longRunningIdSet.has(fc.id)) {
+      if (!fc.id || !interruptIds.has(fc.id)) {
         continue;
       }
       if (this.isCompletedNodeToolCall(fc.id)) {
@@ -742,13 +746,14 @@ export class InvocationContext {
   /**
    * Returns whether the invocation should pause after yielding `event`.
    *
-   * An invocation pauses when resumability is enabled and `event` is a
-   * non-partial event containing at least one unresolved long-running function
-   * call (excluding synchronously completed `NodeTool` calls and calls already
-   * answered on a descendant user sub-branch).
+   * Returns `true` when `event` is a non-partial event containing at least one
+   * unresolved long-running or legacy `adk_request_input` /
+   * `adk_request_credential` function call (excluding synchronously completed
+   * `NodeTool` calls and calls already answered on a descendant user
+   * sub-branch).
    *
    * @param event The event to inspect.
-   * @returns `true` if the invocation should pause after this event.
+   * @returns `true` if `event` contains an unresolved long-running call.
    */
   shouldPauseInvocation(event: Event): boolean {
     return this.getUnresolvedLongRunningCallIds(event).length > 0;
@@ -861,8 +866,8 @@ function isResolvedBySubBranchUserEvent(
 }
 
 /**
- * Tracks unresolved long-running function call IDs observed across an event
- * stream so agents pause on genuine interrupts while continuing when a
+ * Tracks unresolved long-running function call IDs observed across a resumable
+ * event stream so agents pause on genuine interrupts while continuing when a
  * `NodeTool` completes synchronously within the same step.
  *
  * @internal
@@ -872,6 +877,9 @@ export class PauseTracker {
   private lastContext?: InvocationContext;
 
   observe(context: InvocationContext, event: Event): void {
+    if (!context.isResumable) {
+      return;
+    }
     this.lastContext = context;
     for (const callId of context.getUnresolvedLongRunningCallIds(event)) {
       this.pendingCallIds.add(callId);
@@ -949,6 +957,28 @@ function collectDescendantBranchRunIds(
     }
   }
   return runIds;
+}
+
+/**
+ * Extracts all interrupt call IDs carried by `event`, including
+ * `event.longRunningToolIds` and legacy `adk_request_input` /
+ * `adk_request_credential` function calls whose IDs were omitted from
+ * `longRunningToolIds`.
+ *
+ * @internal
+ */
+export function extractEventInterruptIds(event: Event): Set<string> {
+  const interruptIds = new Set<string>(event.longRunningToolIds ?? []);
+  for (const fc of getFunctionCalls(event)) {
+    if (
+      fc.id &&
+      (fc.name === REQUEST_INPUT_FUNCTION_CALL_NAME ||
+        fc.name === REQUEST_CREDENTIAL_FUNCTION_CALL_NAME)
+    ) {
+      interruptIds.add(fc.id);
+    }
+  }
+  return interruptIds;
 }
 
 function getPinnedOriginalCallId(

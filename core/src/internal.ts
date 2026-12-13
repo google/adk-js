@@ -1,0 +1,48 @@
+/**
+ * @license
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/**
+ * @packageDocumentation
+ * Internal helpers exposed for sibling ADK packages (such as
+ * `@google/adk-devtools` and `@google/adk-integrations`). Not part of the
+ * public `@google/adk` API.
+ *
+ * Node-only entry point: `isStrictlyInside` imports `node:path`, so
+ * `core/package.json` intentionally omits a `browser` export condition for
+ * `@google/adk/internal`.
+ */
+
+export {isStrictlyInside} from './cli/utils/path_validation.js';
+export {isTransientUserContent} from './models/llm_request.js';
+export {resolveCacheConfig, useOneHourTtl} from './models/prompt_cache.js';
+export {
+  INTERNAL_STATE_PREFIX,
+  assertCallerAllowedStateKeys,
+  internalStateKey,
+  isCallerAllowedStateKey,
+  isInternalStateKey,
+  publicState,
+  tempInternalStateKey,
+} from './sessions/internal_state.js';
+export {
+  GoogleOAuthCredentialsImpl,
+  isGoogleOAuthCredentialsImpl,
+} from './tools/google_credentials.js';
+export {Aclosing} from './utils/context_utils.js';
+export {isInvocationCancellation} from './utils/error_utils.js';
+export {JsonPathTracker} from './utils/json_path_tracker.js';
+export {
+  assertSafeGcpLocation,
+  assertSafeGcpProjectId,
+  assertSafeGcpResourceId,
+  parseReasoningEngineResourceName,
+  validateGcpResourcePath,
+} from './utils/resource_name_validation.js';
+export type {
+  AssertSafeGcpResourceIdOptions,
+  ReasoningEngineResourceName,
+  ValidateGcpResourcePathOptions,
+} from './utils/resource_name_validation.js';

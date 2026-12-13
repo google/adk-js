@@ -39,8 +39,6 @@ import {
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   Runner,
   Session,
-  SET_MODEL_RESPONSE_TOOL_NAME,
-  SetModelResponseTool,
   SingleAfterToolCallback,
   SingleBeforeToolCallback,
   ToolConfirmation,
@@ -69,6 +67,10 @@ import {
   getDeltaWriteStamp,
   getStateWriteStamp,
 } from '../../src/sessions/state_write_order.js';
+import {
+  SET_MODEL_RESPONSE_TOOL_NAME,
+  SetModelResponseTool,
+} from '../../src/tools/set_model_response_tool.js';
 import {logger} from '../../src/utils/logger.js';
 import {Task} from '../../src/utils/task.js';
 

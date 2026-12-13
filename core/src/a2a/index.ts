@@ -9,23 +9,7 @@
  * Also re-exported from `@google/adk`.
  */
 
-export {
-  bearerTokenAuthenticator,
-  extractBearerToken,
-  googleIapAuthenticator,
-  googleIdTokenAuthenticator,
-  isUserAuthorizedForTarget,
-  timingSafeEqualStrings,
-  toA2aUserBuilder,
-} from '../auth/server_auth.js';
-export type {
-  AdkRequestAuthenticator,
-  AuthRequestLike,
-  AuthenticatedCaller,
-  BearerTokenAuthenticatorOptions,
-  GoogleIapAuthenticatorOptions,
-  GoogleIdTokenAuthenticatorOptions,
-} from '../auth/server_auth.js';
+export {toA2aUserBuilder} from '../auth/server_auth.js';
 export {AGENT_CARD_PATH, RemoteA2AAgent} from './a2a_remote_agent.js';
 export type {
   A2AStreamEventData,
