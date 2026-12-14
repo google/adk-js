@@ -121,6 +121,36 @@ describe('FileArtifactService', () => {
   });
 
   describe('fileData storage', () => {
+    it.each([{fileUri: ''}, {}])(
+      'does not reserve a revision for invalid fileData (%j)',
+      async (fileData) => {
+        const rootDir = await fs.mkdtemp(
+          path.join(os.tmpdir(), 'adk-artifacts-test-'),
+        );
+        const service = new FileArtifactService(rootDir);
+        const key = {
+          appName: 'test-app',
+          userId: 'test-user',
+          sessionId: 'test-session',
+          filename: 'report.txt',
+        };
+        try {
+          await expect(
+            service.saveArtifact({...key, artifact: {fileData}}),
+          ).rejects.toThrow('Artifact fileData must have a fileUri.');
+
+          const artifact = {text: 'first successful save'};
+          expect(await service.saveArtifact({...key, artifact})).toBe(0);
+          expect(await service.listVersions(key)).toEqual([0]);
+          expect(await service.loadArtifact({...key, version: 0})).toEqual(
+            artifact,
+          );
+        } finally {
+          await fs.rm(rootDir, {recursive: true, force: true});
+        }
+      },
+    );
+
     it('stores fileData as a metadata-only pointer with no content file', async () => {
       rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'adk-artifacts-test-'));
       const service = new FileArtifactService(rootDir);

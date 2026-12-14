@@ -392,6 +392,15 @@ export class FileArtifactService implements BaseArtifactService {
         'Artifact filename is reserved for version metadata.',
       );
     }
+
+    if (
+      !artifact.inlineData &&
+      artifact.text === undefined &&
+      !artifact.fileData?.fileUri
+    ) {
+      throw new Error('Artifact fileData must have a fileUri.');
+    }
+
     await fs.mkdir(artifactDir, {recursive: true});
 
     const versions = await getArtifactVersionsFromDir(artifactDir, scopeRoot);
@@ -428,9 +437,6 @@ export class FileArtifactService implements BaseArtifactService {
       await fs.writeFile(contentPath, artifact.text, 'utf-8');
     } else {
       fileUri = artifact.fileData!.fileUri;
-      if (!fileUri) {
-        throw new Error('Artifact fileData must have a fileUri.');
-      }
       mimeType = artifact.fileData!.mimeType;
     }
 
