@@ -158,7 +158,9 @@ export function getCodeBlockLanguage(
   leadingDelimiter: string,
 ): CodeExecutionLanguage {
   const tag = leadingDelimiter.trim().replace(/^`+/, '').toLowerCase();
-  return FENCE_TAG_LANGUAGE_MAP[tag] ?? CodeExecutionLanguage.UNSPECIFIED;
+  return Object.hasOwn(FENCE_TAG_LANGUAGE_MAP, tag)
+    ? FENCE_TAG_LANGUAGE_MAP[tag]
+    : CodeExecutionLanguage.UNSPECIFIED;
 }
 
 /**

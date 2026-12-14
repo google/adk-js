@@ -13,9 +13,14 @@ import {
   GroundingMetadata,
   LiveServerGoAway,
   LiveServerSessionResumptionUpdate,
+  LogprobsResult,
   Transcription,
 } from '@google/genai';
 
+import type {CacheMetadata} from './cache_metadata.js';
+
+// BEGIN_GENERATED_CODE: LlmResponse
+// Do not edit, code generation overwrites it.
 /**
  * LLM response class that provides the first candidate response from the
  * model if available. Otherwise, returns error code and message.
@@ -101,6 +106,7 @@ export interface LlmResponse {
    * Audio transcription of model output.
    */
   outputTranscription?: Transcription;
+  // END_GENERATED_CODE: LlmResponse
 
   /**
    * The interaction ID returned by the model, if any.
@@ -112,6 +118,22 @@ export interface LlmResponse {
 
   /** The session ID of the Live session. */
   liveSessionId?: string;
+
+  /** Number of prompt tokens written to the prompt cache for this response. */
+  cacheCreationTokenCount?: number;
+
+  /**
+   * Average log probability of the generated tokens.
+   */
+  avgLogprobs?: number;
+
+  /**
+   * Detailed log probabilities for chosen and top candidate tokens.
+   */
+  logprobsResult?: LogprobsResult;
+
+  /** Context cache metadata if caching was used for this response. */
+  cacheMetadata?: CacheMetadata;
 }
 
 /**
@@ -160,6 +182,8 @@ export function createLlmResponse(
         citationMetadata: candidate.citationMetadata,
         usageMetadata: usageMetadata,
         finishReason: candidate.finishReason,
+        avgLogprobs: candidate.avgLogprobs,
+        logprobsResult: candidate.logprobsResult,
       };
     }
 
@@ -169,6 +193,8 @@ export function createLlmResponse(
       usageMetadata: usageMetadata,
       citationMetadata: candidate.citationMetadata,
       finishReason: candidate.finishReason,
+      avgLogprobs: candidate.avgLogprobs,
+      logprobsResult: candidate.logprobsResult,
     };
   }
 

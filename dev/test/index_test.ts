@@ -6,9 +6,16 @@
 
 // Imported by package specifier: resolves through the workspace alias in
 // `tsconfig.json` and `vitest.config.ts` to `dev/src/index.ts`.
+import type {CreateSessionRequest} from '@google/adk';
+import {isBasePlugin} from '@google/adk';
 import {
+  A2A_AUTH_TOKEN_ENV_VAR,
   AdkApiClient,
+  type AdkApiClientConfig,
   AdkApiServer,
+  type AdkRequestAuthenticator,
+  AdkWebServerClient,
+  type AdkWebServerClientOptions,
   AgentChangeEventHandler,
   type AgentChangeEventHandlerOptions,
   AgentFile,
@@ -16,14 +23,44 @@ import {
   type AgentFileOptions,
   AgentLoader,
   type AgentLoadFailure,
+  type ApiCreateSessionRequest,
+  AUTH_TOKEN_ENV_VAR,
+  type AuthenticatedCaller,
+  type AuthRequestLike,
   BaseAgentLoader,
+  bearerTokenAuthenticator,
+  type BearerTokenAuthenticatorOptions,
   type CachingAgentLoader,
+  type ConformanceRunMode,
   FileModuleType,
+  googleIapAuthenticator,
+  type GoogleIapAuthenticatorOptions,
+  googleIdTokenAuthenticator,
+  type GoogleIdTokenAuthenticatorOptions,
   isBaseAgentLoader,
+  isRecordingsPlugin,
+  isReplayConfigError,
+  isReplayPlugin,
+  isReplayVerificationError,
   isSharedValue,
+  isUserAuthorizedForTarget,
+  type LlmRecording,
+  type Recording,
+  type Recordings,
+  RecordingsPlugin,
+  type RecordingsPluginOptions,
+  ReplayConfigError,
+  ReplayPlugin,
+  type ReplayPluginOptions,
+  ReplayVerificationError,
+  type RunAgentConformanceOptions,
+  type RunAgentRequest,
   type ServerOptions,
   SharedValue,
   type SharedValueOptions,
+  toA2aUserBuilder,
+  type ToolRecording,
+  type UpdateSessionRequest,
   version,
 } from '@google/adk-devtools';
 import {readFileSync} from 'node:fs';
@@ -98,11 +135,151 @@ describe('@google/adk-devtools entry point', () => {
     const cachingSample: CachingAgentLoader | undefined = undefined;
     const handlerOptsSample: AgentChangeEventHandlerOptions | undefined =
       undefined;
-    const serverOptsSample: ServerOptions = {port: 0};
+    const serverOptsSample: ServerOptions = {
+      port: 0,
+      logoText: 'ADK',
+      logoImageUrl: 'https://example.com/logo.png',
+    };
+    const updateSessionSample: UpdateSessionRequest = {
+      stateDelta: {theme: 'dark'},
+    };
     expect(failureSample).toBeUndefined();
     expect(handleSample).toBeUndefined();
     expect(cachingSample).toBeUndefined();
     expect(handlerOptsSample).toBeUndefined();
     expect(serverOptsSample.port).toBe(0);
+    expect(serverOptsSample.logoText).toBe('ADK');
+    expect(serverOptsSample.logoImageUrl).toBe('https://example.com/logo.png');
+    expect(updateSessionSample.stateDelta).toEqual({theme: 'dark'});
+  });
+
+  it('re-exports server auth constants, helpers, and client/auth types', () => {
+    expect(AUTH_TOKEN_ENV_VAR).toBe('ADK_AUTH_TOKEN');
+    expect(A2A_AUTH_TOKEN_ENV_VAR).toBe('ADK_A2A_AUTH_TOKEN');
+    expect(bearerTokenAuthenticator).toBeTypeOf('function');
+    expect(googleIdTokenAuthenticator).toBeTypeOf('function');
+    expect(googleIapAuthenticator).toBeTypeOf('function');
+    expect(isUserAuthorizedForTarget).toBeTypeOf('function');
+    expect(toA2aUserBuilder).toBeTypeOf('function');
+
+    const bearerOpts: BearerTokenAuthenticatorOptions = {
+      bindToUser: true,
+      userId: 'alice',
+    };
+    const authenticator: AdkRequestAuthenticator = bearerTokenAuthenticator(
+      'secret-token',
+      bearerOpts,
+    );
+    const requestLike: AuthRequestLike = {
+      headers: {authorization: 'Bearer secret-token'},
+      method: 'GET',
+      url: '/list-apps',
+    };
+    const caller = authenticator(requestLike) as AuthenticatedCaller;
+    expect(caller).toEqual({
+      authenticated: true,
+      kind: 'user',
+      userId: 'alice',
+    });
+    expect(isUserAuthorizedForTarget(caller, 'alice')).toBe(true);
+
+    const idTokenOpts: GoogleIdTokenAuthenticatorOptions | undefined =
+      undefined;
+    const iapOpts: GoogleIapAuthenticatorOptions | undefined = undefined;
+    const clientConfig: AdkApiClientConfig = {
+      backendUrl: 'http://localhost:8000',
+      authToken: 'secret-token',
+    };
+    const runReq: RunAgentRequest = {
+      appName: 'demoApp',
+      userId: 'user-1',
+      sessionId: 'sess-1',
+      invocationId: 'inv-1',
+    };
+    expect(idTokenOpts).toBeUndefined();
+    expect(iapOpts).toBeUndefined();
+    expect(clientConfig.authToken).toBe('secret-token');
+    expect(runReq.invocationId).toBe('inv-1');
+  });
+
+  it('exports AdkWebServerClient, AdkWebServerClientOptions, and ApiCreateSessionRequest without colliding with @google/adk', async () => {
+    expect(AdkWebServerClient).toBeDefined();
+    const webClientOptions: AdkWebServerClientOptions = {
+      baseUrl: 'http://127.0.0.1:8000',
+      timeoutMs: 5000,
+      authToken: 'test-token',
+    };
+    const webClient = new AdkWebServerClient(webClientOptions);
+    expect(webClient.baseUrl).toBe('http://127.0.0.1:8000');
+    expect(webClient.timeoutMs).toBe(5000);
+    const conformanceMode: ConformanceRunMode = 'replay';
+    const conformanceOptions: RunAgentConformanceOptions = {
+      mode: conformanceMode,
+      testCaseDir: '/cases/sample',
+      userMessageIndex: 0,
+    };
+    expect(conformanceOptions.mode).toBe('replay');
+    await webClient.close();
+
+    const createSessionBody: ApiCreateSessionRequest = {
+      sessionId: 'sess-1',
+      state: {count: 1},
+    };
+    const serviceRequest: CreateSessionRequest = {
+      appName: 'app-1',
+      userId: 'user-1',
+      sessionId: createSessionBody.sessionId,
+      state: createSessionBody.state,
+    };
+    expect(createSessionBody.sessionId).toBe('sess-1');
+    expect(serviceRequest.appName).toBe('app-1');
+  });
+
+  it('exports conformance RecordingsPlugin, ReplayPlugin, error classes, guards, and schema types', () => {
+    const recOpts: RecordingsPluginOptions = {name: 'customRecordings'};
+    const recordingsPlugin = new RecordingsPlugin(recOpts);
+    expect(isRecordingsPlugin(recordingsPlugin)).toBe(true);
+    expect(isBasePlugin(recordingsPlugin)).toBe(true);
+    expect(recordingsPlugin.name).toBe('customRecordings');
+
+    const replayOpts: ReplayPluginOptions = {name: 'customReplay'};
+    const replayPlugin = new ReplayPlugin(replayOpts);
+    expect(isReplayPlugin(replayPlugin)).toBe(true);
+    expect(isBasePlugin(replayPlugin)).toBe(true);
+    expect(replayPlugin.name).toBe('customReplay');
+
+    const configError = new ReplayConfigError('bad replay config');
+    expect(isReplayConfigError(configError)).toBe(true);
+    expect(isReplayVerificationError(configError)).toBe(false);
+
+    const verificationError = new ReplayVerificationError('mismatch');
+    expect(isReplayVerificationError(verificationError)).toBe(true);
+    expect(isReplayConfigError(verificationError)).toBe(false);
+
+    const llmRec: LlmRecording = {
+      llmRequest: {
+        model: 'gemini-flash-latest',
+        contents: [],
+        liveConnectConfig: {},
+        toolsDict: {},
+      },
+      llmResponses: [{content: {role: 'model', parts: [{text: 'ok'}]}}],
+    };
+    const toolRec: ToolRecording = {
+      toolCall: {id: 'fc-1', name: 'greet', args: {who: 'world'}},
+      toolResponse: {id: 'fc-1', name: 'greet', response: {result: 'hi'}},
+    };
+    const entry: Recording = {
+      userMessageIndex: 0,
+      agentName: 'demoAgent',
+      llmRecording: llmRec,
+    };
+    const toolEntry: Recording = {
+      userMessageIndex: 0,
+      agentName: 'demoAgent',
+      toolRecording: toolRec,
+    };
+    const bundle: Recordings = {recordings: [entry, toolEntry]};
+    expect(bundle.recordings).toHaveLength(2);
   });
 });

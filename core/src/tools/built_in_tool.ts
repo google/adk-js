@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import {registerTool} from '../models/llm_request.js';
 import {logger} from '../utils/logger.js';
 import {
   BaseTool,
@@ -70,7 +71,7 @@ export abstract class BuiltInTool extends BaseTool {
     // `Object.hasOwn` rather than `in`, so a tool named after an
     // `Object.prototype` member is not read as already registered.
     if (!Object.hasOwn(request.llmRequest.toolsDict, this.name)) {
-      request.llmRequest.toolsDict[this.name] = this;
+      registerTool(request.llmRequest.toolsDict, this);
     }
   }
 

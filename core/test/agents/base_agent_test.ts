@@ -8,6 +8,7 @@ import {
   AgentTransferLlmRequestProcessor,
   BaseAgent,
   BaseAgentConfig,
+  type BaseAgentState,
   BasePlugin,
   Context,
   Event,
@@ -21,9 +22,17 @@ import {
   ScopedArtifactService,
   SequentialAgent,
   Session,
+  SingleAfterModelCallback,
+  SingleAfterToolCallback,
   SingleAgentCallback,
+  SingleBeforeModelCallback,
+  SingleBeforeToolCallback,
+  createBaseAgentState,
   createEvent,
+  createResumabilityConfig,
   createSession,
+  isLlmAgent,
+  validateAgentName,
 } from '@google/adk';
 import {Content} from '@google/genai';
 import {describe, expect, it, vi} from 'vitest';
@@ -218,6 +227,120 @@ describe('BaseAgent', () => {
       // Different array object, same tool instances (shallow copy).
       expect(clone.tools).not.toBe(agent.tools);
       expect(clone.tools[0]).toBe(tool);
+    });
+
+    const expectShallowCopiedArrays = <T>(
+      input: readonly T[],
+      originalField: T | readonly T[] | undefined,
+      clonedField: T | readonly T[] | undefined,
+    ): void => {
+      expect(Array.isArray(originalField)).toBe(true);
+      expect(Array.isArray(clonedField)).toBe(true);
+      expect(clonedField).not.toBe(originalField);
+      if (Array.isArray(originalField) && Array.isArray(clonedField)) {
+        expect(originalField).toHaveLength(input.length);
+        expect(clonedField).toHaveLength(input.length);
+        for (let i = 0; i < input.length; i++) {
+          expect(originalField[i]).toBe(input[i]);
+          expect(clonedField[i]).toBe(input[i]);
+        }
+      }
+    };
+
+    const createCallbackAndToolFixtures = (toolName: string) => ({
+      beforeAgentCallback: [async () => undefined] as SingleAgentCallback[],
+      afterAgentCallback: [async () => undefined] as SingleAgentCallback[],
+      beforeModelCallback: [
+        async () => undefined,
+      ] as SingleBeforeModelCallback[],
+      afterModelCallback: [async () => undefined] as SingleAfterModelCallback[],
+      beforeToolCallback: [async () => undefined] as SingleBeforeToolCallback[],
+      afterToolCallback: [async () => undefined] as SingleAfterToolCallback[],
+      tools: [makeTool(toolName)],
+    });
+
+    const expectShallowCopiedListFields = (
+      fixtures: ReturnType<typeof createCallbackAndToolFixtures>,
+      originalAgent: LlmAgent,
+      clonedAgent: LlmAgent,
+    ): void => {
+      expectShallowCopiedArrays(
+        fixtures.beforeAgentCallback,
+        originalAgent.beforeAgentCallback,
+        clonedAgent.beforeAgentCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.afterAgentCallback,
+        originalAgent.afterAgentCallback,
+        clonedAgent.afterAgentCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.beforeModelCallback,
+        originalAgent.beforeModelCallback,
+        clonedAgent.beforeModelCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.afterModelCallback,
+        originalAgent.afterModelCallback,
+        clonedAgent.afterModelCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.beforeToolCallback,
+        originalAgent.beforeToolCallback,
+        clonedAgent.beforeToolCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.afterToolCallback,
+        originalAgent.afterToolCallback,
+        clonedAgent.afterToolCallback,
+      );
+      expectShallowCopiedArrays(
+        fixtures.tools,
+        originalAgent.tools,
+        clonedAgent.tools,
+      );
+    };
+
+    it('shallow-copies all callback and tool arrays when cloning an LlmAgent', () => {
+      const fixtures = createCallbackAndToolFixtures('search');
+      const original = new LlmAgent({
+        name: 'originalAgent',
+        description: 'Original agent',
+        ...fixtures,
+      });
+
+      const cloned = original.clone();
+
+      expectShallowCopiedListFields(fixtures, original, cloned);
+    });
+
+    it('recursively shallow-copies callback and tool arrays on cloned subAgents', () => {
+      const fixtures = createCallbackAndToolFixtures('lookup');
+      const subAgent = new LlmAgent({
+        name: 'subAgent',
+        description: 'Sub agent',
+        ...fixtures,
+      });
+      const original = new LlmAgent({
+        name: 'originalAgent',
+        description: 'Original agent',
+        subAgents: [subAgent],
+      });
+
+      const cloned = original.clone();
+
+      expect(original.subAgents).not.toBe(cloned.subAgents);
+      const originalSubAgent = original.subAgents[0];
+      const clonedSubAgent = cloned.subAgents[0];
+      expect(isLlmAgent(originalSubAgent)).toBe(true);
+      expect(isLlmAgent(clonedSubAgent)).toBe(true);
+      if (isLlmAgent(originalSubAgent) && isLlmAgent(clonedSubAgent)) {
+        expectShallowCopiedListFields(
+          fixtures,
+          originalSubAgent,
+          clonedSubAgent,
+        );
+      }
     });
 
     it('rebuilds a single agent-transfer processor (no duplication)', () => {
@@ -879,8 +1002,9 @@ describe('BaseAgent', () => {
         const events = await collectEvents(agent, parentContext);
 
         expect(loadedText).toBe('stored from before callback');
-        expect(events).toHaveLength(1);
-        expect(events[0].content?.parts?.[0]?.text).toBe(
+        expect(events).toHaveLength(2);
+        expect(events[0].actions.artifactDelta).toEqual({'greeting.txt': 0});
+        expect(events[1].content?.parts?.[0]?.text).toBe(
           'Response from test_agent',
         );
       });
@@ -1612,6 +1736,261 @@ describe('BaseAgent', () => {
       expect(subAgent2.findSubAgent(grandSubAgent2.name)).toBe(grandSubAgent2);
       expect(parent.findSubAgent(parent.name)).toBeUndefined();
       expect(parent.findSubAgent('nonExistentAgent')).toBeUndefined();
+    });
+  });
+
+  describe('generator cleanup on next() rejection', () => {
+    it.each(['runAsync', 'runLive'] as const)(
+      'calls return(undefined) once on custom %s implementation when next() rejects',
+      async (mode) => {
+        const returnSpy = vi.fn(
+          async (): Promise<IteratorResult<Event, void>> => ({
+            value: undefined,
+            done: true,
+          }),
+        );
+        const customGenerator: AsyncGenerator<Event, void, void> = {
+          next: async () => {
+            throw new Error(`custom ${mode} failure`);
+          },
+          return: returnSpy,
+          throw: async (error: unknown) => {
+            throw error;
+          },
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+
+        const agent = new (class extends BaseAgent {
+          protected override runAsyncImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+          protected override runLiveImpl(): AsyncGenerator<Event, void, void> {
+            return customGenerator;
+          }
+        })({name: 'rejectingAgent'});
+
+        const parentContext = new InvocationContext({
+          invocationId: 'inv-base-reject',
+          agent,
+          session: createSession({id: 'sess-base-reject', appName: 'test-app'}),
+          pluginManager: new PluginManager(),
+        });
+
+        await expect(
+          (async () => {
+            for await (const _ of agent[mode](parentContext)) {
+              // Unreachable because next() rejects.
+            }
+          })(),
+        ).rejects.toThrow(`custom ${mode} failure`);
+
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        expect(returnSpy).toHaveBeenCalledWith(undefined);
+      },
+    );
+  });
+
+  describe('validateAgentName', () => {
+    it('returns valid identifier names unchanged', () => {
+      expect(validateAgentName('validAgent')).toBe('validAgent');
+      expect(validateAgentName('agent-2')).toBe('agent-2');
+      expect(validateAgentName('User')).toBe('User');
+    });
+
+    it('throws when the name is not a valid identifier', () => {
+      expect(() => validateAgentName('123invalid')).toThrow(
+        /Found invalid agent name: "123invalid"/,
+      );
+      expect(() => validateAgentName('invalid name')).toThrow(
+        /Found invalid agent name: "invalid name"/,
+      );
+      expect(() => validateAgentName('')).toThrow(
+        /Found invalid agent name: ""/,
+      );
+    });
+
+    it.each([undefined, null, true, 123])(
+      'throws when a non-string value (%s) is passed at runtime',
+      (invalidName) => {
+        expect(() =>
+          Reflect.apply(validateAgentName, undefined, [invalidName]),
+        ).toThrow(/Found invalid agent name:/);
+      },
+    );
+
+    it("throws when the name is the reserved 'user' identifier", () => {
+      expect(() => validateAgentName('user')).toThrow(
+        "Agent name cannot be 'user'. 'user' is reserved for end-user's input.",
+      );
+    });
+  });
+
+  describe('agent state helpers and callback eventActions emission', () => {
+    interface SampleAgentState {
+      step: string;
+    }
+
+    class StatefulTestAgent extends BaseAgent {
+      loadRaw(ctx: InvocationContext): BaseAgentState | undefined {
+        return this.loadAgentState(ctx);
+      }
+
+      loadParsed(
+        ctx: InvocationContext,
+        parse: (raw: BaseAgentState) => SampleAgentState,
+      ): SampleAgentState | undefined {
+        return this.loadAgentState(ctx, parse);
+      }
+
+      buildStateEvent(ctx: InvocationContext): Event {
+        return this.createAgentStateEvent(ctx);
+      }
+
+      protected override async *runAsyncImpl(
+        ctx: InvocationContext,
+      ): AsyncGenerator<Event, void, void> {
+        yield createEvent({
+          invocationId: ctx.invocationId,
+          author: this.name,
+          branch: ctx.branch,
+          content: {role: 'model', parts: [{text: 'body'}]},
+        });
+      }
+
+      protected override async *runLiveImpl(): AsyncGenerator<
+        Event,
+        void,
+        void
+      > {
+        yield* [];
+      }
+    }
+
+    it('creates isolated shallow copies via createBaseAgentState', () => {
+      expect(createBaseAgentState()).toEqual({});
+      const input = {step: 'init', count: 1};
+      const created = createBaseAgentState(input);
+      expect(created).toEqual(input);
+      expect(created).not.toBe(input);
+    });
+
+    it('loads missing, raw-copied, and parsed state and propagates parser errors', () => {
+      const agent = new StatefulTestAgent({name: 'statefulAgent'});
+      const ctx = new InvocationContext({
+        invocationId: 'inv-state-load',
+        agent,
+        session: createSession({id: 'sess-state-load', appName: 'state-app'}),
+        pluginManager: new PluginManager(),
+      });
+
+      expect(agent.loadRaw(ctx)).toBeUndefined();
+
+      const stored = {step: 'resumed'};
+      ctx.agentStates[agent.name] = stored;
+
+      const raw = agent.loadRaw(ctx);
+      expect(raw).toEqual({step: 'resumed'});
+      expect(raw).not.toBe(stored);
+
+      const parsed = agent.loadParsed(ctx, (value) => ({
+        step: String(value['step']),
+      }));
+      expect(parsed).toEqual({step: 'resumed'});
+
+      expect(() =>
+        agent.loadParsed(ctx, () => {
+          throw new Error('invalid agent state');
+        }),
+      ).toThrow('invalid agent state');
+    });
+
+    it('creates agent state events with shallow-copied agentState, absent state, and endOfAgent', () => {
+      const agent = new StatefulTestAgent({name: 'checkpointAgent'});
+      const ctx = new InvocationContext({
+        invocationId: 'inv-checkpoint',
+        branch: 'branch-a',
+        agent,
+        session: createSession({
+          id: 'sess-checkpoint',
+          appName: 'checkpoint-app',
+        }),
+        pluginManager: new PluginManager(),
+      });
+
+      const emptyEvent = agent.buildStateEvent(ctx);
+      expect(emptyEvent.actions.agentState).toBeUndefined();
+      expect(emptyEvent.actions.endOfAgent).toBeUndefined();
+
+      const liveState = {step: 'phase-1'};
+      ctx.agentStates[agent.name] = liveState;
+      const stateEvent = agent.buildStateEvent(ctx);
+      expect(stateEvent.invocationId).toBe('inv-checkpoint');
+      expect(stateEvent.author).toBe('checkpointAgent');
+      expect(stateEvent.branch).toBe('branch-a');
+      expect(stateEvent.actions.agentState).toEqual({step: 'phase-1'});
+      expect(stateEvent.actions.agentState).not.toBe(liveState);
+      expect(stateEvent.actions.endOfAgent).toBeUndefined();
+
+      ctx.setAgentState(agent.name, {endOfAgent: true});
+      const endEvent = agent.buildStateEvent(ctx);
+      expect(endEvent.actions.endOfAgent).toBe(true);
+      expect(endEvent.actions.agentState).toBeUndefined();
+    });
+
+    it('returns undefined from loadAgentState when agent state is unset and omits state fields after setAgentState reset', () => {
+      const agent = new StatefulTestAgent({name: 'resettableAgent'});
+      const ctx = new InvocationContext({
+        invocationId: 'inv-reset',
+        agent,
+        session: createSession({id: 'sess-reset', appName: 'reset-app'}),
+        pluginManager: new PluginManager(),
+        resumabilityConfig: createResumabilityConfig({isResumable: false}),
+      });
+
+      expect(agent.loadRaw(ctx)).toBeUndefined();
+
+      ctx.setAgentState(agent.name, {endOfAgent: true});
+      expect(agent.buildStateEvent(ctx).actions.endOfAgent).toBe(true);
+
+      ctx.setAgentState(agent.name);
+      const clearedEvent = agent.buildStateEvent(ctx);
+      expect(clearedEvent.actions.agentState).toBeUndefined();
+      expect(clearedEvent.actions.endOfAgent).toBeUndefined();
+    });
+
+    it('emits events from beforeAgentCallback and afterAgentCallback when non-default eventActions are set without stateDelta', async () => {
+      const agent = new StatefulTestAgent({
+        name: 'actionEmittingAgent',
+        beforeAgentCallback: (callbackContext) => {
+          callbackContext.actions.artifactDelta['before.txt'] = 0;
+          return undefined;
+        },
+        afterAgentCallback: (callbackContext) => {
+          callbackContext.actions.artifactDelta['after.txt'] = 1;
+          return undefined;
+        },
+      });
+      const ctx = new InvocationContext({
+        invocationId: 'inv-callback-actions',
+        agent,
+        session: createSession({
+          id: 'sess-callback-actions',
+          appName: 'callback-actions-app',
+        }),
+        pluginManager: new PluginManager(),
+      });
+
+      const events: Event[] = [];
+      for await (const event of agent.runAsync(ctx)) {
+        events.push(event);
+      }
+
+      expect(events).toHaveLength(3);
+      expect(events[0]?.actions.artifactDelta).toEqual({'before.txt': 0});
+      expect(events[1]?.content?.parts?.[0]?.text).toBe('body');
+      expect(events[2]?.actions.artifactDelta).toEqual({'after.txt': 1});
     });
   });
 });

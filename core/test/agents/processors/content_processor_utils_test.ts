@@ -4,8 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {CompactedEvent, createEvent} from '@google/adk';
-import {Content, Part} from '@google/genai';
+import {CompactedEvent, createEvent, createEventActions} from '@google/adk';
+import {Content, Language, Outcome, Part} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 import {
   getContents,
@@ -13,6 +13,7 @@ import {
   mergeFunctionResponseEvents,
   removeClientFunctionCallId,
 } from '../../../src/agents/processors/content_processor_utils.js';
+import {createCompactedEvent} from '../../../src/events/compacted_event.js';
 
 describe('getContents', () => {
   it('should handle object responses in convertForeignEvent', () => {
@@ -1121,6 +1122,33 @@ describe('getContents', () => {
         ]);
       },
     );
+
+    it('should skip trailing contentless stateDelta user events without truncating the turn', () => {
+      const e0 = createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'start task'}]},
+      });
+      const e1 = createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-1', name: 'toolOne', args: {}}}],
+        },
+      });
+      const e2 = createEvent({
+        author: 'user',
+        actions: createEventActions({stateDelta: {checkpoint: 1}}),
+      });
+
+      const contents = getCurrentTurnContents([e0, e1, e2], 'myAgent');
+      expect(contents).toEqual([
+        {role: 'user', parts: [{text: 'start task'}]},
+        {
+          role: 'model',
+          parts: [{functionCall: {id: 'fc-1', name: 'toolOne', args: {}}}],
+        },
+      ]);
+    });
   });
 
   it('should handle media parts in convertForeignEvent', () => {
@@ -1625,6 +1653,150 @@ describe('getContents', () => {
         result: 'success2',
       });
     });
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'appends a function response part whose id is %s without prototype collision',
+      (prototypeKey) => {
+        const e0 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: 'initial-call',
+                  response: {result: 'initial'},
+                },
+              },
+            ],
+          },
+        });
+        const e1 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool2',
+                  id: prototypeKey,
+                  response: {result: 'appended'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([e0, e1]);
+
+        expect(merged.content?.parts).toHaveLength(2);
+        expect(merged.content?.parts?.[0]?.functionResponse?.id).toBe(
+          'initial-call',
+        );
+        expect(merged.content?.parts?.[1]?.functionResponse).toEqual({
+          name: 'tool2',
+          id: prototypeKey,
+          response: {result: 'appended'},
+        });
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'replaces an existing function response part whose id is %s',
+      (prototypeKey) => {
+        const e0 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: prototypeKey,
+                  response: {status: 'pending'},
+                },
+              },
+            ],
+          },
+        });
+        const e1 = createEvent({
+          author: 'user',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  name: 'tool1',
+                  id: prototypeKey,
+                  response: {status: 'done'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([e0, e1]);
+
+        expect(merged.content?.parts).toHaveLength(1);
+        expect(merged.content?.parts?.[0]?.functionResponse).toEqual({
+          name: 'tool1',
+          id: prototypeKey,
+          response: {status: 'done'},
+        });
+      },
+    );
+
+    it.each(['__proto__', 'constructor', 'toString'])(
+      'replaces resumed functionResponse parts when id is %s without polluting Object.prototype',
+      (functionCallId) => {
+        const preAuthResponse = createEvent({
+          author: 'myAgent',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: functionCallId,
+                  name: 'authTool',
+                  response: {status: 'auth_required'},
+                },
+              },
+            ],
+          },
+        });
+        const resumedResponse = createEvent({
+          author: 'myAgent',
+          content: {
+            role: 'user',
+            parts: [
+              {
+                functionResponse: {
+                  id: functionCallId,
+                  name: 'authTool',
+                  response: {status: 'ok', result: 'resumed-value'},
+                },
+              },
+            ],
+          },
+        });
+
+        const merged = mergeFunctionResponseEvents([
+          preAuthResponse,
+          resumedResponse,
+        ]);
+
+        expect(merged.content?.parts).toHaveLength(1);
+        expect(merged.content?.parts?.[0]?.functionResponse).toEqual({
+          id: functionCallId,
+          name: 'authTool',
+          response: {status: 'ok', result: 'resumed-value'},
+        });
+        expect(
+          Object.getOwnPropertyDescriptor(Object.prototype, '0'),
+        ).toBeUndefined();
+      },
+    );
   });
 
   it('should skip tool confirmation events in getContents', () => {
@@ -1646,6 +1818,25 @@ describe('getContents', () => {
     expect(contents).toEqual([]);
   });
 
+  it('skips tool confirmation functionResponse events in getContents', () => {
+    const confirmationResponse = createEvent({
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'confirm-1',
+              name: 'adk_request_confirmation',
+              response: {confirmed: true},
+            },
+          },
+        ],
+      },
+    });
+    expect(getContents([confirmationResponse], 'myAgent')).toEqual([]);
+  });
+
   it('should skip auth events in getContents', () => {
     const e0 = createEvent({
       author: 'my_agent',
@@ -1665,41 +1856,466 @@ describe('getContents', () => {
     expect(contents).toEqual([]);
   });
 
-  it('should handle events with no parts in isAuthEvent and isToolConfirmationEvent', () => {
-    const event = createEvent({
-      author: 'my_agent',
+  it('skips auth functionResponse events in getContents', () => {
+    const authResponse = createEvent({
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'auth-1',
+              name: 'adk_request_credential',
+              response: {authConfig: {}},
+            },
+          },
+        ],
+      },
+    });
+    expect(getContents([authResponse], 'myAgent')).toEqual([]);
+  });
+
+  it('should skip events with missing parts in getContents', () => {
+    const userEvent = createEvent({
+      author: 'myAgent',
       content: {
         role: 'user',
       },
     });
-    const contents = getContents([event], 'my_agent');
-    expect(contents).toHaveLength(1);
-    expect(contents[0].role).toBe('user');
+    const modelEvent = createEvent({
+      author: 'myAgent',
+      content: {
+        role: 'model',
+      },
+    });
+    const contents = getContents([userEvent, modelEvent], 'myAgent');
+    expect(contents).toEqual([]);
   });
 
-  it('should return input event in convertForeignEvent if content or parts length is 0', () => {
-    const event = createEvent({
-      author: 'other_agent',
+  it('should skip events with empty parts array in getContents', () => {
+    const ownEvent = createEvent({
+      author: 'myAgent',
       content: {
         role: 'model',
         parts: [],
       },
     });
-    const contents = getContents([event], 'current_agent');
-    expect(contents).toHaveLength(1);
-  });
-
-  it('should handle event without parts in isToolConfirmationEvent', () => {
-    const e0 = createEvent({
-      author: 'my_agent',
+    const foreignEvent = createEvent({
+      author: 'otherAgent',
       content: {
         role: 'model',
+        parts: [],
       },
     });
-    const contents = getContents([e0], 'my_agent');
-    expect(contents).toHaveLength(1);
-    expect(contents[0].role).toBe('model');
-    expect(contents[0].parts).toBeUndefined();
+    const contents = getContents([ownEvent, foreignEvent], 'myAgent');
+    expect(contents).toEqual([]);
+  });
+
+  it('skips state-only, empty-part, and own-agent thought-only events while keeping visible payloads', () => {
+    const events = [
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Hello'}]},
+      }),
+      createEvent({
+        author: 'myAgent',
+        actions: {
+          stateDelta: {key: 'val'},
+          artifactDelta: {},
+          requestedAuthConfigs: {},
+          requestedToolConfirmations: {},
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {role: 'model', parts: [{text: ''}, {text: ''}]},
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {role: 'model', parts: [{}]},
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [{text: 'internal thinking', thought: true}],
+        },
+      }),
+      createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{inlineData: {data: 'dGVzdA==', mimeType: 'image/png'}}],
+        },
+      }),
+      createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              fileData: {
+                fileUri: 'gs://test-bucket/test-file.png',
+                mimeType: 'image/png',
+              },
+            },
+          ],
+        },
+      }),
+      createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [{text: ''}, {text: 'Mixed content'}],
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              executableCode: {
+                code: "console.log('hello')",
+                language: Language.PYTHON,
+              },
+            },
+          ],
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {text: ''},
+            {
+              codeExecutionResult: {
+                outcome: Outcome.OUTCOME_OK,
+                output: '42',
+              },
+            },
+          ],
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'thinking first', thought: true},
+            {text: 'Final answer'},
+          ],
+        },
+      }),
+    ];
+
+    const contents = getContents(events, 'myAgent');
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'Hello'}]},
+      {
+        role: 'user',
+        parts: [{inlineData: {data: 'dGVzdA==', mimeType: 'image/png'}}],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            fileData: {
+              fileUri: 'gs://test-bucket/test-file.png',
+              mimeType: 'image/png',
+            },
+          },
+        ],
+      },
+      {role: 'user', parts: [{text: ''}, {text: 'Mixed content'}]},
+      {
+        role: 'model',
+        parts: [
+          {
+            executableCode: {
+              code: "console.log('hello')",
+              language: Language.PYTHON,
+            },
+          },
+        ],
+      },
+      {
+        role: 'model',
+        parts: [
+          {text: ''},
+          {
+            codeExecutionResult: {
+              outcome: Outcome.OUTCOME_OK,
+              output: '42',
+            },
+          },
+        ],
+      },
+      {
+        role: 'model',
+        parts: [
+          {text: 'thinking first', thought: true},
+          {text: 'Final answer'},
+        ],
+      },
+    ]);
+  });
+
+  it.each<{name: string; part: Part}>([
+    {
+      name: 'signature-only marked thought with empty text',
+      part: {text: '', thought: true, thoughtSignature: 'sig-1'},
+    },
+    {
+      name: 'signature-only marked thought',
+      part: {thought: true, thoughtSignature: 'sig-1'},
+    },
+    {
+      name: 'unmarked signature-only',
+      part: {thoughtSignature: 'sig-1'},
+    },
+    {
+      name: 'thought text with signature',
+      part: {text: 'reasoning', thought: true, thoughtSignature: 'sig-1'},
+    },
+    {
+      name: 'answer text with signature',
+      part: {text: 'the answer', thoughtSignature: 'sig-1'},
+    },
+  ])('retains own-agent part with $name', ({part}) => {
+    const contents = getContents(
+      [
+        createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [{text: 'What happened?'}]},
+        }),
+        createEvent({
+          author: 'myAgent',
+          content: {role: 'model', parts: [part]},
+        }),
+      ],
+      'myAgent',
+    );
+
+    expect(contents).toHaveLength(2);
+    expect(contents[1].parts?.[0].thoughtSignature).toBe('sig-1');
+  });
+
+  it('retains own-agent function calls, function responses, and server-side tool parts marked as thought', () => {
+    const events = [
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Run tools'}]},
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {text: 'Thinking', thought: true},
+            {
+              thought: true,
+              functionCall: {
+                id: 'fc-thought-1',
+                name: 'calcTool',
+                args: {x: 1},
+              },
+            },
+          ],
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'user',
+          parts: [
+            {
+              thought: true,
+              functionResponse: {
+                id: 'fc-thought-1',
+                name: 'calcTool',
+                response: {result: 2},
+              },
+            },
+          ],
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              thought: true,
+              toolCall: {
+                id: 'tc-1',
+                args: {url: 'https://example.com'},
+              },
+            },
+          ],
+        },
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {
+          role: 'model',
+          parts: [
+            {
+              toolResponse: {
+                id: 'tc-1',
+                response: {content: 'page text'},
+              },
+            },
+          ],
+        },
+      }),
+    ];
+
+    const contents = getContents(events, 'myAgent');
+
+    expect(contents).toHaveLength(5);
+    expect(contents[1].parts?.[1].functionCall?.id).toBe('fc-thought-1');
+    expect(contents[2].parts?.[0].functionResponse?.id).toBe('fc-thought-1');
+    expect(contents[3].parts?.[0].toolCall?.id).toBe('tc-1');
+    expect(contents[4].parts?.[0].toolResponse?.id).toBe('tc-1');
+  });
+
+  it('skips parts whose optional payload fields are explicitly null in deserialized JSON', () => {
+    const nullPayloadPart: Part = JSON.parse(
+      '{"text":"","inlineData":null,"fileData":null}',
+    );
+    const events = [
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Hello'}]},
+      }),
+      createEvent({
+        author: 'myAgent',
+        content: {role: 'model', parts: [nullPayloadPart]},
+      }),
+      createEvent({
+        author: 'otherAgent',
+        content: {role: 'model', parts: [nullPayloadPart]},
+      }),
+    ];
+
+    expect(getContents(events, 'myAgent')).toEqual([
+      {role: 'user', parts: [{text: 'Hello'}]},
+    ]);
+  });
+
+  it('allows all branched and unbranched events when currentBranch is omitted and hides child branches from parent', () => {
+    const events = [
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'root question'}]},
+      }),
+      createEvent({
+        author: 'parentAgent',
+        branch: 'parentAgent',
+        content: {role: 'model', parts: [{text: 'parent reply'}]},
+      }),
+      createEvent({
+        author: 'childAgent',
+        branch: 'parentAgent.childAgent',
+        content: {role: 'model', parts: [{text: 'child reply'}]},
+      }),
+    ];
+
+    const unbranchedContents = getContents(events, 'parentAgent');
+    expect(unbranchedContents).toHaveLength(3);
+
+    const parentContents = getContents(events, 'parentAgent', 'parentAgent');
+    expect(parentContents).toEqual([
+      {role: 'user', parts: [{text: 'root question'}]},
+      {role: 'model', parts: [{text: 'parent reply'}]},
+    ]);
+  });
+
+  it('includes own-agent turns verbatim alongside multiple other agents formatted as user context', () => {
+    const events = [
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Hello everyone'}]},
+      }),
+      createEvent({
+        author: 'agentOne',
+        content: {role: 'model', parts: [{text: 'Hi from agentOne'}]},
+      }),
+      createEvent({
+        author: 'currentAgent',
+        content: {role: 'model', parts: [{text: 'My own reply'}]},
+      }),
+      createEvent({
+        author: 'agentTwo',
+        content: {role: 'model', parts: [{text: 'Hi from agentTwo'}]},
+      }),
+    ];
+
+    const contents = getContents(events, 'currentAgent');
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'Hello everyone'}]},
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[agentOne] said: Hi from agentOne'},
+        ],
+      },
+      {role: 'model', parts: [{text: 'My own reply'}]},
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[agentTwo] said: Hi from agentTwo'},
+        ],
+      },
+    ]);
+  });
+
+  it('starts current turn from the latest foreign-agent event when includeContents is none', () => {
+    const events = [
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'First user message'}]},
+      }),
+      createEvent({
+        author: 'otherAgent',
+        content: {role: 'model', parts: [{text: 'Other agent reply'}]},
+      }),
+      createEvent({
+        author: 'currentAgent',
+        content: {role: 'model', parts: [{text: 'Current agent first'}]},
+      }),
+      createEvent({
+        author: 'user',
+        content: {role: 'user', parts: [{text: 'Current turn request'}]},
+      }),
+      createEvent({
+        author: 'anotherAgent',
+        content: {role: 'model', parts: [{text: 'Another agent responds'}]},
+      }),
+      createEvent({
+        author: 'currentAgent',
+        content: {role: 'model', parts: [{text: 'Current agent in turn'}]},
+      }),
+    ];
+
+    const contents = getCurrentTurnContents(events, 'currentAgent');
+
+    expect(contents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[anotherAgent] said: Another agent responds'},
+        ],
+      },
+      {role: 'model', parts: [{text: 'Current agent in turn'}]},
+    ]);
   });
 
   it('should skip events with no role in getContents', () => {
@@ -1820,6 +2436,26 @@ describe('getContents', () => {
     expect(scraperContents[1].parts?.[0].text).toBe('For context:');
     expect(scraperContents[1].parts?.[1].text).toContain('research data');
     expect(scraperContents[2].parts?.[0].text).toBe('scraped output');
+  });
+
+  it('returns empty contents without throwing for a single orphaned functionResponse event', () => {
+    const orphanedResponseEvent = createEvent({
+      author: 'user',
+      content: {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              id: 'orphan-fc-1',
+              name: 'lookupTool',
+              response: {result: 'ok'},
+            },
+          },
+        ],
+      },
+    });
+
+    expect(getContents([orphanedResponseEvent], 'myAgent')).toEqual([]);
   });
 });
 
@@ -2021,5 +2657,745 @@ describe('preserveFunctionCallIds', () => {
     expect(stripped).toHaveLength(3);
     expect(stripped[1]?.parts?.[0]?.functionCall?.id).toBeUndefined();
     expect(stripped[2]?.parts?.[0]?.functionResponse?.id).toBeUndefined();
+  });
+});
+
+const LIVE_AGENT_NAME = 'liveAgent';
+const SAVED_USER_AUDIO_PART: Part = {
+  fileData: {
+    fileUri:
+      'artifact://live-app/user-1/session-1/_adk_live/adk_live_audio_storage_input_audio_1700000000000.pcm#0',
+    mimeType: 'audio/pcm;rate=16000',
+  },
+};
+const SAVED_MODEL_AUDIO_PART: Part = {
+  fileData: {
+    fileUri:
+      'artifact://live-app/user-1/session-1/_adk_live/adk_live_audio_storage_output_audio_1700000000001.pcm#0',
+    mimeType: 'audio/pcm;rate=24000',
+  },
+};
+
+function userText(text: string) {
+  return createEvent({
+    author: 'user',
+    content: {role: 'user', parts: [{text}]},
+  });
+}
+
+function modelText(text: string, author = LIVE_AGENT_NAME) {
+  return createEvent({author, content: {role: 'model', parts: [{text}]}});
+}
+
+function savedUserAudio() {
+  return createEvent({
+    author: 'user',
+    content: {role: 'user', parts: [SAVED_USER_AUDIO_PART]},
+  });
+}
+
+function savedModelAudio(author = LIVE_AGENT_NAME) {
+  return createEvent({
+    author,
+    content: {role: 'model', parts: [SAVED_MODEL_AUDIO_PART]},
+  });
+}
+
+function inputTranscription(text: string) {
+  return createEvent({author: 'user', inputTranscription: {text}});
+}
+
+function outputTranscription(text: string, author = LIVE_AGENT_NAME) {
+  return createEvent({author, outputTranscription: {text}});
+}
+
+describe('getContents with saved live audio', () => {
+  it('omits the events that only reference audio that a live session saved', () => {
+    const contents = getContents(
+      [userText('hello'), savedUserAudio(), savedModelAudio(), modelText('hi')],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'hello'}]},
+      {role: 'model', parts: [{text: 'hi'}]},
+    ]);
+  });
+
+  it('omits the saved audio of another agent instead of presenting it as context', () => {
+    const contents = getContents(
+      [userText('hello'), savedModelAudio('greeterAgent')],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([{role: 'user', parts: [{text: 'hello'}]}]);
+  });
+
+  it('removes the reference and keeps the other parts of an event, and does not change the event', () => {
+    const ownEvent = createEvent({
+      author: LIVE_AGENT_NAME,
+      content: {
+        role: 'model',
+        parts: [SAVED_MODEL_AUDIO_PART, {text: 'It is sunny.'}],
+      },
+    });
+    const foreignEvent = createEvent({
+      author: 'greeterAgent',
+      content: {
+        role: 'model',
+        parts: [{text: 'Welcome.'}, SAVED_MODEL_AUDIO_PART],
+      },
+    });
+
+    const contents = getContents([ownEvent, foreignEvent], LIVE_AGENT_NAME);
+
+    expect(contents).toEqual([
+      {role: 'model', parts: [{text: 'It is sunny.'}]},
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[greeterAgent] said: Welcome.'},
+        ],
+      },
+    ]);
+    expect(ownEvent.content?.parts).toHaveLength(2);
+    expect(foreignEvent.content?.parts).toHaveLength(2);
+  });
+
+  it('keeps a file reference that is not a saved live artifact', () => {
+    const userArtifactPart: Part = {
+      fileData: {
+        fileUri: 'artifact://live-app/user-1/session-1/report.pdf#0',
+        mimeType: 'application/pdf',
+      },
+    };
+    const cloudAudioPart: Part = {
+      fileData: {fileUri: 'gs://bucket/voice.wav', mimeType: 'audio/wav'},
+    };
+
+    const contents = getContents(
+      [
+        createEvent({
+          author: 'user',
+          content: {role: 'user', parts: [userArtifactPart, cloudAudioPart]},
+        }),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [userArtifactPart, cloudAudioPart]},
+    ]);
+  });
+});
+
+describe('getContents with transcription events', () => {
+  it('turns an input transcription into user content and an output transcription into model content', () => {
+    const contents = getContents(
+      [
+        inputTranscription('What is the weather?'),
+        outputTranscription('It is sunny.'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'What is the weather?'}]},
+      {role: 'model', parts: [{text: 'It is sunny.'}]},
+    ]);
+  });
+
+  it('joins consecutive transcription events of the same kind into one content', () => {
+    const contents = getContents(
+      [
+        inputTranscription('What is'),
+        inputTranscription(' the weather?'),
+        outputTranscription('It is'),
+        outputTranscription(' sunny.'),
+        inputTranscription('Thanks.'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'What is the weather?'}]},
+      {role: 'model', parts: [{text: 'It is sunny.'}]},
+      {role: 'user', parts: [{text: 'Thanks.'}]},
+    ]);
+  });
+
+  it('does not join transcription events that an event with content separates', () => {
+    const contents = getContents(
+      [
+        inputTranscription('First.'),
+        modelText('Noted.'),
+        inputTranscription('Second.'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'First.'}]},
+      {role: 'model', parts: [{text: 'Noted.'}]},
+      {role: 'user', parts: [{text: 'Second.'}]},
+    ]);
+  });
+
+  it('joins transcription events across an event that is not sent to the model', () => {
+    const contents = getContents(
+      [
+        inputTranscription('What is'),
+        savedUserAudio(),
+        createEvent({author: LIVE_AGENT_NAME, turnComplete: true}),
+        inputTranscription(' the weather?'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'What is the weather?'}]},
+    ]);
+  });
+
+  it('presents the output transcription of another agent as context', () => {
+    const contents = getContents(
+      [
+        inputTranscription('Hello.'),
+        outputTranscription('Welcome.', 'greeterAgent'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'Hello.'}]},
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[greeterAgent] said: Welcome.'},
+        ],
+      },
+    ]);
+  });
+
+  it('does not join the output transcriptions of two agents', () => {
+    const contents = getContents(
+      [
+        outputTranscription('Welcome.', 'greeterAgent'),
+        outputTranscription('How can', LIVE_AGENT_NAME),
+        outputTranscription(' I help?', LIVE_AGENT_NAME),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[greeterAgent] said: Welcome.'},
+        ],
+      },
+      {role: 'model', parts: [{text: 'How can I help?'}]},
+    ]);
+  });
+
+  it.each([
+    {name: 'an input transcription', event: inputTranscription('')},
+    {name: 'an output transcription', event: outputTranscription('')},
+    {
+      name: 'a transcription that only reports that it finished',
+      event: createEvent({
+        author: 'user',
+        inputTranscription: {finished: true},
+      }),
+    },
+  ])('omits $name without text', ({event}) => {
+    expect(getContents([userText('hello'), event], LIVE_AGENT_NAME)).toEqual([
+      {role: 'user', parts: [{text: 'hello'}]},
+    ]);
+  });
+
+  it('omits a transcription event of another branch', () => {
+    const contents = getContents(
+      [
+        createEvent({
+          author: 'user',
+          branch: 'rootAgent.otherAgent',
+          inputTranscription: {text: 'Not for this agent.'},
+        }),
+        createEvent({
+          author: 'user',
+          branch: 'rootAgent',
+          inputTranscription: {text: 'Hello.'},
+        }),
+      ],
+      LIVE_AGENT_NAME,
+      'rootAgent.liveAgent',
+    );
+
+    expect(contents).toEqual([{role: 'user', parts: [{text: 'Hello.'}]}]);
+  });
+
+  it('does not change the transcription events of the session', () => {
+    const events = [inputTranscription('What is'), inputTranscription(' it?')];
+
+    getContents(events, LIVE_AGENT_NAME);
+
+    expect(events.map((event) => event.content)).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(events.map((event) => event.inputTranscription?.text)).toEqual([
+      'What is',
+      ' it?',
+    ]);
+  });
+});
+
+describe('getCurrentTurnContents with live session events', () => {
+  it('starts the turn at the first event of a spoken user turn', () => {
+    const contents = getCurrentTurnContents(
+      [
+        inputTranscription('Hello.'),
+        outputTranscription('Welcome.'),
+        inputTranscription('What is'),
+        inputTranscription(' the weather?'),
+        outputTranscription('It is sunny.'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'What is the weather?'}]},
+      {role: 'model', parts: [{text: 'It is sunny.'}]},
+    ]);
+  });
+
+  it.each([
+    {
+      name: 'a session resumption update',
+      event: createEvent({
+        author: LIVE_AGENT_NAME,
+        liveSessionResumptionUpdate: {newHandle: 'handle-1'},
+      }),
+    },
+    {
+      name: 'a usage metadata event',
+      event: createEvent({
+        author: LIVE_AGENT_NAME,
+        usageMetadata: {totalTokenCount: 12},
+      }),
+    },
+    {
+      name: 'a turn-complete event without content',
+      event: createEvent({author: LIVE_AGENT_NAME, turnComplete: true}),
+    },
+    {name: 'a reference to saved live audio', event: savedUserAudio()},
+  ])(
+    'keeps the whole spoken user turn when $name separates its events',
+    ({event}) => {
+      const events = [
+        inputTranscription('Hello.'),
+        outputTranscription('Welcome.'),
+        inputTranscription('What is'),
+        event,
+        inputTranscription(' the weather?'),
+      ];
+      const expected: Content[] = [
+        {role: 'user', parts: [{text: 'What is the weather?'}]},
+      ];
+
+      expect(getCurrentTurnContents(events, LIVE_AGENT_NAME)).toEqual(expected);
+      expect(getContents(events.slice(2), LIVE_AGENT_NAME)).toEqual(expected);
+    },
+  );
+
+  it('does not move the start of a typed user turn back to a spoken turn', () => {
+    const contents = getCurrentTurnContents(
+      [inputTranscription('Hello.'), userText('What is the weather?')],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'What is the weather?'}]},
+    ]);
+  });
+
+  it('starts the spoken user turn after a compaction summary', () => {
+    const contents = getCurrentTurnContents(
+      [
+        inputTranscription('Hello.'),
+        createCompactedEvent({
+          author: 'user',
+          compactedContent: 'The user said hello.',
+          startTime: 1,
+          endTime: 2,
+        }),
+        inputTranscription('What is'),
+        inputTranscription(' the weather?'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'What is the weather?'}]},
+    ]);
+  });
+
+  it('starts the turn at the output transcription of another agent', () => {
+    const contents = getCurrentTurnContents(
+      [
+        inputTranscription('Hello.'),
+        outputTranscription('Welcome.', 'greeterAgent'),
+        modelText('How can I help?'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[greeterAgent] said: Welcome.'},
+        ],
+      },
+      {role: 'model', parts: [{text: 'How can I help?'}]},
+    ]);
+  });
+
+  it('starts the turn at the first output transcription event of what another agent said', () => {
+    const events = [
+      inputTranscription('Hello.'),
+      outputTranscription('Wel', 'greeterAgent'),
+      savedModelAudio('greeterAgent'),
+      outputTranscription('come.', 'greeterAgent'),
+      modelText('How can I help?'),
+    ];
+    const expected: Content[] = [
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[greeterAgent] said: Welcome.'},
+        ],
+      },
+      {role: 'model', parts: [{text: 'How can I help?'}]},
+    ];
+
+    expect(getCurrentTurnContents(events, LIVE_AGENT_NAME)).toEqual(expected);
+    expect(getContents(events.slice(1), LIVE_AGENT_NAME)).toEqual(expected);
+  });
+
+  it('does not move the start of the turn back to the output transcription of a different agent', () => {
+    const contents = getCurrentTurnContents(
+      [
+        outputTranscription('Welcome.', 'greeterAgent'),
+        outputTranscription('It is sunny.', 'weatherAgent'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {
+        role: 'user',
+        parts: [
+          {text: 'For context:'},
+          {text: '[weatherAgent] said: It is sunny.'},
+        ],
+      },
+    ]);
+  });
+
+  it('does not start the turn at an event of another agent that has only a thought beside its saved live audio', () => {
+    const contents = getCurrentTurnContents(
+      [
+        userText('hello'),
+        modelText('hi'),
+        createEvent({
+          author: 'greeterAgent',
+          content: {
+            role: 'model',
+            parts: [
+              SAVED_MODEL_AUDIO_PART,
+              {text: 'A thought.', thought: true},
+            ],
+          },
+        }),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'hello'}]},
+      {role: 'model', parts: [{text: 'hi'}]},
+    ]);
+  });
+
+  it('does not start the turn at an event that only references saved live audio', () => {
+    const contents = getCurrentTurnContents(
+      [
+        userText('hello'),
+        modelText('hi'),
+        savedUserAudio(),
+        savedModelAudio('greeterAgent'),
+      ],
+      LIVE_AGENT_NAME,
+    );
+
+    expect(contents).toEqual([
+      {role: 'user', parts: [{text: 'hello'}]},
+      {role: 'model', parts: [{text: 'hi'}]},
+    ]);
+  });
+
+  it('omits own-agent and user events that mix saved live audio with invisible parts', () => {
+    const events = [
+      userText('hello'),
+      modelText('hi'),
+      createEvent({
+        author: LIVE_AGENT_NAME,
+        content: {
+          role: 'model',
+          parts: [
+            SAVED_MODEL_AUDIO_PART,
+            {text: 'internal thinking', thought: true},
+          ],
+        },
+      }),
+      createEvent({
+        author: 'user',
+        content: {
+          role: 'user',
+          parts: [SAVED_USER_AUDIO_PART, {text: ''}],
+        },
+      }),
+    ];
+    const expected: Content[] = [
+      {role: 'user', parts: [{text: 'hello'}]},
+      {role: 'model', parts: [{text: 'hi'}]},
+    ];
+
+    expect(getContents(events, LIVE_AGENT_NAME)).toEqual(expected);
+    expect(getCurrentTurnContents(events, LIVE_AGENT_NAME)).toEqual(expected);
+  });
+});
+
+describe('actions.compaction events', () => {
+  it('emits actions.compaction.compactedContent as native model content without content or isCompacted', () => {
+    const compactionEvent = createEvent({
+      invocationId: 'inv-compaction',
+      author: 'user',
+      timestamp: 200,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 200,
+          compactedContent: {
+            role: 'model',
+            parts: [{text: 'Native model summary'}],
+          },
+        },
+      }),
+    });
+
+    const contents = getContents([compactionEvent], 'myAgent');
+
+    expect(contents).toEqual([
+      {role: 'model', parts: [{text: 'Native model summary'}]},
+    ]);
+  });
+
+  it('defaults omitted compactedContent role to model and avoids foreign-agent wrapping', () => {
+    const foreignAuthoredCompaction = createEvent({
+      invocationId: 'inv-compaction',
+      author: 'otherAgent',
+      timestamp: 300,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 300,
+          compactedContent: {
+            parts: [{text: 'Summary without explicit role'}],
+          },
+        },
+      }),
+    });
+
+    expect(getContents([foreignAuthoredCompaction], 'myAgent')).toEqual([
+      {role: 'model', parts: [{text: 'Summary without explicit role'}]},
+    ]);
+    expect(getContents([foreignAuthoredCompaction], '')).toEqual([
+      {role: 'model', parts: [{text: 'Summary without explicit role'}]},
+    ]);
+  });
+
+  it('respects branch visibility and isolationScope on actions.compaction events', () => {
+    const hiddenBranchSummary = createEvent({
+      invocationId: 'inv-branch-b',
+      author: 'user',
+      branch: 'root.agentB',
+      timestamp: 100,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 50,
+          endTimestamp: 100,
+          compactedContent: {role: 'model', parts: [{text: 'Agent B summary'}]},
+        },
+      }),
+    });
+    const peerScopeSummary = createEvent({
+      invocationId: 'inv-peer',
+      author: 'user',
+      isolationScope: 'peerScope',
+      timestamp: 150,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 150,
+          compactedContent: {role: 'model', parts: [{text: 'Peer summary'}]},
+        },
+      }),
+    });
+    const visibleAncestorSummary = createEvent({
+      invocationId: 'inv-root',
+      author: 'user',
+      branch: 'root',
+      timestamp: 200,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 150,
+          endTimestamp: 200,
+          compactedContent: {role: 'model', parts: [{text: 'Root summary'}]},
+        },
+      }),
+    });
+
+    const contents = getContents(
+      [hiddenBranchSummary, peerScopeSummary, visibleAncestorSummary],
+      'agentA',
+      'root.agentA',
+      'currentScope',
+    );
+
+    expect(contents).toEqual([
+      {role: 'model', parts: [{text: 'Root summary'}]},
+    ]);
+  });
+
+  it('skips user-authored actions.compaction events when finding the current turn start', () => {
+    const compactionOnly = [
+      createEvent({
+        invocationId: 'inv-c1',
+        author: 'user',
+        timestamp: 200,
+        content: {role: 'model', parts: [{text: 'Summary text'}]},
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 100,
+            endTimestamp: 200,
+            compactedContent: {role: 'model', parts: [{text: 'Summary text'}]},
+          },
+        }),
+      }),
+    ];
+
+    expect(getCurrentTurnContents(compactionOnly, 'myAgent')).toEqual([]);
+
+    const withTrailingCompaction = [
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        timestamp: 100,
+        content: {role: 'user', parts: [{text: 'First turn'}]},
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'user',
+        timestamp: 300,
+        content: {role: 'user', parts: [{text: 'Current turn'}]},
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'myAgent',
+        timestamp: 350,
+        content: {role: 'model', parts: [{text: 'Agent reply'}]},
+      }),
+      ...compactionOnly,
+    ];
+
+    expect(getCurrentTurnContents(withTrailingCompaction, 'myAgent')).toEqual([
+      {role: 'user', parts: [{text: 'Current turn'}]},
+      {role: 'model', parts: [{text: 'Agent reply'}]},
+      {role: 'model', parts: [{text: 'Summary text'}]},
+    ]);
+  });
+
+  it('omits unrenderable actions.compaction events without splitting utterances and strips live-artifact parts non-mutatingly', () => {
+    const events = [
+      createEvent({
+        invocationId: 'inv-1',
+        author: 'user',
+        inputTranscription: {text: 'Hello ', finished: false},
+      }),
+      createEvent({
+        invocationId: 'inv-compact-thought',
+        author: 'user',
+        timestamp: 200,
+        actions: createEventActions({
+          compaction: {
+            startTimestamp: 100,
+            endTimestamp: 200,
+            compactedContent: {
+              role: 'model',
+              parts: [{thought: true, text: 'hidden'}],
+            },
+          },
+        }),
+      }),
+      createEvent({
+        invocationId: 'inv-2',
+        author: 'user',
+        inputTranscription: {text: 'world', finished: true},
+      }),
+    ];
+    const expected: Content[] = [
+      {role: 'user', parts: [{text: 'Hello world'}]},
+    ];
+
+    expect(getContents(events, 'myAgent')).toEqual(expected);
+    expect(getCurrentTurnContents(events, 'myAgent')).toEqual(expected);
+
+    const liveArtifactPart: Part = {
+      fileData: {
+        fileUri: 'artifact://app/user/sess/_adk_live/audio.pcm',
+        mimeType: 'audio/pcm',
+      },
+    };
+    const compactionEvent = createEvent({
+      invocationId: 'inv-compact-live',
+      author: 'user',
+      timestamp: 300,
+      actions: createEventActions({
+        compaction: {
+          startTimestamp: 200,
+          endTimestamp: 300,
+          compactedContent: {
+            role: 'model',
+            parts: [liveArtifactPart, {text: 'Summary text'}],
+          },
+        },
+      }),
+    });
+
+    expect(getContents([compactionEvent], 'myAgent')).toEqual([
+      {role: 'model', parts: [{text: 'Summary text'}]},
+    ]);
+    expect(compactionEvent.actions.compaction?.compactedContent.parts).toEqual([
+      liveArtifactPart,
+      {text: 'Summary text'},
+    ]);
   });
 });

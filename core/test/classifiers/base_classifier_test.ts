@@ -4,19 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {describe, expect, it} from 'vitest';
 import {
   BaseClassifier,
-  BaseLlm,
-  BaseLlmConnection,
   ClassifierRequest,
   ClassifierResponse,
   createBinary,
   createBinaryAnswer,
   createClassifierResponse,
+  isBaseClassifier,
+} from '@google/adk/labs/classifiers';
+import {describe, expect, it} from 'vitest';
+import {
+  BaseLlm,
+  BaseLlmConnection,
   FeatureName,
   getClientLabels,
-  isBaseClassifier,
   LlmRequest,
   LlmResponse,
   runWithClientLabel,

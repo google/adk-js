@@ -16,7 +16,9 @@
  *
  * Easy to get wrong: `CalendarToolset` normalizes each Discovery method `id` to
  * `snake_case`, so `calendar.calendars.get` becomes `calendar_calendars_get`.
- * `toolFilter` narrows what `getTools()` exposes to an agent.
+ * `toolFilter` narrows what `getTools()` exposes to an agent. `toolNamePrefix`
+ * leaves `getTools()` and `toolFilter` on the unprefixed names; only
+ * `getToolsWithPrefix()`, which `LlmAgent` calls, returns the prefixed names.
  *
  * The client secret is a placeholder string, and the agent prints its value
  * only in redacted form.
@@ -130,9 +132,17 @@ async function describeCalendarToolset(
     saToolset.configureSaAuth(serviceAccount);
     const saTools = await saToolset.getTools();
 
+    const prefixedToolset = new CalendarToolset({
+      toolFilter: ['calendar_calendars_get'],
+      toolNamePrefix: 'work',
+    });
+    const prefixedTools = await prefixedToolset.getToolsWithPrefix();
+    const unprefixedTools = await prefixedToolset.getTools();
+
     await unfilteredToolset.close();
     await toolset.close();
     await saToolset.close();
+    await prefixedToolset.close();
 
     return [
       `All tools (${allTools.length}): ${allTools.map((t) => t.name).join(', ')}`,
@@ -143,6 +153,8 @@ async function describeCalendarToolset(
       `Configured OIDC clientId: ${oauth2Cred?.clientId ?? '<none>'}`,
       `Configured OIDC clientSecret: ${redact(oauth2Cred?.clientSecret)}`,
       `Service account tools (${saTools.length}): ${saTools.map((t) => t.name).join(', ')}`,
+      `getToolsWithPrefix() with toolNamePrefix 'work': ${prefixedTools.map((t) => t.name).join(', ')}`,
+      `getTools() on the same toolset: ${unprefixedTools.map((t) => t.name).join(', ')}`,
     ];
   } finally {
     activeStubCount--;

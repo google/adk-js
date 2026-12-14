@@ -5,22 +5,49 @@
  */
 import {cloneDeep} from 'lodash-es';
 
+import {
+  internalStateKey,
+  tempInternalStateKey,
+} from '../sessions/internal_state.js';
 import {State} from '../sessions/state.js';
 
-import {File} from './code_execution_utils.js';
+import type {File} from './code_execution_utils.js';
 
-export const CONTEXT_KEY = '_code_execution_context';
+export const CONTEXT_KEY = internalStateKey('code_execution_context');
 const SESSION_ID_KEY = 'execution_session_id';
 const PROCESSED_FILE_NAMES_KEY = 'processed_input_files';
-const INPUT_FILE_KEY = '_code_executor_input_files';
-const ERROR_COUNT_KEY = '_code_executor_error_counts';
-const CODE_EXECUTION_RESULTS_KEY = '_code_execution_results';
+const INPUT_FILE_KEY = tempInternalStateKey('code_executor_input_files');
+const ERROR_COUNT_KEY = tempInternalStateKey('code_executor_error_counts');
+const CODE_EXECUTION_RESULTS_KEY = tempInternalStateKey(
+  'code_execution_results',
+);
 
 interface CodeExecutionResult {
   code: string;
   resultStdout: string;
   resultStderr: string;
   timestamp: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function defineOwnProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 /**
@@ -37,20 +64,20 @@ export interface UpdateCodeExecutionResultParams {
  * The persistent context used to configure the code executor.
  */
 export class CodeExecutorContext {
-  private readonly context: {
-    [SESSION_ID_KEY]?: string;
-    [PROCESSED_FILE_NAMES_KEY]?: string[];
-  };
+  private readonly context: Record<string, unknown>;
 
   constructor(private readonly sessionState: State) {
     // Store the context object in state before reading it back, as adk-python
     // does, so that the setters below mutate the object that state holds and
     // a later CodeExecutorContext over the same state sees the writes.
-    if (!sessionState.has(CONTEXT_KEY)) {
-      sessionState.set(CONTEXT_KEY, {});
+    const existingContext = sessionState.get(CONTEXT_KEY);
+    if (isPlainRecord(existingContext)) {
+      this.context = existingContext;
+    } else {
+      const freshContext: Record<string, unknown> = {};
+      sessionState.set(CONTEXT_KEY, freshContext);
+      this.context = freshContext;
     }
-    this.context = sessionState.get(CONTEXT_KEY)!;
-    this.sessionState = sessionState;
   }
 
   /**
@@ -68,11 +95,12 @@ export class CodeExecutorContext {
    * @return The execution ID for the code executor.
    */
   getExecutionId(): string | undefined {
-    if (!(SESSION_ID_KEY in this.context)) {
+    if (!Object.hasOwn(this.context, SESSION_ID_KEY)) {
       return undefined;
     }
 
-    return this.context[SESSION_ID_KEY];
+    const executionId = this.context[SESSION_ID_KEY];
+    return typeof executionId === 'string' ? executionId : undefined;
   }
 
   /**
@@ -88,11 +116,12 @@ export class CodeExecutorContext {
    * @return A list of processed file names in the code executor context.
    */
   getProcessedFileNames(): string[] {
-    if (!(PROCESSED_FILE_NAMES_KEY in this.context)) {
+    if (!Object.hasOwn(this.context, PROCESSED_FILE_NAMES_KEY)) {
       return [];
     }
 
-    return this.context[PROCESSED_FILE_NAMES_KEY]!;
+    const processedFiles = this.context[PROCESSED_FILE_NAMES_KEY];
+    return Array.isArray(processedFiles) ? (processedFiles as string[]) : [];
   }
 
   /**
@@ -100,11 +129,15 @@ export class CodeExecutorContext {
    * @param fileNames The file names to add to the session state.
    */
   addProcessedFileNames(fileNames: string[]) {
-    if (!(PROCESSED_FILE_NAMES_KEY in this.context)) {
-      this.context[PROCESSED_FILE_NAMES_KEY] = [];
+    const existing = Object.hasOwn(this.context, PROCESSED_FILE_NAMES_KEY)
+      ? this.context[PROCESSED_FILE_NAMES_KEY]
+      : undefined;
+    if (Array.isArray(existing)) {
+      existing.push(...fileNames);
+      return;
     }
 
-    this.context[PROCESSED_FILE_NAMES_KEY]!.push(...fileNames);
+    this.context[PROCESSED_FILE_NAMES_KEY] = [...fileNames];
   }
 
   /**
@@ -112,11 +145,8 @@ export class CodeExecutorContext {
    * @return A list of input files in the code executor context.
    */
   getInputFiles(): File[] {
-    if (!this.sessionState.has(INPUT_FILE_KEY)) {
-      return [];
-    }
-
-    return this.sessionState.get(INPUT_FILE_KEY) as File[];
+    const inputFiles = this.sessionState.get(INPUT_FILE_KEY);
+    return Array.isArray(inputFiles) ? (inputFiles as File[]) : [];
   }
 
   /**
@@ -124,11 +154,13 @@ export class CodeExecutorContext {
    * @param inputFiles The input files to add to the session state.
    */
   addInputFiles(inputFiles: File[]) {
-    if (!this.sessionState.has(INPUT_FILE_KEY)) {
-      this.sessionState.set(INPUT_FILE_KEY, []);
+    const existing = this.sessionState.get(INPUT_FILE_KEY);
+    if (Array.isArray(existing)) {
+      existing.push(...inputFiles);
+      return;
     }
 
-    (this.sessionState.get(INPUT_FILE_KEY) as File[]).push(...inputFiles);
+    this.sessionState.set(INPUT_FILE_KEY, [...inputFiles]);
   }
 
   clearInputFiles() {
@@ -136,7 +168,7 @@ export class CodeExecutorContext {
       this.sessionState.set(INPUT_FILE_KEY, []);
     }
 
-    if (PROCESSED_FILE_NAMES_KEY in this.context) {
+    if (Object.hasOwn(this.context, PROCESSED_FILE_NAMES_KEY)) {
       this.context[PROCESSED_FILE_NAMES_KEY] = [];
     }
   }
@@ -147,15 +179,16 @@ export class CodeExecutorContext {
    * @return The error count for the given invocation ID.
    */
   getErrorCount(invocationId: string): number {
-    if (!this.sessionState.has(ERROR_COUNT_KEY)) {
+    const errorCounts = this.sessionState.get(ERROR_COUNT_KEY);
+    if (
+      !isPlainRecord(errorCounts) ||
+      !Object.hasOwn(errorCounts, invocationId)
+    ) {
       return 0;
     }
 
-    return (
-      ((this.sessionState.get(ERROR_COUNT_KEY) as Record<string, number>)[
-        invocationId
-      ] as number) || 0
-    );
+    const count = errorCounts[invocationId];
+    return typeof count === 'number' && Number.isFinite(count) ? count : 0;
   }
 
   /**
@@ -163,13 +196,20 @@ export class CodeExecutorContext {
    * @param invocationId The invocation ID to increment the error count for.
    */
   incrementErrorCount(invocationId: string) {
-    if (!this.sessionState.has(ERROR_COUNT_KEY)) {
-      this.sessionState.set(ERROR_COUNT_KEY, {});
+    const rawErrorCounts = this.sessionState.get(ERROR_COUNT_KEY);
+    let errorCounts: Record<string, unknown>;
+    if (isPlainRecord(rawErrorCounts)) {
+      errorCounts = rawErrorCounts;
+    } else {
+      errorCounts = Object.create(null) as Record<string, unknown>;
+      this.sessionState.set(ERROR_COUNT_KEY, errorCounts);
     }
 
-    (this.sessionState.get(ERROR_COUNT_KEY) as Record<string, number>)[
-      invocationId
-    ] = this.getErrorCount(invocationId) + 1;
+    defineOwnProperty(
+      errorCounts,
+      invocationId,
+      this.getErrorCount(invocationId) + 1,
+    );
   }
 
   /**
@@ -177,18 +217,15 @@ export class CodeExecutorContext {
    * @param invocationId The invocation ID to reset the error count for.
    */
   resetErrorCount(invocationId: string) {
-    if (!this.sessionState.has(ERROR_COUNT_KEY)) {
+    const errorCounts = this.sessionState.get(ERROR_COUNT_KEY);
+    if (
+      !isPlainRecord(errorCounts) ||
+      !Object.hasOwn(errorCounts, invocationId)
+    ) {
       return;
     }
 
-    const errorCounts = this.sessionState.get(ERROR_COUNT_KEY) as Record<
-      string,
-      number
-    >;
-
-    if (invocationId in errorCounts) {
-      delete errorCounts[invocationId];
-    }
+    delete errorCounts[invocationId];
   }
 
   /**
@@ -205,19 +242,27 @@ export class CodeExecutorContext {
     resultStdout,
     resultStderr,
   }: UpdateCodeExecutionResultParams) {
-    if (!this.sessionState.has(CODE_EXECUTION_RESULTS_KEY)) {
-      this.sessionState.set(CODE_EXECUTION_RESULTS_KEY, {});
+    const rawResults = this.sessionState.get(CODE_EXECUTION_RESULTS_KEY);
+    let codeExecutionResults: Record<string, unknown>;
+    if (isPlainRecord(rawResults)) {
+      codeExecutionResults = rawResults;
+    } else {
+      codeExecutionResults = Object.create(null) as Record<string, unknown>;
+      this.sessionState.set(CODE_EXECUTION_RESULTS_KEY, codeExecutionResults);
     }
 
-    const codeExecutionResults = this.sessionState.get(
-      CODE_EXECUTION_RESULTS_KEY,
-    ) as Record<string, CodeExecutionResult[]>;
-
-    if (!(invocationId in codeExecutionResults)) {
-      codeExecutionResults[invocationId] = [];
+    const existingResults = Object.hasOwn(codeExecutionResults, invocationId)
+      ? codeExecutionResults[invocationId]
+      : undefined;
+    let invocationResults: CodeExecutionResult[];
+    if (Array.isArray(existingResults)) {
+      invocationResults = existingResults as CodeExecutionResult[];
+    } else {
+      invocationResults = [];
+      defineOwnProperty(codeExecutionResults, invocationId, invocationResults);
     }
 
-    codeExecutionResults[invocationId].push({
+    invocationResults.push({
       code,
       resultStdout,
       resultStderr,
@@ -230,6 +275,7 @@ export class CodeExecutorContext {
    * @return The code execution context for the given invocation ID.
    */
   getCodeExecutionContext(): Record<string, unknown> {
-    return this.sessionState.get(CONTEXT_KEY) || {};
+    const context = this.sessionState.get(CONTEXT_KEY);
+    return isPlainRecord(context) ? context : {};
   }
 }

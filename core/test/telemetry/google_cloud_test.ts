@@ -956,4 +956,54 @@ describe('getGcpResource', () => {
       'urn:agent:already:set',
     );
   });
+
+  it.each<{
+    projectIdArg: string | undefined;
+    envProjectId: string | undefined;
+    expectedProjectId: string | undefined;
+  }>([
+    {
+      projectIdArg: 'project-id-in-arg',
+      envProjectId: 'project-id-on-env',
+      expectedProjectId: 'project-id-on-env',
+    },
+    {
+      projectIdArg: 'project-id-in-arg',
+      envProjectId: undefined,
+      expectedProjectId: 'project-id-in-arg',
+    },
+    {
+      projectIdArg: undefined,
+      envProjectId: 'project-id-on-env',
+      expectedProjectId: 'project-id-on-env',
+    },
+    {
+      projectIdArg: undefined,
+      envProjectId: undefined,
+      expectedProjectId: undefined,
+    },
+  ])(
+    'resolves gcp.project_id with OTEL_RESOURCE_ATTRIBUTES precedence (arg=$projectIdArg, env=$envProjectId)',
+    async ({projectIdArg, envProjectId, expectedProjectId}) => {
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', undefined);
+      vi.stubEnv(
+        'OTEL_RESOURCE_ATTRIBUTES',
+        envProjectId !== undefined
+          ? `gcp.project_id=${envProjectId}`
+          : undefined,
+      );
+      const getProjectIdSpy = vi
+        .spyOn(GoogleAuth.prototype, 'getProjectId')
+        .mockResolvedValue(undefined);
+      try {
+        const otelResource = await getGcpResource(projectIdArg);
+        expect(otelResource).toBeDefined();
+        expect(otelResource.attributes['gcp.project_id']).toBe(
+          expectedProjectId,
+        );
+      } finally {
+        getProjectIdSpy.mockRestore();
+      }
+    },
+  );
 });

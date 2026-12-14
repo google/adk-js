@@ -4,15 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// BEGIN_GENERATED_CODE: ToolConfirmation
+// Do not edit, code generation overwrites it.
 /**
  * Represents a tool confirmation configuration.
  * @experimental  (Experimental, subject to change)
  */
 export class ToolConfirmation {
-  /** The hint text for why the input is needed. */
+  /**
+   * The hint text for why the input is needed.
+   */
   hint: string;
 
-  /** Whether the tool execution is confirmed. */
+  /**
+   * Whether the tool execution is confirmed.
+   */
   confirmed: boolean;
 
   /**
@@ -34,6 +40,7 @@ export class ToolConfirmation {
     this.confirmed = confirmed;
     this.payload = payload;
   }
+  // END_GENERATED_CODE: ToolConfirmation
 }
 
 /**

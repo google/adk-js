@@ -8,6 +8,7 @@ import {InputValidationError} from '@google/adk';
 import {describe, expect, it} from 'vitest';
 
 import {
+  assertCallerAllowedStateKeys,
   parseCreateSessionBody,
   validateAndNormalizeSessionEvents,
 } from '../../src/server/session_event_utils.js';
@@ -30,6 +31,81 @@ describe('parseCreateSessionBody', () => {
 
   it('throws InputValidationError for a non-string session_id', () => {
     expect(() => parseCreateSessionBody({session_id: ['id']})).toThrow(
+      InputValidationError,
+    );
+  });
+
+  it('re-exports assertCallerAllowedStateKeys and accepts plain caller state', () => {
+    expect(() =>
+      assertCallerAllowedStateKeys({theme: 'dark', count: 2}, 'state'),
+    ).not.toThrow();
+    expect(
+      parseCreateSessionBody({state: {theme: 'dark', nested: {count: 2}}}),
+    ).toEqual({
+      state: {theme: 'dark', nested: {count: 2}},
+      events: [],
+    });
+  });
+
+  it('accepts user: and temp: keys by default and accepts app: only when allowAppState is true', () => {
+    const userTempState = {
+      'user:role': 'viewer',
+      'temp:scratch': 'x',
+    };
+    expect(() =>
+      assertCallerAllowedStateKeys(userTempState, 'state'),
+    ).not.toThrow();
+    expect(parseCreateSessionBody({state: userTempState})).toEqual({
+      state: userTempState,
+      events: [],
+    });
+
+    const appScopedState = {
+      'app:tenant': 'acme',
+      ...userTempState,
+    };
+    expect(() => parseCreateSessionBody({state: appScopedState})).toThrow(
+      InputValidationError,
+    );
+    expect(
+      parseCreateSessionBody({state: appScopedState}, {allowAppState: true}),
+    ).toEqual({
+      state: appScopedState,
+      events: [],
+    });
+  });
+
+  it.each([
+    ['bare __adk_internal_* key', '{"state":{"__adk_internal_flag":true}}'],
+    [
+      'scoped app:__adk_internal_* key',
+      '{"state":{"app:__adk_internal_flag":1}}',
+    ],
+    [
+      'scoped user:__adk_internal_* key',
+      '{"state":{"user:__adk_internal_flag":1}}',
+    ],
+    [
+      'scoped temp:__adk_internal_* key',
+      '{"state":{"temp:__adk_internal_flag":1}}',
+    ],
+    ['top-level __proto__', '{"state":{"__proto__":{"polluted":true}}}'],
+    ['top-level constructor', '{"state":{"constructor":"bad"}}'],
+    ['top-level prototype', '{"state":{"prototype":"bad"}}'],
+    ['scoped app:__proto__', '{"state":{"app:__proto__":{"polluted":true}}}'],
+    ['scoped user:constructor', '{"state":{"user:constructor":"bad"}}'],
+    ['scoped temp:prototype', '{"state":{"temp:prototype":"bad"}}'],
+    [
+      'nested __proto__ in object',
+      '{"state":{"profile":{"__proto__":{"polluted":true}}}}',
+    ],
+    [
+      'nested __proto__ in array',
+      '{"state":{"items":[{"__proto__":{"polluted":true}}]}}',
+    ],
+  ])('throws InputValidationError when state contains %s', (_label, raw) => {
+    const body = JSON.parse(raw) as unknown;
+    expect(() => parseCreateSessionBody(body, {allowAppState: true})).toThrow(
       InputValidationError,
     );
   });
@@ -197,4 +273,194 @@ describe('validateAndNormalizeSessionEvents', () => {
       validateAndNormalizeSessionEvents([{}, {invocation_id: 7}]),
     ).toThrow('Invalid session initialization event 1: invocationId');
   });
+
+  it('normalizes valid camelCase and snake_case cacheMetadata and cacheCreationTokenCount', () => {
+    const events = validateAndNormalizeSessionEvents([
+      {
+        cache_metadata: {
+          cache_name: 'projects/p/locations/l/cachedContents/1',
+          expire_time: 2000,
+          fingerprint: 'fp-active',
+          invocations_used: 0,
+          contents_count: 0,
+          created_at: 1000,
+        },
+        cache_creation_token_count: 0,
+      },
+      {
+        cacheMetadata: {
+          fingerprint: 'fp-only',
+          contentsCount: 4,
+        },
+        cacheCreationTokenCount: 1500,
+      },
+      {
+        cache_metadata: {
+          cache_name: null,
+          expire_time: null,
+          invocations_used: null,
+          fingerprint: 'fp-null-optionals',
+          contents_count: 2,
+          created_at: null,
+        },
+      },
+    ]);
+
+    expect(events[0].cacheMetadata).toEqual({
+      cacheName: 'projects/p/locations/l/cachedContents/1',
+      expireTime: 2000,
+      fingerprint: 'fp-active',
+      invocationsUsed: 0,
+      contentsCount: 0,
+      createdAt: 1000,
+    });
+    expect(Object.isFrozen(events[0].cacheMetadata)).toBe(true);
+    expect(events[0].cacheCreationTokenCount).toBe(0);
+    expect(events[1].cacheMetadata).toEqual({
+      fingerprint: 'fp-only',
+      contentsCount: 4,
+    });
+    expect(Object.isFrozen(events[1].cacheMetadata)).toBe(true);
+    expect(events[1].cacheCreationTokenCount).toBe(1500);
+    expect(events[2].cacheMetadata).toEqual({
+      fingerprint: 'fp-null-optionals',
+      contentsCount: 2,
+    });
+    expect(Object.isFrozen(events[2].cacheMetadata)).toBe(true);
+    expect('cacheName' in (events[2].cacheMetadata ?? {})).toBe(false);
+    expect('createdAt' in (events[2].cacheMetadata ?? {})).toBe(false);
+  });
+
+  it('strips unknown keys and __proto__ from cacheMetadata and freezes it', () => {
+    const rawEvent = JSON.parse(
+      '{"cache_metadata":{"fingerprint":"fp-clean","contents_count":1,"extra":{"nested":true},"__proto__":{"polluted":true}}}',
+    ) as unknown;
+
+    const [event] = validateAndNormalizeSessionEvents([rawEvent]);
+
+    expect(event.cacheMetadata).toEqual({
+      fingerprint: 'fp-clean',
+      contentsCount: 1,
+    });
+    expect(Object.isFrozen(event.cacheMetadata)).toBe(true);
+    expect(Object.hasOwn(event.cacheMetadata ?? {}, 'extra')).toBe(false);
+    expect(({} as {polluted?: unknown}).polluted).toBeUndefined();
+  });
+
+  it.each([
+    ['non-object string cacheMetadata', {cacheMetadata: 'bad'}],
+    ['array cache_metadata', {cache_metadata: ['bad']}],
+    [
+      'partial active cacheMetadata without expireTime and invocationsUsed',
+      {
+        cache_metadata: {
+          cache_name: 'projects/p/locations/l/cachedContents/1',
+          fingerprint: 'fp',
+          contents_count: 2,
+        },
+      },
+    ],
+    [
+      'active cache_name with null expire_time and invocations_used',
+      {
+        cache_metadata: {
+          cache_name: 'projects/p/locations/l/cachedContents/1',
+          expire_time: null,
+          invocations_used: null,
+          fingerprint: 'fp',
+          contents_count: 2,
+        },
+      },
+    ],
+    [
+      'empty cacheName',
+      {
+        cache_metadata: {
+          cache_name: '   ',
+          expire_time: 2000,
+          fingerprint: 'fp',
+          invocations_used: 1,
+          contents_count: 2,
+        },
+      },
+    ],
+    [
+      'negative contentsCount',
+      {cache_metadata: {fingerprint: 'fp', contents_count: -1}},
+    ],
+    [
+      'fractional invocationsUsed',
+      {
+        cacheMetadata: {
+          cacheName: 'projects/p/locations/l/cachedContents/1',
+          expireTime: 2000,
+          fingerprint: 'fp',
+          invocationsUsed: 1.5,
+          contentsCount: 2,
+        },
+      },
+    ],
+    [
+      'null fingerprint inside cacheMetadata',
+      {
+        cache_metadata: {
+          fingerprint: null,
+          contents_count: 2,
+        },
+      },
+    ],
+    [
+      'null contentsCount inside cacheMetadata',
+      {
+        cache_metadata: {
+          fingerprint: 'fp',
+          contents_count: null,
+        },
+      },
+    ],
+    [
+      'non-finite expireTime inside cacheMetadata',
+      {
+        cacheMetadata: {
+          cacheName: 'projects/p/locations/l/cachedContents/1',
+          expireTime: Infinity,
+          invocationsUsed: 1,
+          fingerprint: 'fp',
+          contentsCount: 2,
+        },
+      },
+    ],
+  ])('rejects invalid cacheMetadata (%s)', (_label, rawEvent) => {
+    let caught: unknown;
+    try {
+      validateAndNormalizeSessionEvents([rawEvent]);
+    } catch (err: unknown) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(InputValidationError);
+    expect((caught as Error).message).not.toMatch(/\.\.$/);
+  });
+
+  it.each([
+    ['string', '100'],
+    ['float', 1.5],
+    ['negative integer', -1],
+    ['NaN', Number.NaN],
+    ['Infinity', Number.POSITIVE_INFINITY],
+    ['boolean', true],
+  ])(
+    'rejects invalid cacheCreationTokenCount (%s)',
+    (_label, badTokenCount) => {
+      expect(() =>
+        validateAndNormalizeSessionEvents([
+          {cacheCreationTokenCount: badTokenCount},
+        ]),
+      ).toThrow(InputValidationError);
+      expect(() =>
+        validateAndNormalizeSessionEvents([
+          {cache_creation_token_count: badTokenCount},
+        ]),
+      ).toThrow(InputValidationError);
+    },
+  );
 });

@@ -8,6 +8,7 @@ import {FunctionDeclaration, Type} from '@google/genai';
 import {Context} from '../../agents/context.js';
 import {isLlmAgent} from '../../agents/llm_agent.js';
 import {CodeExecutionLanguage} from '../../code_executors/code_execution_utils.js';
+import {describeValueType} from '../../utils/error_utils.js';
 import {experimental} from '../../utils/experimental.js';
 import {materializeFiles} from '../../utils/file_utils.js';
 import {BaseTool, RunAsyncToolRequest} from '../base_tool.js';
@@ -21,9 +22,22 @@ import {SkillToolset} from './skill_toolset.js';
 export enum RunSkillInlineScriptErrorCode {
   MISSING_SCRIPT_CONTENT = 'MISSING_SCRIPT_CONTENT',
   MISSING_LANGUAGE = 'MISSING_LANGUAGE',
+  UNSUPPORTED_LANGUAGE = 'UNSUPPORTED_LANGUAGE',
   NO_CODE_EXECUTOR = 'NO_CODE_EXECUTOR',
   EXECUTION_ERROR = 'EXECUTION_ERROR',
   CONFIRMATION_REJECTED = 'CONFIRMATION_REJECTED',
+}
+
+const SUPPORTED_SCRIPT_LANGUAGES: ReadonlySet<string> = new Set(
+  Object.values(CodeExecutionLanguage).filter(
+    (language) => language !== CodeExecutionLanguage.UNSPECIFIED,
+  ),
+);
+
+function isSupportedScriptLanguage(
+  value: unknown,
+): value is CodeExecutionLanguage {
+  return typeof value === 'string' && SUPPORTED_SCRIPT_LANGUAGES.has(value);
 }
 
 /**
@@ -59,9 +73,7 @@ export class RunSkillInlineScriptTool extends BaseTool {
           language: {
             type: Type.STRING,
             description: 'The language/type of the script.',
-            enum: Object.values(CodeExecutionLanguage).filter(
-              (l) => l !== CodeExecutionLanguage.UNSPECIFIED,
-            ),
+            enum: [...SUPPORTED_SCRIPT_LANGUAGES],
           },
           args: {
             anyOf: [
@@ -81,21 +93,40 @@ export class RunSkillInlineScriptTool extends BaseTool {
     args,
     toolContext,
   }: RunAsyncToolRequest): Promise<unknown> {
-    const inlineScriptContent = args['script_content'] as string;
-    const language = args['language'] as string;
+    const inlineScriptContent = args['script_content'];
+    const rawLanguage = args['language'];
     const scriptArgs = args['args'] as
       string[] | Record<string, string | number | boolean> | undefined;
 
-    if (!inlineScriptContent) {
+    if (
+      typeof inlineScriptContent !== 'string' ||
+      inlineScriptContent.length === 0
+    ) {
       return {
         error: 'Script content is required.',
         errorCode: RunSkillInlineScriptErrorCode.MISSING_SCRIPT_CONTENT,
       };
     }
-    if (!language) {
+    if (
+      rawLanguage === undefined ||
+      rawLanguage === null ||
+      rawLanguage === ''
+    ) {
       return {
         error: 'Language is required.',
         errorCode: RunSkillInlineScriptErrorCode.MISSING_LANGUAGE,
+      };
+    }
+    if (!isSupportedScriptLanguage(rawLanguage)) {
+      const displayLanguage =
+        typeof rawLanguage === 'string'
+          ? rawLanguage
+          : describeValueType(rawLanguage);
+      return {
+        error:
+          `Unsupported language: ${displayLanguage}. ` +
+          `Supported languages: ${[...SUPPORTED_SCRIPT_LANGUAGES].join(', ')}.`,
+        errorCode: RunSkillInlineScriptErrorCode.UNSUPPORTED_LANGUAGE,
       };
     }
 
@@ -121,7 +152,7 @@ export class RunSkillInlineScriptTool extends BaseTool {
     const confirmationResult = this.enforceConfirmation(
       toolContext,
       inlineScriptContent,
-      language,
+      rawLanguage,
     );
     if (confirmationResult) {
       return confirmationResult;
@@ -133,7 +164,7 @@ export class RunSkillInlineScriptTool extends BaseTool {
         codeExecutionInput: {
           code: inlineScriptContent,
           inputFiles: [],
-          language: language as CodeExecutionLanguage,
+          language: rawLanguage,
           args: scriptArgs,
         },
       });

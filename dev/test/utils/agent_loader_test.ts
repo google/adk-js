@@ -1524,6 +1524,69 @@ describe('AgentLoader', () => {
       );
     });
 
+    describe('when an agent is named __proto__', () => {
+      it('lists, loads, removes, and disposes a healthy __proto__.js agent file', async () => {
+        const protoFilePath = path.join(tempAgentsDir, '__proto__.js');
+        await fs.writeFile(protoFilePath, namedAgentJsContent('protoAgent'));
+
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          const agents = await loader.listAgents();
+          expect(agents).toContain('__proto__');
+
+          const agentFile = await loader.getAgentFile('__proto__');
+          const loaded = await agentFile.load();
+          expect(loaded.name).toBe('protoAgent');
+
+          const compiledProtoPath = agentFile.getFilePath();
+          await fs.access(compiledProtoPath);
+
+          loader.removeAgentFromCache('__proto__');
+          await fs.rm(protoFilePath, {force: true});
+          expect(await loader.listAgents()).not.toContain('__proto__');
+
+          await loader.disposeAll();
+          await expect(fs.access(compiledProtoPath)).rejects.toThrow();
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+
+      it('records and rethrows load failures for a broken __proto__/agent.js directory', async () => {
+        const protoDir = path.join(tempAgentsDir, '__proto__');
+        await fs.mkdir(protoDir, {recursive: true});
+        await fs.writeFile(
+          path.join(protoDir, 'agent.js'),
+          `throw new Error('boom from proto dir');`,
+        );
+
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          const failures = await loader.listLoadFailures();
+          expect(failures).toHaveLength(1);
+          expect(failures[0].name).toBe('__proto__');
+          expect(failures[0].error.message).toContain('boom from proto dir');
+
+          await expect(loader.getAgentFile('__proto__')).rejects.toThrow(
+            /Agent '__proto__' failed to load[\s\S]*boom from proto dir/,
+          );
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+
+      it('rejects absent __proto__ as not found', async () => {
+        const loader = new AgentLoader(tempAgentsDir);
+        try {
+          await expect(loader.getAgentFile('__proto__')).rejects.toThrow(
+            "Agent '__proto__' not found",
+          );
+        } finally {
+          await loader.disposeAll();
+        }
+      });
+    });
+
     it('disposes all agent files', async () => {
       const agentLoader = new AgentLoader(tempAgentsDir);
       await agentLoader.listAgents();

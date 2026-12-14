@@ -8,8 +8,8 @@
  * MCP tool: toolset discovery, filtered sub-agent tools, and server resources
  * ../../../docs/guides/tools/mcp_tool/index.md
  *
- * `MCPToolset` connects to a Model Context Protocol server, discovers the tools
- * it advertises, and wraps each one in an `MCPTool`. This sample runs against
+ * `McpToolset` connects to a Model Context Protocol server, discovers the tools
+ * it advertises, and wraps each one in an `McpTool`. This sample runs against
  * `mcp_server.mjs` in the same directory over stdio by default, or against an
  * HTTP+SSE MCP server when `MCP_SSE_URL` is set:
  *
@@ -18,13 +18,11 @@
  *     alongside a `list_incidents` tool and an `oncall_runbook` resource.
  *   - `tools: [mcpToolset, loadMcpResource]` gives `rootAgent` every tool on the
  *     server plus `LoadMcpResourceTool` to read `oncall_runbook` into the prompt.
- *   - `statusToolset` applies `prefix: 'ops'` and `toolFilter:
- *     ['ops_lookup_service_status']` so `status_agent` can call only the prefixed
- *     status tool.
- *
- * When combining `prefix` with a string-array `toolFilter`, the filter matches
- * the prefixed name (`ops_lookup_service_status`) because `MCPToolset` applies
- * `prefix` before filtering.
+ *   - `statusToolset` applies `toolNamePrefix: 'ops'` and `toolFilter:
+ *     ['lookup_service_status']` so `toolFilter` matches the unprefixed server
+ *     name (`McpTool.rawMcpTool` keeps the server's `Tool` definition), while
+ *     `LlmAgent` resolves `getToolsWithPrefix()` so `status_agent` calls
+ *     `ops_lookup_service_status`.
  *
  * REQUIRES an API key. Set GEMINI_API_KEY, then:
  *   npm run sample -- samples/tools/mcp_tool/agent.ts
@@ -34,7 +32,7 @@
 import {
   LlmAgent,
   LoadMcpResourceTool,
-  MCPToolset,
+  McpToolset,
   type MCPConnectionParams,
   type SseConnectionParams,
   type StdioConnectionParams,
@@ -67,18 +65,18 @@ const sseParams: SseConnectionParams | undefined = process.env.MCP_SSE_URL
 
 const connectionParams: MCPConnectionParams = sseParams ?? stdioParams;
 
-const mcpToolset = new MCPToolset(connectionParams);
+const mcpToolset = new McpToolset(connectionParams);
 const loadMcpResource = new LoadMcpResourceTool(mcpToolset);
 
 /**
- * A second toolset over the same transport, restricted to the status tool under
- * the `ops_` namespace.
+ * A second toolset over the same transport, restricted to the status tool and
+ * exposed to `status_agent` under the `ops_` prefix via `getToolsWithPrefix()`.
  */
-const statusToolset = new MCPToolset(
+const statusToolset = new McpToolset({
   connectionParams,
-  ['ops_lookup_service_status'],
-  'ops',
-);
+  toolFilter: ['lookup_service_status'],
+  toolNamePrefix: 'ops',
+});
 
 const statusAgent = new LlmAgent({
   name: 'status_agent',

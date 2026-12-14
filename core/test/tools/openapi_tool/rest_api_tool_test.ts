@@ -12,6 +12,7 @@ import {
   createRestApiTool,
   createRestApiToolFromJson,
   createSession,
+  InputValidationError,
   InvocationContext,
   LlmAgent,
   OpenApiSpecParser,
@@ -19,6 +20,7 @@ import {
   PluginManager,
   RestApiTool,
   ToolAuthHandler,
+  version,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {OpenAPIV3} from 'openapi-types';
@@ -108,6 +110,122 @@ describe('RestApiTool', () => {
         headers: expect.objectContaining({'X-Custom-Header': 'custom-value'}),
       }),
     );
+  });
+
+  it('should define "__proto__" keys from headerProvider as own properties without mutating headers prototype', async () => {
+    const endpoint = {
+      baseUrl: 'http://api.example.com',
+      path: '/test',
+      method: 'GET',
+    };
+    const operation: OpenAPIV3.OperationObject = {responses: {}};
+    const providedHeaders = JSON.parse(
+      '{"__proto__":"proto-value","X-Custom":"ok"}',
+    ) as Record<string, string>;
+    const tool = new RestApiTool(
+      'testTool',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => providedHeaders},
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('ok', {status: 200}));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Record<
+      string,
+      unknown
+    >;
+    expect(Object.getPrototypeOf(sentHeaders)).toBe(Object.prototype);
+    expect(Object.hasOwn(sentHeaders, '__proto__')).toBe(true);
+    expect(sentHeaders['__proto__']).toBe('proto-value');
+    expect(sentHeaders['X-Custom']).toBe('ok');
+
+    const objectProtoHeaders = JSON.parse(
+      '{"__proto__":{"polluted":true}}',
+    ) as Record<string, string>;
+    const objectProtoTool = new RestApiTool(
+      'testToolObjProto',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => objectProtoHeaders},
+    );
+    await expect(
+      objectProtoTool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      }),
+    ).rejects.toThrow(InputValidationError);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect('polluted' in Object.prototype).toBe(false);
+  });
+
+  it('should tolerate headerProvider returning undefined or null', async () => {
+    const endpoint = {
+      baseUrl: 'http://api.example.com',
+      path: '/test',
+      method: 'GET',
+    };
+    const operation: OpenAPIV3.OperationObject = {responses: {}};
+    const emptyList: Record<string, string>[] = [];
+    const undefinedTool = new RestApiTool(
+      'undefinedHeadersTool',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => emptyList[0]},
+    );
+    const nullTool = new RestApiTool(
+      'nullHeadersTool',
+      'description',
+      endpoint,
+      operation,
+      undefined,
+      undefined,
+      {headerProvider: () => JSON.parse('null')},
+    );
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('ok', {status: 200}))
+      .mockResolvedValueOnce(new Response('ok', {status: 200}));
+
+    await expect(
+      undefinedTool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      }),
+    ).resolves.toEqual({text: 'ok'});
+    await expect(
+      nullTool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      }),
+    ).resolves.toEqual({text: 'ok'});
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: undefinedHeadersTool)`,
+    });
+    expect(fetchSpy.mock.calls[1]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: nullHeadersTool)`,
+    });
   });
 
   it('should stringify object body', async () => {
@@ -1180,6 +1298,74 @@ describe('RestApiTool Utilities', () => {
         expect(new URL(result.url).pathname).toBe('/v1/users/%252e%252e');
       });
     });
+
+    it('should store "__proto__" parameter names as own properties without prototype mutation', () => {
+      const protoEndpoint = {
+        baseUrl: 'https://api.example.com',
+        path: '/items/{__proto__}',
+        method: 'POST',
+      };
+      const parameters: ApiParameter[] = [
+        {
+          name: 'pathProto',
+          originalName: '__proto__',
+          paramLocation: 'path',
+          paramSchema: {type: 'string'},
+          required: true,
+        },
+        {
+          name: 'headerProto',
+          originalName: '__proto__',
+          paramLocation: 'header',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          name: 'cookieProto',
+          originalName: '__proto__',
+          paramLocation: 'cookie',
+          paramSchema: {type: 'string'},
+          required: false,
+        },
+        {
+          name: 'bodyProto',
+          originalName: '__proto__',
+          paramLocation: 'body',
+          paramSchema: {type: 'object'},
+          required: false,
+        },
+      ];
+
+      const prepared = prepareRequestParams(protoEndpoint, parameters, {
+        pathProto: 'item-1',
+        headerProto: 'header-value',
+        cookieProto: 'cookie-value',
+        bodyProto: {admin: true},
+      });
+
+      expect(prepared.url).toBe('https://api.example.com/items/item-1');
+
+      expect(Object.getPrototypeOf(prepared.headers)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.headers, '__proto__')).toBe(true);
+      expect(prepared.headers['__proto__']).toBe('header-value');
+
+      expect(Object.getPrototypeOf(prepared.cookies)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.cookies, '__proto__')).toBe(true);
+      expect(prepared.cookies['__proto__']).toBe('cookie-value');
+
+      expect(Object.getPrototypeOf(prepared.bodyData)).toBe(Object.prototype);
+      expect(Object.hasOwn(prepared.bodyData, '__proto__')).toBe(true);
+      expect('admin' in prepared.bodyData).toBe(false);
+      expect(prepared.bodyData['__proto__']).toEqual({admin: true});
+
+      const serializedBody = prepareRequestBody(
+        {content: {'application/json': {schema: {type: 'object'}}}},
+        prepared.body,
+        prepared.bodyData,
+        prepared.headers,
+      );
+      expect(serializedBody).toBe('{"__proto__":{"admin":true}}');
+    });
   });
 
   describe('query parameter serialization', () => {
@@ -1484,6 +1670,23 @@ describe('RestApiTool Utilities', () => {
 
       expect(result).toBeUndefined();
       expect(headers).toEqual({});
+    });
+
+    it('should ignore an inherited content property on requestBody', () => {
+      const inheritedRequestBody = Object.create({
+        content: {'text/plain': {schema: {type: 'string'}}},
+      }) as OpenAPIV3.RequestBodyObject;
+      const headers: Record<string, string> = {};
+
+      const body = prepareRequestBody(
+        inheritedRequestBody,
+        undefined,
+        {name: 'alpha'},
+        headers,
+      );
+
+      expect(headers['Content-Type']).toBe('application/json');
+      expect(body).toBe(JSON.stringify({name: 'alpha'}));
     });
 
     describe('form bodies', () => {
@@ -1969,5 +2172,345 @@ describe('RestApiTool v0.1.0 parity behaviour', () => {
     );
     const declaration = tool._getDeclaration();
     expect(declaration.parameters?.properties).toHaveProperty('body');
+  });
+});
+
+describe('RestApiTool default User-Agent header', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const endpoint = {
+    baseUrl: 'https://api.example.com',
+    path: '/items',
+    method: 'GET',
+  };
+
+  it('sends the default google-adk User-Agent header including the tool name', async () => {
+    const tool = createRestApiTool({
+      name: 'listItems',
+      description: 'Lists items.',
+      endpoint,
+      operation: {operationId: 'listItems', responses: {}},
+      parameters: [],
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: listItems)`,
+    });
+  });
+
+  it.each(['User-Agent', 'user-agent'])(
+    'allows an OpenAPI %s header parameter to override the default User-Agent without duplicating keys',
+    async (headerName) => {
+      const tool = createRestApiTool({
+        name: 'customHeaderOp',
+        description: 'Sends a custom User-Agent.',
+        endpoint,
+        operation: {operationId: 'customHeaderOp', responses: {}},
+        parameters: [
+          {
+            originalName: headerName,
+            name: 'userAgent',
+            paramLocation: 'header',
+            paramSchema: {type: 'string'},
+            required: false,
+          },
+        ],
+      });
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+      await tool.runAsync({
+        args: {userAgent: 'custom-openapi-client/1.0'},
+        toolContext: createParityToolContext(),
+      });
+
+      expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+        [headerName]: 'custom-openapi-client/1.0',
+      });
+    },
+  );
+
+  it.each(['User-Agent', 'user-agent'])(
+    'allows headerProvider %s to override default and OpenAPI User-Agent headers without duplicating keys',
+    async (providerHeaderName) => {
+      const tool = createRestApiTool(
+        {
+          name: 'providerOverrideOp',
+          description: 'Overrides User-Agent via headerProvider.',
+          endpoint,
+          operation: {operationId: 'providerOverrideOp', responses: {}},
+          parameters: [
+            {
+              originalName: 'User-Agent',
+              name: 'userAgent',
+              paramLocation: 'header',
+              paramSchema: {type: 'string'},
+              required: false,
+            },
+          ],
+        },
+        {
+          headerProvider: () => ({
+            [providerHeaderName]: 'provider-client/2.0',
+          }),
+        },
+      );
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+      await tool.runAsync({
+        args: {userAgent: 'openapi-client/1.0'},
+        toolContext: createParityToolContext(),
+      });
+
+      expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+        [providerHeaderName]: 'provider-client/2.0',
+      });
+    },
+  );
+
+  it.each([
+    ['control and emoji characters', 'list\r\n\0Items\u{1F680}', 'listItems'],
+    ['non-ISO-8859-1 CJK characters', 'tool\u4e2dName', 'toolName'],
+    ['ISO-8859-1 characters', 'caf\u00e9Tool', 'caf\u00e9Tool'],
+  ])(
+    'sanitizes %s in toolName so User-Agent is valid for fetch Headers',
+    async (_label, rawName, expectedName) => {
+      const tool = createRestApiTool({
+        name: rawName,
+        description: 'Tests User-Agent sanitization.',
+        endpoint,
+        operation: {operationId: 'sanitizedOp', responses: {}},
+        parameters: [],
+      });
+      const fetchSpy = vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+      await tool.runAsync({
+        args: {},
+        toolContext: createParityToolContext(),
+      });
+
+      const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Record<
+        string,
+        string
+      >;
+      expect(sentHeaders).toEqual({
+        'User-Agent': `google-adk/${version} (tool: ${expectedName})`,
+      });
+      expect(() => new Headers(sentHeaders)).not.toThrow();
+    },
+  );
+
+  it('omits the tool suffix in User-Agent when toolName has no valid header characters', async () => {
+    const tool = createRestApiTool({
+      name: '\r\n\0\u{1F680}',
+      description: 'Tests empty sanitized toolName.',
+      endpoint,
+      operation: {operationId: 'emptySanitizedOp', responses: {}},
+      parameters: [],
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {},
+      toolContext: createParityToolContext(),
+    });
+
+    const sentHeaders = fetchSpy.mock.calls[0]?.[1]?.headers as Record<
+      string,
+      string
+    >;
+    expect(sentHeaders).toEqual({
+      'User-Agent': `google-adk/${version}`,
+    });
+    expect(() => new Headers(sentHeaders)).not.toThrow();
+  });
+
+  it.each([
+    'bad\r\nX-Injected: evil',
+    'bad\rvalue',
+    'bad\nvalue',
+    'bad\0null',
+    'bad\u{1F680}',
+  ])(
+    'rejects invalid header parameter value %j with InputValidationError',
+    (invalidValue) => {
+      expect(() =>
+        prepareRequestParams(
+          endpoint,
+          [
+            {
+              originalName: 'X-Custom',
+              name: 'xCustom',
+              paramLocation: 'header',
+              paramSchema: {type: 'string'},
+              required: false,
+            },
+          ],
+          {xCustom: invalidValue},
+        ),
+      ).toThrow(InputValidationError);
+    },
+  );
+
+  it.each([
+    ['header value with CRLF', {'X-Custom': 'ok\r\nX-Evil: 1'}],
+    ['header value with NUL', {'X-Custom': 'ok\0null'}],
+    ['header value with non-ByteString', {'X-Custom': 'ok\u{1F680}'}],
+    ['header name with CRLF', {'X-Bad\r\nName': 'ok'}],
+  ])(
+    'rejects %s from headerProvider before calling fetch',
+    async (_label, providedHeaders) => {
+      const tool = createRestApiTool(
+        {
+          name: 'invalidProviderOp',
+          description: 'Rejects unsafe headerProvider entries.',
+          endpoint,
+          operation: {operationId: 'invalidProviderOp', responses: {}},
+          parameters: [],
+        },
+        {headerProvider: () => providedHeaders},
+      );
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      await expect(
+        tool.runAsync({
+          args: {},
+          toolContext: createParityToolContext(),
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['object with CRLF toString', {toString: () => 'ok\r\nX-Injected: evil'}],
+    ['null value', null],
+    ['undefined value', undefined],
+    ['numeric value', 123],
+  ])(
+    'rejects non-string headerProvider %s before calling fetch',
+    async (_label, badValue) => {
+      const tool: RestApiTool = Reflect.apply(createRestApiTool, undefined, [
+        {
+          name: 'nonStringProviderOp',
+          description: 'Rejects non-string headerProvider values.',
+          endpoint,
+          operation: {operationId: 'nonStringProviderOp', responses: {}},
+          parameters: [],
+        },
+        {headerProvider: () => ({'X-Custom': badValue})},
+      ]);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      await expect(
+        tool.runAsync({
+          args: {},
+          toolContext: createParityToolContext(),
+        }),
+      ).rejects.toThrow(InputValidationError);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('replaces lowercase content-type case-insensitively across prepareRequestBody and headerProvider', async () => {
+    const prePopulated: Record<string, string> = {'content-type': 'text/plain'};
+    prepareRequestBody(
+      {content: {'application/json': {schema: {type: 'object'}}}},
+      {ok: true},
+      {},
+      prePopulated,
+    );
+    expect(prePopulated).toEqual({'Content-Type': 'application/json'});
+
+    const octetHeaders: Record<string, string> = {'content-type': 'text/plain'};
+    prepareRequestBody(
+      {content: {'application/octet-stream': {schema: {type: 'string'}}}},
+      'raw',
+      {},
+      octetHeaders,
+    );
+    expect(octetHeaders).toEqual({'Content-Type': 'application/octet-stream'});
+
+    const textHeaders: Record<string, string> = {
+      'content-type': 'application/json',
+    };
+    prepareRequestBody(
+      {content: {'text/plain': {schema: {type: 'string'}}}},
+      'hello',
+      {},
+      textHeaders,
+    );
+    expect(textHeaders).toEqual({'Content-Type': 'text/plain'});
+
+    const fallbackHeaders: Record<string, string> = {
+      'content-type': 'text/plain',
+    };
+    prepareRequestBody(undefined, {ok: true}, {}, fallbackHeaders);
+    expect(fallbackHeaders).toEqual({'Content-Type': 'application/json'});
+
+    const tool = createRestApiTool(
+      {
+        name: 'overrideContentTypeOp',
+        description: 'Overrides Content-Type via headerProvider.',
+        endpoint: {...endpoint, method: 'POST'},
+        operation: {
+          operationId: 'overrideContentTypeOp',
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {payload: {type: 'string'}},
+                },
+              },
+            },
+          },
+          responses: {},
+        },
+        parameters: [
+          {
+            originalName: 'payload',
+            name: 'payload',
+            paramLocation: 'body',
+            paramSchema: {type: 'string'},
+            required: false,
+          },
+        ],
+      },
+      {
+        headerProvider: () => ({'content-type': 'application/vnd.custom+json'}),
+      },
+    );
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ok: true})));
+
+    await tool.runAsync({
+      args: {payload: 'data'},
+      toolContext: createParityToolContext(),
+    });
+
+    expect(fetchSpy.mock.calls[0]?.[1]?.headers).toEqual({
+      'User-Agent': `google-adk/${version} (tool: overrideContentTypeOp)`,
+      'content-type': 'application/vnd.custom+json',
+    });
   });
 });

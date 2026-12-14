@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {getBooleanEnvVar} from './env_aware_utils.js';
+import {isEnvEnabled} from './env_aware_utils.js';
 
 const MODEL_NAME_PATTERN =
   '^projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/(.+)$';
@@ -103,26 +103,14 @@ export function isGemini1Model(modelString: string | undefined): boolean {
 }
 
 /**
- * Check if the model is a Gemini 2.x model using regex patterns.
+ * Check if the model is a Gemini 2.0 or newer model using semantic versions.
  *
- * @param modelString Either a simple model name or path - based model name
- * @return true if it's a Gemini 2.x model, false otherwise.
+ * @param modelString Either a simple model name or path-based model name.
+ * @return true if it's a Gemini 2.0+ model, false otherwise.
  */
 export function isGemini2OrAbove(modelString: string | undefined): boolean {
-  if (!modelString) {
-    return false;
-  }
-
-  const modelName = extractModelName(modelString);
-
-  if (!modelName.startsWith('gemini-')) {
-    return false;
-  }
-
-  const versionString = modelName.slice('gemini-'.length).split('-', 1)[0];
-
-  const parsedVersion = parseVersion(versionString);
-  return parsedVersion.valid && parsedVersion.major >= 2;
+  const major = getGeminiMajorVersion(modelString);
+  return major !== undefined && major >= 2;
 }
 
 /**
@@ -184,7 +172,10 @@ export function isGemini3xFlashLive(modelString: string | undefined): boolean {
 
 /**
  * Returns `true` when Gemini model-id validation should be bypassed.
+ *
+ * The check is bypassed when `ADK_DISABLE_GEMINI_MODEL_ID_CHECK` is `1`,
+ * `true`, `yes` or `on`, ignoring case and surrounding whitespace.
  */
 export function isGeminiModelIdCheckDisabled(): boolean {
-  return getBooleanEnvVar('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
+  return isEnvEnabled('ADK_DISABLE_GEMINI_MODEL_ID_CHECK');
 }

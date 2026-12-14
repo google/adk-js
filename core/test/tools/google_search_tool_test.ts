@@ -4,7 +4,17 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {GOOGLE_SEARCH, GoogleSearchTool, LlmRequest} from '@google/adk';
+import {
+  Context,
+  createSession,
+  GOOGLE_SEARCH,
+  GoogleSearchTool,
+  InvocationContext,
+  isGoogleSearchTool,
+  LlmAgent,
+  LlmRequest,
+  PluginManager,
+} from '@google/adk';
 import {Tool} from '@google/genai';
 import {describe, expect, it} from 'vitest';
 
@@ -204,5 +214,37 @@ describe('GoogleSearchTool', () => {
 
   it('has a global instance GOOGLE_SEARCH', () => {
     expect(GOOGLE_SEARCH).toBeInstanceOf(GoogleSearchTool);
+    expect(GOOGLE_SEARCH.bypassMultiToolsLimit).toBe(false);
+    expect(isGoogleSearchTool(GOOGLE_SEARCH)).toBe(true);
+    expect(isGoogleSearchTool(new GoogleSearchTool())).toBe(true);
+    expect(isGoogleSearchTool({name: 'google_search'})).toBe(false);
+  });
+
+  it('allows multi-tool Gemini 1.x requests when bypassMultiToolsLimit is true', async () => {
+    const tool = new GoogleSearchTool({bypassMultiToolsLimit: true});
+    const req = makeRequest('gemini-1.5-pro', [
+      {functionDeclarations: [{name: 'otherTool', description: 'other'}]},
+    ]);
+    const agent = new LlmAgent({
+      name: 'googleSearchAgent',
+      model: 'gemini-1.5-pro',
+    });
+    const toolContext = new Context({
+      invocationContext: new InvocationContext({
+        invocationId: 'inv-google-search',
+        agent,
+        session: createSession({id: 'sess-google-search', appName: 'test-app'}),
+        pluginManager: new PluginManager(),
+      }),
+    });
+
+    await tool.processLlmRequest({
+      llmRequest: req,
+      toolContext,
+    });
+
+    expect(tool.bypassMultiToolsLimit).toBe(true);
+    expect(req.config?.tools).toHaveLength(2);
+    expect(req.config?.tools?.[1]).toEqual({googleSearchRetrieval: {}});
   });
 });

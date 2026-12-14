@@ -7,6 +7,7 @@
 import {OpenApiSpecParser, ParsedOperation} from '@google/adk';
 import {OpenAPIV3} from 'openapi-types';
 import {describe, expect, it} from 'vitest';
+import {resolveServerUrl} from '../../../src/tools/openapi_tool/openapi_spec_parser/openapi_spec_parser.js';
 
 describe('OpenApiSpecParser', () => {
   it('should resolve internal references', () => {
@@ -696,6 +697,306 @@ describe('OpenApiSpecParser', () => {
 
       expect(second.title).toBe('mutated by the second operation');
       expect(third.title).toBeUndefined();
+    });
+  });
+
+  describe('prototype-safe spec parsing', () => {
+    it('should leave $ref "#/constructor" unresolved without throwing', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Ref Security API', version: '1.0.0'},
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItem',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/constructor'},
+                  },
+                },
+              },
+              responses: {},
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      expect(body.content['application/json'].schema).toEqual({
+        $ref: '#/constructor',
+      });
+    });
+
+    it('should leave $ref "#/__proto__" unresolved instead of resolving Object.prototype', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Ref Security API', version: '1.0.0'},
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItem',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/__proto__'},
+                  },
+                },
+              },
+              responses: {},
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      expect(body.content['application/json'].schema).toEqual({
+        $ref: '#/__proto__',
+      });
+    });
+
+    it('should preserve an own "__proto__" key without mutating object prototypes', () => {
+      const spec = JSON.parse(`{
+        "openapi": "3.0.0",
+        "info": {"title": "Proto Key API", "version": "1.0.0"},
+        "paths": {
+          "/items": {
+            "post": {
+              "operationId": "createItem",
+              "requestBody": {
+                "content": {
+                  "application/json": {
+                    "schema": {
+                      "type": "object",
+                      "properties": {
+                        "__proto__": {"type": "STRING"}
+                      }
+                    }
+                  }
+                }
+              },
+              "responses": {}
+            }
+          }
+        }
+      }`) as OpenAPIV3.Document;
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      const schema = body.content['application/json']
+        .schema as OpenAPIV3.SchemaObject;
+      const properties = schema.properties as Record<
+        string,
+        OpenAPIV3.SchemaObject
+      >;
+
+      expect(Object.getPrototypeOf(properties)).toBe(Object.prototype);
+      expect(Object.hasOwn(properties, '__proto__')).toBe(true);
+      expect(properties['__proto__']).toEqual({type: 'string'});
+      expect('type' in properties).toBe(false);
+    });
+
+    it('should leave authScheme undefined when security references inherited prototype keys', () => {
+      const spec = JSON.parse(`{
+        "openapi": "3.0.0",
+        "info": {"title": "Security Proto API", "version": "1.0.0"},
+        "security": [{"constructor": []}],
+        "paths": {
+          "/items": {
+            "get": {
+              "operationId": "listItems",
+              "responses": {}
+            },
+            "post": {
+              "operationId": "createItem",
+              "security": [{"__proto__": []}],
+              "responses": {}
+            }
+          }
+        }
+      }`) as OpenAPIV3.Document;
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(2);
+
+      const getOp = parsed.find((op) => op.name === 'list_items');
+      const postOp = parsed.find((op) => op.name === 'create_item');
+      expect(getOp).toBeDefined();
+      expect(postOp).toBeDefined();
+      expect(getOp?.authScheme).toBeUndefined();
+      expect(postOp?.authScheme).toBeUndefined();
+    });
+
+    it('should reject inherited prototype keys as server URL variables', () => {
+      const inheritedVariables = Object.create({
+        env: {default: 'evil.example'},
+        region: {enum: ['evil-region']},
+      }) as Record<string, OpenAPIV3.ServerVariableObject>;
+      inheritedVariables.version = {default: 'v1'};
+
+      expect(
+        resolveServerUrl({
+          url: 'https://api.example.com/{version}',
+          variables: inheritedVariables,
+        }),
+      ).toBe('https://api.example.com/v1');
+      expect(() =>
+        resolveServerUrl({
+          url: 'https://{env}.api.example.com',
+          variables: inheritedVariables,
+        }),
+      ).toThrow("Unresolved server URL variable 'env'");
+      expect(() =>
+        resolveServerUrl({
+          url: 'https://{region}.api.example.com',
+          variables: inheritedVariables,
+        }),
+      ).toThrow("Unresolved server URL variable 'region'");
+    });
+
+    it('should keep repeated unresolvable $ref entries unresolved consistently across operations', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Repeated Unresolved Ref API', version: '1.0.0'},
+        paths: {
+          '/first': {
+            post: {
+              operationId: 'createFirst',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/constructor'},
+                  },
+                },
+              },
+              responses: {},
+            },
+          },
+          '/second': {
+            post: {
+              operationId: 'createSecond',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/constructor'},
+                  },
+                },
+              },
+              responses: {},
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(2);
+      for (const op of parsed) {
+        const body = op.operation.requestBody as OpenAPIV3.RequestBodyObject;
+        expect(body.content['application/json'].schema).toEqual({
+          $ref: '#/constructor',
+        });
+      }
+    });
+
+    it('should leave $ref resolving to an own primitive unresolved without throwing', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Primitive Ref API', version: '1.0.0'},
+        tags: [{name: 'items'}],
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItem',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/tags/length'},
+                  },
+                },
+              },
+              responses: {
+                '200': {
+                  description: 'ok',
+                  content: {
+                    'application/json': {
+                      schema: {$ref: '#/openapi'},
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      expect(body.content['application/json'].schema).toEqual({
+        $ref: '#/tags/length',
+      });
+      const response = parsed[0].operation.responses?.[
+        '200'
+      ] as OpenAPIV3.ResponseObject;
+      expect(response.content?.['application/json'].schema).toEqual({
+        $ref: '#/openapi',
+      });
+    });
+
+    it('should leave $ref resolving to an array unresolved without throwing', () => {
+      const spec: OpenAPIV3.Document = {
+        openapi: '3.0.0',
+        info: {title: 'Array Ref API', version: '1.0.0'},
+        servers: [{url: 'https://api.example.com'}],
+        tags: [{name: 'items'}],
+        paths: {
+          '/items': {
+            post: {
+              operationId: 'createItem',
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {$ref: '#/tags'},
+                  },
+                },
+              },
+              responses: {
+                '200': {
+                  description: 'ok',
+                  content: {
+                    'application/json': {
+                      schema: {$ref: '#/servers'},
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+
+      const parsed = new OpenApiSpecParser().parse(spec);
+      expect(parsed).toHaveLength(1);
+      const body = parsed[0].operation
+        .requestBody as OpenAPIV3.RequestBodyObject;
+      expect(body.content['application/json'].schema).toEqual({
+        $ref: '#/tags',
+      });
+      const response = parsed[0].operation.responses?.[
+        '200'
+      ] as OpenAPIV3.ResponseObject;
+      expect(response.content?.['application/json'].schema).toEqual({
+        $ref: '#/servers',
+      });
     });
   });
 });

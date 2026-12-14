@@ -17,3 +17,20 @@ export class InputValidationError extends Error {
     this.name = 'InputValidationError';
   }
 }
+
+/**
+ * Narrows an unknown error to {@link InputValidationError}, tolerating multiple
+ * package copies in the same process.
+ *
+ * @param error The value to inspect.
+ * @return `true` if `error` is an `InputValidationError` instance or an
+ *     `Error` whose `name` is `'InputValidationError'`.
+ */
+export function isInputValidationError(
+  error: unknown,
+): error is InputValidationError {
+  return (
+    error instanceof InputValidationError ||
+    (error instanceof Error && error.name === 'InputValidationError')
+  );
+}

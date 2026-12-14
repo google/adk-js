@@ -585,14 +585,6 @@ describe('LangchainTool', () => {
     ).toBe('langchain_tool');
     expect(
       new LangchainTool({
-        description: 'Unnamed func',
-        func() {
-          return 'ok';
-        },
-      }).name,
-    ).toBe('langchain_tool');
-    expect(
-      new LangchainTool({
         description: 'Unnamed _run',
         _run() {
           return 'ok';

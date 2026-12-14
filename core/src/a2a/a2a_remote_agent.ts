@@ -26,11 +26,17 @@ import {BaseAgent, BaseAgentConfig} from '../agents/base_agent.js';
 import {InvocationContext} from '../agents/invocation_context.js';
 import {Event as AdkEvent, createEvent} from '../events/event.js';
 import {propagateTraceContext} from '../telemetry/api/instrumentation.js';
+import {toClosableAsyncIterable} from '../utils/async_generator_utils.js';
 import {randomUUID} from '../utils/env_aware_utils.js';
 import {getErrorMessage} from '../utils/error_utils.js';
+import {QUOTED_CONTENT_ELIDED} from '../utils/fencing_utils.js';
 import {fetchWithTimeout} from '../utils/fetch_utils.js';
 import {logger} from '../utils/logger.js';
-import {MessageRole} from './a2a_event.js';
+import {
+  getEventMetadata,
+  isTaskArtifactUpdateEvent,
+  MessageRole,
+} from './a2a_event.js';
 import {A2ARemoteAgentRunProcessor} from './a2a_remote_agent_run_processor.js';
 import {
   getUserFunctionCallAt,
@@ -43,8 +49,14 @@ import {toAdkEvent} from './event_converter_utils.js';
 import {buildA2ARequestLog, buildA2AResponseLog} from './log_utils.js';
 import {
   A2A_METADATA_KEY_PREFIX,
+  A2AMetadataKeys,
+  AdkMetadataKeys,
   getA2ASessionMetadata,
 } from './metadata_converter_utils.js';
+import {
+  type A2APartToGenAIPartConverter,
+  type GenAIPartToA2APartConverter,
+} from './part_converter_utils.js';
 
 export {AGENT_CARD_PATH};
 
@@ -150,6 +162,16 @@ export interface RemoteA2AAgentConfig extends BaseAgentConfig {
    * configured, so the timeout does not apply to its message requests.
    */
   timeoutMs?: number;
+  /**
+   * Optional custom converter from a GenAI `Part` to one or more A2A `Part`
+   * values for outgoing requests.
+   */
+  genAIPartConverter?: GenAIPartToA2APartConverter;
+  /**
+   * Optional custom converter from an A2A `Part` to one or more GenAI `Part`
+   * values for incoming responses.
+   */
+  a2aPartConverter?: A2APartToGenAIPartConverter;
 }
 
 /** Default of {@link RemoteA2AAgentConfig.timeoutMs}. */
@@ -159,7 +181,6 @@ const MAX_CARD_DESCRIPTION_CHARS = 1024;
 const CARD_DESCRIPTION_TRUNCATION_SUFFIX = '... [truncated]';
 const QUOTED_CONTENT_BEGIN = '<<<BEGIN_QUOTED_AGENT_CONTENT>>>';
 const QUOTED_CONTENT_END = '<<<END_QUOTED_AGENT_CONTENT>>>';
-const QUOTED_CONTENT_ELIDED = '<<<ELIDED_MARKER>>>';
 
 /**
  * Quotes a fetched remote agent card description so it is treated as
@@ -337,13 +358,42 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           event.content,
           event.longRunningToolIds,
           peerRequestedIds,
+          this.a2aConfig.genAIPartConverter,
         );
         taskId = userFnCall.taskId;
         contextId = userFnCall.contextId;
       } else {
-        const missing = toMissingRemoteSessionParts(context, context.session);
+        const missing = toMissingRemoteSessionParts(
+          context,
+          context.session,
+          this.a2aConfig.genAIPartConverter,
+        );
         parts = missing.parts;
         contextId = missing.contextId;
+      }
+
+      if (parts.length === 0) {
+        logger.warn(
+          'No parts to send to remote A2A agent. Emitting empty event.',
+        );
+        // Preserve the last known remote context/task IDs on the empty turn
+        // marker so subsequent turns stay in the remote conversation instead
+        // of resetting contextId to undefined.
+        const customMetadata: Record<string, unknown> = {};
+        if (contextId) {
+          customMetadata[AdkMetadataKeys.CONTEXT_ID] = contextId;
+        }
+        if (taskId) {
+          customMetadata[AdkMetadataKeys.TASK_ID] = taskId;
+        }
+        yield createEvent({
+          author: this.name,
+          invocationId: context.invocationId,
+          branch: context.branch,
+          turnComplete: true,
+          ...(Object.keys(customMetadata).length > 0 ? {customMetadata} : {}),
+        });
+        return;
       }
 
       const message: Message = {
@@ -377,11 +427,20 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
 
       logger.debug(buildA2ARequestLog(params));
 
+      const client = this.client;
+      if (!client) {
+        throw new Error(
+          `A2A client is not initialized for agent ${this.name}.`,
+        );
+      }
+
       const useStreaming = this.card
         ? this.card.capabilities?.streaming !== false
         : true;
       if (useStreaming) {
-        for await (const chunk of this.client!.sendMessageStream(params)) {
+        for await (const chunk of toClosableAsyncIterable(
+          client.sendMessageStream(params),
+        )) {
           logger.debug(buildA2AResponseLog(chunk));
 
           if (this.a2aConfig.afterRequestCallbacks) {
@@ -395,8 +454,17 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
             context.invocationId,
             this.name,
             context.branch,
+            this.a2aConfig.a2aPartConverter,
           );
           if (!adkEvent) {
+            if (
+              isTaskArtifactUpdateEvent(chunk) &&
+              !chunk.append &&
+              !getEventMetadata(chunk)[A2AMetadataKeys.PARTIAL] &&
+              chunk.artifact?.artifactId !== undefined
+            ) {
+              processor.removeAggregation(chunk.artifact.artifactId);
+            }
             continue;
           }
 
@@ -412,7 +480,7 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           }
         }
       } else {
-        const result = await this.client!.sendMessage(params);
+        const result = await client.sendMessage(params);
         logger.debug(buildA2AResponseLog(result));
 
         if (this.a2aConfig.afterRequestCallbacks) {
@@ -425,6 +493,7 @@ export class RemoteA2AAgent extends BaseAgent<RemoteA2AAgentConfig> {
           context.invocationId,
           this.name,
           context.branch,
+          this.a2aConfig.a2aPartConverter,
         );
         if (adkEvent) {
           processor.updateCustomMetadata(adkEvent, result);

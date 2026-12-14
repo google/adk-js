@@ -12,8 +12,8 @@ import {AuthConfig} from '../../auth/auth_tool.js';
 import {stableHash} from '../../utils/hash_utils.js';
 
 /**
- * The authentication fields that {@link MCPToolOptions} and
- * {@link MCPToolsetOptions} accept.
+ * The authentication fields that {@link McpToolOptions} and
+ * {@link McpToolsetOptions} accept.
  */
 interface MCPAuthFields {
   authConfig?: AuthConfig;

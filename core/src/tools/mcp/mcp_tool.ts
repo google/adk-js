@@ -26,9 +26,9 @@ import {mergeHeaders, resolveAuthConfig} from './mcp_auth_utils.js';
 import {MCPSessionManager} from './mcp_session_manager.js';
 
 /**
- * Options for the {@link MCPTool} constructor.
+ * Options for the {@link McpTool} constructor.
  */
-export interface MCPToolOptions {
+export interface McpToolOptions {
   /** The tool definition received from the MCP server. */
   mcpTool: Tool;
   /** The session manager used to reach the MCP server. */
@@ -166,7 +166,7 @@ function getAuthHeaders(
  * call; stdio connections ignore them. API keys are supported only in a
  * header.
  */
-export class MCPTool extends BaseAuthenticatedTool {
+export class McpTool extends BaseAuthenticatedTool {
   private readonly mcpTool: Tool;
   private readonly mcpSessionManager: MCPSessionManager;
   private readonly originalName: string;
@@ -175,7 +175,7 @@ export class MCPTool extends BaseAuthenticatedTool {
    * @param options The tool definition, session manager and optional
    *     authentication configuration.
    */
-  constructor(options: MCPToolOptions);
+  constructor(options: McpToolOptions);
   /**
    * @param mcpTool The tool definition received from the MCP server.
    * @param mcpSessionManager The session manager used to reach the server.
@@ -188,11 +188,11 @@ export class MCPTool extends BaseAuthenticatedTool {
     originalName?: string,
   );
   constructor(
-    toolOrOptions: Tool | MCPToolOptions,
+    toolOrOptions: Tool | McpToolOptions,
     mcpSessionManager?: MCPSessionManager,
     originalName?: string,
   ) {
-    const options = toMCPToolOptions(
+    const options = toMcpToolOptions(
       toolOrOptions,
       mcpSessionManager,
       originalName,
@@ -205,6 +205,14 @@ export class MCPTool extends BaseAuthenticatedTool {
     this.mcpTool = options.mcpTool;
     this.mcpSessionManager = options.mcpSessionManager;
     this.originalName = options.originalName || options.mcpTool.name;
+  }
+
+  /**
+   * Returns the MCP tool definition this tool was constructed with (renamed
+   * when the toolset uses `prefix`).
+   */
+  get rawMcpTool(): Tool {
+    return this.mcpTool;
   }
 
   override _getDeclaration(): FunctionDeclaration {
@@ -245,10 +253,10 @@ export class MCPTool extends BaseAuthenticatedTool {
  * Reports whether the constructor got the options form: one object argument
  * that carries `mcpTool`, with no positional session manager after it.
  */
-function isMCPToolOptions(
-  toolOrOptions: Tool | MCPToolOptions,
+function isMcpToolOptions(
+  toolOrOptions: Tool | McpToolOptions,
   mcpSessionManager: MCPSessionManager | undefined,
-): toolOrOptions is MCPToolOptions {
+): toolOrOptions is McpToolOptions {
   return (
     mcpSessionManager === undefined &&
     typeof toolOrOptions === 'object' &&
@@ -258,15 +266,15 @@ function isMCPToolOptions(
 }
 
 /**
- * Normalizes the two constructor forms of {@link MCPTool} into one options
+ * Normalizes the two constructor forms of {@link McpTool} into one options
  * object, and checks that the required fields are present in either form.
  */
-function toMCPToolOptions(
-  toolOrOptions: Tool | MCPToolOptions,
+function toMcpToolOptions(
+  toolOrOptions: Tool | McpToolOptions,
   mcpSessionManager: MCPSessionManager | undefined,
   originalName: string | undefined,
-): MCPToolOptions {
-  const options: Partial<MCPToolOptions> = isMCPToolOptions(
+): McpToolOptions {
+  const options: Partial<McpToolOptions> = isMcpToolOptions(
     toolOrOptions,
     mcpSessionManager,
   )
@@ -286,3 +294,12 @@ function toMCPToolOptions(
     mcpSessionManager: options.mcpSessionManager,
   };
 }
+
+/** @deprecated Use {@link McpToolOptions} instead. */
+export type MCPToolOptions = McpToolOptions;
+
+/** @deprecated Use {@link McpTool} instead. */
+export const MCPTool = McpTool;
+
+/** @deprecated Use {@link McpTool} instead. */
+export type MCPTool = McpTool; // eslint-disable-line no-redeclare -- TypeScript companion type for deprecated value alias; js/recommended enables JS no-redeclare.

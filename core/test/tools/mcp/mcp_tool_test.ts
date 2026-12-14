@@ -7,26 +7,38 @@
 import {
   AuthConfig,
   AuthCredential,
+  AuthCredentialMissingError,
   AuthCredentialTypes,
   AuthScheme,
   AuthSchemeType,
   Context,
   createSession,
+  CredentialManager,
   InMemoryCredentialService,
   InvocationContext,
   isBaseAuthenticatedTool,
   isBaseTool,
   MCPSessionManager,
   MCPTool,
+  McpTool,
   MCPToolOptions,
+  McpToolOptions,
+  PluginManager,
+  serviceAccountSchemeCredential,
 } from '@google/adk';
 import {Type} from '@google/genai';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {Tool} from '@modelcontextprotocol/sdk/types.js';
 import {afterEach, describe, expect, it, vi} from 'vitest';
+import {tempInternalStateKey} from '../../../src/sessions/internal_state.js';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the tool uses.
 import {logger} from '../../../src/utils/logger.js';
+import {
+  createServiceAccountConfigFixture,
+  stubJsonTokenFetch,
+  TEST_RSA_PRIVATE_KEY,
+} from '../../auth/service_account_test_utils.js';
 
 describe('MCPTool', () => {
   it('passes abort signal to callTool', async () => {
@@ -416,6 +428,7 @@ describe('MCPTool', () => {
     }
 
     afterEach(() => {
+      vi.unstubAllGlobals();
       vi.restoreAllMocks();
     });
 
@@ -490,7 +503,7 @@ describe('MCPTool', () => {
       vi.spyOn(logger, 'error').mockImplementation(() => {});
       const toolContext = createToolContext({
         state: {
-          'temp:mcp-oauth2-key': {
+          [tempInternalStateKey('auth_mcp-oauth2-key')]: {
             authType: AuthCredentialTypes.OAUTH2,
             oauth2: {clientId: 'client-id'},
             http: {scheme: 'bearer', credentials: {token: 'unrelated-token'}},
@@ -563,7 +576,7 @@ describe('MCPTool', () => {
       const {sessionManager, mcpSessionManager} = createMocks();
       const toolContext = createToolContext({
         state: {
-          'temp:mcp-test-key': {
+          [tempInternalStateKey('auth_mcp-test-key')]: {
             authType: AuthCredentialTypes.HTTP,
             http: {scheme: 'bearer', additionalHeaders: {'X-Tenant': 't-1'}},
           },
@@ -722,9 +735,17 @@ describe('MCPTool', () => {
       expect(sessionManager.createSession).not.toHaveBeenCalled();
     });
 
-    it('warns and sends no header for a service account credential', async () => {
+    it('warns and sends no header when getAuthCredential returns a service account credential', async () => {
       const {sessionManager, mcpSessionManager} = createMocks();
       const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+      const unexchangedServiceAccountCredential: AuthCredential = {
+        authType: AuthCredentialTypes.SERVICE_ACCOUNT,
+        serviceAccount: {scopes: ['https://example.com/scope']},
+      };
+      vi.spyOn(
+        CredentialManager.prototype,
+        'getAuthCredential',
+      ).mockResolvedValueOnce(unexchangedServiceAccountCredential);
       const tool = new MCPTool({
         mcpTool: authTool,
         mcpSessionManager,
@@ -738,10 +759,7 @@ describe('MCPTool', () => {
               },
             },
           },
-          rawAuthCredential: {
-            authType: AuthCredentialTypes.SERVICE_ACCOUNT,
-            serviceAccount: {scopes: ['https://example.com/scope']},
-          },
+          rawAuthCredential: unexchangedServiceAccountCredential,
           credentialKey: 'mcp-service-account',
         },
       });
@@ -752,6 +770,54 @@ describe('MCPTool', () => {
       expect(warnSpy).toHaveBeenCalledWith(
         'Service account credentials should be exchanged before MCP session creation.',
       );
+    });
+
+    it('exchanges a service account credential via default ServiceAccountCredentialExchanger and sends a Bearer header', async () => {
+      const {sessionManager, mcpSessionManager} = createMocks();
+      const fetchMock = stubJsonTokenFetch('mcp-sa-token');
+      const [authScheme, rawAuthCredential] = serviceAccountSchemeCredential(
+        createServiceAccountConfigFixture({
+          privateKey: TEST_RSA_PRIVATE_KEY,
+          tokenUri: 'https://8.8.8.8/token',
+        }),
+      );
+      const tool = new MCPTool({
+        mcpTool: authTool,
+        mcpSessionManager,
+        authConfig: {
+          authScheme,
+          rawAuthCredential,
+          credentialKey: 'mcp-service-account-default',
+        },
+      });
+
+      await tool.runAsync({args: {}, toolContext: createToolContext()});
+
+      expect(sessionManager.createSession).toHaveBeenCalledWith({
+        Authorization: 'Bearer mcp-sa-token',
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('propagates AuthCredentialMissingError without opening an MCP session when default service account exchange fails', async () => {
+      const {sessionManager, mcpSessionManager} = createMocks();
+      const [authScheme, rawAuthCredential] = serviceAccountSchemeCredential(
+        createServiceAccountConfigFixture({tokenUri: 'https://8.8.8.8/token'}),
+      );
+      const tool = new MCPTool({
+        mcpTool: authTool,
+        mcpSessionManager,
+        authConfig: {
+          authScheme,
+          rawAuthCredential,
+          credentialKey: 'mcp-service-account-unexchanged',
+        },
+      });
+
+      await expect(
+        tool.runAsync({args: {}, toolContext: createToolContext()}),
+      ).rejects.toBeInstanceOf(AuthCredentialMissingError);
+      expect(sessionManager.createSession).not.toHaveBeenCalled();
     });
 
     describe('authScheme and authCredential options', () => {
@@ -910,6 +976,153 @@ describe('MCPTool', () => {
 
       expect(() => new MCPTool(missingTool)).toThrow(
         'MCPTool needs an MCP tool definition with a name.',
+      );
+    });
+  });
+
+  describe('McpTool primary export and MCPTool alias', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it('exports McpTool as the primary constructor and keeps MCPTool as an identical alias', async () => {
+      const mcpToolDefinition: Tool = {
+        name: 'echoTool',
+        description: 'Echoes text input.',
+        inputSchema: {
+          type: 'object',
+          properties: {message: {type: 'string'}},
+        },
+      };
+      const session = new Client({name: 'test-client', version: '1.0.0'});
+      const callTool = vi
+        .spyOn(session, 'callTool')
+        .mockResolvedValue({content: [{type: 'text', text: 'echoed'}]});
+      const mcpSessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+      vi.spyOn(mcpSessionManager, 'createSession').mockResolvedValue(session);
+      vi.spyOn(mcpSessionManager, 'closeSession').mockResolvedValue(undefined);
+      vi.spyOn(mcpSessionManager, 'getRequestOptions').mockReturnValue({});
+
+      const options: McpToolOptions = {
+        mcpTool: mcpToolDefinition,
+        mcpSessionManager,
+      };
+      const primaryTool: McpTool = new McpTool(options);
+      const legacyTool: MCPTool = new MCPTool(options);
+
+      expect(MCPTool).toBe(McpTool);
+      expect(primaryTool.constructor.name).toBe('McpTool');
+      expect(primaryTool).toBeInstanceOf(McpTool);
+      expect(primaryTool).toBeInstanceOf(MCPTool);
+      expect(legacyTool).toBeInstanceOf(McpTool);
+      expect(legacyTool).toBeInstanceOf(MCPTool);
+      expect(primaryTool._getDeclaration()).toMatchObject({
+        name: 'echoTool',
+        description: 'Echoes text input.',
+      });
+
+      const sessionObj = createSession({
+        id: 'sess-mcp-primary',
+        appName: 'app-mcp',
+        userId: 'user-mcp',
+      });
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-mcp-primary',
+          session: sessionObj,
+          pluginManager: new PluginManager(),
+        }),
+      });
+      const result = await primaryTool.runAsync({
+        args: {message: 'hello'},
+        toolContext,
+      });
+
+      expect(result).toEqual({content: [{type: 'text', text: 'echoed'}]});
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'echoTool', arguments: {message: 'hello'}},
+        undefined,
+        {},
+      );
+    });
+  });
+
+  describe('rawMcpTool', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+
+    it('returns the underlying MCP tool definition', () => {
+      const mcpToolDefinition: Tool = {
+        name: 'lookupItem',
+        description: 'Looks up an item.',
+        inputSchema: {
+          type: 'object',
+          properties: {id: {type: 'string'}},
+          required: ['id'],
+        },
+      };
+      const sessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+
+      const tool = new McpTool({
+        mcpTool: mcpToolDefinition,
+        mcpSessionManager: sessionManager,
+      });
+
+      expect(tool.rawMcpTool).toBe(mcpToolDefinition);
+    });
+
+    it('returns the underlying MCP tool definition when originalName differs from mcpTool.name', async () => {
+      const prefixedDefinition: Tool = {
+        name: 'ops_lookupItem',
+        description: 'Looks up an item.',
+        inputSchema: {type: 'object', properties: {}},
+      };
+      const session = new Client({name: 'test-client', version: '1.0.0'});
+      const callTool = vi
+        .spyOn(session, 'callTool')
+        .mockResolvedValue({content: []});
+      const sessionManager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test'},
+      });
+      vi.spyOn(sessionManager, 'createSession').mockResolvedValue(session);
+      vi.spyOn(sessionManager, 'closeSession').mockResolvedValue(undefined);
+      vi.spyOn(sessionManager, 'getRequestOptions').mockReturnValue({});
+
+      const tool = new McpTool({
+        mcpTool: prefixedDefinition,
+        mcpSessionManager: sessionManager,
+        originalName: 'lookupItem',
+      });
+
+      expect(tool.rawMcpTool).toBe(prefixedDefinition);
+
+      const toolContext = new Context({
+        invocationContext: new InvocationContext({
+          invocationId: 'inv-raw-mcp-tool',
+          session: createSession({
+            id: 'sess-raw-mcp-tool',
+            appName: 'app-mcp',
+            userId: 'user-mcp',
+          }),
+          pluginManager: new PluginManager(),
+        }),
+      });
+      await tool.runAsync({args: {}, toolContext});
+
+      expect(callTool).toHaveBeenCalledWith(
+        {name: 'lookupItem', arguments: {}},
+        undefined,
+        {},
       );
     });
   });

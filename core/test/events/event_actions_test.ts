@@ -9,6 +9,7 @@ import {AuthConfig} from '../../src/auth/auth_tool.js';
 import {
   createEventActions,
   EventActions,
+  type EventCompaction,
   isDefaultEventActions,
   mergeEventActions,
 } from '../../src/events/event_actions.js';
@@ -35,6 +36,8 @@ describe('createEventActions', () => {
     expect(actions.skipSummarization).toBeUndefined();
     expect(actions.transferToAgent).toBeUndefined();
     expect(actions.escalate).toBeUndefined();
+    expect(actions.setModelResponse).toBeUndefined();
+    expect(actions.compaction).toBeUndefined();
   });
 
   it('applies a partial stateDelta override', () => {
@@ -72,6 +75,14 @@ describe('createEventActions', () => {
       'call-1': confirmation,
     });
   });
+
+  it('leaves rewindBeforeInvocationId undefined by default and applies a string override', () => {
+    expect(createEventActions().rewindBeforeInvocationId).toBeUndefined();
+    expect(
+      createEventActions({rewindBeforeInvocationId: 'inv-target'})
+        .rewindBeforeInvocationId,
+    ).toBe('inv-target');
+  });
 });
 
 describe('isDefaultEventActions', () => {
@@ -108,6 +119,16 @@ describe('isDefaultEventActions', () => {
     ['agentState has an entry', {agentState: {nodeA: {step: 1}}}],
     ['endOfAgent is true', {endOfAgent: true}],
     ['endOfAgent is explicitly false', {endOfAgent: false}],
+    [
+      'compaction is set',
+      {
+        compaction: {
+          startTimestamp: 100,
+          endTimestamp: 200,
+          compactedContent: {role: 'model', parts: [{text: 'summary'}]},
+        },
+      },
+    ],
   ];
 
   it.each(nonDefaults)('returns false when %s', (_label, overrides) => {
@@ -118,6 +139,17 @@ describe('isDefaultEventActions', () => {
     expect(isDefaultEventActions(createEventActions({agentState: {}}))).toBe(
       true,
     );
+  });
+
+  it('returns false when rewindBeforeInvocationId is set, including empty string', () => {
+    expect(
+      isDefaultEventActions(
+        createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+      ),
+    ).toBe(false);
+    expect(
+      isDefaultEventActions(createEventActions({rewindBeforeInvocationId: ''})),
+    ).toBe(false);
   });
 });
 
@@ -449,5 +481,61 @@ describe('mergeEventActions', () => {
       nodeB: {done: true},
     });
     expect(result.endOfAgent).toBe(false);
+  });
+
+  it('tracks setModelResponse in isDefaultEventActions and merges with last-writer-wins', () => {
+    expect(isDefaultEventActions(createEventActions())).toBe(true);
+    expect(
+      isDefaultEventActions(createEventActions({setModelResponse: 0})),
+    ).toBe(false);
+    expect(
+      isDefaultEventActions(createEventActions({setModelResponse: false})),
+    ).toBe(false);
+    expect(
+      isDefaultEventActions(createEventActions({setModelResponse: null})),
+    ).toBe(false);
+
+    const merged = mergeEventActions([
+      createEventActions({setModelResponse: {step: 1}}),
+      createEventActions({}),
+      createEventActions({setModelResponse: {step: 2}}),
+    ]);
+    expect(merged.setModelResponse).toEqual({step: 2});
+  });
+
+  it('uses last-writer-wins for compaction', () => {
+    const first: EventCompaction = {
+      startTimestamp: 10,
+      endTimestamp: 20,
+      compactedContent: {role: 'model', parts: [{text: 'first'}]},
+    };
+    const second: EventCompaction = {
+      startTimestamp: 100,
+      endTimestamp: 200,
+      compactedContent: {role: 'model', parts: [{text: 'second'}]},
+    };
+
+    const merged = mergeEventActions([
+      createEventActions({compaction: first}),
+      createEventActions({}),
+      createEventActions({compaction: second}),
+    ]);
+
+    expect(merged.compaction).toEqual(second);
+  });
+
+  it('uses last-writer-wins for rewindBeforeInvocationId', () => {
+    const merged = mergeEventActions([
+      createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+      createEventActions({}),
+      createEventActions({rewindBeforeInvocationId: 'inv-2'}),
+    ]);
+    expect(merged.rewindBeforeInvocationId).toBe('inv-2');
+
+    const emptied = mergeEventActions([
+      createEventActions({rewindBeforeInvocationId: 'inv-1'}),
+      createEventActions({rewindBeforeInvocationId: ''}),
+    ]);
+    expect(emptied.rewindBeforeInvocationId).toBe('');
   });
 });

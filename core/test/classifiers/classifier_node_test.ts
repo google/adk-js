@@ -4,9 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {createUserContent} from '@google/genai';
-import {describe, expect, it} from 'vitest';
-import {isClassifierContentInput} from '../../src/classifiers/types.js';
 import {
   Answer,
   BaseClassifier,
@@ -21,22 +18,28 @@ import {
   createChoice,
   createChoiceAnswer,
   createClassifierResponse,
-  createEvent,
   createRefusalAnswer,
   createScore,
   createScoreAnswer,
+  isBinaryAnswer,
+  isClassifierNode,
+  LlmClassifier,
+  Question,
+} from '@google/adk/labs/classifiers';
+import {createUserContent} from '@google/genai';
+import {describe, expect, it} from 'vitest';
+import {isClassifierContentInput} from '../../src/classifiers/types.js';
+import {
+  createEvent,
   DEFAULT_ROUTE,
   Edge,
   getClientLabels,
   InMemoryRunner,
-  isBinaryAnswer,
-  isClassifierNode,
+  InputValidationError,
   isWorkflowDataError,
-  LlmClassifier,
   LlmRequest,
   LlmResponse,
   NodeSchemaValidationError,
-  Question,
   START,
   Workflow,
   WorkflowDataError,
@@ -357,7 +360,37 @@ describe('ClassifierNode', () => {
     {name: 'a Map', value: new Map([['k', 'v']])},
     {name: 'a Set', value: new Set(['a', 'b'])},
     {name: 'a Uint8Array', value: new Uint8Array([1, 2, 3])},
+    {name: 'a top-level Date', value: new Date('2026-01-02T00:00:00.000Z')},
     {name: 'an object containing a Set', value: {tags: new Set(['x'])}},
+    {
+      name: 'an object containing an invalid Date',
+      value: {opened: new Date('invalid')},
+    },
+    {
+      name: 'a class instance with GenAI Part fields',
+      value: new (class {
+        role = 'user';
+        parts = [{inlineData: {data: 'cG5n', mimeType: 'image/png'}}];
+      })(),
+    },
+    {
+      name: 'a class instance with GenAI text-only Content fields',
+      value: new (class {
+        role = 'user';
+        parts = [{text: 'hello'}];
+      })(),
+    },
+    {
+      name: 'a class instance with empty GenAI Content parts',
+      value: new (class {
+        role = 'user';
+        parts: unknown[] = [];
+      })(),
+    },
+    {
+      name: 'an object whose stripped undefined property leaves a Content shape',
+      value: {role: 'user', parts: [{text: 'hello'}], extra: undefined},
+    },
   ])(
     'throws WorkflowDataError when given non-JSON input ($name)',
     async ({value}) => {
@@ -580,6 +613,47 @@ describe('ClassifierNode', () => {
           threshold: 1.5,
         }),
     ).toThrow(/threshold in \[0, 1\]/);
+  });
+
+  it('treats plain JSON with non-Content role and parts as JSON input rather than Content', async () => {
+    const {node, classifier} = makeTriageNode(makeChoiceAnswer('billing'));
+    const payload = {role: 'admin', parts: [{text: 'hello'}]};
+    const source = new FnNode('source', () => payload);
+    const sink = new FnNode('sink', (_c, input) => input);
+    const wf = new Workflow({
+      name: 'wfAdminJson',
+      edges: [
+        [START, source],
+        [source, node],
+        [node, sink],
+      ],
+    });
+
+    await driveWorkflow(wf, 'start');
+
+    expect(classifier.calls[0].input).toEqual(payload);
+    expect(classifier.calls[0].input).not.toBe(payload);
+  });
+
+  describe('answerKey validation', () => {
+    it.each([
+      '',
+      '   ',
+      '__adk_internal_x',
+      'app:__adk_internal_x',
+      'user:__adk_internal_x',
+      'temp:__adk_internal_x',
+      '__proto__',
+      'constructor',
+      'prototype',
+      'app:__proto__',
+      'user:constructor',
+      'temp:prototype',
+    ])('rejects disallowed answerKey %j in constructor', (answerKey) => {
+      expect(() =>
+        makeTriageNode(makeChoiceAnswer('billing'), {answerKey}),
+      ).toThrow(InputValidationError);
+    });
   });
 
   it('runs chained Choice and Binary ClassifierNodes end-to-end through InMemoryRunner', async () => {

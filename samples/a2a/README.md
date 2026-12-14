@@ -9,6 +9,7 @@ This sample shows how an ADK agent is described with an A2A `AgentCard` (via `Ag
 - `AGENT_CARD_PATH` and the `AgentCard` built by `AgentCardBuilder` and `getA2AAgentCard` for `OrderStatusWorkerAgent`.
 - The sequence of A2A events (`task`, `status-update`, and `artifact-update`) published by `A2AAgentExecutor` when `OrderStatusWorkerAgent` emits a `functionCall`, a `functionResponse`, and a final text reply.
 - The ADK `Event` objects reconstructed by `RemoteA2AAgent` from that A2A stream, including recovered tool calls (`getFunctionCalls`), tool responses (`getFunctionResponses`), and final text (`stringifyContent`).
+- Custom `GenAIPartToA2APartConverter` and `A2APartToGenAIPartConverter` callbacks wired into `A2AAgentExecutor` and `RemoteA2AAgent` to skip internal parts (`undefined`), expand one GenAI part into multiple A2A parts, and delegate unhandled parts to `toA2APart` and `toGenAIPart`.
 
 ## Sample Inputs
 
