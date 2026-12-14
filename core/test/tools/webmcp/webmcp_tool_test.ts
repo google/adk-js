@@ -7,6 +7,7 @@
 import {
   Context,
   InvocationContext,
+  ToolConfirmation,
   WebMCPDocument,
   WebMCPRegisteredTool,
   WebMCPTool,
@@ -115,6 +116,79 @@ describe('WebMCPTool', () => {
         tool: {...SAMPLE_TOOL, annotations: {readOnlyHint: true}},
       });
       await expect(tool.checkRequireConfirmation()).resolves.toBe(false);
+    });
+  });
+
+  describe('runAsync on a consequential tool', () => {
+    const CONSEQUENTIAL_TOOL: WebMCPRegisteredTool = {
+      ...SAMPLE_TOOL,
+      annotations: {consequentialHint: true},
+    };
+
+    function gatedContext(toolConfirmation?: ToolConfirmation): Context {
+      return new Context({
+        invocationContext: {
+          session: {state: {}},
+        } as unknown as InvocationContext,
+        functionCallId: 'call-1',
+        toolConfirmation,
+      });
+    }
+
+    it('should request confirmation instead of executing', async () => {
+      const executeTool = vi.fn(async () => ({ok: true}));
+      const tool = new WebMCPTool({
+        tool: CONSEQUENTIAL_TOOL,
+        document: docWith(executeTool),
+      });
+      const toolContext = gatedContext();
+
+      const result = await tool.runAsync({
+        args: {flightId: 'SB-101'},
+        toolContext,
+      });
+
+      expect(executeTool).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        error:
+          'This tool call requires confirmation, please approve or reject.',
+      });
+      expect(
+        Object.keys(toolContext.actions.requestedToolConfirmations),
+      ).toEqual(['call-1']);
+      expect(toolContext.actions.skipSummarization).toBe(true);
+    });
+
+    it('should not execute when the user rejected the call', async () => {
+      const executeTool = vi.fn(async () => ({ok: true}));
+      const tool = new WebMCPTool({
+        tool: CONSEQUENTIAL_TOOL,
+        document: docWith(executeTool),
+      });
+
+      const result = await tool.runAsync({
+        args: {flightId: 'SB-101'},
+        toolContext: gatedContext(new ToolConfirmation({confirmed: false})),
+      });
+
+      expect(executeTool).not.toHaveBeenCalled();
+      expect(result).toEqual({error: 'This tool call is rejected.'});
+    });
+
+    it('should execute once the user approved the call', async () => {
+      const executeTool = vi.fn(async () => ({ok: true}));
+      const tool = new WebMCPTool({
+        tool: CONSEQUENTIAL_TOOL,
+        document: docWith(executeTool),
+      });
+
+      const result = await tool.runAsync({
+        args: {flightId: 'SB-101'},
+        toolContext: gatedContext(new ToolConfirmation({confirmed: true})),
+      });
+
+      expect(result).toEqual({ok: true});
+      expect(executeTool).toHaveBeenCalledTimes(1);
     });
   });
 
