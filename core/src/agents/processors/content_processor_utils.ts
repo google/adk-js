@@ -8,6 +8,7 @@ import {cloneDeep} from 'lodash-es';
 
 import {isCompactedEvent} from '../../events/compacted_event.js';
 import {
+  AF_FUNCTION_CALL_ID_PREFIX,
   createEvent,
   Event,
   getFunctionCalls,
@@ -23,11 +24,10 @@ import {
   isEventVisibleInIsolationScope,
 } from '../../context/compaction_utils.js';
 import {
-  AF_FUNCTION_CALL_ID_PREFIX,
   REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
   REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
   REQUEST_INPUT_FUNCTION_CALL_NAME,
-} from '../functions.js';
+} from '../framework_function_calls.js';
 
 /** Returned by {@link safeStringify} when a value defeats every conversion. */
 const UNSTRINGIFIABLE_VALUE = '<unstringifiable value>';
