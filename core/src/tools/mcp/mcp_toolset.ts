@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import type {
   BlobResourceContents,
   ListResourcesResult,
@@ -17,12 +18,17 @@ import {ReadonlyContext} from '../../agents/readonly_context.js';
 import {AuthCredential} from '../../auth/auth_credential.js';
 import {AuthScheme} from '../../auth/auth_schemes.js';
 import {AuthConfig} from '../../auth/auth_tool.js';
+import {formatError} from '../../utils/error_utils.js';
 import {logger} from '../../utils/logger.js';
 import {BaseTool} from '../base_tool.js';
 import {BaseToolset, ToolPredicate} from '../base_toolset.js';
 
 import {resolveAuthConfig} from './mcp_auth_utils.js';
-import {MCPConnectionParams, MCPSessionManager} from './mcp_session_manager.js';
+import {
+  isDisconnectedSessionError,
+  MCPConnectionParams,
+  MCPSessionManager,
+} from './mcp_session_manager.js';
 import {McpTool} from './mcp_tool.js';
 
 export type {
@@ -197,18 +203,48 @@ export class McpToolset extends BaseToolset {
     this.authConfig = resolveAuthConfig(options, 'MCPToolset');
   }
 
-  async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
-    const session = await this.mcpSessionManager.createSession();
-
-    let listResult: ListToolsResult;
+  private async runOnceWithSession<T>(
+    operation: (session: Client) => Promise<T>,
+  ): Promise<T> {
+    const session = await this.mcpSessionManager.acquireSession();
     try {
-      listResult = (await session.listTools(
-        undefined,
-        this.mcpSessionManager.getRequestOptions(),
-      )) as ListToolsResult;
+      return await operation(session);
+    } catch (err) {
+      if (isDisconnectedSessionError(err)) {
+        await this.mcpSessionManager.evictSession(session).catch((evictErr) => {
+          logger.warn(
+            'Failed to evict disconnected MCP session: ' +
+              formatError(evictErr),
+          );
+        });
+      }
+      throw err;
     } finally {
-      await this.mcpSessionManager.closeSession(session);
+      await this.mcpSessionManager.releaseSession(session);
     }
+  }
+
+  private async withSession<T>(
+    operation: (session: Client) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.runOnceWithSession(operation);
+    } catch (err) {
+      if (isDisconnectedSessionError(err)) {
+        return await this.runOnceWithSession(operation);
+      }
+      throw err;
+    }
+  }
+
+  async getTools(context?: ReadonlyContext): Promise<BaseTool[]> {
+    const listResult = await this.withSession(
+      async (session) =>
+        (await session.listTools(
+          undefined,
+          this.mcpSessionManager.getRequestOptions(),
+        )) as ListToolsResult,
+    );
     logger.debug(`number of tools: ${listResult.tools.length}`);
     for (const tool of listResult.tools) {
       logger.debug(`tool: ${tool.name}`);
@@ -235,16 +271,14 @@ export class McpToolset extends BaseToolset {
    * @return The resource names available on the server.
    */
   async listResources(): Promise<string[]> {
-    const session = await this.mcpSessionManager.createSession();
-    try {
-      const result = (await session.listResources(
-        undefined,
-        this.mcpSessionManager.getRequestOptions(),
-      )) as ListResourcesResult;
-      return result.resources.map((resource) => resource.name);
-    } finally {
-      await this.mcpSessionManager.closeSession(session);
-    }
+    const result = await this.withSession(
+      async (session) =>
+        (await session.listResources(
+          undefined,
+          this.mcpSessionManager.getRequestOptions(),
+        )) as ListResourcesResult,
+    );
+    return result.resources.map((resource) => resource.name);
   }
 
   /**
@@ -255,16 +289,13 @@ export class McpToolset extends BaseToolset {
    * @throws If no resource with the given name is advertised by the server.
    */
   async getResourceInfo(name: string): Promise<Resource> {
-    const session = await this.mcpSessionManager.createSession();
-    let result: ListResourcesResult;
-    try {
-      result = (await session.listResources(
-        undefined,
-        this.mcpSessionManager.getRequestOptions(),
-      )) as ListResourcesResult;
-    } finally {
-      await this.mcpSessionManager.closeSession(session);
-    }
+    const result = await this.withSession(
+      async (session) =>
+        (await session.listResources(
+          undefined,
+          this.mcpSessionManager.getRequestOptions(),
+        )) as ListResourcesResult,
+    );
 
     const resource = result.resources.find(
       (candidate) => candidate.name === name,
@@ -294,25 +325,20 @@ export class McpToolset extends BaseToolset {
       throw new Error(`Resource '${name}' has no URI.`);
     }
 
-    const session = await this.mcpSessionManager.createSession();
-    try {
-      const result = (await session.readResource(
-        {
-          uri: resourceInfo.uri,
-        },
-        this.mcpSessionManager.getRequestOptions(),
-      )) as ReadResourceResult;
-      return result.contents;
-    } finally {
-      await this.mcpSessionManager.closeSession(session);
-    }
+    const result = await this.withSession(
+      async (session) =>
+        (await session.readResource(
+          {
+            uri: resourceInfo.uri,
+          },
+          this.mcpSessionManager.getRequestOptions(),
+        )) as ReadResourceResult,
+    );
+    return result.contents;
   }
 
   async close(): Promise<void> {
-    const sessions = this.mcpSessionManager.getActiveSessions();
-    await Promise.allSettled(
-      sessions.map((session) => this.mcpSessionManager.closeSession(session)),
-    );
+    await this.mcpSessionManager.close();
   }
 }
 

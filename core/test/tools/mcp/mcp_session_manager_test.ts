@@ -17,6 +17,10 @@ import {SSEClientTransport} from '@modelcontextprotocol/sdk/client/sse.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+import {
+  isDisconnectedSessionError,
+  isSessionTerminatedError,
+} from '../../../src/tools/mcp/mcp_session_manager.js';
 // The logger singleton is internal (not part of the public API), so it is
 // imported via a relative path to spy on the exact instance the manager uses.
 import {logger} from '../../../src/utils/logger.js';
@@ -907,6 +911,366 @@ describe('MCPSessionManager', () => {
       expect(transportFetch(StreamableHTTPClientTransport)).toBeTypeOf(
         'function',
       );
+    });
+  });
+
+  describe('shared session lifecycle', () => {
+    it('reuses a single cached session across repeated getSession calls', async () => {
+      vi.mocked(Client).mockClear();
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const session1 = await manager.getSession();
+      const session2 = await manager.getSession();
+
+      expect(session1).toBe(session2);
+      expect(Client).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([session1]);
+    });
+
+    it('deduplicates concurrent getSession calls while connecting', async () => {
+      vi.mocked(Client).mockClear();
+      let resolveConnect: () => void = () => {};
+      const connectGate = new Promise<void>((resolve) => {
+        resolveConnect = resolve;
+      });
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockImplementation(() => connectGate),
+          close: vi.fn().mockResolvedValue(undefined),
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const call1 = manager.getSession();
+      const call2 = manager.getSession();
+      const call3 = manager.getSession();
+      resolveConnect();
+
+      const [session1, session2, session3] = await Promise.all([
+        call1,
+        call2,
+        call3,
+      ]);
+
+      expect(session1).toBe(session2);
+      expect(session2).toBe(session3);
+      expect(Client).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([session1]);
+    });
+
+    it('reconnects on the next getSession call after closeSession', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const session1 = await manager.getSession();
+      await manager.closeSession(session1);
+      expect(session1.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
+
+      const session2 = await manager.getSession();
+      expect(session2).not.toBe(session1);
+      expect(manager.getActiveSessions()).toEqual([session2]);
+    });
+
+    it('reconnects automatically when client.onclose fires', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const session1 = await manager.getSession();
+      expect(session1.onclose).toBeTypeOf('function');
+      session1.onclose?.();
+      expect(manager.getActiveSessions()).toEqual([]);
+
+      const session2 = await manager.getSession();
+      expect(session2).not.toBe(session1);
+      expect(manager.getActiveSessions()).toEqual([session2]);
+    });
+
+    it('clears pendingSession after a connect failure so retry succeeds', async () => {
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockRejectedValue(new Error('temporary failure')),
+          close: vi.fn().mockResolvedValue(undefined),
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      await expect(manager.getSession()).rejects.toThrow('temporary failure');
+
+      const recovered = await manager.getSession();
+      expect(recovered).toBeDefined();
+      expect(manager.getActiveSessions()).toEqual([recovered]);
+    });
+
+    it('closes shared and standalone sessions cleanly and allows reopening', async () => {
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockResolvedValue(undefined),
+          close: vi.fn().mockRejectedValue(new Error('close error')),
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const shared = await manager.getSession();
+      const standalone = await manager.createSession();
+
+      await expect(manager.close()).resolves.toBeUndefined();
+      expect(shared.close).toHaveBeenCalledTimes(1);
+      expect(standalone.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
+
+      const reopened = await manager.getSession();
+      expect(reopened).not.toBe(shared);
+      expect(manager.getActiveSessions()).toEqual([reopened]);
+    });
+
+    it('cancels and closes an in-flight getSession when close() runs concurrently', async () => {
+      let resolveConnect: () => void = () => {};
+      const connectGate = new Promise<void>((resolve) => {
+        resolveConnect = resolve;
+      });
+      const lateClose = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockImplementation(() => connectGate),
+          close: lateClose,
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const inFlight = manager.getSession();
+      // Prevent unhandled rejection before our assertion runs after connect resolves.
+      const captured = inFlight.catch((err: unknown) => err);
+      const closing = manager.close();
+      resolveConnect();
+
+      await expect(closing).resolves.toBeUndefined();
+      const error = await captured;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(
+        'MCP session manager was closed while connecting.',
+      );
+      expect(lateClose).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
+    });
+
+    it('defers closing an in-use session until all retained operations release it', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const session1 = await manager.acquireSession();
+      const session1Again = await manager.acquireSession();
+      expect(session1Again).toBe(session1);
+
+      await manager.close();
+      // Session is still held by 2 operations, so close() does not close it yet.
+      expect(session1.close).not.toHaveBeenCalled();
+      expect(manager.getActiveSessions()).toEqual([session1]);
+
+      // A new getSession() call while session1 is draining opens a fresh session.
+      const session2 = await manager.getSession();
+      expect(session2).not.toBe(session1);
+
+      await manager.releaseSession(session1);
+      expect(session1.close).not.toHaveBeenCalled();
+
+      await manager.releaseSession(session1);
+      expect(session1.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([session2]);
+    });
+
+    it('keys HTTP/SSE shared sessions by normalized case-insensitive headers and isolates credentials', async () => {
+      vi.mocked(Client).mockClear();
+      const manager = new MCPSessionManager({
+        type: 'StreamableHTTPConnectionParams',
+        url: 'http://test-url/mcp',
+      });
+
+      const discoverySession = await manager.getSession();
+      const emptyHeadersSession = await manager.getSession({});
+      expect(emptyHeadersSession).toBe(discoverySession);
+
+      const user1SessionA = await manager.getSession({
+        Authorization: 'Bearer token-1',
+      });
+      const user1SessionB = await manager.getSession({
+        authorization: 'Bearer token-1',
+      });
+      const user2Session = await manager.getSession({
+        Authorization: 'Bearer token-2',
+      });
+
+      expect(user1SessionA).not.toBe(discoverySession);
+      expect(user1SessionB).toBe(user1SessionA);
+      expect(user2Session).not.toBe(user1SessionA);
+      expect(Client).toHaveBeenCalledTimes(3);
+      expect(manager.getActiveSessions()).toHaveLength(3);
+
+      await manager.close();
+      expect(manager.getActiveSessions()).toEqual([]);
+    });
+
+    it('ignores HTTP headers for stdio shared sessions', async () => {
+      vi.mocked(Client).mockClear();
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const s1 = await manager.getSession();
+      const s2 = await manager.getSession({Authorization: 'Bearer ignored'});
+
+      expect(s2).toBe(s1);
+      expect(Client).toHaveBeenCalledTimes(1);
+      await manager.close();
+    });
+
+    it('retains atomically inside acquireSession so concurrent close() cannot close before caller resumes', async () => {
+      let resolveConnect: () => void = () => {};
+      const connectGate = new Promise<void>((resolve) => {
+        resolveConnect = resolve;
+      });
+      vi.mocked(Client).mockImplementationOnce(function () {
+        return {
+          connect: vi.fn().mockImplementation(() => connectGate),
+          close: vi.fn().mockResolvedValue(undefined),
+        } as unknown as Client;
+      });
+
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      // Cold-start concurrent acquireSession calls both retain atomically on connect.
+      const p1 = manager.acquireSession();
+      const p2 = manager.acquireSession();
+      resolveConnect();
+      const [s1, s2] = await Promise.all([p1, p2]);
+      expect(s1).toBe(s2);
+
+      // Even if close() runs before either caller releases, teardown is deferred.
+      await manager.close();
+      expect(s1.close).not.toHaveBeenCalled();
+
+      await manager.releaseSession(s1);
+      expect(s1.close).not.toHaveBeenCalled();
+      await manager.releaseSession(s2);
+      expect(s1.close).toHaveBeenCalledTimes(1);
+
+      // Fast-path cached acquireSession also retains synchronously before microtask close().
+      const cached = await manager.getSession();
+      const acquiredPromise = manager.acquireSession();
+      const closePromise = manager.close();
+      const acquired = await acquiredPromise;
+      await closePromise;
+      expect(acquired).toBe(cached);
+      expect(cached.close).not.toHaveBeenCalled();
+
+      await manager.releaseSession(acquired);
+      expect(cached.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('evictSession detaches shared session immediately and defers close while retained by another caller', async () => {
+      const manager = new MCPSessionManager({
+        type: 'StdioConnectionParams',
+        serverParams: {command: 'test-command'},
+      });
+
+      const s1 = await manager.acquireSession();
+      const s1Again = await manager.acquireSession();
+      expect(s1Again).toBe(s1);
+
+      // First caller hits a disconnect and evicts s1 while second caller is still active.
+      await manager.evictSession(s1);
+      expect(s1.close).not.toHaveBeenCalled();
+
+      // Next caller (or retry) immediately gets a fresh session.
+      const fresh = await manager.acquireSession();
+      expect(fresh).not.toBe(s1);
+
+      // Releasing caller 1 leaves caller 2 holding s1 open.
+      await manager.releaseSession(s1);
+      expect(s1.close).not.toHaveBeenCalled();
+
+      // Releasing caller 2 finally closes s1.
+      await manager.releaseSession(s1Again);
+      expect(s1.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([fresh]);
+
+      // Idle eviction closes immediately.
+      await manager.releaseSession(fresh);
+      await manager.evictSession();
+      expect(fresh.close).toHaveBeenCalledTimes(1);
+      expect(manager.getActiveSessions()).toEqual([]);
+    });
+  });
+
+  describe('isDisconnectedSessionError and isSessionTerminatedError', () => {
+    it('detects transport close and terminated Streamable HTTP session errors', () => {
+      expect(isDisconnectedSessionError({code: -32000})).toBe(true);
+      expect(isDisconnectedSessionError({code: 404})).toBe(true);
+      expect(isDisconnectedSessionError({code: 32600})).toBe(true);
+      expect(
+        isDisconnectedSessionError({
+          code: -32600,
+          message: 'MCP error -32600: Session terminated',
+        }),
+      ).toBe(true);
+      expect(isDisconnectedSessionError(new Error('Not connected'))).toBe(true);
+    });
+
+    it('distinguishes session-terminated errors from generic transport disconnects', () => {
+      expect(isSessionTerminatedError({code: 404})).toBe(true);
+      expect(isSessionTerminatedError({code: 32600})).toBe(true);
+      expect(
+        isSessionTerminatedError({
+          code: -32600,
+          message: 'MCP error -32600: Session terminated',
+        }),
+      ).toBe(true);
+      expect(isSessionTerminatedError({code: -32000})).toBe(false);
+      expect(isSessionTerminatedError(new Error('Not connected'))).toBe(false);
+      expect(isSessionTerminatedError(null)).toBe(false);
+    });
+
+    it('ignores non-disconnect tool and validation errors', () => {
+      expect(isDisconnectedSessionError(null)).toBe(false);
+      expect(isDisconnectedSessionError('closed')).toBe(false);
+      expect(isDisconnectedSessionError(new Error('Invalid tool args'))).toBe(
+        false,
+      );
+      expect(
+        isDisconnectedSessionError({code: -32602, message: 'Invalid params'}),
+      ).toBe(false);
+      expect(
+        isDisconnectedSessionError({code: -32600, message: 'Invalid Request'}),
+      ).toBe(false);
     });
   });
 });
