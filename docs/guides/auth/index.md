@@ -86,13 +86,32 @@ An OpenAPI tool resolves its credential through `ToolAuthHandler`, which calls `
 
 `generateAuthRequest` returns a new `AuthConfig` every time. For a scheme that is not `oauth2` or `openIdConnect`, and for a config whose `exchangedAuthCredential` already has an `authUri`, it returns a deep copy of the config. For a raw credential that already has an `authUri`, it returns a config whose `exchangedAuthCredential` is a deep copy of the raw credential. Otherwise it requires `clientId` and `clientSecret` on the raw credential, and fills `exchangedAuthCredential` with the result of `generateAuthUri`.
 
+Both credentials on the result are redacted, because the request is sent to the client in an `adk_request_credential` function call and kept in session history. An `oauth2.clientSecret`, an `apiKey`, an `http.credentials.password` or `token`, any `http.additionalHeaders`, and a service account `privateKey` all belong to the agent rather than to the end user, so none of them are sent. The client still gets the scheme, the `clientId` and the generated `authUri`, which is all it needs to run the sign-in. Your tool's own config keeps the secrets, and they are re-attached when the credential is prepared.
+
 The copy matters because the client fills in the request. When the user finishes signing in, the client sets `exchangedAuthCredential.oauth2.authResponseUri` on the request it received. That write does not reach the tool's own config, so a second request for the same tool starts from the credential you configured.
 
 `generateAuthUri` reads the authorization endpoint from the scheme. For an `OpenIdConnectWithConfig` it uses `authorizationEndpoint` and `scopes`. For an `oauth2` scheme it uses the first flow among `implicit`, `authorizationCode`, `clientCredentials` and `password`, with that flow's `authorizationUrl`, or its `tokenUrl` when there is no `authorizationUrl`, and the keys of its `scopes`. The URI always carries `client_id`, `response_type=code`, a random `state`, `access_type=offline`, and `prompt` (which defaults to `'consent'` when `oauth2.prompt` is unset or empty). It carries `redirect_uri` only when the credential sets `redirectUri`, and `scope` only when the scheme lists at least one scope. An empty `redirect_uri` would override the redirect you registered with the provider, which some providers reject, so leaving it out lets the provider use its registered value.
 
 ### Storing the response
 
-`AuthPreprocessor` runs before each model call of an `LlmAgent`. When the latest event holds a response to an `adk_request_credential` function call that the agent raised, it binds the response to the original request, calls `AuthHandler.parseAndStoreAuthResponse`, and runs the tool call that was waiting for the credential again. `parseAndStoreAuthResponse` stores the credential in session state under `temp:__adk_internal_auth_` plus the `credentialKey`. For `oauth2` and `openIdConnect` it first calls `AuthHandler.exchangeAuthToken` to exchange the authorization response for tokens. `getAuthResponse` reads the stored credential back.
+`AuthPreprocessor` runs before each model call of an `LlmAgent`. When the latest event holds a response to an `adk_request_credential` function call that the agent raised, it binds the response to the original request, calls `AuthHandler.parseAndStoreAuthResponse`, and runs the tool call that was waiting for the credential again. `parseAndStoreAuthResponse` stores the credential in session state under `temp:__adk_internal_auth_` plus the `credentialKey`, never including an `oauth2.clientSecret`, since the client can read session state.
+
+For `oauth2` and `openIdConnect` it restores the configured OAuth2 client onto the response and calls `AuthHandler.exchangeAuthToken` to exchange the authorization response for tokens, but only when a client secret is actually available. On the `LlmAgent` path it is not: the config comes back off the redacted request event, so the authorization response is stored unexchanged and the exchange is completed later by whoever holds the configured credential. A token request with no secret would only earn an `invalid_client`. On the workflow path, and when you call `parseAndStoreAuthResponse` yourself with the config your tool holds, the secret is at hand and the exchange happens there.
+
+`getAuthResponse` reads the stored credential back with the configured OAuth2 client restored onto it, so a caller that runs its own exchanger can reach the token endpoint. It is synchronous, so it cannot complete a deferred exchange itself and may hand you a credential that still holds an unredeemed `authCode` or `authResponseUri`. `getAuthResponseAsync` is the variant that completes it: it exchanges the code with the configured client, writes the result back without the secret so the code is spent once, and returns a credential holding the access token. Prefer it wherever you can await, which includes a `FunctionTool` whose `execute` is `async`:
+
+```ts
+const credential = await toolContext.getAuthResponseAsync(authConfig);
+if (!credential?.oauth2?.accessToken) {
+  // The user has not signed in yet, or the exchange failed. A failed exchange
+  // is reported as a credential with no token rather than as an exception, so
+  // asking again is the way to recover.
+  toolContext.requestCredential(authConfig);
+  return {status: 'auth_required'};
+}
+```
+
+`AuthHandler.hasAuthResponse` answers whether a response is stored without reading or exchanging it, which is what the workflow auth gate uses so that asking whether the user has signed in does not itself spend the authorization code.
 
 ### Managing credentials with `CredentialManager`
 

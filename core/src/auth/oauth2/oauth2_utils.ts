@@ -210,7 +210,14 @@ export interface ClientCredentialsParams {
 export interface AuthorizationCodeParams {
   grantType: 'authorization_code';
   clientId: string;
-  clientSecret: string;
+  /**
+   * The client secret, omitted for a public client.
+   *
+   * A public client has no secret to post and authenticates the token request
+   * with PKCE instead, so sending an empty `client_secret` would only make the
+   * request look like a confidential client failing to authenticate.
+   */
+  clientSecret?: string;
   code: string;
   redirectUri?: string;
   codeVerifier?: string;
@@ -241,7 +248,9 @@ export function createOAuth2TokenRequestBody(
   const body = new URLSearchParams();
   body.set('grant_type', params.grantType);
   body.set('client_id', params.clientId);
-  body.set('client_secret', params.clientSecret);
+  if (params.clientSecret !== undefined) {
+    body.set('client_secret', params.clientSecret);
+  }
 
   if (params.grantType === 'authorization_code') {
     body.set('code', params.code);
